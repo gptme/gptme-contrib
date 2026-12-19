@@ -580,6 +580,25 @@ def test_fast_forward_push_publishes_the_commit_it_read_not_the_rewritten_tip(re
     assert "no longer contains the published commit" in result.stderr, diagnostic
 
 
+def test_checking_out_another_branch_during_a_fast_forward_push_is_not_reported(repo):
+    """The post-push report follows the trunk ref, not whatever HEAD is by then."""
+    before = _git(repo["local"], "rev-parse", "HEAD", env=repo["env"])
+    _push_shim(
+        repo,
+        f'    flock --nonblock .git/commit.lock "{REAL_GIT}" checkout -q --orphan other || exit 97\n'
+        f'    flock --nonblock .git/commit.lock "{REAL_GIT}" commit -q --allow-empty '
+        "-m 'unrelated' || exit 97\n",
+    )
+
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30")
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic
+    assert _git(repo["remote"], "rev-parse", "main", env=repo["env"]) == before
+    assert "newer local commit" not in result.stdout, diagnostic
+    assert "no longer contains" not in result.stderr, diagnostic
+
+
 def test_pre_push_hook_sees_the_commit_and_the_trunk_ref_on_the_fast_path(repo):
     """Hooks key on remote_ref and local_sha; local_ref is a SHA, not a branch name."""
     hooks = repo["local"].parent / "hooks"

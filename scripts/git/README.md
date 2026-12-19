@@ -78,7 +78,8 @@ ref update.
 
 Publishers serialize on `.git/push.lock`. The commit flock is held only while the
 helper reads or moves local trunk, so commits can land during the fetch and during
-a fast-forward push; they are published by the next run. After a fast-forward push
+a fast-forward push. Commits made during the fetch go out in the current run;
+commits made during a successful fast-forward push are published by the next run. After a fast-forward push
 the helper says how many newer local commits are still unpublished, and warns if
 local trunk no longer contains the commit it published. A divergent publish moves
 local trunk and keeps the commit flock until that is done.
