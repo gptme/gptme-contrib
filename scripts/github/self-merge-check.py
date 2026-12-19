@@ -4647,7 +4647,7 @@ def evaluate_pr(
     repo: str, number: int, *, workspace_repos: list[str] | None
 ) -> CheckResult:
     pr = fetch_pr(repo, number)
-    author = pr.get("author", {}).get("login", "")
+    author = (pr.get("author") or {}).get("login", "")
     title = pr.get("title", "")
     url = pr.get("url", f"https://github.com/{repo}/pull/{number}")
     files = [f.get("path", "") for f in pr.get("files", []) if f.get("path")]

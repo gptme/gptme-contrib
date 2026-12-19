@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -524,3 +525,24 @@ def test_format_estimate_empty_factors_and_positives():
     est = _make_estimate(factors=[], positives=[])
     lines = format_estimate(est, rank=1).splitlines()
     assert len(lines) == 3
+
+
+def test_fetch_greptile_status_deleted_author(monkeypatch):
+    """A thread from a deleted account has author: null and must be skipped."""
+    nodes = [
+        {"isResolved": False, "comments": {"nodes": [{"author": None}]}},
+        {
+            "isResolved": False,
+            "comments": {"nodes": [{"author": {"login": "greptile-apps"}}]},
+        },
+    ]
+    payload = {
+        "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes}}}}
+    }
+    monkeypatch.setattr(mod, "run_gh", lambda *a, **k: json.dumps(payload))
+
+    assert mod.fetch_greptile_status("owner/repo", 1) == {
+        "has_review": True,
+        "unresolved": 1,
+        "total": 1,
+    }

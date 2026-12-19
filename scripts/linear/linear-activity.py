@@ -734,7 +734,7 @@ def get_comments(identifier: str) -> list[dict[str, Any]]:
         print("No comments")
     else:
         for c in comments:
-            user = c.get("user", {}).get("displayName", "Unknown")
+            user = (c.get("user") or {}).get("displayName", "Unknown")
             print(f"--- {user} ({c['createdAt'][:10]}) ---")
             print(c.get("body", "")[:500])
             print()
