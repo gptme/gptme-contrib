@@ -38,6 +38,16 @@ def _categories(text: str) -> list[tuple[str, Severity]]:
         # Trailing ``!``/``?`` are password bytes, not sentence punctuation.
         "DB_PASS=1234!",
         "DB_PASS=true!",
+        # A quoted value is a literal, so call-shaped or flag-shaped
+        # passwords are not exempt (review P1 on #3438).
+        'DB_PASS="Summer(2024)"',
+        "DB_PASS='Pass.word(1)'",
+        "DB_PASS=Pa55(x)",
+        "DB_PASS=Summer(2024)",
+        "['db_pass' => 'Summer(2024)']",
+        '{"db_pass": "Summer(2024)"}',
+        'DB_PASS="yes"',
+        "db_pass: 'on'",
     ],
 )
 def test_pass_suffix_is_a_secret_assignment(text: str) -> None:

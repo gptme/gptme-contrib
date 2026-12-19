@@ -97,8 +97,10 @@ _PASS_TAIL = re.compile(r"_PASS\W*\Z", re.IGNORECASE)
 _PASS_FLAG_VALUES = frozenset(
     {"true", "false", "yes", "no", "on", "off", "none", "null", "nil"}
 )
-# A call expression, not a literal.
-_CALL_EXPR = re.compile(r"[A-Za-z_][\w.]*\([^()\s]*\)\Z")
+# An unquoted call to a snake_case callee, not a literal. A mixed-case head
+# (``Pa55(x)``, ``Summer(2024)``) is a plausible password, so it stays blocked;
+# camelCase calls are an accepted false positive.
+_CALL_EXPR = re.compile(r"[a-z_][a-z0-9_.]*\([^()\s]*\)\Z")
 
 
 def _not_pass_flag(m: re.Match[str]) -> bool:
@@ -107,6 +109,11 @@ def _not_pass_flag(m: re.Match[str]) -> bool:
     if _PASS_TAIL.search(head.rstrip("=:\"' \t\r\n>")) is None:
         return True
     raw = m.group("value").strip()
+    # A quoted value is a string literal, never a flag or a call:
+    # ``DB_PASS="Summer(2024)"`` and ``DB_PASS="yes"`` are passwords.
+    v = m.start("value")
+    if raw[:1] in ("'", '"') or m.string[max(v - 1, 0) : v] in ("'", '"'):
+        return True
     if raw.rstrip(".,;)]}\"'").lower() in _PASS_FLAG_VALUES:
         return False
     return _CALL_EXPR.match(raw.rstrip(".,;")) is None
