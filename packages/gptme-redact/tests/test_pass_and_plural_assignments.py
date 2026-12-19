@@ -114,6 +114,8 @@ def test_lists_and_more_pass_names_blocked(text):
         '"primary_keys": ["user_identifier"]',
         "secrets:\n  - my-app-config\n",
         "api_keys:\n  - name: production\n",
+        "api_keys: [\n  OPENAI_API_KEY,\n  GITHUB_TOKEN\n]",
+        'api_keys:\n  # "a very long comment that looks like a secret"\n  - short\n',
         "Key: DB_PASS is not set",
     ],
 )
@@ -134,6 +136,12 @@ def test_non_secret_lists_not_blocked(text):
         f'api_keys:\n  - "{SECRET}',
         f'"aws_s3_2_api_keys": [\n  "{SECRET}"\n]',
         f'"foo_2_secrets": [\n  "{SECRET}"\n]',
+        f"api_keys:\n  - {SECRET}  # primary\n",
+        f"api_keys:\n  # prod\n  - {SECRET}\n",
+        f"api_keys:\n  - firstsecret\n\n  # backup\n  - {SECRET}  # secondary\n",
+        f"api_keys:  # prod keys\n  - {SECRET}\n",
+        f"api_keys: [{SECRET}, secondsecret]",
+        f'api_keys: ["firstsecret", {SECRET}]',
     ],
 )
 def test_quoted_escaped_and_truncated_lists_blocked(text):

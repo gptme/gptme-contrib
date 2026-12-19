@@ -127,18 +127,29 @@ _QUOTED_ITEM = r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:\\[^\r\n]|[^'\\\r\n])*')"
 _CUT_ITEM = (
     r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*|'(?:\\[^\r\n]|[^'\\\r\n])*)\\?(?=[\r\n]|\Z)"
 )
-# A YAML sequence item: one scalar on its line, not a ``name: value`` mapping.
-_YAML_ITEM = rf"[ \t]*-[ \t]+(?:{_QUOTED_ITEM}|{_CUT_ITEM}|[^\s'\"#\[\]{{}}]+(?<!:))[ \t]*(?=\r?\n|\Z)"
+_UNQUOTED_FLOW_ITEM = r"[^\s'\"#,\]\[\{\}]+"
+_FLOW_ITEM = rf"(?:{_QUOTED_ITEM}|{_UNQUOTED_FLOW_ITEM})"
+# A YAML sequence item: one scalar on its line (with optional trailing comment),
+# not a ``name: value`` mapping.
+_YAML_ITEM = (
+    rf"[ \t]*-[ \t]+(?:{_QUOTED_ITEM}|{_CUT_ITEM}|[^\s'\"#\[\]{{}}]+(?<!:))"
+    r"[ \t]*(?:#[^\r\n]*)?(?=\r?\n|\Z)"
+)
+_YAML_SKIP_LINE = r"[ \t]*(?:#[^\r\n]*)?\r?\n"
 
 
 def _is_secret_list(m: re.Match[str]) -> bool:
     """True if a list has an item that is long enough and is not a variable name."""
-    items = (
-        item.strip().removeprefix("-").strip().strip("'\"")
-        for item in re.findall(
-            rf"(?:-[ \t]+)?(?:{_QUOTED_ITEM}|{_CUT_ITEM})|-[ \t]+\S+", m.group("value")
+    val = m.group("value")
+    if val.startswith("["):
+        raw_items = re.findall(
+            rf"{_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_FLOW_ITEM}", val
         )
-    )
+    else:
+        raw_items = re.findall(
+            rf"(?m)^[ \t]*-[ \t]+({_QUOTED_ITEM}|{_CUT_ITEM}|[^\s'\"#\[\]{{}}]+)", val
+        )
+    items = (item.strip().strip("'\"") for item in raw_items)
     return any(
         len(item) >= _MIN_SECRET_LEN and not _SECRET_NAME_VALUE_RE.match(item)
         for item in items
@@ -750,11 +761,12 @@ _PATTERNS: list[Pattern] = [
         value_only=True,
     ),
     # A list under a plural secret name: an inline or multi-line array of quoted
-    # strings (possibly truncated), or a YAML sequence. The whole list is masked.
+    # or unquoted scalars (possibly truncated), or a YAML sequence. The whole
+    # list is masked.
     Pattern(
         re.compile(
             _PLURAL_SECRET_NAME + r"['\"]?[ \t]*[:=][ \t\r\n]*"
-            rf"(?P<value>\[\s*(?:{_QUOTED_ITEM}(?:\s*,\s*{_QUOTED_ITEM})*"
+            rf"(?P<value>\[\s*(?:{_FLOW_ITEM}(?:\s*,\s*{_FLOW_ITEM})*"
             rf"(?:\s*,(?:\s*{_CUT_ITEM})?)?(?:\s*\])?|{_CUT_ITEM}))",
             re.IGNORECASE,
         ),
@@ -765,8 +777,9 @@ _PATTERNS: list[Pattern] = [
     ),
     Pattern(
         re.compile(
-            _PLURAL_SECRET_NAME + r"['\"]?:[ \t]*\r?\n"
-            rf"(?P<value>{_YAML_ITEM}(?:\r?\n{_YAML_ITEM})*)",
+            _PLURAL_SECRET_NAME + r"['\"]?:[ \t]*(?:#[^\r\n]*)?\r?\n"
+            rf"(?:{_YAML_SKIP_LINE})*"
+            rf"(?P<value>{_YAML_ITEM}(?:\r?\n(?:{_YAML_SKIP_LINE})*{_YAML_ITEM})*)",
             re.IGNORECASE,
         ),
         Severity.CRITICAL,
