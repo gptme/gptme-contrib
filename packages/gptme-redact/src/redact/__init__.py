@@ -113,7 +113,9 @@ _PLURAL_NAME_TAIL = re.compile(
 
 def _not_plural_count(m: re.Match[str]) -> bool:
     """False for ``<NAME>_TOKENS=4096``: a plural secret keyword with an integer value."""
-    value = m.group("value")
+    # The unquoted value branch also captures trailing punctuation:
+    # ``client(MAX_TOKENS=4096)``, ``export MAX_TOKENS=4096;``, ``NUM_KEYS=12,``.
+    value = m.group("value").rstrip(".,;:!?)]}")
     if not value.isascii() or not value.isdecimal() or len(value) > _MAX_COUNT_DIGITS:
         return True
     head = m.group(0)[: m.start("value") - m.start(0)]

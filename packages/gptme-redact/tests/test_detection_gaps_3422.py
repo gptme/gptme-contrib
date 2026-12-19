@@ -64,6 +64,11 @@ def test_pass_suffix_and_plural_keywords_are_secret_assignments(text: str) -> No
         "['MAX_TOKENS' => '4096']",
         '["NUM_KEYS" => "12"]',
         "MAX_TOKENS: |\n  4096",
+        # Trailing punctuation is captured into the unquoted value (review P1).
+        "client(MAX_TOKENS=4096)",
+        "export MAX_TOKENS=4096;",
+        "dict(NUM_KEYS=12, other=1)",
+        '{"MAX_TOKENS": 4096, "n": 1}',
     ],
 )
 def test_non_secret_names_are_not_redacted(text: str) -> None:
@@ -110,4 +115,15 @@ def test_secret_env_name_rule_accepts_pass_suffix(monkeypatch) -> None:
     ],
 )
 def test_plural_count_exemption_keeps_real_secrets(text: str) -> None:
-    assert _categories(text), text
+    assert ("secret_assignment", Severity.CRITICAL) in _categories(text), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "client(GITHUB_TOKENS=12345678)",
+        "export SERVICE_SECRETS=123456789;",
+    ],
+)
+def test_punctuation_does_not_hide_long_numeric_secrets(text: str) -> None:
+    assert ("secret_assignment", Severity.CRITICAL) in _categories(text), text
