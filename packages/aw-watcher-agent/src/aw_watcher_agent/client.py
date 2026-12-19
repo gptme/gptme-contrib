@@ -58,6 +58,10 @@ class AWClientError(RuntimeError):
     """Raised when the aw-server returns an unrecoverable error."""
 
 
+class AWConnectionError(AWClientError):
+    """Raised when the aw-server cannot be reached."""
+
+
 class AWClient:
     """Minimal aw-server REST client over the stdlib."""
 
@@ -83,6 +87,10 @@ class AWClient:
             except json.JSONDecodeError:
                 parsed = raw.decode(errors="replace")
             return exc.code, parsed
+        except (urllib.error.URLError, OSError) as exc:
+            raise AWConnectionError(
+                f"cannot reach aw-server at {self.server} ({exc}) — is aw-server running?"
+            ) from exc
 
     # --- read ---------------------------------------------------------------
 
