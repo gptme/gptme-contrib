@@ -646,6 +646,9 @@ def test_db_passwordless_url_followed_by_email_not_matched(text):
         "postgres://u:2024,Secret@db.example.com/app",
         "redis://:1234/Zp2@cache:6379/0",
         "redis://:6379/Zp2@cache:6379/0",
+        # Raw double-quote in a password must still be redacted as connection_string.
+        'postgres://u:Xk9"@db.example.com/app',
+        'postgres://u:ab"cd@db.example.com/app',
     ],
 )
 def test_db_connection_string_unencoded_password_delimiters_redacted(conn):
