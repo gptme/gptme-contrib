@@ -1497,32 +1497,42 @@ class OpenAIRealtimeClient:
 
         try:
             async for message in self._ws:
-                event = json.loads(message)
-                if (
-                    self.on_function_call
-                    and event.get("type") in _FUNCTION_CALL_EVENT_TYPES
-                ):
-                    # Run the tool off the receive loop: awaiting it inline
-                    # would leave later provider events unread while it runs,
-                    # including the response.done carrying billable usage.
-                    name = event.get("name", "")
-                    wait_for: set[asyncio.Task] = set()
-                    if name == "subagent_cancel":
-                        wait_for = set(self._subagent_dispatch_tasks)
-                    task = asyncio.create_task(
-                        self._handle_tool_event(event, self._ws, wait_for=wait_for)
-                    )
-                    self._tool_tasks.add(task)
-                    task.add_done_callback(self._tool_tasks.discard)
-                    if name == "subagent":
-                        self._subagent_dispatch_tasks.add(task)
-                        task.add_done_callback(self._subagent_dispatch_tasks.discard)
-                    continue
-                await self._handle_event(event)
+                for event in self._translate_inbound(json.loads(message)):
+                    if (
+                        self.on_function_call
+                        and event.get("type") in _FUNCTION_CALL_EVENT_TYPES
+                    ):
+                        # Run the tool off the receive loop: awaiting it inline
+                        # would leave later provider events unread while it
+                        # runs, including the response.done carrying usage.
+                        name = event.get("name", "")
+                        wait_for: set[asyncio.Task] = set()
+                        if name == "subagent_cancel":
+                            wait_for = set(self._subagent_dispatch_tasks)
+                        task = asyncio.create_task(
+                            self._handle_tool_event(event, self._ws, wait_for=wait_for)
+                        )
+                        self._tool_tasks.add(task)
+                        task.add_done_callback(self._tool_tasks.discard)
+                        if name == "subagent":
+                            self._subagent_dispatch_tasks.add(task)
+                            task.add_done_callback(
+                                self._subagent_dispatch_tasks.discard
+                            )
+                        continue
+                    await self._handle_event(event)
         except websockets.ConnectionClosed:
             pass
         except asyncio.CancelledError:
             raise
+
+    def _translate_inbound(self, event: dict) -> list[dict]:
+        """Map one provider event to the Realtime events this client handles.
+
+        Identity here. Providers with a different wire protocol (GPT-Live)
+        override it to emit zero or more Realtime-shaped events.
+        """
+        return [event]
 
     async def _handle_tool_event(
         self, event: dict, ws: Any, *, wait_for: set[asyncio.Task] | None = None

@@ -61,6 +61,7 @@ from .conversation_link import (  # noqa: F401
     fetch_conversation_context,
 )
 from .latency import latency_trace_from_env
+from .live_client import GPTLiveClient
 from .missed_call_context import (
     CALLBACK_GREETING,
     CALLBACK_GUIDANCE,
@@ -844,7 +845,8 @@ def _build_resume_instructions(
 
 _PROVIDER_OPENAI = "openai"
 _PROVIDER_GROK = "grok"
-_VALID_PROVIDERS = (_PROVIDER_OPENAI, _PROVIDER_GROK)
+_PROVIDER_GPT_LIVE = "gpt-live"
+_VALID_PROVIDERS = (_PROVIDER_OPENAI, _PROVIDER_GROK, _PROVIDER_GPT_LIVE)
 _VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 
 # Friendly provider descriptions for truthful runtime self-reporting. The
@@ -854,6 +856,7 @@ _VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 _PROVIDER_DISPLAY = {
     _PROVIDER_OPENAI: "OpenAI's realtime voice API",
     _PROVIDER_GROK: "xAI's Grok realtime voice API",
+    _PROVIDER_GPT_LIVE: "OpenAI's GPT-Live voice API",
 }
 
 
@@ -918,7 +921,7 @@ class VoiceServer:
         self.openai_g711_passthrough = (
             (_get_config_env("GPTME_VOICE_OPENAI_G711_PASSTHROUGH") or "").lower()
             in ("1", "true", "yes")
-        ) and provider == _PROVIDER_OPENAI
+        ) and provider in (_PROVIDER_OPENAI, _PROVIDER_GPT_LIVE)
         if provider == _PROVIDER_GROK:
             self._api_key = _get_xai_api_key()
         else:
@@ -957,6 +960,17 @@ class VoiceServer:
         self.gateway_token = _get_config_env("GPTME_VOICE_GATEWAY_TOKEN") or ""
         # Where each reply's provider usage is reported for billing.
         self.gateway_usage_url = _get_config_env("GPTME_VOICE_GATEWAY_USAGE_URL") or ""
+        if (
+            self.gateway_usage_url or self.gateway_redeem_url
+        ) and provider == _PROVIDER_GPT_LIVE:
+            # Gateway billing reports usage per reply and the reply cap needs
+            # response.cancel; GPT-Live has neither.
+            raise ValueError(
+                "Gateway mode (GPTME_VOICE_GATEWAY_REDEEM_URL / "
+                "GPTME_VOICE_GATEWAY_USAGE_URL) is not supported with --provider "
+                "gpt-live: it reports no per-reply usage to bill and cannot "
+                "cancel a reply that exceeds the cap"
+            )
         # Where a call's credit hold is released when it ends (gateway.py).
         self.gateway_end_url = _gw.end_url_for(
             _get_config_env("GPTME_VOICE_GATEWAY_END_URL") or "",
@@ -3465,6 +3479,15 @@ class VoiceServer:
             return XAIRealtimeClient(
                 api_key=self._api_key,
                 session_config=session_config,
+                hold_initial_response=hold_initial_response,
+                latency_trace=latency_trace,
+                **kwargs,
+            )
+        if self.provider == _PROVIDER_GPT_LIVE:
+            return GPTLiveClient(
+                api_key=self._api_key,
+                session_config=session_config,
+                delegate_model=_get_config_env("GPTME_VOICE_LIVE_DELEGATE_MODEL"),
                 hold_initial_response=hold_initial_response,
                 latency_trace=latency_trace,
                 **kwargs,
