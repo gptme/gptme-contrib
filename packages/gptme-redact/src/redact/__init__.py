@@ -106,7 +106,7 @@ def _not_pass_flag(m: re.Match[str]) -> bool:
     if _PASS_TAIL.search(head.rstrip("=:\"' \t\r\n>-")) is None:
         return True
     raw = m.group("value").strip()
-    value = raw.rstrip(".,;:!?)]}\"'")
+    value = raw.rstrip(".,;)]}\"'")
     if value.lower() in _PASS_FLAG_VALUES or _CALL_EXPR.match(raw.rstrip(".,;:!?")):
         return False
     return not (
@@ -810,7 +810,7 @@ _SECRET_ENV_RE = re.compile(
     # substring would also match ``BYPASS``/``COMPASS``/``PASSIVE``, so it
     # needs non-letter neighbours (``DB_PASS`` still matches) (#3422).
     r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API"
-    r"|(?<![A-Za-z])PASS(?![A-Za-z0-9]))",
+    r"|(?<![A-Za-z])PASS(?![A-Za-z]))",
     re.IGNORECASE,
 )
 _MIN_SECRET_LEN = 8  # don't redact trivially-short env values (e.g. "true", "1")

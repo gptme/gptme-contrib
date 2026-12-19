@@ -31,6 +31,9 @@ def _categories(text: str) -> list[tuple[str, Severity]]:
         # A numeric password is still a password; only short counters are exempt.
         "DB_PASS=12345678",
         "DB_PASS=123456",
+        # Trailing ``!``/``?`` are password bytes, not sentence punctuation.
+        "DB_PASS=1234!",
+        "DB_PASS=true!",
     ],
 )
 def test_pass_suffix_is_a_secret_assignment(text: str) -> None:
@@ -76,14 +79,14 @@ def test_secret_env_name_rule_accepts_pass_suffix(monkeypatch) -> None:
     for ambient in list(os.environ):
         monkeypatch.delenv(ambient)
 
-    for name in ("DB_PASS", "MYSQL_PASS", "OPENAI_API_KEY"):
+    for name in ("DB_PASS", "MYSQL_PASS", "DB_PASS1", "OPENAI_API_KEY"):
         monkeypatch.setenv(name, SECRET)
     for name in ("BYPASS", "COMPASS", "PASSIVE"):
         monkeypatch.setenv(name, SECRET)
 
     names = secret_env_names()
 
-    for name in ("DB_PASS", "MYSQL_PASS", "OPENAI_API_KEY"):
+    for name in ("DB_PASS", "MYSQL_PASS", "DB_PASS1", "OPENAI_API_KEY"):
         assert name in names
     for name in ("BYPASS", "COMPASS", "PASSIVE"):
         assert name not in names
