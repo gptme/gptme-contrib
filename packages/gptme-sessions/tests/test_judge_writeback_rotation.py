@@ -61,6 +61,31 @@ def test_judged_row_archived_mid_write_is_not_restored(tmp_path: Path, rotate_mi
     assert len(store.load_all(include_archives=True)) == 2
 
 
+def test_unrelated_active_session_survives_write_back(tmp_path: Path, rotate_mid_write) -> None:
+    """Rows for other session ids stay in the active file through a write-back."""
+    store = _store(tmp_path, ("old", OLD), ("target", RECENT), ("bystander", RECENT))
+    with rotate_mid_write(store):
+        assert _judge(store, "target")
+    rows = store.load_all()
+    assert [(r.session_id, r.llm_judge_score) for r in rows] == [
+        ("target", 0.8),
+        ("bystander", None),
+    ]
+    assert len(store.load_all(include_archives=True)) == 3
+
+
+def test_no_same_key_sibling_is_graded_when_the_key_was_archived(
+    tmp_path: Path, rotate_mid_write
+) -> None:
+    """Two rows that share a key are archived together; neither is graded."""
+    store = _store(tmp_path, ("target", OLD), ("target", OLD), ("recent", RECENT))
+    with rotate_mid_write(store):
+        assert not _judge(store, "target")
+    rows = store.load_all()
+    assert [(r.session_id, r.llm_judge_score) for r in rows] == [("recent", None)]
+    assert len(store.load_all(include_archives=True)) == 3
+
+
 def test_other_rows_with_the_same_id_are_kept(tmp_path: Path) -> None:
     """A same-key row keeps its own content and stays ungraded."""
     store = SessionStore(tmp_path)

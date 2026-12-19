@@ -1301,6 +1301,13 @@ def write_alignment_grade(
             # timestamp (or both missing a stored timestamp) collapse onto the
             # same key. Only the graded row may be replaced, or the others
             # would be overwritten with its content.
+            #
+            # The first match is the graded row: ``record`` comes from
+            # ``load_all()``, which grades the first record with this id, and
+            # ``iter_all()`` yields the same rows in the same file order. Two
+            # rows that share a key are also archived together — rotation cuts
+            # on the stored timestamp, and rows without one are kept active —
+            # so a key match cannot survive its graded row.
             graded = next((i for i, r in enumerate(rows) if _row_key(r) == key), None)
             if graded is not None:
                 store.rewrite([record if i == graded else r for i, r in enumerate(rows)])
