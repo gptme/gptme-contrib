@@ -858,3 +858,15 @@ def test_sweep_cli_rejects_empty_ungated_interval(tmp_path: Path, monkeypatch) -
     result = CliRunner().invoke(cli, ["gate", "sweep", "--ungated-interval", "", "--json"])
     assert result.exit_code != 0
     assert "invalid duration" in result.output
+
+
+def test_sweep_cli_rejects_overflowing_ungated_interval(tmp_path: Path, monkeypatch) -> None:
+    """``9999999d`` is a valid timedelta but ``now + interval`` overflows datetime."""
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: tmp_path)
+    result = CliRunner().invoke(cli, ["gate", "sweep", "--ungated-interval", "9999999d", "--json"])
+    assert result.exit_code != 0
+    assert "too large" in result.output
+    assert not isinstance(result.exception, OverflowError)
