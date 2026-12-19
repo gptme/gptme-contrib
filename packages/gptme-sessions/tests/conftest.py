@@ -167,10 +167,11 @@ def recursive_json(monkeypatch: pytest.MonkeyPatch) -> str:
     payload = '"__recursive_json__"'
     real_loads = json.loads
 
-    def loads(data, *args, **kwargs):
-        if isinstance(data, str) and payload in data:
+    # First parameter stays named ``s``: json.loads is callable as loads(s=...).
+    def loads(s, *args, **kwargs):
+        if isinstance(s, str) and payload in s:
             raise RecursionError("maximum recursion depth exceeded")
-        return real_loads(data, *args, **kwargs)
+        return real_loads(s, *args, **kwargs)
 
     monkeypatch.setattr(json, "loads", loads)
     return payload

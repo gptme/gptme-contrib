@@ -396,6 +396,14 @@ def test_strict_pi_json_failures_fail_visibly(tmp_path: Path, invalid_value: str
         parse_trajectory(path)
 
 
+def test_recursive_json_fixture_accepts_keyword_call(recursive_json: str) -> None:
+    # json.loads is callable as loads(s=...); a wrapper that renames the first
+    # parameter would raise TypeError instead of exercising the RecursionError.
+    with pytest.raises(RecursionError):
+        json.loads(s=recursive_json)
+    assert json.loads(s='{"a": 1}') == {"a": 1}
+
+
 def test_recursive_pi_json_fails_visibly(tmp_path: Path, recursive_json: str) -> None:
     path = tmp_path / "recursive-invalid.jsonl"
     path.write_text(
