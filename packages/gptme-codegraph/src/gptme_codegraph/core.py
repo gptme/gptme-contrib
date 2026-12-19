@@ -330,17 +330,38 @@ class SymbolIndex:
         return self.imports.get(filepath, [])
 
 
+def _is_git_worktree(directory: Path) -> bool:
+    """True when ``directory`` is inside a git work tree.
+
+    ``directory/.git`` is only a directory at a repository root. A package
+    subdirectory has no ``.git``, and a linked worktree or submodule stores
+    ``.git`` as a file, so the presence test alone fell back to ``rglob`` and
+    indexed gitignored files there (gptme/gptme-contrib#3406). Asking git
+    covers all of those layouts, as the RAG indexer already does.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == "true"
+
+
 def _iter_source_files(directory: Path) -> list[Path]:
     """Return source files under ``directory``, skipping junk dirs.
 
-    Uses ``git ls-files`` when the directory is a git repository, falling
-    back to ``rglob`` for non-git directories or when git is unavailable.
-    Supports Python, TypeScript/JavaScript, and Rust.
+    Uses ``git ls-files`` when the directory is inside a git work tree,
+    falling back to ``rglob`` for non-git directories or when git is
+    unavailable. Supports Python, TypeScript/JavaScript, and Rust.
     """
     # When directory is a git repo, use git ls-files — faster and avoids
     # vendored deps (node_modules, .venv, etc.) and generated files.
-    git_dir = directory / ".git"
-    if git_dir.exists() and git_dir.is_dir():
+    if _is_git_worktree(directory):
         try:
             # -z: NUL-separated, unquoted paths (non-ASCII names stay intact).
             # --others --exclude-standard: include new files not yet added.

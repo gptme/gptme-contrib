@@ -153,3 +153,31 @@ def test_sqlite_cache_stays_fresh_with_relative_directory(tmp_path, monkeypatch)
         assert cache.load() is not None
     finally:
         cache.close()
+
+
+# --- Finding 2 (#3406): git layout detection must not require a .git directory ---
+def test_iter_source_files_respects_gitignore_in_subdirectory(tmp_path):
+    root = _repo(tmp_path / "repo")
+    pkg = root / "pkg"
+    pkg.mkdir()
+    (root / ".gitignore").write_text("pkg/ignored.py\n")
+    (pkg / "keep.py").write_text("def keep():\n    pass\n")
+    (pkg / "ignored.py").write_text("def ignored():\n    pass\n")
+    _git(root, "add", "pkg/keep.py", ".gitignore")
+    listed = {p.name for p in core._iter_source_files(pkg)}
+    assert listed == {"keep.py"}, listed
+
+
+def test_iter_source_files_respects_gitignore_in_linked_worktree(tmp_path):
+    main = _repo(tmp_path / "main")
+    (main / "keep.py").write_text("def keep():\n    pass\n")
+    (main / ".gitignore").write_text("ignored.py\n")
+    _git(main, "add", "keep.py", ".gitignore")
+    _git(main, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    linked = tmp_path / "linked"
+    _git(main, "worktree", "add", "-q", str(linked))
+    # .git is a file in a linked worktree.
+    assert (linked / ".git").is_file()
+    (linked / "ignored.py").write_text("def ignored():\n    pass\n")
+    listed = {p.name for p in core._iter_source_files(linked)}
+    assert listed == {"keep.py"}, listed
