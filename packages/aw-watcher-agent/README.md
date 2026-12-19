@@ -6,9 +6,9 @@ activity to your **local** aw-server, so AI work shows up in the aw-webui
 Timeline alongside window/AFK data instead of looking like idle time.
 
 **Status:** alpha (`0.2.0`). Session tracking and the Codex log-tailer work and
-are dogfooded against a local aw-server, as is the Claude Code log-tailer. A
-native gptme plugin hook for per-tool events and an aw-webui "AI work" view are
-not built yet.
+are dogfooded against a local aw-server, as is the Claude Code log-tailer. gptme
+ships an opt-in hook for session and per-tool events (set
+`GPTME_AW_WATCHER_AGENT=1`). An aw-webui "AI work" view is not built yet.
 
 This is the controller use case behind
 [ActivityWatch/activitywatch#1215](https://github.com/ActivityWatch/activitywatch/issues/1215).
