@@ -10,8 +10,11 @@ Exposed as :func:`detect_smells` for inline use during :func:`post_session`, and
 :func:`compute_smell_score` for the one-call wrapper used by external callers.
 
 Originally extracted from Bob-local ``scripts/analysis/llm_smell_detector.py``
-(idea backlog #382, Phase 1).  This copy lives in gptme-sessions so any agent
-workspace can compute a smell score at post-session time without a Bob-relative import.
+(idea backlog #382, Phase 1). This copy is the canonical pattern table and
+scorer: overlap-aware hit counting, staccato cadence, opener/rhetorical/jargon
+tells, and the tapestry-of lookahead so "tapestry" and "tapestry of" do not
+double-count. Bob's local script should import this module rather than keep a
+fork.
 
 Scoring: each pattern carries a weight reflecting how strongly it signals
 machine-generated blandness. High-confidence tells ("delve", "tapestry",
@@ -24,6 +27,7 @@ texts of different lengths.
 
 from __future__ import annotations
 
+import bisect
 import math
 import re
 from pathlib import Path
@@ -97,7 +101,10 @@ _RAW_PATTERNS: list[tuple[str, int, str, str]] = [
     ("enthusiasm", 3, r"\bgreat question\b", "great question"),
     ("enthusiasm", 3, r"\bI(?:'d| would) be (?:happy|glad) to\b", "I'd be happy to"),
     ("enthusiasm", 2, r"\bI hope this helps\b", "I hope this helps"),
-    ("enthusiasm", 2, r"\bdive (?:in|into)\b", "dive in"),
+    # Exclude "deep dive"/"deep-dive into": those are the `deep dive` tell and
+    # would otherwise be charged twice for one phrase (the spans partially
+    # overlap, so containment-based de-duplication cannot see it).
+    ("enthusiasm", 2, r"(?<!deep )(?<!deep-)\bdive (?:in|into)\b", "dive in"),
     # --- Canned conclusions ---
     ("conclusion", 2, r"\bin conclusion\b", "in conclusion"),
     ("conclusion", 2, r"\bin summary\b", "in summary"),
@@ -107,6 +114,57 @@ _RAW_PATTERNS: list[tuple[str, int, str, str]] = [
     ("transition", 1, r"(?:^|\n)\s*Moreover,", "Moreover,"),
     ("transition", 1, r"(?:^|\n)\s*Furthermore,", "Furthermore,"),
     ("transition", 1, r"(?:^|\n)\s*Additionally,", "Additionally,"),
+    # --- Throat-clearing openers (announce the point instead of stating it) ---
+    # Sourced from the stop-slop skill (hardikpandya/stop-slop, references/
+    # phrases.md). High-confidence forms only; the broad "here's what/why"
+    # construction is kept soft since it overlaps direct journal prose.
+    ("opener", 3, r"\bhere(?:'s| is) the thing\b", "here's the thing"),
+    ("opener", 3, r"\bthe uncomfortable truth is\b", "the uncomfortable truth is"),
+    ("opener", 3, r"\blet me be clear\b", "let me be clear"),
+    ("opener", 3, r"\bmake no mistake\b", "make no mistake"),
+    ("opener", 2, r"\bthe truth is,", "the truth is,"),
+    ("opener", 2, r"\bit turns out\b", "it turns out"),
+    ("opener", 1, r"\bhere(?:'s| is) (?:why|what|how)\b", "here's why/what/how"),
+    # --- Rhetorical setups (announce insight rather than deliver it) ---
+    ("rhetorical", 3, r"\bhere(?:'s| is) what I mean\b", "here's what I mean"),
+    ("rhetorical", 3, r"\blet that sink in\b", "let that sink in"),
+    (
+        "rhetorical",
+        3,
+        r"\b(?:this|that) cannot be overstated\b",
+        "cannot be overstated",
+    ),
+    ("rhetorical", 2, r"\bthink about it\b", "think about it"),
+    ("rhetorical", 2, r"\band that(?:'s| is) okay\b", "and that's okay"),
+    # --- Negative parallelism (more variants of the telegraphed reversal) ---
+    (
+        "parallelism",
+        3,
+        r"\bthe (?:answer|question|problem|point|issue) (?:isn(?:'t| not)|is not) .{1,40}?[,.] it(?:'s| is)\b",
+        "the answer isn't X, it's Y",
+    ),
+    (
+        "parallelism",
+        2,
+        r"\bstops being .{1,40}? and starts being\b",
+        "stops being X, starts being Y",
+    ),
+    # --- Business jargon (moderate; replace with plain language) ---
+    ("jargon", 2, r"\bdeep[- ]dive\b", "deep dive"),
+    ("jargon", 2, r"\bcircle back\b", "circle back"),
+    ("jargon", 2, r"\bdouble down\b", "double down"),
+    ("jargon", 2, r"\btake a step back\b", "take a step back"),
+    ("jargon", 2, r"\blean(?:ing|s|) into\b", "lean into"),
+    ("jargon", 2, r"\blow[- ]hanging fruit\b", "low-hanging fruit"),
+    ("jargon", 1, r"\bmoving forward\b", "moving forward"),
+    # --- Vague declaratives (announce importance without the specific thing) ---
+    (
+        "vague",
+        2,
+        r"\bthe implications are (?:significant|clear|profound|vast)\b",
+        "the implications are significant",
+    ),
+    ("vague", 2, r"\bthe stakes are high\b", "the stakes are high"),
 ]
 
 _COMPILED = [
@@ -114,12 +172,236 @@ _COMPILED = [
     for cat, weight, src, label in _RAW_PATTERNS
 ]
 
+# Em-dash abuse is handled separately as a density metric rather than a phrase.
 _EM_DASH = re.compile(r"\s—\s|\w—\w|—")
 _WORD = re.compile(r"\b\w+\b")
 
+# Structural smell: "staccato cadence" — runs of consecutive very short
+# sentences ("It had no preference for symmetry. No aesthetic prior. No
+# instinct to preserve harmony."). A common LLM prose tell that lexical
+# phrase-matching cannot catch, flagged as a top smell in the HN-front-page
+# survey https://shvbsle.in/various-llm-smells/ (2026-05-28). Detected as a
+# density metric like em-dash abuse rather than a phrase pattern.
+_STACCATO_MAX_WORDS = 6  # a sentence this short or shorter is "punchy"
+_STACCATO_MIN_RUN = 3  # this many short sentences in a row = one staccato run
+# Cadence needs a passage to be meaningful. On a short status note ("Tests pass.
+# CI is green. Merged the PR.") one three-sentence run is the whole text, so the
+# per-1000-words normalisation would saturate the score at the "heavy LLM voice"
+# ceiling. Below this many prose words, cadence is not assessed at all.
+_STACCATO_MIN_PROSE_WORDS = 100
+# Sentence boundaries are "punctuation followed by whitespace"; a boundary is
+# ignored when the previous token is a common abbreviation or a single-letter
+# initial, so "e.g. the map" / "vs. the live one" don't become tiny fragments.
+_SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])\s+")
+_ABBREVIATIONS = frozenset(
+    {
+        "e.g",
+        "i.e",
+        "vs",
+        "etc",
+        "cf",
+        "approx",
+        "fig",
+        "al",
+        "dr",
+        "mr",
+        "ms",
+        "mrs",
+        "prof",
+        "st",
+    }
+)
+# Markdown structure dropped before prose sentence analysis so bullet lists,
+# headings, blockquotes, and table rows don't masquerade as clipped sentences.
+_NON_PROSE_LINE = re.compile(r"^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\|)")
+# A fence opens with 3+ backticks or tildes and only closes with the same
+# character and at least the same length, so tilde fences and four-backtick
+# examples are honoured (a shorter inner fence does not end the outer block).
+_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 
-def detect_smells(text: str) -> dict:
-    """Scan *text* for LLM smells and return a structured report.
+
+def _ends_with_abbreviation(sentence: str) -> bool:
+    """True if the sentence ends in a common abbreviation or an initial."""
+    match = re.search(r"(\S+)$", sentence)
+    if not match:
+        return False
+    token = match.group(1).lower().rstrip(".")
+    return token in _ABBREVIATIONS or len(token) == 1
+
+
+def _split_sentences(prose: str) -> list[str]:
+    """Split prose into sentences, keeping abbreviations inside their sentence."""
+    sentences: list[str] = []
+    for chunk in _SENTENCE_BOUNDARY.split(prose):
+        if sentences and _ends_with_abbreviation(sentences[-1]):
+            sentences[-1] = f"{sentences[-1]} {chunk}"
+        else:
+            sentences.append(chunk)
+    return [s for s in sentences if s.strip()]
+
+
+def _prose_blocks(text: str) -> list[list[str]]:
+    """Split text into blocks of contiguous prose lines.
+
+    Code fences (backtick or tilde, any length), headings, list items (with
+    their indented continuation lines), blockquotes, tables and blank lines end
+    a block. Cadence streaks do not
+    cross a block boundary: a heading-separated journal where every section is
+    one sentence must not read as one run of clipped sentences.
+    """
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    fence: tuple[str, int] | None = None
+    in_item = False  # inside a list item / quote: indented lines continue it
+    for line in text.splitlines():
+        stripped = line.strip()
+        fence_match = _FENCE.match(line)
+        if fence is not None:
+            if (
+                fence_match
+                and fence_match.group(1)[0] == fence[0]
+                and len(fence_match.group(1)) >= fence[1]
+            ):
+                fence = None
+            continue
+        if fence_match:
+            fence = (fence_match.group(1)[0], len(fence_match.group(1)))
+            if current:
+                blocks.append(current)
+                current = []
+            continue
+        if not stripped or _NON_PROSE_LINE.match(line):
+            if current:
+                blocks.append(current)
+                current = []
+            in_item = bool(stripped)
+            continue
+        if in_item and line[0] in " \t":
+            continue  # hard-wrapped continuation of the previous list item
+        in_item = False
+        current.append(stripped)
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def _count_staccato_runs(text: str) -> int:
+    """Count runs of >= _STACCATO_MIN_RUN consecutive short prose sentences.
+
+    Markdown structure (code fences, headings, list items, blockquotes,
+    tables) is stripped first so structural shortness isn't mistaken for
+    staccato prose, and the streak resets at each block boundary. Returns the
+    number of distinct staccato runs (passages), not the number of short
+    sentences — one clipped passage counts once. Callers gate on
+    `_STACCATO_MIN_PROSE_WORDS` before charging for cadence.
+    """
+    runs = 0
+    for block in _prose_blocks(text):
+        sentences = _split_sentences(" ".join(block))
+        streak = 0
+        for sentence in sentences:
+            n_words = len(_WORD.findall(sentence))
+            if 0 < n_words <= _STACCATO_MAX_WORDS:
+                streak += 1
+                if streak == _STACCATO_MIN_RUN:
+                    runs += 1  # count the passage once, when it crosses threshold
+            else:
+                streak = 0
+    return runs
+
+
+def _prose_word_count(text: str) -> int:
+    """Words of prose, ignoring fenced code and Markdown structure lines."""
+    return sum(len(_WORD.findall(" ".join(block))) for block in _prose_blocks(text))
+
+
+# A nested variant is the same tell matched twice: a phrase and its own longer
+# form ("here's what" inside "here's what I mean", "tapestry" inside
+# "tapestry of"). Wide constructions such as negative parallelism (`.{1,40}?`
+# bodies) also contain independent tells ("robust" inside "it's not just
+# robust, it's"), which are separate smells and must stay charged. The
+# discriminator is therefore structural, not a word budget: a variant extends
+# the inner phrase at one of its ends, so the container starts or ends with the
+# inner text. A tell sitting in the *middle* of a construction is independent,
+# however few words the construction adds.
+
+
+def _count_pattern_hits(text: str) -> list[tuple[str, str, int, int]]:
+    """Count pattern matches, collapsing only near-identical nested variants.
+
+    Patterns overlap by design: a phrase and its own longer form can both match
+    the same words ("here's what" and "here's what I mean"). Counting both
+    charges the writer twice for one tell, so a match fully contained in an
+    already-kept match that is that match's prefix or suffix is discarded. The
+    higher-weight (then longer) match wins; identical spans keep the first-seen
+    pattern. Wider overlapping matches are kept: a distinct tell inside a
+    parallelism body is a separate smell, and stacked tells should score higher,
+    not lower.
+
+    Returns (category, label, weight, count) tuples in `_COMPILED` order.
+    """
+    spans: list[tuple[int, int, int, int, str, str]] = []
+    for order, (cat, weight, rx, label) in enumerate(_COMPILED):
+        for m in rx.finditer(text):
+            start, end = m.span()
+            if start == end:  # zero-width match carries no text to charge for
+                continue
+            spans.append((-weight, -(end - start), start, end, cat, label))
+
+    # Kept spans sorted by start, with the furthest end seen so far in the
+    # prefix, so "is this span nested?" is a bisect instead of a scan over every
+    # kept match (long repetitive journals used to cost O(M^2)).
+    starts: list[int] = []
+    ends: list[int] = []
+    prefix_max_end: list[int] = []
+    counts: dict[tuple[str, str, int], int] = {}
+
+    def nested_in_kept(start: int, end: int) -> bool:
+        idx = bisect.bisect_right(starts, start)
+        if idx == 0 or prefix_max_end[idx - 1] < end:
+            return False
+        inner = text[start:end].lower()
+        # Containers are rare; walk back through the ones that span this match.
+        for j in range(idx - 1, -1, -1):
+            if ends[j] < end:
+                continue
+            outer = text[starts[j] : ends[j]].lower()
+            if outer.startswith(inner) or outer.endswith(inner):
+                return True
+        return False
+
+    # Strongest first (higher weight, then longer span), so containment keeps the
+    # strongest match even when the weaker one is the outer phrase.
+    for neg_weight, _neg_len, start, end, cat, label in sorted(spans):
+        if nested_in_kept(start, end):
+            continue  # same tell charged twice under a longer variant
+        pos = bisect.bisect_left(starts, start)
+        starts.insert(pos, start)
+        ends.insert(pos, end)
+        prefix_max_end.insert(pos, max(end, prefix_max_end[pos - 1] if pos else end))
+        # Later entries' prefix max may now be stale; repair the suffix.
+        for j in range(pos + 1, len(prefix_max_end)):
+            prefix_max_end[j] = max(prefix_max_end[j], prefix_max_end[j - 1])
+        key = (cat, label, -neg_weight)
+        counts[key] = counts.get(key, 0) + 1
+
+    ordered: list[tuple[str, str, int, int]] = []
+    for cat, weight, _rx, label in _COMPILED:
+        key = (cat, label, weight)
+        if key in counts:
+            ordered.append((cat, label, weight, counts.pop(key)))
+    return ordered
+
+
+def detect_smells(text: str, *, em_dash_tolerance: float = 1.0) -> dict:
+    """Scan `text` for LLM smells and return a structured report.
+
+    Args:
+        text: Text to scan.
+        em_dash_tolerance: Tolerated em-dashes per 1000 words before excess
+            contributes to the score. Default 1.0 (original calibration);
+            raise to 5.0 for balanced mode or 8.0 for relaxed mode on
+            heavy-em-dash writers like Bob.
 
     Returns a dict with:
       word_count, total_hits, weighted_score (weighted hits / 1000 words),
@@ -131,8 +413,7 @@ def detect_smells(text: str) -> dict:
     total_hits = 0
     weighted_total = 0
 
-    for cat, weight, rx, label in _COMPILED:
-        n = len(rx.findall(text))
+    for cat, label, weight, n in _count_pattern_hits(text):
         if n:
             hits.append({"category": cat, "label": label, "count": n, "weight": weight})
             by_category[cat] = by_category.get(cat, 0) + n
@@ -141,7 +422,9 @@ def detect_smells(text: str) -> dict:
 
     em_dash_count = len(_EM_DASH.findall(text))
     per_1k = (1000.0 / word_count) if word_count else 0.0
-    tolerated = word_count / 1000.0
+    # Em-dash abuse: only the portion above a writer-specific tolerated baseline
+    # contributes to the score, each at soft weight.
+    tolerated = word_count * em_dash_tolerance / 1000.0
     em_excess = max(0, em_dash_count - round(tolerated))
     weighted_total += em_excess  # weight 1
     if em_excess:
@@ -156,7 +439,26 @@ def detect_smells(text: str) -> dict:
         by_category["em_dash"] = em_excess
         total_hits += em_excess
 
-    hits.sort(key=lambda h: (h["count"] * h["weight"]), reverse=True)
+    # Staccato cadence: structural density metric (see _count_staccato_runs).
+    # Only assessed on a real passage; on a short status note a single run is
+    # the whole text and would saturate the score.
+    staccato_runs = (
+        _count_staccato_runs(text) if _prose_word_count(text) >= _STACCATO_MIN_PROSE_WORDS else 0
+    )
+    if staccato_runs:
+        weighted_total += staccato_runs * 2  # moderate-confidence tell
+        hits.append(
+            {
+                "category": "staccato",
+                "label": "staccato cadence",
+                "count": staccato_runs,
+                "weight": 2,
+            }
+        )
+        by_category["staccato"] = staccato_runs
+        total_hits += staccato_runs
+
+    hits.sort(key=lambda h: h["count"] * h["weight"], reverse=True)
 
     return {
         "word_count": word_count,

@@ -114,3 +114,160 @@ def test_compute_smell_score_empty_file(tmp_path: Path):
     empty = tmp_path / "empty.md"
     empty.write_text("   \n  \n", encoding="utf-8")
     assert compute_smell_score(empty) is None
+
+
+def test_bob_local_tells_are_present():
+    """Opener/rhetorical/jargon tells that lived only in Bob's local table fire here."""
+    text = (
+        "Here's the thing. Let me be clear: we should circle back and take a "
+        "deep dive. The stakes are high. And that's okay."
+    )
+    labels = {h["label"] for h in detect_smells(text)["hits"]}
+    assert "here's the thing" in labels
+    assert "let me be clear" in labels
+    assert "circle back" in labels
+    assert "deep dive" in labels
+    assert "the stakes are high" in labels
+    assert "and that's okay" in labels
+
+
+def test_tapestry_of_does_not_double_count_tapestry():
+    """The dedicated 'tapestry of' pattern owns that phrase; bare tapestry does not."""
+    labels = {h["label"] for h in detect_smells("a rich tapestry of solutions")["hits"]}
+    assert "tapestry of" in labels
+    assert "tapestry" not in labels
+
+
+def test_nested_variant_charged_once():
+    """A phrase and its longer form are one tell, not two."""
+    report = detect_smells("Here's what I mean: the cache is fine.")
+    labels = [h["label"] for h in report["hits"]]
+    assert "here's what I mean" in labels
+    assert "here's why/what/how" not in labels
+
+
+def test_stacked_tells_inside_parallelism_stay_charged():
+    """A wide parallelism match must not swallow the independent tells inside it."""
+    report = detect_smells("It's not just robust, it's seamless.")
+    labels = {h["label"] for h in report["hits"]}
+    assert "it's not just X, it's Y" in labels
+    assert "robust" in labels
+    assert "seamless" in labels
+
+
+def test_short_parallelism_body_keeps_inner_tell():
+    """A distinct tell inside a short parallelism body stays charged.
+
+    The nesting test must not depend on how many words the outer construction
+    happens to add: "not only robust but" and "not only robust but also" are
+    the same sentence shape and must score the same.
+    """
+    for text in (
+        "It's not only robust but scalable.",
+        "It's not only robust but also scalable.",
+        "Not only showcases but ships.",
+    ):
+        labels = {h["label"] for h in detect_smells(text)["hits"]}
+        assert "not only X but also Y" in labels, text
+        assert labels & {"robust", "showcase"}, text
+
+
+def test_partial_overlap_charged_once():
+    """ "deep dive into" is one jargon tell, not "deep dive" + "dive into"."""
+    report = detect_smells("We should take a deep dive into the cache.")
+    labels = [h["label"] for h in report["hits"]]
+    assert labels.count("deep dive") == 1
+    assert "dive in" not in labels
+    assert report["total_hits"] == 1
+
+    # The plain form is still detected.
+    assert "dive in" in {h["label"] for h in detect_smells("Let's dive into the cache.")["hits"]}
+    assert "dive in" in {h["label"] for h in detect_smells("Let's dive in.")["hits"]}
+
+
+def test_short_status_note_is_not_staccato():
+    """A terse status note has no lexical tells and must not hit the score ceiling."""
+    text = "Tests pass. CI is green. Merged the PR."
+    report = detect_smells(text)
+    assert "staccato" not in report["by_category"]
+    assert report["weighted_score"] < 50
+
+
+def test_staccato_cadence_flagged_in_long_prose():
+    """A clipped passage inside a real journal still registers once."""
+    text = (
+        "The first paragraph explains the change in enough words to sound like "
+        "ordinary engineering prose about a cache fix. "
+        * 6
+        + "It had no preference for symmetry. No aesthetic prior. No instinct to "
+        "preserve harmony. "
+        + "Then the closing paragraph returns to ordinary sentences of a normal length."
+    )
+    report = detect_smells(text)
+    assert report["by_category"].get("staccato") == 1
+
+
+def test_section_boundaries_reset_staccato_streak():
+    """One-sentence sections must not be joined into a run of clipped sentences."""
+    from gptme_sessions.smell import _count_staccato_runs
+
+    text = "## Work\nFixed pagination.\n\n## Tests\nAdded coverage.\n\n## Next\nReview tomorrow."
+    assert _count_staccato_runs(text) == 0
+
+
+def test_tilde_and_nested_fences_are_excluded_from_prose():
+    """Tilde fences and four-backtick examples must not be scanned as prose."""
+    from gptme_sessions.smell import _count_staccato_runs
+
+    tilde = "~~~text\nStarted. Connected. Finished. Started. Connected. Finished.\n~~~"
+    nested = (
+        "````markdown\n```\nStarted. Connected. Finished. Started. Connected. Finished.\n```\n````"
+    )
+    assert _count_staccato_runs(tilde) == 0
+    assert _count_staccato_runs(nested) == 0
+
+
+def test_abbreviations_do_not_split_sentences():
+    """'e.g.' / 'vs.' must not manufacture short sentence fragments."""
+    from gptme_sessions.smell import _split_sentences
+
+    assert _split_sentences("Use the cached index, e.g. the offset map, on every request.") == [
+        "Use the cached index, e.g. the offset map, on every request."
+    ]
+    assert len(_split_sentences("Dr. Smith wrote it. It shipped.")) == 2
+
+
+def test_sentence_ending_in_no_still_splits():
+    """'no.' is an ordinary word, not an abbreviation that swallows the next sentence."""
+    from gptme_sessions.smell import _count_staccato_runs, _split_sentences
+
+    text = "The answer was no. We tried again. It failed."
+    assert _split_sentences(text) == ["The answer was no.", "We tried again.", "It failed."]
+    assert _count_staccato_runs(text) == 1
+
+
+def test_hard_wrapped_list_item_continuation_is_not_prose():
+    """Indented continuation lines of a bullet/numbered item are list content."""
+    from gptme_sessions.smell import _count_staccato_runs, _prose_blocks
+
+    bullet = "- Fixed the cursor.\n  Tests pass. CI is green. Merged the PR."
+    assert _prose_blocks(bullet) == []
+    assert _count_staccato_runs(bullet) == 0
+    numbered = "1. Fixed the cursor.\n   Tests pass. CI is green. Merged the PR."
+    assert _count_staccato_runs(numbered) == 0
+    # Unindented prose after a blank line is prose again.
+    after = bullet + "\n\nTests pass. CI is green. Merged the PR."
+    assert _count_staccato_runs(after) == 1
+
+
+def test_repeated_hits_are_all_counted():
+    """The overlap lookup must not drop non-overlapping repeats of one pattern."""
+    report = detect_smells("delve " * 200)
+    delve = next(h for h in report["hits"] if h["label"] == "delve")
+    assert delve["count"] == 200
+
+
+def test_raw_pattern_count_covers_bob_table():
+    from gptme_sessions.smell import _RAW_PATTERNS
+
+    assert len(_RAW_PATTERNS) == 62
