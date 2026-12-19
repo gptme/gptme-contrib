@@ -22,13 +22,16 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import codecs
 import hashlib
+import io
 import json
 import os
 import posixpath
 import sqlite3
 import subprocess
 import sys
+import tokenize
 import uuid
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
@@ -472,7 +475,7 @@ class SqliteIndexCache:
     the MCP server loads from SQLite instead of re-parsing on every startup.
     """
 
-    SCHEMA_VERSION = 4
+    SCHEMA_VERSION = 5
 
     def __init__(self, directory: str):
         self.db_path = _db_path(directory)
@@ -3212,6 +3215,36 @@ def _extract_imports_cpp(root) -> list[ImportInfo]:
 # ---------------------------------------------------------------------------
 
 
+# Keep valid UTF-8 sequences and read only the offending bytes as latin-1.
+def _latin1_fallback(error: UnicodeError) -> tuple[str, int]:
+    assert isinstance(error, UnicodeDecodeError)
+    return error.object[error.start : error.end].decode("latin-1"), error.end
+
+
+codecs.register_error("gptme_codegraph.latin1", _latin1_fallback)
+
+
+def _utf8_source(code: bytes, lang_name: str) -> bytes:
+    """Re-encode non-UTF-8 source so identifiers are not truncated.
+
+    tree-sitter expects UTF-8 and cuts an identifier at the first invalid byte.
+    Python files are decoded with their declared coding cookie, if any.
+    """
+    try:
+        code.decode("utf-8")
+        return code
+    except UnicodeDecodeError:
+        pass
+    if lang_name == "python":
+        try:
+            encoding = tokenize.detect_encoding(io.BytesIO(code).readline)[0]
+            if encoding not in ("utf-8", "utf-8-sig"):
+                return code.decode(encoding).encode("utf-8")
+        except (SyntaxError, LookupError, UnicodeError):
+            pass
+    return code.decode("utf-8", errors="gptme_codegraph.latin1").encode("utf-8")
+
+
 def parse_file(filepath: Path) -> FileParseResult:
     """Extract all symbols and imports from a source file.
 
@@ -3223,6 +3256,7 @@ def parse_file(filepath: Path) -> FileParseResult:
     lang_name = _detect_language(filepath)
     if lang_name is None:
         return FileParseResult()
+    code = _utf8_source(code, lang_name)
     attempt = _tree_sitter_parse_attempt(code, lang_name)
     root = attempt.root
     if root is None:
