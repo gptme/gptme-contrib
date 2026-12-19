@@ -611,6 +611,18 @@ class BuildStats:
     seconds: float = 0.0
 
 
+# Ledger-derived columns of ``sessions``, written only by ``_join_records``.
+_JOIN_FIELDS = (
+    "record_id",
+    "category",
+    "outcome",
+    "duration_seconds",
+    "token_count",
+    "cost_usd",
+    "deliverables",
+)
+
+
 def _delete_session(conn: sqlite3.Connection, path: str) -> None:
     row = conn.execute("SELECT key FROM sessions WHERE path = ?", (path,)).fetchone()
     if row:
@@ -651,6 +663,12 @@ def _index_file(
             refs_error = f"{type(exc).__name__}: {exc}"[:200]
             logger.debug("cannot extract refs for %s: %s", path, exc)
 
+    # A re-read replaces the row; keep its ledger join so a record-less build
+    # (``records=None``) does not wipe it for exactly the sessions that changed.
+    joined = conn.execute(
+        f"SELECT {', '.join(_JOIN_FIELDS)} FROM sessions WHERE path = ?",  # noqa: S608
+        (str(path),),
+    ).fetchone()
     _delete_session(conn, str(path))
     if transcript is not None and error is None:
         cur = conn.execute(
@@ -670,6 +688,12 @@ def _index_file(
                 len(rendered),
             ),
         )
+        if joined:
+            conn.execute(
+                f"UPDATE sessions SET {', '.join(f'{f} = ?' for f in _JOIN_FIELDS)}"  # noqa: S608
+                " WHERE key = ?",
+                (*joined, cur.lastrowid),
+            )
         conn.executemany(
             "INSERT INTO turn_rows (session_key, seq, ts, role, tool_name, is_error, text)"
             " VALUES (?,?,?,?,?,?,?)",
@@ -712,23 +736,16 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
     """Copy session-record fields onto indexed sessions, matched by trajectory.
 
     ``records`` is consumed once and may be a stream: only the joined fields of
-    indexed sessions are kept, never the records themselves.
+    indexed sessions are kept, never the records themselves. The stream is
+    authoritative: a session it does not name, or an empty stream, clears that
+    session's joined fields. Callers with no ledger pass ``records=None`` to
+    ``build_index`` instead, which skips this function.
     """
-    fields = (
-        "record_id",
-        "category",
-        "outcome",
-        "duration_seconds",
-        "token_count",
-        "cost_usd",
-        "deliverables",
-    )
+    fields = _JOIN_FIELDS
     key_by_path = {p: k for p, k in conn.execute("SELECT path, key FROM sessions")}
     wanted: dict[int, tuple[Any, ...]] = {}
     resolved: dict[str, str] = {}
-    saw_any = False
     for rec in records:
-        saw_any = True
         if not rec.trajectory_path:
             continue
         raw = rec.trajectory_path
@@ -745,8 +762,6 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
                 rec.cost_usd,
                 json.dumps(rec.deliverables) if rec.deliverables else None,
             )
-    if not saw_any:
-        return
     columns = ", ".join(fields)
     current = {
         row[0]: row[1:]
