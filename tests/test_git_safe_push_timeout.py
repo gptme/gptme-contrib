@@ -555,11 +555,13 @@ def test_commits_can_land_during_a_fast_forward_push(repo):
     assert _git(repo["local"], "rev-parse", "HEAD^", env=repo["env"]) == before
 
 
-def test_commit_rewritten_during_a_fast_forward_push_is_not_published(repo):
+def test_fast_forward_push_publishes_the_commit_it_read_not_the_rewritten_tip(repo):
     """Only the commit read under the lock goes out, never what the branch becomes.
 
-    git-safe-commit undoes and amends under commit.lock; once the publisher has
-    released that lock, a rewritten tip must not replace the commit it read.
+    Pins that the push names the SHA read under commit.lock (the remote ends at
+    `before`), so a commit the branch holds only transiently, such as the one
+    git-safe-commit reverts inside its own lock hold, cannot be published by a
+    push that resolved the branch name later.
     """
     before = _git(repo["local"], "rev-parse", "HEAD", env=repo["env"])
     _push_shim(

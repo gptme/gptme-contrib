@@ -35,8 +35,12 @@
 # .git/commit.lock (fd 9), shared with git-safe-commit, covers only the steps that
 # read or move local trunk. The first fetch and a fast-forward push (hooks plus
 # network, tens of seconds) run without it, so a push does not stall commits. The
-# push names the commit read under the lock, never the branch: git-safe-commit can
-# still undo a commit it just made, and that one must not be published. Divergence
+# push names the commit read under the lock, never the branch. git-safe-commit
+# commits and, for a catastrophic deletion, reverts that commit inside one
+# commit.lock hold, so a commit read under the lock is never that transient one;
+# a push that resolved the branch name itself, without the lock, could publish it.
+# A rewrite of the tip after the read (git-safe-commit refuses --amend, so only a
+# hand-run amend or reset, which never took the lock) is not followed. Divergence
 # retakes commit.lock, rereads trunk and keeps it through the push and ref move.
 # Order is always push.lock, then commit.lock.
 #
@@ -70,16 +74,18 @@ Usage: git-safe-push-master [-h|--help] [--dry-run]
 
 Publish local trunk using the shared commit lock and off-tree reconciliation.
   -h, --help  Show this help without running git or acquiring the lock.
-  --dry-run   Take the shared commit lock, fetch and preview; never publish,
+  --dry-run   Fetch, take the shared commit lock and preview; never publish,
               create a commit, or update local trunk, index or working tree.
+              It does not take the push lock, so its fetch is not serialized
+              against publishers (the fetch retry covers that race).
               Fetch updates tracking refs; merge-tree may write git objects.
 
 Environment: GIT_SAFE_REMOTE (origin), GIT_SAFE_TRUNK (remote HEAD, else master),
              GIT_SAFE_PUSH_LOCK_TIMEOUT (60 seconds per lock wait),
              GIT_SAFE_PUSH_TIMEOUT (300 seconds per push, then 5 seconds kill
                                     grace; 0 disables the bound),
-             GIT_SAFE_FETCH_TIMEOUT (default: the push bound; the fetch also
-                                     runs while the push lock is held).
+             GIT_SAFE_FETCH_TIMEOUT (default: the push bound; a publishing run
+                                     fetches while it holds the push lock).
 Exit codes: 0 success/clean preview, 1 conflict, 2 error/invalid argument.
 EOF
 }

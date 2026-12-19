@@ -121,7 +121,7 @@ replay a prior materialization step.
 ## Preview
 
 `--help` performs no Git operation or lock acquisition. Unknown arguments fail
-before Git. `--dry-run` takes the lock and fetches, then previews without
+before Git. `--dry-run` fetches, takes the commit lock (not the push lock), then previews without
 publication, local-trunk update, index changes or filesystem materialization.
 Fetch updates tracking metadata and merge-tree computation may write Git objects.
 A successful preview is not a publication receipt.
