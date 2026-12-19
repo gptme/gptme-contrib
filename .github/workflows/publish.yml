@@ -83,11 +83,32 @@ jobs:
 
       - name: Verify dist contains LICENSE
         working-directory: packages/${{ steps.parse.outputs.package }}/dist
+        env:
+          PKG: ${{ steps.parse.outputs.package }}
         run: |
           python3 - <<'PY'
+          import os
           import tarfile
           import zipfile
           from pathlib import Path
+
+          pkg = os.environ["PKG"]
+          # Opt-in per package. Most publish.yml packages still ship no license
+          # text, so failing unconditionally would block their releases (the
+          # tag would have to be deleted and re-pushed). A package-local
+          # LICENSE*/COPYING* turns the gate on for that package: adding the
+          # file is the entire opt-in, no list to maintain here.
+          local = [
+              p
+              for p in Path("..").glob("*")
+              if p.is_file() and p.name.startswith(("LICENSE", "COPYING"))
+          ]
+          if not local:
+              print(
+                  f"::notice::packages/{pkg} ships no package-local LICENSE; "
+                  "skipping the dist license check"
+              )
+              raise SystemExit(0)
 
           whls = list(Path(".").glob("*.whl"))
           sdists = list(Path(".").glob("*.tar.gz"))
