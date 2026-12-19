@@ -2234,6 +2234,9 @@ def watch(interval: int, fix: bool, once: bool, verbose: bool):
 
 
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+# Upper bound so ``now + interval`` stays inside datetime's range (year 9999);
+# "practically never" spellings like ``9999999d`` would otherwise OverflowError.
+_MAX_DURATION_SECONDS = 100 * 365 * 86400
 
 
 def _parse_duration(value: str) -> float:
@@ -2249,6 +2252,8 @@ def _parse_duration(value: str) -> float:
     # wait into an infinite loop (inf) or a ValueError from time.sleep (nan).
     if not math.isfinite(seconds) or seconds <= 0:
         raise click.BadParameter(f"duration must be a positive finite number, got {value!r}")
+    if seconds > _MAX_DURATION_SECONDS:
+        raise click.BadParameter(f"duration too large (max 100 years), got {value!r}")
     return seconds
 
 
@@ -2344,7 +2349,15 @@ def gate_watch(task_id: str, follow: bool, once: bool, timeout_: str, interval: 
     show_default=True,
     help="Minimum interval for event, task-dependency and legacy checks.",
 )
-@click.option("--force", is_flag=True, help="Ignore --event-interval for this run.")
+@click.option(
+    "--ungated-interval",
+    default=None,
+    help="Minimum interval for the report-only probe of a waiting task with no "
+    "gate (default: --event-interval).",
+)
+@click.option(
+    "--force", is_flag=True, help="Ignore --event-interval and --ungated-interval for this run."
+)
 @click.option(
     "--timeout-action",
     "timeout_actions",
@@ -2357,6 +2370,7 @@ def gate_watch(task_id: str, follow: bool, once: bool, timeout_: str, interval: 
 def gate_sweep_cmd(
     apply: bool,
     event_interval: str,
+    ungated_interval: str | None,
     force: bool,
     timeout_actions: tuple[str, ...],
     output_json: bool,
@@ -2377,11 +2391,17 @@ def gate_sweep_cmd(
     from gptodo.gate_sweep import sweep
 
     interval = timedelta(seconds=_parse_duration(event_interval))
+    ungated = (
+        timedelta(seconds=_parse_duration(ungated_interval))
+        if ungated_interval is not None
+        else None
+    )
     tasks_dir = find_repo_root(Path.cwd()) / "tasks"
     receipts = sweep(
         tasks_dir,
         apply=apply,
         event_interval=interval,
+        ungated_interval=ungated,
         force=force,
         timeout_actions=frozenset(timeout_actions) if timeout_actions else None,
     )

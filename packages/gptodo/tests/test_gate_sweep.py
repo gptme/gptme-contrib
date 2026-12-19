@@ -785,3 +785,88 @@ def test_value_field_is_known_to_lint(tmp_path: Path) -> None:
         {"state": "todo", "value": {"kind": "revenue", "note": "renewal"}}
     )
     assert findings == []
+
+
+def test_ungated_interval_throttles_only_report_only_probes(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    legacy, event = tmp_path / "legacy", tmp_path / "event"
+    _write(tasks, "legacy", probe=f"echo x >> {legacy}; exit 1")
+    _write(
+        tasks,
+        "event",
+        gate={"kind": "event", "deadline": FUTURE},
+        probe=f"echo x >> {event}; exit 1",
+    )
+    hourly = timedelta(hours=1)
+    first = {r.task: r for r in sweep(tasks, now=NOW, ungated_interval=hourly)}
+    assert first["legacy"].next_eligible == (NOW + hourly).isoformat()
+    assert first["event"].next_eligible == (NOW + timedelta(minutes=15)).isoformat()
+    later = {
+        r.task: r for r in sweep(tasks, now=NOW + timedelta(minutes=16), ungated_interval=hourly)
+    }
+    assert later["legacy"].result == "skipped"
+    assert later["event"].result == "waiting"
+    assert legacy.read_text().count("x") == 1
+    assert event.read_text().count("x") == 2
+
+
+def test_sweep_cli_passes_ungated_interval(tmp_path: Path, monkeypatch) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: tmp_path)
+    result = CliRunner().invoke(cli, ["gate", "sweep", "--ungated-interval", "2h", "--json"])
+    assert result.exit_code == 0, result.output
+    [receipt] = json.loads(result.output)
+    checked = datetime.fromisoformat(receipt["last_checked"])
+    assert datetime.fromisoformat(receipt["next_eligible"]) - checked == timedelta(hours=2)
+
+
+def test_gate_added_after_ungated_probe_is_not_held_by_long_interval(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    path = _write(tasks, "t", probe=f"echo x >> {marker}; exit 1")
+    sweep(tasks, now=NOW, ungated_interval=timedelta(days=1))
+    post = frontmatter.load(path)
+    post.metadata["gate"] = {"kind": "event", "deadline": FUTURE}
+    path.write_text(frontmatter.dumps(post))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=16), ungated_interval=timedelta(days=1))
+    assert r.result == "waiting", r
+    assert marker.read_text().count("x") == 2
+
+
+def test_gated_receipt_keeps_its_longer_next_eligible_across_callers(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    _write(
+        tasks,
+        "t",
+        gate={"kind": "event", "deadline": FUTURE},
+        probe=f"echo x >> {marker}; exit 1",
+    )
+    sweep(tasks, now=NOW, event_interval=timedelta(hours=1))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=20))  # default 15m caller
+    assert r.result == "skipped", r
+    assert marker.read_text().count("x") == 1
+
+
+def test_sweep_cli_rejects_empty_ungated_interval(tmp_path: Path, monkeypatch) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: tmp_path)
+    result = CliRunner().invoke(cli, ["gate", "sweep", "--ungated-interval", "", "--json"])
+    assert result.exit_code != 0
+    assert "invalid duration" in result.output
+
+
+def test_sweep_cli_rejects_overflowing_ungated_interval(tmp_path: Path, monkeypatch) -> None:
+    """``9999999d`` is a valid timedelta but ``now + interval`` overflows datetime."""
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: tmp_path)
+    result = CliRunner().invoke(cli, ["gate", "sweep", "--ungated-interval", "9999999d", "--json"])
+    assert result.exit_code != 0
+    assert "too large" in result.output
+    assert not isinstance(result.exception, OverflowError)
