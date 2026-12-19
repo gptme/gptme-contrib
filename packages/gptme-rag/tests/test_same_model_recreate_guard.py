@@ -570,3 +570,28 @@ def test_gc_orphans_continues_after_one_delete_failure(tmp_path):
     assert first.exists()
     assert not second.exists()
     assert removed == [second]
+
+
+def test_gc_orphans_empty_sqlite_raises_catalog_error(tmp_path):
+    """Empty chroma.sqlite3 (missing segments/collections) must raise ChromaCatalogError.
+
+    Regression: an empty sqlite file has no tables, so _live_chroma_ids returned
+    set() and every UUID-named segment dir was treated as an orphan (and deleted
+    under apply=True).
+    """
+    import sqlite3
+
+    from gptme_rag.indexing.gc import ChromaCatalogError, gc_orphan_segment_dirs
+
+    persist_dir = tmp_path / "persist"
+    persist_dir.mkdir()
+    sqlite3.connect(str(persist_dir / "chroma.sqlite3")).close()
+    live = persist_dir / UUID_DIR
+    live.mkdir()
+    (live / "data_level0.bin").write_bytes(b"hnsw")
+
+    with pytest.raises(ChromaCatalogError):
+        gc_orphan_segment_dirs(persist_dir, apply=False)
+    with pytest.raises(ChromaCatalogError):
+        gc_orphan_segment_dirs(persist_dir, apply=True)
+    assert live.exists()
