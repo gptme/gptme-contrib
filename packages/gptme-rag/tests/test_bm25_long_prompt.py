@@ -7,6 +7,8 @@ import random
 import re
 from collections import Counter
 
+import pytest
+from gptme_rag import lesson_matcher
 from gptme_rag.lesson_matcher import (
     BM25_B,
     BM25_K1,
@@ -77,16 +79,36 @@ def test_heavy_duplicates_and_oov() -> None:
     assert math.isclose(_bm25_score(["alpha"] * 500, doc, idx), 500 * one, rel_tol=1e-12)
 
 
-def test_score_lessons_unchanged_ranking_long_prompt() -> None:
+def test_score_lessons_matches_reference_long_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     rng = random.Random(1)
     vocab = [f"t{i}" for i in range(500)]
-    lessons = _lessons(rng, vocab, 200)
+    # A few lessons about the prompt's topic stand out from a mostly unrelated background.
+    lessons = _lessons(rng, vocab[70:], 200)
+    for i in range(0, 200, 50):
+        lessons[i]["description"] = " ".join(rng.sample(vocab[:80], k=20 + i // 10))
     prompt = " ".join(rng.choices(vocab[:80], k=4000))  # ~20k chars
+    fast = score_lessons(lessons, prompt)
+    expected_counts = Counter(prompt.split())
+
+    def reference(query: Counter[str], doc: list[str], index: dict) -> float:
+        assert query == expected_counts
+        return _reference_bm25(list(query.elements()), doc, index)
+
+    monkeypatch.setattr(lesson_matcher, "_bm25_score", reference)
+    ref = score_lessons(lessons, prompt)
+    assert fast
+    assert [(r["path"], r["matched_by"]) for r in fast] == [
+        (r["path"], r["matched_by"]) for r in ref
+    ]
+
+
+def test_term_order_in_lesson_does_not_break_ties() -> None:
+    """Equal lessons must tie exactly: the z-score gate drops one otherwise."""
+    lessons = [
+        {"path": f"/l/{i}.md", "title": "", "description": d, "keywords": [], "patterns": []}
+        for i, d in enumerate(["alpha beta gamma", "gamma beta alpha"])
+    ]
+    query = Counter(alpha=1, beta=2, gamma=4)
     idx = _build_bm25_index(lessons)
-    q = re.findall(r"[a-z0-9]+", prompt)
-    ref = [_reference_bm25(q, d, idx) for d in idx["corpus"]]
-    order_ref = sorted(range(len(ref)), key=lambda j: (-ref[j], j))
-    qc = Counter(q)
-    fast = [_bm25_score(qc, d, idx) for d in idx["corpus"]]
-    assert sorted(range(len(fast)), key=lambda j: (-fast[j], j)) == order_ref
-    score_lessons(lessons, prompt)  # smoke: fast path in score_lessons runs
+    scores = [_bm25_score(query, doc, idx) for doc in idx["corpus"]]
+    assert scores[0] == scores[1]

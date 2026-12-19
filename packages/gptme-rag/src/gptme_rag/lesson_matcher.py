@@ -1505,15 +1505,16 @@ def _bm25_score(
 
     df = index["df"]
     norm = k1 * (1 - b + b * dl / max(avg_dl, 1))
-    score = 0.0
+    parts: list[float] = []
     for term, tf_td in Counter(doc_terms).items():
         qtf = query_counts.get(term)
         if not qtf:
             continue
         df_t = df.get(term, 0)
         idf = math.log((N - df_t + 0.5) / (df_t + 0.5) + 1)
-        score += qtf * (idf * ((tf_td * (k1 + 1)) / (tf_td + norm)))
-    return score
+        parts.append(qtf * (idf * ((tf_td * (k1 + 1)) / (tf_td + norm))))
+    # fsum is order-independent, so lessons with the same terms in another order tie exactly.
+    return math.fsum(parts)
 
 
 def _bm25_min_z(n_nonzero: int, ceiling: float = BM25_MIN_Z) -> float:
