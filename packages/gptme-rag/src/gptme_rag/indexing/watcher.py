@@ -289,7 +289,7 @@ class IndexEventHandler(FileSystemEventHandler):
                             f"Failed to read moved file after {max_attempts} attempts: {read_error}"
                         )
                     if (
-                        isinstance(read_error, (UnicodeDecodeError, FileNotFoundError))
+                        isinstance(read_error, UnicodeDecodeError | FileNotFoundError)
                         or not dest_path.exists()
                     ):
                         try:
