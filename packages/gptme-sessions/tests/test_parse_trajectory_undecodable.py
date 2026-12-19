@@ -87,15 +87,17 @@ def test_header_torn_before_an_appended_record_stays_strict(tmp_path: Path) -> N
     # The header is torn mid-write and the next writer appends a record onto the
     # same line. The line is dropped, but the torn prefix still identifies a
     # lost header, so the file must not be reclassified as another harness.
-    # Codex rollout lines put "timestamp" before "type".
+    # A readable record precedes the torn line so the raise can only come from
+    # header recognition, not from an empty result. Codex rollout lines put
+    # "timestamp" before "type".
     codex_torn = b'{"timestamp":"t","type":"session_meta","payload":{"id":"s","cwd":"/caf\xc3'
     with pytest.raises(UnicodeDecodeError):
-        parse_trajectory(_write(tmp_path / "codex.jsonl", codex_torn + _row(CLAUDE)))
+        parse_trajectory(_write(tmp_path / "codex.jsonl", _row(GPTME), codex_torn + _row(CLAUDE)))
 
     pi_torn = b'{"type":"session","version":3,"id":"s","cwd":"/caf\xc3'
     pi_entry = {"type": "message", "id": "e1", "message": {"role": "user", "content": "hi"}}
     with pytest.raises(UnicodeDecodeError):
-        parse_trajectory(_write(tmp_path / "pi.jsonl", pi_torn + _row(pi_entry)))
+        parse_trajectory(_write(tmp_path / "pi.jsonl", _row(GPTME), pi_torn + _row(pi_entry)))
 
 
 def test_file_without_a_readable_record_still_raises(tmp_path: Path) -> None:
