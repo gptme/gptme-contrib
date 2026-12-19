@@ -317,7 +317,8 @@ class DeltaApplier:
         # Find and replace the target content
         if "pattern" in target:
             pattern = target["pattern"]
-            new_section = re.sub(pattern, op.content, section_content)
+            replacement = op.content
+            new_section = re.sub(pattern, lambda _: replacement, section_content)
         elif "text" in target:
             new_section = section_content.replace(target["text"], op.content)
         else:
