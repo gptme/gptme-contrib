@@ -38,8 +38,13 @@ from typing import TypeVar, cast
 
 if __package__:
     from . import cache_metadata
+    from .gitprobe import _is_git_ignored, _is_git_worktree
 else:
     import cache_metadata  # type: ignore[no-redef,import-not-found]
+    from gitprobe import (  # type: ignore[no-redef,import-not-found]
+        _is_git_ignored,
+        _is_git_worktree,
+    )
 
 # ---------------------------------------------------------------------------
 # Language mapping
@@ -328,43 +333,6 @@ class SymbolIndex:
     def file_imports(self, filepath: str) -> list[ImportInfo]:
         """Return all imports in the given file."""
         return self.imports.get(filepath, [])
-
-
-def _is_git_worktree(directory: Path) -> bool:
-    """True when ``directory`` is inside a git work tree.
-
-    ``directory/.git`` is only a directory at a repository root. A package
-    subdirectory has no ``.git``, and a linked worktree or submodule stores
-    ``.git`` as a file, so the presence test alone fell back to ``rglob`` and
-    indexed gitignored files there (gptme/gptme-contrib#3406). Asking git
-    covers all of those layouts, as the RAG indexer already does.
-    """
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
-            cwd=directory,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        # OSError: git missing, ``directory`` is a file, or it is unreadable.
-        return False
-    return result.returncode == 0 and result.stdout.strip() == "true"
-
-
-def _is_git_ignored(directory: Path) -> bool:
-    """Whether git ignores ``directory`` itself (``check-ignore`` exits 0)."""
-    try:
-        result = subprocess.run(
-            ["git", "check-ignore", "-q", "."],
-            cwd=directory,
-            capture_output=True,
-            timeout=15,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return False
-    return result.returncode == 0
 
 
 def _iter_source_files(directory: Path) -> list[Path]:
