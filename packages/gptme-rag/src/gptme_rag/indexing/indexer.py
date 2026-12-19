@@ -2284,7 +2284,7 @@ class Indexer:
             if gitignore_patterns and self._is_ignored(f, gitignore_patterns):
                 continue
 
-            rel_path = str(f.relative_to(path))
+            rel_path = f.relative_to(path).as_posix()
             if not _glob_match_path(rel_path, glob_pattern):
                 continue
 
