@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from gptme_sessions.pi import PiSessionFormatError
 from gptme_sessions.session_index import build_index, search_index
 from gptme_sessions.trajectory import parse_trajectory
 
@@ -60,6 +61,14 @@ def test_raising_reports_the_last_undecodable_line(tmp_path: Path) -> None:
     assert excinfo.value.object == b"\xfe"
 
 
+def test_pi_header_after_other_records_rejects_malformed_json(tmp_path: Path) -> None:
+    # The strictness flag must not depend on the header being the first record:
+    # a corrupt JSON line after a later header must fail loudly, not be skipped.
+    path = _write(tmp_path / "s.jsonl", _row(GPTME), _row(PI), b"garbage\n")
+    with pytest.raises(PiSessionFormatError):
+        parse_trajectory(path)
+
+
 def test_skipped_mid_file_line_is_reported(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -105,7 +114,9 @@ def test_indexed_session_stays_searchable_after_a_torn_append(
     assert build_index(db, paths=[log]).failed == 0
     assert search_index("searchable", path=db).results
     # A second torn append must not stop the index from re-reading the file.
+    # The first TORN had no trailing newline, so terminate it before adding a
+    # second, independent undecodable line.
     with log.open("ab") as fh:
-        fh.write(TORN + b"\n")
+        fh.write(b"\n" + TORN + b"\n")
     assert build_index(db, paths=[log]).failed == 0
     assert search_index("searchable", path=db).results

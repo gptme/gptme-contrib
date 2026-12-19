@@ -152,13 +152,14 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
                     )
                 continue
             msgs.append(record)
-            if len(msgs) == 1 and is_pi_session_header(record):
+            # Recognize a Pi session header wherever it appears, not only as
+            # the first record: every skip below must stay strict for a Pi
+            # session, and a header behind a readable non-header record (or a
+            # torn first line) would otherwise slip past the guard.
+            if is_pi_session_header(record):
                 pi_session = True
     # Still reject a file with no readable record, and stay strict for Pi.
-    # Check every record, not just the first: a Pi session header that follows
-    # a readable non-header record (or a torn first line) must not slip past
-    # the strictness guard.
-    if decode_error and (not msgs or pi_session or any(is_pi_session_header(r) for r in msgs)):
+    if decode_error and (not msgs or pi_session):
         raise decode_error
     if undecodable_lines:
         logger.warning(
