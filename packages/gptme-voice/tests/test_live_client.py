@@ -402,6 +402,13 @@ def test_parallel_calls_are_all_answered_before_one_continuation(last_result) ->
                 "response.item.create",
                 "response.create",
             ]
+            # Completing the continuation used to release a second
+            # response.create from the last call's auto-respond.
+            ws.push(_delegate("response.created"))
+            ws.push(_delegate("response.completed"))
+            await _settle()
+            assert ws.types().count("response.create") == 1
+            assert client._delegate_idle.is_set()
             await client.disconnect()
 
     asyncio.run(_run())

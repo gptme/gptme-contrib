@@ -185,6 +185,7 @@ class GPTLiveClient(OpenAIRealtimeClient):
         self._run = 0
         self._call_runs: dict[str, int] = {}  # unanswered call_id -> run
         self._runs_to_continue: set[int] = set()
+        self._continued_runs: set[int] = set()
         self._continue_unacked = False
 
     def _get_ws_url(self) -> str:
@@ -241,7 +242,9 @@ class GPTLiveClient(OpenAIRealtimeClient):
             return
         if event_type == "response.create" and _TOOL_TASK_SOCKET.get(None) is not None:
             run = _TOOL_RUN.get()
-            if run is not None:
+            # A sibling's auto-respond, or this call's own _send_tool_output,
+            # may already have continued the run. Do not queue it again.
+            if run is not None and run not in self._continued_runs:
                 self._runs_to_continue.add(run)
                 await self._continue_run_if_answered(run)
             return
@@ -287,9 +290,11 @@ class GPTLiveClient(OpenAIRealtimeClient):
             self._closing
             or run not in self._runs_to_continue
             or run in self._call_runs.values()
+            or run in self._continued_runs
         ):
             return
         self._runs_to_continue.discard(run)
+        self._continued_runs.add(run)
         await self._wait_delegate_idle()
         if self._closing:
             # The call ended while this waited: a new run would have no listener.
