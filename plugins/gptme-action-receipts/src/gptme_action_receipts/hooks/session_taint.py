@@ -18,8 +18,10 @@ from __future__ import annotations
 import re
 
 # Variables the shell inherits from gptme's own environment that retarget
-# ``gh``/``git`` without appearing in the command text.
-INHERITED_ENV = ("GH_REPO", "GIT_DIR")
+# ``gh``/``git`` without appearing in the command text. ``GIT_CONFIG`` stands for
+# the family (``GIT_CONFIG_COUNT``/``_KEY_n``/``_VALUE_n``/``_PARAMETERS``): an
+# ``insteadOf`` rewrite there redirects the remotes a bare command resolves from.
+INHERITED_ENV = ("GH_REPO", "GIT_DIR", "GIT_CONFIG")
 
 # session id -> the variables an earlier call of that session mentioned
 TAINTED_SESSIONS: dict[str, set[str]] = {}
@@ -35,6 +37,31 @@ _READ_RE = re.compile(
     + "|".join(INHERITED_ENV)
     + r")\})"
 )
+# Writes whose target names never appear in the call: ``set -a`` / ``set -o
+# allexport`` makes a later ``source file`` export everything it sets;
+# ``export``/``declare -x`` with a word that starts with an expansion
+# (``export $(cat env)``, ``export -- $names``, ``export A=1 $(cmd)``) export
+# whatever it yields; ``source``/``.`` run a file whose lines the call does not
+# show, and ``eval`` with an expansion runs text it does not show. Any of the
+# variables may be set, so all of them taint. The last three only count at the
+# start of a command, so prose such as ``find . -name x`` does not taint.
+_WORD = r"(?:\"[^\"]*\"|'[^']*'|[^\s;&|\"'])+"
+# What runs a string as shell text: ``eval`` and ``trap`` (in this shell) and a
+# shell's ``-c``. Any other quote is data (``jq '. | x'``, ``-m 'source x'``).
+_RUNS_STRING = (
+    r"\b(?:(?:eval|trap)(?:\s+--)?\s+\$?[\"']?"
+    r"|(?:bash|sh|zsh|dash|ksh|su|script|SHELL\}?\"?)\b[^;&|\n]{0,200}?"
+    r"\s-[A-Za-z]*c(?:\s+--)?\s+\$?[\"'])"
+)
+_CMD_START = (
+    rf"(?:^|[;&|(\n{{]|{_RUNS_STRING})\s*"
+    r"(?:(?:then|do|else|elif|if|while|until|time|builtin|command|!)\s+)*"
+)
+_UNKNOWN_EXPORT_RE = re.compile(
+    rf"(?:^|[\s;&|(]|{_RUNS_STRING})(?:set\s+(?:-[a-zA-Z]*a[a-zA-Z]*|-o\s+allexport)"
+    rf"|(?:export|declare|typeset)\s+(?:{_WORD}\s+)*?[\"']?(?:\$|`))"
+    rf"|{_CMD_START}(?:(?:source|\.)\s+\S|eval\s+[^;&|\n]*[$`])"
+)
 
 
 def reset_session_state() -> None:
@@ -42,7 +69,57 @@ def reset_session_state() -> None:
     TAINTED_SESSIONS.clear()
 
 
+def call_unnamed_writes(target: str) -> tuple[str, ...]:
+    """The variables an unnamed write in *this* call may set (``source f``,
+    ``set -a``): the call's own later commands lean on them, so they count as
+    tainted for it, not only for the calls after it."""
+    return INHERITED_ENV if _UNKNOWN_EXPORT_RE.search(target) else ()
+
+
 def inherited_env_mentions(target: str) -> set[str]:
     """The variables ``target`` names other than as a plain read. Which one is
     named, not how it is written: that would be a model of every write syntax."""
-    return set(_MENTION_RE.findall(_READ_RE.sub(" ", target)))
+    names = set(_MENTION_RE.findall(_READ_RE.sub(" ", target)))
+    if _UNKNOWN_EXPORT_RE.search(target):
+        names.update(INHERITED_ENV)
+    return names
+
+
+_INSTEADOF_WORD_RE = re.compile(r"\.(?:push)?insteadof\b", re.IGNORECASE)
+
+
+def names_url_rewrite(target: str) -> bool:
+    """Whether the text names a ``GIT_CONFIG*`` variable or a ``url.*.insteadOf``
+    setting. For a push the shell walk did not read (``script -c "..."``)."""
+    return "GIT_CONFIG" in inherited_env_mentions(target) or bool(
+        _INSTEADOF_WORD_RE.search(target)
+    )
+
+
+# ``GH_REPO`` retargets only ``gh``; these retarget what git (and so gh's
+# checkout lookup) resolves.
+GIT_RETARGET = frozenset({"GIT_DIR", "GIT_CONFIG"})
+_TAINT_HINT = (
+    ". Pass --repo OWNER/REPO or a PR URL (an explicit target still resolves);"
+    " GH_REPO/GIT_DIR/GIT_CONFIG named earlier in this session leave a bare command unresolved"
+)
+# A push is not resolved by ``--repo`` or a PR URL, and ``GIT_CONFIG`` rewrites
+# even an explicit remote URL.
+_PUSH_TAINT_HINT = (
+    ". Push to an explicit remote URL (git@github.com:OWNER/REPO.git);"
+    " GIT_DIR named earlier in this session leaves a bare push unresolved"
+)
+_PUSH_CONFIG_TAINT_HINT = (
+    ". GIT_CONFIG named earlier in this session may rewrite any push URL"
+    " (insteadOf), so a force push does not resolve; run it from a fresh session"
+)
+
+
+def taint_hint(scope_key: str, repo: str) -> str:
+    if TAINT_MARKER.split("}", 1)[1] not in repo:
+        return ""
+    if scope_key != "force_push_repos":
+        return _TAINT_HINT
+    if "GIT_CONFIG" + TAINT_MARKER.split("}", 1)[1] in repo:
+        return _PUSH_CONFIG_TAINT_HINT
+    return _PUSH_TAINT_HINT
