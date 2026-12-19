@@ -73,6 +73,11 @@ export them if gptme already has them:
 
 - `OPENAI_API_KEY` for the default `openai` provider
 - `XAI_API_KEY` for `--provider grok`
+- `OPENAI_API_KEY` for `--provider gpt-live` (OpenAI GPT-Live, default model
+  `gpt-live-1.2`). Tools run through a delegate Responses model, set with
+  `GPTME_VOICE_LIVE_DELEGATE_MODEL` (default `gpt-5.4-mini`, billed on top of
+  the per-minute rate). Not supported with gateway billing
+  (`GPTME_VOICE_GATEWAY_USAGE_URL`), since GPT-Live reports no per-reply usage.
 
 ## Quickstart: talk to your agent locally
 
@@ -97,7 +102,7 @@ generic instructions.
 
 ```text
 gptme-voice-server [--host 0.0.0.0] [--port 8080] [--workspace PATH]
-                   [--provider openai|grok] [--model MODEL]
+                   [--provider openai|grok|gpt-live] [--model MODEL]
                    [--reasoning-effort minimal|low|medium|high|xhigh]
                    [--voice VOICE] [--output-speed 0.25-1.5]
                    [--enable-browser-transport] [--debug]
