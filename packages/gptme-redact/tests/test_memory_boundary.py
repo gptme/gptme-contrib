@@ -433,3 +433,64 @@ def test_secret_collision_metadata_is_safe_in_cli_and_json(
 def test_empty_existing_directory_is_a_valid_root(tmp_path: Path):
     assert audit_workspace(tmp_path).verdicts == []
     assert preview_migration(tmp_path).safe_to_proceed is True
+
+
+_CREDENTIAL_NOTE = "GITHUB_TOKEN=abcdefghijklmnop\n"
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-16", "utf-32-le"])
+def test_credential_is_refused_in_any_encoding(tmp_path: Path, encoding: str):
+    """A re-encoded credential note must not migrate (gptme/gptme-contrib#3425)."""
+    note = tmp_path / "workspace" / "project-memory" / "note.md"
+    note.parent.mkdir(parents=True)
+    note.write_bytes(_CREDENTIAL_NOTE.encode(encoding))
+
+    [verdict] = audit_workspace(tmp_path).verdicts
+    assert verdict.classification == "ambiguous_leakage"
+    assert verdict.migration_preview["action"] == "refuse"
+    assert verdict.migration_preview["target_layer"] is None
+    assert preview_migration(tmp_path).safe_to_proceed is False
+
+
+def test_utf8_bom_does_not_hide_a_first_line_credential(tmp_path: Path):
+    """Only the line-anchored check knows ``passphrase``; a BOM broke its anchor."""
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_text("passphrase: hunter2\n", encoding="utf-8-sig")
+    assert classify_file(note, root=tmp_path).migration_preview["action"] == "refuse"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"caf\xe9 notes\n", b"plain\x00binary\n"],
+    ids=["latin-1", "embedded-nul"],
+)
+def test_uninspectable_content_is_not_migrated(tmp_path: Path, content: bytes):
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_bytes(content)
+
+    verdict = classify_file(note, root=tmp_path)
+    assert verdict.migration_preview["action"] == "refuse"
+    assert "not inspected" in verdict.rationale
+    assert verdict.confidence < CONFIDENCE_FLOOR
+
+
+def test_uninspectable_transcript_is_not_migrated(tmp_path: Path):
+    transcript = tmp_path / "transcript.md"
+    transcript.write_bytes(_CREDENTIAL_NOTE.encode("utf-16-le"))
+    assert classify_file(transcript).migration_preview["action"] == "refuse"
+
+
+def test_binary_cache_is_still_dropped(tmp_path: Path):
+    blob = tmp_path / "cache" / "index.bin"
+    blob.parent.mkdir()
+    blob.write_bytes(b"\x00\xff\x00")
+    assert classify_file(blob, root=tmp_path).migration_preview["action"] == "drop"
+
+
+def test_non_ascii_utf8_note_is_still_durable(tmp_path: Path):
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_text("Café – 東京 notes\n", encoding="utf-8")
+    assert classify_file(note, root=tmp_path).classification == "durable_project_memory"

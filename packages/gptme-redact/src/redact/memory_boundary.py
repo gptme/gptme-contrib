@@ -386,6 +386,24 @@ def _classify(
     )
 
 
+def _read_text(file_path: Path) -> tuple[str, bool]:
+    """Return ``(text, inspectable)`` for one file.
+
+    ``inspectable`` is False when the bytes are not plain UTF-8 text: invalid
+    UTF-8, or NUL bytes. BOM-less UTF-16 of ASCII is *valid* UTF-8 with a NUL
+    between characters, which splits every credential past all the patterns.
+    The lossy text is still returned so metadata and cache markers can be read.
+    """
+    raw = file_path.read_bytes()
+    try:
+        # utf-8-sig: a leading BOM is not whitespace, so it would otherwise hide
+        # a credential assignment on the first line from the line-start anchor.
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8-sig", errors="replace"), False
+    return text, "\x00" not in text
+
+
 def classify_file(
     path: str | Path,
     *,
@@ -419,9 +437,17 @@ def classify_file(
             },
         )
 
-    text = file_path.read_text(encoding="utf-8", errors="replace")
+    text, inspectable = _read_text(file_path)
     frontmatter = _frontmatter_scalars(text)
     classification, confidence, rationale = _classify(text, rel, frontmatter)
+    if not inspectable and _MIGRATION[classification][1]:
+        # The credential check could not read this content, so no signal below it
+        # may migrate the file. Caches are still dropped, never persisted.
+        classification, confidence, rationale = (
+            "ambiguous_leakage",
+            0.0,
+            "content is not plain UTF-8 text and was not inspected; requires operator review",
+        )
     safe_path = _safe_metadata(str(rel))
     if safe_path != str(rel):
         classification, confidence, rationale = (
