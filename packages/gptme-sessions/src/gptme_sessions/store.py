@@ -137,6 +137,23 @@ def _remember_stored(record: SessionRecord, line: str) -> None:
     setattr(record, "_store_base", line.strip())
 
 
+def _row_key(line: str) -> tuple[str, str] | None:
+    """Identify a stored row across updates: its session ID and timestamp.
+
+    A row without a session ID is identified by its content. ``None`` for a row
+    without a timestamp, which ``rotate()`` never archives.
+    """
+    try:
+        data = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("timestamp"), str):
+        return None
+    if not data["timestamp"]:
+        return None
+    return str(data.get("session_id") or _line_digest(line)), data["timestamp"]
+
+
 def _rewrite_row(record: SessionRecord, disk: SessionRecord, disk_line: str) -> str:
     """The row to write when ``record`` replaces the on-disk row ``disk``.
 
@@ -361,6 +378,7 @@ class SessionStore:
             if created:
                 _fsync_directory(self.sessions_dir)
             _remember_stored(record, row)
+            setattr(record, "_store_path", self.path)
         return self.path
 
     def archive_paths(self) -> list[Path]:
@@ -396,6 +414,7 @@ class SessionStore:
                         record = _parse_row(line, taken_ids)
                     except (json.JSONDecodeError, UnicodeEncodeError, TypeError, AttributeError):
                         continue
+                    setattr(record, "_store_path", path)
                     yield record
 
     def load_all(self, include_archives: bool = False) -> list[SessionRecord]:
@@ -468,8 +487,14 @@ class SessionStore:
         (judge grades, harm categories) to the head of the file, so readers
         that scan the tail for the most recent sessions would see stale
         rows instead.
+
+        **Rows archived since they were loaded stay archived.** Without this, a
+        ``rotate()`` between a caller's ``load_all()`` and this call would be
+        undone. Changes the caller made to such a row are not saved; a warning
+        says how many.
         """
         with self.lock():
+            records = self._without_archived(records)
             # A row parsed from an id-less row carries a content-derived
             # ``noid-…`` id that ``_row_json`` persists on write, so it matches
             # by id like any other row from the first rewrite onwards (#2338).
@@ -556,10 +581,64 @@ class SessionStore:
                 # The caller's view, not the merged row: fields it still has
                 # not changed must keep losing to the file.
                 _remember_stored(record, _row_json(record))
+                setattr(record, "_store_path", self.path)
                 if record._store_invented.get("session_id") not in (None, record.session_id):
                     del record._store_invented["session_id"]
                     record._store_invented.pop(_DERIVED_ID_FIELD, None)
         return self.path
+
+    def _without_archived(self, records: list[SessionRecord]) -> list[SessionRecord]:
+        """Drop records that ``rotate()`` moved out of the active file since they were loaded.
+
+        Callers must hold ``lock()``. Archives are only read when a loaded row is
+        missing from the active file, and then only the months it could be in.
+        """
+        loaded: dict[int, tuple[str, str]] = {}
+        for index, record in enumerate(records):
+            base: str | None = getattr(record, "_store_base", None)
+            if base is not None and getattr(record, "_store_path", None) == self.path:
+                key = _row_key(base)
+                if key is not None:
+                    loaded[index] = key
+        if not loaded or not self.archive_paths():
+            return records
+
+        missing = set(loaded.values()) - self._row_keys(self.path)
+        archived: set[tuple[str, str]] = set()
+        # Any cutoff after the timestamp yields its month; the real one is unknown.
+        far_future = datetime.max.replace(tzinfo=timezone.utc)
+        months = {
+            self._archive_month(json.dumps({"timestamp": timestamp}), far_future)
+            for _, timestamp in missing
+        }
+        for month in months - {None}:
+            path = self.sessions_dir / f"{self._archive_stem()}-archive-{month}.jsonl"
+            archived |= missing & self._row_keys(path)
+        if not archived:
+            return records
+
+        gone = {index for index, key in loaded.items() if key in archived}
+        unsaved = sum(
+            _row_json(records[index])
+            != _row_json(_parse_row(getattr(records[index], "_store_base"), set()))
+            for index in gone
+        )
+        if unsaved:
+            logger.warning(
+                "%d changed record(s) were archived before they could be saved; "
+                "their changes were not written",
+                unsaved,
+            )
+        return [record for index, record in enumerate(records) if index not in gone]
+
+    @staticmethod
+    def _row_keys(path: Path) -> set[tuple[str, str]]:
+        """The ``_row_key`` of every readable row in one JSONL file."""
+        if not path.exists():
+            return set()
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            keys = {_row_key(line.strip()) for line in f}
+        return {key for key in keys if key is not None}
 
     def rotate(self, keep_days: int = 30, now: datetime | None = None) -> dict[str, int]:
         """Move records older than ``keep_days`` out of the active file.
