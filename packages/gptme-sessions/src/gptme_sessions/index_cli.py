@@ -30,7 +30,9 @@ MAX_OUTPUT_CHARS = 100_000
 def _importable(name: str) -> bool:
     try:
         return importlib.util.find_spec(name) is not None
-    except ModuleNotFoundError:
+    except (ImportError, ValueError):
+        # find_spec raises ValueError for a module whose __spec__ is None and
+        # ModuleNotFoundError (an ImportError) when a parent package is absent.
         return False
 
 

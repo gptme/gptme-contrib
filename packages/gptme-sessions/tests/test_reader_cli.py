@@ -9,9 +9,11 @@ when ``gptme-session-records`` is absent (gptme/gptme-contrib#3328 step 3b).
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import subprocess
 import sys
+import types
 from datetime import date
 from pathlib import Path
 
@@ -283,3 +285,18 @@ def test_records_missing(
 
     monkeypatch.setattr(index_cli.importlib.util, "find_spec", find_spec)
     assert index_cli.records_missing(ModuleNotFoundError(name=missing)) is expected
+
+
+def test_records_missing_survives_a_module_without_a_spec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """find_spec raises ValueError for an imported module whose __spec__ is None."""
+    for name in ("gptme_session_records", "gptme_sessions.store"):
+        stub = types.ModuleType(name)
+        stub.__spec__ = None
+        monkeypatch.setitem(sys.modules, name, stub)
+    with pytest.raises(ValueError):
+        importlib.util.find_spec("gptme_sessions.store")
+    # The unfindable modules count as absent; the real cli module is still found.
+    exc = ModuleNotFoundError(name="gptme_sessions.wake_summary")
+    assert index_cli.records_missing(exc) is False
