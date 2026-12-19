@@ -642,6 +642,10 @@ def test_db_passwordless_url_followed_by_email_not_matched(text):
         "postgres://u:Ab3?xY9+kLmN0pQr@db.example.com/app",
         "postgres://u:Ab3'xY9+kLmN0pQr@db.example.com/app",
         "redis://:q7Lm/Zp2@cache:6379/0",
+        # Digits followed by a delimiter are not necessarily a port.
+        "postgres://u:2024,Secret@db.example.com/app",
+        "redis://:1234/Zp2@cache:6379/0",
+        "redis://:6379/Zp2@cache:6379/0",
     ],
 )
 def test_db_connection_string_unencoded_password_delimiters_redacted(conn):

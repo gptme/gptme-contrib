@@ -451,10 +451,14 @@ _PATTERNS: list[Pattern] = [
     # `+psycopg2`, `+pymysql`, or `+srv` is allowed); the pattern requires a
     # password segment (`:password@`, with username optional for Redis URIs like
     # `redis://:password@host`) so passwordless URLs are not matched.
+    # `host:port` is told apart from `user:password` only for the schemes'
+    # default ports; any other digits may start a real password.
     Pattern(
         re.compile(
             r"(?:postgres(?:ql)?|mysql|mariadb|mongodb|rediss?)"
-            r"(?:\+[A-Za-z0-9_]+)?://[A-Za-z0-9._~!$&'()*+,;=%-]*:(?!\d{1,5}[/?#\"',;}\]])[^@\s\"]+@"
+            r"(?:\+[A-Za-z0-9_]+)?://"
+            r"(?::|[A-Za-z0-9._~!$&'()*+,;=%-]+:(?!(?:3306|5432|6379|6380|27017)[/?#\"',;}\]]))"
+            r"[^@\s\"]+@"
             r"(?:\[[A-Za-z0-9:.%_-]+\]|[a-zA-Z0-9_.-]+)?"
             r"(?::[0-9]+)?(?:/[a-zA-Z0-9_-]*)?"
         ),
