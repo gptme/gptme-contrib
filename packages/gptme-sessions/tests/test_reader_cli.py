@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from gptme_sessions import reader_cli
+from gptme_sessions import index_cli, reader_cli
 
 _READER_ONLY = """
 import importlib, importlib.abc, sys
@@ -257,3 +257,29 @@ raise SystemExit(main())
     assert "ModuleNotFoundError" in res.stderr
     assert broken in res.stderr
     assert "pip install" not in res.stderr
+
+
+@pytest.mark.parametrize(
+    ("missing", "findable", "expected"),
+    [
+        # Reader-only install: no records module can be found.
+        ("gptme_sessions.store", set(), True),
+        # The records package itself is absent, whatever imports it.
+        ("gptme_session_records", {"gptme_sessions.store"}, True),
+        # Full install with one module missing.
+        ("gptme_sessions.wake_summary", {"gptme_sessions.store"}, False),
+        ("gptme_session_records.store", {"gptme_session_records"}, False),
+        # Someone else's module.
+        ("numpy", set(), False),
+    ],
+)
+def test_records_missing(
+    monkeypatch: pytest.MonkeyPatch, missing: str, findable: set[str], expected: bool
+) -> None:
+    def find_spec(name: str) -> object:
+        if name not in findable:
+            raise ModuleNotFoundError(name=name)
+        return object()
+
+    monkeypatch.setattr(index_cli.importlib.util, "find_spec", find_spec)
+    assert index_cli.records_missing(ModuleNotFoundError(name=missing)) is expected

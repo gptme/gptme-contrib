@@ -40,7 +40,10 @@ def records_missing(exc: ModuleNotFoundError) -> bool:
     False when any of them can be found: the install is then broken, not
     reader-only, and the caller should let *exc* surface.
     """
-    if (exc.name or "").partition(".")[0] not in ("gptme_session_records", "gptme_sessions"):
+    name = exc.name or ""
+    if name == "gptme_session_records":
+        return True
+    if name.partition(".")[0] not in ("gptme_session_records", "gptme_sessions"):
         return False
     return not any(
         map(_importable, ("gptme_session_records", "gptme_sessions.store", "gptme_sessions.cli"))
