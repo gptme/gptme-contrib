@@ -125,8 +125,7 @@ _PLURAL_SECRET_NAME = (
 _QUOTED_ITEM = r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:\\[^\r\n]|[^'\\\r\n])*')"
 # A string cut off by tool output: no closing quote before the line or text ends.
 _CUT_ITEM = (
-    r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*|'(?:\\[^\r\n]|[^'\\\r\n])*)"
-    r"\\?(?=[\r\n]|\Z)"
+    r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*|'(?:\\[^\r\n]|[^'\\\r\n])*)\\?(?=[\r\n]|\Z)"
 )
 # A YAML sequence item: one scalar on its line, not a ``name: value`` mapping.
 _YAML_ITEM = rf"[ \t]*-[ \t]+(?:{_QUOTED_ITEM}|{_CUT_ITEM}|[^\s'\"#\[\]{{}}]+(?<!:))[ \t]*(?=\r?\n|\Z)"
