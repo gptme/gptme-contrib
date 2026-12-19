@@ -81,3 +81,42 @@ def test_secret_env_re_matches_pass_segment(env_name):
 )
 def test_secret_env_re_ignores_non_secret_pass(env_name):
     assert _SECRET_ENV_RE.search(env_name) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'"api_keys": [\n  "{SECRET}"\n]',
+        f'"api_keys": ["firstsecret", "{SECRET}"]',
+        f"API_KEYS = ['{SECRET}', 'secondsecret']",
+        f'"api_keys": [\n  "firstsecret",\n  "{SECRET}"',
+        f"api_keys:\n  - {SECRET}\n",
+        f'api_keys:\n- "firstsecret"\n- {SECRET}\n',
+        f"RABBITMQ_DEFAULT_PASS={SECRET}",
+        f"MONGODB_PASS={SECRET}",
+        f"POSTGRESQL_PASS={SECRET}",
+        "password: SUPER_PASS_2024",
+        "password: DB_PASS_2024X",
+    ],
+)
+def test_lists_and_more_pass_names_blocked(text):
+    result = redact(text, literals=[])
+    assert result.blocked
+    for secret in (SECRET, "firstsecret", "secondsecret", "PASS_2024"):
+        assert secret not in result.redacted
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"api_keys": []',
+        '"env_secrets": [\n  "OPENAI_API_KEY",\n  "GITHUB_TOKEN"\n]',
+        '"primary_keys": ["user_identifier"]',
+        "secrets:\n  - my-app-config\n",
+        "api_keys:\n  - name: production\n",
+        "Key: DB_PASS is not set",
+    ],
+)
+def test_non_secret_lists_not_blocked(text):
+    # Short values may still be masked at HIGH; they must not block.
+    assert not redact(text, literals=[]).blocked

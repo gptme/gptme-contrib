@@ -94,7 +94,8 @@ _PASS_PREFIX = (
     r"(?:DB|DATABASE|SQL|MYSQL|POSTGRES|PG|REDIS|MONGO|LDAP|SMTP|MAIL|EMAIL"
     r"|IMAP|POP|FTP|SSH|SUDO|ADMIN|ROOT|USER|AUTH|API|APP|PROXY|VPN|WIFI"
     r"|KEYSTORE|TRUSTSTORE|CERT|SSL|TLS|ENCRYPT|SECRET|MASTER|VAULT|LOGIN"
-    r"|ACCOUNT|SERVICE|CLIENT|BASIC|DOCKER|REGISTRY|GIT|GITHUB|SUPERUSER)"
+    r"|ACCOUNT|SERVICE|CLIENT|BASIC|DOCKER|REGISTRY|GIT|GITHUB|SUPERUSER"
+    r"|DEFAULT|MONGODB|POSTGRESQL|MARIADB|RABBITMQ)"
 )
 # A secret-bearing assignment name:
 # - singular secret keyword, optionally as the last segment of a SNAKE_CASE name
@@ -115,6 +116,29 @@ _SECRET_NAME_BODY = (
     rf"|{_PASS_PREFIX}_PASS))"
 )
 _SECRET_NAME = rf"\b{_SECRET_NAME_BODY}\b"
+
+# A plural name usually holds a list, which the scalar patterns cannot cover.
+_PLURAL_SECRET_NAME = (
+    r"\b(?:(?:[A-Za-z][A-Za-z0-9]*_)+(?:SECRETS|PASSWORDS|PASSWDS|CREDENTIALS)"
+    rf"|(?:[A-Za-z][A-Za-z0-9]*_)*{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS))\b"
+)
+_QUOTED_ITEM = r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*')"
+# A YAML sequence item: one scalar on its line, not a ``name: value`` mapping.
+_YAML_ITEM = (
+    rf"[ \t]*-[ \t]+(?:{_QUOTED_ITEM}|[^\s'\"#\[\]{{}}]+(?<!:))[ \t]*(?=\r?\n|\Z)"
+)
+
+
+def _is_secret_list(m: re.Match[str]) -> bool:
+    """True if a list has an item that is long enough and is not a variable name."""
+    items = (
+        item.strip().removeprefix("-").strip().strip("'\"")
+        for item in re.findall(rf"{_QUOTED_ITEM}|-[ \t]+\S+", m.group("value"))
+    )
+    return any(
+        len(item) >= _MIN_SECRET_LEN and not _SECRET_NAME_VALUE_RE.match(item)
+        for item in items
+    )
 
 
 def _escaped_json_assignment(level: int) -> Pattern:
@@ -721,6 +745,30 @@ _PATTERNS: list[Pattern] = [
         "secret_assignment",
         value_only=True,
     ),
+    # A list under a plural secret name: an inline or multi-line array of quoted
+    # strings (possibly truncated), or a YAML sequence. The whole list is masked.
+    Pattern(
+        re.compile(
+            _PLURAL_SECRET_NAME + r"['\"]?[ \t]*[:=][ \t\r\n]*"
+            rf"(?P<value>\[\s*{_QUOTED_ITEM}(?:\s*,\s*{_QUOTED_ITEM})*(?:\s*,)?(?:\s*\])?)",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "secret_assignment",
+        value_only=True,
+        accept=_is_secret_list,
+    ),
+    Pattern(
+        re.compile(
+            _PLURAL_SECRET_NAME + r"['\"]?:[ \t]*\r?\n"
+            rf"(?P<value>{_YAML_ITEM}(?:\r?\n{_YAML_ITEM})*)",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "secret_assignment",
+        value_only=True,
+        accept=_is_secret_list,
+    ),
     # PHP/Ruby hash-rocket assignment: a QUOTED key (PHP ``'password' =>``) or a
     # Ruby symbol key (``:password =>``) followed by ``=>`` and a QUOTED value.
     # Both sides must be literals: that is what keeps ordinary arrow functions
@@ -859,9 +907,12 @@ _STATUS_WORD_RE = re.compile(
     r"[.,;:!?)]*\Z"
 )
 _SECRET_NAME_VALUE_RE = re.compile(
-    r"(?:(?:[A-Z][A-Z0-9]*_)+(?:(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?|PASS)"
+    r"(?:(?:(?:[A-Z][A-Z0-9]*_)+(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?"
     r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?(?=_))"
-    r"(?:_[A-Z0-9]+)*[.,;:!?)]*\Z"
+    r"(?:_[A-Z0-9]+)*"
+    # ``PASS`` only with a known prefix and no tail: ``SUPER_PASS_2024`` is a password.
+    rf"|(?:[A-Z][A-Z0-9]*_)*{_PASS_PREFIX}_PASS)"
+    r"[.,;:!?)]*\Z"
 )
 
 
