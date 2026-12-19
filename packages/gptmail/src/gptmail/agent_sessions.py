@@ -43,9 +43,11 @@ import click
 
 from gptmail.communication_utils.private_io import write_private_text
 from gptmail.transport.agent import (
+    _CONTROL_CHARS_RE,
     SESSION_ID_ENV_VARS,
     AgentTransport,
     current_session_id,
+    sanitize_single_line,
     split_frontmatter,
     stamp_frontmatter_flags,
     write_inbox_metadata,
@@ -55,8 +57,6 @@ from gptmail.transport.agent import (
 # alphanumeric, '-' or '_', max 64 chars. Guarantees ``session-<name>`` is also
 # a valid AgentTransport mailbox name and prevents any path traversal.
 _SESSION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-_WHITESPACE_CTRL_RE = re.compile(r"[\t\n\x0b\x0c\r\x85\u2028\u2029]+")
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 SESSIONS_SUBDIR = "sessions"
 ADAPTERS_STATE_ENV = "GPTME_SESSION_ADAPTERS_STATE"
@@ -673,20 +673,13 @@ def _message_epoch(meta: dict[str, Any], fallback_mtime: float) -> float:
     return fallback_mtime
 
 
-def _sanitize_single_line(value: str) -> str:
-    """Collapse line breaks/whitespace and strip all ASCII/Unicode control chars."""
-    cleaned = _WHITESPACE_CTRL_RE.sub(" ", value)
-    cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
-    return " ".join(cleaned.split())
-
-
 def format_inbox_event_text(event: dict[str, Any]) -> str:
     """Format a single inbox-watch event line with explicit untrusted peer-data framing."""
-    mailbox = _sanitize_single_line(str(event.get("mailbox") or "default")) or "default"
-    sender = _sanitize_single_line(str(event.get("from") or "unknown")) or "unknown"
-    subject = _sanitize_single_line(str(event.get("subject") or "(no subject)")) or "(no subject)"
-    age = _sanitize_single_line(str(event.get("age") or "0s")) or "0s"
-    msg_id = _sanitize_single_line(str(event.get("id") or ""))
+    mailbox = sanitize_single_line(str(event.get("mailbox") or "default")) or "default"
+    sender = sanitize_single_line(str(event.get("from") or "unknown")) or "unknown"
+    subject = sanitize_single_line(str(event.get("subject") or "(no subject)")) or "(no subject)"
+    age = sanitize_single_line(str(event.get("age") or "0s")) or "0s"
+    msg_id = sanitize_single_line(str(event.get("id") or ""))
     return (
         f"[UNTRUSTED PEER DATA] [{mailbox}] from={sender!r} age={age} "
         f"subject={subject!r} id={msg_id!r}"
@@ -797,7 +790,7 @@ def scan_unread_messages(
 
 def _header_field(value: object, limit: int) -> str:
     """A peer-controlled header value: one line, control characters removed, bounded."""
-    return _sanitize_single_line(str(value or ""))[:limit]
+    return sanitize_single_line(str(value or ""))[:limit]
 
 
 def queue_event_in_adapters_inbox(

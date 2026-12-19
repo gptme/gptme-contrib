@@ -52,6 +52,21 @@ Deliver = Callable[[Path, str], bool]
 # The correct delimiter is three dashes occupying an entire line.
 _FM_DELIM = re.compile(r"^---[ \t]*$", re.MULTILINE)
 _MAILBOX_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+# Everything ``str.splitlines`` or a terminal may treat as a line break, then the
+# remaining C0/C1 controls (escape sequences, backspace, ...).
+_WHITESPACE_CTRL_RE = re.compile(r"[\t\n\x0b\x0c\r\x1c-\x1e\x85\u2028\u2029]+")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+def sanitize_single_line(value: object) -> str:
+    """Render a peer-controlled header value on one line, without control characters.
+
+    Listings print one row per message and scripts parse those rows, so a header
+    value must never be able to start a row of its own.
+    """
+    cleaned = _WHITESPACE_CTRL_RE.sub(" ", str(value))
+    cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
+    return " ".join(cleaned.split())
 
 
 # Env chain naming the sending agent's current session — same order as
@@ -291,7 +306,8 @@ class AgentTransport:
             "from": sender,
             "to": recipient,
             "timestamp": ts,
-            "subject": subject,
+            # One line: receivers refuse control characters in a subject.
+            "subject": sanitize_single_line(subject),
             "read": False,
             "mailbox": mailbox,
         }
