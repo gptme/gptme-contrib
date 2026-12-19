@@ -244,6 +244,20 @@ class GPTLiveClient(OpenAIRealtimeClient):
             return
         for event in self._translate_outbound(event_type, data):
             await ws.send(json.dumps(event))
+        if event_type == "response.create" and self._reply_active:
+            # A typed message sent mid-reply is answered by the reply already
+            # running: no new reply start will come, so don't make it wait one.
+            self._response_started.set()
+
+    async def _cancel_until_idle(self, deadline: float) -> bool:
+        """Nothing to cancel: GPT-Live has no cancel, the server owns barge-in.
+
+        The base gate keys off ``response.created``/``done``, which never
+        arrive here, so it would neither cancel nor see a reply as active. A
+        typed message goes in as commentary and the voice model folds it into
+        its answer; the reply already speaking is not interrupted.
+        """
+        return False
 
     async def _wait_delegate_idle(self) -> None:
         while not self._delegate_idle.is_set():

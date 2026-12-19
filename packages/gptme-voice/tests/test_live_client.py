@@ -481,3 +481,36 @@ def test_server_refuses_gpt_live_with_gateway_billing(monkeypatch) -> None:
     )
     with pytest.raises(ValueError, match="gpt-live"):
         server.VoiceServer(openai_api_key="k", provider="gpt-live")
+
+
+def test_typed_message_during_a_reply_neither_cancels_nor_stalls() -> None:
+    """send_typed_message mid-reply: no cancel loop, no 2 s wait for a new reply."""
+
+    async def _run() -> None:
+        with pytest.MonkeyPatch.context() as mp:
+            client, ws = await _connected(mp)
+            ws.push({"type": "session.started", "session": {}})
+            await client.wait_until_ready()
+            ws.push(_said("Working on it"))
+            ws.push(_audio(0.2, loud=True))
+            await _settle()
+            assert client._reply_active
+
+            delivered: list[bool] = []
+            interrupted = await asyncio.wait_for(
+                client.send_typed_message(
+                    "also check the logs", on_delivered=lambda: delivered.append(True)
+                ),
+                timeout=0.5,  # well under _TYPED_CANCEL_WAIT_SECONDS
+            )
+            assert interrupted is False
+            assert delivered == [True]
+            assert ws.sent[-1] == {
+                "type": "session.commentary.append",
+                "content": "also check the logs",
+                "delegation_id": None,
+            }
+            assert "response.cancel" not in ws.types()
+            await client.disconnect()
+
+    asyncio.run(_run())
