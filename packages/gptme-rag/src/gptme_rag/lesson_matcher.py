@@ -41,7 +41,8 @@ import tempfile
 import time
 from functools import lru_cache
 from pathlib import Path
-from collections.abc import Collection, Sequence
+from collections import Counter
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 
@@ -1520,29 +1521,35 @@ def _build_bm25_index(lessons: list[dict[str, Any]]) -> dict[str, Any]:
     return {"corpus": corpus, "df": df, "N": N, "avg_dl": avg_dl}
 
 
-def _bm25_score(query_terms: list[str], doc_terms: list[str], index: dict[str, Any]) -> float:
-    """Compute BM25 score for *query_terms* against a document."""
+def _bm25_score(
+    query_terms: Sequence[str] | Mapping[str, int], doc_terms: list[str], index: dict[str, Any]
+) -> float:
+    """Compute BM25 score for *query_terms* against a document.
+
+    *query_terms* may be a token list or a precomputed Counter of it.  Each
+    term's contribution is weighted by its query frequency, which equals the
+    per-occurrence sum but iterates only the (small) document vocabulary, so
+    cost no longer scales with prompt length.
+    """
     k1, b = BM25_K1, BM25_B
     N, avg_dl = index["N"], index["avg_dl"]
     dl = len(doc_terms)
     if not dl or not query_terms:
         return 0.0
-
-    tf: dict[str, int] = {}
-    for term in doc_terms:
-        tf[term] = tf.get(term, 0) + 1
+    query_counts = query_terms if isinstance(query_terms, Mapping) else Counter(query_terms)
 
     df = index["df"]
-    score = 0.0
-    for term in query_terms:
-        if term not in tf:
+    norm = k1 * (1 - b + b * dl / max(avg_dl, 1))
+    parts: list[float] = []
+    for term, tf_td in Counter(doc_terms).items():
+        qtf = query_counts.get(term)
+        if not qtf:
             continue
-        tf_td = tf[term]
         df_t = df.get(term, 0)
         idf = math.log((N - df_t + 0.5) / (df_t + 0.5) + 1)
-        tf_norm = (tf_td * (k1 + 1)) / (tf_td + k1 * (1 - b + b * dl / max(avg_dl, 1)))
-        score += idf * tf_norm
-    return score
+        parts.append(qtf * (idf * ((tf_td * (k1 + 1)) / (tf_td + norm))))
+    # fsum is order-independent, so lessons with the same terms in another order tie exactly.
+    return math.fsum(parts)
 
 
 def _bm25_min_z(n_nonzero: int, ceiling: float = BM25_MIN_Z) -> float:
@@ -1667,8 +1674,9 @@ def score_lessons(
     bm_n_nonzero = 0
     if use_bm25 and query_terms:
         bm_index = _build_bm25_index(lessons)
+        query_counts = Counter(query_terms)  # dedupe once per query, not per lesson
         bm_scores = [
-            _bm25_score(query_terms, doc_terms, bm_index) for doc_terms in bm_index["corpus"]
+            _bm25_score(query_counts, doc_terms, bm_index) for doc_terms in bm_index["corpus"]
         ]
         bm_zs = _bm25_zscores(bm_scores)
         bm_n_nonzero = sum(1 for s in bm_scores if s > 0)
