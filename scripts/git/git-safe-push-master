@@ -659,6 +659,16 @@ if [ "$LOCAL_MERGE_COUNT" -eq 0 ] && git merge-base --is-ancestor "$REMOTE_SHA" 
     if [ "$push_rc" -eq 0 ]; then
         rm -f "$PUSH_OUTPUT" "$PUSH_TRACE"
         echo "✓ Fast-forward pushed $LOCAL_COMMIT_COUNT commit(s) to $REMOTE/$TRUNK"
+        # commit.lock was free during the push: say what changed meanwhile.
+        NOW_SHA=$(git rev-parse HEAD 2>/dev/null) || NOW_SHA=""
+        if [ -n "$NOW_SHA" ] && [ "$NOW_SHA" != "$LOCAL_SHA" ]; then
+            if git merge-base --is-ancestor "$LOCAL_SHA" "$NOW_SHA" 2>/dev/null; then
+                NEWER=$(git rev-list --count --no-merges "$LOCAL_SHA".."$NOW_SHA" 2>/dev/null || echo "?")
+                echo "note: $NEWER newer local commit(s) landed during the push and are not published; the next run publishes them"
+            else
+                echo "warning: local $TRUNK no longer contains the published commit ${LOCAL_SHA:0:12}; it was rewritten during the push" >&2
+            fi
+        fi
         exit 0
     fi
     if [ "$push_rc" -eq 3 ]; then

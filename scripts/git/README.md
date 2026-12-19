@@ -78,7 +78,9 @@ ref update.
 
 Publishers serialize on `.git/push.lock`. The commit flock is held only while the
 helper reads or moves local trunk, so commits can land during the fetch and during
-a fast-forward push; they are published by the next run. A divergent publish moves
+a fast-forward push; they are published by the next run. After a fast-forward push
+the helper says how many newer local commits are still unpublished, and warns if
+local trunk no longer contains the commit it published. A divergent publish moves
 local trunk and keeps the commit flock until that is done.
 
 After a replay or squash, the helper separately attempts to materialize upstream changes
