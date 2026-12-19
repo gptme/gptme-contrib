@@ -105,6 +105,42 @@ def test_torn_line_without_a_recoverable_record_still_raises(tmp_path: Path) -> 
         parse_trajectory(_write(tmp_path / "s.jsonl", b"\xff\xfe caf\xc3"))
 
 
+def test_header_torn_before_an_appended_record_stays_strict(tmp_path: Path) -> None:
+    # The header is torn mid-write and the next writer appends a record onto the
+    # same line. The record is salvageable, but the torn prefix still identifies
+    # a lost header, so the file must not be reclassified as another harness.
+    codex_torn = b'{"type":"session_meta","payload":{"id":"s","cwd":"/caf\xc3'
+    with pytest.raises(UnicodeDecodeError):
+        parse_trajectory(_write(tmp_path / "codex.jsonl", codex_torn + _row(CLAUDE)))
+
+    pi_torn = b'{"type":"session","version":3,"id":"s","cwd":"/caf\xc3'
+    pi_entry = {
+        "type": "message",
+        "id": "e1",
+        "message": {"role": "user", "content": "hi"},
+    }
+    with pytest.raises(UnicodeDecodeError):
+        parse_trajectory(_write(tmp_path / "pi.jsonl", pi_torn + _row(pi_entry)))
+
+
+def test_torn_line_with_braces_but_no_complete_record_still_raises(
+    tmp_path: Path,
+) -> None:
+    # Exercise the salvage scan itself, not the trivial no-brace case: the
+    # suffix has trailing data, so no candidate parses and the line is skipped.
+    with pytest.raises(UnicodeDecodeError):
+        parse_trajectory(_write(tmp_path / "s.jsonl", TORN + b'{"x":1}}'))
+
+
+def test_nested_object_in_a_torn_fragment_is_not_salvaged(tmp_path: Path) -> None:
+    # A record cut before its final ``}`` with an invalid byte can leave a
+    # nested object that parses on its own. It is inside the fragment, not a
+    # record appended after it, so emitting it would fabricate a record.
+    torn = b'{"role":"assistant","content":"caf\xc3","meta":{"x":1}'
+    path = _write(tmp_path / "s.jsonl", _row(GPTME), torn + b"\n")
+    assert parse_trajectory(path) == [GPTME]
+
+
 def test_file_without_a_readable_record_still_raises(tmp_path: Path) -> None:
     with pytest.raises(UnicodeDecodeError):
         parse_trajectory(_write(tmp_path / "s.jsonl", TORN))

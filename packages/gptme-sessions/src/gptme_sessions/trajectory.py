@@ -96,7 +96,9 @@ def _codex_output_metadata(
     return ("\n".join(nested_parts) if nested_parts else output, exit_code)
 
 
-def _salvage_record_from_torn_line(raw_line: bytes, error: UnicodeDecodeError) -> dict | None:
+def _salvage_record_from_torn_line(
+    raw_line: bytes, error: UnicodeDecodeError
+) -> tuple[dict, int] | None:
     """Recover a complete record appended onto a torn, undecodable line.
 
     A writer killed mid-append can leave a partial multi-byte sequence with no
@@ -105,24 +107,34 @@ def _salvage_record_from_torn_line(raw_line: bytes, error: UnicodeDecodeError) -
     record is intact.
 
     The torn fragment precedes the first invalid byte, so the appended record
-    starts at the first ``{`` at or after that byte. Try candidates forward from
-    there: the real record start parses as one complete JSON object, while a
-    candidate inside the fragment cannot decode (the invalid bytes are still in
-    the suffix). This is independent of how many braces the appended record
-    itself contains.
+    starts at a ``{`` at or after that byte. Only candidates that directly
+    follow the truncated sequence qualify: every byte between the first invalid
+    byte and the record start is a UTF-8 continuation byte (the lead byte and
+    any continuation bytes already written). Any other byte means the candidate
+    is a nested object *inside* the fragment, not a separate record, so it must
+    not be returned as a fabricated record.
+
+    Returns the record and its start offset, or ``None``.
     """
+    # ``error.end`` is past the truncated sequence itself; only the bytes after
+    # it must be continuation bytes.
+    start = error.end
     pos = raw_line.find(b"{", error.start)
     while pos >= 0:
-        try:
-            record = json.loads(
-                raw_line[pos:].decode("utf-8"),
-                parse_constant=reject_nonfinite_json,
-                parse_float=parse_finite_json_float,
-            )
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-            record = None
-        if isinstance(record, dict):
-            return record
+        # Only a real appended record follows the torn bytes directly; see the
+        # docstring. This keeps a nested ``{"x": 1}`` in a torn record from
+        # being emitted as a record of its own.
+        if pos >= start and all(0x80 <= byte <= 0xBF for byte in raw_line[start:pos]):
+            try:
+                record = json.loads(
+                    raw_line[pos:].decode("utf-8"),
+                    parse_constant=reject_nonfinite_json,
+                    parse_float=parse_finite_json_float,
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+                record = None
+            if isinstance(record, dict):
+                return record, pos
         pos = raw_line.find(b"{", pos + 1)
     return None
 
@@ -155,6 +167,29 @@ def _lenient_json_object(raw_line: bytes) -> dict | None:
 def _is_format_header(record: dict) -> bool:
     """Return whether *record* is a harness-identifying header line."""
     return is_pi_session_header(record) or record.get("type") in _FORMAT_HEADER_TYPES
+
+
+# A torn fragment is an incomplete record, so it cannot always be parsed to
+# identify a format header. Match the leading ``"type"`` instead. Pi's header is
+# ``"type": "session"``; the other harnesses use the types in
+# ``_FORMAT_HEADER_TYPES``.
+_HEADER_PREFIX_RE = re.compile(
+    rb'^\s*\{\s*"type"\s*:\s*"(?:session_meta|session\.start|available_commands|session)"'
+)
+
+
+def _torn_prefix_is_format_header(raw_line: bytes, end: int) -> bool:
+    """Return whether the torn bytes before *end* name a harness header.
+
+    A complete header that lost only its newline parses normally; a truncated
+    one is matched by its leading ``"type"``. Either way, a file whose header
+    was the undecodable line must not be reclassified as another harness.
+    """
+    prefix = raw_line[:end]
+    header = _lenient_json_object(prefix)
+    if header is not None:
+        return _is_format_header(header)
+    return bool(_HEADER_PREFIX_RE.match(prefix))
 
 
 def parse_trajectory(jsonl_path: Path) -> list[dict]:
@@ -191,16 +226,18 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
                 # A torn fragment with no trailing newline makes the next
                 # writer's record share this physical line. Recover that
                 # record instead of discarding it with the torn bytes.
-                record = _salvage_record_from_torn_line(raw_line, exc)
-                if record is None:
-                    # The torn bytes may be a format header. Dropping it would
-                    # silently reclassify the file as another harness, so
-                    # recognize it from the replacement-decoded line and stay
-                    # strict, as for any undecodable header before this change.
-                    header = _lenient_json_object(raw_line)
-                    if header is not None and _is_format_header(header):
-                        undecodable_header = True
+                salvaged = _salvage_record_from_torn_line(raw_line, exc)
+                # The torn bytes may be a format header, whether or not a
+                # record follows them on the same line. Dropping it would
+                # silently reclassify the file as another harness, so recognize
+                # it and stay strict, as for any undecodable header before this
+                # change.
+                prefix_end = salvaged[1] if salvaged is not None else len(raw_line)
+                if _torn_prefix_is_format_header(raw_line, prefix_end):
+                    undecodable_header = True
+                if salvaged is None:
                     continue
+                record, _ = salvaged
                 salvaged_lines += 1
             if record is None:
                 if not line:
