@@ -11,7 +11,7 @@ from datetime import datetime
 from functools import lru_cache
 from logging import Filter
 from pathlib import Path
-from threading import Lock, RLock, local
+from threading import RLock, local
 from typing import Any, cast
 
 import chromadb
@@ -31,6 +31,11 @@ from ..embeddings import (
 from .document import Document
 from .document_processor import DocumentProcessor
 from .gc import _WRITER_LOCK_NAME, index_writer_lock
+from .search_cache import (
+    invalidate as invalidate_search_cache,
+    put_if_current as put_search_cache_if_current,
+    snapshot as search_cache_generation,
+)
 
 
 def _glob_match_path(path: str, pattern: str) -> bool:
@@ -44,11 +49,6 @@ _PAGE_SIZE = 1000
 # Chroma's nonpersistent clients share the process-wide ephemeral system.
 # Their replacement operations need one lock even across Indexer instances.
 _EPHEMERAL_WRITER_LOCK = RLock()
-
-# Serialises a cache invalidation against the generation check + ``cache.put`` that
-# ends a search, so an in-flight search cannot store pre-write hits after a write
-# cleared the cache. Held only for those short sections, never across a query.
-_SEARCH_CACHE_LOCK = Lock()
 
 # HuggingFace namespaces used for sentence-transformer / embedding models.
 # Model names in these namespaces contain a slash but are NOT OpenRouter model names.
@@ -345,7 +345,7 @@ class Indexer:
         ModernBERTEmbedding | GenericSentenceTransformerEmbedding | OpenRouterEmbedding | None
     )
     cache: SmartRAGCache
-    # Bumped by every invalidation; class-level default keeps ``object.__new__`` instances valid.
+    # Bumped by search_cache.invalidate; class default keeps ``object.__new__`` instances valid.
     _search_cache_generation: int = 0
 
     def __init__(
@@ -988,18 +988,7 @@ class Indexer:
             return None
 
     def _invalidate_search_cache(self) -> None:
-        """Drop cached search hits after any write to the collection.
-
-        ``search`` caches hit lists for minutes and its key carries no index
-        version, so a write that skips this serves the pre-write results to
-        the same Indexer until the TTL expires (gptme/gptme-contrib#3412).
-        Called from ``finally`` blocks: a partly applied write is still a write.
-        The generation bump stops a search that queried before this write from
-        caching its stale hits after the clear.
-        """
-        with _SEARCH_CACHE_LOCK:
-            self._search_cache_generation += 1
-            self.cache.clear()
+        invalidate_search_cache(self)
 
     def reset_collection(self) -> None:
         """Reset the collection to a clean state."""
@@ -1650,7 +1639,7 @@ class Indexer:
         """
         # Read before the query: a write that lands while we query bumps it, and
         # the put below then drops our (possibly pre-write) hits.
-        cache_generation = self._search_cache_generation
+        cache_generation = search_cache_generation(self)
 
         # Check cache first (skip if explain=True since explanations aren't cached)
         if not explain:
@@ -1826,12 +1815,10 @@ class Indexer:
             embedding_time_ms=0.0,  # TODO: Track embedding time
             result_count=len(documents),
         )
-        with _SEARCH_CACHE_LOCK:
-            if self._search_cache_generation == cache_generation:
-                self.cache.put(cache_key, cache_entry)
-                logger.debug(f"Cached {len(documents)} results for query: {query}")
-            else:
-                logger.debug(f"Index changed during search, not caching: {query}")
+        if put_search_cache_if_current(self, cache_key, cache_entry, cache_generation):
+            logger.debug(f"Cached {len(documents)} results for query: {query}")
+        else:
+            logger.debug(f"Index changed during search, not caching: {query}")
 
         return list(documents), list(distances), None
 
