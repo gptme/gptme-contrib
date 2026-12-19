@@ -992,7 +992,6 @@ def watch(
         console.print("Starting file watcher...")
 
         try:
-            # TODO: FileWatcher should use same gitignore patterns as indexer
             file_watcher = FileWatcher(indexer, [str(directory)], pattern, ignore_patterns)
             with file_watcher:
                 console.print("Watching for changes. Press Ctrl+C to stop.")

@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from watchdog.events import FileMovedEvent
+from watchdog.events import FileDeletedEvent, FileMovedEvent
 
 from gptme_rag.indexing.watcher import FileWatcher
 from gptme_rag.indexing.watcher import IndexEventHandler
@@ -519,3 +519,109 @@ def test_watcher_move_drops_dest_chunks_when_content_unreadable(tmp_path, monkey
     IndexEventHandler(indexer)._process_move(event)
 
     assert {"source": str(dest.resolve())} in indexer.deleted
+
+
+def test_watcher_does_not_process_gitignored_file_in_git_repo(tmp_path):
+    """Gitignored files in a git repo must be skipped by IndexEventHandler."""
+    import subprocess
+    from gptme_rag.indexing.watcher import IndexEventHandler
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    (root / ".gitignore").write_text("secret.md\nbuild/\n")
+    secret = root / "secret.md"
+    secret.write_text("secret-token\n")
+    build_file = root / "build" / "out.md"
+    build_file.parent.mkdir()
+    build_file.write_text("generated\n")
+    ok = root / "ok.md"
+    ok.write_text("ok\n")
+
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.*")
+    assert handler._should_process(str(secret)) is False
+    assert handler._should_process(str(build_file)) is False
+    assert handler._should_process(str(ok)) is True
+    assert handler._should_skip_file(secret, set()) is True
+    assert handler._should_skip_file(ok, set()) is False
+
+
+def test_watcher_processes_tracked_file_even_if_matching_gitignore(tmp_path):
+    """Tracked files are included by git ls-files --cached, so watcher should process them."""
+    import subprocess
+    from gptme_rag.indexing.watcher import IndexEventHandler
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    tracked = root / "tracked.md"
+    tracked.write_text("tracked content\n")
+    subprocess.run(["git", "add", "tracked.md"], cwd=root, check=True)
+    (root / ".gitignore").write_text("tracked.md\n")
+
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.*")
+    assert handler._should_process(str(tracked)) is True
+
+
+def test_watcher_does_not_process_gitignored_file_in_non_git_dir(tmp_path):
+    """Non-git directories fall back to .gitignore rules just like index_directory."""
+    from gptme_rag.indexing.watcher import IndexEventHandler
+
+    root = tmp_path / "plain"
+    root.mkdir()
+    (root / ".gitignore").write_text("secret.md\nignored_dir/\n")
+    secret = root / "secret.md"
+    secret.write_text("secret\n")
+    nested = root / "ignored_dir" / "note.md"
+    nested.parent.mkdir()
+    nested.write_text("nested\n")
+    ok = root / "ok.md"
+    ok.write_text("ok\n")
+
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.*")
+    assert handler._should_process(str(secret)) is False
+    assert handler._should_process(str(nested)) is False
+    assert handler._should_process(str(ok)) is True
+
+
+def _git_repo_ignoring(tmp_path, ignored_name):
+    import subprocess
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (root / ".gitignore").write_text(f"{ignored_name}\n")
+    return root
+
+
+def test_watcher_move_removes_source_chunks_when_source_became_gitignored(tmp_path):
+    """Renaming a file that was indexed before it was gitignored still drops its chunks.
+
+    Reproduces the review finding on #3462: ``notes.md`` indexed, then added to
+    ``.gitignore``, then renamed to ``public.md``. The source cleanup must not
+    consult gitignore, or the old source's chunks outlive the rename.
+    """
+    root = _git_repo_ignoring(tmp_path, "notes.md")
+    src = root / "notes.md"
+    dest = root / "public.md"
+    src.write_text("hello")
+    dest.write_text("hello")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer, pattern="**/*.md")._process_move(event)
+
+    assert {"source": str(src.resolve())} in indexer.deleted
+
+
+def test_watcher_delete_queues_cleanup_when_file_became_gitignored(tmp_path):
+    """Deleting a file indexed before it was gitignored still queues chunk removal."""
+    root = _git_repo_ignoring(tmp_path, "notes.md")
+    gone = root / "notes.md"
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md")
+    queued = []
+    handler._queue_deletion = queued.append  # type: ignore[method-assign]
+
+    handler.on_deleted(FileDeletedEvent(str(gone)))
+
+    assert queued == [gone]
