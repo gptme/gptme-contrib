@@ -1,5 +1,8 @@
 """Regression tests for PASS suffix and plural secret assignment names (#3422)."""
 
+import json
+import time
+
 import pytest
 from redact import _SECRET_ENV_RE, redact
 
@@ -168,3 +171,46 @@ def test_flow_list_comment_only_not_treated_as_secret():
     text = 'API_KEYS = [\n  # production_placeholder_comment\n  "abc",\n]'
     result = redact(text, literals=[])
     assert not result.blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "db_passwords:\n  - correct horse battery staple\n",
+        "db_passwords:\n  - hunter2's-long-pass\n",
+        "db_passwords:\n  - firstsecret\n  - correct horse battery staple  # prod\n",
+        json.dumps({"o": json.dumps({"api_keys": [SECRET, "secondsecret"]})}),
+        json.dumps({"o": json.dumps({"api_keys": [SECRET]}, indent=2)}),
+        json.dumps({"p": json.dumps({"o": json.dumps({"api_keys": [SECRET]})})}),
+        json.dumps({"o": json.dumps({"api_keys": [SECRET]})})[:-8],
+        f"api_keys: [ab]{SECRET}",
+    ],
+)
+def test_spaced_yaml_and_escaped_json_lists_blocked(text):
+    result = redact(text, literals=[])
+    assert result.blocked
+    for secret in (SECRET[:10], "secondsecret", "battery staple", "long-pass"):
+        assert secret not in result.redacted
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"env_secrets": ["OPENAI_API_KEY", "GITHUB_TOKEN"]',
+        "api_keys: [OPENAI_API_KEY, GITHUB_TOKEN]\n",
+        '{"env_secrets": ["OPENAI_API_KEY"], "a": 1}',
+        json.dumps({"o": json.dumps({"env_secrets": ["OPENAI_API_KEY"]})}),
+    ],
+)
+def test_one_line_variable_name_lists_not_blocked(text):
+    result = redact(text, literals=[])
+    assert not result.blocked
+    assert result.redacted == text
+
+
+def test_comment_divider_in_flow_list_does_not_backtrack():
+    # Exponential before: each extra "#" doubled the running time.
+    text = "API_KEYS = [\n" + "#" * 5000 + "\n{}]"
+    start = time.monotonic()
+    redact(text, literals=[])
+    assert time.monotonic() - start < 5

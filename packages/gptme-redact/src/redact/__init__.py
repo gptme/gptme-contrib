@@ -129,8 +129,12 @@ _CUT_ITEM = (
 )
 _UNQUOTED_FLOW_ITEM = r"[^\s'\"#,\]\[\{\}]+"
 _FLOW_ITEM = rf"(?:{_QUOTED_ITEM}|{_UNQUOTED_FLOW_ITEM})"
-_FLOW_WS = r"(?:\s|#[^\r\n]*)*"
-_UNQUOTED_YAML_ITEM = r"[^\s'\"#\[\{][^\s'\"]*(?<!:)"
+# Possessive: nothing after it starts with whitespace or "#", and backtracking
+# would split a run of "#" into comments in exponentially many ways.
+_FLOW_WS = r"(?:\s|#[^\r\n]*+)*+"
+# A YAML plain scalar: may hold spaces and quotes, but no ``: `` (a mapping) and
+# no whitespace-preceded ``#`` (a comment).
+_UNQUOTED_YAML_ITEM = r"[^\s'\"#\[\{](?:[ \t]*(?:[^\s:#]|:(?!\s|\Z)|(?<![ \t])#))*"
 # A YAML sequence item: one scalar on its line (with optional trailing comment),
 # not a ``name: value`` mapping.
 _YAML_ITEM = (
@@ -156,10 +160,62 @@ def _is_secret_list(m: re.Match[str]) -> bool:
             rf"(?m)^[ \t]*-[ \t]+({_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_YAML_ITEM})",
             val,
         )
+    return _has_secret_item(raw_items)
+
+
+def _has_secret_item(raw_items: list[str]) -> bool:
     items = (item.strip().strip("'\"") for item in raw_items)
     return any(
         len(item) >= _MIN_SECRET_LEN and not _SECRET_NAME_VALUE_RE.match(item)
         for item in items
+    )
+
+
+_CLOSED_FLOW_LIST_RE = re.compile(
+    rf"\[{_FLOW_WS}(?:{_FLOW_ITEM}(?:{_FLOW_WS},{_FLOW_WS}{_FLOW_ITEM})*+)?"
+    rf"(?:{_FLOW_WS},)?{_FLOW_WS}\](?=[ \t]*(?:[,;)}}#\r\n]|\\[nr]|\Z))"
+)
+_PLURAL_SECRET_NAME_RE = re.compile(_PLURAL_SECRET_NAME, re.IGNORECASE)
+
+
+def _is_not_name_list(m: re.Match[str]) -> bool:
+    """False if a scalar match is the start of a plural name's harmless list."""
+    if m.group("quote") or not m.group("value").startswith("["):
+        return True
+    if not _PLURAL_SECRET_NAME_RE.match(m.string, m.start()):
+        return True
+    closed = _CLOSED_FLOW_LIST_RE.match(m.string, m.start("value"))
+    return closed is None or _has_secret_item(
+        re.findall(rf"#[^\r\n]*|({_QUOTED_ITEM}|{_UNQUOTED_FLOW_ITEM})", closed[0])
+    )
+
+
+def _escaped_json_list(level: int) -> Pattern:
+    """A list under a plural secret name inside a JSON string (see below)."""
+    bs = 2**level - 1
+    quote = rf"\\{{{bs}}}\""
+    body = (
+        r"(?:[^\\\"\r\n]|\\++(?![\\\"])"
+        rf"|(?!(?:\\{{{2 * (bs + 1)}}})*{quote})\\++\""
+        rf"|(?:\\{{{2 * (bs + 1)}}})+(?={quote}))*+"
+    )
+    item = rf"(?:{quote}{body}(?:{quote}|(?=\"|[\r\n]|\Z))|[A-Za-z0-9_.+-]+)"
+    ws = r"(?:\s|\\++[nrt])*+"
+
+    def accept(m: re.Match[str]) -> bool:
+        return _has_secret_item(re.findall(rf"{quote}({body})(?:{quote})?", m["value"]))
+
+    return Pattern(
+        re.compile(
+            _PLURAL_SECRET_NAME
+            + rf"{quote}[ \t]*:{ws}"
+            + rf"(?P<value>\[{ws}{item}(?:{ws},{ws}{item})*+(?:{ws},)?(?:{ws}\])?)",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "secret_assignment",
+        value_only=True,
+        accept=accept,
     )
 
 
@@ -204,7 +260,9 @@ def _escaped_json_assignment(level: int) -> Pattern:
 
 # One and two levels of nesting: tool output in a transcript, and that
 # transcript quoted again in another JSON document.
-_ESCAPED_JSON_ASSIGNMENT_PATTERNS = [_escaped_json_assignment(n) for n in (1, 2)]
+_ESCAPED_JSON_ASSIGNMENT_PATTERNS = [
+    make(n) for make in (_escaped_json_assignment, _escaped_json_list) for n in (1, 2)
+]
 
 # --- Layer 2 deny-list -------------------------------------------------------
 # Ordering matters: specific high-severity patterns run before generic
@@ -766,6 +824,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        accept=_is_not_name_list,
     ),
     # A list under a plural secret name: an inline or multi-line array of quoted
     # or unquoted scalars (possibly truncated), or a YAML sequence. The whole
