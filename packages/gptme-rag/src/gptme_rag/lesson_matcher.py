@@ -73,6 +73,10 @@ BM25_STANDOUT_FRACTION: float = 0.8
 #: Maximum wall-clock time for one user-supplied ``match.patterns`` search.
 PATTERN_TIMEOUT_SECONDS: float = 0.01
 
+#: Opening and closing frontmatter fences, each anchored to its own line so a
+#: ``---`` inside a YAML scalar does not end the block.
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.DOTALL)
+
 # ---------------------------------------------------------------------------
 # Internal helpers for frontmatter parsing
 # ---------------------------------------------------------------------------
@@ -478,15 +482,16 @@ def extract_frontmatter(content: str) -> tuple[dict[str, Any], str]:
     Returns ``(frontmatter_dict, body_string)``.
     """
     content = content.removeprefix("\ufeff")  # UTF-8 BOM from Windows editors
-    if not content.startswith("---"):
+    # Newline-anchored fence, like ``task_retrieval._FRONTMATTER_RE``. Splitting
+    # on any ``---`` ended the block at the first occurrence inside a quoted
+    # YAML scalar, and the truncated block then lost every later field
+    # (gptme/gptme-contrib#3416).
+    m = _FRONTMATTER_RE.match(content)
+    if not m:
         return {}, content
 
-    parts = content.split("---", 2)
-    if len(parts) < 3:
-        return {}, content
-
-    fm_str = parts[1]
-    body = parts[2].strip()
+    fm_str = m.group(1)
+    body = content[m.end() :].strip()
 
     try:
         import yaml
