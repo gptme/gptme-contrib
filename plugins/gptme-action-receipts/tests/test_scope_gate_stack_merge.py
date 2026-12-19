@@ -106,6 +106,26 @@ def test_wrapped_stack_merge_arguments_cannot_vouch(repos, cmd, args):
         _, evil = repos
         assert check_scope_decision("shell", text, evil, evil).violation, text
     assert check_scope_decision("shell", f"ssh h '{cmd} {args}'", ok, ok).violation
+    # The sudo spelling keeps the directory, so the ok checkout must be allowed:
+    # otherwise the deny above could come from the repo argument being ignored.
+    assert (
+        check_scope_decision("shell", f"sudo -u bob {cmd} {args}", ok, ok).violation
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "cmd", ["gh -R evil/x stack merge 7", "gh --repo=evil/x stack merge 7"]
+)
+def test_global_repo_flag_names_the_stack_target(repos, cmd):
+    """``-R`` before the subcommand is gh's own flag and does name the target."""
+    ok, _ = repos
+    denied = check_scope_decision("shell", cmd, ok, ok).violation
+    assert denied and "evil/x" in denied
+    assert (
+        check_scope_decision("shell", "gh -R a/b stack merge 7", ok, ok).violation
+        is None
+    )
 
 
 def test_gh_tool_stack_merge_is_scope_checked(repos):
@@ -121,6 +141,8 @@ def test_gh_tool_stack_merge_is_scope_checked(repos):
         "gh extension list",
         "gh ext exec stack view",
         "gh-stack view",
+        "gh pr list --search stack merge 7",
+        "gh extension list --search stack merge 7",
         "rg 'gh-stack merge' plugins/",
         'gh issue list --search "stack merge"',
         'gh pr comment 7 --body "run gh stack merge 7"',

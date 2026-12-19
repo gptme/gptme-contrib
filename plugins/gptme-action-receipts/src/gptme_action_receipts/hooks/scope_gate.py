@@ -287,7 +287,6 @@ def _parse_repo_from_url(url: str) -> str | None:
 # ``*`` matches, so block mode denies rather than guessing.
 
 _WRAPPERS = {"command", "builtin", "exec", "nohup", "time", "env"}
-# Found behind unknown prefixes. ``gh-stack`` is rewritten to ``gh stack`` below.
 _RUN_THROUGH = {"git", "gh", "gh-stack", "bash", "sh", "zsh"}
 _WALKED = _RUN_THROUGH | {"cd", "pushd", "popd", "export", "eval"}
 # Control flow and grouping: whether a ``cd`` inside them ran, and where a
@@ -1195,7 +1194,7 @@ def _gh_action(
 ) -> tuple[str, str | None] | None:
     if len(words) > 1 and words[1] == "api":
         return _gh_api_action(words[2:], cwd, env)
-    flag_repo, positionals, flags, i = None, [], [], 1
+    flag_repo, global_repo, positionals, flags, i = None, None, [], [], 1
     while i < len(words):
         word = words[i]
         opt, eq, value = word.partition("=")
@@ -1203,8 +1202,10 @@ def _gh_action(
             if not eq and i + 1 < len(words):
                 value, i = words[i + 1], i + 1
             flag_repo = value
+            global_repo = value if not positionals else global_repo
         elif word.startswith("-R") and len(word) > 2:
             flag_repo = word[2:]
+            global_repo = word[2:] if not positionals else global_repo
         elif re.match(r"-[A-Za-z]{2,}", word):
             group_repo, take_next = _short_group_repo(word)
             if take_next and i + 1 < len(words):
@@ -1230,10 +1231,10 @@ def _gh_action(
         return None
     selector = positionals[2] if len(positionals) > 2 else ""
     if positionals[0] == "stack":
-        # It has no ``--repo`` and takes only a number: an argument that looks
-        # like a repo must not vouch for another checkout, and an expansion
-        # cannot retarget it (an unknown ``-R`` is rejected by the extension).
-        flag_repo, selector = None, ""
+        # No ``--repo``, only a number: an argument after the subcommand must
+        # not vouch, and an expansion cannot retarget it. A ``-R`` before it is
+        # gh's global flag and does name the target.
+        flag_repo, selector = global_repo, ""
     else:
         # The shell fills these in before gh runs, so the text names no repo
         # (a PR URL held in a variable, passed as "$U"). Any argument does: an
@@ -1588,7 +1589,7 @@ def _segment_and_words(
 # Each entry: (pattern_re, scope_key, extractor_fn)
 _SCOPE_CHECKS: list[tuple[str, str, Any]] = [
     (
-        r"gh(?:-stack|\s+(?:\S+\s+)*?(?:pr|stack))\s+merge\b",
+        r"gh(?:-stack|\s+(?:-\S+\s+(?:\S+\s+)?)*(?:(?:\S+\s+)*?pr|(?:ext|extension|extensions)\s+exec\s+stack|stack))\s+merge\b",
         "merge_repos",
         _extract_gh_repo,
     ),
