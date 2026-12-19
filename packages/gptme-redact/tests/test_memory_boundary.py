@@ -331,6 +331,24 @@ def test_credential_metadata_never_enters_reports(
     assert secret not in json.dumps(preview_migration(tmp_path).to_dict())
 
 
+@pytest.mark.parametrize("field", ["name", "supersedes", "type"])
+@pytest.mark.parametrize(
+    "secret",
+    ["sk-\u200b" + "Z" * 16, "tok\u200ben=hunter2", "sk-\ufeff" + "Q" * 20],
+)
+def test_invisible_characters_do_not_hide_credential_metadata(
+    tmp_path: Path, field: str, secret: str
+):
+    path = tmp_path / "project" / "goal.md"
+    path.parent.mkdir()
+    path.write_text(f"---\nname: goal\nstatus: living\n{field}: {secret}\n---\n")
+    verdict = classify_file(path, root=tmp_path)
+    assert secret not in json.dumps(verdict.to_dict(), ensure_ascii=True)
+    assert secret not in json.dumps(verdict.to_dict(), ensure_ascii=False)
+    assert secret not in json.dumps(audit_workspace(tmp_path).to_dict())
+    assert secret not in json.dumps(preview_migration(tmp_path).to_dict())
+
+
 def test_redacted_names_do_not_create_false_collisions(tmp_path: Path):
     for layer, key in (
         ("project", "sk-proj-" + "A" * 50),
@@ -433,3 +451,138 @@ def test_secret_collision_metadata_is_safe_in_cli_and_json(
 def test_empty_existing_directory_is_a_valid_root(tmp_path: Path):
     assert audit_workspace(tmp_path).verdicts == []
     assert preview_migration(tmp_path).safe_to_proceed is True
+
+
+_CREDENTIAL_NOTE = "GITHUB_TOKEN=abcdefghijklmnop\n"
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-16", "utf-32-le"])
+def test_credential_is_refused_in_any_encoding(tmp_path: Path, encoding: str):
+    """A re-encoded credential note must not migrate (gptme/gptme-contrib#3425)."""
+    note = tmp_path / "workspace" / "project-memory" / "note.md"
+    note.parent.mkdir(parents=True)
+    note.write_bytes(_CREDENTIAL_NOTE.encode(encoding))
+
+    [verdict] = audit_workspace(tmp_path).verdicts
+    assert verdict.classification == "ambiguous_leakage"
+    assert verdict.migration_preview["action"] == "refuse"
+    assert verdict.migration_preview["target_layer"] is None
+    assert preview_migration(tmp_path).safe_to_proceed is False
+
+
+@pytest.mark.parametrize(
+    "invisible",
+    ["\ufeff", "\u200b", "\u2060", "\u00ad", "\u200f"],
+    ids=["bom", "zero-width-space", "word-joiner", "soft-hyphen", "rlm"],
+)
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{}passphrase: hunter2\n",
+        "# Notes\n{}passphrase: hunter2\n",
+        "pass{}phrase: x\n",
+    ],
+    ids=["first-line", "later-line", "inside-name"],
+)
+def test_invisible_character_does_not_hide_a_credential(
+    tmp_path: Path, template: str, invisible: str
+):
+    """Only the line-anchored check knows ``passphrase``."""
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_text(template.format(invisible), encoding="utf-8")
+    assert classify_file(note, root=tmp_path).migration_preview["action"] == "refuse"
+
+
+@pytest.mark.parametrize(
+    "separator", ["\r\n", "\r", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"], ids=ascii
+)
+def test_any_line_separator_starts_a_credential_line(tmp_path: Path, separator: str):
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_bytes(f"# Notes{separator}passphrase: hunter2".encode())
+    assert classify_file(note, root=tmp_path).migration_preview["action"] == "refuse"
+
+
+def test_removing_invisible_characters_does_not_hide_a_credential(tmp_path: Path):
+    """The raw text is checked as well: stripping joins ``password`` to ``note``."""
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_text("note\u200bpassword=hunter2abc\n", encoding="utf-8")
+    assert classify_file(note, root=tmp_path).migration_preview["action"] == "refuse"
+
+
+def test_bom_does_not_hide_frontmatter(tmp_path: Path):
+    note = tmp_path / "note.md"
+    note.write_text("---\nname: n\nstatus: living\n---\nText\n", encoding="utf-8-sig")
+    assert classify_file(note).classification == "durable_project_memory"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"caf\xe9 notes\n", b"plain\x00binary\n"],
+    ids=["latin-1", "embedded-nul"],
+)
+def test_uninspectable_content_is_not_migrated(tmp_path: Path, content: bytes):
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_bytes(content)
+
+    verdict = classify_file(note, root=tmp_path)
+    assert verdict.migration_preview["action"] == "refuse"
+    assert "not inspected" in verdict.rationale
+    assert verdict.confidence < CONFIDENCE_FLOOR
+
+
+def test_uninspectable_transcript_is_not_migrated(tmp_path: Path):
+    transcript = tmp_path / "transcript.md"
+    transcript.write_bytes(_CREDENTIAL_NOTE.encode("utf-16-le"))
+    assert classify_file(transcript).migration_preview["action"] == "refuse"
+
+
+def test_binary_cache_is_still_dropped(tmp_path: Path):
+    blob = tmp_path / "cache" / "index.bin"
+    blob.parent.mkdir()
+    blob.write_bytes(b"\x00\xff\x00")
+    assert classify_file(blob, root=tmp_path).migration_preview["action"] == "drop"
+
+
+def test_non_ascii_utf8_note_is_still_durable(tmp_path: Path):
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_text("Café – 東京 notes\n", encoding="utf-8")
+    assert classify_file(note, root=tmp_path).classification == "durable_project_memory"
+
+
+@pytest.mark.parametrize("field", ["name", "supersedes", "layer"])
+@pytest.mark.parametrize("encoding", ["latin-1", "utf-16-le"])
+def test_uninspectable_content_reports_no_frontmatter_values(
+    tmp_path: Path, field: str, encoding: str
+):
+    """A bad byte splits a credential past the patterns; the lossy text must not be echoed."""
+    secret = "sk-" + "Z" * 12 + "\xe9" + "Z" * 12
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_bytes(
+        f"---\n{field}: {secret}\nstatus: living\n---\nBody\n".encode(encoding)
+    )
+
+    verdict = classify_file(note, root=tmp_path)
+    assert verdict.migration_preview["action"] == "refuse"
+    for report in (
+        verdict.to_dict(),
+        audit_workspace(tmp_path).to_dict(),
+        preview_migration(tmp_path).to_dict(),
+    ):
+        assert "ZZZZZZZZZZZZ" not in json.dumps(report, ensure_ascii=True)
+        assert "\xe9" not in json.dumps(report, ensure_ascii=False)
+
+
+def test_only_cache_and_leakage_are_exempt_from_the_uninspectable_refusal():
+    """A new migratable class is refused when uninspectable; a new non-migrating one is a review."""
+    from redact.memory_boundary import _MIGRATION
+
+    assert {c for c, (_, migrates) in _MIGRATION.items() if not migrates} == {
+        "cache",
+        "ambiguous_leakage",
+    }
