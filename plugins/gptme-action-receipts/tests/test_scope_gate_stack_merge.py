@@ -216,3 +216,16 @@ def test_expansion_before_the_subcommand_cannot_hide_the_merge(repos, cmd):
     ok, evil = repos
     assert check_scope_decision("shell", cmd, evil, evil).violation, cmd
     assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
+
+
+def test_quoted_stack_merge_is_not_swallowed_by_a_later_pr_merge(repos):
+    """The lazy prefix before ``pr`` must not cross a quote or a separator.
+
+    In ``ssh host 'gh stack merge 7'; gh pr merge 3 -R a/b`` the prefix ran
+    from the quoted ``gh`` through ``'; gh `` to the later ``pr merge``, so the
+    match named an allowed repo and ``finditer`` resumed past the stack merge
+    (gptme/gptme-contrib#3401 review, 2/2 passes).
+    """
+    ok, _ = repos
+    cmd = "ssh host 'gh stack merge 7'; gh pr merge 3 -R a/b"
+    assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
