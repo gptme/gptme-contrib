@@ -160,3 +160,20 @@ def test_row_appended_during_the_write_is_not_dropped(tmp_path: Path) -> None:
         (RECENT, 0.8),
         (later, None),
     ]
+
+
+def test_concurrent_field_edit_on_the_graded_row_survives(tmp_path: Path) -> None:
+    """A field another writer set after load_all() is not rolled back."""
+    store = _store(tmp_path, ("target", RECENT))
+
+    def concurrent_edit(_record: SessionRecord) -> None:
+        rows = store.load_all()
+        rows[0].session_name = "written-concurrently"
+        store.rewrite(rows)
+
+    with patch.object(SessionRecord, "populate_span_aggregates", concurrent_edit):
+        assert _judge(store, "target")
+
+    (row,) = store.load_all()
+    assert row.session_name == "written-concurrently"
+    assert row.llm_judge_score == 0.8
