@@ -83,10 +83,17 @@ def _is_pypi_token(m: re.Match[str]) -> bool:
 
 # A secret-bearing name segment. Longer alternatives come first, and the
 # caller's trailing word boundary keeps ``PASS`` from matching inside
-# ``PASSWORD``/``PASSWD``. Plurals cover rotation lists in ``.env`` files
-# (``GITHUB_TOKENS``, ``OPENAI_API_KEYS``); ``PASS`` covers the common
-# ``DB_PASS``/``MYSQL_PASS`` suffix (gptme/gptme-contrib#3422).
-_SECRET_KEYWORD = r"(?:PASSWORDS?|PASSWDS?|CREDENTIALS?|SECRETS?|TOKENS?|KEYS?|PASS)"
+# ``PASSWORD``/``PASSWD``. ``PASS`` covers the common ``DB_PASS``/
+# ``MYSQL_PASS`` suffix (gptme/gptme-contrib#3422).
+#
+# Plurals are case-sensitive (``(?-i:…)``): they exist for env-var rotation
+# lists (``GITHUB_TOKENS``, ``OPENAI_API_KEYS``), which are uppercase. A
+# case-insensitive ``TOKENS`` would also swallow ordinary counts such as
+# ``max_tokens=4096``, and redacting those is a regression.
+_SECRET_KEYWORD = (
+    r"(?:PASSWORD|PASSWD|CREDENTIAL|SECRET|TOKEN|KEY|PASS"
+    r"|(?-i:PASSWORDS|PASSWDS|CREDENTIALS|SECRETS|TOKENS|KEYS))"
+)
 
 # A secret-bearing assignment name: a secret keyword, optionally as the last
 # segment of a SNAKE_CASE name (``db_password``, ``OPENAI_API_KEY``).

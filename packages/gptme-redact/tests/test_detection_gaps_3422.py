@@ -37,8 +37,18 @@ def test_pass_suffix_and_plural_keywords_are_secret_assignments(text: str) -> No
     assert ("secret_assignment", Severity.CRITICAL) in _categories(text)
 
 
-@pytest.mark.parametrize("text", ["bypass = true", "compass: north"])
-def test_pass_substring_inside_a_word_is_not_a_secret_name(text: str) -> None:
+@pytest.mark.parametrize(
+    "text",
+    [
+        "bypass = true",
+        "compass: north",
+        # Plurals are uppercase-only: an ordinary count must survive.
+        "max_tokens=4096",
+        "num_keys=12",
+        "tokens: 128",
+    ],
+)
+def test_non_secret_names_are_not_redacted(text: str) -> None:
     assert _categories(text) == []
 
 
