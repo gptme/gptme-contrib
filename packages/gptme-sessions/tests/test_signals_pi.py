@@ -377,8 +377,8 @@ def test_non_object_pi_record_fails_visibly(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "invalid_value",
-    ["NaN", "1e400", "[" * 10000 + "0" + "]" * 10000],
-    ids=["nonfinite-constant", "nonfinite-exponent", "recursive"],
+    ["NaN", "1e400"],
+    ids=["nonfinite-constant", "nonfinite-exponent"],
 )
 def test_strict_pi_json_failures_fail_visibly(tmp_path: Path, invalid_value: str) -> None:
     path = tmp_path / "strict-invalid.jsonl"
@@ -388,6 +388,30 @@ def test_strict_pi_json_failures_fail_visibly(tmp_path: Path, invalid_value: str
         + '{"type":"custom","id":"bad","parentId":null,'
         + '"timestamp":"2026-08-31T12:00:01Z","value":'
         + invalid_value
+        + "}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(PiSessionFormatError, match="invalid JSON.*line 2"):
+        parse_trajectory(path)
+
+
+def test_recursive_json_fixture_accepts_keyword_call(recursive_json: str) -> None:
+    # json.loads is callable as loads(s=...); a wrapper that renames the first
+    # parameter would raise TypeError instead of exercising the RecursionError.
+    with pytest.raises(RecursionError):
+        json.loads(s=recursive_json)
+    assert json.loads(s='{"a": 1}') == {"a": 1}
+
+
+def test_recursive_pi_json_fails_visibly(tmp_path: Path, recursive_json: str) -> None:
+    path = tmp_path / "recursive-invalid.jsonl"
+    path.write_text(
+        json.dumps(_header())
+        + "\n"
+        + '{"type":"custom","id":"bad","parentId":null,'
+        + '"timestamp":"2026-08-31T12:00:01Z","value":'
+        + recursive_json
         + "}\n",
         encoding="utf-8",
     )
