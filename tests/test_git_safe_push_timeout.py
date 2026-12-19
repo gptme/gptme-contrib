@@ -555,6 +555,59 @@ def test_commits_can_land_during_a_fast_forward_push(repo):
     assert _git(repo["local"], "rev-parse", "HEAD^", env=repo["env"]) == before
 
 
+def test_commit_rewritten_during_a_fast_forward_push_is_not_published(repo):
+    """Only the commit read under the lock goes out, never what the branch becomes.
+
+    git-safe-commit undoes and amends under commit.lock; once the publisher has
+    released that lock, a rewritten tip must not replace the commit it read.
+    """
+    before = _git(repo["local"], "rev-parse", "HEAD", env=repo["env"])
+    _push_shim(
+        repo,
+        f'    flock --nonblock .git/commit.lock "{REAL_GIT}" commit -q --amend '
+        "-m 'rewritten during push' || exit 97\n",
+    )
+
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30")
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic
+    assert _git(repo["remote"], "rev-parse", "main", env=repo["env"]) == before
+    assert _git(repo["local"], "rev-parse", "HEAD", env=repo["env"]) != before
+
+
+def test_pre_push_hook_sees_the_commit_and_the_trunk_ref_on_the_fast_path(repo):
+    """Hooks key on remote_ref and local_sha; local_ref is a SHA, not a branch name."""
+    hooks = repo["local"].parent / "hooks"
+    hooks.mkdir()
+    hook = hooks / "pre-push"
+    hook.write_text("#!/bin/bash\n" 'cat >> "$TEST_HOOK_LOG"\n')
+    hook.chmod(0o755)
+    env = dict(repo["env"])
+    for key, value in list(env.items()):
+        if value == os.devnull and key.startswith("GIT_CONFIG_VALUE_"):
+            if env[key.replace("VALUE", "KEY")] == "core.hooksPath":
+                env[key] = str(hooks)
+    hook_log = repo["local"].parent / "hook.log"
+    env["TEST_HOOK_LOG"] = str(hook_log)
+    _push_shim(repo, "")
+    before = _git(repo["local"], "rev-parse", "HEAD", env=env).strip()
+
+    result = subprocess.run(
+        [str(SCRIPT)],
+        cwd=repo["local"],
+        env={**env, "GIT_SAFE_PUSH_TIMEOUT": "30"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic
+    local_ref, local_sha, remote_ref, _remote_sha = hook_log.read_text().split()
+    assert (local_ref, local_sha, remote_ref) == (before, before, "refs/heads/main")
+
+
 def test_lost_race_publishes_commits_made_during_the_push(repo):
     """The fallback rereads trunk under the lock and keeps that lock to the end."""
     upstream = repo["local"].parent / "upstream"
