@@ -998,6 +998,26 @@ _SECRET_NAME_VALUE_RE = re.compile(
     rf"|(?:[A-Z][A-Z0-9]*_)*{_PASS_PREFIX}_PASS)"
     r"[.,;:!?)]*\Z"
 )
+# Collection/generic type annotations after a prose ``:`` separator, e.g.
+# ``def load(api_keys: list[str]) -> None:``, ``api_keys: dict[str, str]``
+# (captured up to the first space as ``dict[str,``), ``api_keys: string[]``,
+# ``api_keys: Array<string>``. Tight ``NAME=value`` and quoted values stay CRITICAL.
+_TYPE_ANNOTATION_VALUE_RE = re.compile(
+    r"(?:(?:list|dict|set|tuple|frozenset|type|List|Dict|Set|Tuple|FrozenSet"
+    r"|Sequence|MutableSequence|Iterable|Iterator|Mapping|MutableMapping"
+    r"|Collection|Optional|Union|Annotated|Callable|Final|ClassVar|Literal"
+    r"|AbstractSet|Deque|DefaultDict|OrderedDict|Counter)"
+    r"\[[A-Za-z0-9_.|,\[\]]+(?:\](?:\|[A-Za-z0-9_.\[\]]+)*|,)"
+    r"|(?:Array|ReadonlyArray|ReadonlySet|ReadonlyMap|Record|Map|Set|Partial"
+    r"|Required|Readonly|Pick|Omit|Promise|Vec|HashMap|HashSet|BTreeMap"
+    r"|BTreeSet|Option|Result|List|Dictionary|IEnumerable|IReadOnlyList"
+    r"|Collection)<[A-Za-z0-9_.|,<>[\]]+(?:>(?:\[\])*|,)"
+    r"|(?:string|number|boolean|unknown|any|object|bigint|symbol|never|void"
+    r"|String|Object|Integer|Boolean|Byte|Char)(?:\[\])+"
+    r"|\[\](?:string|byte|rune|int\d*|uint\d*|any|interface\{\})"
+    r"|map\[[A-Za-z0-9_]+\][A-Za-z0-9_\[\]*]*)"
+    r"[.,;:!?)}]*\Z"
+)
 
 
 def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
@@ -1008,8 +1028,9 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
     ``key: the`` or ``token= (<a``. A value wholly wrapped in an inline-code
     span is judged by its inner text, and after a spaced or ``:`` separator a
     wrapped lowercase snake_case identifier (``key: <code>sleep_score</code>``)
-    is prose too, as is a bare status word (``key: confirmed``) or the name of
-    another secret variable (``Key: OPENROUTER_API_KEY is not set``). Tight
+    is prose too, as is a bare status word (``key: confirmed``), the name of
+    another secret variable (``Key: OPENROUTER_API_KEY is not set``), or a
+    collection/generic type annotation (``api_keys: list[str]``). Tight
     ``NAME=value`` stays CRITICAL either way.
     """
     groups = match.re.groupindex
@@ -1025,6 +1046,7 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
             len(value) < _MIN_SECRET_LEN
             or _STATUS_WORD_RE.match(value)
             or _SECRET_NAME_VALUE_RE.match(value)
+            or _TYPE_ANNOTATION_VALUE_RE.match(value)
         )
     ):
         return min(severity, Severity.HIGH)

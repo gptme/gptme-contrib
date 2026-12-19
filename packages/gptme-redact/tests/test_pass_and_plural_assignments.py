@@ -214,3 +214,35 @@ def test_comment_divider_in_flow_list_does_not_backtrack():
     start = time.monotonic()
     redact(text, literals=[])
     assert time.monotonic() - start < 5
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "def load(api_keys: list[str]) -> None:",
+        "def load(access_tokens: List[str]) -> None:",
+        "api_keys: dict[str, str]",
+        "access_tokens: Optional[list[str]]",
+        "function load(api_keys: string[]) {",
+        "interface Cfg { api_keys: string[]; }",
+        "api_keys: Array<string>;",
+        "api_keys: Record<string, string>",
+        "api_keys: list[str]|None",
+    ],
+)
+def test_plural_type_annotations_not_blocked(text):
+    result = redact(text, literals=[])
+    assert not result.blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "API_KEYS=list[str]",
+        'api_keys: "list[str]"',
+        f"api_keys: list[str]{SECRET}",
+    ],
+)
+def test_type_like_tight_or_quoted_or_suffixed_values_still_blocked(text):
+    result = redact(text, literals=[])
+    assert result.blocked
