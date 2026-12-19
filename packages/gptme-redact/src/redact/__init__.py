@@ -102,9 +102,10 @@ _SECRET_KEYWORD = (
 # The plurals are case-sensitive so lowercase counts never match; this covers
 # the uppercase env-style spelling. Singular names are untouched
 # (``PASSWORD=12345678`` stays CRITICAL).
-# A count has few digits; a longer all-digit value (``SECRETS=424242424242``) is
-# a numeric credential and stays CRITICAL.
-_MAX_COUNT_DIGITS = 9
+# A count has few digits: 7 covers any token/key counter up to 9,999,999. An
+# 8+ digit all-digit value (``GITHUB_TOKENS=12345678``) is a numeric credential
+# and stays CRITICAL.
+_MAX_COUNT_DIGITS = 7
 _PLURAL_NAME_TAIL = re.compile(
     r"(?-i:PASSWORDS|PASSWDS|CREDENTIALS|SECRETS|TOKENS|KEYS)\W*\Z"
 )

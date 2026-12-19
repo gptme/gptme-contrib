@@ -54,6 +54,7 @@ def test_pass_suffix_and_plural_keywords_are_secret_assignments(text: str) -> No
         "MAX_TOKENS=4096",
         "OPENAI_MAX_TOKENS=4096",
         "NUM_KEYS=12",
+        "MAX_TOKENS=1000000",
         "GPTME_SHELL_TRUNC_POST_TOKENS=4",
         'MAX_TOKENS="4096"',
         # Same counters through the escaped-JSON (JSONL transcript) and
@@ -98,6 +99,11 @@ def test_secret_env_name_rule_accepts_pass_suffix(monkeypatch) -> None:
         r"{\"MAX_TOKEN\": \"4096\"}",
         # A long all-digit value is a numeric credential, not a count.
         "SECRETS=424242424242",
+        # 8- and 9-digit values sit just above the count cutoff (review P1 on #3438).
+        "GITHUB_TOKENS=12345678",
+        "SERVICE_SECRETS=123456789",
+        "DB_PASSWORDS=123456789",
+        "OPENAI_API_KEYS=987654321",
         "GITHUB_TOKENS=12345678901234567890123456789012",
         r"{\"SERVICE_SECRETS\": \"424242424242\"}",
         "SERVICE_SECRETS: |\n  424242424242",
