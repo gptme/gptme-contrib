@@ -81,11 +81,55 @@ def _is_pypi_token(m: re.Match[str]) -> bool:
     return not _PYPI_SLUG.fullmatch(matched) or bool(_PYPI_FLAT_TAIL.search(matched))
 
 
+# A secret-bearing name segment. ``PASS`` covers the common ``DB_PASS``/
+# ``MYSQL_PASS`` suffix (gptme/gptme-contrib#3422). It needs a preceding
+# underscore, since the callers' SNAKE_CASE prefix is optional and a bare
+# ``PASS`` would catch test-runner output (``--- PASS: TestLogin``). The
+# callers' trailing ``\b`` keeps it from matching inside ``PASSWORD``/``PASSWD``.
+_SECRET_KEYWORD = r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|(?<=_)PASS)"
+
+# ``first_pass=true`` and ``render_pass = create_render_pass(device)`` are
+# flags and calls, not passwords. Only names ending in ``_pass`` get this guard,
+# and only for values that cannot be a password literal. Numbers are NOT
+# exempt: ``DB_PASS=1234`` is a plausible password, so ``forward_pass=12`` stays
+# blocked. A fail-closed redactor accepts that false positive (#3438).
+_PASS_TAIL = re.compile(r"_PASS\W*\Z", re.IGNORECASE)
+_PASS_FLAG_VALUES = frozenset(
+    {"true", "false", "yes", "no", "on", "off", "none", "null", "nil"}
+)
+# An unquoted call to a ``pass``-named callee with an identifier argument, not
+# a literal: ``create_render_pass(device)``, ``self.forward_pass(x)``. Any other
+# callee is not exempt (``decrypt(a9f3c1d2e4b5f607)`` is a lowercase secret), and
+# neither is an argument with a digit (hex and base36 secrets) or a mixed-case
+# head or argument (``Pa55(x)``, ``Summer(2024)``, ``decrypt(Zq9xVb7mN3kL2pR8)``).
+# Calls with several arguments and camelCase calls are accepted false positives.
+_CALL_EXPR = re.compile(r"(?=[a-z_.]*pass)[a-z_][a-z_.]*\((?:[a-z_][a-z_.]*)?\)\Z")
+# ``db_pass: |``: the value is on the following lines and is always a string.
+_BLOCK_SCALAR_HEAD = re.compile(r":[ \t]*[|>][1-9+-]*[ \t]*(?:#[^\r\n]*)?\s*\Z")
+
+
+def _not_pass_flag(m: re.Match[str]) -> bool:
+    """False for ``first_pass=true`` / ``render_pass = f(x)``: a flag or a call."""
+    head = m.group(0)[: m.start("value") - m.start(0)]
+    if _PASS_TAIL.search(head.rstrip("=:\"' \t\r\n>")) is None:
+        return True
+    if _BLOCK_SCALAR_HEAD.search(head):
+        return True
+    raw = m.group("value").strip()
+    # A quoted value is a string literal, never a flag or a call:
+    # ``DB_PASS="Summer(2024)"`` and ``DB_PASS="yes"`` are passwords.
+    v = m.start("value")
+    if raw[:1] in ("'", '"') or m.string[max(v - 1, 0) : v] in ("'", '"'):
+        return True
+    if raw.rstrip(".,;)]}\"'").lower() in _PASS_FLAG_VALUES:
+        return False
+    return _CALL_EXPR.match(raw.rstrip(".,;")) is None
+
+
 # A secret-bearing assignment name: a secret keyword, optionally as the last
 # segment of a SNAKE_CASE name (``db_password``, ``OPENAI_API_KEY``).
 _SECRET_NAME = (
-    r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-    r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
+    r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?" + _SECRET_KEYWORD + r"\b"
 )
 
 
@@ -125,6 +169,7 @@ def _escaped_json_assignment(level: int) -> Pattern:
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        accept=_not_pass_flag,
     )
 
 
@@ -612,8 +657,7 @@ _PATTERNS: list[Pattern] = [
     # fail-closed block (gptme/gptme-contrib#2619).
     Pattern(
         re.compile(
-            r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
+            r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?" + _SECRET_KEYWORD + r"\b"
             r"[ \t]*=(?![ \t]*>)[ \t]*"
             r"(?!\"\"\"|''')"
             r"(?P<value>(?:[^\s'\"\\]++|\\[^\r\n]"
@@ -624,6 +668,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        accept=_not_pass_flag,
     ),
     *_ESCAPED_JSON_ASSIGNMENT_PATTERNS,
     # YAML block scalar: ``password: |`` (or ``>``, ``|-``, ``>+2`` ...) puts the
@@ -642,6 +687,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        accept=_not_pass_flag,
     ),
     # Secret-named assignment in free text (e.g. an exported .env snippet or a
     # logged `export COHERE_API_KEY=...` line) — the catch-all net of LAST resort.
@@ -663,8 +709,7 @@ _PATTERNS: list[Pattern] = [
     # are downgraded to HIGH in ``redact`` (see _assignment_severity, #2202).
     Pattern(
         re.compile(
-            r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
+            r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?" + _SECRET_KEYWORD + r"\b"
             # A closing mapping-key quote followed by ':' permits JSON's
             # multiline whitespace. Line-based assignments keep horizontal
             # padding so an empty value cannot consume the next setting.
@@ -701,6 +746,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        accept=_not_pass_flag,
     ),
     # PHP/Ruby hash-rocket assignment: a QUOTED key (PHP ``'password' =>``) or a
     # Ruby symbol key (``:password =>``) followed by ``=>`` and a QUOTED value.
@@ -734,11 +780,9 @@ _PATTERNS: list[Pattern] = [
         re.compile(
             r"(?P<key>"
             r"['\"](?!keys?['\"])"
-            r"(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)['\"]"
+            r"(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?" + _SECRET_KEYWORD + r"['\"]"
             r"|:(?!keys?\b)"
-            r"(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b)"
+            r"(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?" + _SECRET_KEYWORD + r"\b)"
             # Like the JSON ``"key":`` separator, ``=>`` may be wrapped onto
             # its own line or have the value wrapped below it: PHP and Ruby
             # formatters (Pint, php-cs-fixer, RuboCop) break long entries as
@@ -756,6 +800,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        accept=_not_pass_flag,
     ),
 ]
 
@@ -779,7 +824,12 @@ _PATTERNS: list[Pattern] = [
 # Regex matching env var names that look like secrets — catches common naming
 # patterns (KEY, TOKEN, SECRET, etc.) without needing an exhaustive explicit list.
 _SECRET_ENV_RE = re.compile(
-    r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API)", re.IGNORECASE
+    # Bare substrings so compounds match. ``PASS`` is the exception: a bare
+    # substring would also match ``BYPASS``/``COMPASS``/``PASSIVE``, so it
+    # needs non-letter neighbours (``DB_PASS`` still matches) (#3422).
+    r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API"
+    r"|(?<![A-Za-z])PASS(?![A-Za-z]))",
+    re.IGNORECASE,
 )
 _MIN_SECRET_LEN = 8  # don't redact trivially-short env values (e.g. "true", "1")
 
@@ -843,7 +893,7 @@ _STATUS_WORD_RE = re.compile(
     r"[.,;:!?)]*\Z"
 )
 _SECRET_NAME_VALUE_RE = re.compile(
-    r"(?:(?:[A-Z][A-Z0-9]*_)+(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?"
+    r"(?:(?:[A-Z][A-Z0-9]*_)+(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PASS)S?"
     r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?(?=_))"
     r"(?:_[A-Z0-9]+)*[.,;:!?)]*\Z"
 )
