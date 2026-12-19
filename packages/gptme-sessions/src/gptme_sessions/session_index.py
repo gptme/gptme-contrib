@@ -663,14 +663,15 @@ def _index_file(
             refs_error = f"{type(exc).__name__}: {exc}"[:200]
             logger.debug("cannot extract refs for %s: %s", path, exc)
 
-    # A re-read replaces the row; keep its ledger join so a record-less build
-    # (``records=None``) does not wipe it for exactly the sessions that changed.
+    # Keep the last-good row (and its ledger join) when this re-read fails.
+    # A record-less build then still has something to copy onto the next
+    # successful INSERT. Only replace the row after a successful parse.
     joined = conn.execute(
         f"SELECT {', '.join(_JOIN_FIELDS)} FROM sessions WHERE path = ?",  # noqa: S608
         (str(path),),
     ).fetchone()
-    _delete_session(conn, str(path))
     if transcript is not None and error is None:
+        _delete_session(conn, str(path))
         cur = conn.execute(
             "INSERT INTO sessions (session_id, harness, session_name, project, model,"
             " started_at, last_activity, recency_at, path, turn_count)"
