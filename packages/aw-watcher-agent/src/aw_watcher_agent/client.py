@@ -82,7 +82,10 @@ class AWClient:
                 parsed = json.loads(raw) if raw else None
                 return resp.status, parsed
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
+            try:
+                raw = exc.read()
+            except (OSError, http.client.HTTPException) as read_exc:
+                raise AWConnectionError(str(read_exc)) from read_exc
             try:
                 parsed = json.loads(raw) if raw else None
             except json.JSONDecodeError:

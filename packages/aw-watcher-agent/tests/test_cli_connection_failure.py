@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
+import urllib.error
 import urllib.request
+from email.message import Message
 
 import pytest
 
@@ -13,8 +16,13 @@ from aw_watcher_agent import __version__, cli
 
 @pytest.mark.parametrize("strict", [False, True])
 @pytest.mark.parametrize("command", ["tail-claude-code", "tail-codex"])
+@pytest.mark.parametrize(
+    "body_error",
+    [None, http.client.IncompleteRead(b"truncated", 100), ConnectionResetError("reset")],
+    ids=["connection-refused", "short-error-body", "reset-error-body"],
+)
 def test_disconnected_server_stops_after_first_request(
-    tmp_path, monkeypatch, capsys, strict, command
+    tmp_path, monkeypatch, capsys, strict, command, body_error
 ):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
@@ -51,6 +59,14 @@ def test_disconnected_server_stops_after_first_request(
 
     def counted_request(*args, **kwargs):
         requests.append(args[0].full_url)
+        if body_error is not None:
+            error = urllib.error.HTTPError(args[0].full_url, 503, "unavailable", Message(), None)
+
+            def failed_read(*args, **kwargs):
+                raise body_error
+
+            monkeypatch.setattr(error, "read", failed_read)
+            raise error
         return urlopen(*args, **kwargs)
 
     monkeypatch.setattr(urllib.request, "urlopen", counted_request)
