@@ -9,6 +9,7 @@ from __future__ import annotations
 from .agy import agy_command_results
 from .signals import (
     _COMMIT_CMD_RE,
+    _COMMIT_FAILED_RE,
     _COMMIT_RE,
     _has_pr_create_command,
     _ordered_deliverable_details,
@@ -33,6 +34,10 @@ def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
         # Earlier parts of a compound command can print old "[branch sha] subject"
         # lines, so a match must be a subject this command asked to commit.
         stated = _stated_commit_subjects(command)
+        # No stated subject (-F, --no-edit, editor): nothing ties a line to this
+        # commit, so the command must not have failed or reported no commit.
+        if not stated and (exit_code not in (0, None) or _COMMIT_FAILED_RE.search(output)):
+            continue
         for commit_match in _COMMIT_RE.finditer(output):
             subject = commit_match.group(2).strip()
             if stated and not any(_subject_matches(subject, s) for s in stated):

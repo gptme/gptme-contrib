@@ -103,6 +103,32 @@ def test_stale_commit_line_in_compound_command_is_ignored(tmp_path: Path) -> Non
     assert result["git_commits"] == []
 
 
+@pytest.mark.parametrize(
+    ("command", "output", "code"),
+    [
+        (
+            "cat notes/last-run.txt && git commit -F /tmp/msg",
+            "[main abc1234] feat: x\r\nnothing to commit",
+            1,
+        ),
+        (
+            "cat notes/last-run.txt; git commit --amend --no-edit; echo done",
+            "[main abc1234] feat: x\r\nnothing to commit",
+            0,
+        ),
+    ],
+)
+def test_stale_commit_line_without_stated_subject_is_ignored(
+    tmp_path: Path, command: str, output: str, code: int
+) -> None:
+    assert _extract(tmp_path, command, output, code=code)["git_commits"] == []
+
+
+def test_commit_without_stated_subject_recorded_on_success(tmp_path: Path) -> None:
+    result = _extract(tmp_path, "git commit -F /tmp/msg", COMMIT_LINE)
+    assert result["git_commits"] == ["perf(usage): cache config (e19eae77a)"]
+
+
 def test_prs_listed_after_a_create_are_not_recorded(tmp_path: Path) -> None:
     result = _extract(
         tmp_path,
