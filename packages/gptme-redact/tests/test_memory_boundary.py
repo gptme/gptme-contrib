@@ -452,12 +452,42 @@ def test_credential_is_refused_in_any_encoding(tmp_path: Path, encoding: str):
     assert preview_migration(tmp_path).safe_to_proceed is False
 
 
-def test_utf8_bom_does_not_hide_a_first_line_credential(tmp_path: Path):
-    """Only the line-anchored check knows ``passphrase``; a BOM broke its anchor."""
+@pytest.mark.parametrize(
+    "invisible",
+    ["\ufeff", "\u200b", "\u2060", "\u00ad", "\u200f"],
+    ids=["bom", "zero-width-space", "word-joiner", "soft-hyphen", "rlm"],
+)
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{}passphrase: hunter2\n",
+        "# Notes\n{}passphrase: hunter2\n",
+        "pass{}phrase: x\n",
+    ],
+    ids=["first-line", "later-line", "inside-name"],
+)
+def test_invisible_character_does_not_hide_a_credential(
+    tmp_path: Path, template: str, invisible: str
+):
+    """Only the line-anchored check knows ``passphrase``."""
     note = tmp_path / "project-memory" / "note.md"
     note.parent.mkdir()
-    note.write_text("passphrase: hunter2\n", encoding="utf-8-sig")
+    note.write_text(template.format(invisible), encoding="utf-8")
     assert classify_file(note, root=tmp_path).migration_preview["action"] == "refuse"
+
+
+def test_removing_invisible_characters_does_not_hide_a_credential(tmp_path: Path):
+    """The raw text is checked as well: stripping joins ``password`` to ``note``."""
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_text("note\u200bpassword=hunter2abc\n", encoding="utf-8")
+    assert classify_file(note, root=tmp_path).migration_preview["action"] == "refuse"
+
+
+def test_bom_does_not_hide_frontmatter(tmp_path: Path):
+    note = tmp_path / "note.md"
+    note.write_text("---\nname: n\nstatus: living\n---\nText\n", encoding="utf-8-sig")
+    assert classify_file(note).classification == "durable_project_memory"
 
 
 @pytest.mark.parametrize(

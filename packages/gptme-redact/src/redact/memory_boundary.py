@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from redact import Severity, redact
+from redact.canonicalize import _DEFAULT_IGNORABLE_CHARS
 
 CLASSIFICATIONS = (
     "durable_project_memory",
@@ -293,6 +294,26 @@ def _infer_layer(rel_path: Path, frontmatter: dict[str, str]) -> str:
     return "unknown"
 
 
+def _has_credential(text: str) -> bool:
+    """True if ``text`` looks like it holds a credential.
+
+    Invisible characters (a BOM left by concatenation, a pasted zero-width
+    space) break the line anchor or split the variable name, so the text is
+    also checked without them. The raw text is checked too: removing one can
+    join a token to the word before it.
+    """
+    visible = "".join(c for c in text if c not in _DEFAULT_IGNORABLE_CHARS)
+    return any(
+        _CREDENTIAL_ASSIGNMENT.search(view)
+        or _CREDENTIAL_SHAPE.search(view)
+        # Reuse credential coverage without collecting process-env literals or
+        # treating MEDIUM-severity contextual PII as a credential. The redacted
+        # copy is discarded: this auditor never rewrites source content.
+        or redact(view, block_severity=Severity.HIGH).blocked
+        for view in dict.fromkeys((text, visible))
+    )
+
+
 def _classify(
     text: str, rel_path: Path, frontmatter: dict[str, str]
 ) -> tuple[str, float, str]:
@@ -306,14 +327,7 @@ def _classify(
     parent_parts = {p.lower() for p in rel_path.parts[:-1]}
 
     # 1. Leakage — always wins.
-    if (
-        _CREDENTIAL_ASSIGNMENT.search(text)
-        or _CREDENTIAL_SHAPE.search(text)
-        # Reuse credential coverage without collecting process-env literals or
-        # treating MEDIUM-severity contextual PII as a credential. The redacted
-        # copy is discarded: this auditor never rewrites source content.
-        or redact(text, block_severity=Severity.HIGH).blocked
-    ):
+    if _has_credential(text):
         return (
             "ambiguous_leakage",
             0.99,
@@ -396,8 +410,7 @@ def _read_text(file_path: Path) -> tuple[str, bool]:
     """
     raw = file_path.read_bytes()
     try:
-        # utf-8-sig: a leading BOM is not whitespace, so it would otherwise hide
-        # a credential assignment on the first line from the line-start anchor.
+        # utf-8-sig: a leading BOM would otherwise hide the frontmatter block.
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         return raw.decode("utf-8-sig", errors="replace"), False
