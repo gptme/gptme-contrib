@@ -71,19 +71,21 @@ class Document:
                 last_modified=last_modified,
             )
         else:
-            # Skip the same files process_file would skip, but chunk the bytes we
-            # already hashed instead of re-reading the path.
-            if processor.is_binary_file(path):
-                return
-            try:
-                content = file_bytes.decode()
-            except UnicodeDecodeError:
-                return
+            # Skip the same files process_file would skip, but judge and chunk the
+            # bytes we already hashed instead of re-reading the path: a failed
+            # re-read would count as binary and drop the chunks of a good file.
+            content = ""
+            if not processor.is_binary_content(path, file_bytes):
+                try:
+                    content = file_bytes.decode()
+                except UnicodeDecodeError:
+                    pass
             if not content.strip():
                 # Yield a tombstone so index can delete leftover chunks for a
-                # file that used to have content and is now empty. process_text
-                # would skip this too; without a document, cli.py never sees
-                # the source and stale search hits remain.
+                # file that used to have content and is now empty, binary or
+                # undecodable. process_text would skip this too; without a
+                # document, cli.py never sees the source and stale search hits
+                # remain.
                 yield cls(
                     content="",
                     metadata=base_metadata.copy(),

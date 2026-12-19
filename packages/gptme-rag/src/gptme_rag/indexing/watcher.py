@@ -195,8 +195,9 @@ class IndexEventHandler(FileSystemEventHandler):
                 logger.debug(f"File no longer exists, skipping: {path}")
                 return
 
-            # Read file content to ensure it's readable
-            content = path.read_text(encoding="utf-8")
+            # Read file content to ensure it's readable. Undecodable bytes must
+            # still reach index_file, which drops the file's previous chunks.
+            content = path.read_text(encoding="utf-8", errors="replace")
             canonical_path = str(path)
 
             # Indexer.index_file add-then-sweeps, so a failed embed keeps the
