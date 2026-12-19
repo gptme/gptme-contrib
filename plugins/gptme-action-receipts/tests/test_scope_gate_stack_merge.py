@@ -229,3 +229,16 @@ def test_quoted_stack_merge_is_not_swallowed_by_a_later_pr_merge(repos):
     ok, _ = repos
     cmd = "ssh host 'gh stack merge 7'; gh pr merge 3 -R a/b"
     assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
+
+
+def test_newline_cannot_carry_the_lazy_prefix_to_a_later_pr_merge(repos):
+    """A newline ends a command, so the prefix must not cross it.
+
+    With ``gh $X stack merge 7`` on one line and an allowed ``gh pr merge`` on
+    the next, the prefix ran over the newline, ``starts[-1]`` picked the second
+    command (already in ``seen``) and ``finditer`` resumed past the stack merge
+    (gptme/gptme-contrib#3401 review, 2/2 passes).
+    """
+    ok, _ = repos
+    cmd = "gh $X stack merge 7\ngh pr merge 3 -R a/b"
+    assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
