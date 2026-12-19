@@ -3281,6 +3281,21 @@ def _contrib_is_human_doc(path: str) -> bool:
     return Path(name).stem.lower() in _CONTRIB_HUMAN_DOC_STEMS or "docs" in dirs
 
 
+# A license file names its copyright holder; that is attribution, not agent config.
+_CONTRIB_LICENSE_NAMES = frozenset({"license", "license.md", "license.txt"})
+_CONTRIB_COPYRIGHT_LINE_RE = re.compile(
+    r"Copyright \(c\) \d{4}(?:-\d{4})? Erik Bjäreholt"
+)
+
+
+def _contrib_is_license_copyright(path: str, line: str) -> bool:
+    """Whether a line is exactly this project's notice in a license file."""
+    name = path.rsplit("/", 1)[-1].lower()
+    return name in _CONTRIB_LICENSE_NAMES and bool(
+        _CONTRIB_COPYRIGHT_LINE_RE.fullmatch(line)
+    )
+
+
 def _contrib_repo_root() -> Path:
     """Repo root for the gptme-contrib checkout this script itself lives in.
 
@@ -3647,6 +3662,8 @@ def contrib_agent_literal_reasons(file_shapes: list[dict[str, Any]]) -> list[str
         if is_test_file(path) or _contrib_is_human_doc(path):
             continue
         for line in _contrib_added_lines(cast("str | None", entry.get("patch"))):
+            if _contrib_is_license_copyright(path, line):
+                continue
             # Scan source lines regardless of prefix: even '#' can be runtime
             # prompt content inside a multiline string, not a comment.
             for match in _CONTRIB_AGENT_LITERAL_RE.finditer(line):
