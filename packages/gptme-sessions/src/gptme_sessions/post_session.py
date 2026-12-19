@@ -1358,6 +1358,9 @@ def post_session(
         "start_time": start_time_str,
         "end_time": end_time_str,
         "deliverables": deliverables,
+        # Persist the ownership exclusions so a later sync refresh, which only
+        # sees the raw trajectory, cannot re-add another session's commits.
+        "foreign_deliverables": sorted(foreign_traj),
         "deliverable_details": deliverable_details,
     }
     if provider is not None:

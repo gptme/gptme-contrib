@@ -672,6 +672,11 @@ class SessionRecord:
     _roundtrip_fields: dict[str, tuple[Any, Any]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    # Deliverable values dropped from this record because a ``Git-Session-Id``
+    # trailer named another session (``repo_commits.foreign_trailer_traj_deliverables``).
+    # Persisted so a later ``sync`` refresh cannot re-add a sibling session's
+    # work from the raw trajectory, which carries no trailer data of its own.
+    foreign_deliverables: list[str] = field(default_factory=list)
 
     def __setattr__(self, name: str, value: Any) -> None:
         # An explicit assignment, including None -> None, supersedes an opaque

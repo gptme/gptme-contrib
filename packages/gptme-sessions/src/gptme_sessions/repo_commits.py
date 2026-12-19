@@ -202,3 +202,121 @@ def project_repo_commits(
     result = [resolve(d) if isinstance(d, str) else d for d in projected]
     result.extend(discovery(sha) for sha in discoveries if sha not in observations)
     return result
+
+
+def _sha_abbrevs_match(left: str, right: str) -> bool:
+    """True when two hex prefixes can name the same commit (git abbrev lengths)."""
+    if not left or not right:
+        return False
+    shorter, longer = (left, right) if len(left) <= len(right) else (right, left)
+    return longer.startswith(shorter)
+
+
+def _exclusion_predicate(excluded: Sequence[str]):
+    """Match a deliverable value against persisted ownership exclusions.
+
+    Keyed by the parsed commit identity as well as the display string:
+    re-extraction after the source grew can render the same commit with a
+    different abbreviation or message text, which exact equality would miss.
+    Abbreviation length is not identity — ``def4567`` and ``def4567890`` are
+    the same prefix at git's default 7-char vs a stored 10-char form.
+    """
+    dropped = set(excluded)
+    dropped_prefixes = {
+        prefix for entry in dropped if (prefix := parse_commit_deliverable(entry)[0])
+    }
+
+    def is_dropped(value: Any) -> bool:
+        if value in dropped:
+            return True
+        if not isinstance(value, str):
+            return False
+        prefix, _ = parse_commit_deliverable(value)
+        if not prefix:
+            return False
+        return any(_sha_abbrevs_match(prefix, dropped) for dropped in dropped_prefixes)
+
+    return is_dropped
+
+
+def strip_excluded_deliverables(excluded: Sequence[str], result: dict[str, Any]) -> dict[str, Any]:
+    """Drop deliverables a prior ``post_session`` rejected as another session's.
+
+    ``sync`` only sees the raw trajectory, which carries no ``Git-Session-Id``
+    trailer data; the exclusion stored on the record is the only evidence that
+    the commit belongs to a sibling session. Re-extraction must not credit it
+    again, and productivity and grade must be recomputed from what remains
+    (gptme-contrib#3334).
+    """
+    if not excluded:
+        return result
+    is_dropped = _exclusion_predicate(excluded)
+    filtered = dict(result)
+    for field in ("deliverables", "git_commits"):
+        values = filtered.get(field)
+        if isinstance(values, list):
+            filtered[field] = [value for value in values if not is_dropped(value)]
+    details = filtered.get("deliverable_details")
+    if isinstance(details, list):
+        filtered["deliverable_details"] = [
+            detail
+            for detail in details
+            if not (isinstance(detail, dict) and is_dropped(detail.get("value")))
+        ]
+    from .signals import grade_signals, infer_category, is_productive
+
+    filtered["productive"] = is_productive(filtered)
+    # The category was voted on the unfiltered commit list; re-derive it, or
+    # a noop record whose only commits were the sibling's keeps a "code" label.
+    filtered["inferred_category"] = infer_category(filtered)
+    # The grade must reflect the reduced signal set too, or analytics still
+    # credit the sibling's commit at full weight.
+    filtered["grade"] = round(
+        grade_signals(filtered, category=filtered.get("inferred_category")), 4
+    )
+    return filtered
+
+
+def prune_excluded_deliverables(record: Any) -> bool:
+    """Remove stored deliverables a persisted ownership exclusion covers.
+
+    A record imported before the exclusion was persisted can still carry the
+    sibling session's commit in ``deliverables``. Filtering the re-extracted
+    result alone leaves it there: the backfill only fills gaps, and the refresh
+    merge only appends. Returns whether the record changed.
+    """
+    excluded = getattr(record, "foreign_deliverables", None)
+    if not excluded:
+        return False
+    is_dropped = _exclusion_predicate(excluded)
+    changed = False
+    kept = [value for value in record.deliverables if not is_dropped(value)]
+    if kept != record.deliverables:
+        record.deliverables = kept
+        changed = True
+    kept_details = [
+        detail
+        for detail in record.deliverable_details
+        if not (isinstance(detail, dict) and is_dropped(detail.get("value")))
+    ]
+    if kept_details != record.deliverable_details:
+        record.deliverable_details = kept_details
+        changed = True
+    return changed
+
+
+def lift_foreign_exclusions(record: Any, values: Sequence[str]) -> bool:
+    """Drop ownership exclusions that an explicit operator deliverable covers.
+
+    ``annotate --add-deliverable`` is an operator override of the ``post_session``
+    ownership call. Without lifting the exclusion, the next sync or regrade
+    prunes the deliverable again. Returns whether the record changed.
+    """
+    excluded = list(getattr(record, "foreign_deliverables", None) or [])
+    kept = [
+        entry for entry in excluded if not any(_exclusion_predicate([entry])(v) for v in values)
+    ]
+    if kept == excluded:
+        return False
+    record.foreign_deliverables = kept
+    return True

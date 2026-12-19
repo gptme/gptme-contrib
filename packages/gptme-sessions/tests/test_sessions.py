@@ -6519,12 +6519,12 @@ def test_sync_deduplicates_on_rerun(tmp_path: Path, capsys, monkeypatch):
 
     # First sync
     monkeypatch.setattr(
-        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
+        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync", "--no-signals"]
     )
     main()
 
     # Second sync — the first sync's record has no trajectory_revision yet
-    # (no --signals was passed), so this run backfills it once. That backfill
+    # (--no-signals was passed), so this run backfills it once. That backfill
     # counts as an update, not a no-op skip.
     monkeypatch.setattr(
         sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
@@ -7339,7 +7339,7 @@ def test_sync_signals_backfills_existing_records(tmp_path: Path, capsys, monkeyp
 
     # First sync — import without signals (outcome stays "unknown")
     monkeypatch.setattr(
-        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
+        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync", "--no-signals"]
     )
     main()
 
@@ -7520,7 +7520,7 @@ def test_sync_signals_does_not_overwrite_existing_deliverables(tmp_path: Path, c
 
     # First sync — import without signals (outcome stays "unknown")
     monkeypatch.setattr(
-        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
+        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync", "--no-signals"]
     )
     main()
 
@@ -7574,7 +7574,7 @@ def test_sync_dry_run_signals_skips_extraction(tmp_path: Path, capsys, monkeypat
 
     # First sync — import without signals
     monkeypatch.setattr(
-        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
+        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync", "--no-signals"]
     )
     main()
 
@@ -7812,7 +7812,7 @@ def test_sync_signals_warns_when_trajectory_missing(tmp_path: Path, capsys, monk
 
     # First sync — import without signals (outcome stays "unknown")
     monkeypatch.setattr(
-        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
+        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync", "--no-signals"]
     )
     main()
 

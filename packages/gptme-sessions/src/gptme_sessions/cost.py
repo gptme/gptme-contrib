@@ -268,3 +268,35 @@ def format_cost_summary(summary: CostSummary, daily: bool = False, by_model: boo
             lines.append(f"{day:<12} {dstats.count:>8} ${dstats.total_cost:>9.4f}")
 
     return "\n".join(lines)
+
+
+def is_estimated_cost(record: "SessionRecord") -> bool:
+    """True when the stored cost is what the estimator yields for the stored tokens.
+
+    Records carry no cost provenance, so a match is the only evidence that the
+    value was derived; anything else (incl. a real 0.0 or an annotated value) is
+    treated as observed. Pi/agy always report their own cost.
+    """
+    stored = record.cost_usd
+    if not stored or "cost_usd" in record.annotated_fields or record.harness in {"pi", "agy"}:
+        return False
+    record.cost_usd = None
+    try:
+        estimate = estimate_record_cost(record)
+    finally:
+        record.cost_usd = stored
+    return estimate is not None and math.isclose(estimate, stored)
+
+
+def reprice_estimated_cost(record: "SessionRecord", usage: dict) -> bool:
+    """Re-estimate a derived cost after the token totals changed; True if it moved.
+
+    Call only when :func:`is_estimated_cost` held before the totals changed.
+    A source that reports ``cost`` is authoritative and is left alone.
+    """
+    if "cost" in usage:
+        return False
+    stale, record.cost_usd = record.cost_usd, None
+    fresh = estimate_record_cost(record)
+    record.cost_usd = stale if fresh is None else fresh
+    return record.cost_usd != stale
