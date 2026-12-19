@@ -259,17 +259,19 @@ class IndexEventHandler(FileSystemEventHandler):
                 if pending is not None:
                     pending.cancel()
 
-                # Wait for the file to be fully moved and readable. A read
-                # failure is retried; if it never becomes readable text the
-                # replacement content cannot be indexed, so the destination's
-                # old chunks describe content that is gone from disk and are
-                # dropped below.
+                # Wait for the file to be fully moved and readable. A transient
+                # read error is retried; if the file is still on disk after all
+                # attempts, keep its old chunks. Only drop old chunks when the
+                # destination is gone or was replaced with non-UTF-8 content.
                 max_attempts = 3
                 content = None
                 read_error: Exception | None = None
                 for attempt in range(max_attempts):
                     try:
                         content = dest_path.read_text(encoding="utf-8")
+                        break
+                    except UnicodeDecodeError as e:
+                        read_error = e
                         break
                     except Exception as e:
                         read_error = e
@@ -278,15 +280,28 @@ class IndexEventHandler(FileSystemEventHandler):
                             time.sleep(0.5)  # Wait before retry
 
                 if content is None:
-                    logger.error(
-                        f"Failed to read moved file after {max_attempts} attempts: {read_error}"
-                    )
-                    try:
-                        self.indexer.delete_documents({"source": str(dest_path)})
-                        # Invalidate even though the new content is unindexable.
-                        self.indexer.cache.clear()
-                    except Exception as e:
-                        logger.warning(f"Error removing replaced content for {dest_path}: {e}")
+                    if isinstance(read_error, UnicodeDecodeError):
+                        logger.error(
+                            f"Failed to decode moved file {dest_path} as UTF-8: {read_error}"
+                        )
+                    else:
+                        logger.error(
+                            f"Failed to read moved file after {max_attempts} attempts: {read_error}"
+                        )
+                    if (
+                        isinstance(read_error, (UnicodeDecodeError, FileNotFoundError))
+                        or not dest_path.exists()
+                    ):
+                        try:
+                            self.indexer.delete_documents({"source": str(dest_path)})
+                            # Invalidate even though the new content is unindexable.
+                            self.indexer.cache.clear()
+                        except Exception as e:
+                            logger.warning(f"Error removing replaced content for {dest_path}: {e}")
+                    else:
+                        logger.warning(
+                            f"Keeping existing indexed chunks for {dest_path} after transient read error"
+                        )
                     return
 
                 # index_file add-then-sweeps, so a failed embed keeps the
