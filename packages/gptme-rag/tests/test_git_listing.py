@@ -40,3 +40,39 @@ def test_get_valid_files_includes_non_ascii_names_in_git_repo(tmp_path):
     assert "café.py" in names
     assert "résumé.txt" in names
     assert "naïve.md" in names
+
+
+@pytest.mark.parametrize("git", [True, False])
+def test_get_valid_files_refuses_symlinks_that_leave_the_tree(tmp_path, git):
+    """Only links whose target is inside the scanned directory are followed."""
+    if git and shutil.which("git") is None:
+        pytest.skip("git not installed")
+    secret = tmp_path / "secret.md"
+    secret.write_text("SUPERSECRET\n")
+    # A sibling sharing the root's name as a prefix must not count as inside it.
+    sibling = tmp_path / "repo-private"
+    sibling.mkdir()
+    (sibling / "plan.md").write_text("private\n")
+
+    repo = tmp_path / "repo"
+    (repo / "docs").mkdir(parents=True)
+    note = repo / "docs" / "note.md"
+    note.write_text("hello\n")
+    linked_only = repo / "docs" / "target.txt"
+    linked_only.write_text("reached through a link\n")
+    (repo / "escape.md").symlink_to(secret)
+    (repo / "sibling.md").symlink_to(sibling / "plan.md")
+    (repo / "alias.md").symlink_to(linked_only)
+    if git:
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+    indexer = Indexer.__new__(Indexer)
+    expected = {note.resolve(), linked_only.resolve()}
+    assert indexer._get_valid_files(repo, "**/*.md") == expected
+
+    # A root that is itself a link is what the caller asked for.
+    root_link = tmp_path / "repo-link"
+    root_link.symlink_to(repo, target_is_directory=True)
+    assert indexer._get_valid_files(root_link, "**/*.md") == expected
+    # So is a single file passed by name.
+    assert indexer._get_valid_files(repo / "escape.md") == {secret.resolve()}

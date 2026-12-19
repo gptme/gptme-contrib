@@ -2295,6 +2295,12 @@ class Indexer:
                 logger.warning(f"Error resolving symlink: {f} -> {e}")
                 continue
 
+            # A link can point at any readable file. Following it out of the
+            # scanned tree would index content the caller never asked for.
+            if not resolved.is_relative_to(path):
+                logger.warning(f"Skipping symlink that leaves {path}: {f} -> {resolved}")
+                continue
+
             if self._is_persist_artifact(resolved):
                 logger.debug(f"Skipping persist-dir artifact: {resolved}")
                 continue
