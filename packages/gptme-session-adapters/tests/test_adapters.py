@@ -757,3 +757,10 @@ def test_quarantine_never_leaves_the_session_open(inbox_state, monkeypatch):
     assert seen == [set()]
     assert inbox.allowed_senders("codex", "th-1") == set()  # and after the replacement
     assert len(list((reg / "quarantine").iterdir())) == 1
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x85"])
+def test_stream_events_keep_unicode_line_separators(sep):
+    event = {"type": "assistant", "text": f"a{sep}b"}
+    stream = json.dumps(event, ensure_ascii=False) + "\n"
+    assert steer._events(stream) == [event]

@@ -811,3 +811,11 @@ def test_typed_requests_sees_same_tick_append(tmp_path):
         "first request",
         "second request",
     ]
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x85"])
+def test_typed_requests_keep_unicode_line_separators(tmp_path, sep):
+    hist = tmp_path / "history.jsonl"
+    row = {"sessionId": "a", "display": f"first{sep}second"}
+    hist.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+    assert cards.typed_requests("a", history=hist) == ["first second"]

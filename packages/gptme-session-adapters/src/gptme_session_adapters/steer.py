@@ -105,7 +105,8 @@ def _claude_bin() -> str:
 
 def _events(stream: str) -> list[dict]:
     out = []
-    for line in stream.splitlines():
+    # JSONL is newline-delimited; splitlines() would also break on U+2028 etc.
+    for line in stream.split("\n"):
         try:
             ev = json.loads(line)
         except ValueError:
