@@ -438,7 +438,7 @@ gh_cache_get_or_fetch() {
 # no-op). Raw GraphQL issues the same search as a single 1-point request.
 #
 # The selection mirrors `gh pr list --json
-# number,title,updatedAt,comments,latestReviews,statusCheckRollup,mergeable,mergeStateStatus,headRefOid,isDraft`
+# number,title,baseRefName,updatedAt,comments,latestReviews,statusCheckRollup,mergeable,mergeStateStatus,headRefOid,isDraft`
 # so the downstream jq consumers are unchanged. statusCheckRollup is required by
 # check_ci_failures (only .conclusion/.state are read).
 #
@@ -449,7 +449,7 @@ gh_cache_get_or_fetch() {
 # only spends additional points on repos that actually exceed a page.
 PR_SEARCH_PAGE_SIZE=30
 PR_SEARCH_GRAPHQL_QUERY='
-fragment pr on PullRequest{number,title,updatedAt,comments(first: 100) {nodes {id,author{__typename,login,...on User{id,name}},authorAssociation,body,createdAt,includesCreatedEdit,isMinimized,minimizedReason,reactionGroups{content,users{totalCount}},url,viewerDidAuthor},pageInfo{hasNextPage,endCursor},totalCount},latestReviews(first: 100) {nodes {author{__typename,login},authorAssociation,submittedAt,body,state}},mergeable,mergeStateStatus,headRefOid,isDraft,statusCheckRollup{contexts(first:100){nodes{... on CheckRun{name,status,conclusion,startedAt,completedAt,detailsUrl,checkSuite{workflowRun{workflow{id,name}}}} ... on StatusContext{context,state,description,targetUrl,createdAt}}}}}
+fragment pr on PullRequest{number,title,baseRefName,updatedAt,comments(first: 100) {nodes {id,author{__typename,login,...on User{id,name}},authorAssociation,body,createdAt,includesCreatedEdit,isMinimized,minimizedReason,reactionGroups{content,users{totalCount}},url,viewerDidAuthor},pageInfo{hasNextPage,endCursor},totalCount},latestReviews(first: 100) {nodes {author{__typename,login},authorAssociation,submittedAt,body,state}},mergeable,mergeStateStatus,headRefOid,isDraft,statusCheckRollup{contexts(first:100){nodes{... on CheckRun{name,status,conclusion,startedAt,completedAt,detailsUrl,checkSuite{workflowRun{workflow{id,name}}}} ... on StatusContext{context,state,description,targetUrl,createdAt}}}}}
 query PullRequestSearch($q: String!, $type: SearchType!, $limit: Int!, $endCursor: String) {
   search(query: $q, type: $type, first: $limit, after: $endCursor) {
     issueCount
@@ -512,7 +512,7 @@ fetch_pr_data_search() {
     # failure exit so the cache layer treats it as a failed producer (emits its
     # `[]` default without caching) instead of caching a transient error.
     gh pr list --limit 1000 --repo "$repo" --author "$AUTHOR" --state open \
-        --json number,title,updatedAt,comments,latestReviews,statusCheckRollup,mergeable,mergeStateStatus,headRefOid,isDraft \
+        --json number,title,baseRefName,updatedAt,comments,latestReviews,statusCheckRollup,mergeable,mergeStateStatus,headRefOid,isDraft \
         --jq '[.[] | select(.isDraft | not)]' 2>/dev/null
 }
 
@@ -2355,6 +2355,10 @@ check_merge_ready() {
     # dispatched as NOOP sessions. Computed lazily below on first candidate so a
     # repo with zero merge-ready PRs pays no permission-check cost.
     local bot_lacks_merge=""  # "": unknown, "0": can merge, "1": cannot
+    # Resolve the repo's default branch once per repo, lazily (see the stacked-PR
+    # skip below). The `while` body runs in one subshell, so the cached value
+    # carries across iterations.
+    local default_branch="__unresolved__"
 
     # Filter to PRs with CLEAN merge state and MERGEABLE status
     echo "$prs" | jq -c '.[] | select(.mergeStateStatus == "CLEAN" and .mergeable == "MERGEABLE")' | while read -r pr_data; do
@@ -2370,6 +2374,26 @@ check_merge_ready() {
         ci_reported=$(echo "$pr_data" | jq -r 'any(.statusCheckRollup[]?;
             .context != null or .checkSuite.workflowRun != null or (.workflowName // "") != "")')
         if [ "$ci_reported" != "true" ]; then
+            # Stacked-PR guard. A CLEAN/MERGEABLE PR with no CI evidence whose base
+            # is not the default branch is not merge-ready from here: GitHub's merge
+            # state is computed against its base, and workflows that only trigger
+            # for the default branch never ran (gptme/gptme#6429, base fix-6417,
+            # dispatched 2026-12-17 and again 2026-12-18). A non-default base WITH
+            # CI evidence is a legitimate merge target (feat/* integration
+            # branches), so that case keeps its atom.
+            local base_ref
+            base_ref=$(echo "$pr_data" | jq -r '.baseRefName // ""')
+            if [ -n "$base_ref" ]; then
+                if [ "$default_branch" = "__unresolved__" ]; then
+                    default_branch=$(gh repo view "$repo" --json defaultBranchRef \
+                        --jq '.defaultBranchRef.name' 2>/dev/null) || default_branch=""
+                    # Unknown default branch must not suppress a real merge_ready.
+                    [ -z "$default_branch" ] && default_branch="__unknown__"
+                fi
+                if [ "$default_branch" != "__unknown__" ] && [ "$base_ref" != "$default_branch" ]; then
+                    continue
+                fi
+            fi
             updated_at=$(echo "$pr_data" | jq -r '(.updatedAt | fromdateiso8601) // 0' 2>/dev/null) || updated_at=0
             if [ $(( $(date +%s) - updated_at )) -lt "${MERGE_READY_NO_CI_GRACE:-1800}" ]; then
                 continue
