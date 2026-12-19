@@ -79,6 +79,11 @@ def _live_chroma_ids(db: Path) -> set[str]:
         tables = {
             row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
+        if "segments" not in tables and "collections" not in tables:
+            raise ChromaCatalogError(
+                f"{db} has neither 'segments' nor 'collections' table; "
+                "refusing to treat all segment dirs as orphans"
+            )
         ids: set[str] = set()
         if "segments" in tables:
             ids.update(
