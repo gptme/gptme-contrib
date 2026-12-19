@@ -1515,7 +1515,8 @@ class Indexer:
         # Check pattern matches if filters are specified
         if path_filters:
             # Get both the full path and relative components for matching
-            source_str = str(source_path)
+            # Globs split on "/", so Windows separators have to be converted
+            source_str = source_path.as_posix()
             source_name = source_path.name
             source_parts = source_path.parts
 
@@ -1534,15 +1535,17 @@ class Indexer:
                     # Convert pattern to parts for matching
                     pattern_path = Path(pattern)
                     pattern_parts = pattern_path.parts
+                    glob_pattern = pattern.replace(os.sep, "/")
 
                     # Try different matching strategies
                     if (
-                        _segment_glob_match(source_str, pattern)
-                        or _segment_glob_match(source_str, f"**/{pattern}")
+                        _segment_glob_match(source_str, glob_pattern)
+                        or _segment_glob_match(source_str, f"**/{glob_pattern}")
                         or (
                             len(pattern_parts) <= len(source_parts)
                             and _segment_glob_match(
-                                str(Path(*source_parts[-len(pattern_parts) :])), pattern
+                                Path(*source_parts[-len(pattern_parts) :]).as_posix(),
+                                glob_pattern,
                             )
                         )
                     ):
