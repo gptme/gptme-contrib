@@ -820,3 +820,16 @@ def test_sweep_cli_passes_ungated_interval(tmp_path: Path, monkeypatch) -> None:
     [receipt] = json.loads(result.output)
     checked = datetime.fromisoformat(receipt["last_checked"])
     assert datetime.fromisoformat(receipt["next_eligible"]) - checked == timedelta(hours=2)
+
+
+def test_gate_added_after_ungated_probe_is_not_held_by_long_interval(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    path = _write(tasks, "t", probe=f"echo x >> {marker}; exit 1")
+    sweep(tasks, now=NOW, ungated_interval=timedelta(days=1))
+    post = frontmatter.load(path)
+    post.metadata["gate"] = {"kind": "event", "deadline": FUTURE}
+    path.write_text(frontmatter.dumps(post))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=16), ungated_interval=timedelta(days=1))
+    assert r.result == "waiting", r
+    assert marker.read_text().count("x") == 2

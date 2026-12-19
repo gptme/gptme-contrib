@@ -346,12 +346,18 @@ def _evaluate(
     if floor is not None and now < floor:
         return receipt("waiting", "wait", f"wait floor {_iso(floor)} not reached", floor), gate
 
-    def throttled(source: str) -> Receipt | None:
+    def throttled(source: str, cap: timedelta | None = None) -> Receipt | None:
         # A floor receipt records authored deferral, not an executed probe.
         # The current metadata above is authoritative after wait edits/removal.
         if prior and prior.get("source") == "wait":
             return None
         eligible = _parse_iso((prior or {}).get("next_eligible"))
+        # A gated probe never waits longer than *cap* since the last check, even
+        # when the prior receipt came from a longer --ungated-interval (the gate
+        # was added after a gateless probe); otherwise its timeout would slip.
+        last = _parse_iso((prior or {}).get("last_checked"))
+        if cap is not None and eligible is not None and last is not None:
+            eligible = min(eligible, last + cap)
         if not force and eligible is not None and now < eligible:
             return receipt(
                 "skipped", source, f"probe not eligible until {_iso(eligible)}", eligible
@@ -398,9 +404,11 @@ def _evaluate(
             "deadline reached" if ok else "deadline not reached",
         )
     elif kind is GateKind.TASK:
-        result = throttled("gate:task") or run_watch("gate:task", event_interval)
+        result = throttled("gate:task", event_interval) or run_watch("gate:task", event_interval)
     elif kind is GateKind.EVENT:
-        result = throttled("gate:event probe") or run_watch("gate:event", event_interval)
+        result = throttled("gate:event probe", event_interval) or run_watch(
+            "gate:event", event_interval
+        )
     else:  # decision: only a human answer (an edit to the task) resolves it
         result = receipt("waiting", "gate:decision", f"awaiting {gate.actor}: {gate.question}")
 
