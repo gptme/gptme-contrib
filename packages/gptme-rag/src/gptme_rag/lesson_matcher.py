@@ -870,7 +870,7 @@ def _score_skill_descriptor(lesson: dict[str, Any], prompt_lower: str) -> tuple[
 # ---------------------------------------------------------------------------
 
 #: On-disk cache schema. Bump when the lesson dict shape or parsing semantics change.
-_CACHE_VERSION = 5
+_CACHE_VERSION = 6
 
 #: A file whose mtime is this close to (or after) the moment we observed it is
 #: "racily clean", as git calls it: a later write inside the same filesystem

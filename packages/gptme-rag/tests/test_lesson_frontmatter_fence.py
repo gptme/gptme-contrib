@@ -50,7 +50,8 @@ def test_scan_cache_from_old_parser_is_not_trusted(tmp_path):
     cache_file.write_text(
         json.dumps(
             {
-                "version": 4,
+                # v5 is what master (the truncating parser) wrote before this fix
+                "version": 5,
                 "files": {
                     str(path.resolve()): {
                         "mtime_ns": stat.st_mtime_ns,
