@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,15 @@ def test_frontmatter_fence_accepts_crlf():
     )
     assert fm.get("match", {}).get("keywords") == ["alpha"], fm
     assert body.startswith("# Body")
+
+
+def test_frontmatter_fence_accepts_crlf_without_pyyaml(monkeypatch):
+    """The regex fallback must also see CRLF frontmatter (``$`` stops at ``\\n``)."""
+    monkeypatch.setitem(sys.modules, "yaml", None)  # `import yaml` -> ImportError
+    fm, _ = extract_frontmatter(
+        "---\r\ndescription: x\r\nmatch:\r\n  keywords: [alpha]\r\n---\r\n# Body\r\n"
+    )
+    assert fm.get("match", {}).get("keywords") == ["alpha"], fm
 
 
 def test_scan_cache_from_old_parser_is_not_trusted(tmp_path):

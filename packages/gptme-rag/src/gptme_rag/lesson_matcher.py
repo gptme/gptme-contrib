@@ -490,7 +490,8 @@ def extract_frontmatter(content: str) -> tuple[dict[str, Any], str]:
     if not m:
         return {}, content
 
-    fm_str = m.group(1)
+    # The regex fallback below anchors on ``$``, which only matches before ``\n``.
+    fm_str = m.group(1).replace("\r\n", "\n")
     body = content[m.end() :].strip()
 
     try:
