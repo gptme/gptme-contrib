@@ -110,6 +110,19 @@ class XAIRealtimeClient(OpenAIRealtimeClient):
     # degree as OpenAI's; keep the historical behaviour (log, don't tear down)
     # until verified against the live API.
     _FAIL_CLOSED_ON_SESSION_ERROR = False
+    # xAI speaks a gate response and adds it to the conversation even when asked
+    # for text out-of-band (verified live 2026-12-17); see the base class.
+    _SPEECH_GATE_ITEMS_IN_CONVERSATION = True
+
+    def _speech_gate_response_params(self, tag: str) -> dict[str, Any]:
+        """Beta-shape gate response (``modalities``).
+
+        xAI ignores both the modality and ``conversation: "none"``; the base
+        class drops the gate's audio and deletes its item.
+        """
+        params = super()._speech_gate_response_params(tag)
+        params["modalities"] = params.pop("output_modalities")
+        return params
 
     def _build_session_params(self, instructions: str, tools: list[dict]) -> dict:
         """xAI still speaks the flat, beta-style session shape.
@@ -126,12 +139,7 @@ class XAIRealtimeClient(OpenAIRealtimeClient):
             "voice": cfg.voice,
             "input_audio_format": cfg.input_format,
             "output_audio_format": cfg.output_format,
-            "turn_detection": {
-                "type": cfg.turn_detection,
-                "threshold": cfg.vad_threshold,
-                "silence_duration_ms": cfg.vad_silence_duration_ms,
-                "prefix_padding_ms": cfg.vad_prefix_padding_ms,
-            },
+            "turn_detection": self._turn_detection_params(),
             "tools": tools,
         }
         if cfg.output_speed is not None:

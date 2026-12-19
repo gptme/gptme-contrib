@@ -337,3 +337,166 @@ def test_xai_client_low_threshold_keeps_grok_prefix_default() -> None:
         "silence_duration_ms": 500,
         "prefix_padding_ms": 150,
     }
+
+
+def test_xai_speech_gate_uses_flat_shape() -> None:
+    client = XAIRealtimeClient(
+        api_key="test-key", session_config=SessionConfig(speech_gate=True)
+    )
+    params = client._build_session_params("You are Bob.", [])
+    assert params["turn_detection"]["create_response"] is False
+    gate = client._speech_gate_response_params("1")
+    assert gate["modalities"] == ["text"]
+    assert "output_modalities" not in gate
+    assert gate["conversation"] == "none"
+
+
+def test_xai_speech_gate_drops_gate_audio_and_deletes_its_item() -> None:
+    """xAI speaks the gate answer into the conversation; none of it may reach
+    the caller or the next reply's context."""
+
+    async def _exercise() -> None:
+        heard: list[bytes] = []
+        said: list[str] = []
+        client = XAIRealtimeClient(
+            api_key="test-key",
+            session_config=SessionConfig(speech_gate=True),
+            on_audio=heard.append,
+            on_ai_transcript=said.append,
+        )
+        ws = _FakeWebSocket()
+        client._ws = ws  # type: ignore[assignment]
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        for _ in range(5):
+            await asyncio.sleep(0)
+        tag = ws.sent[0]["response"]["metadata"]["gptme_speech_gate"]
+        gate = {"id": "r1", "metadata": {"gptme_speech_gate": tag}}
+        await client._handle_event({"type": "response.created", "response": gate})
+        await client._handle_event(
+            {
+                "type": "response.output_audio.delta",
+                "response_id": "r1",
+                "delta": base64.b64encode(b"\x01\x02").decode(),
+            }
+        )
+        await client._handle_event(
+            {
+                "type": "response.output_audio_transcript.done",
+                "response_id": "r1",
+                "transcript": "SPEAK",
+            }
+        )
+        await client._handle_event(
+            {
+                "type": "response.done",
+                # xAI repeats the id at the top level (seen live 2026-12-17).
+                "response_id": "r1",
+                "response": {
+                    **gate,
+                    "status": "completed",
+                    "output": [{"id": "item1", "content": [{"transcript": "SPEAK"}]}],
+                },
+            }
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert heard == [] and said == []
+        assert [e["type"] for e in ws.sent[1:]] == [
+            "conversation.item.delete",
+            "response.create",
+        ]
+        assert ws.sent[1]["item_id"] == "item1"
+
+    asyncio.run(_exercise())
+
+
+def test_xai_gate_item_delete_is_bounded_when_the_send_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled item-delete send must not wedge the receive loop."""
+    monkeypatch.setattr(
+        "gptme_voice.realtime.openai_client._SPEECH_GATE_CANCEL_WAIT_SECONDS", 0.05
+    )
+
+    class _StallingWebSocket(_FakeWebSocket):
+        async def send(self, message: str) -> None:
+            if json.loads(message)["type"] == "conversation.item.delete":
+                await asyncio.sleep(30)
+            await super().send(message)
+
+    async def _exercise() -> None:
+        client = XAIRealtimeClient(
+            api_key="test-key", session_config=SessionConfig(speech_gate=True)
+        )
+        ws = _StallingWebSocket()
+        client._ws = ws  # type: ignore[assignment]
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        for _ in range(5):
+            await asyncio.sleep(0)
+        tag = ws.sent[0]["response"]["metadata"]["gptme_speech_gate"]
+        gate = {"id": "r1", "metadata": {"gptme_speech_gate": tag}}
+        await client._handle_event({"type": "response.created", "response": gate})
+        done = {
+            "type": "response.done",
+            "response": {
+                **gate,
+                "status": "completed",
+                "output": [{"id": "item1", "content": [{"transcript": "SPEAK"}]}],
+            },
+        }
+        # Returns within the bound instead of awaiting the 30s send.
+        await asyncio.wait_for(client._handle_event(done), 2.0)
+
+    asyncio.run(_exercise())
+
+
+def test_xai_speech_gate_never_runs_tools_from_a_gate_response() -> None:
+    """Seen live: xAI emitted hangup/subagent calls inside a gate response."""
+
+    async def _exercise() -> None:
+        calls: list[str] = []
+        client = XAIRealtimeClient(
+            api_key="test-key",
+            session_config=SessionConfig(speech_gate=True),
+            on_function_call=lambda name, args: calls.append(name),
+        )
+        assert client._speech_gate_response_params("1")["tool_choice"] == "none"
+        client._speech_gate_response_ids.add("r1")
+        ws = _QueuedWebSocket()
+        client._ws = ws  # type: ignore[assignment]
+        await ws.feed(
+            {
+                "type": "response.function_call_arguments.done",
+                "response_id": "r1",
+                "call_id": "c1",
+                "name": "hangup",
+                "arguments": "{}",
+            }
+        )
+        await ws.close()
+        await client._receive_loop()
+        await asyncio.sleep(0)
+        assert calls == [] and client._tool_tasks == set()
+
+    asyncio.run(_exercise())
+
+
+class _QueuedWebSocket(_FakeWebSocket):
+    def __init__(self) -> None:
+        super().__init__()
+        self._incoming: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def feed(self, event: dict) -> None:
+        await self._incoming.put(json.dumps(event))
+
+    def __aiter__(self) -> "_QueuedWebSocket":
+        return self
+
+    async def __anext__(self) -> str:
+        message = await self._incoming.get()
+        if message is None:
+            raise StopAsyncIteration
+        return message
+
+    async def close(self) -> None:
+        await self._incoming.put(None)
