@@ -1305,15 +1305,14 @@ def write_alignment_grade(
             if graded is not None:
                 store.rewrite([record if i == graded else r for i, r in enumerate(rows)])
                 return True
-        # The graded row is gone, but a newer row with this id may remain. Start
-        # over from what is in the file now; returns False if nothing is left.
-        logger.warning("Row for %s was archived while judging; retrying", session_id)
-        return write_alignment_grade(
-            session_id=session_id,
-            verdict=verdict,
-            sessions_dir=sessions_dir,
-            extra_fields=extra_fields,
-        )
+        # The graded row is gone. Don't retry onto a sibling that shares the
+        # session ID: the verdict was computed from the archived row's
+        # trajectory, so stamping it on another row would grade the wrong
+        # record (and overwrite its own grade if it has one). Returning False
+        # matches the result for a session that isn't in the store.
+        if rows:
+            logger.warning("Row for %s was archived while judging; grade not saved", session_id)
+        return False
     return False
 
 

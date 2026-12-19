@@ -85,14 +85,15 @@ def test_archived_row_sharing_the_judged_id_is_not_restored(
     assert len(store.load_all(include_archives=True)) == 2
 
 
-def test_newer_row_is_graded_when_the_older_one_is_archived(
+def test_newer_row_is_not_graded_when_the_judged_row_is_archived(
     tmp_path: Path, rotate_mid_write
 ) -> None:
+    """The verdict belongs to the archived row, not to its same-id sibling."""
     store = _store(tmp_path, ("target", OLD), ("target", RECENT))
     with rotate_mid_write(store):
-        assert _judge(store, "target")
+        assert not _judge(store, "target")
     rows = store.load_all()
-    assert [(r.timestamp, r.llm_judge_score) for r in rows] == [(RECENT, 0.8)]
+    assert [(r.timestamp, r.llm_judge_score) for r in rows] == [(RECENT, None)]
     assert len(store.load_all(include_archives=True)) == 2
 
 
@@ -101,6 +102,21 @@ def test_row_without_a_timestamp_is_still_graded(tmp_path: Path) -> None:
     store.path.write_text('{"session_id": "target"}\n')
     assert _judge(store, "target")
     assert [r.llm_judge_score for r in store.load_all()] == [0.8]
+
+
+def test_rows_sharing_a_key_do_not_overwrite_each_other(tmp_path: Path) -> None:
+    """Timestamp-less rows share ``(id, None)``; only the graded one changes."""
+    store = SessionStore(tmp_path)
+    store.path.write_text(
+        '{"session_id": "target", "session_label": "graded"}\n'
+        '{"session_id": "target", "session_label": "untouched"}\n'
+    )
+    assert _judge(store, "target")
+    rows = store.load_all()
+    assert [(r.session_label, r.llm_judge_score) for r in rows] == [
+        ("graded", 0.8),
+        ("untouched", None),
+    ]
 
 
 def test_row_appended_during_the_write_is_not_dropped(tmp_path: Path) -> None:
