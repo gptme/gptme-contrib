@@ -77,7 +77,14 @@ def test_non_secret_names_are_not_redacted(text: str) -> None:
 
 def test_secret_env_name_rule_accepts_pass_suffix(monkeypatch) -> None:
     """The env layer collects ``DB_PASS``/``MYSQL_PASS`` but not ``BYPASS``."""
+    import os
+
     from redact import secret_env_names
+
+    # Hermetic: start from an empty environment so ambient variables cannot
+    # leak into (or mask) the assertions below.
+    for ambient in list(os.environ):
+        monkeypatch.delenv(ambient)
 
     for name in ("DB_PASS", "MYSQL_PASS", "GITHUB_TOKENS", "OPENAI_API_KEY"):
         monkeypatch.setenv(name, SECRET)
