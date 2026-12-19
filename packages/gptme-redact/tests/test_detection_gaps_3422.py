@@ -44,6 +44,7 @@ def _categories(text: str) -> list[tuple[str, Severity]]:
         "DB_PASS='Pass.word(1)'",
         "DB_PASS=Pa55(x)",
         "DB_PASS=Summer(2024)",
+        "db_pass = decrypt(Zq9xVb7mN3kL2pR8)",
         "['db_pass' => 'Summer(2024)']",
         '{"db_pass": "Summer(2024)"}',
         'DB_PASS="yes"',

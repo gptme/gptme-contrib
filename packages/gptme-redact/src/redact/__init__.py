@@ -97,10 +97,11 @@ _PASS_TAIL = re.compile(r"_PASS\W*\Z", re.IGNORECASE)
 _PASS_FLAG_VALUES = frozenset(
     {"true", "false", "yes", "no", "on", "off", "none", "null", "nil"}
 )
-# An unquoted call to a snake_case callee, not a literal. A mixed-case head
-# (``Pa55(x)``, ``Summer(2024)``) is a plausible password, so it stays blocked;
+# An unquoted call to a snake_case callee with a lowercase identifier argument,
+# not a literal. A mixed-case head or argument (``Pa55(x)``, ``Summer(2024)``,
+# ``decrypt(Zq9xVb7mN3kL2pR8)``) is a plausible password, so it stays blocked;
 # camelCase calls are an accepted false positive.
-_CALL_EXPR = re.compile(r"[a-z_][a-z0-9_.]*\([^()\s]*\)\Z")
+_CALL_EXPR = re.compile(r"[a-z_][a-z0-9_.]*\((?:[a-z_][a-z0-9_.]*)?\)\Z")
 
 
 def _not_pass_flag(m: re.Match[str]) -> bool:
