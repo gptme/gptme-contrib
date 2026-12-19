@@ -2,6 +2,7 @@
 
 import logging
 import os
+import subprocess
 import time
 from pathlib import Path
 from threading import Lock, Timer
@@ -13,6 +14,9 @@ from watchdog.observers import Observer
 from .indexer import Indexer
 
 logger = logging.getLogger(__name__)
+
+# Bound `git check-ignore`: it runs under the watcher lock on every event.
+_GIT_CHECK_IGNORE_TIMEOUT_S = 5
 
 
 class IndexEventHandler(FileSystemEventHandler):
@@ -43,7 +47,13 @@ class IndexEventHandler(FileSystemEventHandler):
     def on_modified(self, event: FileSystemEvent) -> None:
         """Handle file modification events."""
         src = str(event.src_path)
-        if not event.is_directory and self._should_process(src):
+        if event.is_directory or not self._should_process(src, check_gitignore=False):
+            return
+        if self._is_gitignored(Path(src)):
+            # Indexed before it became ignored: drop the now-stale chunks
+            # instead of leaving outdated content searchable.
+            self._queue_deletion(Path(src))
+        else:
             self._queue_update(Path(src))
 
     def on_created(self, event: FileSystemEvent) -> None:
@@ -66,7 +76,9 @@ class IndexEventHandler(FileSystemEventHandler):
             # node_modules or __pycache__) may hold indexed sources.
             if not self._is_persist_path(Path(src)):
                 self._delete_directory(Path(src).resolve())
-        elif self._should_process(src):
+        elif self._should_process(src, check_gitignore=False):
+            # Cleanup must not consult gitignore: a file indexed before it was
+            # ignored still has chunks that need removing.
             self._queue_deletion(Path(src))
 
     def _delete_directory(self, directory: Path) -> None:
@@ -104,14 +116,60 @@ class IndexEventHandler(FileSystemEventHandler):
         except Exception as e:
             logger.error(f"Error removing directory {directory} from index: {e}", exc_info=True)
 
-    def _should_process(self, path: str) -> bool:
-        """Check if a file should be processed based on pattern and ignore patterns."""
+    def _should_process(self, path: str, *, check_gitignore: bool = True) -> bool:
+        """Check if a file should be processed based on pattern, ignore patterns, and gitignore.
+
+        Pass ``check_gitignore=False`` when removing a path from the index: the
+        path may have been indexed before it became ignored.
+        """
         path_obj = Path(path)
         if self._is_persist_path(path_obj):
             return False
-        return path_obj.match(self.pattern) and not any(
-            path_obj.match(pattern) for pattern in self.ignore_patterns
-        )
+        if not path_obj.match(self.pattern):
+            return False
+        if any(path_obj.match(pattern) for pattern in self.ignore_patterns):
+            return False
+        return not (check_gitignore and self._is_gitignored(path_obj))
+
+    def _is_gitignored(self, path: Path) -> bool:
+        """Check whether ``path`` is excluded by gitignore rules.
+
+        Mirrors ``Indexer.index_directory``: uses ``git check-ignore`` inside
+        a git repository (preserving tracked files that match ``.gitignore``,
+        matching ``git ls-files --cached --others --exclude-standard``), and
+        falls back to ``Indexer._load_gitignore`` / ``_is_ignored`` outside git.
+        """
+        abs_path = path.absolute()
+        check_dir = abs_path.parent
+        while not check_dir.is_dir() and check_dir.parent != check_dir:
+            check_dir = check_dir.parent
+        if not check_dir.is_dir():
+            return False
+
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(check_dir), "check-ignore", "-q", "--", str(abs_path)],
+                capture_output=True,
+                check=False,
+                timeout=_GIT_CHECK_IGNORE_TIMEOUT_S,
+            )
+            if result.returncode == 0:
+                return True
+            if result.returncode == 1:
+                return False
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+        # Not in a git repo (exit 128) or git unavailable: fall back to .gitignore parsing.
+        load_gitignore = getattr(self.indexer, "_load_gitignore", None)
+        is_ignored = getattr(self.indexer, "_is_ignored", None)
+        if callable(load_gitignore) and callable(is_ignored):
+            specs = load_gitignore(check_dir)
+            return bool(is_ignored(abs_path, specs))
+
+        fallback = Indexer.__new__(Indexer)
+        specs = fallback._load_gitignore(check_dir)
+        return fallback._is_ignored(abs_path, specs)
 
     def _queue_update(self, path: Path) -> None:
         """Queue a file for update with debouncing.
@@ -236,8 +294,10 @@ class IndexEventHandler(FileSystemEventHandler):
             if pending_src is not None:
                 pending_src.cancel()
 
-            # Remove old file from index if it was being tracked
-            if self._should_process(src_str):
+            # Remove old file from index if it was being tracked. Gitignore is
+            # not consulted: the source may have been indexed before it was
+            # ignored, and its chunks must not outlive the rename.
+            if self._should_process(src_str, check_gitignore=False):
                 logger.debug(f"Removing old path from index: {src_path}")
                 try:
                     self.indexer.delete_documents({"source": str(src_path)})
@@ -249,7 +309,17 @@ class IndexEventHandler(FileSystemEventHandler):
                     logger.warning(f"Error removing old path {src_path} from index: {e}")
 
             # Index the file at its new location if it matches our patterns
-            if self._should_process(dest_str):
+            dest_eligible = self._should_process(dest_str, check_gitignore=False)
+            if dest_eligible and self._is_gitignored(Path(dest_str)):
+                # The destination is gitignored but may have been indexed before
+                # it was (e.g. an editor's atomic save over it): drop the stale
+                # chunks rather than leave the old content searchable.
+                try:
+                    self.indexer.delete_documents({"source": str(dest_path)})
+                    self.indexer.cache.clear()
+                except Exception as e:
+                    logger.warning(f"Error removing ignored destination {dest_path}: {e}")
+            elif dest_eligible:
                 logger.info(f"Indexing moved file at new location: {dest_path}")
 
                 # A pending or already-fired timer belongs to the old dest.
@@ -360,6 +430,11 @@ class IndexEventHandler(FileSystemEventHandler):
         # Skip if matches ignore patterns
         if any(path.match(pattern) for pattern in self.ignore_patterns):
             logger.debug(f"Skipping file matching ignore pattern: {path}")
+            return True
+
+        # Skip if excluded by gitignore
+        if self._is_gitignored(path):
+            logger.debug(f"Skipping gitignored file: {path}")
             return True
 
         logger.debug(f"File will be processed: {path}")
