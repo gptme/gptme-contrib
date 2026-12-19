@@ -688,9 +688,12 @@ def test_watcher_processes_tracked_file_even_if_matching_gitignore(tmp_path):
     assert handler._should_process(str(tracked)) is True
 
 
-def test_watcher_does_not_process_gitignored_file_in_non_git_dir(tmp_path):
+def test_watcher_does_not_process_gitignored_file_in_non_git_dir(tmp_path, monkeypatch):
     """Non-git directories fall back to .gitignore rules just like index_directory."""
     from gptme_rag.indexing.watcher import IndexEventHandler
+
+    # Keep git from discovering an enclosing repo, so the fallback is exercised.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
 
     root = tmp_path / "plain"
     root.mkdir()
@@ -750,3 +753,78 @@ def test_watcher_delete_queues_cleanup_when_file_became_gitignored(tmp_path):
     handler.on_deleted(FileDeletedEvent(str(gone)))
 
     assert queued == [gone]
+
+
+def test_watcher_modify_queues_cleanup_when_file_became_gitignored(tmp_path):
+    """Editing a file indexed before it was gitignored drops its stale chunks.
+
+    Review finding on #3462: ``notes.md`` indexed, added to ``.gitignore``, then
+    edited. ``on_modified`` used to drop the event, leaving outdated content
+    searchable (``_prune_missing_sources`` ignores files that still exist).
+    """
+    root = _git_repo_ignoring(tmp_path, "notes.md")
+    note = root / "notes.md"
+    note.write_text("edited")
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md")
+    deletions, updates = [], []
+    handler._queue_deletion = deletions.append  # type: ignore[method-assign]
+    handler._queue_update = updates.append  # type: ignore[method-assign]
+
+    handler.on_modified(FileModifiedEvent(str(note)))
+
+    assert deletions == [note]
+    assert updates == []
+
+
+def test_watcher_modify_still_queues_update_for_unignored_file(tmp_path):
+    root = _git_repo_ignoring(tmp_path, "notes.md")
+    ok = root / "ok.md"
+    ok.write_text("edited")
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md")
+    deletions, updates = [], []
+    handler._queue_deletion = deletions.append  # type: ignore[method-assign]
+    handler._queue_update = updates.append  # type: ignore[method-assign]
+
+    handler.on_modified(FileModifiedEvent(str(ok)))
+
+    assert updates == [ok]
+    assert deletions == []
+
+
+def test_watcher_move_drops_dest_chunks_when_dest_became_gitignored(tmp_path):
+    """An atomic save (``notes.md.tmp`` -> ``notes.md``) over a now-ignored file
+    must remove the destination's old chunks instead of silently skipping it."""
+    root = _git_repo_ignoring(tmp_path, "notes.md")
+    src = root / "notes.md.tmp"
+    dest = root / "notes.md"
+    src.write_text("new")
+    dest.write_text("new")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+
+    IndexEventHandler(indexer, pattern="**/*.md")._process_move(FileMovedEvent(str(src), str(dest)))
+
+    assert {"source": str(dest.resolve())} in indexer.deleted
+
+
+def test_git_check_ignore_timeout_falls_back_to_gitignore_parsing(tmp_path, monkeypatch):
+    """A hung ``git check-ignore`` must not stall the watcher; .gitignore parsing takes over."""
+    import subprocess
+
+    from gptme_rag.indexing import watcher as watcher_mod
+
+    root = tmp_path / "plain"
+    root.mkdir()
+    (root / ".gitignore").write_text("secret.md\n")
+    secret = root / "secret.md"
+    secret.write_text("x")
+    seen = {}
+
+    def _hang(*args, **kwargs):
+        seen["timeout"] = kwargs.get("timeout")
+        raise subprocess.TimeoutExpired(cmd="git", timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(watcher_mod.subprocess, "run", _hang)
+
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md")
+    assert handler._is_gitignored(secret) is True
+    assert seen["timeout"] is not None
