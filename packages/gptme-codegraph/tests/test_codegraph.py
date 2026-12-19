@@ -1372,3 +1372,31 @@ def test_cross_file_call_graph_rust_path_qualified_no_collision(tmp_path: Path):
     assert "other::parse" in callees.get("main::run", set())
     assert "main::run" in callers.get("utils::parse", set())
     assert "main::run" in callers.get("other::parse", set())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            b"# coding: latin-1\ndef funci\xf3n():\n    pass\n", id="latin-1-cookie"
+        ),
+        pytest.param(b"def funci\xf3n():\n    pass\n", id="latin-1-no-cookie"),
+        pytest.param(
+            b"# \xf3\ndef funci\xc3\xb3n():\n    pass\n", id="stray-byte-in-utf-8"
+        ),
+    ],
+)
+def test_parse_file_non_utf8_identifier(tmp_path, source):
+    pytest.importorskip("tree_sitter_python")
+    path = tmp_path / "mod.py"
+    path.write_bytes(source)
+
+    assert [s.name for s in parse_file(path).symbols] == ["funci\xf3n"]
+
+
+def test_parse_file_honors_python_coding_cookie(tmp_path):
+    pytest.importorskip("tree_sitter_python")
+    path = tmp_path / "mod.py"
+    path.write_bytes("# coding: cp1251\ndef функция():\n    pass\n".encode("cp1251"))
+
+    assert [s.name for s in parse_file(path).symbols] == ["функция"]
