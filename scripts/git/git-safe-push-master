@@ -562,6 +562,8 @@ push_failure_or_retry_race() {
         return 2
     fi
     if [ "$hook_rejected" -eq 1 ]; then
+        # Keep the hook's reason visible: if every attempt ends here, it is the real cause.
+        cat "$output_file" >&2
         echo "  Push attempt $attempt rejected by the pre-push hook, but the remote advanced meanwhile; recomputing..." >&2
     else
         echo "  Push attempt $attempt rejected because the remote raced ahead, recomputing..." >&2

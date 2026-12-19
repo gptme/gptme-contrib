@@ -17,7 +17,10 @@ SAFE_PUSH = REPO_ROOT / "scripts" / "git" / "git-safe-push-master"
 REAL_GIT = shutil.which("git") or "git"
 
 # Refuses when the remote tip is unknown locally, like a range-bounding guard.
-NEEDS_REMOTE_TIP = 'git cat-file -e "$remote_sha" 2>/dev/null || exit 1'
+NEEDS_REMOTE_TIP = (
+    'git cat-file -e "$remote_sha" 2>/dev/null || '
+    '{ echo "hook: unknown remote tip" >&2; exit 1; }'
+)
 ALWAYS_REJECT = "exit 1"
 
 
@@ -107,6 +110,7 @@ def test_hook_rejection_from_lost_race_is_retried(tmp_path: Path) -> None:
     files = _git("ls-tree", "--name-only", "master", cwd=bare).splitlines()
     assert files == ["base.txt", "local.txt", "sibling.txt"]
     assert hook_runs == 2, "the hook must judge the retried push too"
+    assert "hook: unknown remote tip" in res.stderr, "the hook's reason stays visible"
 
 
 @pytest.mark.parametrize(
