@@ -32,6 +32,21 @@ CODEX_SOL = panel.PanelReviewer(
     effort="medium",
 )
 
+CODEX_USAGE_LIMIT = (
+    "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to "
+    "purchase more credits or try again at Dec 21st, 2026 10:09 PM."
+)
+#: Codex prints this on stderr whatever the turn failed on.
+CODEX_APPROVAL_ADVICE = (
+    "To disable approval prompts for this and future turns, pass "
+    "`--config 'approval_policy=\"never\"'` to `codex exec resume`."
+)
+_CODEX_RC1 = "codex exec rc=1: "
+_LONG_HTTP_BODY = "status 400: " + "x" * 288
+_LONG_HTTP_BODY_IN_ROW = (_CODEX_RC1 + _LONG_HTTP_BODY)[
+    : panel._ROW_ERROR_LIMIT - len(panel._REVIEW_ERROR_PREFIX)
+][len(_CODEX_RC1) :]
+
 CLAUDE_SONNET = panel.PanelReviewer(
     key="claude-code:sonnet",
     family="anthropic",
@@ -286,6 +301,105 @@ class TestTransports:
         assert Path(seen["cmd"][0]).name == "codex"
         assert seen["cmd"][1:4] == ["exec", "-m", "gpt-6.1-sol"]
         assert "read-only" in seen["cmd"] and seen["stdin"] == "PROMPT"
+
+    @pytest.mark.parametrize(
+        ("events", "expected"),
+        [
+            # Captured from codex-cli 0.177.3 on an exhausted subscription.
+            (
+                [
+                    {"type": "thread.started", "thread_id": "t"},
+                    {"type": "turn.started"},
+                    {"type": "error", "message": CODEX_USAGE_LIMIT},
+                    {"type": "turn.failed", "error": {"message": CODEX_USAGE_LIMIT}},
+                ],
+                CODEX_USAGE_LIMIT,
+            ),
+            # The final failure wins over an earlier retry notice.
+            (
+                [
+                    {"type": "error", "message": "Reconnecting... 1/5"},
+                    {"type": "turn.failed", "error": {"message": "stream closed"}},
+                ],
+                "stream closed",
+            ),
+            # Died without `turn.failed`: the notice may be stale, so keep stderr.
+            (
+                [{"type": "error", "message": "Reconnecting... 1/5"}],
+                f"{CODEX_APPROVAL_ADVICE} (last error event: Reconnecting... 1/5)",
+            ),
+            # Provider messages can carry a whole response body.
+            (
+                [
+                    {
+                        "type": "turn.failed",
+                        "error": {"message": "status 400:\n  " + "x" * 999},
+                    }
+                ],
+                "status 400: " + "x" * 288,
+            ),
+            (
+                [{"type": "error", "message": "status 400:\n  " + "x" * 999}],
+                # Notice fills the row budget; stderr would push the event out.
+                _LONG_HTTP_BODY_IN_ROW,
+            ),
+            # No error event: stderr is still the best account there is.
+            ([{"type": "turn.failed", "error": None}], CODEX_APPROVAL_ADVICE),
+        ],
+    )
+    def test_codex_failure_reports_its_error_event(self, monkeypatch, events, expected):
+        stdout = "\n".join(json.dumps(e) for e in events)
+        monkeypatch.setattr(
+            panel,
+            "_run_bounded",
+            lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 1, stdout, CODEX_APPROVAL_ADVICE
+            ),
+        )
+        with pytest.raises(ReviewError) as exc:
+            panel.codex_transport(CODEX_SOL, "PROMPT", 5)
+        assert str(exc.value) == f"codex exec rc=1: {expected}"
+
+    def test_codex_error_event_survives_row_when_stderr_is_long(self, monkeypatch):
+        # Codex stderr commonly exceeds 270 chars. run_reviewer prefixes
+        # "ReviewError: "; row() keeps [:300], so a suffix after a long
+        # stderr tail used to vanish from PanelReviewError.reviewer_rows.
+        stderr = (CODEX_APPROVAL_ADVICE + " ") * 3
+        assert len(" ".join(stderr.split())) > 270
+        stdout = json.dumps({"type": "error", "message": "Reconnecting... 1/5"})
+        monkeypatch.setattr(
+            panel,
+            "_run_bounded",
+            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout, stderr),
+        )
+        res = panel.run_reviewer(CODEX_SOL, "p", prices=PRICES)
+        row = res.row()
+        assert not res.ok
+        assert "Reconnecting... 1/5" in row["error"]
+        assert "approval_policy" in row["error"]
+        assert len(row["error"]) <= 300
+
+    @pytest.mark.parametrize("notice_length", [248, 249, 250])
+    @pytest.mark.parametrize("rc", [0, 1])
+    def test_codex_notice_at_stderr_budget_boundary(
+        self, monkeypatch, notice_length, rc
+    ):
+        # Exercise codex_transport through its caller, including rc=0 without
+        # an agent message. These lengths leave one, zero, or negative room.
+        notice = "n" * notice_length
+        stdout = json.dumps({"type": "error", "message": notice})
+        monkeypatch.setattr(
+            panel,
+            "_run_bounded",
+            lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, rc, stdout, CODEX_APPROVAL_ADVICE * 10
+            ),
+        )
+        res = panel.run_reviewer(CODEX_SOL, "p", prices=PRICES)
+        assert not res.ok
+        assert len(res.error) <= 300
+        assert notice in res.error
+        assert res.row()["error"] == res.error
 
     def test_claude_is_toolless_hookless_and_reports_list_cost(self, monkeypatch):
         payload = {
