@@ -17,7 +17,8 @@ idle ones are kept as a compact (offset, inode) record. An idle file with a tool
 call still open also keeps its extractor, for up to ``warm_horizon``, so the
 result of a long silent call is still paired with it. Every retired file keeps
 its session id and working directory, so a session that resumes after going
-idle (Codex writes its id only at the top of the rollout) keeps its identity.
+idle (Codex writes its id only at the top of the rollout) keeps its identity. A
+rollout first followed from the middle has its identity read from the part skipped.
 
 Files that appear after startup are read from the start. The follower drops
 events older than the discovery window to avoid replaying moved or copied
@@ -679,10 +680,31 @@ class Follower:
 
     def _extractor(self, f: _File) -> Extractor:
         if f.extractor is None:
-            f.extractor = self._new_extractor(f.harness, f.path)
+            ex = self._new_extractor(f.harness, f.path)
             if f.harness == "gptme":
-                f.extractor.cwd = gptme_workspace(f.path.parent)
+                ex.cwd = gptme_workspace(f.path.parent)
+            elif f.harness == "codex" and f.offset:
+                self._seed_codex_identity(ex, f.path, f.offset)
+            f.extractor = ex  # only once seeded, so a failed read is retried
         return f.extractor
+
+    @staticmethod
+    def _seed_codex_identity(ex: Extractor, path: Path, end: int) -> None:
+        """Feed the identity records before ``end``: Codex does not restate them.
+
+        Raises OSError if the file cannot be read.
+        """
+        with open(path, "rb") as fh:
+            while fh.tell() < end and (line := fh.readline()):
+                # Cheap filter: most bytes are tool output, not worth parsing.
+                if b'"session_meta"' not in line and b'"turn_context"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("type") in ("session_meta", "turn_context"):
+                    ex.feed(rec)
 
     def _read(self, f: _File) -> list[AgentEvent]:
         try:
@@ -698,6 +720,7 @@ class Follower:
         if st.st_size == f.offset:
             return []
         try:
+            ex = self._extractor(f)  # before the offset moves: it may read what was skipped
             with open(f.path, "rb") as fh:
                 fh.seek(f.offset)
                 chunk = fh.read(st.st_size - f.offset)
@@ -707,7 +730,6 @@ class Follower:
         lines = (f.buf + chunk).split(b"\n")
         f.buf = lines.pop()
 
-        ex = self._extractor(f)
         events: list[AgentEvent] = []
         for line in lines:
             if not line.strip():
