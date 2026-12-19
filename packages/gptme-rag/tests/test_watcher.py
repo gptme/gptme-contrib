@@ -589,3 +589,58 @@ def test_watcher_move_drops_dest_chunks_when_content_unreadable(tmp_path, monkey
     IndexEventHandler(indexer)._process_move(event)
 
     assert {"source": str(dest.resolve())} in indexer.deleted
+
+
+def _replace_indexed_note_with_escaping_link(tmp_path, indexer):
+    """An indexed file that is later replaced by a link to a file outside the tree."""
+    watched, _, _ = _watched_tree_with_links(tmp_path)
+    note = watched / "docs" / "note.txt"
+    indexer.index_file(note)
+    indexed = str(note.resolve())
+    assert indexed in _indexed_sources(indexer)
+    note.unlink()
+    note.symlink_to(tmp_path / "secret.txt")
+    return watched, note, indexed
+
+
+def test_watcher_drops_chunks_of_a_file_replaced_by_an_escaping_link(tmp_path, indexer):
+    watched, note, indexed = _replace_indexed_note_with_escaping_link(tmp_path, indexer)
+    handler = IndexEventHandler(indexer, roots=[watched])
+    try:
+        handler.on_modified(FileModifiedEvent(str(note)))
+        assert not handler._timers
+    finally:
+        handler.cancel_pending_updates()
+
+    assert indexed not in _indexed_sources(indexer)
+
+
+def test_watcher_drops_chunks_when_a_queued_update_finds_an_escaping_link(tmp_path, indexer):
+    watched, note, indexed = _replace_indexed_note_with_escaping_link(tmp_path, indexer)
+    handler = IndexEventHandler(indexer, roots=[watched])
+
+    # The timer was queued while the file was regular, so it carries the plain path.
+    handler._process_update(watched / "docs" / "note.txt")
+
+    assert indexed not in _indexed_sources(indexer)
+
+
+def test_watcher_drops_chunks_when_a_move_lands_an_escaping_link(tmp_path, indexer):
+    watched, note, indexed = _replace_indexed_note_with_escaping_link(tmp_path, indexer)
+    handler = IndexEventHandler(indexer, roots=[watched])
+
+    handler.on_moved(FileMovedEvent(str(watched / "elsewhere.txt"), str(note)))
+
+    assert indexed not in _indexed_sources(indexer)
+
+
+def test_file_watcher_start_prunes_files_replaced_by_escaping_links(tmp_path, indexer):
+    """After a restart, a source that is now a link out of the tree must not linger."""
+    watched, _, indexed = _replace_indexed_note_with_escaping_link(tmp_path, indexer)
+    secret = str((tmp_path / "secret.txt").resolve())
+
+    with FileWatcher(indexer, [str(watched)], update_delay=0):
+        sources = _indexed_sources(indexer)
+
+    assert indexed not in sources
+    assert secret not in sources

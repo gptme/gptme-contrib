@@ -76,3 +76,16 @@ def test_get_valid_files_refuses_symlinks_that_leave_the_tree(tmp_path, git):
     assert indexer._get_valid_files(root_link, "**/*.md") == expected
     # So is a single file passed by name.
     assert indexer._get_valid_files(repo / "escape.md") == {secret.resolve()}
+
+
+def test_get_valid_files_falls_back_to_glob_without_a_git_executable(tmp_path, monkeypatch):
+    """A missing git binary raises FileNotFoundError, not CalledProcessError."""
+    (tmp_path / "note.md").write_text("hello\n")
+
+    def no_git(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr("gptme_rag.indexing.indexer.subprocess.run", no_git)
+
+    indexer = Indexer.__new__(Indexer)
+    assert indexer._get_valid_files(tmp_path, "**/*.md") == {(tmp_path / "note.md").resolve()}

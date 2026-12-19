@@ -125,6 +125,9 @@ class IndexEventHandler(FileSystemEventHandler):
         resolved_path = path.resolve()
 
         with self._lock:
+            if self._leaves_roots(path):
+                self._drop_replaced_source(path)
+                return
             if self._should_skip_file(path, set()):
                 return
 
@@ -184,6 +187,7 @@ class IndexEventHandler(FileSystemEventHandler):
         logger.debug(f"Processing update for {path}")
         # Checked again here: the file may have become a link since it was queued.
         if self._leaves_roots(path):
+            self._drop_replaced_source(path)
             return
 
         try:
@@ -254,6 +258,10 @@ class IndexEventHandler(FileSystemEventHandler):
                     logger.debug(f"Deleted old documents for: {src_path}")
                 except Exception as e:
                     logger.warning(f"Error removing old path {src_path} from index: {e}")
+
+            # A move onto an out-of-tree link replaces whatever was indexed there.
+            if self._should_process(dest_str) and self._leaves_roots(Path(dest_str)):
+                self._drop_replaced_source(Path(dest_str))
 
             # Index the file at its new location if it matches our patterns
             if self._should_process(dest_str) and not self._leaves_roots(Path(dest_str)):
@@ -384,6 +392,23 @@ class IndexEventHandler(FileSystemEventHandler):
             return False
         logger.warning(f"Skipping symlink that leaves the watched tree: {path} -> {resolved}")
         return True
+
+    def _drop_replaced_source(self, path: Path) -> None:
+        """Drop chunks stored for a file that has since become an out-of-tree link.
+
+        Sources are stored under the file's resolved path, which was ``path``
+        itself before it turned into a link. Only the leaf is looked up: a link
+        higher up would name another corpus's sources, which are not ours to drop.
+        """
+        parent = Path(os.path.realpath(path.parent))
+        if self._roots is None or not any(parent.is_relative_to(r) for r in self._roots):
+            return
+        source = str(parent / path.name)
+        try:
+            self.indexer.delete_documents({"source": source})
+            self.indexer.cache.clear()
+        except Exception as e:
+            logger.warning(f"Error removing replaced source {source} from index: {e}")
 
     def _is_persist_path(self, path: Path) -> bool:
         """Skip the indexer's persist dir — those files are the index, not corpus."""
@@ -597,7 +622,14 @@ class FileWatcher:
             if meta
             and isinstance(source := meta.get("source"), str)
             and (source == root or source.startswith(prefix) or source in dangling)
-            and not os.path.isfile(source)
+            and (
+                not os.path.isfile(source)
+                # A file under root that was replaced by a link to outside it.
+                or (
+                    source.startswith(prefix)
+                    and not Path(os.path.realpath(source)).is_relative_to(root)
+                )
+            )
         }
         for source in sorted(missing):
             self.indexer.delete_documents({"source": source})
