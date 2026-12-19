@@ -38,8 +38,13 @@ from typing import TypeVar, cast
 
 if __package__:
     from . import cache_metadata
+    from .gitprobe import _is_git_ignored, _is_git_worktree
 else:
     import cache_metadata  # type: ignore[no-redef,import-not-found]
+    from gitprobe import (  # type: ignore[no-redef,import-not-found]
+        _is_git_ignored,
+        _is_git_worktree,
+    )
 
 # ---------------------------------------------------------------------------
 # Language mapping
@@ -333,14 +338,16 @@ class SymbolIndex:
 def _iter_source_files(directory: Path) -> list[Path]:
     """Return source files under ``directory``, skipping junk dirs.
 
-    Uses ``git ls-files`` when the directory is a git repository, falling
-    back to ``rglob`` for non-git directories or when git is unavailable.
-    Supports Python, TypeScript/JavaScript, and Rust.
+    Uses ``git ls-files`` when the directory is inside a git work tree,
+    falling back to ``rglob`` for non-git directories or when git is
+    unavailable. Supports Python, TypeScript/JavaScript, and Rust.
     """
     # When directory is a git repo, use git ls-files — faster and avoids
     # vendored deps (node_modules, .venv, etc.) and generated files.
-    git_dir = directory / ".git"
-    if git_dir.exists() and git_dir.is_dir():
+    # An ignored directory (vendored checkout, build output) goes to rglob: git
+    # would list only its force-added files, so the result would swing with
+    # ``git add -f`` instead of reflecting what the user pointed at.
+    if _is_git_worktree(directory) and not _is_git_ignored(directory):
         try:
             # -z: NUL-separated, unquoted paths (non-ASCII names stay intact).
             # --others --exclude-standard: include new files not yet added.
@@ -366,14 +373,15 @@ def _iter_source_files(directory: Path) -> list[Path]:
                     directory / os.fsdecode(p) for p in result.stdout.split(b"\0") if p
                 }
                 # The index can still list files deleted from the worktree.
-                # An empty result is authoritative: falling back to rglob
-                # would pick up files git ignores.
-                return sorted(
+                found = sorted(
                     fp
                     for fp in listed
                     if fp.is_file() and not _is_noise_path(fp, directory)
                 )
-        except (subprocess.TimeoutExpired, FileNotFoundError):
+                # An empty result is authoritative: falling back to rglob
+                # would pick up files git ignores.
+                return found
+        except (subprocess.TimeoutExpired, OSError):
             pass
 
     files: list[Path] = []

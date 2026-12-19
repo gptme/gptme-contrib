@@ -153,3 +153,67 @@ def test_sqlite_cache_stays_fresh_with_relative_directory(tmp_path, monkeypatch)
         assert cache.load() is not None
     finally:
         cache.close()
+
+
+# --- Finding 2 (#3406): git layout detection must not require a .git directory ---
+def test_iter_source_files_respects_gitignore_in_subdirectory(tmp_path):
+    root = _repo(tmp_path / "repo")
+    pkg = root / "pkg"
+    pkg.mkdir()
+    (root / ".gitignore").write_text("pkg/ignored.py\n")
+    (pkg / "keep.py").write_text("def keep():\n    pass\n")
+    (pkg / "ignored.py").write_text("def ignored():\n    pass\n")
+    _git(root, "add", "pkg/keep.py", ".gitignore")
+    listed = {p.name for p in core._iter_source_files(pkg)}
+    assert listed == {"keep.py"}, listed
+
+
+def test_iter_source_files_respects_gitignore_in_linked_worktree(tmp_path):
+    main = _repo(tmp_path / "main")
+    (main / "keep.py").write_text("def keep():\n    pass\n")
+    (main / ".gitignore").write_text("ignored.py\n")
+    _git(main, "add", "keep.py", ".gitignore")
+    _git(main, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    linked = tmp_path / "linked"
+    _git(main, "worktree", "add", "-q", str(linked))
+    # .git is a file in a linked worktree.
+    assert (linked / ".git").is_file()
+    (linked / "ignored.py").write_text("def ignored():\n    pass\n")
+    listed = {p.name for p in core._iter_source_files(linked)}
+    assert listed == {"keep.py"}, listed
+
+
+def test_iter_source_files_on_a_file_does_not_raise(tmp_path):
+    # ``--directory a.py`` passes a regular file as cwd: NotADirectoryError.
+    f = tmp_path / "a.py"
+    f.write_text("def a():\n    pass\n")
+    assert core._iter_source_files(f) == []
+
+
+def test_iter_source_files_indexes_gitignored_directory(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("vendor/\n")
+    (repo / "vendor").mkdir()
+    (repo / "vendor" / "lib.py").write_text("def lib():\n    pass\n")
+    _git(repo, "add", ".gitignore")
+    # Asking about the ignored directory itself: git lists nothing there, but
+    # the sources are what the user pointed at.
+    listed = {p.name for p in core._iter_source_files(repo / "vendor")}
+    assert listed == {"lib.py"}, listed
+    # The repo root still honours the ignore rule.
+    assert {p.name for p in core._iter_source_files(repo)} == set()
+
+
+def test_iter_source_files_ignored_directory_with_force_added_file(tmp_path):
+    # ``git add -f vendor/a.py`` makes ``ls-files`` list one file in an ignored
+    # directory; discovery must not flip between "one file" and "all files".
+    repo = _repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("vendor/\n")
+    (repo / "vendor").mkdir()
+    (repo / "vendor" / "a.py").write_text("def a():\n    pass\n")
+    (repo / "vendor" / "b.py").write_text("def b():\n    pass\n")
+    _git(repo, "add", ".gitignore")
+    before = {p.name for p in core._iter_source_files(repo / "vendor")}
+    _git(repo, "add", "-f", "vendor/a.py")
+    after = {p.name for p in core._iter_source_files(repo / "vendor")}
+    assert before == after == {"a.py", "b.py"}, (before, after)
