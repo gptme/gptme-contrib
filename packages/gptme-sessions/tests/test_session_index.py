@@ -320,6 +320,38 @@ def test_build_index_without_records_preserves_join_of_changed_session(
     assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
 
 
+def test_build_index_without_records_preserves_join_after_unreadable_reread(
+    corpus: list[Path],
+) -> None:
+    """A torn/invalid rewrite must not drop the ledger join for records=None.
+
+    The reviewer path: join, write the same invalid UTF-8 prefix
+    ``test_unreadable_transcript_does_not_stop_the_build`` uses, rebuild
+    without records, restore the file, rebuild without records again.
+    """
+    rec = SessionRecord(
+        session_id="rec-join",
+        outcome="productive",
+        category="code",
+        deliverables=["abc123"],
+        trajectory_path=str(corpus[0]),
+    )
+    query = "SELECT record_id, outcome, category, deliverables FROM sessions WHERE session_id LIKE '%alpha'"
+    build_index(paths=corpus, records=[rec])
+    original = corpus[0].read_bytes()
+    corpus[0].write_bytes(b'\xff\xfe{"role": "user"}\n')
+
+    stats = build_index(paths=corpus)
+    assert stats.failed == 1
+    assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
+
+    corpus[0].write_bytes(original)
+    stats = build_index(paths=corpus)
+    assert stats.indexed == 1
+    assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
+    assert read_turns("rec-join")[0] == "2026-03-01-alpha"
+
+
 def test_build_index_with_empty_records_stream_clears_join_columns(corpus: list[Path]) -> None:
     rec = SessionRecord(
         session_id="rec-join",
