@@ -17,12 +17,17 @@ from aw_watcher_agent import __version__, cli
 @pytest.mark.parametrize("strict", [False, True])
 @pytest.mark.parametrize("command", ["tail-claude-code", "tail-codex"])
 @pytest.mark.parametrize(
-    "body_error",
-    [None, http.client.IncompleteRead(b"truncated", 100), ConnectionResetError("reset")],
-    ids=["connection-refused", "short-error-body", "reset-error-body"],
+    ("body_error", "invalid_server"),
+    [
+        (None, False),
+        (http.client.IncompleteRead(b"truncated", 100), False),
+        (ConnectionResetError("reset"), False),
+        (None, True),
+    ],
+    ids=["connection-refused", "short-error-body", "reset-error-body", "invalid-server"],
 )
 def test_disconnected_server_stops_after_first_request(
-    tmp_path, monkeypatch, capsys, strict, command, body_error
+    tmp_path, monkeypatch, capsys, strict, command, body_error, invalid_server
 ):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
@@ -73,16 +78,16 @@ def test_disconnected_server_stops_after_first_request(
     # Reserve an unlistened port: real connection refusal, without a port race.
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
-        server = f"http://127.0.0.1:{reserved.getsockname()[1]}"
+        server = "localhost" if invalid_server else f"http://127.0.0.1:{reserved.getsockname()[1]}"
         argv = (["--strict"] if strict else []) + [command, "--server", server]
         assert cli.main(argv) == int(strict)
 
     output = capsys.readouterr()
-    assert len(requests) == 1
+    assert len(requests) == (0 if invalid_server else 1)
     assert output.out == ""
     assert len(output.err.splitlines()) == 1
     assert server in output.err
-    assert "Start ActivityWatch" in output.err
+    assert ("use http://" if invalid_server else "Start ActivityWatch") in output.err
     assert "--server" in output.err
     assert not list((tmp_path / "state").rglob("*.json"))
 

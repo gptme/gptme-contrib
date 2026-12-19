@@ -21,7 +21,7 @@ import http.client
 import json
 import urllib.error
 import urllib.request
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -68,6 +68,11 @@ class AWClient:
 
     def __init__(self, server: str = DEFAULT_SERVER, timeout: float = 5.0) -> None:
         self.server = server.rstrip("/")
+        parsed = urlsplit(self.server)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise AWClientError(
+                f"invalid --server URL {server!r}; use http://host:port or https://host:port"
+            )
         self.timeout = timeout
 
     def _request(self, method: str, path: str, body: Any | None = None) -> tuple[int, Any]:
