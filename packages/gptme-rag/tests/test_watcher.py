@@ -456,3 +456,66 @@ def test_watcher_move_keeps_dest_chunks_when_reindex_fails(tmp_path):
 
     dest_where = {"source": str(dest.resolve())}
     assert dest_where not in indexer.deleted
+
+
+class _FlakyReindexIndexer(_FailingReindexIndexer):
+    """Fails ``index_file`` a fixed number of times, then records success."""
+
+    def __init__(self, persist_directory, failures: int):
+        super().__init__(persist_directory)
+        self.failures = failures
+        self.index_calls: list = []
+
+    def index_file(self, path) -> int:
+        self.index_calls.append(path)
+        if len(self.index_calls) <= self.failures:
+            raise RuntimeError("embedding backend unavailable")
+        return 1
+
+    def search(self, *args, **kwargs):
+        if not self.index_calls:
+            return [], [], None
+        doc = SimpleNamespace(metadata={"source": str(self.index_calls[-1])})
+        return [doc], [], None
+
+
+def test_watcher_move_retries_a_failed_reindex_without_dropping_chunks(tmp_path, monkeypatch):
+    """A transient index failure on a move is retried, not treated as final.
+
+    The move path must not delete the destination before reindexing: it retries
+    the index call (``max_attempts``), so one failed embed neither loses the
+    previous chunks nor skips the new content.
+    """
+    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    src = tmp_path / "note.md.tmp"
+    dest = tmp_path / "note.md"
+    src.write_text("hello")
+    dest.write_text("old")
+    indexer = _FlakyReindexIndexer(tmp_path / "index", failures=2)
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer)._process_move(event)
+
+    assert {"source": str(dest.resolve())} not in indexer.deleted
+    assert len(indexer.index_calls) == 3
+
+
+def test_watcher_move_drops_dest_chunks_when_content_unreadable(tmp_path, monkeypatch):
+    """An unreadable replacement drops the old dest chunks after all read attempts.
+
+    This is the only remaining delete on a move, and it is deliberate: the
+    destination was replaced on disk, so its previous chunks describe content
+    that no longer exists there. It runs only after the read retries are
+    exhausted; the pre-fix code deleted before even trying to read.
+    """
+    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    src = tmp_path / "note.md.tmp"
+    dest = tmp_path / "note.md"
+    src.write_text("hello")
+    dest.write_bytes(b"\xff\xfe\x00binary")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer)._process_move(event)
+
+    assert {"source": str(dest.resolve())} in indexer.deleted
