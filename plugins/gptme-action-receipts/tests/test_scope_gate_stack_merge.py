@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -304,3 +305,63 @@ def test_wrapped_merge_after_a_flag_with_a_quoted_spaced_value_is_caught(repos, 
     """
     ok, _ = repos
     assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # erbot's round-2 misses: an escaped quote in the value, a newline in
+        # it, and a quoted value joined to more text.
+        'ssh host \'gh --subject "a\\" b" pr merge 3 -R evil/x\'',
+        "ssh host 'gh --subject \"a\nb\" pr merge 3 -R evil/x'",
+        "ssh host 'gh --subject \"a b\"c pr merge 3 -R evil/x'",
+        # A quoted word that starts like a flag but holds spaces.
+        "ssh host 'gh --subject \"-a b c\" pr merge 3 -R evil/x'",
+    ],
+)
+def test_wrapped_merge_after_an_escaped_multiline_or_suffixed_value_is_caught(
+    repos, cmd
+):
+    ok, _ = repos
+    assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
+
+
+@pytest.mark.parametrize("word", ["-x", "$x", '"$x"', '"-x y"', "-x a"])
+def test_a_long_run_of_flag_words_does_not_hang_the_hook(repos, word):
+    """The leading words are unambiguous: a word cannot be both a flag and the
+    previous flag's value, so ``gh -x -x ...`` is not 2^N work
+    (gptme/gptme-contrib#3401 round 2, P1). 20k characters, no merge."""
+    ok, _ = repos
+    cmd = "echo ok; gh " + (word + " ") * (20_000 // (len(word) + 1))
+    start = time.perf_counter()
+    check_scope_decision("shell", cmd, ok, ok)
+    assert time.perf_counter() - start < 0.5
+
+
+@pytest.mark.parametrize("filler", ["gh ", "gh -x pr ", "gh \\\n", "gh -x\n"])
+def test_many_gh_starts_do_not_make_the_merge_scan_quadratic(repos, filler):
+    """Every ``gh`` restarts the fallback pattern; none may rescan the whole tail."""
+    ok, _ = repos
+    cmd = "echo ok; " + filler * (20_000 // len(filler))
+    start = time.perf_counter()
+    check_scope_decision("shell", cmd, ok, ok)
+    assert time.perf_counter() - start < 0.5
+
+
+def test_a_merge_after_thousands_of_flag_words_is_still_caught(repos):
+    ok, _ = repos
+    cmd = "ssh host 'gh " + "-x " * 3000 + "pr merge 3 -R evil/x'"
+    start = time.perf_counter()
+    assert check_scope_decision("shell", cmd, ok, ok).violation
+    assert time.perf_counter() - start < 0.5
+
+
+@pytest.mark.parametrize("filler", ["gh ", 'gh "-x ', "gh '-x ", "gh -x "])
+def test_merge_text_too_long_to_scan_fails_closed(repos, filler):
+    """Past the scan ceiling, text naming ``gh`` and ``merge`` is denied, not
+    scanned for as long as the input allows (quadratic in the worst case)."""
+    ok, _ = repos
+    cmd = "ssh host '" + filler * 3000 + " pr merge 3 -R a/b'"
+    start = time.perf_counter()
+    assert check_scope_decision("shell", cmd, ok, ok).violation
+    assert time.perf_counter() - start < 0.5

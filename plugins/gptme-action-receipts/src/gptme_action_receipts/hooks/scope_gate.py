@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from gptme_action_receipts.hooks import merge_scan
 from gptme_action_receipts.hooks.shell_text import (  # noqa: F401
     _DIR_CHANGE_RE,
     _GH_SHORT_BOOL,
@@ -1588,11 +1589,7 @@ def _segment_and_words(
 
 # Each entry: (pattern_re, scope_key, extractor_fn); a leading expansion (``gh $X stack merge``) may hide a subcommand
 _SCOPE_CHECKS: list[tuple[str, str, Any]] = [
-    (
-        r"gh(?:-stack|\s+(?:(?:[\"']*(?:-|[$`])\S*)\s+(?:\"[^\"\n]*\"\s+|'[^'\n]*'\s+|\S+\s+)?|\\\r?\n[ \t]*)*(?:(?:[^\s;|&'\"`()\\]+[^\S\n]+|\\\r?\n[ \t]*)*?pr|(?:ext|extension|extensions)\s+exec\s+stack|stack))\s+merge\b",  # noqa: E501
-        "merge_repos",
-        _extract_gh_repo,
-    ),
+    (merge_scan.MERGE_FALLBACK_PATTERN, "merge_repos", _extract_gh_repo),
     (
         r"git\s+(?:\S+\s+)*?push\b"
         # The force flag must be a word of this same command: not a ``-f``
@@ -1816,6 +1813,9 @@ def _check_scope_inner(
     # inside an ``awk`` program, is checked on its own command segment against
     # the base directory.
     for pattern, scope_key, extractor in _SCOPE_CHECKS:
+        if scope_key == "merge_repos" and (skip := merge_scan.skip(target)) is not None:
+            actions.extend(skip)
+            continue
         for m in re.finditer(pattern, target, re.IGNORECASE):
             # The pattern's lazy prefix can start at an earlier ``git status``
             # of the same line; the command it names starts at the last
