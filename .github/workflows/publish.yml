@@ -161,7 +161,7 @@ jobs:
                   (p.split("/", 1)[0] if "/" in p else p[:-3])
                   for p in zf.namelist()
                   if not p.split("/", 1)[0].endswith((".dist-info", ".data"))
-                  and ("/" in p or p.endswith(".py"))
+                  and p.endswith(".py")
               })
           assert mods, f"No importable top-level modules found in {sys.argv[1]}"
           for m in mods:
