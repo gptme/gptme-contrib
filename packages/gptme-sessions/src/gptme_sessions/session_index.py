@@ -726,7 +726,9 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
     key_by_path = {p: k for p, k in conn.execute("SELECT path, key FROM sessions")}
     wanted: dict[int, tuple[Any, ...]] = {}
     resolved: dict[str, str] = {}
+    saw_any = False
     for rec in records:
+        saw_any = True
         if not rec.trajectory_path:
             continue
         raw = rec.trajectory_path
@@ -743,6 +745,8 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
                 rec.cost_usd,
                 json.dumps(rec.deliverables) if rec.deliverables else None,
             )
+    if not saw_any:
+        return
     columns = ", ".join(fields)
     current = {
         row[0]: row[1:]
@@ -827,7 +831,8 @@ def build_index(
                     pending = 0
             if progress:
                 progress(i + 1, len(found))
-        _join_records(conn, () if records is None else records)
+        if records is not None:
+            _join_records(conn, records)
         conn.execute(
             "INSERT OR REPLACE INTO meta VALUES ('updated_at', ?)",
             (datetime.now(timezone.utc).isoformat(timespec="seconds"),),
