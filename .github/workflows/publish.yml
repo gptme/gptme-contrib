@@ -152,6 +152,22 @@ jobs:
             uv pip install --dry-run --python "$py" "${whl}[$all_extras]"
           fi
           uv pip install --python "$py" "${whl}${extras:+[$extras]}"
+          # Import every top-level module/package shipped in the wheel so
+          # script-less packages (e.g. gptme-usage) are still smoke-tested.
+          "$py" -I - "$whl" <<'PY'
+          import importlib, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              mods = sorted({
+                  (p.split("/", 1)[0] if "/" in p else p[:-3])
+                  for p in zf.namelist()
+                  if not p.split("/", 1)[0].endswith((".dist-info", ".data"))
+                  and p.endswith(".py")
+              })
+          assert mods, f"No importable top-level modules found in {sys.argv[1]}"
+          for m in mods:
+              importlib.import_module(m)
+          print("Imported top-level modules:", ", ".join(mods))
+          PY
           for s in $scripts; do
             echo "::group::$s --help"
             "/tmp/wheel-smoke/bin/$s" --help
