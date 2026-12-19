@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import re
-import re._parser as re_parser
+
+try:
+    import re._parser as re_parser
+except ImportError:  # Python 3.10: re is a module, not a package
+    import sre_parse as re_parser
 
 import pytest
 
