@@ -163,6 +163,15 @@ def test_pi_header_after_other_records_rejects_malformed_json(tmp_path: Path) ->
         parse_trajectory(path)
 
 
+def test_pi_header_after_a_malformed_line_stays_strict(tmp_path: Path) -> None:
+    # The malformed line is skipped while the format is unknown; once a Pi
+    # header appears, the file is Pi and the skip must surface rather than
+    # returning partial records.
+    path = _write(tmp_path / "s.jsonl", b"garbage\n", _row(PI))
+    with pytest.raises(PiSessionFormatError):
+        parse_trajectory(path)
+
+
 def test_skipped_mid_file_line_is_reported(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

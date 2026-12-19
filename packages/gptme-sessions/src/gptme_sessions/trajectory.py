@@ -211,6 +211,10 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
     undecodable_lines = 0
     salvaged_lines = 0
     last_bad_line = 0
+    # A malformed line skipped before the format is known. If a Pi header turns
+    # up later, the file is Pi and that skip must surface instead of returning
+    # partial records.
+    skipped_malformed: tuple[int, str] | None = None
     with open(jsonl_path, "rb") as f:
         for line_number, raw_line in enumerate(f, start=1):
             record: dict | None = None
@@ -253,12 +257,16 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
                         raise PiSessionFormatError(
                             f"invalid JSON in Pi session on line {line_number}: {exc.msg}"
                         ) from exc
+                    if skipped_malformed is None:
+                        skipped_malformed = (line_number, exc.msg)
                     continue
                 except (ValueError, RecursionError) as exc:
                     if pi_session:
                         raise PiSessionFormatError(
                             f"invalid JSON in Pi session on line {line_number}: {exc}"
                         ) from exc
+                    if skipped_malformed is None:
+                        skipped_malformed = (line_number, str(exc))
                     continue
                 if not isinstance(record, dict):
                     # A bare array/string/number line is not a trajectory
@@ -268,6 +276,8 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
                         raise PiSessionFormatError(
                             f"non-object record in Pi session on line {line_number}"
                         )
+                    if skipped_malformed is None:
+                        skipped_malformed = (line_number, "non-object record")
                     continue
             msgs.append(record)
             # Recognize a Pi session header wherever it appears, not only as
@@ -280,6 +290,11 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
     # refuse a file whose format header was the undecodable line.
     if decode_error and (not msgs or pi_session or undecodable_header):
         raise decode_error
+    # A malformed line seen before the Pi header was parsed was skipped while
+    # the format was unknown. Now that the file is known to be Pi, surface it.
+    if pi_session and skipped_malformed is not None:
+        line_number, message = skipped_malformed
+        raise PiSessionFormatError(f"invalid JSON in Pi session on line {line_number}: {message}")
     if undecodable_lines:
         skipped_lines = undecodable_lines - salvaged_lines
         details: list[str] = []
