@@ -2336,9 +2336,17 @@ class Indexer:
             return documents
 
         # Process files in order (least deep first)
+        is_dir = path.is_dir()
         for file_path in sorted(valid_files, key=lambda x: len(x.parts)):
             logger.debug(f"Processing {file_path}")
-            chunks = list(Document.from_file(file_path, processor=self.processor))
+            try:
+                chunks = list(Document.from_file(file_path, processor=self.processor))
+            except OSError as e:
+                if not is_dir:
+                    raise  # an explicitly requested file stays a hard error
+                # Listed, then deleted or unreadable: skip it, keep the tree.
+                logger.warning(f"Skipping {file_path}: {e}")
+                continue
             logger.debug(f"Created {len(chunks)} chunks from {file_path}")
             for i, chunk in enumerate(chunks):
                 logger.debug(
