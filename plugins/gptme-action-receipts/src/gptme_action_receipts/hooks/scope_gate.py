@@ -1194,7 +1194,8 @@ def _gh_action(
 ) -> tuple[str, str | None] | None:
     if len(words) > 1 and words[1] == "api":
         return _gh_api_action(words[2:], cwd, env)
-    flag_repo, global_repo, positionals, flags, i = None, None, [], [], 1
+    flag_repo, global_repo, flags, i = None, None, [], 1
+    positionals: list[str] = []
     while i < len(words):
         word = words[i]
         opt, eq, value = word.partition("=")
@@ -1232,8 +1233,8 @@ def _gh_action(
     selector = positionals[2] if len(positionals) > 2 else ""
     if positionals[0] == "stack":
         # No ``--repo``, only a number: an argument after the subcommand must
-        # not vouch, and an expansion cannot retarget it. A ``-R`` before it is
-        # gh's global flag and does name the target.
+        # not vouch, and an expansion cannot retarget it. A ``-R`` before it
+        # is gh's global flag and does name the target.
         flag_repo, selector = global_repo, ""
     else:
         # The shell fills these in before gh runs, so the text names no repo
@@ -1374,8 +1375,7 @@ def _sensitive_actions(
                         env = {}  # sudo resets the environment, not the directory
                     words = words[i:]
                     break
-        # After re-anchoring: a wrapper (``timeout 60 gh-stack merge 7``) hides it.
-        if words[0].rsplit("/", 1)[-1] == "gh-stack":
+        if words[0].rsplit("/", 1)[-1] == "gh-stack":  # after re-anchoring
             words = ["gh", "stack", *words[1:]]
         name, args = words[0], [w for w in words[1:] if w not in ("--", "-L", "-P")]
         if name == "cd":
