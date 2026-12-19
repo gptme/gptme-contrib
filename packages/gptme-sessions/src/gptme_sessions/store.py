@@ -114,8 +114,7 @@ def _parse_row(line: str, taken_ids: set[str]) -> SessionRecord:
         # this row rather than a second, duplicate row (#2338).
         record._store_invented[_DERIVED_ID_FIELD] = True
     if isinstance(data, dict) and not session_id:
-        content = {k: v for k, v in data.items() if v or k not in ("session_id", "timestamp")}
-        record.session_id = f"noid-{_line_digest(json.dumps(content, sort_keys=True))[:12]}"
+        record.session_id = _derived_id(data)
         record._store_invented[_DERIVED_ID_FIELD] = True
     if record._store_invented.get(_DERIVED_ID_FIELD):
         base, copy = record.session_id, 1
@@ -137,11 +136,19 @@ def _remember_stored(record: SessionRecord, line: str) -> None:
     setattr(record, "_store_base", line.strip())
 
 
+def _derived_id(data: dict) -> str:
+    """The id for an id-less row, from its fields (see ``_parse_row``)."""
+    content = {k: v for k, v in data.items() if v or k not in ("session_id", "timestamp")}
+    return f"noid-{_line_digest(json.dumps(content, sort_keys=True))[:12]}"
+
+
 def _row_key(line: str) -> tuple[str, str] | None:
     """Identify a stored row across updates: its session ID and timestamp.
 
-    A row without a session ID is identified by its content. ``None`` for a row
-    without a timestamp, which ``rotate()`` never archives.
+    An id-less row and the same row after its derived id was saved share a key.
+    So do identical id-less rows: the number that tells them apart depends on the
+    other rows in the file, and they are always archived together. ``None`` for a
+    row without a timestamp, which ``rotate()`` never archives.
     """
     try:
         data = json.loads(line)
@@ -151,7 +158,23 @@ def _row_key(line: str) -> tuple[str, str] | None:
         return None
     if not data["timestamp"]:
         return None
-    return str(data.get("session_id") or _line_digest(line)), data["timestamp"]
+    id_is_derived = data.pop(_DERIVED_ID_FIELD, False)
+    session_id = data.get("session_id")
+    if not session_id:
+        session_id = _derived_id(data)
+    elif id_is_derived:
+        session_id = "-".join(str(session_id).split("-")[:2])  # noid-<digest>[-<number>]
+    return str(session_id), data["timestamp"]
+
+
+def _changed_since_load(record: SessionRecord) -> bool:
+    """Whether the caller changed ``record`` since the store last read or wrote it."""
+    loaded = _parse_row(getattr(record, "_store_base"), set())
+    derived_id = record._store_invented.get("session_id")
+    if derived_id and loaded._store_invented.get("session_id"):
+        # Parsed alone, a numbered copy of an id-less row loses its number.
+        loaded.session_id = loaded._store_invented["session_id"] = derived_id
+    return _row_json(record) != _row_json(loaded)
 
 
 def _rewrite_row(record: SessionRecord, disk: SessionRecord, disk_line: str) -> str:
@@ -618,11 +641,7 @@ class SessionStore:
             return records
 
         gone = {index for index, key in loaded.items() if key in archived}
-        unsaved = sum(
-            _row_json(records[index])
-            != _row_json(_parse_row(getattr(records[index], "_store_base"), set()))
-            for index in gone
-        )
+        unsaved = sum(_changed_since_load(records[index]) for index in gone)
         if unsaved:
             logger.warning(
                 "%d changed record(s) were archived before they could be saved; "

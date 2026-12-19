@@ -95,6 +95,53 @@ def test_id_less_row_is_not_restored(tmp_path: Path) -> None:
     assert [r.timestamp for r in store.load_all()] == [RECENT]
 
 
+def test_id_less_row_saved_by_another_writer_before_rotation(tmp_path: Path, caplog) -> None:
+    """Another writer's rewrite() saves derived ids; the rows are still the same.
+
+    The two old rows are identical, so the second one's id is numbered.
+    """
+    store = SessionStore(sessions_dir=tmp_path)
+    lines = [{"model": "opus", "timestamp": ts} for ts in (OLD, OLD, RECENT)]
+    store.path.write_text("".join(json.dumps(d) + "\n" for d in lines), encoding="utf-8")
+    records = store.load_all()
+    store.rewrite(store.load_all())
+    assert store.rotate()["archived"] == 2
+
+    with caplog.at_level(logging.WARNING):
+        store.rewrite(records)
+
+    assert [r.timestamp for r in store.load_all()] == [RECENT]
+    assert not caplog.records  # the caller changed nothing
+
+
+def test_identical_id_less_rows_are_not_reported_as_changed(tmp_path: Path, caplog) -> None:
+    store = SessionStore(sessions_dir=tmp_path)
+    lines = [{"model": "opus", "timestamp": ts} for ts in (OLD, OLD, RECENT)]
+    store.path.write_text("".join(json.dumps(d) + "\n" for d in lines), encoding="utf-8")
+    records = store.load_all()
+    store.rotate()
+
+    with caplog.at_level(logging.WARNING):
+        store.rewrite(records)
+
+    assert [r.timestamp for r in store.load_all()] == [RECENT]
+    assert not caplog.records
+
+
+def test_change_to_numbered_id_less_row_is_reported(tmp_path: Path, caplog) -> None:
+    store = SessionStore(sessions_dir=tmp_path)
+    lines = [{"model": "opus", "timestamp": ts} for ts in (OLD, OLD, RECENT)]
+    store.path.write_text("".join(json.dumps(d) + "\n" for d in lines), encoding="utf-8")
+    records = store.load_all()
+    records[1].category = "code"
+    store.rotate()
+
+    with caplog.at_level(logging.WARNING):
+        store.rewrite(records)
+
+    assert "1 changed record(s) were archived" in caplog.text
+
+
 def test_new_record_matching_an_archived_row_is_written(tmp_path: Path) -> None:
     """Only rows loaded from the active file are dropped, not deliberate additions."""
     store = _store(tmp_path, ("old", OLD), ("recent", RECENT))
