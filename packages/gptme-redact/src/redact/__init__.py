@@ -81,45 +81,37 @@ def _is_pypi_token(m: re.Match[str]) -> bool:
     return not _PYPI_SLUG.fullmatch(matched) or bool(_PYPI_FLAT_TAIL.search(matched))
 
 
-# A secret-bearing name segment. Longer alternatives come first, and the
-# caller's trailing word boundary keeps ``PASS`` from matching inside
-# ``PASSWORD``/``PASSWD``. ``PASS`` covers the common ``DB_PASS``/
+# A secret-bearing name segment. ``PASS`` covers the common ``DB_PASS``/
 # ``MYSQL_PASS`` suffix (gptme/gptme-contrib#3422). It needs a preceding
-# underscore: the callers' SNAKE_CASE prefix is optional, so a bare ``PASS``
-# would also catch test-runner output (``--- PASS: TestLogin``, ``PASS: t``).
-#
-# Plurals are case-sensitive (``(?-i:…)``): they exist for env-var rotation
-# lists (``GITHUB_TOKENS``, ``OPENAI_API_KEYS``), which are uppercase. A
-# case-insensitive ``TOKENS`` would also swallow ordinary counts such as
-# ``max_tokens=4096``, and redacting those is a regression.
-_SECRET_KEYWORD = (
-    r"(?:PASSWORD|PASSWD|CREDENTIAL|SECRET|TOKEN|KEY|(?<=_)PASS"
-    r"|(?-i:PASSWORDS|PASSWDS|CREDENTIALS|SECRETS|TOKENS|KEYS))"
+# underscore, since the callers' SNAKE_CASE prefix is optional and a bare
+# ``PASS`` would catch test-runner output (``--- PASS: TestLogin``). The
+# callers' trailing ``\b`` keeps it from matching inside ``PASSWORD``/``PASSWD``.
+_SECRET_KEYWORD = r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|(?<=_)PASS)"
+
+# ``first_pass=true`` and ``forward_pass=12`` are flags and counters, not
+# passwords. Only names ending in ``_pass`` get this guard; a real
+# ``DB_PASS`` value is neither a boolean word nor a short integer.
+_PASS_TAIL = re.compile(r"_PASS\W*\Z", re.IGNORECASE)
+_PASS_FLAG_VALUES = frozenset(
+    {"true", "false", "yes", "no", "on", "off", "none", "null", "nil"}
 )
-
-# A plural keyword name carrying a bare integer is a count, not a credential:
-# ``MAX_TOKENS=4096``, ``NUM_KEYS=12``, ``GPTME_SHELL_TRUNC_POST_TOKENS=4``.
-# The plurals are case-sensitive so lowercase counts never match; this covers
-# the uppercase env-style spelling. Singular names are untouched
-# (``PASSWORD=12345678`` stays CRITICAL).
-# A count has few digits: 7 covers any token/key counter up to 9,999,999. An
-# 8+ digit all-digit value (``GITHUB_TOKENS=12345678``) is a numeric credential
-# and stays CRITICAL.
-_MAX_COUNT_DIGITS = 7
-_PLURAL_NAME_TAIL = re.compile(
-    r"(?-i:PASSWORDS|PASSWDS|CREDENTIALS|SECRETS|TOKENS|KEYS)\W*\Z"
-)
+_MAX_PASS_COUNT_DIGITS = 4
+# ``render_pass = create_render_pass(device)``: a call expression, not a literal.
+_CALL_EXPR = re.compile(r"[A-Za-z_][\w.]*\([^()\s]*\)\Z")
 
 
-def _not_plural_count(m: re.Match[str]) -> bool:
-    """False for ``<NAME>_TOKENS=4096``: a plural secret keyword with an integer value."""
-    # The unquoted value branch also captures trailing punctuation:
-    # ``client(MAX_TOKENS=4096)``, ``export MAX_TOKENS=4096;``, ``NUM_KEYS=12,``.
-    value = m.group("value").rstrip(".,;:!?)]}")
-    if not value.isascii() or not value.isdecimal() or len(value) > _MAX_COUNT_DIGITS:
-        return True
+def _not_pass_flag(m: re.Match[str]) -> bool:
+    """False for ``first_pass=true`` / ``forward_pass=12``: a flag or counter."""
     head = m.group(0)[: m.start("value") - m.start(0)]
-    return _PLURAL_NAME_TAIL.search(head) is None
+    if _PASS_TAIL.search(head.rstrip("=:\"' \t\r\n>-")) is None:
+        return True
+    raw = m.group("value").strip()
+    value = raw.rstrip(".,;:!?)]}\"'")
+    if value.lower() in _PASS_FLAG_VALUES or _CALL_EXPR.match(raw.rstrip(".,;:!?")):
+        return False
+    return not (
+        value.isascii() and value.isdecimal() and len(value) <= _MAX_PASS_COUNT_DIGITS
+    )
 
 
 # A secret-bearing assignment name: a secret keyword, optionally as the last
@@ -165,7 +157,7 @@ def _escaped_json_assignment(level: int) -> Pattern:
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
-        accept=_not_plural_count,
+        accept=_not_pass_flag,
     )
 
 
@@ -658,7 +650,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
-        accept=_not_plural_count,
+        accept=_not_pass_flag,
     ),
     *_ESCAPED_JSON_ASSIGNMENT_PATTERNS,
     # YAML block scalar: ``password: |`` (or ``>``, ``|-``, ``>+2`` ...) puts the
@@ -677,7 +669,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
-        accept=_not_plural_count,
+        accept=_not_pass_flag,
     ),
     # Secret-named assignment in free text (e.g. an exported .env snippet or a
     # logged `export COHERE_API_KEY=...` line) — the catch-all net of LAST resort.
@@ -736,7 +728,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
-        accept=_not_plural_count,
+        accept=_not_pass_flag,
     ),
     # PHP/Ruby hash-rocket assignment: a QUOTED key (PHP ``'password' =>``) or a
     # Ruby symbol key (``:password =>``) followed by ``=>`` and a QUOTED value.
@@ -790,7 +782,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
-        accept=_not_plural_count,
+        accept=_not_pass_flag,
     ),
 ]
 
@@ -814,10 +806,9 @@ _PATTERNS: list[Pattern] = [
 # Regex matching env var names that look like secrets — catches common naming
 # patterns (KEY, TOKEN, SECRET, etc.) without needing an exhaustive explicit list.
 _SECRET_ENV_RE = re.compile(
-    # Bare substrings so compounds and plurals (``GITHUB_TOKENS``) match, as
-    # before. ``PASS`` is the exception: a bare substring would also match
-    # ``BYPASS``/``COMPASS``/``PASSIVE``, so it requires non-letter neighbours
-    # (an underscore-delimited ``DB_PASS`` still matches) (gptme-contrib#3422).
+    # Bare substrings so compounds match. ``PASS`` is the exception: a bare
+    # substring would also match ``BYPASS``/``COMPASS``/``PASSIVE``, so it
+    # needs non-letter neighbours (``DB_PASS`` still matches) (#3422).
     r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API"
     r"|(?<![A-Za-z])PASS(?![A-Za-z0-9]))",
     re.IGNORECASE,
@@ -884,7 +875,8 @@ _STATUS_WORD_RE = re.compile(
     r"[.,;:!?)]*\Z"
 )
 _SECRET_NAME_VALUE_RE = re.compile(
-    r"(?:(?:[A-Z][A-Z0-9]*_)+" + _SECRET_KEYWORD + r"|" + _SECRET_KEYWORD + r"(?=_))"
+    r"(?:(?:[A-Z][A-Z0-9]*_)+(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PASS)S?"
+    r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?(?=_))"
     r"(?:_[A-Z0-9]+)*[.,;:!?)]*\Z"
 )
 
