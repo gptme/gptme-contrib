@@ -980,8 +980,19 @@ class Indexer:
         except ValueError:
             return None
 
+    def _invalidate_search_cache(self) -> None:
+        """Drop cached search hits after any write to the collection.
+
+        ``search`` caches hit lists for minutes and its key carries no index
+        version, so a write that skips this serves the pre-write results to
+        the same Indexer until the TTL expires (gptme/gptme-contrib#3412).
+        Called from ``finally`` blocks: a partly applied write is still a write.
+        """
+        self.cache.clear()
+
     def reset_collection(self) -> None:
         """Reset the collection to a clean state."""
+        self._invalidate_search_cache()
         with self._index_writer_lock():
             try:
                 self.client.delete_collection(self.collection_name)
@@ -1040,6 +1051,12 @@ class Indexer:
 
     def delete_documents(self, where: dict) -> None:
         """Delete documents matching the where clause."""
+        try:
+            self._delete_documents_where(where)
+        finally:
+            self._invalidate_search_cache()
+
+    def _delete_documents_where(self, where: dict) -> None:
         try:
             with self._index_writer_lock():
                 self.collection.delete(where=where)
@@ -1114,8 +1131,11 @@ class Indexer:
             # writes ids that already exist (they derive from the content
             # hash). Upsert refreshes their metadata (last_modified feeds the
             # recency boost) instead of skipping or rejecting the existing id.
-            with self._index_writer_lock():
-                self.collection.upsert(documents=contents, metadatas=metadatas, ids=ids)  # type: ignore[arg-type]
+            try:
+                with self._index_writer_lock():
+                    self.collection.upsert(documents=contents, metadatas=metadatas, ids=ids)  # type: ignore[arg-type]
+            finally:
+                self._invalidate_search_cache()
         except Exception as e:
             logger.error(f"Failed to process batch: {e}")
             raise
@@ -1281,6 +1301,12 @@ class Indexer:
 
     def _delete_ids(self, ids: list[str]) -> None:
         """Delete ids in bounded pages, each under the writer lock."""
+        try:
+            self._delete_id_pages(ids)
+        finally:
+            self._invalidate_search_cache()
+
+    def _delete_id_pages(self, ids: list[str]) -> None:
         for start in range(0, len(ids), _PAGE_SIZE):
             page = ids[start : start + _PAGE_SIZE]
             try:
@@ -2210,6 +2236,8 @@ class Indexer:
         except Exception as e:
             logger.error(f"Error deleting document {doc_id}: {e}")
             return False
+        finally:
+            self._invalidate_search_cache()
 
         if not deleted[0]:
             logger.debug(f"No document or chunks found for: {doc_id}")
