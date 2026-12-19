@@ -1297,8 +1297,13 @@ def write_alignment_grade(
             # are unmodified, so rewrite() writes nothing for them.
             rows = [r for r in store.iter_all() if r.session_id == session_id]
             key = _row_key(record)
-            if any(_row_key(r) == key for r in rows):
-                store.rewrite([record if _row_key(r) == key else r for r in rows])
+            # ``_row_key`` is not unique: rows sharing a session ID and
+            # timestamp (or both missing a stored timestamp) collapse onto the
+            # same key. Only the graded row may be replaced, or the others
+            # would be overwritten with its content.
+            graded = next((i for i, r in enumerate(rows) if _row_key(r) == key), None)
+            if graded is not None:
+                store.rewrite([record if i == graded else r for i, r in enumerate(rows)])
                 return True
         # The graded row is gone, but a newer row with this id may remain. Start
         # over from what is in the file now; returns False if nothing is left.
