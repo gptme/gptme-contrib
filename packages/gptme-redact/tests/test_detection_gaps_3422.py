@@ -56,6 +56,12 @@ def test_pass_suffix_and_plural_keywords_are_secret_assignments(text: str) -> No
         "NUM_KEYS=12",
         "GPTME_SHELL_TRUNC_POST_TOKENS=4",
         'MAX_TOKENS="4096"',
+        # Same counters through the escaped-JSON (JSONL transcript) and
+        # hash-rocket patterns, which build their own regex.
+        r"{\"MAX_TOKENS\": \"4096\"}",
+        r"{\\\"NUM_KEYS\\\": \\\"12\\\"}",
+        "['MAX_TOKENS' => '4096']",
+        '["NUM_KEYS" => "12"]',
     ],
 )
 def test_non_secret_names_are_not_redacted(text: str) -> None:
@@ -86,6 +92,9 @@ def test_secret_env_name_rule_accepts_pass_suffix(monkeypatch) -> None:
         "OPENAI_API_KEYS=abcdef123456789",
         "PASSWORD=12345678",
         "API_KEY=12345678",
+        r"{\"GITHUB_TOKENS\": \"abcdef123456789\"}",
+        "['OPENAI_API_KEYS' => 'abcdef123456789']",
+        r"{\"MAX_TOKEN\": \"4096\"}",
     ],
 )
 def test_plural_count_exemption_keeps_real_secrets(text: str) -> None:

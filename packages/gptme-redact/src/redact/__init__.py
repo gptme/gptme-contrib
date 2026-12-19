@@ -159,6 +159,7 @@ def _escaped_json_assignment(level: int) -> Pattern:
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        accept=_not_plural_count,
     )
 
 
@@ -782,6 +783,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        accept=_not_plural_count,
     ),
 ]
 
