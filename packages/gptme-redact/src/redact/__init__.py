@@ -119,21 +119,26 @@ _SECRET_NAME = rf"\b{_SECRET_NAME_BODY}\b"
 
 # A plural name usually holds a list, which the scalar patterns cannot cover.
 _PLURAL_SECRET_NAME = (
-    r"\b(?:(?:[A-Za-z][A-Za-z0-9]*_)+(?:SECRETS|PASSWORDS|PASSWDS|CREDENTIALS)"
-    rf"|(?:[A-Za-z][A-Za-z0-9]*_)*{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS))\b"
+    r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_(?:SECRETS|PASSWORDS|PASSWDS|CREDENTIALS)"
+    rf"|(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS))\b"
 )
-_QUOTED_ITEM = r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*')"
+_QUOTED_ITEM = r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:\\[^\r\n]|[^'\\\r\n])*')"
+# A string cut off by tool output: no closing quote before the line or text ends.
+_CUT_ITEM = (
+    r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*|'(?:\\[^\r\n]|[^'\\\r\n])*)"
+    r"\\?(?=[\r\n]|\Z)"
+)
 # A YAML sequence item: one scalar on its line, not a ``name: value`` mapping.
-_YAML_ITEM = (
-    rf"[ \t]*-[ \t]+(?:{_QUOTED_ITEM}|[^\s'\"#\[\]{{}}]+(?<!:))[ \t]*(?=\r?\n|\Z)"
-)
+_YAML_ITEM = rf"[ \t]*-[ \t]+(?:{_QUOTED_ITEM}|{_CUT_ITEM}|[^\s'\"#\[\]{{}}]+(?<!:))[ \t]*(?=\r?\n|\Z)"
 
 
 def _is_secret_list(m: re.Match[str]) -> bool:
     """True if a list has an item that is long enough and is not a variable name."""
     items = (
         item.strip().removeprefix("-").strip().strip("'\"")
-        for item in re.findall(rf"{_QUOTED_ITEM}|-[ \t]+\S+", m.group("value"))
+        for item in re.findall(
+            rf"(?:-[ \t]+)?(?:{_QUOTED_ITEM}|{_CUT_ITEM})|-[ \t]+\S+", m.group("value")
+        )
     )
     return any(
         len(item) >= _MIN_SECRET_LEN and not _SECRET_NAME_VALUE_RE.match(item)
@@ -750,7 +755,8 @@ _PATTERNS: list[Pattern] = [
     Pattern(
         re.compile(
             _PLURAL_SECRET_NAME + r"['\"]?[ \t]*[:=][ \t\r\n]*"
-            rf"(?P<value>\[\s*{_QUOTED_ITEM}(?:\s*,\s*{_QUOTED_ITEM})*(?:\s*,)?(?:\s*\])?)",
+            rf"(?P<value>\[\s*(?:{_QUOTED_ITEM}(?:\s*,\s*{_QUOTED_ITEM})*"
+            rf"(?:\s*,(?:\s*{_CUT_ITEM})?)?(?:\s*\])?|{_CUT_ITEM}))",
             re.IGNORECASE,
         ),
         Severity.CRITICAL,

@@ -120,3 +120,24 @@ def test_lists_and_more_pass_names_blocked(text):
 def test_non_secret_lists_not_blocked(text):
     # Short values may still be masked at HIGH; they must not block.
     assert not redact(text, literals=[]).blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'api_keys:\n  - "my secret passphrase"\n',
+        "api_keys:\n- 'my secret passphrase'\n",
+        r'"api_keys": ["abc\"defghijkl", "secondsecret"]',
+        'api_keys:\n  - "abc\\"defghijkl"\n',
+        f'"api_keys": [\n  "{SECRET}',
+        f'"api_keys": [\n  "firstsecret",\n  "{SECRET}',
+        f'api_keys:\n  - "{SECRET}',
+        f'"aws_s3_2_api_keys": [\n  "{SECRET}"\n]',
+        f'"foo_2_secrets": [\n  "{SECRET}"\n]',
+    ],
+)
+def test_quoted_escaped_and_truncated_lists_blocked(text):
+    result = redact(text, literals=[])
+    assert result.blocked
+    for secret in (SECRET, "secret passphrase", "defghijkl", "secondsecret"):
+        assert secret not in result.redacted
