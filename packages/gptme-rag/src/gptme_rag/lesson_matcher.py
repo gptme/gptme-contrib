@@ -74,8 +74,8 @@ BM25_STANDOUT_FRACTION: float = 0.8
 PATTERN_TIMEOUT_SECONDS: float = 0.01
 
 #: Opening and closing frontmatter fences, each anchored to its own line so a
-#: ``---`` inside a YAML scalar does not end the block.
-_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.DOTALL)
+#: ``---`` inside a YAML scalar does not end the block. Accepts CRLF line endings.
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 
 # ---------------------------------------------------------------------------
 # Internal helpers for frontmatter parsing
