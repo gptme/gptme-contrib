@@ -130,7 +130,11 @@ def _is_format_header(record: dict) -> bool:
 # identify a format header. Match its ``"type"`` instead, allowing scalar keys
 # before it (a Codex rollout line starts with ``"timestamp"``). Pi's header is
 # ``"type": "session"``; the other harnesses use the types in
-# ``_FORMAT_HEADER_TYPES``.
+# ``_FORMAT_HEADER_TYPES``. A torn ``"type":"session"`` line is ambiguous
+# (Claude Code also emits one) and is deliberately treated as a possible Pi
+# header: failing closed there matches the behavior before this change, which
+# raised on every undecodable line, whereas guessing wrong would reclassify a
+# Pi file as gptme.
 _HEADER_PREFIX_RE = re.compile(
     rb'^\s*\{\s*(?:"[A-Za-z_]+"\s*:\s*(?:"[^"\\]*"|[0-9.]+)\s*,\s*)*'
     rb'"type"\s*:\s*"(?:session_meta|session\.start|available_commands|session)"'
