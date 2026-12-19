@@ -324,6 +324,7 @@ EMPTY_SUMMARY: dict[str, Any] = {
     "subagents_scratch": 0,
     "subagents_acting": 0,
     "subagent_tokens_total": 0,
+    "subagent_usage_by_model": {},  # replaced per call in empty_summary()
     "subagent_seconds_total": 0,
     "subagent_tool_output_bytes": 0,
     "subagent_report_bytes": 0,
@@ -340,6 +341,7 @@ def empty_summary() -> dict[str, Any]:
     """Zeroed summary dict (always the same keys)."""
     s = dict(EMPTY_SUMMARY)
     s["subagent_children"] = []  # mutable — always allocate fresh, never in the constant
+    s["subagent_usage_by_model"] = {}
     return s
 
 
@@ -1086,12 +1088,12 @@ def scan_records(records: list[dict[str, Any]], harness: str | None) -> Transcri
     return _scan_generic(records)
 
 
-def _child_tokens(records: list[dict[str, Any]], harness: str | None) -> int:
+def _child_usage(records: list[dict[str, Any]], harness: str | None) -> dict[str, Any]:
     try:
         from .agy import extract_usage_agy, is_agy_records
         from .signals import extract_usage_cc, extract_usage_codex, extract_usage_gptme
     except Exception:
-        return 0
+        return {}
     usage: dict[str, Any] = {}
     if harness == "agy" or (harness is None and is_agy_records(records)):
         usage = extract_usage_agy(records)
@@ -1108,7 +1110,43 @@ def _child_tokens(records: list[dict[str, Any]], harness: str | None) -> int:
         usage = extract_usage_gptme(records)
     else:
         usage = extract_usage_cc(records) or extract_usage_codex(records)
-    return int(usage.get("total_tokens") or 0)
+    return usage
+
+
+def _child_tokens(records: list[dict[str, Any]], harness: str | None) -> int:
+    return int(_child_usage(records, harness).get("total_tokens") or 0)
+
+
+_USAGE_SPLIT_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_tokens",
+    "cache_read_tokens",
+    "cache_creation_1h_tokens",
+)
+
+
+def _add_usage_by_model(
+    by_model: dict[str, dict[str, int]], usage: dict[str, Any], total_tokens: int
+) -> None:
+    """Fold one child's usage into the per-model split.
+
+    Children whose extractor reports only ``total_tokens`` (no split) land in
+    ``token_count`` so the cost layer can still price them at a blended rate.
+    """
+    model = str(usage.get("model") or "unknown")
+    split = {k: int(usage.get(k) or 0) for k in _USAGE_SPLIT_KEYS}
+    if not any(split.values()) and not total_tokens:
+        return
+    bucket = by_model.setdefault(model, {})
+    for key, value in split.items():
+        if value:
+            bucket[key] = bucket.get(key, 0) + value
+    # Blended token_count is only for extractors with no typed split at all.
+    # Cache-only children already have cache_* keys; adding total_tokens too
+    # would make _price_usage charge both.
+    if not any(split.values()) and total_tokens:
+        bucket["token_count"] = bucket.get("token_count", 0) + total_tokens
 
 
 @dataclass
@@ -1175,6 +1213,7 @@ def summarize_subagents(
     intervals: list[tuple[float, float]] = []
     depth_max = 0
     tokens_total = 0
+    usage_by_model: dict[str, dict[str, int]] = {}
     seconds_total = 0
     tool_output_bytes = 0
     child_done_ts: dict[str, float] = {}
@@ -1194,8 +1233,10 @@ def summarize_subagents(
         labels[label] += 1
         child_tokens = 0
         try:
-            child_tokens = _child_tokens(child.records, harness)
+            child_usage = _child_usage(child.records, harness)
+            child_tokens = int(child_usage.get("total_tokens") or 0)
             tokens_total += child_tokens
+            _add_usage_by_model(usage_by_model, child_usage, child_tokens)
         except Exception:
             # Best-effort per child: one malformed child's usage extraction
             # must not abort the whole summary (the caller wraps the entire
@@ -1238,6 +1279,7 @@ def summarize_subagents(
     summary["subagents_scratch"] = int(labels.get("scratch", 0))
     summary["subagents_acting"] = int(labels.get("acting", 0))
     summary["subagent_tokens_total"] = tokens_total
+    summary["subagent_usage_by_model"] = usage_by_model
     summary["subagent_seconds_total"] = seconds_total
     summary["subagent_tool_output_bytes"] = tool_output_bytes
     summary["subagent_report_bytes"] = sum(int(n.get("text_len") or 0) for n in parent.notifs)

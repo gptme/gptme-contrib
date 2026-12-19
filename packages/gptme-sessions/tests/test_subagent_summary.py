@@ -660,6 +660,10 @@ def test_extract_from_path_nested_count_depth_and_usage(tmp_path: Path) -> None:
     assert summary["subagents_readonly"] == 1  # a2 only Read
     assert summary["subagents_scratch"] == 0
     assert summary["subagent_tokens_total"] == 37  # 30 + 7
+    # Per-model split sums the children's token types (3394): a1 = 20/10, a2 = 5/2.
+    assert summary["subagent_usage_by_model"] == {
+        "claude-opus-4-6": {"input_tokens": 25, "output_tokens": 12}
+    }
     assert summary["spawns_total"] == 1
     assert summary["session_kind"] == "oneshot"
 
@@ -1223,7 +1227,7 @@ def test_child_token_failure_does_not_drop_summary(monkeypatch) -> None:
     def boom(records, harness):
         raise ValueError("malformed usage")
 
-    monkeypatch.setattr(mod, "_child_tokens", boom)
+    monkeypatch.setattr(mod, "_child_usage", boom)
     summary = mod.summarize_subagents(
         parent,
         [ChildSpec(records=child, spawn_depth=1, session_id="agent-x")],
