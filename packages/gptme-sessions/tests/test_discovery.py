@@ -30,6 +30,10 @@ from gptme_sessions.discovery import (
     session_datetime_from_path,
 )
 
+# 10k levels still parse on Python 3.15's JSON scanner; 100k overflows the
+# recursion limit on both 3.12 and 3.15.
+DEEP_JSON = "[" * 100_000 + "0" + "]" * 100_000
+
 
 # --- _session_in_range ---
 
@@ -873,7 +877,7 @@ def test_discover_pi_sessions_isolates_recursive_settings(
     agent = tmp_path / "agent"
     sessions = agent / "sessions"
     agent.mkdir()
-    (agent / "settings.json").write_text("[" * 10000 + "0" + "]" * 10000)
+    (agent / "settings.json").write_text(DEEP_JSON)
     session = _make_pi_session(
         sessions,
         "default.jsonl",
@@ -1085,7 +1089,7 @@ def test_discover_pi_sessions_rejects_malformed_native_json(
     [
         "NaN",
         "1e400",
-        "[" * 10000 + "0" + "]" * 10000,
+        DEEP_JSON,
     ],
     ids=["nonfinite-constant", "nonfinite-exponent", "recursive"],
 )

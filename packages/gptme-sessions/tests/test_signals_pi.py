@@ -18,6 +18,10 @@ from gptme_sessions.signals import (
 from gptme_sessions.transcript import read_transcript
 
 FIXTURES = Path(__file__).parent / "fixtures" / "pi"
+
+# 10k levels still parse on Python 3.15's JSON scanner; 100k overflows the
+# recursion limit on both 3.12 and 3.15.
+DEEP_JSON = "[" * 100_000 + "0" + "]" * 100_000
 PRODUCTIVE = FIXTURES / "productive-codex.jsonl"
 NOOP_CODEX = FIXTURES / "noop-codex.jsonl"
 NOOP_XAI = FIXTURES / "noop-xai.jsonl"
@@ -377,7 +381,7 @@ def test_non_object_pi_record_fails_visibly(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "invalid_value",
-    ["NaN", "1e400", "[" * 10000 + "0" + "]" * 10000],
+    ["NaN", "1e400", DEEP_JSON],
     ids=["nonfinite-constant", "nonfinite-exponent", "recursive"],
 )
 def test_strict_pi_json_failures_fail_visibly(tmp_path: Path, invalid_value: str) -> None:
