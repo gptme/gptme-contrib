@@ -2344,6 +2344,12 @@ def gate_watch(task_id: str, follow: bool, once: bool, timeout_: str, interval: 
     show_default=True,
     help="Minimum interval for event, task-dependency and legacy checks.",
 )
+@click.option(
+    "--ungated-interval",
+    default=None,
+    help="Minimum interval for the report-only probe of a waiting task with no "
+    "gate (default: --event-interval).",
+)
 @click.option("--force", is_flag=True, help="Ignore --event-interval for this run.")
 @click.option(
     "--timeout-action",
@@ -2357,6 +2363,7 @@ def gate_watch(task_id: str, follow: bool, once: bool, timeout_: str, interval: 
 def gate_sweep_cmd(
     apply: bool,
     event_interval: str,
+    ungated_interval: str | None,
     force: bool,
     timeout_actions: tuple[str, ...],
     output_json: bool,
@@ -2377,11 +2384,13 @@ def gate_sweep_cmd(
     from gptodo.gate_sweep import sweep
 
     interval = timedelta(seconds=_parse_duration(event_interval))
+    ungated = timedelta(seconds=_parse_duration(ungated_interval)) if ungated_interval else None
     tasks_dir = find_repo_root(Path.cwd()) / "tasks"
     receipts = sweep(
         tasks_dir,
         apply=apply,
         event_interval=interval,
+        ungated_interval=ungated,
         force=force,
         timeout_actions=frozenset(timeout_actions) if timeout_actions else None,
     )
