@@ -191,8 +191,10 @@ def test_refs_extractor_failure_keeps_transcript_searchable(
     assert search_index("websocket").results
     assert search_index("still valid").results
     with closing(sqlite3.connect(default_index_path())) as conn:
-        row = conn.execute("SELECT error FROM files WHERE path = ?", (str(path),)).fetchone()
-    assert row == (None,)
+        row = conn.execute(
+            "SELECT error, refs_error FROM files WHERE path = ?", (str(path),)
+        ).fetchone()
+    assert row == (None, "RuntimeError: boom")
 
 
 def test_undiscovered_but_existing_session_is_kept(corpus: list[Path]) -> None:
