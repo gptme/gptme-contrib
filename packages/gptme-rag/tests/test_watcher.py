@@ -357,3 +357,165 @@ def test_file_watcher_start_prunes_deleted_symlink_targets(tmp_path, indexer):
         sources = _indexed_sources(indexer)
 
     assert indexed_target not in sources
+
+
+class _FailingReindexIndexer:
+    """Indexer that records deletes and fails the subsequent reindex."""
+
+    def __init__(self, persist_directory):
+        self.cache = _RecordingCache()
+        self.persist_directory = persist_directory
+        self.deleted: list[dict] = []
+
+    def delete_documents(self, where: dict) -> None:
+        self.deleted.append(where)
+
+    def index_file(self, _path) -> int:
+        raise RuntimeError("embedding backend unavailable")
+
+    def search(self, *args, **kwargs):
+        return [], [], None
+
+    def verify_document(self, path, content=None) -> bool:
+        return False
+
+
+def test_watcher_update_keeps_old_chunks_when_reindex_fails(tmp_path):
+    """FileWatcher must not delete a source before a reindex that can fail.
+
+    Indexer.index_file already add-then-sweeps so a failed embed keeps the
+    previous chunks. The watcher used to delete first, then swallow the
+    exception, leaving a file that still exists on disk unsearchable.
+    """
+    path = tmp_path / "note.md"
+    path.write_text("hello")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+
+    IndexEventHandler(indexer)._update_file(path)
+
+    assert indexer.deleted == []
+
+
+def test_watcher_retries_keep_old_chunks_when_reindex_fails(tmp_path):
+    path = tmp_path / "note.md"
+    path.write_text("hello")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+
+    with pytest.raises(RuntimeError, match="embedding backend unavailable"):
+        IndexEventHandler(indexer)._update_index_with_retries(path, "hello", max_attempts=1)
+
+    assert indexer.deleted == []
+
+
+def test_watcher_empty_file_drops_old_chunks(tmp_path, indexer):
+    """Emptying a file through the watcher must not leave its old chunks searchable.
+
+    Removing the watcher's pre-delete is safe because ``Indexer.index_file``
+    sweeps even when the file yields zero new documents (a tombstone).
+    """
+    path = (tmp_path / "note.md").resolve()
+    path.write_text("stale zebra content")
+    IndexEventHandler(indexer)._update_file(path)
+    assert indexer.collection.get(where={"source": str(path)})["documents"]
+
+    path.write_text("")
+    IndexEventHandler(indexer)._update_file(path)
+
+    assert indexer.collection.get(where={"source": str(path)})["documents"] == []
+
+
+def test_watcher_empty_file_invalidates_cached_search(tmp_path, indexer):
+    """Emptying a file must invalidate cached search results, not just rows.
+
+    Each update verifies itself with a search, which populates the result
+    cache. A tombstone reindex (zero documents) still changes what is
+    searchable, so the cache must be cleared before the early return.
+    """
+    path = (tmp_path / "note.md").resolve()
+    path.write_text("stale zebra content")
+    handler = IndexEventHandler(indexer)
+    handler._update_file(path)
+    assert indexer.search("stale zebra content", n_results=1)[0]
+
+    path.write_text("")
+    handler._update_file(path)
+
+    assert indexer.search("stale zebra content", n_results=1)[0] == []
+
+
+def test_watcher_move_keeps_dest_chunks_when_reindex_fails(tmp_path):
+    """Atomic-save on_moved must not drop the destination before reindex."""
+    src = tmp_path / "note.md.tmp"
+    dest = tmp_path / "note.md"
+    src.write_text("hello")
+    dest.write_text("old")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer)._process_move(event)
+
+    dest_where = {"source": str(dest.resolve())}
+    assert dest_where not in indexer.deleted
+
+
+class _FlakyReindexIndexer(_FailingReindexIndexer):
+    """Fails ``index_file`` a fixed number of times, then records success."""
+
+    def __init__(self, persist_directory, failures: int):
+        super().__init__(persist_directory)
+        self.failures = failures
+        self.index_calls: list = []
+
+    def index_file(self, path) -> int:
+        self.index_calls.append(path)
+        if len(self.index_calls) <= self.failures:
+            raise RuntimeError("embedding backend unavailable")
+        return 1
+
+    def search(self, *args, **kwargs):
+        if not self.index_calls:
+            return [], [], None
+        doc = SimpleNamespace(metadata={"source": str(self.index_calls[-1])})
+        return [doc], [], None
+
+
+def test_watcher_move_retries_a_failed_reindex_without_dropping_chunks(tmp_path, monkeypatch):
+    """A transient index failure on a move is retried, not treated as final.
+
+    The move path must not delete the destination before reindexing: it retries
+    the index call (``max_attempts``), so one failed embed neither loses the
+    previous chunks nor skips the new content.
+    """
+    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    src = tmp_path / "note.md.tmp"
+    dest = tmp_path / "note.md"
+    src.write_text("hello")
+    dest.write_text("old")
+    indexer = _FlakyReindexIndexer(tmp_path / "index", failures=2)
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer)._process_move(event)
+
+    assert {"source": str(dest.resolve())} not in indexer.deleted
+    assert len(indexer.index_calls) == 3
+
+
+def test_watcher_move_drops_dest_chunks_when_content_unreadable(tmp_path, monkeypatch):
+    """An unreadable replacement drops the old dest chunks after all read attempts.
+
+    This is the only remaining delete on a move, and it is deliberate: the
+    destination was replaced on disk, so its previous chunks describe content
+    that no longer exists there. It runs only after the read retries are
+    exhausted; the pre-fix code deleted before even trying to read.
+    """
+    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    src = tmp_path / "note.md.tmp"
+    dest = tmp_path / "note.md"
+    src.write_text("hello")
+    dest.write_bytes(b"\xff\xfe\x00binary")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer)._process_move(event)
+
+    assert {"source": str(dest.resolve())} in indexer.deleted

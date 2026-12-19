@@ -188,19 +188,19 @@ class IndexEventHandler(FileSystemEventHandler):
             content = path.read_text(encoding="utf-8")
             canonical_path = str(path)
 
-            # Delete old versions
-            logger.debug(f"Deleting old versions for {canonical_path}")
-            self.indexer.delete_documents({"source": canonical_path})
-
-            # Index new content
+            # Indexer.index_file add-then-sweeps, so a failed embed keeps the
+            # previous chunks. Do not delete first.
             logger.debug(f"Indexing new content for {canonical_path}")
             n_indexed = self.indexer.index_file(path)
+
+            # Clear search cache to ensure fresh results. A tombstone reindex
+            # (zero documents) also changes what is searchable, so this must
+            # happen before the early return.
+            self.indexer.cache.clear()
+
             if n_indexed == 0:
                 logger.warning(f"No documents indexed for {path}")
                 return
-
-            # Clear search cache to ensure fresh results
-            self.indexer.cache.clear()
 
             # Verify the update
             logger.debug(f"Verifying update for {canonical_path}")
@@ -259,21 +259,40 @@ class IndexEventHandler(FileSystemEventHandler):
                 if pending is not None:
                     pending.cancel()
 
-                # Renaming over an existing file (an atomic save) replaces its
-                # content, so drop the old chunks before indexing the new ones.
-                try:
-                    self.indexer.delete_documents({"source": str(dest_path)})
-                    # Invalidate even if the replacement cannot be read/indexed.
-                    self.indexer.cache.clear()
-                except Exception as e:
-                    logger.warning(f"Error removing replaced content for {dest_path}: {e}")
-
-                # Wait for the file to be fully moved and readable
+                # Wait for the file to be fully moved and readable. A read
+                # failure is retried; if it never becomes readable text the
+                # replacement content cannot be indexed, so the destination's
+                # old chunks describe content that is gone from disk and are
+                # dropped below.
                 max_attempts = 3
+                content = None
+                read_error: Exception | None = None
                 for attempt in range(max_attempts):
                     try:
-                        # Try to read the file to ensure it's ready
                         content = dest_path.read_text(encoding="utf-8")
+                        break
+                    except Exception as e:
+                        read_error = e
+                        if attempt < max_attempts - 1:
+                            logger.warning(f"Error reading moved file (attempt {attempt + 1}): {e}")
+                            time.sleep(0.5)  # Wait before retry
+
+                if content is None:
+                    logger.error(
+                        f"Failed to read moved file after {max_attempts} attempts: {read_error}"
+                    )
+                    try:
+                        self.indexer.delete_documents({"source": str(dest_path)})
+                        # Invalidate even though the new content is unindexable.
+                        self.indexer.cache.clear()
+                    except Exception as e:
+                        logger.warning(f"Error removing replaced content for {dest_path}: {e}")
+                    return
+
+                # index_file add-then-sweeps, so a failed embed keeps the
+                # destination's previous chunks instead of leaving it unsearchable.
+                for attempt in range(max_attempts):
+                    try:
                         # Index the file
                         self.indexer.index_file(dest_path)
 
@@ -363,16 +382,8 @@ class IndexEventHandler(FileSystemEventHandler):
 
     def _update_index_with_retries(self, path: Path, content: str, max_attempts: int = 5) -> bool:
         """Update index for a file with retries."""
-        canonical_path = str(path.resolve())
-
-        # Delete old versions
-        try:
-            self.indexer.delete_documents({"source": canonical_path})
-            logger.debug(f"Cleared old versions for: {canonical_path}")
-        except Exception as e:
-            logger.warning(f"Error clearing old versions for {canonical_path}: {e}")
-
-        # Try indexing with verification
+        # Try indexing with verification. index_file add-then-sweeps, so a
+        # failed embed keeps the previous chunks.
         for attempt in range(max_attempts):
             try:
                 # Exponential backoff
@@ -444,12 +455,10 @@ class IndexEventHandler(FileSystemEventHandler):
                     else:
                         raise
 
-                # Clear old versions before updating
                 canonical_path = str(path.resolve())
-                self.indexer.delete_documents({"source": canonical_path})
-                logger.debug(f"Cleared old versions of {canonical_path}")
 
-                # Update index
+                # Update index. index_file add-then-sweeps, so a failed embed
+                # keeps the previous chunks.
                 if self._update_index_with_retries(path, current_content):
                     processed_paths.add(canonical_path)
                     logger.info(f"Successfully processed update for {path}")
