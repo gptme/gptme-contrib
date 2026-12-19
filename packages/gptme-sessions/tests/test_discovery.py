@@ -30,10 +30,6 @@ from gptme_sessions.discovery import (
     session_datetime_from_path,
 )
 
-# 10k levels still parse on Python 3.15's JSON scanner; 100k overflows the
-# recursion limit on both 3.12 and 3.15.
-DEEP_JSON = "[" * 100_000 + "0" + "]" * 100_000
-
 
 # --- _session_in_range ---
 
@@ -872,12 +868,15 @@ def test_discover_pi_sessions_uses_global_settings_session_dir(
 
 
 def test_discover_pi_sessions_isolates_recursive_settings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    recursive_json: str,
 ) -> None:
     agent = tmp_path / "agent"
     sessions = agent / "sessions"
     agent.mkdir()
-    (agent / "settings.json").write_text(DEEP_JSON)
+    (agent / "settings.json").write_text(recursive_json)
     session = _make_pi_session(
         sessions,
         "default.jsonl",
@@ -1089,9 +1088,8 @@ def test_discover_pi_sessions_rejects_malformed_native_json(
     [
         "NaN",
         "1e400",
-        DEEP_JSON,
     ],
-    ids=["nonfinite-constant", "nonfinite-exponent", "recursive"],
+    ids=["nonfinite-constant", "nonfinite-exponent"],
 )
 def test_discover_pi_sessions_isolates_strict_json_failures(
     tmp_path: Path,
@@ -1113,6 +1111,42 @@ def test_discover_pi_sessions_isolates_strict_json_failures(
         + '{"type":"custom","id":"bad","parentId":null,'
         + '"timestamp":"2026-03-05T10:00:01Z","value":'
         + invalid_value
+        + "}\n"
+    )
+    valid = _make_pi_session(
+        tmp_path,
+        "valid.jsonl",
+        "2026-03-05T11:00:00Z",
+        "pi-valid",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = discover_pi_sessions(date(2026, 3, 5), date(2026, 3, 5), pi_dir=tmp_path)
+
+    assert result == [valid.resolve()]
+    assert "invalid JSON on line 2" in caplog.text
+
+
+def test_discover_pi_sessions_isolates_recursive_json_failure(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    recursive_json: str,
+) -> None:
+    malformed = tmp_path / "recursive-json-failure.jsonl"
+    malformed.write_text(
+        json.dumps(
+            {
+                "type": "session",
+                "version": 3,
+                "id": "recursive-json-failure",
+                "timestamp": "2026-03-05T10:00:00Z",
+                "cwd": "/workspace",
+            }
+        )
+        + "\n"
+        + '{"type":"custom","id":"bad","parentId":null,'
+        + '"timestamp":"2026-03-05T10:00:01Z","value":'
+        + recursive_json
         + "}\n"
     )
     valid = _make_pi_session(

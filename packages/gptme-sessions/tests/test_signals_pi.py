@@ -18,10 +18,6 @@ from gptme_sessions.signals import (
 from gptme_sessions.transcript import read_transcript
 
 FIXTURES = Path(__file__).parent / "fixtures" / "pi"
-
-# 10k levels still parse on Python 3.15's JSON scanner; 100k overflows the
-# recursion limit on both 3.12 and 3.15.
-DEEP_JSON = "[" * 100_000 + "0" + "]" * 100_000
 PRODUCTIVE = FIXTURES / "productive-codex.jsonl"
 NOOP_CODEX = FIXTURES / "noop-codex.jsonl"
 NOOP_XAI = FIXTURES / "noop-xai.jsonl"
@@ -381,8 +377,8 @@ def test_non_object_pi_record_fails_visibly(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "invalid_value",
-    ["NaN", "1e400", DEEP_JSON],
-    ids=["nonfinite-constant", "nonfinite-exponent", "recursive"],
+    ["NaN", "1e400"],
+    ids=["nonfinite-constant", "nonfinite-exponent"],
 )
 def test_strict_pi_json_failures_fail_visibly(tmp_path: Path, invalid_value: str) -> None:
     path = tmp_path / "strict-invalid.jsonl"
@@ -392,6 +388,22 @@ def test_strict_pi_json_failures_fail_visibly(tmp_path: Path, invalid_value: str
         + '{"type":"custom","id":"bad","parentId":null,'
         + '"timestamp":"2026-08-31T12:00:01Z","value":'
         + invalid_value
+        + "}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(PiSessionFormatError, match="invalid JSON.*line 2"):
+        parse_trajectory(path)
+
+
+def test_recursive_pi_json_fails_visibly(tmp_path: Path, recursive_json: str) -> None:
+    path = tmp_path / "recursive-invalid.jsonl"
+    path.write_text(
+        json.dumps(_header())
+        + "\n"
+        + '{"type":"custom","id":"bad","parentId":null,'
+        + '"timestamp":"2026-08-31T12:00:01Z","value":'
+        + recursive_json
         + "}\n",
         encoding="utf-8",
     )
