@@ -45,6 +45,17 @@ def _categories(text: str) -> list[tuple[str, Severity]]:
         "DB_PASS=Pa55(x)",
         "DB_PASS=Summer(2024)",
         "db_pass = decrypt(Zq9xVb7mN3kL2pR8)",
+        # Lowercase and alphanumeric arguments are still secrets (review P1 on
+        # #3438): only a ``pass``-named callee with a digit-free identifier
+        # argument is exempt.
+        "db_pass = decrypt(a9f3c1d2e4b5f607)",
+        "DB_PASS=k3v9x2(q8w7e6)",
+        "db_pass = render_pass(a9f3c1d2e4b5f607)",
+        # Accepted false positive: a call with several arguments.
+        "render_pass = create_render_pass(device, config)",
+        # YAML block scalars are always strings, so no flag or call exemption.
+        "db_pass: |\n  summer(rain)\n",
+        "db_pass: >-\n  yes\n",
         "['db_pass' => 'Summer(2024)']",
         '{"db_pass": "Summer(2024)"}',
         'DB_PASS="yes"',

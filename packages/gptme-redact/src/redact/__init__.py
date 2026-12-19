@@ -97,17 +97,23 @@ _PASS_TAIL = re.compile(r"_PASS\W*\Z", re.IGNORECASE)
 _PASS_FLAG_VALUES = frozenset(
     {"true", "false", "yes", "no", "on", "off", "none", "null", "nil"}
 )
-# An unquoted call to a snake_case callee with a lowercase identifier argument,
-# not a literal. A mixed-case head or argument (``Pa55(x)``, ``Summer(2024)``,
-# ``decrypt(Zq9xVb7mN3kL2pR8)``) is a plausible password, so it stays blocked;
-# camelCase calls are an accepted false positive.
-_CALL_EXPR = re.compile(r"[a-z_][a-z0-9_.]*\((?:[a-z_][a-z0-9_.]*)?\)\Z")
+# An unquoted call to a ``pass``-named callee with an identifier argument, not
+# a literal: ``create_render_pass(device)``, ``self.forward_pass(x)``. Any other
+# callee is not exempt (``decrypt(a9f3c1d2e4b5f607)`` is a lowercase secret), and
+# neither is an argument with a digit (hex and base36 secrets) or a mixed-case
+# head or argument (``Pa55(x)``, ``Summer(2024)``, ``decrypt(Zq9xVb7mN3kL2pR8)``).
+# Calls with several arguments and camelCase calls are accepted false positives.
+_CALL_EXPR = re.compile(r"(?=[a-z_.]*pass)[a-z_][a-z_.]*\((?:[a-z_][a-z_.]*)?\)\Z")
+# ``db_pass: |``: the value is on the following lines and is always a string.
+_BLOCK_SCALAR_HEAD = re.compile(r":[ \t]*[|>][1-9+-]*[ \t]*(?:#[^\r\n]*)?\s*\Z")
 
 
 def _not_pass_flag(m: re.Match[str]) -> bool:
     """False for ``first_pass=true`` / ``render_pass = f(x)``: a flag or a call."""
     head = m.group(0)[: m.start("value") - m.start(0)]
     if _PASS_TAIL.search(head.rstrip("=:\"' \t\r\n>")) is None:
+        return True
+    if _BLOCK_SCALAR_HEAD.search(head):
         return True
     raw = m.group("value").strip()
     # A quoted value is a string literal, never a flag or a call:
