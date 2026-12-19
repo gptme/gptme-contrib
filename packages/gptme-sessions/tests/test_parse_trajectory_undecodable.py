@@ -186,8 +186,11 @@ def test_indexed_session_stays_searchable_after_a_torn_append(
     assert search_index("searchable", path=db).results
     # A second torn append must not stop the index from re-reading the file.
     # The first TORN had no trailing newline, so terminate it before adding a
-    # second, independent undecodable line.
+    # second, independent undecodable line, then a record with a new term. That
+    # term exists nowhere before this append, so finding it proves the index
+    # re-parsed the file past both torn lines.
+    later = {**GPTME, "content": "afterwards zebrafish"}
     with log.open("ab") as fh:
-        fh.write(b"\n" + TORN + b"\n")
+        fh.write(b"\n" + TORN + b"\n" + _row(later))
     assert build_index(db, paths=[log]).failed == 0
-    assert search_index("searchable", path=db).results
+    assert search_index("zebrafish", path=db).results
