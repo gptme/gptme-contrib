@@ -707,7 +707,18 @@ def _is_launch_wrapper(proc: Proc) -> bool:
     name = os.path.basename(proc.argv[0])
     if name in _WRAPPER_COMMANDS:
         return True
-    return name in _SHELLS and any(_SHELL_INLINE_SCRIPT.fullmatch(a) for a in proc.argv[1:])
+    if name not in _SHELLS:
+        return False
+    # `-c` only counts among the shell's own options, before the script operand.
+    options = iter(proc.argv[1:])
+    for arg in options:
+        if not arg.startswith(("-", "+")) or arg == "--":
+            return False
+        if _SHELL_INLINE_SCRIPT.fullmatch(arg):
+            return True
+        if re.fullmatch(r"[-+][a-zA-Z]*[oO]", arg):
+            next(options, None)  # `-o NAME` / `-O NAME` take a separate value
+    return False
 
 
 def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:

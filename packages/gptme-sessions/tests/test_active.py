@@ -664,6 +664,24 @@ def test_waiting_wrapper_only_ancestors_do_not_create_waiters() -> None:
     assert report.waiting == []
 
 
+@pytest.mark.parametrize(
+    "shell_argv,wrapper",
+    [
+        (("bash", "-c", "gptme-sessions active"), True),
+        (("bash", "-lc", "gptme-sessions active"), True),
+        (("bash", "-o", "pipefail", "-c", "gptme-sessions active"), True),
+        (("bash", "-eo", "pipefail", "-c", "gptme-sessions active"), True),
+        (("bash", "/srv/dispatch.sh", "--wait-for-slot", "-c"), False),
+        (("bash", "dispatch.sh", "-c", "x"), False),
+        (("bash", "-e", "dispatch.sh", "-c", "x"), False),
+    ],
+)
+def test_shell_is_launch_wrapper_only_for_its_own_dash_c(
+    shell_argv: tuple[str, ...], wrapper: bool
+) -> None:
+    assert act._is_launch_wrapper(_p(72, 1, *shell_argv)) is wrapper
+
+
 def test_cli_process_table_error_is_nonzero(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(*args: object, **kwargs: object) -> None:
         raise act.ProcessTableError("could not read process table via ps (etimes: unknown keyword)")
