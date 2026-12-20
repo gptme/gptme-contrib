@@ -585,6 +585,19 @@ def test_uninspectable_content_reports_no_frontmatter_values(
         assert "\xe9" not in json.dumps(report, ensure_ascii=False)
 
 
+def test_uninspectable_content_ignores_frontmatter_layer(tmp_path: Path):
+    """A recognised `layer:` in unreadable text must not steer the reported layer."""
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_bytes(
+        "---\nlayer: user\nstatus: living\n---\ncaf\xe9\n".encode("latin-1")
+    )
+
+    verdict = classify_file(note, root=tmp_path)
+    assert verdict.migration_preview["action"] == "refuse"
+    assert verdict.provenance["layer"] == "project"
+
+
 def test_only_cache_and_leakage_are_exempt_from_the_uninspectable_refusal():
     """A new migratable class is refused when uninspectable; a new non-migrating one is a review."""
     from redact.memory_boundary import _MIGRATION
