@@ -466,6 +466,27 @@ def _codex_parent_id(meta: dict[str, Any]) -> str | None:
     return parent if isinstance(parent, str) and parent else None
 
 
+_CODEX_STAMP_RE = re.compile(r"^rollout-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d)-")
+
+
+def _codex_rollouts(pattern: str = "rollout-*.jsonl", since: Path | None = None) -> list[Path]:
+    """Codex rollouts under the sessions dir, across its ``YYYY/MM/DD`` partitions.
+
+    Codex files a thread under the day it was created, so a parent that crossed
+    midnight before spawning, or a resumed older session, lives in a different
+    directory from its children. *since* drops rollouts created before that
+    one (a child is always created after its parent).
+    """
+    floor = _CODEX_STAMP_RE.match(since.name) if since is not None else None
+    try:
+        files = list(_get_codex_sessions_dir().rglob(pattern))
+    except OSError:
+        return []
+    if floor is None:
+        return files
+    return [f for f in files if (m := _CODEX_STAMP_RE.match(f.name)) is None or m[1] >= floor[1]]
+
+
 def _codex_root_rollout(traj: Path | None) -> Path | None:
     """Walk from a subagent rollout to its top-level thread's rollout."""
     seen: set[Path] = set()
@@ -474,7 +495,8 @@ def _codex_root_rollout(traj: Path | None) -> Path | None:
         parent = _codex_parent_id(_codex_thread_meta(traj))
         if parent is None:
             return traj
-        found = sorted(traj.parent.glob(f"rollout-*{parent}.jsonl"))
+        pattern = f"rollout-*{parent}.jsonl"
+        found = sorted(traj.parent.glob(pattern)) or sorted(_codex_rollouts(pattern))
         if not found:
             return traj
         traj = found[0]
@@ -497,11 +519,8 @@ def _active_codex_subagents(traj: Path | None, window: float, now: float) -> lis
         return []
     parents: dict[str, str] = {}
     mtimes: dict[str, float] = {}
-    try:
-        files = list(traj.parent.glob("rollout-*.jsonl"))
-    except OSError:
-        return []
-    for f in files:
+    # Children may sit in a later day's directory than the root rollout.
+    for f in sorted(_codex_rollouts(since=traj)):
         mt = _mtime(f)
         if f == traj or mt is None:
             continue

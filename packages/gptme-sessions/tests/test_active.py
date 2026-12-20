@@ -727,6 +727,35 @@ def test_codex_worker_under_idle_intermediate_subagent_still_counts(
     assert [s["id"] for s in report.sessions[0].subagents] == [SID_C]
 
 
+def _rollout_at(day: str, tid: str, parent: str | None, age: float, root: Path) -> Path:
+    d = root / day
+    d.mkdir(parents=True, exist_ok=True)
+    f = _rollout(d, tid, parent, age)
+    stamp = day.replace("/", "-")
+    return f.rename(d / f.name.replace("2026-12-20", stamp))
+
+
+def test_codex_parent_and_children_in_different_day_partitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A session started on the 19th crossed midnight and spawned B on the 20th;
+    # Codex files B under 2026/12/20 while the root stays under 2026/12/19.
+    parent = _rollout_at("2026/12/19", SID_A, None, 5, tmp_path)
+    child = _rollout_at("2026/12/20", SID_B, SID_A, 10, tmp_path)
+    _rollout_at("2026/12/20", SID_C, SID_B, 5, tmp_path)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    procs = [_p(40, 1, "codex", "exec")]
+    # The child's fd comes first: its root must still resolve to the parent's rollout.
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: child)
+    row = act.find_active_sessions(procs=procs, now=NOW, window=120).sessions[0]
+    assert (row.session_id, row.last_write) == (SID_A, act._iso(act._mtime(parent)))
+    assert [s["id"] for s in row.subagents] == [SID_B, SID_C]
+    # Parent first: later-day children are still found.
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: parent)
+    row = act.find_active_sessions(procs=procs, now=NOW, window=120).sessions[0]
+    assert [s["id"] for s in row.subagents] == [SID_B, SID_C]
+
+
 def test_codex_rollout_without_session_meta_has_no_subagents(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
