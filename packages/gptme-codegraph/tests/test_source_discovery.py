@@ -267,6 +267,9 @@ def _count_git_calls(monkeypatch) -> list[list[str]]:
 def test_iter_source_files_non_git_directory_spawns_no_git(tmp_path, monkeypatch):
     monkeypatch.delenv("GIT_DIR", raising=False)
     monkeypatch.delenv("GIT_WORK_TREE", raising=False)
+    real = Path(os.path.realpath(tmp_path))
+    if any(os.path.lexists(p / ".git") for p in (real, *real.parents)):
+        pytest.skip("pytest's temp dir is inside a git work tree here")
     d = tmp_path / "proj"
     d.mkdir()
     (d / "keep.py").write_text("def keep():\n    pass\n")
