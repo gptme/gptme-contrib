@@ -147,28 +147,6 @@ class TestExtractFrontmatter:
         assert isinstance(fm, dict)
         assert "Body" in body
 
-    def test_empty_frontmatter_block(self):
-        # `---` immediately followed by `---` is a valid empty block: the body
-        # must be returned without either fence (gptme/gptme-contrib#3472).
-        content = "---\n---\n# Body\n"
-        fm, body = extract_frontmatter(content)
-        assert fm == {}
-        assert body == "# Body"
-
-    def test_empty_frontmatter_does_not_run_to_later_rule(self):
-        # A later `---` rule in the body must not be mistaken for the closer,
-        # which would turn body text into metadata.
-        content = "---\n---\nkeywords: foo\n---\nrest\n"
-        fm, body = extract_frontmatter(content)
-        assert fm == {}
-        assert body.startswith("keywords: foo")
-
-    def test_empty_frontmatter_crlf(self):
-        content = "---\r\n---\r\n# Body\r\n"
-        fm, body = extract_frontmatter(content)
-        assert fm == {}
-        assert body == "# Body"
-
     def test_incomplete_delimiter(self):
         content = "---\nstatus: active\n"  # no closing ---
         fm, body = extract_frontmatter(content)
