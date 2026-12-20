@@ -282,6 +282,25 @@ def test_assignment_joined_to_harmless_list_is_masked(text: str) -> None:
     assert result.blocked
 
 
+@pytest.mark.parametrize("quote", ['"', "'"])
+@pytest.mark.parametrize("whitespace", ["\n", "\r\n  ", " \t\r"])
+@pytest.mark.parametrize("name", ["db_passwords", "auth_token"])
+@pytest.mark.parametrize("joiner", [",", ";"])
+def test_multiline_quoted_assignment_after_harmless_list_is_masked(
+    quote: str, whitespace: str, name: str, joiner: str
+) -> None:
+    # Includes the review's exact input: {"api_keys":[],"db_passwords"\n:...}.
+    text = (
+        '{"api_keys":[]'
+        f"{joiner}{quote}{name}{quote}{whitespace}:{quote}{SECRET}{quote}"
+        "}"
+    )
+    result = redact(text, literals=[])
+    assert SECRET not in result.redacted
+    assert result.blocked
+    assert any(f.category == "secret_assignment" for f in result.findings)
+
+
 @pytest.mark.parametrize(
     "unit", ["api_keys=[]", "api_keys=[],", "api_keys=[],token=a,"]
 )

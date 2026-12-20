@@ -211,7 +211,8 @@ _PLURAL_SECRET_PREFIX_RE = re.compile(
 # name (maybe quoted) and its separator. A bare name, as in ``dict[str,Token]``,
 # starts no assignment.
 _ASSIGNMENT_JOINER_RE = re.compile(
-    rf"[:,;&|)}}\]>](?=['\"]?{_SECRET_NAME}['\"]?[ \t]*(?::=|[:=](?!>)))",
+    rf"[:,;&|)}}\]>](?=['\"]?{_SECRET_NAME}"
+    r"(?:['\"][ \t\r\n]*:|['\"]?[ \t]*(?::=|[:=](?!>))))",
     re.IGNORECASE,
 )
 
