@@ -174,8 +174,15 @@ def _count_changes(lines: Sequence[str]) -> tuple[int, int]:
 def _unquote_path(path: str) -> str:
     """Decode Git's C-style quoting as bytes before interpreting UTF-8 octets."""
     if path.startswith('"') and path.endswith('"'):
-        decoded = codecs.escape_decode(path[1:-1].encode("utf-8"))[0]
+        try:
+            decoded = codecs.escape_decode(path[1:-1].encode("utf-8"))[0]
+        except ValueError:
+            # PR content can forge header-looking lines, so a malformed
+            # escape must not crash the review: keep the raw path.
+            return path
         assert isinstance(decoded, bytes)
+        if b"\0" in decoded:
+            return path  # a NUL is never a real path; Path.resolve() raises on it
         return decoded.decode("utf-8", errors="surrogateescape")
     return path
 
