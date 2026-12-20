@@ -75,6 +75,8 @@ stops the watch.
 """
 
 import argparse
+import datetime
+import email.utils
 import html
 import http.client
 import json
@@ -204,15 +206,35 @@ class GitHub:
             page += 1
 
 
+def _parse_retry_after(value: str) -> float | None:
+    """Parse a Retry-After header (delay-seconds or HTTP-date per RFC 9110)."""
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return max(0.0, dt.timestamp() - time.time())
+
+
 def rate_limit_wait(e: Exception) -> float | None:
     """Seconds to wait if e is a primary/secondary rate-limit response, else None."""
     if not isinstance(e, urllib.error.HTTPError) or e.code not in (403, 429):
         return None
     h = e.headers
     if h.get("Retry-After"):
-        return float(h["Retry-After"])
+        wait = _parse_retry_after(h["Retry-After"])
+        if wait is not None:
+            return wait
     if h.get("X-RateLimit-Remaining") == "0" and h.get("X-RateLimit-Reset"):
-        return max(0.0, float(h["X-RateLimit-Reset"]) - time.time()) + 1
+        try:
+            return max(0.0, float(h["X-RateLimit-Reset"]) - time.time()) + 1
+        except ValueError:
+            pass
     if e.code == 429:
         return 60.0
     # Secondary (abuse) limits can be a bare 403 with quota left; GitHub says wait >= 60 s.
