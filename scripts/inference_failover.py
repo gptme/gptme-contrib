@@ -20,6 +20,12 @@ LOGIN_EXPIRED = (
 )
 
 
+def _expired_login(text: str) -> bool:
+    # Only the CLI's direct diagnostic or its API error wrapper. A quoted
+    # diagnostic inside other output is not evidence that launch failed.
+    return text.strip().startswith((LOGIN_EXPIRED, "API Error: " + LOGIN_EXPIRED))
+
+
 def prework_auth_failure(lines: Iterable[str], stderr: str, exit_code: int) -> bool:
     """Require positive evidence of an auth refusal and no evidence of work.
 
@@ -76,7 +82,7 @@ def prework_auth_failure(lines: Iterable[str], stderr: str, exit_code: int) -> b
         if not (
             event.get("error") == "authentication_failed"
             or event.get("api_error_status") == 401
-            or str(event.get("result") or "").startswith(LOGIN_EXPIRED)
+            or _expired_login(str(event.get("result") or ""))
         ):
             return False
         if any(marker in raw.lower() for marker in EDGE_BLOCK_MARKERS):
@@ -91,7 +97,9 @@ def prework_auth_failure(lines: Iterable[str], stderr: str, exit_code: int) -> b
         refusal = True
     # A CLI login-lifetime failure can exit before writing any JSON at all.
     return (finished and refusal) or (
-        not refusal and stderr.strip().startswith(LOGIN_EXPIRED)
+        not refusal
+        and _expired_login(stderr)
+        and not any(marker in stderr.lower() for marker in EDGE_BLOCK_MARKERS)
     )
 
 

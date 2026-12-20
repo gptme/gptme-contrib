@@ -15,6 +15,19 @@ INIT = json.dumps({"type": "system", "subtype": "init"})
 ERROR = {"type": "result", "is_error": True, "error": "authentication_failed"}
 
 
+@pytest.mark.parametrize("prefix", ["", "API Error: "])
+def test_expiry_without_structured_error_code(prefix: str) -> None:
+    message = prefix + LOGIN_EXPIRED
+    result = json.dumps(dict(type="result", is_error=True, result=message))
+    assert prework_auth_failure([], message, 1)
+    assert prework_auth_failure([INIT, result], "", 1)
+    assert not prework_auth_failure([], "quoted: " + message, 1)
+    assert not prework_auth_failure([], message + " <html>", 1)
+    assert not prework_auth_failure(
+        [json.dumps(dict(type="tool_use")), result], message, 1
+    )
+
+
 def test_expired_before_json() -> None:
     assert prework_auth_failure([], LOGIN_EXPIRED, 1)
     assert prework_auth_failure([INIT, json.dumps(ERROR)], "", 1)
