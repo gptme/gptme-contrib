@@ -103,6 +103,7 @@ def test_secret_env_re_ignores_non_secret_pass(env_name):
         f'api_keys:\n- "firstsecret"\n- {SECRET}\n',
         f'"passwords": ["firstsecret", "{SECRET}"]',
         f"passwords:\n  - firstsecret\n  - {SECRET}\n",
+        f"passwords:\n  - 'firstsecret with spaces'\n  - {SECRET}\n",
         f"RABBITMQ_DEFAULT_PASS={SECRET}",
         f"MONGODB_PASS={SECRET}",
         f"POSTGRESQL_PASS={SECRET}",
@@ -133,6 +134,8 @@ def test_lists_and_more_pass_names_blocked(text):
         "passwords = []",
         "for passwords in groups:",
         "Passwords: never commit them",
+        "Tips for passwords:\n- Use a password manager\n- Never reuse them\n",
+        "## Passwords:\n\n- Rotate every password yearly  # policy\n- Hash them\n",
     ],
 )
 def test_non_secret_lists_not_blocked(text):

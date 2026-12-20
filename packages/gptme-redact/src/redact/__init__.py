@@ -147,6 +147,9 @@ _YAML_ITEM = (
 _YAML_SKIP_LINE = r"[ \t]*(?:#[^\r\n]*)?\r?\n"
 
 
+_BARE_PASSWORDS_RE = re.compile(r"PASSW(?:OR)?DS\b", re.IGNORECASE)
+
+
 def _is_secret_list(m: re.Match[str]) -> bool:
     """True if a list has an item that is long enough and is not a variable name."""
     val = m.group("value")
@@ -163,6 +166,12 @@ def _is_secret_list(m: re.Match[str]) -> bool:
             rf"(?m)^[ \t]*-[ \t]+({_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_YAML_ITEM})",
             val,
         )
+        # A bare ``passwords:`` above bullets is also a Markdown heading, so its
+        # unquoted multi-word items are prose ("- Use a password manager").
+        if _BARE_PASSWORDS_RE.match(m[0]):
+            raw_items = [
+                i for i in raw_items if i[0] in "'\"" or not re.search(r"\s", i)
+            ]
     return _has_secret_item(raw_items)
 
 
