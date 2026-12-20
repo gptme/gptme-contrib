@@ -1677,7 +1677,7 @@ def rank_changed_paths_by_hunks(diff: str) -> list[str]:
         if raw.startswith("diff --git "):
             path = None
         elif raw.startswith("+++ "):
-            target = _unquote_path(raw[4:].strip().split("\t", 1)[0])
+            target = _unquote_path(raw[4:].split("\t", 1)[0])
             path = target.removeprefix("b/")
             if path == "/dev/null":
                 path = None

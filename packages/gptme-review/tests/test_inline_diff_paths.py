@@ -3,7 +3,11 @@
 import subprocess
 
 import pytest
-from gptme_review.core import changed_paths, commentable_lines
+from gptme_review.core import (
+    changed_paths,
+    commentable_lines,
+    rank_changed_paths_by_hunks,
+)
 
 
 @pytest.mark.parametrize(
@@ -34,6 +38,9 @@ def test_inline_maps_decode_real_git_paths(tmp_path, path, operation):
     diff = git("-c", "core.quotePath=true", "diff", "--cached", base)
     assert changed_paths(diff) == [path]
     assert commentable_lines(diff) == ({} if operation == "delete" else {path: {1}})
+    assert rank_changed_paths_by_hunks(diff) == (
+        [] if operation == "delete" else [path]
+    )
 
 
 def test_inline_maps_keep_timestamp_dialect_support():
