@@ -1433,6 +1433,11 @@ def test_parse_file_honors_python_coding_cookie(tmp_path, source):
             id="latin-1-cookie-valid-utf-8",
         ),
         pytest.param(
+            b"# -*- coding: latin-1-unix -*-\ndef \xc3\xaat():\n    pass\n",
+            "\xc3\xaat",
+            id="emacs-latin-1-cookie-valid-utf-8",
+        ),
+        pytest.param(
             "# coding: cp1251\ndef Рё():\n    pass\n".encode("cp1251"),
             "Рё",
             id="cp1251-cookie-valid-utf-8",
@@ -1456,3 +1461,23 @@ def test_parse_file_coding_cookie_on_valid_utf8(tmp_path, source, name):
     path.write_bytes(source)
 
     assert [s.name for s in parse_file(path).symbols] == [name]
+
+
+def test_parse_file_cookie_independent_of_tokenize_bytes_pattern(tmp_path, monkeypatch):
+    """Python 3.15 changed tokenize.cookie_re from a str pattern to bytes."""
+    import re
+    import tokenize
+
+    pytest.importorskip("tree_sitter_python")
+    path = tmp_path / "mod.py"
+    path.write_bytes(b"def hello():\n    pass\n")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            tokenize,
+            "cookie_re",
+            re.compile(rb"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)"),
+        )
+        symbols = parse_file(path).symbols
+
+    assert [s.name for s in symbols] == ["hello"]

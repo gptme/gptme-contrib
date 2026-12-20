@@ -3,7 +3,24 @@
 from __future__ import annotations
 
 import codecs
-import tokenize
+import re
+
+# Match PEP 263 cookies directly on bytes: tokenize.cookie_re is a str pattern
+# before Python 3.15 and a bytes pattern from 3.15 onwards.
+_COOKIE_RE = re.compile(rb"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
+_BLANK_RE = re.compile(rb"^[ \t\f]*(?:[#\r\n]|$)")
+
+
+def _normalize_cookie(orig_enc: str) -> str:
+    """Normalize PEP 263 cookie names like CPython's get_normal_name."""
+    enc = orig_enc[:12].lower().replace("_", "-")
+    if enc == "utf-8" or enc.startswith("utf-8-"):
+        return "utf-8"
+    if enc in ("latin-1", "iso-8859-1", "iso-latin-1") or enc.startswith(
+        ("latin-1-", "iso-8859-1-", "iso-latin-1-")
+    ):
+        return "iso-8859-1"
+    return orig_enc
 
 
 # Keep valid UTF-8 sequences and read only the offending bytes as latin-1.
@@ -18,12 +35,10 @@ def _python_coding_cookie(code: bytes) -> str | None:
     for idx, raw_line in enumerate(code.splitlines()[:2]):
         if idx == 0 and raw_line.startswith(codecs.BOM_UTF8):
             raw_line = raw_line[len(codecs.BOM_UTF8) :]
-        # Decode header lines as latin-1 so non-UTF-8 comment text does not
-        # prevent matching the ASCII coding cookie (unlike tokenize.detect_encoding).
-        match = tokenize.cookie_re.match(raw_line.decode("latin-1"))
+        match = _COOKIE_RE.match(raw_line)
         if match:
-            return match.group(1)
-        if idx == 0 and not tokenize.blank_re.match(raw_line):
+            return _normalize_cookie(match.group(1).decode("ascii"))
+        if idx == 0 and not _BLANK_RE.match(raw_line):
             break
     return None
 
