@@ -268,18 +268,13 @@ class GPTLiveClient(OpenAIRealtimeClient):
 
     @staticmethod
     def _should_auto_respond_after_function_output(name: str, result: Any) -> bool:
-        """Continue the run after a subagent dispatch too.
+        """Always: the voice model delegates nothing more while a run is open.
 
-        Elsewhere a dispatch receipt gets no reply of its own. Here the voice
-        model makes no further delegation while a run is open, so skipping the
-        continuation disables every later tool, hangup included.
+        The base class skips this for a subagent dispatch and for a hangup. Here
+        that disables every later tool, and a hangup the caller talked over
+        could never be repeated.
         """
-        return (
-            name == "subagent"
-            or OpenAIRealtimeClient._should_auto_respond_after_function_output(
-                name, result
-            )
-        )
+        return True
 
     async def _wait_delegate_idle(self) -> None:
         while not self._delegate_idle.is_set():
