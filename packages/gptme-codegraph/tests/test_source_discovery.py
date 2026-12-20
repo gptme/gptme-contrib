@@ -300,3 +300,9 @@ def test_iter_source_files_descends_into_submodule(tmp_path):
     listed = {p.relative_to(repo).as_posix() for p in core._iter_source_files(repo)}
     assert "app.py" in listed, listed
     assert "libs/mod/mod.py" in listed, listed
+
+    # ``--others`` does not descend into a submodule either: a file added in
+    # the submodule work tree but not committed there must still be indexed.
+    (repo / "libs" / "mod" / "new.py").write_text("def new():\n    pass\n")
+    listed = {p.relative_to(repo).as_posix() for p in core._iter_source_files(repo)}
+    assert "libs/mod/new.py" in listed, listed

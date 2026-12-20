@@ -122,4 +122,39 @@ def _git_source_files(directory: Path, extensions: Iterable[str]) -> set[str] | 
         # Raw bytes: os.fsdecode maps names that are not valid in the
         # filesystem encoding to the same str Path/os.listdir would.
         listed |= {os.fsdecode(p) for p in result.stdout.split(b"\0") if p}
+    # ``--others`` never descends into a submodule, so an untracked source
+    # file inside a populated one is invisible to the listing above; ask each
+    # submodule work tree itself. Tracked submodule files are already covered
+    # by ``--recurse-submodules``, so the union only adds the untracked ones.
+    for sub in _git_submodule_dirs(directory):
+        nested = _git_source_files(sub, extensions)
+        if nested is None:
+            continue
+        prefix = sub.relative_to(directory).as_posix()
+        listed |= {f"{prefix}/{name}" for name in nested}
     return listed
+
+
+def _git_submodule_dirs(directory: Path) -> list[Path]:
+    """Populated submodule directories directly under ``directory``."""
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "--stage", "-z"],
+            cwd=directory,
+            capture_output=True,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    if result.returncode != 0:
+        return []
+    dirs = []
+    for entry in result.stdout.split(b"\0"):
+        meta, _, path = entry.partition(b"\t")
+        # Mode 160000 is a gitlink: the submodule's recorded commit.
+        if not path or not meta.startswith(b"160000 "):
+            continue
+        sub = directory / os.fsdecode(path)
+        if sub.is_dir():
+            dirs.append(sub)
+    return dirs
