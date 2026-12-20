@@ -60,16 +60,22 @@ def _is_git_ignored(directory: Path) -> bool | None:
     ``--no-index`` matters: without it a force-added file inside the directory
     makes git report the directory as not ignored.
 
-    The work-tree root is never ignored: ``.`` is normalised to the empty path,
-    which a bare ``*`` rule matches, so an allowlist ``.gitignore`` (``*`` plus
+    The work-tree root is never ignored: its repo-relative path is empty, which
+    a bare ``*`` rule matches, so an allowlist ``.gitignore`` (``*`` plus
     negations) reported the root as ignored and discovery fell back to
     ``rglob`` over the whole tree.
+
+    A path with an empty basename has the same problem one level down: ``.``
+    normalises to ``pkg/`` for a subdirectory, so the allowlist ``*`` in
+    ``pkg/.gitignore`` matched ``pkg`` itself. Querying the absolute path makes
+    git resolve it to ``pkg`` (non-empty) and match only the rules that apply
+    to the directory, not the ones inside it.
     """
     if _is_git_worktree_root(directory):
         return False
     try:
         result = subprocess.run(
-            ["git", "check-ignore", "-q", "--no-index", "."],
+            ["git", "check-ignore", "-q", "--no-index", os.path.abspath(directory)],
             cwd=directory,
             capture_output=True,
             timeout=15,

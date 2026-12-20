@@ -274,6 +274,21 @@ def test_iter_source_files_allowlist_root_is_not_ignored(tmp_path):
     assert core._iter_source_files(d) == [d / "keep.py"]
 
 
+# The same allowlist one level down: ``.`` normalises to ``pkg/``, whose empty
+# basename a bare ``*`` matched, so ``pkg`` itself looked ignored and discovery
+# fell back to rglob, indexing ``ignored.py`` for the package layout this PR
+# sets out to fix.
+def test_iter_source_files_allowlist_subdirectory_is_not_ignored(tmp_path):
+    d = _repo(tmp_path / "repo")
+    pkg = d / "pkg"
+    pkg.mkdir()
+    (pkg / ".gitignore").write_text("*\n!.gitignore\n!keep.py\n")
+    (pkg / "keep.py").write_text("def keep():\n    pass\n")
+    _git(d, "add", "-f", "pkg/.gitignore", "pkg/keep.py")
+    (pkg / "ignored.py").write_text("def ignored():\n    pass\n")
+    assert core._iter_source_files(pkg) == [pkg / "keep.py"]
+
+
 # git lists a submodule as a single gitlink, so ``ls-files`` returned nothing
 # for its sources; discovery must descend into populated submodules.
 def test_iter_source_files_descends_into_submodule(tmp_path):
