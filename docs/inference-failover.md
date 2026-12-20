@@ -48,8 +48,10 @@ command only classifies the failure and prints nothing. Use a short, restricted
 prompt and the caller's own timeout, permissions and cost controls. A scope
 label does not enforce permissions. Record a separate session with
 `trigger=auth_failover`. Keep the primary alert on
-`fleet_vitals.inference_status_from_path(..., primary_only=True)`. Idle probes
-check only the primary. The next eligible session starts with the primary again.
+`fleet_vitals.inference_status_from_path(..., primary_only=True)`. The same switch works for lines or parsed records. Shell callers use
+`fleet_vitals.py inference --records PATH --primary-only`. The self-outage
+checker always ignores backup attempts when opening and closing login incidents.
+Idle probes check only the primary. The next eligible session starts with the primary again.
 
 For a second subscription, set the lane's arm to its actual harness and model,
 attach its own usage pool with rank, usage cache and max_width, and supply

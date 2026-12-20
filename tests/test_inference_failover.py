@@ -64,3 +64,23 @@ def test_primary_outage_survives_backup_success(tmp_path: Path) -> None:
     assert status == "down" and "login expired" in detail
     add(2, outcome="productive")
     assert inference_status_from_path(path, now, primary_only=True)[0] == "healthy"
+
+
+def test_ssh_and_cli_primary_health(tmp_path: Path, capsys) -> None:
+    from fleet_vitals import _inference_cli, inference_status_from_lines
+
+    path = tmp_path / "records"
+    stamp = datetime.now(timezone.utc).isoformat()
+    lines = [
+        json.dumps(
+            dict(timestamp=stamp, outcome="failed", failure_reason="auth_failure")
+        ),
+        json.dumps(
+            dict(timestamp=stamp, outcome="productive", trigger="auth_failover")
+        ),
+    ]
+    path.write_text("\n".join(lines))
+    assert inference_status_from_lines(lines, primary_only=True)[0] == "down"
+    assert _inference_cli(["--records", str(path), "--primary-only"]) == 1
+    assert "down" in capsys.readouterr().out
+    assert _inference_cli(["--records", str(path)]) == 0
