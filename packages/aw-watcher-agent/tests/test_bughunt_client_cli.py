@@ -26,6 +26,7 @@ class FakeAW:
         self.heartbeats_ok = 0
         self.disconnect_event_after: int | None = None
         self.event_posts_ok = 0
+        self.truncate_event_response_after: int | None = None
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -34,6 +35,20 @@ class FakeAW:
 
             def _send(self, code, body=None):
                 raw = b"" if body is None else json.dumps(body).encode()
+                if (
+                    code == 200
+                    and urllib.parse.urlsplit(self.path).path.endswith(("/events", "/heartbeat"))
+                    and fake.truncate_event_response_after is not None
+                    and fake.event_posts_ok + fake.heartbeats_ok
+                    > fake.truncate_event_response_after
+                ):
+                    fake.truncate_event_response_after = None
+                    self.send_response(200)
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.write(b'{"id":')
+                    self.close_connection = True
+                    return
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
@@ -216,6 +231,69 @@ def test_scan_disconnect_preserves_prefix_and_defers_remaining_transcripts(
     assert cli.main(args) == 0
     assert len(events) == 4
     assert len({(e["data"]["session_id"], e["timestamp"]) for e in events}) == 4
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_codex_truncated_success_preserves_checkpoint(aw, tmp_path, capsys, strict):
+    path = tmp_path / "rollout-short.jsonl"
+    path.write_text(_rollout(3))
+    aw.truncate_event_response_after = 1
+    args = (["--strict"] if strict else []) + [
+        "tail-codex",
+        "--server",
+        aw.url,
+        "--hostname",
+        "short-codex",
+        "--file",
+        str(path),
+    ]
+    assert cli.main(args) == int(strict)
+    output = capsys.readouterr()
+    assert "HTTP 200" in output.err
+    assert "may already have been accepted" in output.err
+    assert "Start ActivityWatch" not in output.err
+    events = aw.events[core.activity_bucket_id("short-codex")]
+    assert [event["data"]["tool"] for event in events] == ["tool0", "tool1"]
+    assert cli.main(args) == 0
+    assert [event["data"]["tool"] for event in events] == ["tool0", "tool1", "tool1", "tool2"]
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_truncated_success_is_per_transcript_error(aw, tmp_path, monkeypatch, capsys, strict):
+    from aw_watcher_agent import cc_tailer
+
+    files = [tmp_path / f"s{i}.jsonl" for i in range(3)]
+    for path in files:
+        path.write_text(
+            json.dumps(
+                {"type": "user", "timestamp": "2026-01-01T10:00:00Z", "sessionId": path.stem}
+            )
+            + "\n"
+        )
+    monkeypatch.setattr(cc_tailer, "transcripts", lambda: files)
+    aw.truncate_event_response_after = 1
+    args = (["--strict"] if strict else []) + [
+        "tail-claude-code",
+        "--server",
+        aw.url,
+        "--hostname",
+        "short-success",
+    ]
+    assert cli.main(args) == int(strict)
+    output = capsys.readouterr()
+    assert "transcripts=3" in output.out
+    assert "HTTP 200" in output.err
+    assert "unreadable response body" in output.err
+    assert "may already have been accepted" in output.err
+    assert "Start ActivityWatch" not in output.err
+    events = aw.events[core.bucket_id("short-success")]
+    assert [event["data"]["session_id"] for event in events] == ["s0", "s1", "s2"]
+    # Confirmed writes are checkpointed; the ambiguous write is retried rather
+    # than silently skipped. Exactly-once delivery needs server-side support.
+    assert cli.main(args) == 0
+    assert [event["data"]["session_id"] for event in events] == ["s0", "s1", "s2", "s1"]
     assert capsys.readouterr().err == ""
 
 

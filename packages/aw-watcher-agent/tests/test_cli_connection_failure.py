@@ -173,6 +173,24 @@ def test_server_rejection_keeps_scanning(tmp_path, monkeypatch, capsys):
     assert all("Start ActivityWatch" not in line for line in errors)
 
 
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("command", ["tail-claude-code", "tail-codex"])
+@pytest.mark.parametrize(
+    "server", ["http://localhost:56OO", "http://localhost:65536", "http://:5600", "http://[::1"]
+)
+def test_invalid_server_rejected_even_without_transcripts(
+    tmp_path, monkeypatch, capsys, strict, command, server
+):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    assert cli.main((["--strict"] if strict else []) + [command, "--server", server]) == int(strict)
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "invalid --server URL" in output.err
+    assert "use http://" in output.err
+    assert "Start ActivityWatch" not in output.err
+
+
 def test_version_does_not_require_a_subcommand(capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])

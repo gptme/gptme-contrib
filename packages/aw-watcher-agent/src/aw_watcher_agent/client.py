@@ -68,8 +68,14 @@ class AWClient:
 
     def __init__(self, server: str = DEFAULT_SERVER, timeout: float = 5.0) -> None:
         self.server = server.rstrip("/")
-        parsed = urlsplit(self.server)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        try:
+            parsed = urlsplit(self.server)
+            valid = parsed.scheme in ("http", "https") and bool(parsed.hostname)
+            # Accessing port validates both its spelling and range.
+            parsed.port
+        except ValueError:
+            valid = False
+        if not valid:
             raise AWClientError(
                 f"invalid --server URL {server!r}; use http://host:port or https://host:port"
             )
@@ -83,7 +89,13 @@ class AWClient:
             req.add_header("Content-Type", "application/json")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read()
+                try:
+                    raw = resp.read()
+                except (OSError, http.client.HTTPException) as exc:
+                    raise AWClientError(
+                        f"HTTP {resp.status} from {url}: unreadable response body; "
+                        "a write may already have been accepted; retry may duplicate it"
+                    ) from exc
                 parsed = json.loads(raw) if raw else None
                 return resp.status, parsed
         except urllib.error.HTTPError as exc:

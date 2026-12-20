@@ -98,7 +98,11 @@ such a cursor and reconcile the destination events before resetting it, since
 removing it reimports the transcript. A failed transcript is reported on stderr
 without preventing other transcripts from being processed. A server connection
 failure stops the scan immediately with one message naming the server and how to
-retry. Accepted events remain checkpointed. `--strict` returns nonzero on either
+retry. A truncated response from a reachable server is a per-transcript error,
+so the Claude Code scan continues. Confirmed posts remain checkpointed. If a
+successful response body is unreadable, a write may already have been accepted;
+its checkpoint is not advanced and retry may duplicate that write.
+`--strict` returns nonzero on either
 kind of failure; the default exit status remains zero for lifecycle hooks.
 This is not transactional exactly-once
 delivery: a crash after the server accepts a post but before its checkpoint can
