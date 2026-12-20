@@ -1464,3 +1464,17 @@ def test_legacy_mixed_case_sk_key_not_partial_matched_by_hex_pattern():
     assert re.search(r"[A-Za-z0-9]{20,}", result.redacted) is None
     cats = {f.category for f in result.findings}
     assert cats == {"openai_key"}
+
+
+@pytest.mark.parametrize("subcommand", [[], ["sanitize-doc"]])
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+def test_cli_unreadable_path_is_blocked_report(tmp_path, capsys, subcommand, kind):
+    """An OSError on read is a refusal (exit 2, blocked JSON), not a traceback."""
+    path = tmp_path / "input.md"
+    if kind == "directory":
+        path.mkdir()
+
+    assert main([*subcommand, "--json", str(path)]) == 2
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["blocked"] is True
+    assert "cannot read" in captured.err

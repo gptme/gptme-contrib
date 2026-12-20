@@ -84,7 +84,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _read_input(file: str) -> str | None:
-    """The input text, or None (after an error message) when decoding fails.
+    """The input text, or None (after an error message) when reading fails.
 
     Newline bytes are preserved. stdin is decoded strictly with its declared
     encoding. `sys.stdin.read()` uses `errors="surrogateescape"`, so an invalid
@@ -108,6 +108,9 @@ def _read_input(file: str) -> str | None:
             # Preserve non-secret newline bytes, as on the current base.
             with open(file, encoding="utf-8", newline="") as fh:
                 text = fh.read()
+    except OSError as exc:
+        print(f"error: cannot read {file}: {exc}; refusing artifact", file=sys.stderr)
+        return None
     except UnicodeDecodeError:
         # UTF-16 with a BOM (or other binary) does not decode at all.
         print(
@@ -161,7 +164,9 @@ def _main_redact(argv: list[str] | None = None) -> int:
                     input_chars=0,
                     redacted="",
                     blocked=True,
-                    block_reasons=["unreadable input (binary, UTF-16, or NUL bytes)"],
+                    block_reasons=[
+                        "unreadable input (I/O error, binary, UTF-16, or NUL bytes)"
+                    ],
                 ).to_json()
             )
         return 2
@@ -423,7 +428,7 @@ def _main_sanitize_doc(argv: list[str] | None = None) -> int:
                         "blocked": True,
                         "findings": [],
                         "block_reasons": [
-                            "unreadable input (binary, UTF-16, or NUL bytes)"
+                            "unreadable input (I/O error, binary, UTF-16, or NUL bytes)"
                         ],
                     }
                 )
