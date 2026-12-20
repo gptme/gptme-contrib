@@ -54,6 +54,9 @@ QUOTA_LIMIT_MARKERS = (
     # sweep unit exited 1 for 42h until the clock reset (2026-11-30).
     "weekly limit",
     "session limit",
+    # Codex on a ChatGPT subscription: "You've hit your usage limit. ... try
+    # again at Dec 21st, 2026 10:09 PM."
+    "usage limit",
 )
 
 #: Prose markers alone lose this race: providers word exhaustion their own way
