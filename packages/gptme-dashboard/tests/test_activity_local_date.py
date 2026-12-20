@@ -12,6 +12,7 @@ from gptme_dashboard.server import create_app  # noqa: E402
 
 
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs time.tzset()")
+@pytest.mark.parametrize("naive", [False, True], ids=["offset", "naive"])
 @pytest.mark.parametrize(
     "tz,local_time",
     [
@@ -20,7 +21,7 @@ from gptme_dashboard.server import create_app  # noqa: E402
     ],
 )
 def test_api_activity_buckets_utc_timestamps_by_local_date(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tz: str, local_time: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tz: str, local_time: str, naive: bool
 ):
     """Test /api/activity converts UTC record timestamps to the local date grid."""
     pytest.importorskip("gptme_sessions")
@@ -35,7 +36,7 @@ def test_api_activity_buckets_utc_timestamps_by_local_date(
         utc = local.astimezone(timezone.utc)
         assert utc.date() != today
         SessionStore(sessions_dir=tmp_path / "state" / "sessions").append(
-            SessionRecord(timestamp=utc.isoformat())
+            SessionRecord(timestamp=(utc.replace(tzinfo=None) if naive else utc).isoformat())
         )
 
         app = create_app(tmp_path, site_dir=tmp_path / "site")

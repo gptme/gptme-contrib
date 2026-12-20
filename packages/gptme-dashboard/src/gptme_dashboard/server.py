@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1760,6 +1760,8 @@ def create_app(
                         # dates, so convert before taking the date.
                         try:
                             parsed = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                            if parsed.tzinfo is None:
+                                parsed = parsed.replace(tzinfo=timezone.utc)
                             daily[parsed.astimezone().strftime("%Y-%m-%d")] += 1
                         except (ValueError, OverflowError):
                             continue
