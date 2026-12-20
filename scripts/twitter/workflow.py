@@ -1490,7 +1490,7 @@ def _find_live_duplicate_reply_ids(client, tweet_id: str) -> list[str]:
 @cli.command()
 @click.argument("draft_path", type=click.Path(exists=True))
 def check_for_duplicate_replies(draft_path: str):
-    """Check if we already have replies to the same tweet (CLI command).
+    """Check for replies to the same tweet or message (CLI command).
 
     DRAFT_PATH: Path to the draft file to check for duplicates.
     """
@@ -1501,7 +1501,7 @@ def check_for_duplicate_replies(draft_path: str):
         click.echo("No duplicate replies found.")
         return
 
-    click.echo(f"Found duplicate replies to tweet {draft.in_reply_to}:")
+    click.echo(f"Found replies covering tweet {draft.in_reply_to}:")
     for status, paths in duplicates.items():
         click.echo(f"\n{status.upper()}:")
         for path in paths:
@@ -1581,7 +1581,7 @@ def review(
                     console.print("\n[yellow]⚠ Duplicate Detection:[/yellow]")
                     if "posted" in duplicates:
                         console.print(
-                            f"[red]Already posted {len(duplicates['posted'])} reply(ies) to this tweet"
+                            f"[red]Already posted {len(duplicates['posted'])} reply(ies) covering this tweet"
                         )
                         for dup_path in duplicates["posted"]:
                             dup_draft = TweetDraft.load(dup_path)
@@ -2030,13 +2030,13 @@ def post(
 
             if "posted" in duplicates or live_duplicate_ids:
                 console.print(
-                    "\n[red]⚠ WARNING: Already posted reply to this tweet![/red]"
+                    "\n[red]⚠ WARNING: Already posted reply covering this tweet![/red]"
                 )
                 if "posted" in duplicates:
                     for dup_path in duplicates["posted"]:
                         dup_draft = TweetDraft.load(dup_path)
                         console.print(
-                            f"[red]  - Posted draft: {dup_draft.text[:80]}...[/red]"
+                            f"[red]  - Posted to {dup_draft.in_reply_to}: {dup_draft.text[:80]}...[/red]"
                         )
                 for live_tweet_id in live_duplicate_ids:
                     console.print(
@@ -2593,7 +2593,7 @@ def process_timeline_tweets(
                         duplicates = _check_for_duplicate_replies_internal(draft)
                         if "posted" in duplicates:
                             console.print(
-                                f"[yellow]⚠ Skipping auto-post: already posted {len(duplicates['posted'])} reply(ies) to tweet {draft.in_reply_to}"
+                                f"[yellow]⚠ Skipping auto-post: already posted {len(duplicates['posted'])} reply(ies) covering tweet {draft.in_reply_to}"
                             )
                             continue
 
