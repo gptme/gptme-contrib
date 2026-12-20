@@ -513,3 +513,105 @@ def test_ancestor_walk_terminates_on_cycle_through_starting_pid() -> None:
     procs = [_claude(90, 91, SID_A), _claude(91, 90, SID_B)]
     report = act.find_active_sessions(procs=procs, now=NOW)
     assert report.sessions == []
+
+
+def test_proc_stat_with_invalid_utf8_is_not_fatal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `comm` is 16 raw bytes and can be cut mid-character. Strict decoding
+    # raised UnicodeDecodeError (a ValueError, not OSError) and aborted the
+    # whole listing.
+    pid_dir = tmp_path / "123"
+    pid_dir.mkdir()
+    (tmp_path / "self").mkdir()
+    (tmp_path / "self" / "cmdline").write_bytes(b"python3\x00")
+    (pid_dir / "cmdline").write_bytes(b"claude\x00-p\x00")
+    fields = [
+        "S",
+        "1",
+        "1",
+        "1",
+        "0",
+        "-1",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "20",
+        "0",
+        "1",
+        "0",
+        "4242",
+    ]
+    (pid_dir / "stat").write_bytes(b"123 (cl\xffaude) " + " ".join(fields).encode())
+    monkeypatch.setattr(act, "_boot_time", lambda: 0.0)
+    procs = act._read_proc_table(root=tmp_path)
+    assert [(p.pid, p.ppid, p.argv) for p in procs] == [(123, 1, ["claude", "-p"])]
+
+
+def test_claude_registry_read_from_shim_child(_isolate: Path) -> None:
+    # `node /x/bin/claude` keeps the row, but the native child owns the
+    # registry entry; looking it up by the wrapper pid loses state/name.
+    (_isolate / "sessions" / "51.json").write_text(
+        json.dumps({"pid": 51, "sessionId": SID_B, "status": "busy", "name": "bob-shim"})
+    )
+    procs = [
+        _p(50, 1, "node", "/x/bin/claude", "-p", "--session-id", SID_A),
+        _p(51, 50, "claude", "-p", "--session-id", SID_A),
+    ]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert row.pid == 50
+    assert (row.session_id, row.state, row.name, row.source) == (
+        SID_B,
+        "busy",
+        "bob-shim",
+        "claude-registry",
+    )
+
+
+def test_session_id_flag_wins_over_resume_flags() -> None:
+    # A fork: `--resume A --fork-session --session-id B` is session B.
+    procs = [
+        _p(12, 1, "claude", "--resume", "old-session", "--fork-session", "--session-id", SID_A)
+    ]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert row.session_id == SID_A
+
+
+def test_nested_claude_sidechains_count_as_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traj = tmp_path / "proj" / f"{SID_A}.jsonl"
+    sub = traj.parent / SID_A / "subagents"
+    sub.mkdir(parents=True)
+    traj.write_text("{}\n")
+    fresh = sub / "agent-fresh.jsonl"
+    fresh.write_text("{}\n")
+    os.utime(fresh, (NOW - 10, NOW - 10))
+    monkeypatch.setattr(act, "find_cc_session_file", lambda sid: traj)
+    monkeypatch.setattr(act, "extract_cc_model", lambda path: None)
+    procs = [
+        _p(30, 1, "python3", "/home/u/.local/bin/gptme", "hello"),
+        _claude(41, 30, SID_A),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW, window=120)
+    assert [s.pid for s in report.sessions] == [30]
+    assert [s["id"] for s in report.sessions[0].subagents] == [SID_A, "agent-fresh"]
+    assert report.to_dict()["counts"] == {"sessions": 1, "active_subagents": 2}
+
+
+def test_cli_text_keeps_non_uuid_session_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "autonomous-session-abc123"
+    procs = [_p(30, 1, "python3", "/b/gptme", "--name", name)]
+    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
+    text = CliRunner().invoke(cli, ["active"])
+    assert text.exit_code == 0, text.output
+    assert name in text.output

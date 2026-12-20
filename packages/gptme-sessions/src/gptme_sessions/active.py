@@ -44,7 +44,8 @@ DEFAULT_ACTIVE_WINDOW = 120.0
 
 ACTIVE_HARNESSES = ("claude-code", "codex", "agy", "gptme")
 
-_SESSION_FLAGS = ("--session-id", "--resume", "--session", "-r", "--conversation")
+_CLAUDE_ID_FLAGS = ("--session-id",)
+_CLAUDE_RESUME_FLAGS = ("--resume", "--session", "-r", "--conversation")
 _GPTME_SESSION_FLAGS = ("--name",)  # `-n` is --non-interactive; `-r/--resume` is a flag
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _INTERPRETERS = ("node", "bun")
@@ -92,9 +93,8 @@ def _boot_time() -> float | None:
     return None
 
 
-def _read_proc_table() -> list[Proc]:
+def _read_proc_table(root: Path = Path("/proc")) -> list[Proc]:
     """Process table from ``/proc`` (exact argv), falling back to ``ps``."""
-    root = Path("/proc")
     if not (root / "self" / "cmdline").exists():
         return _read_ps_table()
     btime = _boot_time()
@@ -112,7 +112,10 @@ def _read_proc_table() -> list[Proc]:
                 for a in (entry / "cmdline").read_bytes().decode("utf-8", "replace").split("\0")
                 if a
             ]
-            stat = (entry / "stat").read_text()
+            # `comm` is raw, 16-byte-truncated process data and can be cut
+            # mid-character; strict decoding would raise UnicodeDecodeError
+            # (a ValueError, not an OSError) and abort the whole listing.
+            stat = (entry / "stat").read_bytes().decode("utf-8", "replace")
         except OSError:
             continue
         if not argv:
@@ -281,7 +284,10 @@ def _flag_value(argv: list[str], flags: tuple[str, ...]) -> str | None:
 def _session_id_from_argv(argv: list[str], harness: str) -> str | None:
     if harness == "gptme":
         return _flag_value(argv, _GPTME_SESSION_FLAGS)
-    sid = _flag_value(argv, _SESSION_FLAGS)
+    # `--session-id` names the session being written; resume flags name its
+    # source. A fork (`--resume A --fork-session --session-id B`) is B, so the
+    # id flag must win over the resume flags.
+    sid = _flag_value(argv, _CLAUDE_ID_FLAGS) or _flag_value(argv, _CLAUDE_RESUME_FLAGS)
     if sid and not _UUID_RE.fullmatch(sid) and harness == "claude-code":
         return None  # `--resume <title>` / `--resume` with a picker
     return sid
@@ -372,7 +378,8 @@ def _describe(
     lookup_pid = proc.pid if traj_pid is None else traj_pid
 
     if harness == "claude-code":
-        reg = _cc_registry(proc.pid)
+        # A wrapper row is kept while the native child owns the registry entry.
+        reg = _cc_registry(lookup_pid)
         if reg.get("sessionId"):
             sid, row.source = reg["sessionId"], "claude-registry"
             row.state, row.name = reg.get("status"), reg.get("name")
@@ -398,6 +405,11 @@ def _describe(
     row.session_id, row.model = sid, model
     row.last_write = _iso(_mtime(traj))
     return row, traj
+
+
+def short_session_id(session_id: str) -> str:
+    """Text-view id: UUIDs keep the familiar 8-char prefix, log names stay whole."""
+    return session_id[:8] if _UUID_RE.fullmatch(session_id) else session_id
 
 
 def _active_cc_subagents(traj: Path | None, window: float, now: float) -> list[dict[str, Any]]:
@@ -576,7 +588,7 @@ def find_active_sessions(
             ch = kind[child.pid]
             if ch is None:
                 continue
-            desc, _ = _describe(child, ch, traj_pid=traj_lookup_pid(child))
+            desc, child_traj = _describe(child, ch, traj_pid=traj_lookup_pid(child))
             row.subagents.append(
                 {
                     "id": desc.session_id or f"pid:{child.pid}",
@@ -587,6 +599,10 @@ def find_active_sessions(
                     "active": True,
                 }
             )
+            # A nested claude reviewer's own Agent-tool sidechains are live
+            # work too; count them regardless of the --harness filter.
+            if ch == "claude-code":
+                row.subagents.extend(_active_cc_subagents(child_traj, window, now))
 
     scanner_pids: set[int] = set()
     cur_pid: int | None = os.getpid()

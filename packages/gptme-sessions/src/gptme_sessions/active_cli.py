@@ -13,6 +13,7 @@ from .active import (
     ProcessTableError,
     WaitingPatternError,
     find_active_sessions,
+    short_session_id,
 )
 
 
@@ -80,7 +81,7 @@ def active(
         click.echo(json.dumps(report.to_dict(), indent=2))
         return
     for s in report.sessions:
-        sid = (s.session_id or "?")[:8]
+        sid = short_session_id(s.session_id or "?")
         extra = f" (+{len(s.subagents)} subagents)" if s.subagents else ""
         click.echo(
             f"{s.harness:<12} {sid:<8} pid={s.pid:<8} {s.model or '-':<24} "
