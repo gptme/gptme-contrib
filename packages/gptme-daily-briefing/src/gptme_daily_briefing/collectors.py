@@ -176,8 +176,8 @@ def collect_waiting_tasks(workspace_root: Path, limit: int = 8) -> list[dict[str
     result: list[dict[str, str]] = []
     for task_file in sorted(tasks_dir.glob("*.md")):
         try:
-            text = task_file.read_text()
-        except OSError:
+            text = task_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
             continue
         m = re.match(r"^---\n(.*?)\n---", text, re.DOTALL)
         if not m:
