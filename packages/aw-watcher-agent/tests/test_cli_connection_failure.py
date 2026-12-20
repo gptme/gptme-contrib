@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import socket
 import urllib.error
@@ -20,11 +21,9 @@ from aw_watcher_agent import __version__, cli
     ("body_error", "invalid_server"),
     [
         (None, False),
-        (http.client.IncompleteRead(b"truncated", 100), False),
-        (ConnectionResetError("reset"), False),
         (None, True),
     ],
-    ids=["connection-refused", "short-error-body", "reset-error-body", "invalid-server"],
+    ids=["connection-refused", "invalid-server"],
 )
 def test_disconnected_server_stops_after_first_request(
     tmp_path, monkeypatch, capsys, strict, command, body_error, invalid_server
@@ -90,6 +89,88 @@ def test_disconnected_server_stops_after_first_request(
     assert ("use http://" if invalid_server else "Start ActivityWatch") in output.err
     assert "--server" in output.err
     assert not list((tmp_path / "state").rglob("*.json"))
+
+
+@pytest.mark.parametrize(
+    "body_error",
+    [
+        http.client.IncompleteRead(b"truncated", 100),
+        ConnectionResetError("reset"),
+    ],
+    ids=["short-error-body", "reset-error-body"],
+)
+def test_unreadable_error_body_keeps_scanning(tmp_path, monkeypatch, capsys, body_error):
+    """A status line means the server is reachable, so keep scanning.
+
+    A 5xx whose body is truncated is a server-side error for that request, not a
+    connection failure: it must not print the "start ActivityWatch" advice or
+    abort the remaining transcripts.
+    """
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    project = tmp_path / "claude" / "projects" / "project"
+    project.mkdir(parents=True)
+    for i in range(3):
+        (project / f"s{i}.jsonl").write_text(
+            json.dumps({"type": "user", "timestamp": "2026-01-01T10:00:00Z", "sessionId": f"s{i}"}),
+            encoding="utf-8",
+        )
+    requests = []
+
+    def counted_request(*args, **kwargs):
+        requests.append(args[0].full_url)
+        error = urllib.error.HTTPError(args[0].full_url, 503, "unavailable", Message(), None)
+
+        def failed_read(*args, **kwargs):
+            raise body_error
+
+        monkeypatch.setattr(error, "read", failed_read)
+        raise error
+
+    monkeypatch.setattr(urllib.request, "urlopen", counted_request)
+    assert cli.main(["tail-claude-code", "--server", "http://127.0.0.1:1"]) == 0
+
+    output = capsys.readouterr()
+    assert "transcripts=3" in output.out
+    errors = output.err.splitlines()
+    assert len(errors) == 3, errors
+    for line in errors:
+        assert "503" in line
+        assert "Start ActivityWatch" not in line
+    # Every transcript was attempted, not just the first.
+    assert len(requests) >= 3
+    assert len({url for url in requests}) >= 1
+
+
+def test_server_rejection_keeps_scanning(tmp_path, monkeypatch, capsys):
+    """A readable 4xx is a per-transcript error, never a connection failure."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    project = tmp_path / "claude" / "projects" / "project"
+    project.mkdir(parents=True)
+    for i in range(3):
+        (project / f"s{i}.jsonl").write_text(
+            json.dumps({"type": "user", "timestamp": "2026-01-01T10:00:00Z", "sessionId": f"s{i}"}),
+            encoding="utf-8",
+        )
+
+    def rejecting_request(*args, **kwargs):
+        raise urllib.error.HTTPError(
+            args[0].full_url,
+            422,
+            "unprocessable",
+            Message(),
+            io.BytesIO(b'{"error": "events must be a list"}'),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", rejecting_request)
+    assert cli.main(["tail-claude-code", "--server", "http://127.0.0.1:1"]) == 0
+
+    output = capsys.readouterr()
+    errors = output.err.splitlines()
+    assert len(errors) == 3, errors
+    assert all("422" in line for line in errors)
+    assert all("Start ActivityWatch" not in line for line in errors)
 
 
 def test_version_does_not_require_a_subcommand(capsys):

@@ -87,14 +87,19 @@ class AWClient:
                 parsed = json.loads(raw) if raw else None
                 return resp.status, parsed
         except urllib.error.HTTPError as exc:
+            # A status line means the server answered: an unreadable error body is
+            # a server-side error for this request, not a connection failure. It
+            # must not be reported as an unreachable server or abort the scan.
             try:
                 raw = exc.read()
-            except (OSError, http.client.HTTPException) as read_exc:
-                raise AWConnectionError(str(read_exc)) from read_exc
+            except (OSError, http.client.HTTPException):
+                raw = b""
             try:
                 parsed = json.loads(raw) if raw else None
             except json.JSONDecodeError:
                 parsed = raw.decode(errors="replace")
+            if parsed is None and not raw:
+                parsed = "(no error body)"
             return exc.code, parsed
         except (OSError, http.client.HTTPException) as exc:
             raise AWConnectionError(str(exc)) from exc
