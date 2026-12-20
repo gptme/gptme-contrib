@@ -722,11 +722,12 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
                 if arg == "--" or not arg.startswith(("-", "+")):
                     break
                 if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg):
-                    if i + 1 < len(proc.argv):
+                    # /proc keeps the script as one token; the `ps` fallback has
+                    # already split it on whitespace, so also try the re-joined tail.
+                    scripts = {proc.argv[i + 1], " ".join(proc.argv[i + 1 :])}
+                    for script in scripts if i + 1 < len(proc.argv) else ():
                         try:
-                            lexer = shlex.shlex(
-                                proc.argv[i + 1], posix=True, punctuation_chars=True
-                            )
+                            lexer = shlex.shlex(script, posix=True, punctuation_chars=True)
                             lexer.whitespace_split = True
                             commands.append(list(lexer))
                         except ValueError:

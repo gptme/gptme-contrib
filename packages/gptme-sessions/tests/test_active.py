@@ -623,6 +623,20 @@ def test_cli_env_waiting_excludes_shell_wrapper_with_valued_options(
     assert json.loads(out.output)["waiting"] == []
 
 
+@pytest.mark.parametrize("suffix", ["", "; wait", "&& wait", "| cat"])
+def test_waiting_excludes_shell_wrapper_with_ps_split_script(suffix: str) -> None:
+    # The `ps` fallback (macOS/BSD) splits the `-c` script on whitespace, so the
+    # wrapper's argv is ["bash", "-c", "gptme-sessions", "active", "--json;", ...].
+    scanner = os.getpid()
+    script = ("gptme-sessions active --json" + suffix).split()
+    procs = [
+        _p(72, 1, "bash", "-c", *script),
+        _p(scanner, 72, "gptme-sessions", "active", "--json"),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"active",), procs=procs, now=NOW)
+    assert report.waiting == []
+
+
 def test_waiting_excludes_wrapper_only_ancestors_of_scanner() -> None:
     # `sh -c`/`uv run`/`timeout` wrappers carry the scanner's own arguments in
     # their command line but are not queued dispatchers; the real queued parent
