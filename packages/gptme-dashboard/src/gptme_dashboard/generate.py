@@ -1133,6 +1133,18 @@ def detect_submodules(workspace: Path) -> list[dict]:
     return submodules
 
 
+def _as_text(value: object) -> str | None:
+    """Text of a lesson frontmatter value, or None if it is not plain text.
+
+    An unquoted `shell: command` list item parses as a one-entry mapping.
+    """
+    if isinstance(value, dict) and len(value) == 1:
+        key, val = next(iter(value.items()))
+        if isinstance(key, str) and isinstance(val, str):
+            return f"{key}: {val}"
+    return value if isinstance(value, str) else None
+
+
 def scan_lessons(workspace: Path, source: str = "") -> list[dict]:
     """Scan lessons directory for lesson files."""
     lessons_dir = workspace / "lessons"
@@ -1150,14 +1162,14 @@ def scan_lessons(workspace: Path, source: str = "") -> list[dict]:
         # and values like `3.10` or `yes` must not be rewritten.
         fm, body = parse_frontmatter(md, loader=_StringScalarLoader)
         title = extract_title(body, md.stem.replace("-", " ").title())
-        status = str(fm.get("status", "active") or "active")
+        status = _as_text(fm.get("status")) or "active"
 
         keywords: list[str] = []
         match_fm = fm.get("match", {})
         if isinstance(match_fm, dict):
             kw = match_fm.get("keywords", [])
             if isinstance(kw, list):
-                keywords = [str(k) for k in kw if k is not None]
+                keywords = [text for k in kw if (text := _as_text(k))]
             elif isinstance(kw, str):
                 keywords = [kw]
 

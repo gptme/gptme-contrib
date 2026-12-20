@@ -602,6 +602,21 @@ def test_scan_lessons_keeps_scalar_source_text(tmp_path: Path):
     assert lesson["all_keywords"] == ["yes", "off", "3.10", "010", "2026-01-01T00:00:00Z"]
 
 
+def test_scan_lessons_never_emits_container_reprs(tmp_path: Path):
+    """A `: ` in an unquoted keyword keeps its text; other containers are skipped."""
+    lessons_dir = tmp_path / "lessons" / "tools"
+    lessons_dir.mkdir(parents=True)
+    (lessons_dir / "nested.md").write_text(
+        "---\nstatus: [active]\nmatch:\n  keywords:\n  - shell: command\n"
+        "  - [a, b]\n  - {c: d, e: f}\n  - error:\n  - plain\n---\n# Nested\n"
+    )
+
+    lesson = scan_lessons(tmp_path)[0]
+
+    assert lesson["status"] == "active"
+    assert lesson["all_keywords"] == ["shell: command", "plain"]
+
+
 def test_generate_full(workspace: Path, tmp_path: Path):
     """Test full HTML generation."""
     output = tmp_path / "output"
