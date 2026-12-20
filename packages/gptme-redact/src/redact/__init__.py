@@ -1325,6 +1325,16 @@ def redact(
             while match := pat.regex.search(text, search_from):
                 accepted = discover(match)
                 search_from = match.end() if accepted else match.start() + 1
+        elif pat.accept is _is_not_name_list:
+            # A plural name's list or type value can be joined to the next
+            # assignment (``api_keys=[],token=...``). Whether the match was
+            # accepted or not, resume inside it so that assignment is still
+            # seen; overlapping spans are merged below.
+            search_from = 0
+            while match := pat.regex.search(text, search_from):
+                discover(match)
+                plural = _PLURAL_SECRET_NAME_RE.match(text, match.start())
+                search_from = match.start("value") if plural else match.end()
         else:
             for match in pat.regex.finditer(text):
                 discover(match)

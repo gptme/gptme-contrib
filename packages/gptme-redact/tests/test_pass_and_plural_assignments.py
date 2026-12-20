@@ -246,3 +246,23 @@ def test_plural_type_annotations_not_blocked(text):
 def test_type_like_tight_or_quoted_or_suffixed_values_still_blocked(text):
     result = redact(text, literals=[])
     assert result.blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "API_KEYS=[],AUTH_TOKEN=abcdefghijklmnop",
+        "api_keys=[],token=abcdefghijklmnop",
+        "--set db_passwords=[],admin_password=abcdefghijklmnop",
+        "GITHUB_TOKENS=[],SECRET=abcdefghijklmnop",
+        "API_KEYS=[x],AUTH_TOKEN=abcdefghijklmnop",
+        "api_keys=[];token=abcdefghijklmnop",
+        "api_keys=[],db_passwords=[],token=abcdefghijklmnop",
+        "api_keys: list[str],password: abcdefghijklmnop",
+        "db_passwords: [a,b]&admin_password: abcdefghijklmnop",
+    ],
+)
+def test_assignment_joined_to_harmless_list_is_masked(text: str) -> None:
+    result = redact(text, literals=[])
+    assert "abcdefghijklmnop" not in result.redacted
+    assert result.blocked
