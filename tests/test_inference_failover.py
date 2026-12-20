@@ -2,7 +2,7 @@
 
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -84,3 +84,21 @@ def test_ssh_and_cli_primary_health(tmp_path: Path, capsys) -> None:
     assert _inference_cli(["--records", str(path), "--primary-only"]) == 1
     assert "down" in capsys.readouterr().out
     assert _inference_cli(["--records", str(path)]) == 0
+
+
+def test_primary_filter_preserves_cli_exit_contract(tmp_path: Path, capsys) -> None:
+    from fleet_vitals import _inference_cli
+
+    path = tmp_path / "records"
+    now = datetime.now(timezone.utc)
+    path.write_text(
+        "\n".join(
+            json.dumps(
+                dict(timestamp=(now - timedelta(hours=h)).isoformat(), outcome=outcome)
+            )
+            for h, outcome in [(6, "productive"), (1, "failed")]
+        )
+    )
+    for flags in ([], ["--primary-only"]):
+        assert _inference_cli(["--records", str(path), *flags]) == 0
+        assert capsys.readouterr().out.startswith("healthy:")

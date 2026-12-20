@@ -39,9 +39,12 @@ allowlist from the service environment. Never evaluate the output as shell code.
 ```sh
 "$contrib/.venv/bin/python" "$contrib/scripts/inference_failover.py" \
     --stream "$stream" --stderr "$err" --exit-code "$rc" \
-    --config "$workspace/config/harness-quota.toml" --state-dir "$workspace/state" \
+    --config "$workspace/config/harness-quota.toml" --workspace "$workspace" \
     --model "$approved_model"
 ```
+
+The workspace root selects the same `state/backend-quota/` block registry as
+normal sessions. A live block closes the route even for an approved model.
 
 Require exit zero **and** the expected model on stdout. Without `--config` the
 command only classifies the failure and prints nothing. Use a short, restricted

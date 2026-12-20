@@ -101,7 +101,7 @@ def main() -> int:
     parser.add_argument("--stderr", type=Path, required=True)
     parser.add_argument("--exit-code", type=int, required=True)
     parser.add_argument("--config", type=Path, help="Also select an approved backup")
-    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--workspace", type=Path)
     parser.add_argument("--lane", default="auth_backup")
     parser.add_argument("--backend", default="gptme")
     parser.add_argument("--pool")
@@ -115,7 +115,7 @@ def main() -> int:
         return 1
     if args.config is None:
         return 0
-    if not args.state_dir or not args.model:
+    if not args.workspace or not args.model:
         return 1
     # Prefer the same checkout over an older installed runloops.
     root = Path(__file__).resolve().parents[1]
@@ -125,7 +125,7 @@ def main() -> int:
     decision = select_auth_backup(
         args.lane,
         config_path=args.config,
-        state_dir=args.state_dir,
+        state_dir=args.workspace / "state" / "backend-quota",
         backend=args.backend,
         pool=args.pool,
     )

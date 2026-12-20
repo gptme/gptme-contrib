@@ -32,8 +32,8 @@ def check(root: Path) -> None:
                 str(program),
                 "--config",
                 str(config),
-                "--state-dir",
-                str(root / "state"),
+                "--workspace",
+                str(root),
                 "--model",
                 model,
                 "--stream",
@@ -60,6 +60,11 @@ def check(root: Path) -> None:
     stream.write_text("")
     stderr.write_text(LOGIN_EXPIRED)
     expect("expired login", True)
+    block = root / "state/backend-quota/gptme-blocked-until.txt"
+    block.parent.mkdir(parents=True, exist_ok=True)
+    block.write_text("2099-01-01T00:00:00+00:00")
+    expect("blocked backend", False)
+    block.unlink()
     expect("unapproved model", False, "example/other")
     stream.write_text('{"type":"assistant","message":{"model":"real"}}\n')
     expect("no replay", False)

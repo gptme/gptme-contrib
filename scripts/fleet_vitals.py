@@ -395,8 +395,6 @@ def _inference_cli(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": status, "detail": detail, **metrics}))
     else:
         print(f"{status}: {detail}")
-    if args.primary_only and not heartbeat_up(status, metrics):
-        return 1
     return 0 if status == "healthy" else 1
 
 
