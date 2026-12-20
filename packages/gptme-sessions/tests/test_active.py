@@ -598,6 +598,31 @@ def test_cli_env_waiting_excludes_combined_shell_option_wrapper(
     assert json.loads(out.output)["waiting"] == []
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        ("-o", "pipefail", "-c"),
+        ("-O", "extglob", "-c"),
+        ("-eo", "pipefail", "-c"),
+        ("-e", "-o", "pipefail", "-c"),
+        ("+o", "pipefail", "-c"),
+    ],
+)
+def test_cli_env_waiting_excludes_shell_wrapper_with_valued_options(
+    monkeypatch: pytest.MonkeyPatch, options: tuple[str, ...]
+) -> None:
+    scanner = os.getpid()
+    procs = [
+        _p(72, 1, "bash", *options, "gptme-sessions active --waiting-pattern wait-for-slot"),
+        _p(scanner, 72, "gptme-sessions", "active", "--waiting-pattern", "wait-for-slot"),
+    ]
+    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
+    monkeypatch.setenv("GPTME_SESSIONS_WAITING_PATTERNS", "wait-for-slot")
+    out = CliRunner().invoke(cli, ["active", "--json", "--waiting-pattern", "wait-for-slot"])
+    assert out.exit_code == 0, out.output
+    assert json.loads(out.output)["waiting"] == []
+
+
 def test_waiting_excludes_wrapper_only_ancestors_of_scanner() -> None:
     # `sh -c`/`uv run`/`timeout` wrappers carry the scanner's own arguments in
     # their command line but are not queued dispatchers; the real queued parent

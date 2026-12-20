@@ -716,8 +716,10 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
         if proc.argv and os.path.basename(proc.argv[0]) in ("sh", "bash", "dash", "zsh"):
             # Shell -c stores the entire invocation in one argv token. Preserve
             # quoting (including waiting regexes with spaces) when unpacking it.
-            for i, arg in enumerate(proc.argv[1:], start=1):
-                if arg == "--" or not arg.startswith("-"):
+            i = 1
+            while i < len(proc.argv):
+                arg = proc.argv[i]
+                if arg == "--" or not arg.startswith(("-", "+")):
                     break
                 if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg):
                     if i + 1 < len(proc.argv):
@@ -730,6 +732,9 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
                         except ValueError:
                             pass
                     break
+                # `-o NAME` / `-O NAME` (and `+o`/`+O`, combined like `-eo`) take a
+                # separate value token that must not end the option scan.
+                i += 2 if re.fullmatch(r"[-+][a-zA-Z]*[oO]", arg) else 1
         if own_command and any(
             [os.path.basename(command[i]), *command[i + 1 : i + len(own_command)]] == own_command
             for command in commands
