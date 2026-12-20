@@ -1146,6 +1146,31 @@ class TestScanLessonsCache:
         assert calls["n"] == 0
         assert lessons[0]["keywords"] == ["cached"]
 
+    def test_empty_frontmatter_invalidates_version_6_disk_cache(self, tmp_path, monkeypatch):
+        import re
+
+        path = tmp_path / "empty.md"
+        _write_lesson(path, "---\n---\nkeywords: foo\n---\nrest\n")
+        stat = path.stat()
+        # Populate a real disk cache using the pre-fix parser and schema.
+        with monkeypatch.context() as old:
+            old.setattr(lesson_matcher_mod, "_CACHE_VERSION", 6)
+            old.setattr(
+                lesson_matcher_mod,
+                "_FRONTMATTER_RE",
+                re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL),
+            )
+            stale = scan_lessons([tmp_path])
+            assert stale[0]["keywords"] == ["foo"]
+            assert stale[0]["body"] == "rest"
+
+        clear_scan_cache()  # Upgrade/restart without changing the lesson file.
+        assert path.stat().st_mtime_ns == stat.st_mtime_ns
+        assert path.stat().st_size == stat.st_size
+        calls = _count_parses(monkeypatch)
+        assert scan_lessons([tmp_path]) == []
+        assert calls["n"] == 1
+
     def test_malformed_disk_entry_is_reparsed(self, tmp_path, monkeypatch):
         path = tmp_path / "foo.md"
         _write_lesson(path, _basic_lesson(["reparsed"]))
