@@ -20,6 +20,7 @@ can tell a live agent from a stopped publisher. An agent with no events for
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shlex
@@ -67,7 +68,7 @@ class RepoVisibility:
             return data.get("private") is False and data.get("visibility", "public") == "public"
         except urllib.error.HTTPError as e:
             return False if e.code == 404 else None  # 404: private or missing
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError, http.client.HTTPException):
             return None  # network error or unreadable response
 
     def is_public(self, slug: str | None, *, recheck: bool = False) -> bool:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import urllib.error
@@ -403,7 +404,22 @@ def _timeout(req, timeout=None):
     raise TimeoutError("timed out")
 
 
-@pytest.mark.parametrize("failure", [_lookup_error(403), _lookup_error(502), _timeout])
+def _truncated(req, timeout=None):
+    class Truncated(io.BytesIO):
+        def read(self, *args):
+            raise http.client.IncompleteRead(b'{"priv')
+
+    return Truncated()
+
+
+def _non_object(req, timeout=None):
+    return io.BytesIO(b"[]")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [_lookup_error(403), _lookup_error(502), _timeout, _truncated, _non_object],
+)
 def test_transient_lookup_failure_is_not_cached_for_the_ttl(monkeypatch, failure):
     clock = Clock()
     vis = RepoVisibility(token="", clock=clock)
