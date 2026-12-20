@@ -263,10 +263,16 @@ class GitWatcher:
         for d in changed:
             log_dir = logs_root / d.relative_to(refs_root)
             try:
-                logs += [Path(e.path) for e in os.scandir(log_dir) if e.is_file()]
+                entries = list(os.scandir(log_dir))
             except OSError as error:
                 self._read_error(error, log_dir)
                 continue
+            for entry in entries:
+                try:
+                    if entry.is_file():
+                        logs.append(Path(entry.path))
+                except OSError as error:  # one bad entry must not hide its siblings
+                    self._read_error(error, Path(entry.path))
         return logs
 
     def _recent_remote_tail(self, log: Path, since: float) -> bool:

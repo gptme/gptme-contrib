@@ -553,7 +553,8 @@ def test_worktree_polled_before_logs_head_exists_still_reports_commit(repo, tmp_
     assert [(e.session, e.detail["sha"]) for e in events] == [("sess-delayed-wt", sha[:12])]
 
 
-def test_symlink_loop_in_remote_refs_is_skipped(repo, tmp_path):
+@pytest.mark.parametrize("tree", ["refs", "logs/refs"])
+def test_symlink_loop_among_remote_refs_is_skipped(repo, tmp_path, tree):
     bare = tmp_path / "bare.git"
     git("init", "-q", "--bare", str(bare), cwd=tmp_path)
     git("remote", "add", "backup", str(bare), cwd=repo)
@@ -563,8 +564,10 @@ def test_symlink_loop_in_remote_refs_is_skipped(repo, tmp_path):
     w.watch(str(repo))
     w.poll()
 
-    (repo / ".git/refs/remotes/backup/loop").symlink_to("loop")
-    # A new namespace next to the loop: found only by listing that directory.
-    git("push", "-q", "backup", "main:topic/x", cwd=repo)
+    (repo / ".git" / tree / "remotes/backup/loop").symlink_to("loop")
+    commit(repo, "two")
+    # An existing ref beside the loop, and a new namespace found only by listing.
+    git("push", "-q", "backup", "main", "main:topic/x", cwd=repo)
 
-    assert [e.detail.get("ref") for e in w.poll() if e.kind == "push"] == ["backup/topic/x"]
+    pushed = sorted(str(e.detail.get("ref")) for e in w.poll() if e.kind == "push")
+    assert pushed == ["backup/main", "backup/topic/x"]
