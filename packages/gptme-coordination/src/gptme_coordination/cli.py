@@ -67,10 +67,11 @@ def cmd_work_claim(args: argparse.Namespace) -> int:
         if claim is None:
             # An uncaught exception exits 1, which callers read as "held by
             # someone else" and skip the task. Report an error instead.
-            print(
-                f"ERROR — work-claim {args.task_id} failed: {type(exc).__name__}: {exc}",
-                file=sys.stderr,
-            )
+            with contextlib.suppress(OSError, ValueError):
+                print(
+                    f"ERROR — work-claim {args.task_id} failed: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
             from gptme_coordination.remote import EXIT_ERROR
 
             return EXIT_ERROR

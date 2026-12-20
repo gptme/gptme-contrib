@@ -637,3 +637,23 @@ def test_cli_work_claim_broken_stdout_keeps_the_descriptor(
         # The unwritten line is still buffered, so close() reports the pipe again.
         with contextlib.suppress(BrokenPipeError):
             stdout.close()
+
+
+def test_cli_work_claim_error_with_unwritable_stderr_exits_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unwritable stderr must not turn a claim error into an uncaught exit 1."""
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    broken_stderr = open(write_fd, "w", buffering=1)
+    try:
+        monkeypatch.setattr(sys, "stderr", broken_stderr)
+        assert main(["--db", str(tmp_path), "work-claim", "alice", "task"]) == 2
+    finally:
+        with contextlib.suppress(BrokenPipeError):
+            broken_stderr.close()
+
+    closed_stderr = open(os.devnull, "w")
+    closed_stderr.close()
+    monkeypatch.setattr(sys, "stderr", closed_stderr)
+    assert main(["--db", str(tmp_path), "work-claim", "alice", "task"]) == 2
