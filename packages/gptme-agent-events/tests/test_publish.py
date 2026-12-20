@@ -442,3 +442,19 @@ def test_missing_repo_lookup_is_cached_for_the_ttl(monkeypatch):
     assert not vis.is_public("ErikBjare/bob", recheck=True)
     clock.t += 1
     assert vis.is_public("ErikBjare/bob", recheck=True)
+
+
+def test_malformed_status_line_is_a_retryable_write_failure(monkeypatch, capsys):
+    import http.client
+
+    from gptme_agent_events.publish import SupabaseWriter
+
+    writer = SupabaseWriter("https://example.com", "anon", "unused")
+    writer._token, writer._token_at = "secret-token", 1e20
+
+    def garbled(*args, **kwargs):
+        raise http.client.BadStatusLine("secret-body")
+
+    monkeypatch.setattr("urllib.request.urlopen", garbled)
+    assert writer({}) is False
+    assert capsys.readouterr().err == "agent-status write failed: BadStatusLine\n"

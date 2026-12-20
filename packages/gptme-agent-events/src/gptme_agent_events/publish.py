@@ -279,7 +279,12 @@ class SupabaseWriter:
                     continue  # expired token: refresh once
                 print(f"agent-status write failed: HTTP {e.code}", file=sys.stderr)
                 return False
-            except (OSError, subprocess.SubprocessError, ValueError) as e:
+            except (
+                http.client.HTTPException,
+                OSError,
+                subprocess.SubprocessError,
+                ValueError,
+            ) as e:
                 # Exception messages can include credentials, commands or response bodies.
                 print(f"agent-status write failed: {type(e).__name__}", file=sys.stderr)
                 return False
