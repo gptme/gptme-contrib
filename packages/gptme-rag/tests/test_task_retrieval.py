@@ -437,6 +437,14 @@ def test_empty_value_key_does_not_swallow_state(tmp_path):
     assert md["task_state"] == "done"
 
 
+def test_empty_frontmatter_block_does_not_run_to_later_rule(tmp_path):
+    # An empty frontmatter block must close at the immediate `---`, not run on
+    # to a later `---` rule and treat body text as metadata (#3472).
+    md = _load_one(tmp_path, "---\n---\nstate: done\n---\n# My task\n")
+    assert md["task_state"] == "unknown"
+    assert md["title"] == "My task"
+
+
 def test_frontmatter_only_file_without_trailing_newline(tmp_path):
     md = _load_one(tmp_path, "---\nstate: done\ntitle: Ship it\n---")
     assert md["task_state"] == "done"

@@ -76,7 +76,9 @@ PATTERN_TIMEOUT_SECONDS: float = 0.01
 
 #: Opening and closing frontmatter fences, each anchored to its own line so a
 #: ``---`` inside a YAML scalar does not end the block. Accepts CRLF line endings.
-_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+#: The interior is lazily optional so an empty block (``---`` immediately followed
+#: by ``---``) matches without running on to a later ``---`` rule in the body.
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(?:(.*?)\r?\n)??---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 
 # ---------------------------------------------------------------------------
 # Internal helpers for frontmatter parsing
@@ -492,7 +494,8 @@ def extract_frontmatter(content: str) -> tuple[dict[str, Any], str]:
         return {}, content
 
     # The regex fallback below anchors on ``$``, which only matches before ``\n``.
-    fm_str = m.group(1).replace("\r\n", "\n")
+    # An empty block yields ``None`` for the interior group.
+    fm_str = (m.group(1) or "").replace("\r\n", "\n")
     body = content[m.end() :].strip()
 
     try:
