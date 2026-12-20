@@ -263,6 +263,11 @@ class IndexEventHandler(FileSystemEventHandler):
         if self._leaves_roots(path):
             self._drop_replaced_source(path)
             return
+        # Ignore rules can change during debounce without another file event.
+        # Remove the old source without resolving a replacement link to its target.
+        if self._is_gitignored(path):
+            self._drop_replaced_source(path)
+            return
 
         try:
             if not path.exists():
