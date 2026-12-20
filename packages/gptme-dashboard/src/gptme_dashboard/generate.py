@@ -23,7 +23,7 @@ import sys
 from collections import Counter
 from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
-from itertools import groupby
+from itertools import groupby, islice
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -505,6 +505,24 @@ def _safe_int(val: object, default: int = 0) -> int:
         return default
 
 
+def _cc_transcript_cwd(jsonl: Path) -> str | None:
+    """Return the first ``cwd`` recorded near the top of a Claude Code transcript."""
+    try:
+        with jsonl.open(encoding="utf-8", errors="replace") as f:
+            for line in islice(f, 100):
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict):
+                    cwd = record.get("cwd")
+                    if isinstance(cwd, str) and cwd:
+                        return cwd
+    except OSError:
+        pass
+    return None
+
+
 def scan_recent_sessions(workspace: Path, days: int = 30) -> list[dict]:
     """Scan recent agent sessions using gptme-sessions discovery.
 
@@ -521,8 +539,9 @@ def scan_recent_sessions(workspace: Path, days: int = 30) -> list[dict]:
     - **gptme**: sessions whose ``config.toml`` workspace field matches
       *workspace* are included.  Sessions without a workspace field (older
       sessions) are always included.
-    - **Claude Code**: sessions whose CC project directory name (an encoded
-      workspace path) matches *workspace* are included.
+    - **Claude Code**: sessions whose transcript ``cwd`` matches *workspace*
+      are included.  Transcripts without a ``cwd`` are matched on their CC
+      project directory name (an encoded workspace path).
     """
     try:
         from gptme_sessions.discovery import (
@@ -597,17 +616,21 @@ def scan_recent_sessions(workspace: Path, days: int = 30) -> list[dict]:
         )
 
     # --- Claude Code sessions ---
+    # CC names project dirs by replacing non-alphanumeric characters with '-'.
+    encoded_workspace = re.sub(r"[^a-zA-Z0-9]", "-", str(workspace_resolved))
     for jsonl in discover_cc_sessions(start, end):
-        # The CC project directory name is the workspace path with '/' → '-'.
+        # The project dir name cannot be decoded reliably (a '-' in it may have
+        # been '/', '-', '.', ...), so prefer the cwd stored in the transcript.
         project_dir_name = jsonl.parent.name
-        decoded = decode_cc_project_path(project_dir_name)
-        decoded_path = Path(decoded).resolve()
-        if not (
-            decoded_path == workspace_resolved
-            or decoded_path.is_relative_to(workspace_resolved)
-            or workspace_resolved.is_relative_to(decoded_path)
-        ):
-            continue
+        cwd = _cc_transcript_cwd(jsonl)
+        if cwd or project_dir_name != encoded_workspace:
+            session_path = Path(cwd or decode_cc_project_path(project_dir_name)).resolve()
+            if not (
+                session_path == workspace_resolved
+                or session_path.is_relative_to(workspace_resolved)
+                or workspace_resolved.is_relative_to(session_path)
+            ):
+                continue
 
         try:
             session_date = str(date.fromtimestamp(os.path.getmtime(jsonl)))
