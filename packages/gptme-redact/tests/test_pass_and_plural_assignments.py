@@ -266,3 +266,12 @@ def test_assignment_joined_to_harmless_list_is_masked(text: str) -> None:
     result = redact(text, literals=[])
     assert "abcdefghijklmnop" not in result.redacted
     assert result.blocked
+
+
+@pytest.mark.parametrize(
+    "unit", ["api_keys=[]", "api_keys=[],", "api_keys=[],token=a,"]
+)
+def test_long_joined_plural_run_is_not_quadratic(unit: str) -> None:
+    start = time.perf_counter()
+    redact(unit * 5000, literals=[])
+    assert time.perf_counter() - start < 1.0

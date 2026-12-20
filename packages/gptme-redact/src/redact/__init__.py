@@ -30,7 +30,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
@@ -63,6 +63,7 @@ class Pattern:
     # Rejects a match the regex cannot cheaply exclude. Anything that applies
     # ``regex`` directly must call this too.
     accept: Callable[[re.Match[str]], bool] | None = None
+    shell_word: bool = False
 
 
 _PYPI_SLUG = re.compile(r"pypi-[a-z0-9]+(?:-[a-z0-9]+)+")
@@ -175,7 +176,36 @@ _CLOSED_FLOW_LIST_RE = re.compile(
     rf"\[{_FLOW_WS}(?:{_FLOW_ITEM}(?:{_FLOW_WS},{_FLOW_WS}{_FLOW_ITEM})*+)?"
     rf"(?:{_FLOW_WS},)?{_FLOW_WS}\](?=[ \t]*(?:[,;)}}#\r\n]|\\[nr]|\Z))"
 )
+_SHELL_HEAD_RE = re.compile(_SECRET_NAME + r"[ \t]*=(?![ \t]*>)[ \t]*", re.IGNORECASE)
+_QUOTE_ESCAPE_OR_SPACE_RE = re.compile(r"['\"\\]|\s")
+
+
+def _shell_word_matches(regex: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """``regex.finditer(text)`` for the shell-word pattern, without its backtracking.
+
+    Its value needs a quote or a backslash. Trying it at every ``name=`` of a
+    long joined word without one rescans that word each time.
+    """
+    end = 0
+    stop = None
+    for head in _SHELL_HEAD_RE.finditer(text):
+        if head.start() < end:
+            continue
+        if stop is None or stop.start() < head.end():
+            stop = _QUOTE_ESCAPE_OR_SPACE_RE.search(text, head.end())
+        if stop is None:
+            return
+        if not stop[0].isspace() and (match := regex.match(text, head.start())):
+            yield match
+            end = match.end()
+
+
 _PLURAL_SECRET_NAME_RE = re.compile(_PLURAL_SECRET_NAME, re.IGNORECASE)
+_PLURAL_SECRET_PREFIX_RE = re.compile(
+    _PLURAL_SECRET_NAME + r"['\"]?[ \t]*[:=][ \t]*", re.IGNORECASE
+)
+# A character that can join one assignment to the next, right before a secret name.
+_ASSIGNMENT_JOINER_RE = re.compile(rf"[:,;&|)}}\]>](?={_SECRET_NAME})", re.IGNORECASE)
 
 
 def _is_not_name_list(m: re.Match[str]) -> bool:
@@ -748,6 +778,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        shell_word=True,
     ),
     *_ESCAPED_JSON_ASSIGNMENT_PATTERNS,
     # YAML block scalar: ``password: |`` (or ``>``, ``|-``, ``>+2`` ...) puts the
@@ -1325,19 +1356,27 @@ def redact(
             while match := pat.regex.search(text, search_from):
                 accepted = discover(match)
                 search_from = match.end() if accepted else match.start() + 1
-        elif pat.accept is _is_not_name_list:
-            # A plural name's list or type value can be joined to the next
-            # assignment (``api_keys=[],token=...``). Whether the match was
-            # accepted or not, resume inside it so that assignment is still
-            # seen; overlapping spans are merged below.
-            search_from = 0
-            while match := pat.regex.search(text, search_from):
-                discover(match)
-                plural = _PLURAL_SECRET_NAME_RE.match(text, match.start())
-                search_from = match.start("value") if plural else match.end()
         else:
-            for match in pat.regex.finditer(text):
+            matches = (
+                _shell_word_matches(pat.regex, text)
+                if pat.shell_word
+                else pat.regex.finditer(text)
+            )
+            for match in matches:
                 discover(match)
+            if pat.accept is _is_not_name_list:
+                # A plural name's list or type value can be joined to the next
+                # assignment (``api_keys=[],token=...``) and swallow its name.
+                # Scan two more copies, one without the plural names and one with
+                # a newline at each joiner. Both keep the offsets, and unlike
+                # restarting inside a value they stay linear.
+                if _PLURAL_SECRET_NAME_RE.search(text):
+                    for unjoined in (
+                        _PLURAL_SECRET_PREFIX_RE.sub(lambda m: "\n" * len(m[0]), text),
+                        _ASSIGNMENT_JOINER_RE.sub("\n", text),
+                    ):
+                        for match in pat.regex.finditer(unjoined):
+                            discover(match)
 
     # Mask the union of crossing spans, retaining the highest-priority detector's
     # category (literal, specific credential, assignment, PII). Adjacent spans
