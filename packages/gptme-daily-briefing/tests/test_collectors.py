@@ -199,6 +199,17 @@ def test_collect_waiting_tasks_parses_frontmatter(tmp_path: Path) -> None:
     assert out == [{"task": "blocked-on-erik", "waiting_for": "Erik to merge PR #123"}]
 
 
+def test_collect_waiting_tasks_skips_non_utf8_file(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    (tasks / "a-latin1.md").write_bytes(b"---\nstate: active\n---\nna\xefve\n")
+    (tasks / "blocked.md").write_text("---\nstate: waiting\nwaiting_for: review\n---\n")
+
+    out = collect_waiting_tasks(tmp_path)
+
+    assert out == [{"task": "blocked", "waiting_for": "review"}]
+
+
 def test_collect_waiting_tasks_truncates_long_blocker(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     tasks.mkdir()
