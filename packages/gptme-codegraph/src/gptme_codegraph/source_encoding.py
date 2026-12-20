@@ -29,24 +29,27 @@ def _python_coding_cookie(code: bytes) -> str | None:
 
 
 def utf8_source(code: bytes, lang_name: str) -> bytes:
-    """Re-encode non-UTF-8 source so identifiers are not truncated.
+    """Re-encode source to UTF-8 so identifiers are read correctly.
 
     tree-sitter expects UTF-8 and cuts an identifier at the first invalid byte.
-    Python files are decoded with their declared coding cookie, if any.
+    Python files are decoded with their declared coding cookie, if any, even
+    when their bytes also happen to be valid UTF-8.
     """
+    # CPython rejects a non-UTF-8 cookie after a UTF-8 BOM, so the BOM wins.
+    if lang_name == "python" and not code.startswith(codecs.BOM_UTF8):
+        encoding = _python_coding_cookie(code)
+        if encoding is not None:
+            try:
+                # Skip UTF-16, EBCDIC, etc.: the cookie was read as ASCII.
+                if "\n".encode(encoding) == b"\n":
+                    return code.decode(encoding).encode("utf-8")
+            except (LookupError, UnicodeError):
+                pass
     try:
         code.decode("utf-8")
         return code
     except UnicodeDecodeError:
         pass
-    if lang_name == "python":
-        encoding = _python_coding_cookie(code)
-        if encoding is not None:
-            try:
-                if codecs.lookup(encoding).name not in ("utf-8", "utf-8-sig"):
-                    return code.decode(encoding).encode("utf-8")
-            except (LookupError, UnicodeError):
-                pass
     # Registered on first use, so importing the library has no codec side effect.
     codecs.register_error("gptme_codegraph.latin1", _latin1_fallback)
     return code.decode("utf-8", errors="gptme_codegraph.latin1").encode("utf-8")

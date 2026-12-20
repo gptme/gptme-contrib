@@ -1421,3 +1421,38 @@ def test_parse_file_honors_python_coding_cookie(tmp_path, source):
     path.write_bytes(source)
 
     assert [s.name for s in parse_file(path).symbols] == ["функция"]
+
+
+@pytest.mark.parametrize(
+    ("source", "name"),
+    [
+        # Cookie-encoded bytes that also happen to be valid UTF-8.
+        pytest.param(
+            b"# coding: latin-1\ndef \xc3\xaat():\n    pass\n",
+            "\xc3\xaat",
+            id="latin-1-cookie-valid-utf-8",
+        ),
+        pytest.param(
+            "# coding: cp1251\ndef Рё():\n    pass\n".encode("cp1251"),
+            "Рё",
+            id="cp1251-cookie-valid-utf-8",
+        ),
+        # Cookies CPython rejects leave valid UTF-8 untouched.
+        pytest.param(
+            b"\xef\xbb\xbf# coding: latin-1\ndef funci\xc3\xb3n():\n    pass\n",
+            "funci\xf3n",
+            id="bom-with-latin-1-cookie",
+        ),
+        pytest.param(
+            b"# coding: utf-16\ndef funci\xc3\xb3n():\n    pass\n",
+            "funci\xf3n",
+            id="non-ascii-compatible-cookie",
+        ),
+    ],
+)
+def test_parse_file_coding_cookie_on_valid_utf8(tmp_path, source, name):
+    pytest.importorskip("tree_sitter_python")
+    path = tmp_path / "mod.py"
+    path.write_bytes(source)
+
+    assert [s.name for s in parse_file(path).symbols] == [name]
