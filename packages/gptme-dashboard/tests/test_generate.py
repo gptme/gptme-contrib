@@ -572,6 +572,21 @@ def test_generate_json_to_file(workspace: Path, tmp_path: Path):
     assert data["workspace_name"] == "TestAgent"
 
 
+def test_generate_json_date_lesson_status_and_keywords(tmp_path: Path):
+    """Unquoted YAML dates in lesson frontmatter must not break the JSON export."""
+    lessons_dir = tmp_path / "lessons" / "tools"
+    lessons_dir.mkdir(parents=True)
+    (lessons_dir / "dated.md").write_text(
+        "---\nstatus: 2026-01-01\nmatch:\n  keywords:\n  - 2026-02-02\n---\n# Dated\n"
+    )
+
+    data = json.loads(generate_json(tmp_path))
+
+    assert data["lessons"][0]["status"] == "2026-01-01"
+    assert data["lessons"][0]["keywords"] == ["2026-02-02"]
+    assert data["guidance"][0]["status"] == "2026-01-01"
+
+
 def test_generate_full(workspace: Path, tmp_path: Path):
     """Test full HTML generation."""
     output = tmp_path / "output"

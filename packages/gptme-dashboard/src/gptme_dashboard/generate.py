@@ -1137,14 +1137,15 @@ def scan_lessons(workspace: Path, source: str = "") -> list[dict]:
 
         fm, body = parse_frontmatter(md)
         title = extract_title(body, md.stem.replace("-", " ").title())
-        status = fm.get("status", "active")
+        # str(): an unquoted YAML date would break the JSON export.
+        status = str(fm.get("status", "active") or "active")
 
         keywords: list[str] = []
         match_fm = fm.get("match", {})
         if isinstance(match_fm, dict):
             kw = match_fm.get("keywords", [])
             if isinstance(kw, list):
-                keywords = kw
+                keywords = [str(k) for k in kw if k is not None]
             elif isinstance(kw, str):
                 keywords = [kw]
 
