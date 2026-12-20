@@ -346,8 +346,10 @@ def _iter_source_files(directory: Path) -> list[Path]:
     # vendored deps (node_modules, .venv, etc.) and generated files.
     # An ignored directory (vendored checkout, build output) goes to rglob: git
     # would list only its force-added files, so the result would swing with
-    # ``git add -f`` instead of reflecting what the user pointed at.
-    if _is_git_worktree(directory) and not _is_git_ignored(directory):
+    # ``git add -f`` instead of reflecting what the user pointed at. An errored
+    # probe (``_is_git_ignored`` returns ``None``) also falls back to rglob
+    # rather than trusting ``git ls-files``.
+    if _is_git_worktree(directory) and _is_git_ignored(directory) is False:
         try:
             # -z: NUL-separated, unquoted paths (non-ASCII names stay intact).
             # --others --exclude-standard: include new files not yet added.

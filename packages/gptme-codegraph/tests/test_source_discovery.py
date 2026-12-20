@@ -217,3 +217,28 @@ def test_iter_source_files_ignored_directory_with_force_added_file(tmp_path):
     _git(repo, "add", "-f", "vendor/a.py")
     after = {p.name for p in core._iter_source_files(repo / "vendor")}
     assert before == after == {"a.py", "b.py"}, (before, after)
+
+
+def test_iter_source_files_probe_error_falls_back_to_rglob(tmp_path, monkeypatch):
+    # ``git check-ignore`` exits 128 on a fatal error, not 1 ("not ignored").
+    # A 128 must not be read as "not ignored" and route discovery into the
+    # ``git ls-files`` fast path, whose empty answer would drop every source
+    # file; an errored probe must fall back to rglob instead.
+    d = tmp_path / "proj"
+    d.mkdir()
+    (d / "keep.py").write_text("def keep():\n    pass\n")
+
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if "rev-parse" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "true\n", "")
+        if "check-ignore" in cmd:
+            return subprocess.CompletedProcess(cmd, 128, "", "fatal: bad")
+        if "ls-files" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    listed = {p.name for p in core._iter_source_files(d)}
+    assert listed == {"keep.py"}, listed
