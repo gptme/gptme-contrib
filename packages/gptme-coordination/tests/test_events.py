@@ -365,3 +365,61 @@ class TestStaleClaims:
         assert fetched is not None
         assert fetched.state == "dead_letter"
         assert fetched.retry_count == 3
+
+
+class TestClaimFence:
+    """complete()/fail() with ``claim`` act only while that claim still holds
+    (gptme/gptme-contrib#3508)."""
+
+    def _stale_reclaim(self, db, queue, agent_b="proc-B"):
+        """A claims, goes stale and is released; B then claims the event."""
+        queue.ingest(trigger_type="mention", source="github", thread_key="t#1")
+        claim_a = queue.claim_next("proc-A")
+        db.conn.execute(
+            "UPDATE events SET claimed_at = datetime('now', '-3 hours') WHERE id = ?",
+            (claim_a.id,),
+        )
+        claim_a = queue.get(claim_a.id)
+        assert queue.release_stale_claims() == 1
+        claim_b = queue.claim_next(agent_b)
+        assert claim_b is not None and claim_b.id == claim_a.id
+        return claim_a, claim_b
+
+    def test_stale_fail_does_not_requeue_new_holders_event(self, db, queue):
+        claim_a, claim_b = self._stale_reclaim(db, queue)
+
+        assert queue.fail(claim_a.id, detail="late", claim=claim_a) is False
+        event = queue.get(claim_a.id)
+        assert event.state == "claimed"
+        assert event.claimed_by == "proc-B"
+        assert queue.claim_next("proc-C") is None
+
+    def test_stale_complete_does_not_finish_new_holders_event(self, db, queue):
+        claim_a, claim_b = self._stale_reclaim(db, queue)
+
+        assert queue.complete(claim_a.id, result="A done", claim=claim_a) is False
+        assert queue.get(claim_a.id).state == "claimed"
+        assert queue.complete(claim_b.id, result="B done", claim=claim_b) is True
+        assert queue.get(claim_b.id).result == "B done"
+
+    def test_same_agent_id_is_fenced_by_claim_time(self, db, queue):
+        claim_a, claim_b = self._stale_reclaim(db, queue, agent_b="proc-A")
+
+        assert queue.complete(claim_a.id, claim=claim_a) is False
+        assert queue.fail(claim_b.id, detail="retry", claim=claim_b) is True
+        assert queue.get(claim_b.id).state == "pending"
+
+    def test_unclaimed_snapshot_matches_nothing(self, queue):
+        snapshot = queue.ingest(
+            trigger_type="mention", source="github", thread_key="t#2"
+        )
+        claimed = queue.claim_next("proc-A")
+
+        assert queue.complete(claimed.id, claim=snapshot) is False
+        assert queue.fail(claimed.id, claim=snapshot) is False
+        assert queue.get(claimed.id).state == "claimed"
+
+    def test_unfenced_calls_keep_existing_behaviour(self, db, queue):
+        claim_a, _ = self._stale_reclaim(db, queue)
+
+        assert queue.complete(claim_a.id, result="unfenced") is True
