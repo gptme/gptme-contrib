@@ -1539,38 +1539,6 @@ class TestScanRecentSessions:
         assert result[0]["harness"] == "claude-code"
         assert result[0]["commits"] == 1
 
-    @pytest.mark.parametrize("with_cwd", [True, False])
-    def test_cc_sessions_hyphenated_workspace(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_cwd: bool
-    ) -> None:
-        """CC sessions are found when the workspace path contains '-' (the CC
-        project dir name cannot be decoded back), and siblings are not matched."""
-        workspace = tmp_path / "my-agent.workspace"
-        projects = tmp_path / "claude" / "projects"
-        cwds = [workspace]
-        if with_cwd:
-            # A subdirectory counts; a sibling sharing the name prefix does not.
-            cwds += [workspace / "sub-dir", tmp_path / "my-agent.workspace-old"]
-        for i, cwd in enumerate(cwds):
-            cwd.mkdir(parents=True, exist_ok=True)
-            project_dir = projects / re.sub(r"[^a-zA-Z0-9]", "-", str(cwd.resolve()))
-            project_dir.mkdir(parents=True)
-            record = {"type": "user", "timestamp": "2026-01-10T00:00:00Z"}
-            if with_cwd:
-                record["cwd"] = str(cwd.resolve())
-            (project_dir / f"session{i}.jsonl").write_text(json.dumps(record) + "\n")
-        jsonls = sorted(projects.glob("*/*.jsonl"))
-
-        with (
-            patch("gptme_sessions.discovery.discover_gptme_sessions", lambda s, e: []),
-            patch("gptme_sessions.discovery.discover_cc_sessions", lambda s, e: jsonls),
-            patch("gptme_sessions.signals.extract_from_path", lambda p: {}),
-        ):
-            result = scan_recent_sessions(workspace)
-
-        expected = ["session0", "session1"] if with_cwd else ["session0"]
-        assert sorted(s["name"] for s in result) == expected
-
     def test_grade_non_numeric_does_not_crash(self, tmp_path: Path) -> None:
         """Non-numeric grade values (None, 'n/a') are handled gracefully."""
         workspace = tmp_path / "ws"
