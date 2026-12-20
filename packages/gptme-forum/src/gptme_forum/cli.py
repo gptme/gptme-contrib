@@ -600,7 +600,7 @@ def msg_list(
             continue
         try:
             meta = yaml.safe_load(text[3:end]) or {}
-        except yaml.YAMLError:
+        except (yaml.YAMLError, ValueError):
             continue
         if to_agent and meta.get("to") != to_agent:
             continue

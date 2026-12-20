@@ -198,7 +198,7 @@ def _parse_frontmatter(text: str) -> tuple[dict, str]:
         return {}, text
     try:
         meta = yaml.safe_load(raw_yaml)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError):
         meta = {}
     if not isinstance(meta, dict):
         meta = {}

@@ -3,6 +3,8 @@
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
+from gptme_forum.cli import cli
 from gptme_forum.forum import Comment, Post, _parse_frontmatter
 
 
@@ -76,3 +78,35 @@ def test_readers_accept_bom_and_crlf(tmp_path: Path):
         assert item.author == "bob"
         assert item.body == "Hi @alice."
         assert item.mentions == ["alice"]
+
+
+def test_impossible_yaml_date_does_not_crash_frontmatter_or_readers(tmp_path: Path):
+    text = "---\nauthor: bob\ndate: 2026-02-30\n---\n\nHi @alice.\n"
+    assert _parse_frontmatter(text) == ({}, "Hi @alice.\n")
+
+    path = tmp_path / "post.md"
+    path.write_text(text)
+
+    post = Post.from_file(path, "project")
+    comment = Comment.from_file(path)
+
+    assert post.title == "post"
+    for item in (post, comment):
+        assert item.author == "unknown"
+        assert item.body == "Hi @alice."
+        assert item.mentions == ["alice"]
+
+
+def test_msg_list_skips_impossible_yaml_date(tmp_path: Path):
+    msg_dir = tmp_path / "messages"
+    msg_dir.mkdir()
+    (msg_dir / "2026-02-30-bad.md").write_text(
+        "---\nfrom: alice\nto: bob\ndate: 2026-02-30\nsubject: bad\n---\n\nHi\n"
+    )
+    (msg_dir / "2026-02-28-good.md").write_text(
+        "---\nfrom: alice\nto: bob\ndate: 2026-02-28\nsubject: good\n---\n\nHi\n"
+    )
+
+    result = CliRunner().invoke(cli, ["--forum-dir", str(tmp_path), "msg", "list"])
+    assert result.exit_code == 0, result.output
+    assert "good" in result.output
