@@ -235,6 +235,15 @@ def test_parse_frontmatter_with_file(tmp_path: Path):
     assert "My Title" in body
 
 
+def test_parse_frontmatter_impossible_date(tmp_path: Path):
+    """An impossible date must not raise (PyYAML raises ValueError for it)."""
+    f = tmp_path / "test.md"
+    f.write_text("---\nstatus: active\nupdated: 2026-02-30\n---\n# Body\n")
+    fm, body = parse_frontmatter(f)
+    assert fm == {}
+    assert body == "# Body"
+
+
 def test_parse_frontmatter_no_frontmatter(tmp_path: Path):
     """Test file without frontmatter."""
     f = tmp_path / "test.md"

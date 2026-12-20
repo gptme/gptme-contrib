@@ -405,7 +405,8 @@ def parse_frontmatter(path: Path) -> tuple[dict, str]:
 
     try:
         fm = yaml.safe_load(fm_text) or {}
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError):
+        # ValueError: PyYAML raises it for impossible dates such as 2026-02-30.
         fm = {}
     if not isinstance(fm, dict):
         fm = {}
