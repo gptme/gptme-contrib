@@ -874,6 +874,8 @@ def test_watcher_ignored_symlink_replace_keeps_target_chunks(tmp_path):
     handler._process_move(FileMovedEvent(str(tmp_link), str(link)))
 
     assert {"source": str(note.resolve())} not in indexer.deleted
+    # The link's own path may hold chunks from when it was a regular file.
+    assert {"source": str(link.parent.resolve() / "latest.md")} in indexer.deleted
 
 
 def test_watcher_modify_of_ignored_symlink_keeps_target_chunks(tmp_path):
