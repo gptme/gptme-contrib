@@ -176,6 +176,59 @@ def test_every_attempt_deferring_on_an_unreadable_pr_exits_nonzero(candidates):
     assert report.exit_code == 1
 
 
+@pytest.mark.parametrize(
+    "failures",
+    [
+        [(1, "", "boom")],
+        [(1, "", TOO_LARGE_MARKER)] * 2,
+        [(1, "", QUOTA_MARKER)] * 2,
+        [(2, "", CAPACITY_MARKER)] * 2,
+        [(1, "", QUOTA_MARKER), (2, "", CAPACITY_MARKER)],
+        [(1, "", "boom")] * 2,
+    ],
+    ids=["singleton", "pr-local", "quota", "capacity", "transient-mix", "systemic"],
+)
+def test_unreadable_deferrals_mixed_with_failures_stay_loud(candidates, failures):
+    # Four unreadable PR reads plus failed reviews must not silence the alarm.
+    unreadable = (
+        EXIT_DEFERRED,
+        "",
+        f"{UNREADABLE_MARKER}\n{DEFERRED_SENTINEL} cannot read o/r#1",
+    )
+    outcomes = dict(enumerate([unreadable] * 4 + failures, start=1))
+    candidates["o/r"] = [_pr(n) for n in outcomes]
+    report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=Runner(outcomes))
+    assert report.attempted == len(outcomes)
+    assert report.unreadable == 4
+    assert len(report.failures) == len(failures)
+    assert report.all_failed_class == (
+        "systemic" if failures == [(1, "", "boom")] * 2 else "unreadable"
+    )
+    assert report.exit_code == 1
+
+
+@pytest.mark.parametrize("other", [(0, "", ""), (EXIT_DEFERRED, "", DEFERRED_SENTINEL)])
+def test_unreadable_defer_with_a_healthy_outcome_stays_quiet(candidates, other):
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    report = sweep_run.run_sweep(
+        _config(),
+        HOST,
+        now=NOW,
+        runner=Runner(
+            {
+                1: (
+                    EXIT_DEFERRED,
+                    "",
+                    f"{UNREADABLE_MARKER}\n{DEFERRED_SENTINEL} cannot read o/r#1",
+                ),
+                2: other,
+            }
+        ),
+    )
+    assert report.all_failed_class is None
+    assert report.exit_code == 0
+
+
 def test_unreadable_defer_beside_a_success_or_other_defer_stays_quiet(candidates):
     candidates["o/r"] = [_pr(1), _pr(2), _pr(3)]
     runner = Runner(

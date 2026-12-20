@@ -305,12 +305,13 @@ def run_sweep(
         too_large_failures=executor.too_large,
         capacity_failures=executor.capacity,
     )
-    # An unreadable-PR defer charges nothing, so every attempt can defer that
-    # way and leave the failure count at zero: exit 0 forever, with no backoff.
+    # Unreadable defers plus failures mean no readable outcome. A singleton or
+    # transient failure must not silence an otherwise all-unreadable sweep.
+    # Keep a systemic classification; successes and ordinary defers stay quiet.
     if (
-        report.all_failed_class is None
-        and report.attempted
-        and report.unreadable == report.attempted
+        report.all_failed_class in (None, *_NON_SYSTEMIC)
+        and report.unreadable
+        and report.unreadable + len(report.failures) == report.attempted
     ):
         report.all_failed_class = "unreadable"
     return report

@@ -251,13 +251,20 @@ def test_unreadable_pr_defers_without_spending(capsys):
     """A refused PR read (quota breaker, 403, timeout) defers like a refused marker read."""
     calls: list = []
     io = _peer_io(calls)
-    io.gh_json = lambda *a, **kw: None
+
+    def refused_read(cmd, *a, **kw):
+        calls.append(("gh_json", tuple(cmd)))
+        return None
+
+    io.gh_json = refused_read
     rc = writer.bind_io(io).review_main(["alice/repo", "7"])
     err = capsys.readouterr().err
     assert outcome.is_deferred_review(rc, err), (rc, err)
     assert "cannot read alice/repo#7" in err
     assert outcome.is_unreadable_review(err)
-    assert calls == []
+    assert len(calls) == 1
+    assert calls[0][0] == "gh_json"
+    assert calls[0][1][:5] == ("pr", "view", "7", "--repo", "alice/repo")
 
 
 def test_cli_records_a_planned_deferral_as_completed(monkeypatch, tmp_path):
