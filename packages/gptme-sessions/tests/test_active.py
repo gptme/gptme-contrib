@@ -581,6 +581,22 @@ def test_cli_env_waiting_counts_queued_ancestor(
         assert out.output == "sessions: 0\nwaiting: 2\n"
 
 
+@pytest.mark.parametrize("shell,option", [("bash", "-lc"), ("sh", "-ec")])
+def test_cli_env_waiting_excludes_combined_shell_option_wrapper(
+    monkeypatch: pytest.MonkeyPatch, shell: str, option: str
+) -> None:
+    scanner = os.getpid()
+    procs = [
+        _p(72, 1, shell, option, "gptme-sessions active --json ; wait"),
+        _p(scanner, 72, "gptme-sessions", "active", "--json"),
+    ]
+    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
+    monkeypatch.setenv("GPTME_SESSIONS_WAITING_PATTERNS", "active")
+    out = CliRunner().invoke(cli, ["active", "--json"])
+    assert out.exit_code == 0, out.output
+    assert json.loads(out.output)["waiting"] == []
+
+
 def test_waiting_excludes_wrapper_only_ancestors_of_scanner() -> None:
     # `sh -c`/`uv run`/`timeout` wrappers carry the scanner's own arguments in
     # their command line but are not queued dispatchers; the real queued parent
