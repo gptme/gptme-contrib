@@ -56,7 +56,9 @@ class IndexEventHandler(FileSystemEventHandler):
         if self._is_gitignored(Path(src)):
             # Indexed before it became ignored: drop the now-stale chunks
             # instead of leaving outdated content searchable.
-            self._queue_deletion(Path(src))
+            # A link's chunks live under its target, which is not ignored.
+            if not os.path.islink(src):
+                self._queue_deletion(Path(src))
         else:
             self._queue_update(Path(src))
 
@@ -150,9 +152,20 @@ class IndexEventHandler(FileSystemEventHandler):
         if not check_dir.is_dir():
             return False
 
+        # Ask the watched root's repository, not the innermost one around the
+        # file: a nested clone or worktree inside an ignored directory (e.g.
+        # ``external/lib``) must not hide the outer repo's ``external/`` rule.
+        # Resolve only the parent so an ignored symlink keeps its own name.
+        git_dir, git_path = check_dir, abs_path
+        real_path = Path(os.path.realpath(check_dir)) / abs_path.name
+        for root in self._roots or []:
+            if real_path.is_relative_to(root):
+                git_dir, git_path = root, real_path
+                break
+
         try:
             result = subprocess.run(
-                ["git", "-C", str(check_dir), "check-ignore", "-q", "--", str(abs_path)],
+                ["git", "-C", str(git_dir), "check-ignore", "-q", "--", str(git_path)],
                 capture_output=True,
                 check=False,
                 timeout=_GIT_CHECK_IGNORE_TIMEOUT_S,
@@ -329,11 +342,14 @@ class IndexEventHandler(FileSystemEventHandler):
                 # The destination is gitignored but may have been indexed before
                 # it was (e.g. an editor's atomic save over it): drop the stale
                 # chunks rather than leave the old content searchable.
-                try:
-                    self.indexer.delete_documents({"source": str(dest_path)})
-                    self.indexer.cache.clear()
-                except Exception as e:
-                    logger.warning(f"Error removing ignored destination {dest_path}: {e}")
+                # A link's chunks live under its target, which is neither
+                # ignored nor changed: deleting dest_path would drop those.
+                if not os.path.islink(dest_str):
+                    try:
+                        self.indexer.delete_documents({"source": str(dest_path)})
+                        self.indexer.cache.clear()
+                    except Exception as e:
+                        logger.warning(f"Error removing ignored destination {dest_path}: {e}")
             elif dest_eligible and not self._leaves_roots(Path(dest_str)):
                 logger.info(f"Indexing moved file at new location: {dest_path}")
 

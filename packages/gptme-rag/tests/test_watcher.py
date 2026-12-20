@@ -828,3 +828,66 @@ def test_git_check_ignore_timeout_falls_back_to_gitignore_parsing(tmp_path, monk
     handler = IndexEventHandler(indexer=object(), pattern="**/*.md")
     assert handler._is_gitignored(secret) is True
     assert seen["timeout"] is not None
+
+
+def test_watcher_gitignore_uses_watched_root_repo_not_nested_repo(tmp_path):
+    """An ignored directory holding a nested clone stays ignored.
+
+    Review finding on #3462: ``git -C <file's parent> check-ignore`` finds the
+    nested repo first, so the outer ``external/`` rule was never consulted.
+    """
+    import subprocess
+
+    root = _git_repo_ignoring(tmp_path, "external/")
+    nested = root / "external" / "lib"
+    nested.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(nested)], check=True)
+    readme = nested / "README.md"
+    readme.write_text("vendored")
+    ok = root / "ok.md"
+    ok.write_text("ok")
+
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md", roots=[root])
+
+    assert handler._should_process(str(readme)) is False
+    assert handler._should_skip_file(readme, set()) is True
+    assert handler._should_process(str(ok)) is True
+
+
+def test_watcher_ignored_symlink_replace_keeps_target_chunks(tmp_path):
+    """Replacing a gitignored link must not delete its tracked target's chunks.
+
+    Review finding on #3462: ``ln -sf`` over ignored ``latest.md`` (-> ``docs/note.md``)
+    used to delete the chunks of ``docs/note.md``.
+    """
+    root = _git_repo_ignoring(tmp_path, "latest.md")
+    note = root / "docs" / "note.md"
+    note.parent.mkdir()
+    note.write_text("note")
+    tmp_link = root / "latest.md.tmp"
+    tmp_link.symlink_to(note)
+    link = root / "latest.md"
+    link.symlink_to(note)
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+
+    handler._process_move(FileMovedEvent(str(tmp_link), str(link)))
+
+    assert {"source": str(note.resolve())} not in indexer.deleted
+
+
+def test_watcher_modify_of_ignored_symlink_keeps_target_chunks(tmp_path):
+    root = _git_repo_ignoring(tmp_path, "latest.md")
+    note = root / "note.md"
+    note.write_text("note")
+    link = root / "latest.md"
+    link.symlink_to(note)
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md", roots=[root])
+    deletions, updates = [], []
+    handler._queue_deletion = deletions.append  # type: ignore[method-assign]
+    handler._queue_update = updates.append  # type: ignore[method-assign]
+
+    handler.on_modified(FileModifiedEvent(str(link)))
+
+    assert deletions == []
+    assert updates == []
