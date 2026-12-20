@@ -309,7 +309,7 @@ class IndexEventHandler(FileSystemEventHandler):
             # Indexer.index_file add-then-sweeps, so a failed embed keeps the
             # previous chunks. Do not delete first.
             logger.debug(f"Indexing new content for {canonical_path}")
-            n_indexed = self.indexer.index_file(path)
+            n_indexed = self.indexer.index_file(path, allowed_roots=self._roots)
 
             # Clear search cache to ensure fresh results. A tombstone reindex
             # (zero documents) also changes what is searchable, so this must
@@ -459,7 +459,7 @@ class IndexEventHandler(FileSystemEventHandler):
                 for attempt in range(max_attempts):
                     try:
                         # Index the file
-                        self.indexer.index_file(dest_path)
+                        self.indexer.index_file(dest_path, allowed_roots=self._roots)
 
                         # Clear search cache to ensure fresh results for verification
                         self.indexer.cache.clear()
@@ -599,7 +599,7 @@ class IndexEventHandler(FileSystemEventHandler):
                 logger.info(f"Indexing attempt {attempt + 1} for {path}")
 
                 # Index the file
-                n_indexed = self.indexer.index_file(path)
+                n_indexed = self.indexer.index_file(path, allowed_roots=self._roots)
                 if n_indexed == 0:
                     logger.warning(f"No documents indexed for {path}")
                     continue

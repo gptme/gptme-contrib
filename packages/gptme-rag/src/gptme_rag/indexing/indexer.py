@@ -2266,7 +2266,11 @@ class Indexer:
         return True
 
     def _get_valid_files(
-        self, path: Path, glob_pattern: str = "**/*.*", file_limit: int = 100_000
+        self,
+        path: Path,
+        glob_pattern: str = "**/*.*",
+        file_limit: int = 100_000,
+        allowed_roots: Sequence[Path] | None = None,
     ) -> set[Path]:
         """Get valid files for indexing from a path.
 
@@ -2274,6 +2278,9 @@ class Indexer:
             path: Path to scan (file or directory)
             glob_pattern: Pattern to match files (only used for directories)
             file_limit: Maximum number of files to return
+            allowed_roots: Resolved directories a single file must stay inside.
+                The check runs on the same resolution that is then opened, so a
+                link swapped in after a caller's own check cannot escape.
 
         Returns:
             Set of valid file paths
@@ -2283,11 +2290,14 @@ class Indexer:
         if file_limit < 0:
             raise ValueError("file_limit must be >= 0")
 
-        valid_files = set()
+        valid_files: set[Path] = set()
         path = path.resolve()  # Resolve path first
 
         # If it's a file, just validate it
         if path.is_file():
+            if allowed_roots is not None and not any(path.is_relative_to(r) for r in allowed_roots):
+                logger.warning(f"Skipping file outside the allowed roots: {path}")
+                return valid_files
             valid_files.add(path)
             return valid_files
 
@@ -2370,7 +2380,11 @@ class Indexer:
         return valid_files
 
     def collect_documents(
-        self, path: Path, glob_pattern: str = "**/*.*", file_limit: int = 100_000
+        self,
+        path: Path,
+        glob_pattern: str = "**/*.*",
+        file_limit: int = 100_000,
+        allowed_roots: Sequence[Path] | None = None,
     ) -> list[Document]:
         """Collect documents from a file or directory without processing them.
 
@@ -2378,12 +2392,13 @@ class Indexer:
             path: Path to collect documents from
             glob_pattern: Pattern to match files (only used for directories)
             file_limit: Maximum number of files to collect per directory
+            allowed_roots: See ``_get_valid_files``.
 
         Returns:
             List of documents ready for processing
         """
         documents: list[Document] = []
-        valid_files = self._get_valid_files(path, glob_pattern, file_limit)
+        valid_files = self._get_valid_files(path, glob_pattern, file_limit, allowed_roots)
 
         if not valid_files:
             logger.debug(f"No valid files found in {path}")
@@ -2410,11 +2425,14 @@ class Indexer:
 
         return documents
 
-    def index_file(self, path: Path) -> int:
+    def index_file(self, path: Path, allowed_roots: Sequence[Path] | None = None) -> int:
         """Index a single file.
 
         Args:
             path: Path to the file to index
+            allowed_roots: When given, a file whose resolved path is outside every
+                root is skipped (0 documents). Callers that checked the path
+                earlier pass this so the check and the read share one resolution.
 
         Returns:
             Number of documents indexed
@@ -2422,10 +2440,10 @@ class Indexer:
         # Collect inside the lock too: otherwise a waiting writer could apply
         # an older file generation after a newer replacement has completed.
         with self._index_writer_lock():
-            return self._index_file_locked(path)
+            return self._index_file_locked(path, allowed_roots)
 
-    def _index_file_locked(self, path: Path) -> int:
-        documents = self.collect_documents(path)
+    def _index_file_locked(self, path: Path, allowed_roots: Sequence[Path] | None = None) -> int:
+        documents = self.collect_documents(path, allowed_roots=allowed_roots)
         stored = [doc for doc in documents if not _is_tombstone(doc)]
         sources = sorted({str(s) for doc in documents if (s := doc.metadata.get("source"))})
 

@@ -44,7 +44,7 @@ class _RecordingIndexer:
     def delete_documents(self, where: dict) -> None:
         pass
 
-    def index_file(self, path) -> int:
+    def index_file(self, path, allowed_roots=None) -> int:
         self.indexed.append(path)
         return 1
 
@@ -452,7 +452,7 @@ class _FailingReindexIndexer:
     def delete_documents(self, where: dict) -> None:
         self.deleted.append(where)
 
-    def index_file(self, _path) -> int:
+    def index_file(self, _path, allowed_roots=None) -> int:
         raise RuntimeError("embedding backend unavailable")
 
     def search(self, *args, **kwargs):
@@ -548,7 +548,7 @@ class _FlakyReindexIndexer(_FailingReindexIndexer):
         self.failures = failures
         self.index_calls: list = []
 
-    def index_file(self, path) -> int:
+    def index_file(self, path, allowed_roots=None) -> int:
         self.index_calls.append(path)
         if len(self.index_calls) <= self.failures:
             raise RuntimeError("embedding backend unavailable")
@@ -1231,3 +1231,27 @@ def test_queued_update_does_not_follow_replacement_link_to_ignored_target(tmp_pa
     pending.function()
 
     assert indexer.indexed == []
+
+
+def test_watcher_does_not_index_a_link_swapped_in_after_the_root_check(tmp_path, indexer):
+    """The check and the read must share one resolution (gptme-contrib#3480)."""
+    watched, _, _ = _watched_tree_with_links(tmp_path)
+    note = watched / "docs" / "note.txt"
+    secret = (tmp_path / "secret.txt").resolve()
+    handler = IndexEventHandler(indexer, roots=[watched])
+
+    original = handler._leaves_roots
+
+    def check_then_swap(path):
+        verdict = original(path)
+        # An in-tree writer replaces the file just after the check passed.
+        if not verdict and not note.is_symlink():
+            note.unlink()
+            note.symlink_to(secret)
+        return verdict
+
+    handler._leaves_roots = check_then_swap  # type: ignore[method-assign]
+    handler._update_file(note)
+
+    assert note.is_symlink(), "the swap must have happened for this test to mean anything"
+    assert str(secret) not in _indexed_sources(indexer)
