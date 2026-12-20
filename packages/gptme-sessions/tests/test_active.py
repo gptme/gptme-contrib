@@ -615,3 +615,41 @@ def test_cli_text_keeps_non_uuid_session_names(
     text = CliRunner().invoke(cli, ["active"])
     assert text.exit_code == 0, text.output
     assert name in text.output
+
+
+def test_agy_session_id_from_open_cli_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # agy keeps its cli-<ts>.log open but no transcript fd; the log names the
+    # conversation, whose transcript lives under brain/<uuid>/.
+    brain = tmp_path / "brain"
+    traj = brain / SID_A / ".system_generated" / "logs" / "transcript.jsonl"
+    traj.parent.mkdir(parents=True)
+    traj.write_text("{}\n")
+    log = tmp_path / "log" / "cli-20261220_073132.log"
+    log.parent.mkdir()
+    log.write_text(
+        f"I1220 server.go:1579] Created conversation {SID_A} (backend=X)\n"
+        f"I1220 conversation_manager.go:1973] Streaming conversation {SID_A}\n"
+    )
+    seen: list[tuple[list[Path], str]] = []
+
+    def fake_open(pid: int, roots: list[Path], suffix: str = ".jsonl") -> Path | None:
+        seen.append((roots, suffix))
+        return log if suffix == ".log" else None
+
+    monkeypatch.setattr(act, "_open_trajectory", fake_open)
+    monkeypatch.setattr(act, "_get_agy_brain_dir", lambda: brain)
+    procs = [_p(60, 1, "agy", "--dangerously-skip-permissions", "-p", "hi")]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert (row.pid, row.session_id, row.source) == (60, SID_A, "agy-log")
+    assert row.last_write is not None
+    assert seen == [([tmp_path / "log"], ".log")]
+
+
+def test_agy_without_open_log_keeps_argv_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots, suffix=".jsonl": None)
+    monkeypatch.setattr(act, "_get_agy_brain_dir", lambda: tmp_path / "brain")
+    procs = [_p(60, 1, "agy", "-p", "hi")]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert (row.session_id, row.last_write) == (None, None)
