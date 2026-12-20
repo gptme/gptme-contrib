@@ -42,6 +42,14 @@ _SECOND = _thread_entry("300", "ErikBjare", "200")
         # Both halves were visible: one reply, whichever is processed first.
         (["300", "200"], [_ANNOUNCEMENT, _FIRST, _SECOND], ["300"], True, 0),
         (["200", "300"], [_ANNOUNCEMENT, _FIRST, _SECOND], ["200"], True, 0),
+        # Sibling self-replies are separate messages, not one split correction.
+        (
+            ["200", "300"],
+            [_FIRST, _SECOND, _thread_entry("400", "ErikBjare", "200")],
+            ["200", "300"],
+            True,
+            0,
+        ),
         # The second tweet arrived after we answered the first: still answerable.
         (["200", "300"], None, ["200", "300"], True, 0),
         # An unposted draft can expire, be rejected or fail to post, so it must
@@ -230,3 +238,19 @@ def test_covered_approved_reply_records_why_it_was_rejected(
     assert rejected.reject_reason is not None
     assert "covering tweet 300" in rejected.reject_reason
     assert str(posted_path) in rejected.reject_reason
+
+
+def test_sibling_self_replies_are_separate_messages(workflow_module: Any) -> None:
+    same_author_run = workflow_module.find_replies_covering_message.__globals__[
+        "same_author_run"
+    ]
+
+    thread = [
+        {"id": "100", "author": "alice"},
+        {"id": "200", "author": "alice", "replied_to_id": "100"},
+        {"id": "300", "author": "alice", "replied_to_id": "100"},
+        {"id": "400", "author": "alice", "replied_to_id": "300"},
+    ]
+    assert same_author_run(thread, "200") == {"200"}
+    assert same_author_run(thread, "300") == {"300", "400"}
+    assert same_author_run(thread, "100") == {"100"}

@@ -15,10 +15,17 @@ def same_author_run(thread: list[dict], tweet_id: str) -> set[str]:
         author = str(tweet.get("author") or "").lower()
         if tweet.get("id") is not None and author not in ("", "unknown"):
             authors[str(tweet["id"])] = author
-    links: dict[str, set[str]] = {}
+    children: dict[str, set[str]] = {}
     for tweet in thread:
         child, parent = str(tweet.get("id")), str(tweet.get("replied_to_id"))
         if child in authors and authors.get(child) == authors.get(parent):
+            children.setdefault(parent, set()).add(child)
+    links: dict[str, set[str]] = {}
+    for parent, replies in children.items():
+        # A fork does not establish which reply continues the parent's message.
+        # Keep each branch separate rather than suppressing sibling messages.
+        if len(replies) == 1:
+            child = next(iter(replies))
             links.setdefault(child, set()).add(parent)
             links.setdefault(parent, set()).add(child)
 
