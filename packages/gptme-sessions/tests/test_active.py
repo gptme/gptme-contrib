@@ -1,0 +1,617 @@
+"""Tests for the live ``active`` view (process table -> top-level sessions)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from gptme_sessions import active as act
+from gptme_sessions import active_cli
+from gptme_sessions.reader_cli import cli
+
+SID_A = "11111111-1111-4111-8111-111111111111"
+SID_B = "22222222-2222-4222-8222-222222222222"
+NOW = 1_800_000_000.0
+
+
+@pytest.fixture(autouse=True)
+def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    claude_home = tmp_path / "claude"
+    (claude_home / "sessions").mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HOME", str(claude_home))
+    monkeypatch.setattr(act, "_tmux_panes", lambda: {})
+    monkeypatch.setattr(act, "_cwd_of", lambda pid: None)
+    return claude_home
+
+
+def _p(pid: int, ppid: int, *argv: str) -> act.Proc:
+    return act.Proc(pid, ppid, list(argv), NOW - 100)
+
+
+def _claude(pid: int, ppid: int, sid: str) -> act.Proc:
+    return _p(pid, ppid, "claude", "-p", "--model", "claude-opus-5-5", "--session-id", sid)
+
+
+def test_dispatcher_wrappers_are_not_sessions() -> None:
+    procs = [
+        _p(10, 1, "bash", "/tmp/run.sh", "--backend", "claude-code"),
+        _p(11, 10, "timeout", "--kill-after=30s", "1200", "env", "claude"),
+        _claude(12, 11, SID_A),
+        _claude(20, 1, SID_B),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [(s.pid, s.session_id) for s in report.sessions] == [(12, SID_A), (20, SID_B)]
+    assert report.sessions[0].model == "claude-opus-5-5"
+    assert report.to_dict()["counts"] == {"sessions": 2, "active_subagents": 0}
+
+
+def test_child_harness_process_nests_under_parent_session() -> None:
+    # A gptme parent that spawned a child gptme process is 1 + 1, not 2 sessions.
+    procs = [
+        _p(1, 0, "systemd"),
+        _p(30, 1, "python3", "/home/u/.local/bin/gptme", "hello"),
+        _p(31, 30, "bash", "-c", "gptme sub"),
+        _p(32, 31, "python3", "/home/u/.local/bin/gptme", "sub"),
+        # claude reviewer launched from inside a codex session
+        _p(40, 1, "codex", "exec", "x"),
+        _claude(41, 40, SID_A),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [(s.harness, s.pid) for s in report.sessions] == [("gptme", 30), ("codex", 40)]
+    assert [(c["pid"], c["kind"]) for c in report.sessions[0].subagents] == [(32, "process")]
+    assert report.sessions[1].subagents[0]["id"] == SID_A
+    assert report.subagent_count == 2
+
+
+def test_same_harness_shim_reexec_is_one_session() -> None:
+    procs = [_p(50, 1, "node", "/x/bin/codex", "exec"), _p(51, 50, "codex", "exec")]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [s.pid for s in report.sessions] == [50]
+    assert report.sessions[0].subagents == []
+
+
+def test_codex_node_wrapper_reads_child_trajectory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # npm `node /…/bin/codex exec` is the kept row; the native `codex exec`
+    # child is a skipped shim and is the process that holds the rollout fd.
+    traj = tmp_path / f"rollout-{SID_A}.jsonl"
+    traj.write_text("{}\n")
+
+    def fake_open(pid: int, roots: list[Path]) -> Path | None:
+        return traj if pid == 51 else None
+
+    monkeypatch.setattr(act, "_open_trajectory", fake_open)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    procs = [_p(50, 1, "node", "/x/bin/codex", "exec"), _p(51, 50, "codex", "exec")]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert (row.pid, row.session_id, row.source) == (50, SID_A, "open-trajectory")
+
+
+def test_nested_codex_node_wrapper_reads_child_trajectory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same npm wrapper layout, nested under a gptme parent: the subagent
+    # entry must get the rollout id, not `pid:N`.
+    traj = tmp_path / f"rollout-{SID_A}.jsonl"
+    traj.write_text("{}\n")
+
+    def fake_open(pid: int, roots: list[Path]) -> Path | None:
+        return traj if pid == 51 else None
+
+    monkeypatch.setattr(act, "_open_trajectory", fake_open)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    procs = [
+        _p(30, 1, "python3", "/home/u/.local/bin/gptme", "hello"),
+        _p(50, 30, "node", "/x/bin/codex", "exec"),
+        _p(51, 50, "codex", "exec"),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [s.pid for s in report.sessions] == [30]
+    assert report.sessions[0].subagents[0]["id"] == SID_A
+
+
+def test_codex_app_server_is_not_a_session() -> None:
+    procs = [_p(60, 1, "codex", "app-server", "--listen", "x")]
+    assert act.find_active_sessions(procs=procs, now=NOW).sessions == []
+
+
+def test_codex_mcp_server_is_not_a_session() -> None:
+    procs = [_p(60, 1, "codex", "mcp-server")]
+    assert act.find_active_sessions(procs=procs, now=NOW).sessions == []
+    wrapped = [_p(61, 1, "node", "/x/bin/codex", "mcp-server")]
+    assert act.find_active_sessions(procs=wrapped, now=NOW).sessions == []
+
+
+def test_claude_mcp_serve_is_not_a_session() -> None:
+    procs = [_p(61, 1, "claude", "mcp", "serve")]
+    assert act.find_active_sessions(procs=procs, now=NOW).sessions == []
+    wrapped = [_p(62, 1, "node", "/x/bin/claude", "mcp", "serve")]
+    assert act.find_active_sessions(procs=wrapped, now=NOW).sessions == []
+
+
+def test_mcp_servers_nested_under_parent_are_not_subagents() -> None:
+    # Real caller: a gptme/Claude session that launched `codex mcp-server` or
+    # `claude mcp serve` as an MCP server. Those processes must not inflate
+    # active_subagents (review finding 81ffc9965d00).
+    procs = [
+        _p(30, 1, "python3", "/home/u/.local/bin/gptme", "hello"),
+        _p(31, 30, "codex", "mcp-server"),
+        _p(32, 30, "claude", "mcp", "serve"),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [(s.harness, s.pid) for s in report.sessions] == [("gptme", 30)]
+    assert report.sessions[0].subagents == []
+    assert report.to_dict()["counts"] == {"sessions": 1, "active_subagents": 0}
+
+
+def test_harness_filter() -> None:
+    procs = [_claude(12, 1, SID_A), _p(30, 1, "python3", "/b/gptme", "hi")]
+    report = act.find_active_sessions(("gptme",), procs=procs, now=NOW)
+    assert [s.harness for s in report.sessions] == ["gptme"]
+
+
+def test_harness_filter_promotes_nested_match_when_parent_filtered() -> None:
+    # Real vtabs caller: `gptme-sessions active --harness claude-code` while a
+    # codex session has launched `claude -p` as a reviewer. Filtering after
+    # "is this top-level?" drops the live claude process entirely.
+    procs = [
+        _p(40, 1, "codex", "exec", "x"),
+        _claude(41, 40, SID_A),
+    ]
+    report = act.find_active_sessions(("claude-code",), procs=procs, now=NOW)
+    assert [(s.harness, s.pid, s.session_id) for s in report.sessions] == [
+        ("claude-code", 41, SID_A)
+    ]
+    assert report.sessions[0].subagents == []
+
+
+def test_harness_filter_still_nests_matching_children() -> None:
+    procs = [_claude(12, 1, SID_A), _claude(13, 12, SID_B)]
+    report = act.find_active_sessions(("claude-code",), procs=procs, now=NOW)
+    assert [s.pid for s in report.sessions] == [12]
+    assert report.sessions[0].subagents[0]["id"] == SID_B
+
+
+def test_claude_registry_wins_over_argv(_isolate: Path) -> None:
+    (_isolate / "sessions" / "12.json").write_text(
+        json.dumps({"pid": 12, "sessionId": SID_B, "status": "busy", "name": "bob-ab", "cwd": "/w"})
+    )
+    row = act.find_active_sessions(procs=[_claude(12, 1, SID_A)], now=NOW).sessions[0]
+    assert (row.session_id, row.state, row.name, row.cwd) == (SID_B, "busy", "bob-ab", "/w")
+    assert row.source == "claude-registry"
+
+
+def test_claude_sidechains_are_active_subagents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traj = tmp_path / "proj" / f"{SID_A}.jsonl"
+    sub = traj.parent / SID_A / "subagents"
+    sub.mkdir(parents=True)
+    traj.write_text("{}\n")
+    fresh, stale = sub / "agent-fresh.jsonl", sub / "agent-stale.jsonl"
+    for f, age in ((fresh, 10), (stale, 3600)):
+        f.write_text("{}\n")
+        os.utime(f, (NOW - age, NOW - age))
+    monkeypatch.setattr(act, "find_cc_session_file", lambda sid: traj)
+    monkeypatch.setattr(act, "extract_cc_model", lambda path: None)
+    report = act.find_active_sessions(procs=[_claude(12, 1, SID_A)], now=NOW, window=120)
+    assert [s["id"] for s in report.sessions[0].subagents] == ["agent-fresh"]
+    assert report.to_dict()["counts"] == {"sessions": 1, "active_subagents": 1}
+
+
+def test_waiting_items_reported_separately() -> None:
+    procs = [
+        _claude(12, 1, SID_A),
+        _p(70, 1, "python3", "pm-admit-after-slot.py", "--wait-for-slot", "/w", "slot-1"),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
+    assert len(report.sessions) == 1
+    assert [w["pid"] for w in report.waiting] == [70]
+
+
+def test_cli_json_and_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    procs = [_claude(12, 1, SID_A)]
+    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
+    runner = CliRunner()
+    out = runner.invoke(cli, ["active", "--json"])
+    assert out.exit_code == 0, out.output
+    assert json.loads(out.output)["sessions"][0]["session_id"] == SID_A
+    text = runner.invoke(cli, ["active"])
+    assert text.exit_code == 0 and "sessions: 1" in text.output
+
+
+def test_direct_gptme_subagent_nests_not_dropped() -> None:
+    # Real caller: gptme/tools/subagent/execution.py `_run_subagent_subprocess`
+    # (`sys.executable -m gptme -n --no-confirm --name=<logdir.name> ...`).
+    procs = [
+        _p(1, 0, "systemd"),
+        _p(30, 1, "python3", "/home/u/.local/bin/gptme", "hello"),
+        _p(
+            32,
+            30,
+            "python3",
+            "-m",
+            "gptme",
+            "-n",
+            "--no-confirm",
+            "--name=agent-sub",
+            "do the subtask",
+        ),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [(s.harness, s.pid) for s in report.sessions] == [("gptme", 30)]
+    assert [(c["pid"], c["kind"], c["id"]) for c in report.sessions[0].subagents] == [
+        (32, "process", "agent-sub")
+    ]
+    assert report.to_dict()["counts"] == {"sessions": 1, "active_subagents": 1}
+
+
+def test_direct_claude_child_nests_not_dropped() -> None:
+    # `claude` spawning `claude -p` with no shell in between (review finding).
+    procs = [_claude(12, 1, SID_A), _claude(13, 12, SID_B)]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [s.pid for s in report.sessions] == [12]
+    assert report.sessions[0].subagents[0]["id"] == SID_B
+    assert report.subagent_count == 1
+
+
+def test_gptme_resume_flag_is_not_a_session_id() -> None:
+    # Real caller: gptme/cli/main.py — `-r/--resume` is `is_flag=True`.
+    # `gptme -r 'continue the task'` must not treat the prompt as session_id.
+    procs = [_p(30, 1, "python3", "/home/u/.local/bin/gptme", "-r", "continue the task")]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert row.session_id is None
+
+
+def test_gptme_name_flag_is_session_id() -> None:
+    # Real caller: gptme/tools/subagent/execution.py
+    # `sys.executable -m gptme -n --no-confirm --name=<logdir.name> [--model ...]`.
+    # Interpreter `-m gptme` must not be read as the model flag.
+    procs = [
+        _p(
+            30,
+            1,
+            "python3",
+            "-m",
+            "gptme",
+            "-n",
+            "--no-confirm",
+            "--name=agent-sub",
+            "--model",
+            "anthropic/claude-sonnet-4-6",
+        ),
+    ]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert row.session_id == "agent-sub"
+    assert row.model == "anthropic/claude-sonnet-4-6"
+
+
+def test_gptme_trajectory_id_wins_over_resume_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs = tmp_path / "logs" / "2026-12-18-real-session"
+    logs.mkdir(parents=True)
+    traj = logs / "conversation.jsonl"
+    traj.write_text("{}\n")
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: traj)
+    procs = [_p(30, 1, "python3", "/b/gptme", "-r", "continue the task")]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert row.session_id == "2026-12-18-real-session"
+    assert row.source == "open-trajectory"
+
+
+def test_cli_waiting_pattern_colon_stays_one_regex(monkeypatch: pytest.MonkeyPatch) -> None:
+    # `--waiting-pattern '(?:wait|queue)-slot'` is a real CLI value; splitting on
+    # `os.pathsep` (`:`) yields `'(?'`, which `re.compile` rejects.
+    procs = [
+        _claude(12, 1, SID_A),
+        _p(70, 1, "python3", "pm.py", "wait-slot"),
+        _p(71, 1, "python3", "unrelated.py", "wait"),
+    ]
+    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
+    out = CliRunner().invoke(cli, ["active", "--json", "--waiting-pattern", r"(?:wait|queue)-slot"])
+    assert out.exit_code == 0, out.output
+    data = json.loads(out.output)
+    assert [w["pid"] for w in data["waiting"]] == [70]
+
+
+def test_cli_waiting_patterns_env_splits_on_pathsep(monkeypatch: pytest.MonkeyPatch) -> None:
+    procs = [
+        _p(70, 1, "python3", "a.py", "--wait-for-slot"),
+        _p(71, 1, "python3", "b.py", "--queued"),
+    ]
+    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
+    monkeypatch.setenv(
+        "GPTME_SESSIONS_WAITING_PATTERNS",
+        os.pathsep.join(("--wait-for-slot", "--queued")),
+    )
+    out = CliRunner().invoke(cli, ["active", "--json"])
+    assert out.exit_code == 0, out.output
+    assert sorted(w["pid"] for w in json.loads(out.output)["waiting"]) == [70, 71]
+
+
+def test_cli_waiting_patterns_env_keeps_spaces(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Click's default STRING type splits multiple=True env values on whitespace.
+    # `admit-after-slot.py --wait` must stay one regex (otherwise `--wait`
+    # matches any process whose command line contains that flag).
+    procs = [
+        _p(70, 1, "python3", "admit-after-slot.py", "--wait"),
+        _p(71, 1, "python3", "unrelated.py", "--wait"),
+        _p(72, 1, "python3", "ok.py", "wait for slot"),
+    ]
+    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
+    monkeypatch.setenv(
+        "GPTME_SESSIONS_WAITING_PATTERNS",
+        os.pathsep.join(("admit-after-slot.py --wait", "wait for slot")),
+    )
+    out = CliRunner().invoke(cli, ["active", "--json"])
+    assert out.exit_code == 0, out.output
+    assert sorted(w["pid"] for w in json.loads(out.output)["waiting"]) == [70, 72]
+
+
+def test_nested_process_subagents_flatten_onto_top_row() -> None:
+    # gptme(30) → gptme(32) → gptme(34): 34's nearest agent ancestor is 32,
+    # which is itself a child. Flatten both onto the top-level row.
+    procs = [
+        _p(30, 1, "python3", "/b/gptme", "hello"),
+        _p(32, 30, "python3", "-m", "gptme", "--name=mid", "do mid"),
+        _p(34, 32, "python3", "-m", "gptme", "--name=leaf", "do leaf"),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [(s.harness, s.pid) for s in report.sessions] == [("gptme", 30)]
+    assert [(c["pid"], c["id"]) for c in report.sessions[0].subagents] == [
+        (32, "mid"),
+        (34, "leaf"),
+    ]
+    assert report.to_dict()["counts"] == {"sessions": 1, "active_subagents": 2}
+
+
+def test_shim_then_child_attaches_to_kept_parent() -> None:
+    # node /x/codex exec → native `codex exec` (shim, skipped) → claude reviewer.
+    # The reviewer's ancestor is the skipped pid; it must still nest under 50.
+    procs = [
+        _p(50, 1, "node", "/x/bin/codex", "exec"),
+        _p(51, 50, "codex", "exec"),
+        _claude(52, 51, SID_A),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [s.pid for s in report.sessions] == [50]
+    assert [(c["pid"], c["id"]) for c in report.sessions[0].subagents] == [(52, SID_A)]
+    assert report.subagent_count == 1
+
+
+def test_parse_etime() -> None:
+    assert act._parse_etime("01:23") == 83
+    assert act._parse_etime("02:03:04") == 7384
+    assert act._parse_etime("1-02:03:04") == 93784
+    assert act._parse_etime(" 01-02:03:04 ") == 93784
+
+
+def test_read_ps_table_falls_back_to_etime(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> object:
+        calls.append(cmd)
+        kind = next(a.split("=")[0] for a in cmd[2].split(",") if a.endswith("=") and a[0] == "e")
+        if kind == "etimes":
+            return type(
+                "R", (), {"returncode": 1, "stdout": "", "stderr": "unknown keyword: etimes"}
+            )()
+        return type(
+            "R",
+            (),
+            {
+                "returncode": 0,
+                "stdout": "  12  1  01:23 claude -p --session-id x\n",
+                "stderr": "",
+            },
+        )()
+
+    monkeypatch.setattr(act.subprocess, "run", fake_run)
+    procs = act._read_ps_table()
+    assert [c[2] for c in calls] == ["pid=,ppid=,etimes=,args=", "pid=,ppid=,etime=,args="]
+    assert len(procs) == 1
+    assert procs[0].pid == 12
+    assert procs[0].ppid == 1
+    assert procs[0].argv[:1] == ["claude"]
+
+
+def test_read_ps_table_raises_when_both_keywords_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(cmd: list[str], **kwargs: object) -> object:
+        return type("R", (), {"returncode": 1, "stdout": "", "stderr": "unknown keyword"})()
+
+    monkeypatch.setattr(act.subprocess, "run", fake_run)
+    with pytest.raises(act.ProcessTableError, match="could not read process table"):
+        act._read_ps_table()
+
+
+def test_waiting_excludes_scanner_pid() -> None:
+    scanner = os.getpid()
+    procs = [
+        _claude(12, 1, SID_A),
+        _p(
+            scanner,
+            1,
+            "python3",
+            "/usr/bin/gptme-sessions",
+            "active",
+            "--waiting-pattern",
+            "--wait-for-slot",
+        ),
+        _p(70, 1, "python3", "pm-admit-after-slot.py", "--wait-for-slot"),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
+    assert [w["pid"] for w in report.waiting] == [70]
+
+
+def test_cli_process_table_error_is_nonzero(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*args: object, **kwargs: object) -> None:
+        raise act.ProcessTableError("could not read process table via ps (etimes: unknown keyword)")
+
+    monkeypatch.setattr(active_cli, "find_active_sessions", boom)
+    out = CliRunner().invoke(cli, ["active", "--json"])
+    assert out.exit_code != 0
+    assert "could not read process table" in (out.output + str(out.exception))
+
+
+def test_tmux_walk_does_not_hang_on_pid0_cycle() -> None:
+    # BSD/macOS kernel_task is pid 0 / ppid 0. Walking ppid without a visited
+    # set loops forever. A top-level claude whose ancestor chain hits that
+    # cycle must still return.
+    procs = [
+        _p(0, 0, "kernel_task"),
+        _claude(12, 0, SID_A),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [s.pid for s in report.sessions] == [12]
+
+
+def test_parse_ps_rows_drops_pid_zero() -> None:
+    out = "  0  0  01:23 kernel_task\n  12  1  01:23 claude -p --session-id x\n"
+    procs = act._parse_ps_rows(out, NOW, "etime")
+    assert [p.pid for p in procs] == [12]
+
+
+def test_cli_invalid_waiting_pattern_is_usage_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(act, "_read_proc_table", lambda: [_claude(12, 1, SID_A)])
+    out = CliRunner().invoke(cli, ["active", "--waiting-pattern", "("])
+    assert out.exit_code != 0
+    assert "waiting-pattern" in (out.output + str(out.exception)).lower()
+
+
+def test_classify_harness_ignores_inline_code_payload() -> None:
+    # `-c` takes arbitrary code, not a script. A single-token payload must not
+    # turn an unrelated interpreter into a harness session.
+    assert act.classify_harness(["python3", "-c", "gptme"]) is None
+    assert act.classify_harness(["python3", "-c", "import gptme"]) is None
+    assert act.classify_harness(["node", "-e", "codex"]) is None
+
+
+def test_classify_harness_skips_interpreter_value_flags() -> None:
+    # `-W`/`-X` consume their argument; the real script follows it.
+    assert act.classify_harness(["python3", "-W", "ignore", "/usr/bin/gptme", "hello"]) == "gptme"
+    assert act.classify_harness(["python3", "-X", "importtime", "-m", "gptme"]) == "gptme"
+    assert act.classify_harness(["python3", "-m", "gptme", "hello"]) == "gptme"
+
+
+def test_self_parented_session_is_top_level() -> None:
+    # Some namespaces report pid == ppid. The walk must not treat the process
+    # as its own ancestor and drop the row.
+    procs = [_claude(95, 95, SID_A)]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [s.pid for s in report.sessions] == [95]
+
+
+def test_ancestor_walk_terminates_on_cycle_through_starting_pid() -> None:
+    # 90 -> 91 -> 90: a cycle that re-enters the starting pid must terminate
+    # rather than loop or emit a row for a process that nests under itself.
+    procs = [_claude(90, 91, SID_A), _claude(91, 90, SID_B)]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert report.sessions == []
+
+
+def test_proc_stat_with_invalid_utf8_is_not_fatal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `comm` is 16 raw bytes and can be cut mid-character. Strict decoding
+    # raised UnicodeDecodeError (a ValueError, not OSError) and aborted the
+    # whole listing.
+    pid_dir = tmp_path / "123"
+    pid_dir.mkdir()
+    (tmp_path / "self").mkdir()
+    (tmp_path / "self" / "cmdline").write_bytes(b"python3\x00")
+    (pid_dir / "cmdline").write_bytes(b"claude\x00-p\x00")
+    fields = [
+        "S",
+        "1",
+        "1",
+        "1",
+        "0",
+        "-1",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "20",
+        "0",
+        "1",
+        "0",
+        "4242",
+    ]
+    (pid_dir / "stat").write_bytes(b"123 (cl\xffaude) " + " ".join(fields).encode())
+    monkeypatch.setattr(act, "_boot_time", lambda: 0.0)
+    procs = act._read_proc_table(root=tmp_path)
+    assert [(p.pid, p.ppid, p.argv) for p in procs] == [(123, 1, ["claude", "-p"])]
+
+
+def test_claude_registry_read_from_shim_child(_isolate: Path) -> None:
+    # `node /x/bin/claude` keeps the row, but the native child owns the
+    # registry entry; looking it up by the wrapper pid loses state/name.
+    (_isolate / "sessions" / "51.json").write_text(
+        json.dumps({"pid": 51, "sessionId": SID_B, "status": "busy", "name": "bob-shim"})
+    )
+    procs = [
+        _p(50, 1, "node", "/x/bin/claude", "-p", "--session-id", SID_A),
+        _p(51, 50, "claude", "-p", "--session-id", SID_A),
+    ]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert row.pid == 50
+    assert (row.session_id, row.state, row.name, row.source) == (
+        SID_B,
+        "busy",
+        "bob-shim",
+        "claude-registry",
+    )
+
+
+def test_session_id_flag_wins_over_resume_flags() -> None:
+    # A fork: `--resume A --fork-session --session-id B` is session B.
+    procs = [
+        _p(12, 1, "claude", "--resume", "old-session", "--fork-session", "--session-id", SID_A)
+    ]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert row.session_id == SID_A
+
+
+def test_nested_claude_sidechains_count_as_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traj = tmp_path / "proj" / f"{SID_A}.jsonl"
+    sub = traj.parent / SID_A / "subagents"
+    sub.mkdir(parents=True)
+    traj.write_text("{}\n")
+    fresh = sub / "agent-fresh.jsonl"
+    fresh.write_text("{}\n")
+    os.utime(fresh, (NOW - 10, NOW - 10))
+    monkeypatch.setattr(act, "find_cc_session_file", lambda sid: traj)
+    monkeypatch.setattr(act, "extract_cc_model", lambda path: None)
+    procs = [
+        _p(30, 1, "python3", "/home/u/.local/bin/gptme", "hello"),
+        _claude(41, 30, SID_A),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW, window=120)
+    assert [s.pid for s in report.sessions] == [30]
+    assert [s["id"] for s in report.sessions[0].subagents] == [SID_A, "agent-fresh"]
+    assert report.to_dict()["counts"] == {"sessions": 1, "active_subagents": 2}
+
+
+def test_cli_text_keeps_non_uuid_session_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "autonomous-session-abc123"
+    procs = [_p(30, 1, "python3", "/b/gptme", "--name", name)]
+    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
+    text = CliRunner().invoke(cli, ["active"])
+    assert text.exit_code == 0, text.output
+    assert name in text.output

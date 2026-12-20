@@ -27,6 +27,7 @@ from .discovery import (
     parse_root_specs,
     session_date_from_path,
 )
+from .active_cli import active
 from .index_cli import index_commands, records_missing
 
 HARNESS_CHOICES = ["gptme", "claude-code", "codex", "copilot-cli"]
@@ -665,6 +666,7 @@ def search(
 
 for _command in index_commands:
     cli.add_command(_command)
+cli.add_command(active)
 
 
 def main() -> int:
