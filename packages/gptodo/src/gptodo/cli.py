@@ -2353,6 +2353,7 @@ def gate_watch(task_id: str, follow: bool, once: bool, timeout_: str, interval: 
 @click.option(
     "--ungated-interval",
     default=None,
+    show_default="--event-interval",
     help="Minimum interval for the report-only probe of a waiting task with no "
     "gate (default: --event-interval).",
 )
