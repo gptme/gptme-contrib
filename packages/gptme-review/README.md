@@ -169,6 +169,12 @@ just because the current finding list is empty. A fresh ordinary finding or
 reopened retired thread overrides that demotion. Hosts must not supply a
 historical marker's demotions as evidence for another review.
 
+It also accepts that marker's `finding_comment_ids` (fp to root inline comment
+id). Threads need a `root_comment_id` for it to apply. A resolved, outdated
+thread whose root matches is the finding's own thread after a pushed fix, so the
+finding stays anchored to it. A thread from an older pass that only shares the
+fingerprint still does not cover a current finding (gptme/gptme-contrib#3485).
+
 Hosts may optionally implement
 `review_carries_to_head(repo, base_ref, marker_sha, head_sha) -> bool`. Selection
 uses this predicate only for finished review markers and a nonempty PR

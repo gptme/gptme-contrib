@@ -94,3 +94,35 @@ def test_p2_reply_and_resolution_clear_without_a_stamp(alice_io):
     assert rows[0]["blocking"]
     thread["replyCount"] = 1
     assert not w.build_disposition_rows([thread], {})[0]["blocking"]
+
+
+@pytest.mark.parametrize(
+    ("published_root", "covered"), [(4990253174, True), (1111, False), (None, False)]
+)
+def test_marker_own_outdated_resolved_thread_covers_its_finding(
+    alice_io, published_root, covered
+):
+    """gptme/gptme-contrib#3485 (gptme/gptme#6548 at 00:31Z): the marker lists a
+    P2 the author then fixed. The push made its thread outdated and the
+    disposition resolved it. That thread is the one this marker published
+    (`finding_comment_ids`), so it still covers the finding. Before the fix the
+    #3368 collision guard added an unanchored "not disposed" row and the PR read
+    "Not safe to merge — 1 P2 open". A thread from an older pass that only
+    collides on `fp` (gptme/gptme-cloud#1712) still does not cover it."""
+    w = writer.bind_io(alice_io)
+    fp = "36f8cde49e6e"
+    thread = _disposition_thread(w, fp, outdated=True)
+    thread["body"] = thread["body"].replace("**P1**", "**P2**")
+    thread["root_comment_id"] = 4990253174
+    dispositions = {fp: {"fp": fp, "reason": "fixed", "sha": "9091514c3da3"}}
+    rows = w.build_disposition_rows(
+        [thread],
+        dispositions,
+        [{"fp": fp, "severity": "P2"}],
+        finding_comment_ids=(
+            {fp: published_root} if published_root is not None else {}
+        ),
+    )
+    unanchored = [r for r in rows if r.get("unanchored")]
+    assert bool(unanchored) is (not covered)
+    assert core.disposition_verdict(rows).startswith("Safe" if covered else "Not safe")

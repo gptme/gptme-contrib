@@ -2397,6 +2397,7 @@ def build_disposition_rows(
     auto_resolved: Collection[str] = (),
     expected_author: str | None = None,
     non_blocking_findings: Sequence[Mapping[str, object]] = (),
+    finding_comment_ids: Mapping[str, object] | None = None,
 ) -> list[dict]:
     """One row per our own finding thread, current head or not.
 
@@ -2417,7 +2418,16 @@ def build_disposition_rows(
     flagged lines changed after the finding was posted. A retired thread on
     unchanged lines keeps blocking until a reply disposes it
     (ErikBjare/bob#1810, gptme/gptme-cloud#1430).
+    ``finding_comment_ids`` is the same marker's fp -> root inline comment id
+    map. A resolved, outdated thread with that root is the finding's own
+    thread (the author pushed a fix and it was disposed), so it still anchors
+    the finding (gptme/gptme-contrib#3485).
     """
+    own_roots = {
+        str(fp): root
+        for fp, root in (finding_comment_ids or {}).items()
+        if type(root) is int
+    }
     current_fps = (
         {
             str(f.get("fp"))
@@ -2469,6 +2479,8 @@ def build_disposition_rows(
         )
         row = {
             "fp": fp,
+            "own_thread": own_roots.get(fp) is not None
+            and t.get("root_comment_id") == own_roots[fp],
             "file": entry.get("file") or "",
             "line": entry.get("line"),
             "severity": severity,
@@ -2508,8 +2520,12 @@ def build_disposition_rows(
             # outdated thread. Exception: a fingerprint in `auto_resolved` is a
             # reopened hold `retain_reopened_holds` kept under its own thread,
             # so that thread (and its disposition) is the finding's anchor.
+            # The marker's own thread (`finding_comment_ids`) also anchors it
+            # once a pushed fix made it outdated and a disposition resolved it
+            # (gptme/gptme-contrib#3485); a colliding thread has another root.
             covered = fp in auto_resolved or any(
-                not (r.get("isResolved") and r.get("isOutdated")) for r in prior_rows
+                r.get("own_thread") or not (r.get("isResolved") and r.get("isOutdated"))
+                for r in prior_rows
             )
             if covered:
                 continue
