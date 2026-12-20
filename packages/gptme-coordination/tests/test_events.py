@@ -432,7 +432,7 @@ class TestClaimFence:
             "SELECT claimed_at FROM events WHERE id = ?", (claimed.id,)
         ).fetchone()[0]
 
-        _, (claimed_by, claimed_at) = _claim_fence(claimed)
+        _, (_, claimed_by, claimed_at) = _claim_fence(claimed)
 
         assert claimed_by == "proc-A"
         assert claimed_at == stored  # 'YYYY-MM-DD HH:MM:SS', no fraction/offset
@@ -459,3 +459,18 @@ class TestClaimFence:
         claim_a, _ = self._stale_reclaim(db, queue)
 
         assert queue.complete(claim_a.id, result="unfenced") is True
+
+    def test_claim_taken_on_another_event_matches_nothing(self, queue):
+        """Same agent, same second: another event's claim must not finish this one."""
+        queue.ingest(trigger_type="mention", source="github", thread_key="t#5")
+        queue.ingest(trigger_type="mention", source="github", thread_key="t#6")
+        claim_x = queue.claim_next("proc-A")
+        claim_y = queue.claim_next("proc-A")
+        assert claim_x.id != claim_y.id
+
+        # Force the identical (claimed_by, claimed_at) pair the race produces.
+        wrong = replace(claim_y, claimed_at=claim_x.claimed_at)
+        assert queue.complete(claim_x.id, claim=wrong) is False
+        assert queue.fail(claim_x.id, claim=wrong) is False
+        assert queue.get(claim_x.id).state == "claimed"
+        assert queue.complete(claim_x.id, claim=claim_x) is True
