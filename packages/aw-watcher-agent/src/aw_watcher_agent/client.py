@@ -10,17 +10,18 @@ API shapes were verified against a live aw-server v0.13.2:
 - ``GET  /api/0/info`` -> ``{hostname, version, ...}``
 - ``GET  /api/0/buckets/`` -> ``{bucket_id: {id, type, client, hostname, ...}}``
 - ``POST /api/0/buckets/{id}`` -> create bucket (idempotent-ish; 304 if exists)
-- ``POST /api/0/buckets/{id}/events`` -> insert event(s); returns event with ``id``
+- ``POST /api/0/buckets/{id}/events`` -> insert a list of events; may return null
 - ``DELETE /api/0/buckets/{id}/events/{event_id}`` -> remove an event
 - ``POST /api/0/buckets/{id}/heartbeat?pulsetime=N`` -> merge-extend an event
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -58,11 +59,26 @@ class AWClientError(RuntimeError):
     """Raised when the aw-server returns an unrecoverable error."""
 
 
+class AWConnectionError(AWClientError):
+    """The server connection failed, so further requests should be deferred."""
+
+
 class AWClient:
     """Minimal aw-server REST client over the stdlib."""
 
     def __init__(self, server: str = DEFAULT_SERVER, timeout: float = 5.0) -> None:
         self.server = server.rstrip("/")
+        try:
+            parsed = urlsplit(self.server)
+            valid = parsed.scheme in ("http", "https") and bool(parsed.hostname)
+            # Accessing port validates both its spelling and range.
+            parsed.port
+        except ValueError:
+            valid = False
+        if not valid:
+            raise AWClientError(
+                f"invalid --server URL {server!r}; use http://host:port or https://host:port"
+            )
         self.timeout = timeout
 
     def _request(self, method: str, path: str, body: Any | None = None) -> tuple[int, Any]:
@@ -73,16 +89,32 @@ class AWClient:
             req.add_header("Content-Type", "application/json")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read()
+                try:
+                    raw = resp.read()
+                except (OSError, http.client.HTTPException) as exc:
+                    raise AWClientError(
+                        f"HTTP {resp.status} from {url}: unreadable response body; "
+                        "a write may already have been accepted; retry may duplicate it"
+                    ) from exc
                 parsed = json.loads(raw) if raw else None
                 return resp.status, parsed
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
+            # A status line means the server answered: an unreadable error body is
+            # a server-side error for this request, not a connection failure. It
+            # must not be reported as an unreachable server or abort the scan.
+            try:
+                raw = exc.read()
+            except (OSError, http.client.HTTPException):
+                raw = b""
             try:
                 parsed = json.loads(raw) if raw else None
             except json.JSONDecodeError:
                 parsed = raw.decode(errors="replace")
+            if parsed is None and not raw:
+                parsed = "(no error body)"
             return exc.code, parsed
+        except (OSError, http.client.HTTPException) as exc:
+            raise AWConnectionError(str(exc)) from exc
 
     # --- read ---------------------------------------------------------------
 
@@ -130,7 +162,7 @@ class AWClient:
     def post_event(self, bucket_id: str, event: Event) -> int | None:
         """Insert a single event. Returns the server-assigned event id if present."""
         status, body = self._request(
-            "POST", _bucket_path(bucket_id) + "/events", event.to_payload()
+            "POST", _bucket_path(bucket_id) + "/events", [event.to_payload()]
         )
         if status not in (200, 201):
             raise AWClientError(f"failed to post event to {bucket_id}: {status} {body!r}")

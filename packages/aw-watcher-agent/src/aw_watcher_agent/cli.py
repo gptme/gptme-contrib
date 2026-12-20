@@ -19,8 +19,8 @@ import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 
-from .client import AWClient, AWClientError, Event, utc_now_iso
-from . import core
+from .client import AWClient, AWClientError, AWConnectionError, Event, utc_now_iso
+from . import __version__, core
 
 
 # Errors a watcher run may hit that must not break the observed session.
@@ -193,6 +193,8 @@ def cmd_tail_claude_code(args: argparse.Namespace) -> int:
         owner = None if explicit else path.stem
         try:
             total += cc_tailer.emit_file(client, host, path, gap_s=args.gap, owner=owner)
+        except AWConnectionError:
+            raise
         except _NON_FATAL as exc:
             failed = True
             print(f"aw-watcher-agent: {path}: {exc}", file=sys.stderr)
@@ -225,6 +227,7 @@ def _duration_ms(text: str) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="aw-watcher-agent", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--strict", action="store_true", help="exit non-zero on errors")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -309,6 +312,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
+    except AWConnectionError as exc:
+        print(
+            f"aw-watcher-agent: cannot connect to {args.server}: {exc}. "
+            "Start ActivityWatch or check --server, then retry.",
+            file=sys.stderr,
+        )
+        return int(args.strict)
     except _NON_FATAL as exc:
         msg = f"aw-watcher-agent: {exc}"
         if args.strict:
