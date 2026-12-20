@@ -1,0 +1,44 @@
+"""Tests for /api/sessions pagination and fallback scan behavior."""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from gptme_dashboard.server import create_app
+
+
+def test_api_sessions_fallback_scan_is_not_capped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The fallback scan reports all sessions, not only the static page's newest 50."""
+    pytest.importorskip("gptme_sessions")
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "gptme.toml").write_text('[agent]\nname = "Busy"\n')
+    logs = tmp_path / "logs"
+    today = date.today().isoformat()
+    for i in range(60):
+        session_dir = logs / f"{today}-session-{i:02d}"
+        session_dir.mkdir(parents=True)
+        (session_dir / "conversation.jsonl").write_text(
+            json.dumps({"role": "user", "content": "hi"}) + "\n"
+        )
+        (session_dir / "config.toml").write_text(f'[chat]\nworkspace = "{ws.as_posix()}"\n')
+    monkeypatch.setenv("GPTME_LOGS_DIR", str(logs))
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    app = create_app(ws, site_dir=tmp_path / "site")
+    app.config["TESTING"] = True
+
+    with app.test_client() as c:
+        assert c.get("/api/sessions/stats").get_json()["total"] == 60
+
+        data = c.get("/api/sessions?limit=50").get_json()
+        assert data["total"] == 60
+        assert data["has_more"] is True
+
+        data = c.get("/api/sessions?limit=50&offset=50").get_json()
+        assert len(data["sessions"]) == 10
+        assert data["has_more"] is False
