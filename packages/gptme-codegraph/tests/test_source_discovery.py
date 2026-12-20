@@ -227,18 +227,18 @@ def test_iter_source_files_probe_error_falls_back_to_rglob(tmp_path, monkeypatch
     d = tmp_path / "proj"
     d.mkdir()
     (d / "keep.py").write_text("def keep():\n    pass\n")
+    # A ``.git`` marker gets past the stat-only pre-check to the faked probes.
+    (tmp_path / ".git").mkdir()
 
     real_run = subprocess.run
 
     def fake_run(cmd, *args, **kwargs):
-        # Answer each probe specifically: a blanket "true" for every rev-parse
-        # would make ``_is_git_worktree_root`` report the directory as the
-        # work-tree root, and ``_is_git_ignored`` would return False through
-        # that special case instead of reaching the 128 this test is about.
+        # Answer with a non-empty prefix: an empty one would make
+        # ``_is_git_ignored`` treat the directory as the work-tree root and
+        # return False through that special case instead of reaching the 128
+        # this test is about.
         if "--is-inside-work-tree" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, "true\n", "")
-        if "--show-prefix" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, "proj/\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "true\nproj/\n", "")
         if "check-ignore" in cmd:
             return subprocess.CompletedProcess(cmd, 128, "", "fatal: bad")
         if "ls-files" in cmd:
@@ -247,6 +247,58 @@ def test_iter_source_files_probe_error_falls_back_to_rglob(tmp_path, monkeypatch
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     listed = {p.name for p in core._iter_source_files(d)}
+    assert listed == {"keep.py"}, listed
+
+
+# --- #3486: discovery runs on every cache check, so its git probes must stay cheap ---
+def _count_git_calls(monkeypatch) -> list[list[str]]:
+    calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def counting_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "git":
+            calls.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", counting_run)
+    return calls
+
+
+def test_iter_source_files_non_git_directory_spawns_no_git(tmp_path, monkeypatch):
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    monkeypatch.delenv("GIT_WORK_TREE", raising=False)
+    d = tmp_path / "proj"
+    d.mkdir()
+    (d / "keep.py").write_text("def keep():\n    pass\n")
+    calls = _count_git_calls(monkeypatch)
+    assert core._iter_source_files(d) == [d / "keep.py"]
+    assert calls == []
+
+
+def test_iter_source_files_probes_work_tree_once(tmp_path, monkeypatch):
+    root = _repo(tmp_path / "repo")
+    pkg = root / "pkg"
+    pkg.mkdir()
+    (pkg / "keep.py").write_text("def keep():\n    pass\n")
+    calls = _count_git_calls(monkeypatch)
+    assert core._iter_source_files(pkg) == [pkg / "keep.py"]
+    assert sum("rev-parse" in c for c in calls) == 1, calls
+
+
+def test_iter_source_files_follows_symlink_into_work_tree(tmp_path):
+    # git sees the resolved cwd, so the ``.git`` pre-check must walk the
+    # physical path: the symlink's own parents hold no ``.git``.
+    root = _repo(tmp_path / "repo")
+    pkg = root / "pkg"
+    pkg.mkdir()
+    (root / ".gitignore").write_text("pkg/ignored.py\n")
+    (pkg / "keep.py").write_text("def keep():\n    pass\n")
+    (pkg / "ignored.py").write_text("def ignored():\n    pass\n")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    link = elsewhere / "pkg"
+    link.symlink_to(pkg, target_is_directory=True)
+    listed = {p.name for p in core._iter_source_files(link)}
     assert listed == {"keep.py"}, listed
 
 
