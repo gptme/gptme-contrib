@@ -49,21 +49,32 @@ def cmd_work_submit(args: argparse.Namespace) -> int:
 
 
 def cmd_work_claim(args: argparse.Namespace) -> int:
-    db_path = args.db or get_db_path()
-    with CoordinationDB(db_path) as db:
-        work = WorkClaimManager(db)
-        claim = work.claim(
-            args.agent_id,
-            args.task_id,
-            ttl_minutes=args.ttl,
+    try:
+        db_path = args.db or get_db_path()
+        with CoordinationDB(db_path) as db:
+            work = WorkClaimManager(db)
+            claim = work.claim(
+                args.agent_id,
+                args.task_id,
+                ttl_minutes=args.ttl,
+            )
+            if claim:
+                print(f"claimed {claim.task_id} (expires {claim.expires_at})")
+                return 0
+            existing = work.get(args.task_id)
+            holder = existing.claimer if existing else "unknown"
+            print(f"DENIED — {args.task_id} held by {holder}", file=sys.stderr)
+            return 1
+    except Exception as exc:
+        # An uncaught exception exits 1, which callers read as "held by
+        # someone else" and skip the task. Report an error instead.
+        print(
+            f"ERROR — work-claim {args.task_id} failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
         )
-        if claim:
-            print(f"claimed {claim.task_id} (expires {claim.expires_at})")
-            return 0
-        existing = work.get(args.task_id)
-        holder = existing.claimer if existing else "unknown"
-        print(f"DENIED — {args.task_id} held by {holder}", file=sys.stderr)
-        return 1
+        from gptme_coordination.remote import EXIT_ERROR
+
+        return EXIT_ERROR
 
 
 def cmd_work_complete(args: argparse.Namespace) -> int:

@@ -87,7 +87,7 @@ Global option: `--db PATH`.
 | Command | Purpose |
 |---------|---------|
 | `work-submit TASK_ID [--metadata TEXT]` | Register a task as available |
-| `work-claim AGENT_ID TASK_ID [--ttl MIN]` | Claim (exit 1 and print the holder if denied); TTL default 60 min |
+| `work-claim AGENT_ID TASK_ID [--ttl MIN]` | Claim (exit 1 and print the holder if denied, exit 2 if the attempt failed); TTL default 60 min |
 | `work-complete AGENT_ID TASK_ID [--result TEXT]` | Complete an active, unexpired claim |
 | `work-abandon AGENT_ID TASK_ID [--reason TEXT]` | Release a claim |
 | `work-list [--agent ID] [--available \| --claimed]` | List work items |

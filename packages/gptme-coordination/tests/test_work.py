@@ -3,7 +3,9 @@
 from pathlib import Path
 
 import pytest
+from gptme_coordination.cli import main
 from gptme_coordination.db import CoordinationDB
+from gptme_coordination.remote import EXIT_ERROR
 from gptme_coordination.work import WorkClaimManager
 
 
@@ -521,3 +523,19 @@ def test_cli_work_list_agent_filter_with_available(tmp_path, capsys) -> None:
     out = capsys.readouterr().out
     assert "task-a" in out, out
     assert "task-b" not in out, out
+
+
+@pytest.mark.parametrize("failure", ["corrupt-db", "huge-ttl"])
+def test_cli_work_claim_error_is_not_denied(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], failure: str
+) -> None:
+    """A failed claim attempt must not exit 1, which callers read as DENIED."""
+    db_path = tmp_path / "coord.db"
+    argv = ["--db", str(db_path), "work-claim", "alice", "task"]
+    if failure == "corrupt-db":
+        db_path.write_text("not a database\n" * 100)
+    else:
+        argv += ["--ttl", "99999999999"]
+
+    assert main(argv) == EXIT_ERROR
+    assert capsys.readouterr().err.startswith("ERROR — work-claim task failed: ")
