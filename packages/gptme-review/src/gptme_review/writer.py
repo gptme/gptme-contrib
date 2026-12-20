@@ -94,6 +94,7 @@ from gptme_review.core import (
 )
 from gptme_review.demotions import demoted_thread_identities
 from gptme_review.disposition_race import dispositions_only_change
+from gptme_review.disposition_stamps import collect_dispositions
 from gptme_review.file_level_threads import post_file_level_comments
 from gptme_review.finding_anchors import (
     published_finding_comment_ids as _anchor_finding_comments,
@@ -1367,18 +1368,7 @@ def all_dispositions(comments: Sequence[Mapping[str, object]]) -> dict[str, dict
     duplicate fingerprint; ``by_root`` also retains the latest stamp for each
     thread so a historical collision cannot overwrite the own thread's proof.
     """
-    out: dict[str, dict] = {}
-    for comment, stamp in iter_disposition_stamps(comments):
-        # REST reply metadata binds the stamp to its thread, not its payload.
-        fp = str(stamp["fp"])
-        roots = dict(out.get(fp, {}).get("by_root", {}))
-        root = comment.get("in_reply_to_id")
-        bound_stamp = {**stamp, "root_comment_id": root}
-        bound_stamp.pop("by_root", None)
-        if isinstance(root, int) and not isinstance(root, bool):
-            roots[str(root)] = bound_stamp
-        out[fp] = {**bound_stamp, "by_root": roots}
-    return out
+    return collect_dispositions(iter_disposition_stamps(comments))
 
 
 #: Phrases that mark a reply as *rejecting* a finding rather than accepting it.
