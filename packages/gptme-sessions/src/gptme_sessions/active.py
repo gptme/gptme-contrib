@@ -722,7 +722,11 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
                 if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg):
                     if i + 1 < len(proc.argv):
                         try:
-                            commands.append(shlex.split(proc.argv[i + 1]))
+                            lexer = shlex.shlex(
+                                proc.argv[i + 1], posix=True, punctuation_chars=True
+                            )
+                            lexer.whitespace_split = True
+                            commands.append(list(lexer))
                         except ValueError:
                             pass
                     break

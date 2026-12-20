@@ -582,12 +582,13 @@ def test_cli_env_waiting_counts_queued_ancestor(
 
 
 @pytest.mark.parametrize("shell,option", [("bash", "-lc"), ("sh", "-ec")])
+@pytest.mark.parametrize("suffix", [" ; wait", "; wait", "&& wait", "| cat"])
 def test_cli_env_waiting_excludes_combined_shell_option_wrapper(
-    monkeypatch: pytest.MonkeyPatch, shell: str, option: str
+    monkeypatch: pytest.MonkeyPatch, shell: str, option: str, suffix: str
 ) -> None:
     scanner = os.getpid()
     procs = [
-        _p(72, 1, shell, option, "gptme-sessions active --json ; wait"),
+        _p(72, 1, shell, option, "gptme-sessions active --json" + suffix),
         _p(scanner, 72, "gptme-sessions", "active", "--json"),
     ]
     monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
