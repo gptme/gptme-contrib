@@ -1,6 +1,6 @@
 [project]
 name = "aw-watcher-agent"
-version = "0.2.1"
+version = "0.2.2"
 description = "ActivityWatch watcher for AI coding assistants (gptme, Claude Code, Codex)"
 readme = "README.md"
 license = "MIT"
