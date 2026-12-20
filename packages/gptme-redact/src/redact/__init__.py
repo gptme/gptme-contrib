@@ -201,14 +201,18 @@ def _shell_word_matches(regex: re.Pattern[str], text: str) -> Iterator[re.Match[
 
 
 _PLURAL_SECRET_NAME_RE = re.compile(_PLURAL_SECRET_NAME, re.IGNORECASE)
+# Accepts the same whitespace as the catch-all's ``sep``: a quoted key may put
+# its ':' on the next line.
 _PLURAL_SECRET_PREFIX_RE = re.compile(
-    _PLURAL_SECRET_NAME + r"['\"]?[ \t]*[:=][ \t]*", re.IGNORECASE
+    _PLURAL_SECRET_NAME + r"(?:['\"][ \t\r\n]*:[ \t\r\n]*|['\"]?[ \t]*[:=][ \t]*)",
+    re.IGNORECASE,
 )
 # A character that can join one assignment to the next, right before a secret
 # name (maybe quoted) and its separator. A bare name, as in ``dict[str,Token]``,
 # starts no assignment.
 _ASSIGNMENT_JOINER_RE = re.compile(
-    rf"[:,;&|)}}\]>](?=['\"]?{_SECRET_NAME}['\"]?[ \t]*(?::=|[:=](?!>)))",
+    rf"[:,;&|)}}\]>](?=['\"]?{_SECRET_NAME}"
+    r"(?:['\"][ \t\r\n]*:|['\"]?[ \t]*(?::=|[:=](?!>))))",
     re.IGNORECASE,
 )
 
