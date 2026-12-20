@@ -101,7 +101,8 @@ _PASS_PREFIX = (
 # A secret-bearing assignment name:
 # - singular secret keyword, optionally as the last segment of a SNAKE_CASE name
 # - prefixed plural ``*_SECRETS`` / ``*_PASSWORDS`` / ``*_PASSWDS`` / ``*_CREDENTIALS``
-#   (bare ``secrets``/``credentials`` are excluded to avoid config/code false positives)
+#   (bare ``secrets``/``credentials`` are excluded to avoid config/code false positives;
+#   bare ``passwords``/``passwds`` have no such common use and are included)
 # - credential-prefixed plural ``*_KEYS`` / ``*_TOKENS`` (e.g. ``OPENAI_API_KEYS``,
 #   ``GITHUB_TOKENS``; excludes ``max_tokens``, ``primary_keys``, ``cache_keys``)
 # - service/auth-prefixed ``*_PASS`` (e.g. ``DB_PASS``, ``MYSQL_ROOT_PASS``;
@@ -112,7 +113,7 @@ _SECRET_NAME_BODY = (
     r"|SECRETS|PASSWORDS|PASSWDS|CREDENTIALS"
     rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
     rf"|{_PASS_PREFIX}_PASS)"
-    r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL"
+    r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PASSWORDS|PASSWDS"
     rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
     rf"|{_PASS_PREFIX}_PASS))"
 )
@@ -121,6 +122,7 @@ _SECRET_NAME = rf"\b{_SECRET_NAME_BODY}\b"
 # A plural name usually holds a list, which the scalar patterns cannot cover.
 _PLURAL_SECRET_NAME = (
     r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_(?:SECRETS|PASSWORDS|PASSWDS|CREDENTIALS)"
+    r"|PASSWORDS|PASSWDS"
     rf"|(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS))\b"
 )
 _QUOTED_ITEM = r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:\\[^\r\n]|[^'\\\r\n])*')"
