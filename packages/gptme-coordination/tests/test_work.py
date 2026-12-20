@@ -1,6 +1,7 @@
 """Tests for CAS-based work (task) claiming."""
 
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -611,6 +612,24 @@ def test_cli_work_claim_unwritable_stdout_is_success(
     )
 
     assert (proc.returncode, proc.stderr) == (0, b"")
+    if task == "tâche":
+        assert proc.stdout.startswith(b"claimed t\\xe2che (expires ")
     with CoordinationDB(db) as cdb:
         held = WorkClaimManager(cdb).get(task)
     assert held is not None and held.claimer == "alice"
+
+
+def test_cli_work_claim_broken_stdout_keeps_the_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """main() is callable in-process: it must not repoint the caller's fd."""
+    db = str(tmp_path / "coord.db")
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        with open(write_fd, "w", closefd=False) as stdout:
+            monkeypatch.setattr(sys, "stdout", stdout)
+            assert main(["--db", db, "work-claim", "alice", "task"]) == 0
+        assert stat.S_ISFIFO(os.fstat(write_fd).st_mode)
+    finally:
+        os.close(write_fd)
