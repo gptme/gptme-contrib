@@ -620,3 +620,22 @@ def test_plan_disclosures_report_the_budget_actually_used():
     assert "≤2KB" in shard.sharding_note(shard.sharding_record(plan))
     default = shard.plan_shards(_readme_pr())
     assert shard.sharding_record(default)["budget_bytes"] == shard.SHARD_BUDGET_BYTES
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ['"abc\\"', '"a\\xzz"', '"a\\x"', '"a\\000b"'],
+    ids=["trailing-backslash", "bad-hex", "short-hex", "nul-octal"],
+)
+def test_unquote_path_keeps_raw_path_for_undecodable_escapes(raw: str) -> None:
+    # A forged "++ " / "-- " line inside a hunk reaches _unquote_path from PR
+    # content; it must not raise ValueError or yield a NUL-bearing path.
+    result = shard._unquote_path(raw)
+    assert result == raw
+    assert "\0" not in result
+
+
+def test_unquote_path_still_decodes_git_quoting() -> None:
+    assert shard._unquote_path('"a\\tb\\"c\\\\d"') == 'a\tb"c\\d'
+    assert shard._unquote_path('"caf\\303\\251"') == "café"
+    assert shard._unquote_path("plain/path") == "plain/path"
