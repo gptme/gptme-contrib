@@ -13,6 +13,7 @@ call, tool-bridge and server plumbing stay unchanged:
   ``response.create``, both after the delegate's ``response.completed``. An
   output sent earlier is silently ignored; one sent 12 s later is accepted.
   Parallel calls of one run are all answered before it is continued once.
+  Every run must be continued: while one is open, nothing else is delegated.
 - The server owns barge-in, so ``response.cancel`` is dropped.
 - There are no speech-started, reply-done or transcript-done events. Output
   audio frames stream at real time for the whole session, silence included, so
@@ -264,6 +265,16 @@ class GPTLiveClient(OpenAIRealtimeClient):
         its answer; the reply already speaking is not interrupted.
         """
         return False
+
+    @staticmethod
+    def _should_auto_respond_after_function_output(name: str, result: Any) -> bool:
+        """Always: the voice model delegates nothing more while a run is open.
+
+        The base class skips this for a subagent dispatch and for a hangup. Here
+        that disables every later tool, and a hangup the caller talked over
+        could never be repeated.
+        """
+        return True
 
     async def _wait_delegate_idle(self) -> None:
         while not self._delegate_idle.is_set():

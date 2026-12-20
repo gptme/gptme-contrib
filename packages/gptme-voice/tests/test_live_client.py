@@ -414,6 +414,31 @@ def test_parallel_calls_are_all_answered_before_one_continuation(last_result) ->
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize(
+    ("name", "status"), [("subagent", "dispatched"), ("hangup", "hanging_up")]
+)
+def test_every_run_is_continued(name: str, status: str) -> None:
+    """An uncontinued run blocks every later delegation, a repeated hangup included."""
+
+    async def _run() -> None:
+        with pytest.MonkeyPatch.context() as mp:
+            client, ws = await _connected(mp)
+
+            async def _on_call(_name: str, _args: dict) -> dict:
+                return {"status": status}
+
+            client.on_function_call = _on_call
+            ws.push({"type": "session.started", "session": {}})
+            ws.push(_delegate("response.created"))
+            ws.push(_call("call_1", name))
+            ws.push(_delegate("response.completed"))
+            await _settle()
+            assert ws.types()[1:] == ["response.item.create", "response.create"]
+            await client.disconnect()
+
+    asyncio.run(_run())
+
+
 def test_rejected_continuation_does_not_block_later_tools() -> None:
     async def _run() -> None:
         with pytest.MonkeyPatch.context() as mp:

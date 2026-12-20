@@ -1445,8 +1445,9 @@ class GptmeToolBridge:
                 "status": "dispatched",
                 "task_id": task_id,
                 "message": (
-                    "Async lookup dispatched. Wait for the subagent result "
-                    "before giving the substantive answer."
+                    "Async lookup dispatched. Its result will be delivered to "
+                    "the call automatically: do not poll subagent_status for "
+                    "it, and do not give the substantive answer before it."
                 ),
             }
 
