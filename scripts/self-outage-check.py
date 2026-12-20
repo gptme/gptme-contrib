@@ -448,7 +448,7 @@ def _parse_ts(raw: str) -> datetime | None:
 
 
 def load_records(records_file: Path, window_hours: float, now: datetime) -> list[dict]:
-    """Load session records within the trailing window."""
+    """Load primary attempts only. Backup success cannot close a login incident."""
     if not records_file.exists():
         return []
     cutoff = now - timedelta(hours=window_hours)
@@ -463,7 +463,7 @@ def load_records(records_file: Path, window_hours: float, now: datetime) -> list
             except (ValueError, RecursionError):
                 # ValueError also covers integers beyond Python's digit limit.
                 continue
-            if not isinstance(rec, dict):
+            if not isinstance(rec, dict) or rec.get("trigger") == "auth_failover":
                 continue
             ts = _parse_ts(rec.get("timestamp", ""))
             if ts is None or ts < cutoff or ts > now:
@@ -473,7 +473,7 @@ def load_records(records_file: Path, window_hours: float, now: datetime) -> list
 
 
 def last_productive_ts(records_file: Path, now: datetime) -> datetime | None:
-    """Timestamp of the most recent productive session, scanning all records."""
+    """Timestamp of the most recent productive session, scanning primary attempts."""
     if not records_file.exists():
         return None
     latest = None
@@ -487,7 +487,7 @@ def last_productive_ts(records_file: Path, now: datetime) -> datetime | None:
             except (ValueError, RecursionError):
                 # ValueError also covers integers beyond Python's digit limit.
                 continue
-            if not isinstance(rec, dict):
+            if not isinstance(rec, dict) or rec.get("trigger") == "auth_failover":
                 continue
             if rec.get("outcome") != "productive":
                 continue
