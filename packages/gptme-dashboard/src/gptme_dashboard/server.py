@@ -249,8 +249,6 @@ def _scan_gptme_logs_basic(ws: Path, days: int = 30) -> list[dict[str, Any]]:
                 "duration_seconds": 0,
             }
         )
-        if len(sessions) >= 100:
-            break
 
     return sessions
 
