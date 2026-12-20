@@ -785,3 +785,188 @@ def test_value_field_is_known_to_lint(tmp_path: Path) -> None:
         {"state": "todo", "value": {"kind": "revenue", "note": "renewal"}}
     )
     assert findings == []
+
+
+def test_ungated_interval_throttles_only_report_only_probes(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    legacy, event = tmp_path / "legacy", tmp_path / "event"
+    _write(tasks, "legacy", probe=f"echo x >> {legacy}; exit 1")
+    _write(
+        tasks,
+        "event",
+        gate={"kind": "event", "deadline": FUTURE},
+        probe=f"echo x >> {event}; exit 1",
+    )
+    hourly = timedelta(hours=1)
+    first = {r.task: r for r in sweep(tasks, now=NOW, ungated_interval=hourly)}
+    assert first["legacy"].next_eligible == (NOW + hourly).isoformat()
+    assert first["event"].next_eligible == (NOW + timedelta(minutes=15)).isoformat()
+    later = {
+        r.task: r for r in sweep(tasks, now=NOW + timedelta(minutes=16), ungated_interval=hourly)
+    }
+    assert later["legacy"].result == "skipped"
+    assert later["event"].result == "waiting"
+    assert legacy.read_text().count("x") == 1
+    assert event.read_text().count("x") == 2
+
+
+def test_sweep_cli_passes_ungated_interval(tmp_path: Path, monkeypatch) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: tmp_path)
+    result = CliRunner().invoke(cli, ["gate", "sweep", "--ungated-interval", "2h", "--json"])
+    assert result.exit_code == 0, result.output
+    [receipt] = json.loads(result.output)
+    checked = datetime.fromisoformat(receipt["last_checked"])
+    # Both stamps are truncated to whole seconds, so a second boundary between
+    # them can shave one second off the difference.
+    assert datetime.fromisoformat(receipt["next_eligible"]) - checked in (
+        timedelta(hours=2),
+        timedelta(hours=2) - timedelta(seconds=1),
+    )
+
+
+def test_gate_added_after_ungated_probe_is_not_held_by_long_interval(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    path = _write(tasks, "t", probe=f"echo x >> {marker}; exit 1")
+    sweep(tasks, now=NOW, ungated_interval=timedelta(days=1))
+    post = frontmatter.load(path)
+    post.metadata["gate"] = {"kind": "event", "deadline": FUTURE}
+    path.write_text(frontmatter.dumps(post))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=16), ungated_interval=timedelta(days=1))
+    assert r.result == "waiting", r
+    assert marker.read_text().count("x") == 2
+
+
+def test_gated_receipt_keeps_its_longer_next_eligible_across_callers(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    _write(
+        tasks,
+        "t",
+        gate={"kind": "event", "deadline": FUTURE},
+        probe=f"echo x >> {marker}; exit 1",
+    )
+    sweep(tasks, now=NOW, event_interval=timedelta(hours=1))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=20))  # default 15m caller
+    assert r.result == "skipped", r
+    assert marker.read_text().count("x") == 1
+
+
+def test_sweep_cli_rejects_empty_ungated_interval(tmp_path: Path, monkeypatch) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: tmp_path)
+    result = CliRunner().invoke(cli, ["gate", "sweep", "--ungated-interval", "", "--json"])
+    assert result.exit_code != 0
+    assert "invalid duration" in result.output
+
+
+def test_sweep_cli_rejects_overflowing_ungated_interval(tmp_path: Path, monkeypatch) -> None:
+    """``9999999d`` is a valid timedelta but ``now + interval`` overflows datetime."""
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: tmp_path)
+    result = CliRunner().invoke(cli, ["gate", "sweep", "--ungated-interval", "9999999d", "--json"])
+    assert result.exit_code != 0
+    assert "too large" in result.output
+    assert not isinstance(result.exception, OverflowError)
+
+
+def test_sweep_rejects_overflowing_intervals_at_the_library_boundary(tmp_path: Path) -> None:
+    """The CLI bound is not enough: ``sweep()`` callers pass timedeltas directly."""
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    huge = timedelta(days=9999999)  # valid timedelta; now + interval overflows
+    with pytest.raises(ValueError, match="ungated_interval"):
+        sweep(tasks, now=NOW, ungated_interval=huge)
+    with pytest.raises(ValueError, match="event_interval"):
+        sweep(tasks, now=NOW, event_interval=huge)
+    with pytest.raises(ValueError, match="event_interval"):
+        sweep(tasks, now=NOW, event_interval=timedelta(seconds=-1))
+    # Zero keeps its old meaning of "no throttle".
+    [r] = sweep(tasks, now=NOW, event_interval=timedelta(0))
+    assert r.result == "waiting", r
+
+
+def test_ungated_receipt_carries_a_structured_flag(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    sweep(tasks, now=NOW)
+    [receipt] = load_receipts(receipts_path(tasks)).values()
+    assert receipt["ungated"] is True
+
+
+def test_legacy_ungated_receipt_without_flag_still_caps_gated_probe(tmp_path: Path) -> None:
+    """Receipts written before the flag exist only with the note in ``detail``."""
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    path = _write(tasks, "t", probe=f"echo x >> {marker}; exit 1")
+    store = receipts_path(tasks)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text(
+        json.dumps(
+            {
+                "t": {
+                    "last_checked": NOW.isoformat(),
+                    "result": "resolved",
+                    "source": "probe",
+                    "detail": "probe exited 0 (no gate: report only)",
+                    "next_eligible": (NOW + timedelta(days=1)).isoformat(),
+                    "action": None,
+                    "applied": False,
+                }
+            }
+        )
+    )
+    post = frontmatter.load(path)
+    post.metadata["gate"] = {"kind": "event", "deadline": FUTURE}
+    path.write_text(frontmatter.dumps(post))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=16), ungated_interval=timedelta(days=1))
+    assert r.result == "waiting", r
+    assert marker.read_text().count("x") == 1
+
+
+def test_ungated_receipt_without_last_checked_keeps_stored_schedule(tmp_path: Path) -> None:
+    """No timestamp means no cap; a hand-edited receipt's schedule stands."""
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    path = _write(tasks, "t", probe=f"echo x >> {marker}; exit 1")
+    store = receipts_path(tasks)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text(
+        json.dumps(
+            {
+                "t": {
+                    "result": "resolved",
+                    "source": "probe",
+                    "detail": "probe exited 0 (no gate: report only)",
+                    "ungated": True,
+                    "next_eligible": (NOW + timedelta(days=1)).isoformat(),
+                }
+            }
+        )
+    )
+    post = frontmatter.load(path)
+    post.metadata["gate"] = {"kind": "event", "deadline": FUTURE}
+    path.write_text(frontmatter.dumps(post))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=16))
+    assert r.result == "skipped", r
+    assert not marker.exists()
+
+
+def test_force_ignores_the_ungated_interval_too(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    _write(tasks, "legacy", probe=f"echo x >> {marker}; exit 1")
+    sweep(tasks, now=NOW, ungated_interval=timedelta(hours=1))
+    later = NOW + timedelta(minutes=1)
+    [r] = sweep(tasks, now=later, ungated_interval=timedelta(hours=1), force=True)
+    assert r.result == "waiting", r
+    assert marker.read_text().count("x") == 2
+    # The forced probe recomputed the throttle from the new ``now``.
+    assert r.next_eligible == (later + timedelta(hours=1)).isoformat()

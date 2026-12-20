@@ -12,6 +12,15 @@ single command on a timer instead of growing its own evaluator:
   ``--event-interval`` per task (the receipt's ``next_eligible``);
 * ``decision`` gates: never resolved by a probe; only the deadline acts.
 
+A waiting task with no ``gate:`` is evaluated (its ``probe:`` or
+``waiting_for``) for the receipt only and never released. Its probe runs at
+most once per ``--ungated-interval`` (defaults to ``--event-interval``); an
+agent whose own releaser owns legacy waits can lengthen it so report-only
+probes do not spend API quota at the event-gate rate.
+
+``--force`` ignores both intervals for that run, including the report-only
+probe's.
+
 A gate whose deadline passed unresolved runs its ``on_timeout``:
 
 * ``default``: only for ``reversible: true`` gates. The task is released to
@@ -60,6 +69,11 @@ from gptodo.utils import get_task_stores, parse_wait
 
 RECEIPTS_ENV = "GPTODO_GATE_RECEIPTS"
 DEFAULT_EVENT_INTERVAL = timedelta(minutes=15)
+# Upper bound for any sweep interval: ``now + interval`` must stay inside
+# datetime's range (year 9999). The CLI enforces this bound while parsing its
+# options, but ``sweep()`` is public and its callers pass timedeltas directly,
+# so the bound is also validated at the point of use.
+MAX_INTERVAL = timedelta(days=100 * 365)
 GRAPHQL_BATCH = 50
 
 # (owner, repo, number, kind) — kind is the gate kind value ("pr" or "issue").
@@ -89,6 +103,10 @@ class Receipt:
     next_eligible: str | None = None
     action: str | None = None  # release | default | escalate | drop
     applied: bool = False
+    # Written by the report-only probe of a task without a ``gate:``. The
+    # throttle reads this instead of parsing ``detail`` (kept in the JSON so a
+    # later sweep can tell an ungated receipt from a gated one).
+    ungated: bool = False
 
 
 def _iso(dt: datetime) -> str:
@@ -301,6 +319,9 @@ def _github_key(gate: Gate) -> GithubKey | None:
     return None
 
 
+_UNGATED_NOTE = " (no gate: report only)"
+
+
 def _evaluate(
     name: str,
     path: Path,
@@ -312,6 +333,7 @@ def _evaluate(
     prior: dict[str, Any] | None,
     event_interval: timedelta,
     force: bool,
+    ungated_interval: timedelta | None = None,
 ) -> tuple[Receipt, Gate | None]:
     stamp = _iso(now)
 
@@ -339,12 +361,28 @@ def _evaluate(
     if floor is not None and now < floor:
         return receipt("waiting", "wait", f"wait floor {_iso(floor)} not reached", floor), gate
 
-    def throttled(source: str) -> Receipt | None:
+    def throttled(source: str, cap: timedelta | None = None) -> Receipt | None:
         # A floor receipt records authored deferral, not an executed probe.
         # The current metadata above is authoritative after wait edits/removal.
         if prior and prior.get("source") == "wait":
             return None
         eligible = _parse_iso((prior or {}).get("next_eligible"))
+        # A gated probe never waits longer than *cap* since the last check when
+        # the prior receipt came from a gateless probe (a longer --ungated-interval;
+        # the gate was added afterwards), otherwise its timeout would slip. A
+        # prior gated receipt keeps its own stored next_eligible.
+        last = _parse_iso((prior or {}).get("last_checked"))
+        # The structured flag is authoritative; ``source``/``detail`` are read
+        # only for receipts written before it existed, so a hand-edited or
+        # unrelated receipt can never be mistaken for an ungated one.
+        if "ungated" in (prior or {}):
+            prior_ungated = bool((prior or {})["ungated"])
+        else:
+            prior_ungated = (prior or {}).get("source") == "no gate" or str(
+                (prior or {}).get("detail", "")
+            ).endswith(_UNGATED_NOTE)
+        if cap is not None and prior_ungated and eligible is not None and last is not None:
+            eligible = min(eligible, last + cap)
         if not force and eligible is not None and now < eligible:
             return receipt(
                 "skipped", source, f"probe not eligible until {_iso(eligible)}", eligible
@@ -365,8 +403,11 @@ def _evaluate(
     if gate is None:
         if skip := throttled("no gate"):
             return skip, None
-        result = run_watch("no gate", event_interval)
-        result.detail += " (no gate: report only)"
+        result = run_watch(
+            "no gate", event_interval if ungated_interval is None else ungated_interval
+        )
+        result.ungated = True
+        result.detail += _UNGATED_NOTE
         return result, None
 
     kind = gate.kind
@@ -389,9 +430,11 @@ def _evaluate(
             "deadline reached" if ok else "deadline not reached",
         )
     elif kind is GateKind.TASK:
-        result = throttled("gate:task") or run_watch("gate:task", event_interval)
+        result = throttled("gate:task", event_interval) or run_watch("gate:task", event_interval)
     elif kind is GateKind.EVENT:
-        result = throttled("gate:event probe") or run_watch("gate:event", event_interval)
+        result = throttled("gate:event probe", event_interval) or run_watch(
+            "gate:event", event_interval
+        )
     else:  # decision: only a human answer (an edit to the task) resolves it
         result = receipt("waiting", "gate:decision", f"awaiting {gate.actor}: {gate.question}")
 
@@ -456,11 +499,18 @@ def sweep(
     now: datetime | None = None,
     event_interval: timedelta = DEFAULT_EVENT_INTERVAL,
     force: bool = False,
+    ungated_interval: timedelta | None = None,
     github_fetcher: GithubFetcher | None = None,
     write_receipts: bool = True,
     timeout_actions: frozenset[str] | None = None,
 ) -> list[Receipt]:
     """Evaluate every waiting task in *tasks_dir*; act on them when *apply*.
+
+    *ungated_interval* throttles the report-only probe of tasks without a
+    ``gate:`` (``None``: same as *event_interval*). ``timedelta(0)`` keeps its
+    old meaning of "no throttle". A negative interval, or one larger than
+    :data:`MAX_INTERVAL`, is rejected here (``ValueError``) rather than
+    overflowing ``now + interval`` later.
 
     *timeout_actions* limits which ``on_timeout`` actions (``default``,
     ``escalate``, ``drop``) this sweep may plan; ``None`` allows all. A held
@@ -468,6 +518,12 @@ def sweep(
     policy, so an agent can adopt the sweep before it trusts every action.
     """
     now = now or datetime.now(timezone.utc)
+    for label, interval in (
+        ("event_interval", event_interval),
+        ("ungated_interval", ungated_interval),
+    ):
+        if interval is not None and not (timedelta(0) <= interval <= MAX_INTERVAL):
+            raise ValueError(f"{label} must be between zero and 100 years, got {interval!r}")
     store = receipts_path(tasks_dir)
     priors = load_receipts(store)
 
@@ -505,6 +561,7 @@ def sweep(
             prior=priors.get(name),
             event_interval=event_interval,
             force=force,
+            ungated_interval=ungated_interval,
         )
         if gate is not None:
             if result.result == "resolved":
