@@ -98,7 +98,7 @@ from twitter.llm import (
     process_tweet,
     verify_draft,
 )
-from twitter.reply_coverage import find_replies_covering_message
+from twitter.reply_coverage import find_replies_covering_message, message_key
 from twitter.twitter import (
     POST_DEDUP_TTL,
     DailyReadLimitReached,
@@ -198,9 +198,13 @@ def is_tweet_cached(tweet_id: str) -> bool:
 
 
 def save_to_cache(
-    tweet_id: str, eval_result, response=None, thread_context: list[dict] | None = None
+    tweet_id: str,
+    eval_result,
+    response=None,
+    thread_context: list[dict] | None = None,
+    context_backfilled: bool = False,
 ) -> None:
-    """Save tweet processing results and the context used to produce them."""
+    """Save results and context; ``context_backfilled``: fetched after the response."""
     cache_path = get_cache_path(tweet_id)
     cache_data = {
         "tweet_id": tweet_id,
@@ -208,6 +212,7 @@ def save_to_cache(
         "evaluation": asdict(eval_result) if eval_result else None,
         "response": asdict(response) if response else None,
         "thread_context": thread_context,
+        "thread_context_backfilled": context_backfilled,
     }
 
     with open(cache_path, "w") as f:
@@ -234,6 +239,14 @@ def load_cached_thread_context(tweet_id: str) -> list[dict] | None:
     with open(cache_path) as f:
         thread_context = json.load(f).get("thread_context")
     return thread_context if isinstance(thread_context, list) else None
+
+
+def cached_context_was_backfilled(tweet_id: str) -> bool:
+    """Whether the cached thread context was fetched after the response."""
+    cache_path = get_cache_path(tweet_id)
+    if not cache_path.exists():
+        return False
+    return bool(json.loads(cache_path.read_text()).get("thread_context_backfilled"))
 
 
 def _list_draft_files(directory: Path) -> List[Path]:
@@ -1840,8 +1853,9 @@ def _create_tweet_kwargs(
 
 
 SHARED_DUPLICATE_REASON = (
-    "Already posted: this account replied to/quoted the same target (or posted "
-    f"this exact text) within {POST_DEDUP_TTL // 3600}h, via another posting path"
+    "Already posted: this account replied to/quoted the same target, replied to "
+    "another part of the same message, or posted this exact text "
+    f"(within {POST_DEDUP_TTL // 3600}h), via another posting path"
 )
 
 
@@ -1854,12 +1868,22 @@ def _shared_post_gate(draft: TweetDraft):
     to the same tweet cannot both land, even when they race. Yields a
     ``mark_posted`` callback to call once the main tweet is confirmed created,
     or ``None`` when the target already has a fresh receipt.
+
+    A reply also takes a lock for the whole message it answers and re-checks
+    coverage under it, so workers answering different tweets of one split
+    message cannot both pass a check made before either has posted.
     """
-    key = _post_dedup_key(
-        draft.text, draft.in_reply_to, draft.quote_tweet_id, current_account()
-    )
-    with _post_dedup_gate(key, False) as mark_posted:
-        yield mark_posted
+    account = current_account()
+    key = _post_dedup_key(draft.text, draft.in_reply_to, draft.quote_tweet_id, account)
+    message = message_key(draft)
+    with contextlib.ExitStack() as stack:
+        if message is not None:
+            lock = _post_dedup_key(f"\0message:{message}", None, None, account)
+            stack.enter_context(_post_dedup_gate(lock, True))
+            if _find_replies_covering_message(str(draft.in_reply_to), ("posted",)):
+                yield None
+                return
+        yield stack.enter_context(_post_dedup_gate(key, False))
 
 
 def _reject_shared_duplicate(path: Path, draft: TweetDraft) -> None:
@@ -2512,6 +2536,7 @@ def process_timeline_tweets(
                                 eval_result,
                                 response,
                                 cached_thread_context,
+                                context_backfilled=True,
                             )
                         else:
                             console.print(
@@ -2524,6 +2549,8 @@ def process_timeline_tweets(
                 if cached_thread_context:
                     tweet_data["thread_context"] = cached_thread_context
                     tweet_data["context"]["thread_context"] = cached_thread_context
+                    if cached_context_was_backfilled(tweet_id_str):
+                        tweet_data["thread_context_backfilled"] = True
             else:
                 # Process tweet and cache results, including the exact context used
                 # to produce a response so later cache hits need no network read.

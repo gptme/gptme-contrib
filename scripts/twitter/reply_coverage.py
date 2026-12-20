@@ -38,6 +38,21 @@ def same_author_run(thread: list[dict], tweet_id: str) -> set[str]:
     return run
 
 
+def message_key(draft: Any) -> str | None:
+    """Name the message a reply answers, shared by every tweet of its run.
+
+    The key is the earliest tweet of the self-reply run, so concurrent workers
+    answering different halves of one message agree on it. ``None`` for drafts
+    that are not replies.
+    """
+    if draft.in_reply_to is None:
+        return None
+    original = (draft.context or {}).get("original_tweet") or {}
+    thread = original.get("thread_context") or []
+    run = same_author_run(thread, str(draft.in_reply_to))
+    return min(run, key=lambda tweet_id: (len(tweet_id), tweet_id))
+
+
 def find_replies_covering_message(
     tweets_dir: Path,
     tweet_id: str,
@@ -49,7 +64,8 @@ def find_replies_covering_message(
 
     A reply covers ``tweet_id`` only if the thread context it was written from
     already showed it in the same self-reply run as the tweet it answered, so a
-    follow-up posted afterwards stays answerable. Rejected drafts answered
+    follow-up posted afterwards stays answerable. Context backfilled onto an
+    older cached reply is not what that reply saw and never counts. Rejected drafts answered
     nothing and are ignored. ``statuses`` limits which draft folders count.
     Returns ``{status: [draft paths]}``.
     """
@@ -64,6 +80,10 @@ def find_replies_covering_message(
                 if draft.in_reply_to is None or str(draft.in_reply_to) == tweet_id:
                     continue
                 original = (draft.context or {}).get("original_tweet") or {}
+                if original.get("thread_context_backfilled"):
+                    # Context fetched after the reply was written says nothing
+                    # about what the reply saw, so it cannot show coverage.
+                    continue
                 thread = original.get("thread_context") or []
                 if tweet_id in same_author_run(thread, str(draft.in_reply_to)):
                     covering.setdefault(status, []).append(draft_path)

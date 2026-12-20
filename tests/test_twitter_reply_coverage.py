@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -254,3 +255,118 @@ def test_sibling_self_replies_are_separate_messages(workflow_module: Any) -> Non
     assert same_author_run(thread, "200") == {"200"}
     assert same_author_run(thread, "300") == {"300", "400"}
     assert same_author_run(thread, "100") == {"100"}
+
+
+def test_context_backfilled_onto_a_cached_reply_does_not_cover_a_follow_up(
+    workflow_module: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A legacy cached answer to 200 predates 300, whatever context is fetched now."""
+    _set_status_dirs(workflow_module, tmp_path)
+    history = [_ANNOUNCEMENT, _FIRST, _SECOND]
+    posts: list[str] = []
+
+    class PostingClient:
+        def create_tweet(self, *args: Any, **kwargs: Any) -> Any:
+            posts.append(str(kwargs["in_reply_to_tweet_id"]))
+            return SimpleNamespace(data={"id": f"90{len(posts)}"})
+
+    # A cache entry written before thread context was persisted.
+    workflow_module.CACHE_DIR.joinpath("200.json").write_text(
+        json.dumps(
+            {
+                "tweet_id": "200",
+                "evaluation": {
+                    "reasoning": "r",
+                    "relevance": 100,
+                    "engagement_type": "reply",
+                    "priority": 100,
+                    "action": "respond",
+                },
+                "response": {
+                    "reasoning": "r",
+                    "text": "Yep, wrong baseline.",
+                    "type": "reply",
+                    "thread_needed": False,
+                    "follow_up": None,
+                },
+            }
+        )
+    )
+
+    @dataclass
+    class CachedEval:
+        action: str
+        relevance: int
+        priority: int
+
+        @classmethod
+        def from_dict(cls, data: dict[str, Any]) -> CachedEval:
+            return cls(data["action"], data["relevance"], data["priority"])
+
+    @dataclass
+    class CachedResponse:
+        text: str
+        type: str
+        thread_needed: bool
+        follow_up: str | None
+
+        @classmethod
+        def from_dict(cls, data: dict[str, Any]) -> CachedResponse:
+            return cls(
+                data["text"], data["type"], data["thread_needed"], data["follow_up"]
+            )
+
+    for name, stub in {
+        "EvaluationResponse": CachedEval,
+        "TweetResponse": CachedResponse,
+        "cached_get_me": lambda *a, **k: SimpleNamespace(
+            data=SimpleNamespace(id="999")
+        ),
+        "should_evaluate_tweet": lambda *a, **k: (True, ""),
+        "is_reply_restricted": lambda *a, **k: False,
+        "get_conversation_thread": lambda *a, **k: history,
+        "process_tweet": lambda *a, **k: (
+            CachedEval("respond", 100, 100),
+            CachedResponse("Fresh answer to 300.", "reply", False, None),
+        ),
+        "is_trusted_user": lambda username: username == "ErikBjare",
+        "_validate_draft_urls": lambda draft: [],
+        "load_twitter_client": lambda *a, **k: PostingClient(),
+        "_git_commit_posted": lambda *a: None,
+        "verify_draft": lambda draft: (
+            True,
+            SimpleNamespace(
+                criteria_results={
+                    "Natural writing style": SimpleNamespace(passed=True, notes="ok")
+                },
+                recommendation="approve",
+                improvements=[],
+            ),
+        ),
+    }.items():
+        monkeypatch.setattr(workflow_module, name, stub)
+
+    user = SimpleNamespace(
+        id="7", username="ErikBjare", public_metrics={"followers_count": 1}
+    )
+    for tweet_id in ("200", "300"):
+        workflow_module.process_timeline_tweets(
+            [
+                SimpleNamespace(
+                    id=tweet_id,
+                    author_id="7",
+                    text=f"tweet {tweet_id}",
+                    created_at=datetime.now(timezone.utc),
+                    public_metrics={},
+                    conversation_id="100",
+                )
+            ],
+            [user],
+            source="mentions",
+            client=object(),
+            times=1,
+            dry_run=False,
+            max_drafts=10,
+        )
+
+    assert posts == ["200", "300"]
