@@ -418,3 +418,61 @@ def test_a_draft_published_as_a_quote_is_not_blocked_by_a_covering_reply(
 
     assert workflow_module._check_for_duplicate_replies_internal(quote) == {}
     assert "posted" in workflow_module._check_for_duplicate_replies_internal(reply)
+
+
+@pytest.mark.parametrize("outcome", ["rejected", "expired", "posting-failed", "posted"])
+def test_approved_coverage_does_not_discard_the_other_message_half(
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    """Only a published reply can replace durable work for another tweet."""
+
+    def setup_with_covering_reply(module: Any, path: Path) -> None:
+        _helpers._set_status_dirs(module, path)
+        status = "posted" if outcome == "posted" else "approved"
+        module.TweetDraft(
+            text="Answer to both halves, not necessarily published",
+            type="reply",
+            in_reply_to="200",
+            context={"original_tweet": {"thread_context": [_FIRST, _SECOND]}},
+        ).save(module.TWEETS_DIR / status / "first.yml")
+
+    monkeypatch.setitem(globals(), "_set_status_dirs", setup_with_covering_reply)
+    test_autopost_replies_once_to_one_message_split_over_tweets(
+        workflow_module,
+        tmp_path,
+        monkeypatch,
+        ["300"],
+        [_ANNOUNCEMENT, _FIRST, _SECOND],
+        [],
+        False,
+        0 if outcome == "posted" else 1,
+    )
+    if outcome == "posted":
+        return
+
+    # Exercise the real disposition helpers, without any later timeline fetch.
+    first = workflow_module.APPROVED_DIR / "first.yml"
+    if outcome == "rejected":
+        workflow_module.move_draft(first, "rejected")
+    elif outcome == "expired":
+        parked = workflow_module.move_draft(first, "review")
+        draft = workflow_module.TweetDraft.load(parked)
+        draft.parked_at = datetime(2026, 11, 1)
+        draft.save(parked)
+        assert workflow_module.expire_review_drafts(7, now=datetime(2026, 11, 25)) == (
+            1,
+            0,
+        )
+    else:
+        workflow_module._quarantine_tweet_post_failure(
+            first,
+            workflow_module.TweetDraft.load(first),
+            RuntimeError("Permanent Twitter post rejection"),
+        )
+    assert not first.exists()
+    pending = list(workflow_module.NEW_DIR.glob("*.yml"))
+    assert len(pending) == 1
+    assert str(workflow_module.TweetDraft.load(pending[0]).in_reply_to) == "300"
