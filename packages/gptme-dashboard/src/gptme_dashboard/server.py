@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -1756,9 +1756,13 @@ def create_app(
                 for r in records:
                     ts = r.timestamp if hasattr(r, "timestamp") else r.get("timestamp", "")
                     if ts:
-                        ts_str = str(ts)[:10]  # handles both str and datetime objects
-                        if date_pat.match(ts_str):
-                            daily[ts_str] += 1
+                        # Timestamps are UTC but the grid below is in local
+                        # dates, so convert before taking the date.
+                        try:
+                            parsed = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                            daily[parsed.astimezone().strftime("%Y-%m-%d")] += 1
+                        except (ValueError, OverflowError):
+                            continue
             elif (
                 not store_dir.exists()
                 or not _store_importable
