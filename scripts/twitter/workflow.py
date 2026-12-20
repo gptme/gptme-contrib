@@ -98,7 +98,7 @@ from twitter.llm import (
     process_tweet,
     verify_draft,
 )
-from twitter.reply_coverage import find_replies_covering_message, message_key
+from twitter.reply_coverage import find_replies_covering_message
 from twitter.twitter import (
     POST_DEDUP_TTL,
     DailyReadLimitReached,
@@ -1869,16 +1869,16 @@ def _shared_post_gate(draft: TweetDraft):
     ``mark_posted`` callback to call once the main tweet is confirmed created,
     or ``None`` when the target already has a fresh receipt.
 
-    A reply also takes a lock for the whole message it answers and re-checks
-    coverage under it, so workers answering different tweets of one split
-    message cannot both pass a check made before either has posted.
+    A reply also takes one account-wide reply lock and re-checks message
+    coverage under it. Drafts carry private context, so a per-message key would
+    differ between workers answering halves of one message; replies are few and
+    this keeps them serialized.
     """
     account = current_account()
     key = _post_dedup_key(draft.text, draft.in_reply_to, draft.quote_tweet_id, account)
-    message = message_key(draft)
     with contextlib.ExitStack() as stack:
-        if message is not None:
-            lock = _post_dedup_key(f"\0message:{message}", None, None, account)
+        if draft.in_reply_to and not draft.quote_tweet_id:
+            lock = _post_dedup_key("\0reply-messages", None, None, account)
             stack.enter_context(_post_dedup_gate(lock, True))
             if _find_replies_covering_message(str(draft.in_reply_to), ("posted",)):
                 yield None
@@ -2508,6 +2508,7 @@ def process_timeline_tweets(
                     else None
                 )
                 cached_thread_context = load_cached_thread_context(tweet_id_str)
+                backfilled_now = False
                 if (
                     response
                     and cached_thread_context is None
@@ -2531,6 +2532,7 @@ def process_timeline_tweets(
                         )
                         if backfilled_thread_context:
                             cached_thread_context = backfilled_thread_context
+                            backfilled_now = True
                             save_to_cache(
                                 tweet_id_str,
                                 eval_result,
@@ -2549,7 +2551,7 @@ def process_timeline_tweets(
                 if cached_thread_context:
                     tweet_data["thread_context"] = cached_thread_context
                     tweet_data["context"]["thread_context"] = cached_thread_context
-                    if cached_context_was_backfilled(tweet_id_str):
+                    if backfilled_now or cached_context_was_backfilled(tweet_id_str):
                         tweet_data["thread_context_backfilled"] = True
             else:
                 # Process tweet and cache results, including the exact context used

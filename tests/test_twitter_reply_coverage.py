@@ -257,8 +257,12 @@ def test_sibling_self_replies_are_separate_messages(workflow_module: Any) -> Non
     assert same_author_run(thread, "100") == {"100"}
 
 
+@pytest.mark.parametrize("cache_write_fails", [False, True])
 def test_context_backfilled_onto_a_cached_reply_does_not_cover_a_follow_up(
-    workflow_module: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cache_write_fails: bool,
 ) -> None:
     """A legacy cached answer to 200 predates 300, whatever context is fetched now."""
     _set_status_dirs(workflow_module, tmp_path)
@@ -346,6 +350,16 @@ def test_context_backfilled_onto_a_cached_reply_does_not_cover_a_follow_up(
     }.items():
         monkeypatch.setattr(workflow_module, name, stub)
 
+    if cache_write_fails:
+        real_save = workflow_module.save_to_cache
+
+        def failing_save(*args: Any, **kwargs: Any) -> None:
+            if kwargs.get("context_backfilled"):
+                raise OSError("read-only cache")
+            real_save(*args, **kwargs)
+
+        monkeypatch.setattr(workflow_module, "save_to_cache", failing_save)
+
     user = SimpleNamespace(
         id="7", username="ErikBjare", public_metrics={"followers_count": 1}
     )
@@ -370,3 +384,18 @@ def test_context_backfilled_onto_a_cached_reply_does_not_cover_a_follow_up(
         )
 
     assert posts == ["200", "300"]
+
+
+def test_a_quote_published_in_place_of_a_reply_covers_nothing(
+    workflow_module: Any, tmp_path: Path
+) -> None:
+    _set_status_dirs(workflow_module, tmp_path)
+    workflow_module.TweetDraft(
+        text="Quoting something else.",
+        type="reply",
+        in_reply_to="200",
+        quote_tweet_id="900",
+        context={"original_tweet": {"thread_context": [_FIRST, _SECOND]}},
+    ).save(workflow_module.POSTED_DIR / "quote.yml")
+
+    assert workflow_module._find_replies_covering_message("300") == {}

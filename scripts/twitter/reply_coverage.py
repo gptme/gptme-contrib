@@ -38,21 +38,6 @@ def same_author_run(thread: list[dict], tweet_id: str) -> set[str]:
     return run
 
 
-def message_key(draft: Any) -> str | None:
-    """Name the message a reply answers, shared by every tweet of its run.
-
-    The key is the earliest tweet of the self-reply run, so concurrent workers
-    answering different halves of one message agree on it. ``None`` for drafts
-    that are not replies.
-    """
-    if draft.in_reply_to is None:
-        return None
-    original = (draft.context or {}).get("original_tweet") or {}
-    thread = original.get("thread_context") or []
-    run = same_author_run(thread, str(draft.in_reply_to))
-    return min(run, key=lambda tweet_id: (len(tweet_id), tweet_id))
-
-
 def find_replies_covering_message(
     tweets_dir: Path,
     tweet_id: str,
@@ -79,6 +64,8 @@ def find_replies_covering_message(
                 draft = load(draft_path)
                 if draft.in_reply_to is None or str(draft.in_reply_to) == tweet_id:
                     continue
+                if getattr(draft, "quote_tweet_id", None):
+                    continue  # Published as a quote, so it answered no message.
                 original = (draft.context or {}).get("original_tweet") or {}
                 if original.get("thread_context_backfilled"):
                     # Context fetched after the reply was written says nothing
