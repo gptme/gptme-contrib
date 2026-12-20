@@ -726,6 +726,27 @@ def test_search_receipt_has_explicit_status_for_unexpected_payloads(
     assert receipts[0]["status"] == ("unknown" if isinstance(result, dict) else "ok")
 
 
+def test_search_receipt_marks_a_rejected_request_as_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A refused path filter returns {"error": ...} with no status; the receipt must say error."""
+    import logging
+
+    from gptme_voice.realtime.tool_bridge import GptmeToolBridge
+
+    with caplog.at_level(logging.INFO, logger="gptme_voice.realtime.tool_bridge"):
+        GptmeToolBridge._log_workspace_search(
+            {"error": "Use workspace-relative exact files or directory prefixes"},
+            {"include_paths": ["README*"]},
+            0.0,
+        )
+
+    receipts = [
+        r.workspace_search for r in caplog.records if hasattr(r, "workspace_search")
+    ]
+    assert [r["status"] for r in receipts] == ["error"]
+
+
 BRIEF_WITH_TRAILING_METADATA = (
     '{\n  "opener": "Good morning Erik",\n'
     '  "conversation_goals": ["Tag the research release today"],\n'

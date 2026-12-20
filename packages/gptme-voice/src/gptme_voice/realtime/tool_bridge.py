@@ -1753,7 +1753,12 @@ class GptmeToolBridge:
         elif isinstance(result, Mapping):
             coverage = result.get("coverage")
             coverage = coverage if isinstance(coverage, Mapping) else {}
-            fields["status"] = result.get("status") or "unknown"
+            # A rejected request (e.g. a path filter the validator refuses) comes
+            # back as {"error": ...} with no status; "unknown" would read as a
+            # lookup that gave no signal rather than one that was refused.
+            fields["status"] = result.get("status") or (
+                "error" if result.get("error") else "unknown"
+            )
             fields["backend"] = result.get("backend")
             fields["mode"] = coverage.get("mode")
             fields["selected_files"] = coverage.get("selected_files")
