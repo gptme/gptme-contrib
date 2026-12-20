@@ -541,6 +541,46 @@ def test_waiting_counts_queued_parent_of_scanner() -> None:
     assert [w["pid"] for w in report.waiting] == [70, 71]
 
 
+@pytest.mark.parametrize(
+    "dispatcher",
+    [
+        ("python3", "dispatch.py", "--non-interactive", "--wait-for-slot"),
+        ("python3", "/srv/active-queue/dispatch.py", "--wait-for-slot"),
+        ("python3", "dispatch.py", "active", "--wait-for-slot"),
+        ("python3", "dispatch.py", "--waiting-pattern", "--wait-for-slot"),
+    ],
+)
+@pytest.mark.parametrize(
+    "scanner_prefix", [("gptme-sessions",), ("python3", "/usr/bin/gptme-sessions")]
+)
+@pytest.mark.parametrize("cli_args", [("active",), ("active", "--json")])
+def test_cli_env_waiting_counts_queued_ancestor(
+    monkeypatch: pytest.MonkeyPatch,
+    dispatcher: tuple[str, ...],
+    scanner_prefix: tuple[str, ...],
+    cli_args: tuple[str, ...],
+) -> None:
+    scanner = os.getpid()
+    procs = [
+        _p(70, 1, *dispatcher),
+        _p(71, 1, "python3", "peer.py", "--wait-for-slot"),
+        _p(72, 70, "sh", "-c", " ".join(("gptme-sessions", *cli_args))),
+        _p(73, 72, "timeout", "30", "uv", "run", "gptme-sessions", *cli_args),
+        _p(scanner, 73, *scanner_prefix, *cli_args),
+    ]
+    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
+    # Match the wrappers too, so counting the parent cannot hide wrapper leaks.
+    monkeypatch.setenv(
+        "GPTME_SESSIONS_WAITING_PATTERNS", os.pathsep.join(("--wait-for-slot", "active"))
+    )
+    out = CliRunner().invoke(cli, cli_args)
+    assert out.exit_code == 0, out.output
+    if "--json" in cli_args:
+        assert [w["pid"] for w in json.loads(out.output)["waiting"]] == [70, 71]
+    else:
+        assert out.output == "sessions: 0\nwaiting: 2\n"
+
+
 def test_waiting_excludes_wrapper_only_ancestors_of_scanner() -> None:
     # `sh -c`/`uv run`/`timeout` wrappers carry the scanner's own arguments in
     # their command line but are not queued dispatchers; the real queued parent

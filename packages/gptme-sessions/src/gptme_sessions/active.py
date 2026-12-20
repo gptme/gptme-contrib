@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -694,15 +695,16 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
     The scanner itself is always excluded. An ancestor is excluded only when it
     is a wrapper around the scanner invocation (``sh -c "gptme-sessions active
     ..."``, ``uv run``, ``timeout``), recognised by its command line carrying the
-    scanner's own arguments or the ``--waiting-pattern`` flag. Any other ancestor
+    scanner command and arguments as complete tokens. Any other ancestor
     is a real process that merely launched the scan, e.g. a queued dispatcher
     measuring its own queue, and still counts as waiting.
     """
     excluded = {scanner_pid}
     scanner = by_pid.get(scanner_pid)
-    own_args = ""
+    own_command: list[str] = []
     if scanner is not None and scanner.argv:
-        own_args = " ".join(scanner.argv[_harness_token_index(scanner.argv) + 1 :])
+        own_command = scanner.argv[_harness_token_index(scanner.argv) :]
+        own_command = [os.path.basename(own_command[0]), *own_command[1:]]
     seen = {scanner_pid}
     cur = scanner.ppid if scanner is not None else None
     while cur is not None and cur not in seen:
@@ -710,8 +712,22 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
         proc = by_pid.get(cur)
         if proc is None:
             break
-        cmd = " ".join(proc.argv)
-        if "--waiting-pattern" in proc.argv or (own_args and own_args in cmd):
+        commands = [proc.argv]
+        if proc.argv and os.path.basename(proc.argv[0]) in ("sh", "bash", "dash", "zsh"):
+            # Shell -c stores the entire invocation in one argv token. Preserve
+            # quoting (including waiting regexes with spaces) when unpacking it.
+            if "-c" in proc.argv:
+                command_index = proc.argv.index("-c") + 1
+                if command_index < len(proc.argv):
+                    try:
+                        commands.append(shlex.split(proc.argv[command_index]))
+                    except ValueError:
+                        pass
+        if own_command and any(
+            [os.path.basename(command[i]), *command[i + 1 : i + len(own_command)]] == own_command
+            for command in commands
+            for i in range(len(command) - len(own_command) + 1)
+        ):
             excluded.add(cur)
         cur = proc.ppid
     return excluded
