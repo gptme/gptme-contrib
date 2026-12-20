@@ -101,7 +101,8 @@ _PASS_PREFIX = (
 # A secret-bearing assignment name:
 # - singular secret keyword, optionally as the last segment of a SNAKE_CASE name
 # - prefixed plural ``*_SECRETS`` / ``*_PASSWORDS`` / ``*_PASSWDS`` / ``*_CREDENTIALS``
-#   (bare ``secrets``/``credentials`` are excluded to avoid config/code false positives)
+#   (bare ``secrets``/``credentials`` are excluded to avoid config/code false positives;
+#   bare ``passwords``/``passwds`` have no such common use and are included)
 # - credential-prefixed plural ``*_KEYS`` / ``*_TOKENS`` (e.g. ``OPENAI_API_KEYS``,
 #   ``GITHUB_TOKENS``; excludes ``max_tokens``, ``primary_keys``, ``cache_keys``)
 # - service/auth-prefixed ``*_PASS`` (e.g. ``DB_PASS``, ``MYSQL_ROOT_PASS``;
@@ -112,7 +113,7 @@ _SECRET_NAME_BODY = (
     r"|SECRETS|PASSWORDS|PASSWDS|CREDENTIALS"
     rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
     rf"|{_PASS_PREFIX}_PASS)"
-    r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL"
+    r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PASSWORDS|PASSWDS"
     rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
     rf"|{_PASS_PREFIX}_PASS))"
 )
@@ -121,6 +122,7 @@ _SECRET_NAME = rf"\b{_SECRET_NAME_BODY}\b"
 # A plural name usually holds a list, which the scalar patterns cannot cover.
 _PLURAL_SECRET_NAME = (
     r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_(?:SECRETS|PASSWORDS|PASSWDS|CREDENTIALS)"
+    r"|PASSWORDS|PASSWDS"
     rf"|(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS))\b"
 )
 _QUOTED_ITEM = r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:\\[^\r\n]|[^'\\\r\n])*')"
@@ -145,6 +147,9 @@ _YAML_ITEM = (
 _YAML_SKIP_LINE = r"[ \t]*(?:#[^\r\n]*)?\r?\n"
 
 
+_BARE_PASSWORDS_RE = re.compile(r"PASSW(?:OR)?DS\b", re.IGNORECASE)
+
+
 def _is_secret_list(m: re.Match[str]) -> bool:
     """True if a list has an item that is long enough and is not a variable name."""
     val = m.group("value")
@@ -161,6 +166,12 @@ def _is_secret_list(m: re.Match[str]) -> bool:
             rf"(?m)^[ \t]*-[ \t]+({_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_YAML_ITEM})",
             val,
         )
+        # A bare ``passwords:`` above bullets is also a Markdown heading, so its
+        # unquoted multi-word items are prose ("- Use a password manager").
+        if _BARE_PASSWORDS_RE.match(m[0]):
+            raw_items = [
+                i for i in raw_items if i[0] in "'\"" or not re.search(r"\s", i)
+            ]
     return _has_secret_item(raw_items)
 
 
