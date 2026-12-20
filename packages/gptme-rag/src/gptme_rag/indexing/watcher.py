@@ -496,16 +496,20 @@ class IndexEventHandler(FileSystemEventHandler):
         return True
 
     def _drop_replaced_source(self, path: Path) -> None:
-        """Drop chunks stored for a file that has since become an out-of-tree link.
+        """Drop chunks and pending updates for a file that has become a skipped link.
 
         Sources are stored under the file's resolved path, which was ``path``
         itself before it turned into a link. Only the leaf is looked up: a link
         higher up would name another corpus's sources, which are not ours to drop.
         """
         parent = Path(os.path.realpath(path.parent))
-        if self._roots is None or not any(parent.is_relative_to(r) for r in self._roots):
+        if self._roots is not None and not any(parent.is_relative_to(r) for r in self._roots):
             return
-        source = str(parent / path.name)
+        former_path = parent / path.name
+        pending = self._timers.pop(former_path, None)
+        if pending is not None:
+            pending.cancel()
+        source = str(former_path)
         try:
             self.indexer.delete_documents({"source": source})
             self.indexer.cache.clear()

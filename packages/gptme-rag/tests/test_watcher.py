@@ -939,3 +939,56 @@ def test_ignored_symlink_modification_drops_former_regular_source(tmp_path, outs
 
     assert indexer.deleted == [{"source": former_source}]
     assert {"source": str(target.resolve())} not in indexer.deleted
+
+
+@pytest.mark.parametrize("event_kind", ["modify", "move"])
+@pytest.mark.parametrize("explicit_roots", [False, True])
+def test_ignored_symlink_replacement_supersedes_former_source_timer(
+    tmp_path, monkeypatch, event_kind, explicit_roots
+):
+    """A regular-file timer must not follow its replacement into an ignored target."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    link = root / "latest.md"
+    link.write_text("old regular content")
+    target = root / "secret.md"
+    target.write_text("ignored target content")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    handler = IndexEventHandler(
+        indexer, pattern="**/*.md", roots=[root] if explicit_roots else None
+    )
+    handler.on_modified(FileModifiedEvent(str(link)))
+    pending = handler._timers[link]
+    (root / ".gitignore").write_text("latest.md\nsecret.md\n")
+    replacement = root / "latest.md.tmp"
+    replacement.symlink_to(target)
+    replacement.replace(link)
+
+    if event_kind == "modify":
+        handler.on_modified(FileModifiedEvent(str(link)))
+    else:
+        handler.on_moved(FileMovedEvent(str(replacement), str(link)))
+    pending.function()
+
+    assert link not in handler._timers
+    assert indexer.indexed == []
+
+
+@pytest.mark.parametrize("event_kind", ["modify", "move"])
+def test_ignored_symlink_cleanup_without_explicit_roots(tmp_path, event_kind):
+    root = _git_repo_ignoring(tmp_path, "latest.md\n")
+    target = root / "note.md"
+    target.write_text("target unchanged")
+    link = root / "latest.md"
+    link.symlink_to(target)
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md")
+
+    if event_kind == "modify":
+        handler.on_modified(FileModifiedEvent(str(link)))
+    else:
+        handler.on_moved(FileMovedEvent(str(root / "latest.md.tmp"), str(link)))
+
+    assert indexer.deleted == [{"source": str(link.absolute())}]
