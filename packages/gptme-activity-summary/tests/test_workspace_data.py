@@ -196,3 +196,18 @@ def test_fetch_tweets_non_utf8_file_does_not_abort(tmp_path: Path) -> None:
 
     tweets = fetch_tweets(date(2026, 3, 1), date(2026, 3, 1), tmp_path)
     assert [t.text for t in tweets] == ["caf\ufffd"]
+
+
+def test_fetch_tweets_impossible_yaml_timestamp_does_not_abort(tmp_path: Path) -> None:
+    """An unquoted impossible YAML timestamp (e.g. Feb 30) must not crash fetch_tweets."""
+    tweets_dir = tmp_path / "tweets" / "posted"
+    tweets_dir.mkdir(parents=True)
+    (tweets_dir / "tweet_20261220_bad.yml").write_text(
+        "text: bad timestamp\ncreated_at: 2026-02-30T10:00:00\n"
+    )
+    (tweets_dir / "tweet_20261220_good.yml").write_text(
+        "text: valid tweet\ncreated_at: '2026-12-20T10:00:00'\n"
+    )
+
+    tweets = fetch_tweets(date(2026, 12, 20), date(2026, 12, 20), tmp_path)
+    assert [t.text for t in tweets] == ["valid tweet"]
