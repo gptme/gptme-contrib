@@ -1354,3 +1354,23 @@ def test_directory_link_back_to_the_root_does_not_drop_the_targets_chunks(tmp_pa
     handler._drop_replaced_source(root / "linkdir" / "x.md")
 
     assert deleted == []
+
+
+def test_move_onto_linked_directory_does_not_drop_the_targets_chunks(tmp_path, monkeypatch):
+    """An atomic save to linkdir/x.md (private/ ignored) must keep private/x.md's chunks."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "private/\n")
+    (root / "private").mkdir()
+    (root / "private" / "x.md").write_text("indexed by another run")
+    (root / "linkdir").symlink_to(root / "private", target_is_directory=True)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted: list[dict] = []
+    indexer.delete_documents = deleted.append  # type: ignore[method-assign]
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    tmp_file = root / "linkdir" / ".x.md.tmp"
+
+    handler._process_move(FileMovedEvent(str(tmp_file), str(root / "linkdir" / "x.md")))
+
+    assert {"source": str(root / "private" / "x.md")} not in deleted

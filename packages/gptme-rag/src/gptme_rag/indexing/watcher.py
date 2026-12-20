@@ -395,7 +395,7 @@ class IndexEventHandler(FileSystemEventHandler):
                 # chunks rather than leave the old content searchable.
                 # A link's chunks live under its target, which is neither
                 # ignored nor changed: deleting dest_path would drop those.
-                if os.path.islink(dest_str):
+                if os.path.islink(dest_str) or self._under_linked_directory(Path(dest_str)):
                     # Only chunks stored under the link's own path (from when it
                     # was a regular file) are ours to drop.
                     self._drop_replaced_source(Path(dest_str))
