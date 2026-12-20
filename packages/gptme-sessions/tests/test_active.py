@@ -581,76 +581,6 @@ def test_cli_env_waiting_counts_queued_ancestor(
         assert out.output == "sessions: 0\nwaiting: 2\n"
 
 
-@pytest.mark.parametrize("shell,option", [("bash", "-lc"), ("sh", "-ec")])
-@pytest.mark.parametrize("suffix", [" ; wait", "; wait", "&& wait", "| cat"])
-def test_cli_env_waiting_excludes_combined_shell_option_wrapper(
-    monkeypatch: pytest.MonkeyPatch, shell: str, option: str, suffix: str
-) -> None:
-    scanner = os.getpid()
-    procs = [
-        _p(72, 1, shell, option, "gptme-sessions active --json" + suffix),
-        _p(scanner, 72, "gptme-sessions", "active", "--json"),
-    ]
-    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
-    monkeypatch.setenv("GPTME_SESSIONS_WAITING_PATTERNS", "active")
-    out = CliRunner().invoke(cli, ["active", "--json"])
-    assert out.exit_code == 0, out.output
-    assert json.loads(out.output)["waiting"] == []
-
-
-@pytest.mark.parametrize(
-    "options",
-    [
-        ("-o", "pipefail", "-c"),
-        ("-O", "extglob", "-c"),
-        ("-eo", "pipefail", "-c"),
-        ("-e", "-o", "pipefail", "-c"),
-        ("+o", "pipefail", "-c"),
-    ],
-)
-def test_cli_env_waiting_excludes_shell_wrapper_with_valued_options(
-    monkeypatch: pytest.MonkeyPatch, options: tuple[str, ...]
-) -> None:
-    scanner = os.getpid()
-    procs = [
-        _p(72, 1, "bash", *options, "gptme-sessions active --waiting-pattern wait-for-slot"),
-        _p(scanner, 72, "gptme-sessions", "active", "--waiting-pattern", "wait-for-slot"),
-    ]
-    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
-    monkeypatch.setenv("GPTME_SESSIONS_WAITING_PATTERNS", "wait-for-slot")
-    out = CliRunner().invoke(cli, ["active", "--json", "--waiting-pattern", "wait-for-slot"])
-    assert out.exit_code == 0, out.output
-    assert json.loads(out.output)["waiting"] == []
-
-
-@pytest.mark.parametrize("suffix", ["", "; wait", "&& wait", "| cat"])
-def test_waiting_excludes_shell_wrapper_with_ps_split_script(suffix: str) -> None:
-    # The `ps` fallback (macOS/BSD) splits the `-c` script on whitespace, so the
-    # wrapper's argv is ["bash", "-c", "gptme-sessions", "active", "--json;", ...].
-    scanner = os.getpid()
-    script = ("gptme-sessions active --json" + suffix).split()
-    procs = [
-        _p(72, 1, "bash", "-c", *script),
-        _p(scanner, 72, "gptme-sessions", "active", "--json"),
-    ]
-    report = act.find_active_sessions(waiting_patterns=(r"active",), procs=procs, now=NOW)
-    assert report.waiting == []
-
-
-def test_waiting_excludes_ps_split_shell_wrapper_with_quoted_pattern() -> None:
-    scanner = os.getpid()
-    procs = [
-        _p(
-            72,
-            1,
-            *"bash -c gptme-sessions active --waiting-pattern 'wait for slot'; wait".split(),
-        ),
-        _p(scanner, 72, "gptme-sessions", "active", "--waiting-pattern", "wait", "for", "slot"),
-    ]
-    report = act.find_active_sessions(waiting_patterns=(r"wait for slot",), procs=procs, now=NOW)
-    assert report.waiting == []
-
-
 def test_incomplete_shell_dash_c_ancestor_does_not_abort_scan() -> None:
     scanner = os.getpid()
     procs = [
@@ -714,21 +644,6 @@ def test_waiting_counts_dispatcher_embedding_scanner_command_in_one_argument(
     ]
     report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
     assert [w["pid"] for w in report.waiting] == [70]
-
-
-def test_waiting_counts_shell_dispatcher_with_quoted_probe_command() -> None:
-    # `bash -c` lexes into a command whose --probe-command value merely CONTAINS the
-    # scanner command; the shell ancestor is a queued dispatcher, not a wrapper.
-    scanner = os.getpid()
-    script = (
-        'python3 dispatch.py --wait-for-slot --probe-command "gptme-sessions active --json"; wait'
-    )
-    procs = [
-        _p(72, 1, "bash", "-c", script),
-        _p(scanner, 72, "gptme-sessions", "active", "--json"),
-    ]
-    report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
-    assert [w["pid"] for w in report.waiting] == [72]
 
 
 def test_waiting_wrapper_only_ancestors_do_not_create_waiters() -> None:

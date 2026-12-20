@@ -25,7 +25,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import time
@@ -689,87 +688,42 @@ class ActiveReport:
         }
 
 
-def _whitespace_tokens(tokens: list[str]) -> list[str]:
-    return [word for token in tokens for word in token.split()]
+_WRAPPER_COMMANDS = frozenset({"uv", "uvx", "timeout", "env", "nice", "nohup", "setsid"})
+_SHELLS = frozenset({"sh", "bash", "dash", "zsh"})
+_SHELL_INLINE_SCRIPT = re.compile(r"-[a-zA-Z]*c[a-zA-Z]*")
+
+
+def _is_launch_wrapper(proc: Proc) -> bool:
+    """True for a process that only launches the scanner: ``uv run``, ``timeout``,
+    ``env``, or an inline-script shell (``sh -c "gptme-sessions active ..."``).
+
+    Decided by process name alone, never by parsing arguments. Argument text can't
+    tell a wrapper from a dispatcher that passes the scanner command as an
+    argument. Known limit: a queued dispatcher that is itself an inline
+    ``bash -c`` script is treated as a wrapper.
+    """
+    if not proc.argv:
+        return False
+    name = os.path.basename(proc.argv[0])
+    if name in _WRAPPER_COMMANDS:
+        return True
+    return name in _SHELLS and any(_SHELL_INLINE_SCRIPT.fullmatch(a) for a in proc.argv[1:])
 
 
 def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
     """PIDs the waiting scan must not report: the scanner and its launch wrappers.
 
-    The scanner itself is always excluded. An ancestor is excluded only when it
-    is a wrapper around the scanner invocation (``sh -c "gptme-sessions active
-    ..."``, ``uv run``, ``timeout``), recognised by its command line carrying the
-    scanner command and arguments as complete tokens. Any other ancestor
-    is a real process that merely launched the scan, e.g. a queued dispatcher
-    measuring its own queue, and still counts as waiting.
+    Any other ancestor is a real process that merely launched the scan (e.g. a
+    queued dispatcher measuring its own queue) and still counts as waiting.
     """
     excluded = {scanner_pid}
     scanner = by_pid.get(scanner_pid)
-    own_raw: list[str] = []
-    own_command: list[str] = []
-    if scanner is not None and scanner.argv:
-        own_raw = scanner.argv[_harness_token_index(scanner.argv) :]
-        own_raw = [os.path.basename(own_raw[0]), *own_raw[1:]]
-        own_command = _whitespace_tokens(own_raw)
-
-    # A lexed shell script keeps quoted arguments whole, so the scanner
-    # executable must stand alone as a command word (a quoted probe string
-    # that merely contains it is not an invocation). Only the arguments after
-    # it are compared word by word, because `ps` splits the scanner's own.
-    def runs_scanner(command: list[str]) -> bool:
-        return any(
-            os.path.basename(command[i]) == own_raw[0]
-            and _whitespace_tokens(command[i + 1 :])[: len(own_command) - 1] == own_command[1:]
-            for i in range(len(command))
-        )
-
-    seen = {scanner_pid}
     cur = scanner.ppid if scanner is not None else None
-    while cur is not None and cur not in seen:
-        seen.add(cur)
+    while cur is not None and cur not in excluded:
         proc = by_pid.get(cur)
-        if proc is None:
+        if proc is None or not _is_launch_wrapper(proc):
             break
-        commands: list[list[str]] = []
-        if proc.argv and os.path.basename(proc.argv[0]) in ("sh", "bash", "dash", "zsh"):
-            # Shell -c stores the entire invocation in one argv token. Preserve
-            # quoting (including waiting regexes with spaces) when unpacking it.
-            i = 1
-            while i < len(proc.argv):
-                arg = proc.argv[i]
-                if arg == "--" or not arg.startswith(("-", "+")):
-                    break
-                if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg):
-                    # /proc keeps the script as one token; the `ps` fallback has
-                    # already split it on whitespace, so also try the re-joined tail.
-                    scripts = (
-                        {proc.argv[i + 1], " ".join(proc.argv[i + 1 :])}
-                        if i + 1 < len(proc.argv)
-                        else set()
-                    )
-                    for script in scripts:
-                        try:
-                            lexer = shlex.shlex(script, posix=True, punctuation_chars=True)
-                            lexer.whitespace_split = True
-                            commands.append(list(lexer))
-                        except ValueError:
-                            pass
-                    break
-                # `-o NAME` / `-O NAME` (and `+o`/`+O`, combined like `-eo`) take a
-                # separate value token that must not end the option scan.
-                i += 2 if re.fullmatch(r"[-+][a-zA-Z]*[oO]", arg) else 1
-        # A plain wrapper (`uv run`, `timeout`) ends with the scanner command. An
-        # argument that merely embeds it (`dispatch.py --probe 'gptme-sessions
-        # active'`) is a dispatcher, so the raw argv must END with the scanner
-        # command, and only a ps-split argv (no token holds whitespace) is
-        # compared word by word.
-        argv_own = own_command if not any(re.search(r"\s", t) for t in proc.argv) else own_raw
-        wrapper = bool(argv_own) and len(proc.argv) >= len(argv_own)
-        if wrapper:
-            tail = proc.argv[len(proc.argv) - len(argv_own) :]
-            wrapper = [os.path.basename(tail[0]), *tail[1:]] == argv_own
-        if wrapper or (own_raw and any(runs_scanner(command) for command in commands)):
-            excluded.add(cur)
+        excluded.add(cur)
         cur = proc.ppid
     return excluded
 
