@@ -391,6 +391,15 @@ def journal_page_path(date: str, name: str) -> str:
     return f"journal/{date}/{name}.html"
 
 
+class _NoTimestampLoader(yaml.SafeLoader):
+    """SafeLoader that leaves dates and timestamps as plain strings."""
+
+    yaml_implicit_resolvers = {
+        key: [r for r in resolvers if r[0] != "tag:yaml.org,2002:timestamp"]
+        for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+
 def parse_frontmatter(path: Path) -> tuple[dict, str]:
     """Parse YAML frontmatter from a markdown file.
 
@@ -405,9 +414,15 @@ def parse_frontmatter(path: Path) -> tuple[dict, str]:
 
     try:
         fm = yaml.safe_load(fm_text) or {}
-    except (yaml.YAMLError, ValueError):
-        # ValueError: PyYAML raises it for impossible dates such as 2026-02-30.
+    except yaml.YAMLError:
         fm = {}
+    except ValueError:
+        # PyYAML raises ValueError for impossible dates such as 2026-02-30.
+        # Keep dates as strings so the other keys survive.
+        try:
+            fm = yaml.load(fm_text, Loader=_NoTimestampLoader) or {}
+        except (yaml.YAMLError, ValueError):
+            fm = {}
     if not isinstance(fm, dict):
         fm = {}
 
