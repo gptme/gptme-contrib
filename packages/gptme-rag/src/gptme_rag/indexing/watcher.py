@@ -559,14 +559,17 @@ class IndexEventHandler(FileSystemEventHandler):
         return True
 
     def _links_to_unselected(self, path: Path) -> bool:
-        """Whether ``path`` is a link to a file that is not indexed under its own name.
+        """Whether ``path`` links to a file that is not indexed under its own name.
+
+        The link may be the file itself or a directory above it.
 
         Chunks are stored under the target, so following such a link would leave
         nothing to say which alias selected it once that alias is ignored.
         """
-        if not path.is_symlink():
+        resolved = os.path.realpath(path)
+        if resolved == os.path.abspath(path):
             return False
-        return not self._should_process(os.path.realpath(path))
+        return not self._should_process(resolved)
 
     def _drop_replaced_source(self, path: Path) -> None:
         """Drop chunks and pending updates for a file that has become a skipped link.

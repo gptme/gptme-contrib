@@ -110,3 +110,18 @@ def test_get_valid_files_follows_links_only_to_selected_files(tmp_path, git):
     indexer = Indexer.__new__(Indexer)
 
     assert indexer._get_valid_files(repo, "**/*.md") == set()
+
+
+@pytest.mark.parametrize("target_dir, gitignore", [("private", "private/\n"), ("real", "")])
+def test_get_valid_files_checks_targets_behind_linked_directories(tmp_path, target_dir, gitignore):
+    """An explicit pattern segment walks a directory link; its files are not links."""
+    repo = tmp_path / "repo"
+    (repo / "docs").mkdir(parents=True)
+    (repo / target_dir).mkdir()
+    (repo / target_dir / "x.md").write_text("reached through a linked directory\n")
+    (repo / ".gitignore").write_text(gitignore)
+    (repo / "docs" / "linkdir").symlink_to(repo / target_dir, target_is_directory=True)
+
+    indexer = Indexer.__new__(Indexer)
+
+    assert indexer._get_valid_files(repo, "docs/linkdir/*.md") == set()

@@ -2360,9 +2360,10 @@ class Indexer:
                 logger.warning(f"Skipping symlink that leaves {path}: {f} -> {resolved}")
                 continue
 
-            # Chunks are stored under the target, so a link is only followed to
-            # a file this scan would index under its own name.
-            if f.is_symlink():
+            # Chunks are stored under the target, so a link (the file or a
+            # directory above it) is only followed to a file this scan would
+            # index under its own name.
+            if resolved != f:
                 target_rel = resolved.relative_to(path).as_posix()
                 if not _glob_match_path(target_rel, glob_pattern):
                     logger.debug(f"Skipping symlink to unselected file: {f} -> {resolved}")

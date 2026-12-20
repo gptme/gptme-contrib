@@ -1278,3 +1278,21 @@ def test_overlapping_roots_index_a_file_any_root_selects(tmp_path, nested_first)
     handler = IndexEventHandler(indexer=object(), pattern="**/*.md", roots=roots)
 
     assert handler._should_process(str(readme)) is True
+
+
+def test_file_behind_linked_directory_is_judged_by_its_real_name(tmp_path, monkeypatch):
+    """The watcher matches the initial scan for paths through a directory link."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    (root / "real").mkdir()
+    (root / "real" / "x.md").write_text("reached through a linked directory")
+    (root / "linkdir").symlink_to(root / "real", target_is_directory=True)
+    handler = IndexEventHandler(
+        _RecordingIndexer(tmp_path / "index"), pattern="linkdir/*.md", roots=[root]
+    )
+
+    handler.on_created(FileCreatedEvent(str(root / "linkdir" / "x.md")))
+
+    assert handler._timers == {}
