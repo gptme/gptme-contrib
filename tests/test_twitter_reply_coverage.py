@@ -1,0 +1,420 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+# Share the stubbed workflow module with the drafts tests; tests/ is not a package.
+_spec = importlib.util.spec_from_file_location(
+    "twitter_drafts_helpers",
+    Path(__file__).with_name("test_twitter_workflow_drafts.py"),
+)
+assert _spec and _spec.loader
+_helpers = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_helpers)
+_set_status_dirs = _helpers._set_status_dirs
+workflow_module = _helpers.workflow_module
+
+
+# One author splitting a correction over two tweets, under our announcement.
+def _thread_entry(tweet_id: str, author: str, replied_to: str | None) -> dict[str, Any]:
+    return {
+        "id": tweet_id,
+        "author": author,
+        "replied_to_id": replied_to,
+        "text": f"tweet {tweet_id}",
+    }
+
+
+_ANNOUNCEMENT = _thread_entry("100", "TimeToBuildBob", None)
+_FIRST = _thread_entry("200", "ErikBjare", "100")
+_SECOND = _thread_entry("300", "ErikBjare", "200")
+
+
+@pytest.mark.parametrize(
+    "order, seen, posts, trusted, drafts",
+    [
+        # Both halves were visible: one reply, whichever is processed first.
+        (["300", "200"], [_ANNOUNCEMENT, _FIRST, _SECOND], ["300"], True, 0),
+        (["200", "300"], [_ANNOUNCEMENT, _FIRST, _SECOND], ["200"], True, 0),
+        # Sibling self-replies are separate messages, not one split correction.
+        (
+            ["200", "300"],
+            [_FIRST, _SECOND, _thread_entry("400", "ErikBjare", "200")],
+            ["200", "300"],
+            True,
+            0,
+        ),
+        # The second tweet arrived after we answered the first: still answerable.
+        (["200", "300"], None, ["200", "300"], True, 0),
+        # An unposted draft can expire, be rejected or fail to post, so it must
+        # not suppress the draft for the other half of the message.
+        (["200", "300"], [_ANNOUNCEMENT, _FIRST, _SECOND], [], False, 2),
+    ],
+)
+def test_autopost_replies_once_to_one_message_split_over_tweets(
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    order: list[str],
+    seen: list[dict[str, Any]] | None,
+    posts: list[str],
+    trusted: bool,
+    drafts: int,
+) -> None:
+    _set_status_dirs(workflow_module, tmp_path)
+
+    @dataclass
+    class EvalResult:
+        action: str
+        relevance: int
+        priority: int
+
+    @dataclass
+    class Response:
+        text: str
+        type: str
+        thread_needed: bool
+        follow_up: str | None
+
+    posted: list[str] = []
+
+    class PostingClient:
+        def create_tweet(self, *args: Any, **kwargs: Any) -> Any:
+            posted.append(str(kwargs["in_reply_to_tweet_id"]))
+            return SimpleNamespace(data={"id": f"90{len(posted)}"})
+
+    def fake_thread(client: Any, tweet_id: Any, **kwargs: Any) -> list[dict]:
+        if seen is not None:
+            return seen
+        # The thread as it stood when this tweet was processed.
+        history = [_ANNOUNCEMENT, _FIRST, _SECOND]
+        return history[: 2 if str(tweet_id) == "200" else 3]
+
+    for name, stub in {
+        "cached_get_me": lambda *a, **k: SimpleNamespace(
+            data=SimpleNamespace(id="999")
+        ),
+        "should_evaluate_tweet": lambda *a, **k: (True, ""),
+        "is_reply_restricted": lambda *a, **k: False,
+        "is_tweet_cached": lambda *a, **k: False,
+        "get_conversation_thread": fake_thread,
+        "process_tweet": lambda *a, **k: (
+            EvalResult("respond", 100, 100),
+            Response("Yep, wrong baseline.", "reply", False, None),
+        ),
+        "save_to_cache": lambda *a, **k: None,
+        "is_trusted_user": lambda username: trusted and username == "ErikBjare",
+        "_validate_draft_urls": lambda draft: [],
+        "load_twitter_client": lambda *a, **k: PostingClient(),
+        "_git_commit_posted": lambda *a: None,
+        "verify_draft": lambda draft: (
+            True,
+            SimpleNamespace(
+                criteria_results={
+                    "Natural writing style": SimpleNamespace(passed=True, notes="ok")
+                },
+                recommendation="approve",
+                improvements=[],
+            ),
+        ),
+    }.items():
+        monkeypatch.setattr(workflow_module, name, stub)
+
+    user = SimpleNamespace(
+        id="7", username="ErikBjare", public_metrics={"followers_count": 1}
+    )
+    for tweet_id in order:
+        tweet = SimpleNamespace(
+            id=tweet_id,
+            author_id="7",
+            text=f"tweet {tweet_id}",
+            created_at=datetime.now(timezone.utc),
+            public_metrics={},
+            conversation_id="100",
+        )
+        workflow_module.process_timeline_tweets(
+            [tweet],
+            [user],
+            source="mentions",
+            client=object(),
+            times=1,
+            dry_run=False,
+            max_drafts=10,
+        )
+
+    assert posted == posts
+    pending = [
+        path
+        for directory in (workflow_module.NEW_DIR, workflow_module.REVIEW_DIR)
+        for path in workflow_module._list_draft_files(directory)
+    ]
+    assert len(pending) == drafts
+
+
+def test_same_author_run_stops_at_other_authors(
+    workflow_module: Any,
+) -> None:
+    same_author_run = workflow_module.find_replies_covering_message.__globals__[
+        "same_author_run"
+    ]
+    thread = [
+        _ANNOUNCEMENT,
+        _FIRST,
+        _SECOND,
+        _thread_entry("400", "TimeToBuildBob", "300"),
+        _thread_entry("500", "ErikBjare", "400"),
+        _thread_entry("600", "Unknown", None),
+        _thread_entry("700", "Unknown", "600"),
+    ]
+
+    assert same_author_run(thread, "200") == {"200", "300"}
+    assert same_author_run(thread, "500") == {"500"}
+    assert same_author_run(thread, "700") == {"700"}
+
+
+@pytest.mark.parametrize("mode", ["post-id", "post-all", "auto"])
+def test_covered_approved_reply_records_why_it_was_rejected(
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    _set_status_dirs(workflow_module, tmp_path)
+    posted_path = workflow_module.POSTED_DIR / "first.yml"
+    workflow_module.TweetDraft(
+        text="Already answered both halves.",
+        type="reply",
+        in_reply_to="200",
+        context={"original_tweet": {"thread_context": [_FIRST, _SECOND]}},
+    ).save(posted_path)
+    approved_path = workflow_module.APPROVED_DIR / "second.yml"
+    workflow_module.TweetDraft(
+        text="Another answer to the second half.", type="reply", in_reply_to="300"
+    ).save(approved_path)
+
+    class Client:
+        def get_users_mentions(self, *args: Any, **kwargs: Any) -> Any:
+            return SimpleNamespace(data=[])
+
+        def create_tweet(self, *args: Any, **kwargs: Any) -> Any:
+            pytest.fail("A covered reply must not be posted, even when approved")
+
+    monkeypatch.setattr(workflow_module, "load_twitter_client", lambda **kw: Client())
+    monkeypatch.setattr(
+        workflow_module,
+        "cached_get_me",
+        lambda *a, **kw: SimpleNamespace(
+            data=SimpleNamespace(id="999", username="TimeToBuildBob")
+        ),
+    )
+    if mode == "auto":
+        workflow_module.auto(
+            list_id=None,
+            auto_approve=False,
+            post_approved=True,
+            dry_run=False,
+            max_tweets=10,
+            max_drafts=5,
+            skip_mentions=False,
+            skip_timeline=True,
+        )
+    else:
+        workflow_module.post(
+            dry_run=False,
+            yes=True,
+            draft_id="second" if mode == "post-id" else None,
+        )
+
+    assert not approved_path.exists()
+    rejected = workflow_module.TweetDraft.load(
+        workflow_module.REJECTED_DIR / approved_path.name
+    )
+    assert rejected.reject_reason is not None
+    assert "covering tweet 300" in rejected.reject_reason
+    assert str(posted_path) in rejected.reject_reason
+
+
+def test_sibling_self_replies_are_separate_messages(workflow_module: Any) -> None:
+    same_author_run = workflow_module.find_replies_covering_message.__globals__[
+        "same_author_run"
+    ]
+
+    thread = [
+        {"id": "100", "author": "alice"},
+        {"id": "200", "author": "alice", "replied_to_id": "100"},
+        {"id": "300", "author": "alice", "replied_to_id": "100"},
+        {"id": "400", "author": "alice", "replied_to_id": "300"},
+    ]
+    assert same_author_run(thread, "200") == {"200"}
+    assert same_author_run(thread, "300") == {"300", "400"}
+    assert same_author_run(thread, "100") == {"100"}
+
+
+@pytest.mark.parametrize("cache_write_fails", [False, True])
+def test_context_backfilled_onto_a_cached_reply_does_not_cover_a_follow_up(
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cache_write_fails: bool,
+) -> None:
+    """A legacy cached answer to 200 predates 300, whatever context is fetched now."""
+    _set_status_dirs(workflow_module, tmp_path)
+    history = [_ANNOUNCEMENT, _FIRST, _SECOND]
+    posts: list[str] = []
+
+    class PostingClient:
+        def create_tweet(self, *args: Any, **kwargs: Any) -> Any:
+            posts.append(str(kwargs["in_reply_to_tweet_id"]))
+            return SimpleNamespace(data={"id": f"90{len(posts)}"})
+
+    # A cache entry written before thread context was persisted.
+    workflow_module.CACHE_DIR.joinpath("200.json").write_text(
+        json.dumps(
+            {
+                "tweet_id": "200",
+                "evaluation": {
+                    "reasoning": "r",
+                    "relevance": 100,
+                    "engagement_type": "reply",
+                    "priority": 100,
+                    "action": "respond",
+                },
+                "response": {
+                    "reasoning": "r",
+                    "text": "Yep, wrong baseline.",
+                    "type": "reply",
+                    "thread_needed": False,
+                    "follow_up": None,
+                },
+            }
+        )
+    )
+
+    @dataclass
+    class CachedEval:
+        action: str
+        relevance: int
+        priority: int
+
+        @classmethod
+        def from_dict(cls, data: dict[str, Any]) -> CachedEval:
+            return cls(data["action"], data["relevance"], data["priority"])
+
+    @dataclass
+    class CachedResponse:
+        text: str
+        type: str
+        thread_needed: bool
+        follow_up: str | None
+
+        @classmethod
+        def from_dict(cls, data: dict[str, Any]) -> CachedResponse:
+            return cls(
+                data["text"], data["type"], data["thread_needed"], data["follow_up"]
+            )
+
+    for name, stub in {
+        "EvaluationResponse": CachedEval,
+        "TweetResponse": CachedResponse,
+        "cached_get_me": lambda *a, **k: SimpleNamespace(
+            data=SimpleNamespace(id="999")
+        ),
+        "should_evaluate_tweet": lambda *a, **k: (True, ""),
+        "is_reply_restricted": lambda *a, **k: False,
+        "get_conversation_thread": lambda *a, **k: history,
+        "process_tweet": lambda *a, **k: (
+            CachedEval("respond", 100, 100),
+            CachedResponse("Fresh answer to 300.", "reply", False, None),
+        ),
+        "is_trusted_user": lambda username: username == "ErikBjare",
+        "_validate_draft_urls": lambda draft: [],
+        "load_twitter_client": lambda *a, **k: PostingClient(),
+        "_git_commit_posted": lambda *a: None,
+        "verify_draft": lambda draft: (
+            True,
+            SimpleNamespace(
+                criteria_results={
+                    "Natural writing style": SimpleNamespace(passed=True, notes="ok")
+                },
+                recommendation="approve",
+                improvements=[],
+            ),
+        ),
+    }.items():
+        monkeypatch.setattr(workflow_module, name, stub)
+
+    if cache_write_fails:
+        real_save = workflow_module.save_to_cache
+
+        def failing_save(*args: Any, **kwargs: Any) -> None:
+            if kwargs.get("context_backfilled"):
+                raise OSError("read-only cache")
+            real_save(*args, **kwargs)
+
+        monkeypatch.setattr(workflow_module, "save_to_cache", failing_save)
+
+    user = SimpleNamespace(
+        id="7", username="ErikBjare", public_metrics={"followers_count": 1}
+    )
+    for tweet_id in ("200", "300"):
+        workflow_module.process_timeline_tweets(
+            [
+                SimpleNamespace(
+                    id=tweet_id,
+                    author_id="7",
+                    text=f"tweet {tweet_id}",
+                    created_at=datetime.now(timezone.utc),
+                    public_metrics={},
+                    conversation_id="100",
+                )
+            ],
+            [user],
+            source="mentions",
+            client=object(),
+            times=1,
+            dry_run=False,
+            max_drafts=10,
+        )
+
+    assert posts == ["200", "300"]
+
+
+def test_a_quote_published_in_place_of_a_reply_covers_nothing(
+    workflow_module: Any, tmp_path: Path
+) -> None:
+    _set_status_dirs(workflow_module, tmp_path)
+    workflow_module.TweetDraft(
+        text="Quoting something else.",
+        type="reply",
+        in_reply_to="200",
+        quote_tweet_id="900",
+        context={"original_tweet": {"thread_context": [_FIRST, _SECOND]}},
+    ).save(workflow_module.POSTED_DIR / "quote.yml")
+
+    assert workflow_module._find_replies_covering_message("300") == {}
+
+
+def test_a_draft_published_as_a_quote_is_not_blocked_by_a_covering_reply(
+    workflow_module: Any, tmp_path: Path
+) -> None:
+    _set_status_dirs(workflow_module, tmp_path)
+    workflow_module.TweetDraft(
+        text="Answered both halves.",
+        type="reply",
+        in_reply_to="200",
+        context={"original_tweet": {"thread_context": [_FIRST, _SECOND]}},
+    ).save(workflow_module.POSTED_DIR / "reply.yml")
+    quote = workflow_module.TweetDraft(
+        text="A quote.", type="reply", in_reply_to="300", quote_tweet_id="900"
+    )
+    reply = workflow_module.TweetDraft(text="A reply.", type="reply", in_reply_to="300")
+
+    assert workflow_module._check_for_duplicate_replies_internal(quote) == {}
+    assert "posted" in workflow_module._check_for_duplicate_replies_internal(reply)
