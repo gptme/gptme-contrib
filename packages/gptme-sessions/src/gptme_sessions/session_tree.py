@@ -860,6 +860,8 @@ def _collect_local_subagents(
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
+        if not isinstance(meta, dict):
+            continue
         child_stem = meta_path.name.removesuffix(".meta.json")
         child_path = meta_path.parent / f"{child_stem}.jsonl"
         if not child_path.exists():
