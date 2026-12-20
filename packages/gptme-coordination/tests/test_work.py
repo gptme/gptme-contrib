@@ -681,3 +681,51 @@ def test_cli_work_claim_error_closed_stderr_pipe_exits_2(tmp_path: Path) -> None
         os.close(write_fd)
 
     assert (proc.returncode, proc.stdout) == (EXIT_ERROR, b"")
+
+
+def test_cli_work_claim_denied_with_unwritable_stderr_exits_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unwritable stderr must not turn a DENIED exit 1 into an uncaught exception."""
+    db = str(tmp_path / "coord.db")
+    assert main(["--db", db, "work-claim", "alice", "task"]) == 0
+
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    broken_stderr = open(write_fd, "w", buffering=1)
+    try:
+        monkeypatch.setattr(sys, "stderr", broken_stderr)
+        assert main(["--db", db, "work-claim", "bob", "task"]) == 1
+        assert not broken_stderr.closed
+    finally:
+        with contextlib.suppress(BrokenPipeError):
+            broken_stderr.close()
+
+    closed_stderr = open(os.devnull, "w")
+    closed_stderr.close()
+    monkeypatch.setattr(sys, "stderr", closed_stderr)
+    assert main(["--db", db, "work-claim", "bob", "task"]) == 1
+
+
+def test_cli_work_claim_denied_closed_stderr_pipe_exits_1(tmp_path: Path) -> None:
+    """A real process: flushing a broken stderr pipe on DENIED must not turn rc into 120."""
+    db = str(tmp_path / "coord.db")
+    assert main(["--db", db, "work-claim", "alice", "task"]) == 0
+
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    argv = ["--db", db, "work-claim", "bob", "task"]
+    code = "import sys; from gptme_coordination.cli import main; sys.exit(main())"
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code, *argv],
+            stdout=subprocess.PIPE,
+            stderr=write_fd,
+            env=env,
+            timeout=60,
+        )
+    finally:
+        os.close(write_fd)
+
+    assert (proc.returncode, proc.stdout) == (1, b"")

@@ -49,6 +49,20 @@ def cmd_work_submit(args: argparse.Namespace) -> int:
         return 0
 
 
+def _print_stderr_best_effort(line: str) -> None:
+    """Print to stderr without letting a broken/closed stream alter the exit code."""
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # On the process's own stderr, text may still be buffered and
+        # the flush at interpreter exit would fail too (exit 120).
+        # Closing drops it. A stream assigned by an in-process caller
+        # is left to the caller.
+        if sys.__stderr__ is not None and sys.stderr is sys.__stderr__:
+            with contextlib.suppress(OSError, ValueError):
+                sys.__stderr__.close()
+
+
 def cmd_work_claim(args: argparse.Namespace) -> int:
     claim = None
     try:
@@ -67,20 +81,9 @@ def cmd_work_claim(args: argparse.Namespace) -> int:
         if claim is None:
             # An uncaught exception exits 1, which callers read as "held by
             # someone else" and skip the task. Report an error instead.
-            try:
-                print(
-                    f"ERROR — work-claim {args.task_id} failed: {type(exc).__name__}: {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            except (OSError, ValueError):
-                # On the process's own stderr, text may still be buffered and
-                # the flush at interpreter exit would fail too (exit 120).
-                # Closing drops it. A stream assigned by an in-process caller
-                # is left to the caller.
-                if sys.__stderr__ is not None and sys.stderr is sys.__stderr__:
-                    with contextlib.suppress(OSError, ValueError):
-                        sys.__stderr__.close()
+            _print_stderr_best_effort(
+                f"ERROR — work-claim {args.task_id} failed: {type(exc).__name__}: {exc}"
+            )
             from gptme_coordination.remote import EXIT_ERROR
 
             return EXIT_ERROR
@@ -103,7 +106,7 @@ def cmd_work_claim(args: argparse.Namespace) -> int:
                     sys.__stdout__.close()
         return 0
     holder = existing.claimer if existing else "unknown"
-    print(f"DENIED — {args.task_id} held by {holder}", file=sys.stderr)
+    _print_stderr_best_effort(f"DENIED — {args.task_id} held by {holder}")
     return 1
 
 
