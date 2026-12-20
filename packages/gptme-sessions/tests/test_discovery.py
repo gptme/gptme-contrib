@@ -1545,6 +1545,22 @@ class TestExtractProject:
         jsonl.touch()
         assert extract_project("claude-code", jsonl) == "/Users/erb/myproject"
 
+    def test_cc_prefers_transcript_cwd(self, tmp_path: Path) -> None:
+        """claude-code: a hyphenated workspace can't be decoded from the dir name."""
+        project_dir = tmp_path / "-Users-erb-my-project"
+        project_dir.mkdir()
+        jsonl = project_dir / "session.jsonl"
+        jsonl.write_text(json.dumps({"type": "user", "cwd": "/Users/erb/my-project"}) + "\n")
+        assert extract_project("claude-code", jsonl) == "/Users/erb/my-project"
+
+    def test_cc_ignores_cwd_of_moved_session(self, tmp_path: Path) -> None:
+        """claude-code: a cwd that doesn't match the project dir is not its project."""
+        project_dir = tmp_path / "-Users-erb-myproject"
+        project_dir.mkdir()
+        jsonl = project_dir / "session.jsonl"
+        jsonl.write_text(json.dumps({"type": "user", "cwd": "/tmp/elsewhere"}) + "\n")
+        assert extract_project("claude-code", jsonl) == "/Users/erb/myproject"
+
     def test_gptme_reads_workspace(self, tmp_path: Path) -> None:
         """gptme: reads workspace from config.toml."""
         session_dir = tmp_path / "2026-03-05-session"
