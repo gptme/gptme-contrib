@@ -756,7 +756,23 @@ def test_codex_parent_and_children_in_different_day_partitions(
     assert [s["id"] for s in row.subagents] == [SID_B, SID_C]
 
 
-def test_codex_rollout_without_session_meta_has_no_subagents(
+def test_codex_resumed_thread_in_two_partitions_uses_newest_rollout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = _rollout_at("2026/12/18", SID_A, None, 86400, tmp_path)
+    new = _rollout_at("2026/12/20", SID_A, None, 5, tmp_path)
+    child = _rollout_at("2026/12/20", SID_B, SID_A, 10, tmp_path)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    assert old != new
+    assert act._codex_root_rollout(child) == new
+
+
+def test_codex_malformed_subagent_source_is_not_a_child() -> None:
+    for source in ({"subagent": None}, {"subagent": "x"}, {"subagent": {"thread_spawn": 1}}):
+        assert act._codex_parent_id({"source": source}) is None
+
+
+def test_codex_rollout_without_session_meta_falls_back_to_filename_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     traj = tmp_path / f"rollout-{SID_A}.jsonl"

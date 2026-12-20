@@ -461,7 +461,8 @@ def _codex_thread_meta(path: Path) -> dict[str, Any]:
 def _codex_parent_id(meta: dict[str, Any]) -> str | None:
     """Parent thread id when *meta* describes a spawned subagent thread."""
     source = meta.get("source")
-    spawn = source.get("subagent", {}).get("thread_spawn") if isinstance(source, dict) else None
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
     parent = spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
     return parent if isinstance(parent, str) and parent else None
 
@@ -496,10 +497,11 @@ def _codex_root_rollout(traj: Path | None) -> Path | None:
         if parent is None:
             return traj
         pattern = f"rollout-*{parent}.jsonl"
-        found = sorted(traj.parent.glob(pattern)) or sorted(_codex_rollouts(pattern))
+        found = list(traj.parent.glob(pattern)) or _codex_rollouts(pattern)
         if not found:
             return traj
-        traj = found[0]
+        # A resumed thread can have a rollout in several partitions: the newest is live.
+        traj = max(sorted(found), key=lambda f: _mtime(f) or 0.0)
     return traj
 
 
