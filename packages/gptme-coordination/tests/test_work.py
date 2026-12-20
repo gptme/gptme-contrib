@@ -539,3 +539,25 @@ def test_cli_work_claim_error_is_not_denied(
 
     assert main(argv) == EXIT_ERROR
     assert capsys.readouterr().err.startswith("ERROR — work-claim task failed: ")
+
+
+@pytest.mark.parametrize("failure", ["closed-stdout", "db-close"])
+def test_cli_work_claim_failure_after_commit_is_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Once the claim is committed, a later failure must not report it as failed."""
+
+    def fail(*args: object) -> None:
+        raise BrokenPipeError
+
+    db = str(tmp_path / "coord.db")
+    with monkeypatch.context() as patch:
+        if failure == "closed-stdout":
+            patch.setattr("sys.stdout.write", fail)
+        else:
+            patch.setattr(CoordinationDB, "__exit__", fail)
+        assert main(["--db", db, "work-claim", "alice", "task"]) == 0
+
+    with CoordinationDB(db) as cdb:
+        held = WorkClaimManager(cdb).get("task")
+    assert held is not None and held.claimer == "alice"

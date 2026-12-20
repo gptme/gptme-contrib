@@ -62,7 +62,12 @@ with CoordinationDB("coord.db") as db:
 Same thing from the shell:
 
 ```bash
-gptme-coordination work-claim alice task-123 --ttl 60 || echo "taken"
+gptme-coordination work-claim alice task-123 --ttl 60
+case $? in
+  0) ;;                          # claimed
+  1) echo "taken" ;;
+  *) echo "claim failed" ;;
+esac
 gptme-coordination work-complete alice task-123 --result "shipped"
 ```
 

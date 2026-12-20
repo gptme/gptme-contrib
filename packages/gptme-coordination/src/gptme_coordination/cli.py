@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -49,6 +50,7 @@ def cmd_work_submit(args: argparse.Namespace) -> int:
 
 
 def cmd_work_claim(args: argparse.Namespace) -> int:
+    claim = None
     try:
         db_path = args.db or get_db_path()
         with CoordinationDB(db_path) as db:
@@ -58,23 +60,29 @@ def cmd_work_claim(args: argparse.Namespace) -> int:
                 args.task_id,
                 ttl_minutes=args.ttl,
             )
-            if claim:
-                print(f"claimed {claim.task_id} (expires {claim.expires_at})")
-                return 0
-            existing = work.get(args.task_id)
-            holder = existing.claimer if existing else "unknown"
-            print(f"DENIED — {args.task_id} held by {holder}", file=sys.stderr)
-            return 1
+            existing = None if claim else work.get(args.task_id)
     except Exception as exc:
-        # An uncaught exception exits 1, which callers read as "held by
-        # someone else" and skip the task. Report an error instead.
-        print(
-            f"ERROR — work-claim {args.task_id} failed: {type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-        from gptme_coordination.remote import EXIT_ERROR
+        # claim() returns only after its commit, so with a claim in hand the
+        # task is held and a later failure (closing the DB) is not reported.
+        if claim is None:
+            # An uncaught exception exits 1, which callers read as "held by
+            # someone else" and skip the task. Report an error instead.
+            print(
+                f"ERROR — work-claim {args.task_id} failed: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            from gptme_coordination.remote import EXIT_ERROR
 
-        return EXIT_ERROR
+            return EXIT_ERROR
+
+    if claim:
+        # A closed stdout must not turn a held claim into a failure exit.
+        with contextlib.suppress(OSError):
+            print(f"claimed {claim.task_id} (expires {claim.expires_at})", flush=True)
+        return 0
+    holder = existing.claimer if existing else "unknown"
+    print(f"DENIED — {args.task_id} held by {holder}", file=sys.stderr)
+    return 1
 
 
 def cmd_work_complete(args: argparse.Namespace) -> int:
