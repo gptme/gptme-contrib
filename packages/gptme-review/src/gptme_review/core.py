@@ -1571,12 +1571,15 @@ def commentable_lines(diff: str) -> dict[str, set[int]]:
     Only added and context lines are commentable; a deleted line has no
     new-file line number to anchor to.
     """
+    # shard imports core, so reuse its Git path decoder after module loading.
+    from .shard import _unquote_path
+
     result: dict[str, set[int]] = {}
     path: str | None = None
     lineno = 0
     for raw in diff.splitlines():
         if raw.startswith("+++ "):
-            target = raw[4:].strip()
+            target = _unquote_path(raw[4:].split("\t", 1)[0])
             path = target.removeprefix("b/")
             if path == "/dev/null":
                 path = None
@@ -1695,14 +1698,15 @@ def changed_paths(diff: str) -> list[str]:
     NEW-side line — a pure deletion is ``+++ /dev/null`` and would be missed.
     Used to check the change description against the diff.
     """
+    from .shard import _unquote_path
+
     out: list[str] = []
     seen: set[str] = set()
     for raw in diff.splitlines():
         if not raw.startswith(("--- ", "+++ ")):
             continue
-        target = raw[4:].strip()
-        # Trailing tab-separated timestamps appear in some diff dialects.
-        target = target.split("\t", 1)[0].strip()
+        # Split timestamps before unquoting: an escaped tab belongs to the path.
+        target = _unquote_path(raw[4:].split("\t", 1)[0])
         path = target.removeprefix("a/").removeprefix("b/")
         if not path or path == "/dev/null" or path in seen:
             continue
