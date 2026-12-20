@@ -713,6 +713,20 @@ def test_codex_in_process_subagents_are_active_subagents(
     assert report.to_dict()["counts"] == {"sessions": 1, "active_subagents": 2}
 
 
+def test_codex_worker_under_idle_intermediate_subagent_still_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The orchestrator pattern: B spawned C and waits on it, so B's rollout is
+    # stale while C (a grandchild of A) is writing.
+    parent = _rollout(tmp_path, SID_A, None, 5)
+    _rollout(tmp_path, SID_B, SID_A, 600)
+    _rollout(tmp_path, SID_C, SID_B, 5)
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: parent)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    report = act.find_active_sessions(procs=[_p(40, 1, "codex", "exec")], now=NOW, window=120)
+    assert [s["id"] for s in report.sessions[0].subagents] == [SID_C]
+
+
 def test_codex_rollout_without_session_meta_has_no_subagents(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

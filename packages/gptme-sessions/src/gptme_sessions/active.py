@@ -503,14 +503,18 @@ def _active_codex_subagents(traj: Path | None, window: float, now: float) -> lis
         return []
     for f in files:
         mt = _mtime(f)
-        if f == traj or mt is None or now - mt > window:
+        if f == traj or mt is None:
             continue
         meta = _codex_thread_meta(f)
         tid, parent = meta.get("id"), _codex_parent_id(meta)
         if isinstance(tid, str) and parent:
-            parents[tid], mtimes[tid] = parent, mt
+            # Record every edge: an intermediate subagent blocked on its worker
+            # writes nothing, yet the worker's ancestry still runs through it.
+            parents[tid] = parent
+            if now - mt <= window:
+                mtimes[tid] = mt
     out: list[dict[str, Any]] = []
-    for tid in parents:
+    for tid in mtimes:
         cur, seen = tid, set()
         while cur in parents and cur not in seen:
             seen.add(cur)
