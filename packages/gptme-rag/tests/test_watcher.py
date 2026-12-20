@@ -591,6 +591,52 @@ def test_watcher_move_drops_dest_chunks_when_content_unreadable(tmp_path, monkey
     assert {"source": str(dest.resolve())} in indexer.deleted
 
 
+def test_watcher_move_keeps_dest_chunks_on_transient_read_error(tmp_path, monkeypatch):
+    """A transient read error (e.g. PermissionError) on a file that still exists
+    on disk must keep the destination's old chunks instead of dropping them."""
+    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    src = tmp_path / "note.md.tmp"
+    dest = tmp_path / "note.md"
+    src.write_text("hello")
+    dest.write_text("old")
+    resolved_dest = dest.resolve()
+
+    orig_read_text = Path.read_text
+
+    def _failing_read_text(self, *args, **kwargs):
+        if self == resolved_dest:
+            raise PermissionError("file temporarily locked")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _failing_read_text)
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer)._process_move(event)
+
+    assert {"source": str(resolved_dest)} not in indexer.deleted
+
+
+def test_watcher_move_drops_dest_chunks_without_retry_on_unicode_decode_error(
+    tmp_path, monkeypatch
+):
+    """Replacing a destination with non-UTF-8 bytes drops old chunks immediately
+    without retrying the read loop."""
+    sleep_calls: list[float] = []
+    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", sleep_calls.append)
+    src = tmp_path / "note.md.tmp"
+    dest = tmp_path / "note.md"
+    src.write_text("hello")
+    dest.write_bytes(b"\xff\xfe\x00binary")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer)._process_move(event)
+
+    assert {"source": str(dest.resolve())} in indexer.deleted
+    assert sleep_calls == []
+
+
 def _replace_indexed_note_with_escaping_link(tmp_path, indexer):
     """An indexed file that is later replaced by a link to a file outside the tree."""
     watched, _, _ = _watched_tree_with_links(tmp_path)
