@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import codecs
-import io
 import tokenize
 
 
@@ -12,6 +11,21 @@ def _latin1_fallback(error: UnicodeError) -> tuple[str, int]:
     if not isinstance(error, UnicodeDecodeError):
         raise error
     return error.object[error.start : error.end].decode("latin-1"), error.end
+
+
+def _python_coding_cookie(code: bytes) -> str | None:
+    """Return the PEP 263 coding cookie from the first two lines, if any."""
+    for idx, raw_line in enumerate(code.splitlines()[:2]):
+        if idx == 0 and raw_line.startswith(codecs.BOM_UTF8):
+            raw_line = raw_line[len(codecs.BOM_UTF8) :]
+        # Decode header lines as latin-1 so non-UTF-8 comment text does not
+        # prevent matching the ASCII coding cookie (unlike tokenize.detect_encoding).
+        match = tokenize.cookie_re.match(raw_line.decode("latin-1"))
+        if match:
+            return match.group(1)
+        if idx == 0 and not tokenize.blank_re.match(raw_line):
+            break
+    return None
 
 
 def utf8_source(code: bytes, lang_name: str) -> bytes:
@@ -26,12 +40,13 @@ def utf8_source(code: bytes, lang_name: str) -> bytes:
     except UnicodeDecodeError:
         pass
     if lang_name == "python":
-        try:
-            encoding = tokenize.detect_encoding(io.BytesIO(code).readline)[0]
-            if encoding not in ("utf-8", "utf-8-sig"):
-                return code.decode(encoding).encode("utf-8")
-        except (SyntaxError, LookupError, UnicodeError):
-            pass
+        encoding = _python_coding_cookie(code)
+        if encoding is not None:
+            try:
+                if codecs.lookup(encoding).name not in ("utf-8", "utf-8-sig"):
+                    return code.decode(encoding).encode("utf-8")
+            except (LookupError, UnicodeError):
+                pass
     # Registered on first use, so importing the library has no codec side effect.
     codecs.register_error("gptme_codegraph.latin1", _latin1_fallback)
     return code.decode("utf-8", errors="gptme_codegraph.latin1").encode("utf-8")

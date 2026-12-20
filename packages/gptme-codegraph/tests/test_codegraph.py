@@ -1394,9 +1394,30 @@ def test_parse_file_non_utf8_identifier(tmp_path, source):
     assert [s.name for s in parse_file(path).symbols] == ["funci\xf3n"]
 
 
-def test_parse_file_honors_python_coding_cookie(tmp_path):
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "# coding: cp1251\ndef функция():\n    pass\n".encode("cp1251"),
+            id="plain-cookie",
+        ),
+        pytest.param(
+            "# -*- coding: cp1251 -*- Автор: Иван\ndef функция():\n    pass\n".encode(
+                "cp1251"
+            ),
+            id="non-ascii-on-cookie-line",
+        ),
+        pytest.param(
+            "# Автор: Иван\n# coding: cp1251\ndef функция():\n    pass\n".encode(
+                "cp1251"
+            ),
+            id="non-ascii-comment-before-cookie",
+        ),
+    ],
+)
+def test_parse_file_honors_python_coding_cookie(tmp_path, source):
     pytest.importorskip("tree_sitter_python")
     path = tmp_path / "mod.py"
-    path.write_bytes("# coding: cp1251\ndef функция():\n    pass\n".encode("cp1251"))
+    path.write_bytes(source)
 
     assert [s.name for s in parse_file(path).symbols] == ["функция"]
