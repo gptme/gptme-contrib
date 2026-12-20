@@ -738,17 +738,24 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
 
     ``records`` is consumed once and may be a stream: only the joined fields of
     indexed sessions are kept, never the records themselves. The stream is
-    authoritative: a session it does not name, or an empty stream, clears that
-    session's joined fields. Callers with no ledger pass ``records=None`` to
-    ``build_index`` instead, which skips this function.
+    authoritative for the sessions it names: a session it does not name clears
+    its joined fields.
+
+    An empty stream is a no-op, not a clear. A reader-only install and a
+    ``--sessions-dir`` with no ledger both yield an empty iterator, and the CLI
+    cannot distinguish them from a deliberate clear; clearing requires an
+    explicit non-empty record set (or a rebuild, which drops the joins anyway).
+    Callers with no ledger should pass ``records=None`` to ``build_index``.
     """
     fields = _JOIN_FIELDS
     key_by_path = {p: k for p, k in conn.execute("SELECT path, key FROM sessions")}
     wanted: dict[int, tuple[Any, ...]] = {}
     resolved: dict[str, str] = {}
+    seen = False
     for rec in records:
         if not rec.trajectory_path:
             continue
+        seen = True
         raw = rec.trajectory_path
         if raw not in resolved:
             resolved[raw] = raw if raw in key_by_path else os.path.realpath(raw)
@@ -763,6 +770,8 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
                 rec.cost_usd,
                 json.dumps(rec.deliverables) if rec.deliverables else None,
             )
+    if not seen:
+        return
     columns = ", ".join(fields)
     current = {
         row[0]: row[1:]
@@ -792,8 +801,9 @@ def build_index(
 
     Only files whose size, mtime or inode changed are re-read. Sessions whose
     trajectory no longer exists are dropped, so the result equals a rebuild given
-    the same ``records``. With ``records=None`` an incremental run keeps existing
-    ledger fields, while a rebuild (or index version change) leaves them empty.
+    the same ``records``. With ``records=None``, or a stream that yields no
+    records, an incremental run keeps existing ledger fields, while a rebuild
+    (or index version change) leaves them empty.
     """
     began = time.monotonic()
     # Use the same target for validation, locking, deletion and creation.
