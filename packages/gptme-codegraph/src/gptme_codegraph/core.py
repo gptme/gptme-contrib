@@ -38,6 +38,7 @@ from typing import TypeVar, cast
 if __package__:
     from . import cache_metadata
     from .gitprobe import _git_source_files, _is_git_ignored, _is_git_worktree
+    from .source_encoding import utf8_source
 else:
     import cache_metadata  # type: ignore[no-redef,import-not-found]
     from gitprobe import (  # type: ignore[no-redef,import-not-found]
@@ -45,6 +46,7 @@ else:
         _is_git_ignored,
         _is_git_worktree,
     )
+    from source_encoding import utf8_source  # type: ignore[no-redef,import-not-found]
 
 # ---------------------------------------------------------------------------
 # Language mapping
@@ -458,7 +460,7 @@ class SqliteIndexCache:
     the MCP server loads from SQLite instead of re-parsing on every startup.
     """
 
-    SCHEMA_VERSION = 4
+    SCHEMA_VERSION = 5
 
     def __init__(self, directory: str):
         self.db_path = _db_path(directory)
@@ -3209,6 +3211,7 @@ def parse_file(filepath: Path) -> FileParseResult:
     lang_name = _detect_language(filepath)
     if lang_name is None:
         return FileParseResult()
+    code = utf8_source(code, lang_name)
     attempt = _tree_sitter_parse_attempt(code, lang_name)
     root = attempt.root
     if root is None:
