@@ -1616,11 +1616,15 @@ class GptmeToolBridge:
             return self.on_fulfill_planned_call(arguments)
 
         if name == "workspace_search":
-            filters = {
-                key: arguments[key]
-                for key in ("include_paths", "exclude_paths")
-                if arguments.get(key) is not None
-            }
+            filters = {}
+            for key in ("include_paths", "exclude_paths"):
+                value = arguments.get(key)
+                if isinstance(value, list):
+                    # Models fill an optional list with [""] to mean "no
+                    # filter"; the validator would refuse the whole search.
+                    value = [v for v in value if v != ""]
+                if value is not None and value != []:
+                    filters[key] = value
             if self.rag is None or not self.rag.enabled:
                 self._log_workspace_search(None, filters, 0.0, status="unavailable")
                 return {"error": "workspace_search is not enabled on this server."}
