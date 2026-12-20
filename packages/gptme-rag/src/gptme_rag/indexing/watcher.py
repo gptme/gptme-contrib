@@ -242,6 +242,12 @@ class IndexEventHandler(FileSystemEventHandler):
                 logger.debug(f"Skipping superseded deletion for {path}")
                 return
             self._timers.pop(path, None)
+            # An ignored modification queues this callback, and the ignore rule
+            # can be removed during debounce without another file event. A file
+            # that is present and eligible again is updated, not deleted.
+            if path.is_file() and self._should_process(canonical_path):
+                self._update_file(path)
+                return
             logger.info(f"Removing deleted file from index: {canonical_path}")
             try:
                 self.indexer.delete_documents({"source": canonical_path})
@@ -264,7 +270,11 @@ class IndexEventHandler(FileSystemEventHandler):
             if event_path is not None and event_path != path:
                 if self._leaves_roots(event_path) or self._is_gitignored(event_path):
                     self._drop_replaced_source(event_path)
-                    return
+                    # The alias shared (and replaced) the target's timer. Keep the
+                    # target's own pending update if it is selected on its own;
+                    # an alias must not ingest a target the pattern excludes.
+                    if not self._should_process(str(path)):
+                        return
             self._update_file(path)
 
     def _update_file(self, path: Path) -> None:
@@ -357,7 +367,12 @@ class IndexEventHandler(FileSystemEventHandler):
 
             # Index the file at its new location if it matches our patterns
             dest_eligible = self._should_process(dest_str, check_gitignore=False)
-            if dest_eligible and self._is_gitignored(Path(dest_str)):
+            # Indexing reads the resolved target, so its ignore state counts
+            # too: a link renamed onto an eligible name must not expose an
+            # ignored file (the debounce path checks the target in _update_file).
+            if dest_eligible and (
+                self._is_gitignored(Path(dest_str)) or self._is_gitignored(dest_path)
+            ):
                 # The destination is gitignored but may have been indexed before
                 # it was (e.g. an editor's atomic save over it): drop the stale
                 # chunks rather than leave the old content searchable.

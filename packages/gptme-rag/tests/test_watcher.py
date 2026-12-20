@@ -1101,3 +1101,65 @@ def test_ignored_symlink_cleanup_without_explicit_roots(tmp_path, event_kind):
         handler.on_moved(FileMovedEvent(str(root / "latest.md.tmp"), str(link)))
 
     assert indexer.deleted == [{"source": str(link.absolute())}]
+
+
+def test_watcher_move_does_not_index_ignored_target_through_renamed_link(tmp_path):
+    """Review finding on #3462: renaming an unignored link onto an eligible name
+    must not index its gitignored target."""
+    root = _git_repo_ignoring(tmp_path, "secret.txt")
+    secret = root / "secret.txt"
+    secret.write_text("private")
+    alias = root / "alias.md"
+    alias.symlink_to(secret)
+    public = root / "public.md"
+    alias.rename(public)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+
+    handler._process_move(FileMovedEvent(str(alias), str(public)))
+
+    assert indexer.indexed == []
+
+
+def test_queued_alias_ignore_keeps_independently_selected_target_update(tmp_path, monkeypatch):
+    """Review finding on #3462: an ignored alias event must not discard the
+    pending update of a target the pattern selects on its own."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    note = root / "note.md"
+    note.write_text("fresh")
+    alias = root / "alias.md"
+    alias.symlink_to(note)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    handler.on_modified(FileModifiedEvent(str(note)))
+    handler.on_modified(FileModifiedEvent(str(alias)))  # replaces the shared timer
+    pending = handler._timers[note]
+    (root / ".gitignore").write_text("alias.md\n")
+    pending.function()
+
+    assert indexer.indexed == [note]
+
+
+def test_queued_deletion_updates_file_that_is_no_longer_ignored(tmp_path, monkeypatch):
+    """Review finding on #3462: an ignored modification queues a deletion; if the
+    ignore rule is removed before it fires, the file is re-indexed, not dropped."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "notes.md")
+    note = root / "notes.md"
+    note.write_text("edited")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted = []
+    indexer.delete_documents = deleted.append
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    handler.on_modified(FileModifiedEvent(str(note)))
+    pending = handler._timers[note]
+    (root / ".gitignore").write_text("")
+    pending.function()
+
+    assert indexer.indexed == [note]
+    assert deleted == []
