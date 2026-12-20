@@ -688,6 +688,35 @@ class ActiveReport:
         }
 
 
+def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
+    """PIDs the waiting scan must not report: the scanner and its launch wrappers.
+
+    The scanner itself is always excluded. An ancestor is excluded only when it
+    is a wrapper around the scanner invocation (``sh -c "gptme-sessions active
+    ..."``, ``uv run``, ``timeout``), recognised by its command line carrying the
+    scanner's own arguments or the ``--waiting-pattern`` flag. Any other ancestor
+    is a real process that merely launched the scan, e.g. a queued dispatcher
+    measuring its own queue, and still counts as waiting.
+    """
+    excluded = {scanner_pid}
+    scanner = by_pid.get(scanner_pid)
+    own_args = ""
+    if scanner is not None and scanner.argv:
+        own_args = " ".join(scanner.argv[_harness_token_index(scanner.argv) + 1 :])
+    seen = {scanner_pid}
+    cur = scanner.ppid if scanner is not None else None
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        proc = by_pid.get(cur)
+        if proc is None:
+            break
+        cmd = " ".join(proc.argv)
+        if "--waiting-pattern" in proc.argv or (own_args and own_args in cmd):
+            excluded.add(cur)
+        cur = proc.ppid
+    return excluded
+
+
 def find_active_sessions(
     harnesses: tuple[str, ...] | None = None,
     window: float = DEFAULT_ACTIVE_WINDOW,
@@ -823,14 +852,7 @@ def find_active_sessions(
             elif ch == "codex":
                 row.subagents.extend(_active_codex_subagents(child_traj, window, now))
 
-    scanner_pids: set[int] = set()
-    cur_pid: int | None = os.getpid()
-    seen_scan: set[int] = set()
-    while cur_pid is not None and cur_pid not in seen_scan:
-        seen_scan.add(cur_pid)
-        scanner_pids.add(cur_pid)
-        proc = by_pid.get(cur_pid)
-        cur_pid = proc.ppid if proc is not None else None
+    scanner_pids = _scanner_pids(by_pid, os.getpid())
 
     waiting = []
     if waiting_patterns:

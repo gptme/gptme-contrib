@@ -528,6 +528,72 @@ def test_waiting_excludes_scanner_pid() -> None:
     assert [w["pid"] for w in report.waiting] == [70]
 
 
+def test_waiting_counts_queued_parent_of_scanner() -> None:
+    # A queued dispatcher that invokes the scanner is a genuine waiter; only the
+    # scanner itself is excluded. A peer waiter still appears.
+    scanner = os.getpid()
+    procs = [
+        _p(70, 1, "python3", "pm-admit-after-slot.py", "--wait-for-slot"),
+        _p(71, 1, "python3", "pm-admit-after-slot.py", "--wait-for-slot"),
+        _p(scanner, 70, "gptme-sessions", "active", "--waiting-pattern", "--wait-for-slot"),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
+    assert [w["pid"] for w in report.waiting] == [70, 71]
+
+
+def test_waiting_excludes_wrapper_only_ancestors_of_scanner() -> None:
+    # `sh -c`/`uv run`/`timeout` wrappers carry the scanner's own arguments in
+    # their command line but are not queued dispatchers; the real queued parent
+    # above them still counts.
+    scanner = os.getpid()
+    invocation = "gptme-sessions active --waiting-pattern --wait-for-slot"
+    procs = [
+        _p(70, 1, "python3", "pm-admit-after-slot.py", "--wait-for-slot"),
+        _p(72, 70, "sh", "-c", invocation),
+        _p(
+            73,
+            72,
+            "timeout",
+            "30",
+            "uv",
+            "run",
+            "gptme-sessions",
+            "active",
+            "--waiting-pattern",
+            "--wait-for-slot",
+        ),
+        _p(
+            scanner,
+            73,
+            "python3",
+            "/usr/bin/gptme-sessions",
+            "active",
+            "--waiting-pattern",
+            "--wait-for-slot",
+        ),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
+    assert [w["pid"] for w in report.waiting] == [70]
+
+
+def test_waiting_wrapper_only_ancestors_do_not_create_waiters() -> None:
+    scanner = os.getpid()
+    procs = [
+        _p(72, 1, "sh", "-c", "gptme-sessions active --waiting-pattern --wait-for-slot"),
+        _p(
+            scanner,
+            72,
+            "python3",
+            "/usr/bin/gptme-sessions",
+            "active",
+            "--waiting-pattern",
+            "--wait-for-slot",
+        ),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
+    assert report.waiting == []
+
+
 def test_cli_process_table_error_is_nonzero(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(*args: object, **kwargs: object) -> None:
         raise act.ProcessTableError("could not read process table via ps (etimes: unknown keyword)")
