@@ -235,6 +235,22 @@ def test_parse_frontmatter_with_file(tmp_path: Path):
     assert "My Title" in body
 
 
+def test_parse_frontmatter_impossible_date(tmp_path: Path):
+    """An impossible date must not raise, nor drop the other keys."""
+    f = tmp_path / "test.md"
+    f.write_text("---\nstatus: deprecated\nupdated: 2026-02-30\n---\n# Body\n")
+    fm, body = parse_frontmatter(f)
+    assert fm == {"status": "deprecated", "updated": "2026-02-30"}
+    assert body == "# Body"
+
+
+def test_parse_frontmatter_unrecoverable_value_error(tmp_path: Path):
+    """A ValueError that is not about dates still yields empty frontmatter."""
+    f = tmp_path / "test.md"
+    f.write_text("---\ncount: !!int abc\n---\n# Body\n")
+    assert parse_frontmatter(f) == ({}, "# Body")
+
+
 def test_parse_frontmatter_no_frontmatter(tmp_path: Path):
     """Test file without frontmatter."""
     f = tmp_path / "test.md"
