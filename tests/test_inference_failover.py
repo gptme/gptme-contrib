@@ -1,0 +1,66 @@
+"""Offline launch traces and independent primary health."""
+
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from fleet_vitals import inference_status_from_path  # noqa: E402
+from inference_failover import LOGIN_EXPIRED, prework_auth_failure  # noqa: E402
+
+INIT = json.dumps({"type": "system", "subtype": "init"})
+ERROR = {"type": "result", "is_error": True, "error": "authentication_failed"}
+
+
+def test_expired_before_json() -> None:
+    assert prework_auth_failure([], LOGIN_EXPIRED, 1)
+    assert prework_auth_failure([INIT, json.dumps(ERROR)], "", 1)
+    assert prework_auth_failure([json.dumps(dict(ERROR, result=LOGIN_EXPIRED))], "", 1)
+    assert not prework_auth_failure([], LOGIN_EXPIRED, 124)
+    assert not prework_auth_failure([], LOGIN_EXPIRED, 0)
+    assert not prework_auth_failure([], "usage limit", 1)
+
+
+@pytest.mark.parametrize(
+    "trace",
+    [
+        [INIT, INIT],
+        ["{"],
+        ['{"type":"assistant","message":{"model":"real"}}'],
+        ['{"type":"user","content":"authentication_failed"}'],
+        ['{"type":"tool_use"}'],
+        [json.dumps(dict(ERROR, is_error=False))],
+        [json.dumps(dict(ERROR, usage={"output_tokens": 1}))],
+        [json.dumps(dict(ERROR, api_error_status=429))],
+        [json.dumps(dict(ERROR, result="<html>cloudflare"))],
+        [json.dumps(ERROR), INIT],
+    ],
+)
+def test_no_replay(trace: list[str]) -> None:
+    assert not prework_auth_failure(trace, LOGIN_EXPIRED, 1)
+    assert not prework_auth_failure([*trace, json.dumps(ERROR)], "", 1)
+
+
+def test_primary_outage_survives_backup_success(tmp_path: Path) -> None:
+    path = tmp_path / "records"
+    now = datetime(2026, 1, 1, 3, tzinfo=timezone.utc)
+
+    def add(hour: int, **fields: str) -> None:
+        with path.open("a") as f:
+            print(
+                json.dumps(
+                    dict(timestamp=now.replace(hour=hour).isoformat(), **fields)
+                ),
+                file=f,
+            )
+
+    add(0, outcome="failed", error=LOGIN_EXPIRED)
+    add(1, outcome="productive", trigger="auth_failover")
+    assert inference_status_from_path(path, now)[0] == "healthy"
+    status, detail, _ = inference_status_from_path(path, now, primary_only=True)
+    assert status == "down" and "login expired" in detail
+    add(2, outcome="productive")
+    assert inference_status_from_path(path, now, primary_only=True)[0] == "healthy"

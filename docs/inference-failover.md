@@ -1,0 +1,59 @@
+# A backup for an expired login
+
+Keep the normal work, quota and session gates. This separate decision runs only
+when a requested Claude session exits before work begins. It never schedules a
+session, changes a login or tries to spend surplus quota.
+
+## New workspace or upgrade
+
+Use the pinned contrib checkout. For an existing workspace, update its gitlink
+through the usual review process. Check that the checkout includes
+`scripts/inference_failover.py` and refresh the runner environment from that
+same revision. Run these commands from the contrib checkout.
+
+```sh
+uv sync --frozen --package gptme-runloops
+.venv/bin/python scripts/check-inference-failover.py
+```
+
+The check uses a disposable home, synthetic login errors and an executable stub.
+It needs no account. A missing binary, unexpected model, rate limit or prior
+assistant turn must produce no selection. Run it before enabling any new route.
+
+## Wiring
+
+Add a separate lane to the existing version 1 harness-quota.toml. Replace the
+example model with the one authorized by the operator.
+
+```toml
+[lanes.auth_backup]
+arm = "gptme:example/test"
+scope = "lights-on"
+```
+
+Keep a private stream-json log and separate stderr for the primary process.
+Record its failure first. Call the check below once, under the original lock,
+only if the operator enabled this backup. The model argument is an independent
+allowlist from the service environment. Never evaluate the output as shell code.
+
+```sh
+"$contrib/.venv/bin/python" "$contrib/scripts/inference_failover.py" \
+    --stream "$stream" --stderr "$err" --exit-code "$rc" \
+    --config "$workspace/config/harness-quota.toml" --state-dir "$workspace/state" \
+    --model "$approved_model"
+```
+
+Require exit zero **and** the expected model on stdout. Without `--config` the
+command only classifies the failure and prints nothing. Use a short, restricted
+prompt and the caller's own timeout, permissions and cost controls. A scope
+label does not enforce permissions. Record a separate session with
+`trigger=auth_failover`. Keep the primary alert on
+`fleet_vitals.inference_status_from_path(..., primary_only=True)`. Idle probes
+check only the primary. The next eligible session starts with the primary again.
+
+For a second subscription, set the lane's arm to its actual harness and model,
+attach its own usage pool with rank, usage cache and max_width, and supply
+`--backend claude-code --pool NAME`. A missing or stale reading, zero width or
+mismatched pool closes the route. The caller must bind the named pool to an
+already authorized profile and acquire its session slot. No credentials or
+profile paths are distributed. Use ordinary lane selection for load sharing.

@@ -74,6 +74,13 @@ def authbilling_reason(rec: dict) -> str | None:
     fr = str(rec.get("failure_reason") or "").lower()
     err_raw = rec.get("error") or ""
     err = (err_raw if isinstance(err_raw, str) else json.dumps(err_raw)).lower()
+    if any(
+        field.startswith("failed to authenticate: this login reached its time limit")
+        for field in (fr, err)
+    ):
+        return "login expired (reauthentication required)"
+    if fr in {"auth_failure", "api_error_401"}:
+        return "authentication failure"
     is_403 = (
         fr == "api_error_403"
         or "403" in fr
@@ -336,14 +343,23 @@ def inference_status_from_path(
     path: str | Path,
     now: datetime | None = None,
     window_hours: int = 24,
+    *,
+    primary_only: bool = False,
 ) -> tuple[str, str, dict]:
-    """Inference health from a ``session-records.jsonl`` path (credential-free)."""
+    """Read session health, optionally excluding attempts tagged auth_failover.
+
+    This keeps a fallback success from closing the primary login incident.
+    Filter before computing recency so primary recovery still ends the outage.
+    """
     now = now or datetime.now(timezone.utc)
     p = Path(path)
     if not p.exists():
         return inference_status_from_records([], now, window_hours)
     with p.open() as f:
-        return inference_status_from_records(parse_jsonl_lines(f), now, window_hours)
+        records = parse_jsonl_lines(f)
+    if primary_only:
+        records = [(ts, r) for ts, r in records if r.get("trigger") != "auth_failover"]
+    return inference_status_from_records(records, now, window_hours)
 
 
 def _inference_cli(argv: list[str] | None = None) -> int:
