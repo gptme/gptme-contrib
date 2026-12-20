@@ -36,16 +36,18 @@ def find_replies_covering_message(
     tweet_id: str,
     list_files: Callable[[Path], Iterable[Path]],
     load: Callable[[Path], Any],
+    statuses: Iterable[str] = ("posted", "approved", "new", "review"),
 ) -> dict[str, list[Path]]:
     """Find replies to another part of the same message as ``tweet_id``.
 
     A reply covers ``tweet_id`` only if the thread context it was written from
     already showed it in the same self-reply run as the tweet it answered, so a
     follow-up posted afterwards stays answerable. Rejected drafts answered
-    nothing and are ignored. Returns ``{status: [draft paths]}``.
+    nothing and are ignored. ``statuses`` limits which draft folders count.
+    Returns ``{status: [draft paths]}``.
     """
     covering: dict[str, list[Path]] = {}
-    for status in ["posted", "approved", "new", "review"]:
+    for status in statuses:
         status_dir = tweets_dir / status
         if not status_dir.exists():
             continue

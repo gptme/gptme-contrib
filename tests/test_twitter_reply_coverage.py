@@ -37,13 +37,16 @@ _SECOND = _thread_entry("300", "ErikBjare", "200")
 
 
 @pytest.mark.parametrize(
-    "order, seen, posts",
+    "order, seen, posts, trusted, drafts",
     [
         # Both halves were visible: one reply, whichever is processed first.
-        (["300", "200"], [_ANNOUNCEMENT, _FIRST, _SECOND], ["300"]),
-        (["200", "300"], [_ANNOUNCEMENT, _FIRST, _SECOND], ["200"]),
+        (["300", "200"], [_ANNOUNCEMENT, _FIRST, _SECOND], ["300"], True, 0),
+        (["200", "300"], [_ANNOUNCEMENT, _FIRST, _SECOND], ["200"], True, 0),
         # The second tweet arrived after we answered the first: still answerable.
-        (["200", "300"], None, ["200", "300"]),
+        (["200", "300"], None, ["200", "300"], True, 0),
+        # An unposted draft can expire, be rejected or fail to post, so it must
+        # not suppress the draft for the other half of the message.
+        (["200", "300"], [_ANNOUNCEMENT, _FIRST, _SECOND], [], False, 2),
     ],
 )
 def test_autopost_replies_once_to_one_message_split_over_tweets(
@@ -53,6 +56,8 @@ def test_autopost_replies_once_to_one_message_split_over_tweets(
     order: list[str],
     seen: list[dict[str, Any]] | None,
     posts: list[str],
+    trusted: bool,
+    drafts: int,
 ) -> None:
     _set_status_dirs(workflow_module, tmp_path)
 
@@ -96,7 +101,7 @@ def test_autopost_replies_once_to_one_message_split_over_tweets(
             Response("Yep, wrong baseline.", "reply", False, None),
         ),
         "save_to_cache": lambda *a, **k: None,
-        "is_trusted_user": lambda username: username == "ErikBjare",
+        "is_trusted_user": lambda username: trusted and username == "ErikBjare",
         "_validate_draft_urls": lambda draft: [],
         "load_twitter_client": lambda *a, **k: PostingClient(),
         "_git_commit_posted": lambda *a: None,
@@ -136,6 +141,12 @@ def test_autopost_replies_once_to_one_message_split_over_tweets(
         )
 
     assert posted == posts
+    pending = [
+        path
+        for directory in (workflow_module.NEW_DIR, workflow_module.REVIEW_DIR)
+        for path in workflow_module._list_draft_files(directory)
+    ]
+    assert len(pending) == drafts
 
 
 def test_same_author_run_stops_at_other_authors(

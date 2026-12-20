@@ -1404,9 +1404,11 @@ def draft(
         raise
 
 
-def _find_replies_covering_message(tweet_id: str) -> dict[str, list[Path]]:
+def _find_replies_covering_message(
+    tweet_id: str, statuses: tuple[str, ...] = ("posted", "approved", "new", "review")
+) -> dict[str, list[Path]]:
     return find_replies_covering_message(
-        TWEETS_DIR, tweet_id, _list_draft_files, TweetDraft.load
+        TWEETS_DIR, tweet_id, _list_draft_files, TweetDraft.load, statuses
     )
 
 
@@ -2562,8 +2564,11 @@ def process_timeline_tweets(
                     },
                 )
 
+                # Only replies that are posted or approved suppress a draft: a
+                # new/review draft can still expire, be rejected or fail to post,
+                # which would leave this half of the message unanswered.
                 if draft.in_reply_to is not None and _find_replies_covering_message(
-                    str(draft.in_reply_to)
+                    str(draft.in_reply_to), ("posted", "approved")
                 ):
                     console.print(
                         f"[yellow]Skipping reply to {draft.in_reply_to}: an existing "
