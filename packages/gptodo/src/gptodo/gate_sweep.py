@@ -372,14 +372,15 @@ def _evaluate(
         # the gate was added afterwards), otherwise its timeout would slip. A
         # prior gated receipt keeps its own stored next_eligible.
         last = _parse_iso((prior or {}).get("last_checked"))
-        # The structured flag is authoritative. ``source``/``detail`` are
-        # fallbacks for receipts written before it existed, so the throttle
-        # never depends on the human-readable note for new receipts.
-        prior_ungated = (
-            bool((prior or {}).get("ungated"))
-            or (prior or {}).get("source") == "no gate"
-            or str((prior or {}).get("detail", "")).endswith(_UNGATED_NOTE)
-        )
+        # The structured flag is authoritative; ``source``/``detail`` are read
+        # only for receipts written before it existed, so a hand-edited or
+        # unrelated receipt can never be mistaken for an ungated one.
+        if "ungated" in (prior or {}):
+            prior_ungated = bool((prior or {})["ungated"])
+        else:
+            prior_ungated = (prior or {}).get("source") == "no gate" or str(
+                (prior or {}).get("detail", "")
+            ).endswith(_UNGATED_NOTE)
         if cap is not None and prior_ungated and eligible is not None and last is not None:
             eligible = min(eligible, last + cap)
         if not force and eligible is not None and now < eligible:
