@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -150,3 +151,27 @@ def isolate_session_index(
     monkeypatch.setenv(
         "GPTME_SESSIONS_INDEX", str(tmp_path_factory.mktemp("session-index") / "index.db")
     )
+
+
+@pytest.fixture
+def recursive_json(monkeypatch: pytest.MonkeyPatch) -> str:
+    """A JSON payload that makes ``json.loads`` raise ``RecursionError``.
+
+    A fixed nesting depth cannot reliably overflow the decoder: from 3.15 on the
+    limit follows the available C stack, so 100k levels still parse under a
+    64 MB stack (``ulimit -s 65536``, or a thread with a large stack). Patch
+    ``json.loads`` to raise for a marked payload instead. That is the contract
+    the loaders handle, and unlike a depth literal it does not depend on the
+    interpreter version or its stack size.
+    """
+    payload = '"__recursive_json__"'
+    real_loads = json.loads
+
+    # First parameter stays named ``s``: json.loads is callable as loads(s=...).
+    def loads(s, *args, **kwargs):
+        if isinstance(s, str) and payload in s:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", loads)
+    return payload

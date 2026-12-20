@@ -40,6 +40,7 @@ first).
 
 ```bash
 gptme-sessions discover --since 7d    # find trajectories on this machine (read-only)
+gptme-sessions active --json          # running sessions now: one row per top-level session, subagents nested
 gptme-sessions sync --since 14d       # import them into the store (idempotent, deduplicates)
 gptme-sessions                        # 30-day summary
 gptme-sessions query --model opus --since 7d

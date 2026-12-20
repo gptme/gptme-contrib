@@ -155,7 +155,8 @@ def collect_knowledge_entry_documents(
         return []
 
     docs: list[Document] = []
-    for line in text.splitlines():
+    # JSONL is newline-delimited; splitlines() would also break on U+2028 etc.
+    for line in text.split("\n"):
         line = line.strip()
         if not line:
             continue

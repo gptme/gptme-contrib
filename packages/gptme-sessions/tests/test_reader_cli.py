@@ -9,15 +9,17 @@ when ``gptme-session-records`` is absent (gptme/gptme-contrib#3328 step 3b).
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import subprocess
 import sys
+import types
 from datetime import date
 from pathlib import Path
 
 import pytest
 
-from gptme_sessions import reader_cli
+from gptme_sessions import index_cli, reader_cli
 
 _READER_ONLY = """
 import importlib, importlib.abc, sys
@@ -41,7 +43,7 @@ def _reader_cli_modules() -> set[str]:
     for node in tree.body:
         if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "TRANSCRIPT_LAYER":
             layer: set[str] = ast.literal_eval(node.value)
-            return layer | {"reader_cli", "index_cli"}
+            return layer | {"reader_cli", "index_cli", "active", "active_cli"}
     raise AssertionError("TRANSCRIPT_LAYER not found")
 
 
@@ -209,7 +211,102 @@ def test_bare_cli_runs_without_ledger() -> None:
 
 def test_record_command_table_matches_full_cli() -> None:
     """Every non-reader command registered in a full install is in ``_RECORD_COMMANDS``."""
-    reader_only = {"discover", "transcript", "search", "index", "read", "sql", "schema", "refs"}
+    reader_only = {
+        "active",
+        "discover",
+        "transcript",
+        "search",
+        "index",
+        "read",
+        "sql",
+        "schema",
+        "refs",
+    }
     reader_cli.cli._ensure_records()
     actual_record_commands = set(reader_cli.cli.commands) - reader_only
     assert actual_record_commands == set(reader_cli._RECORD_COMMANDS)
+
+
+@pytest.mark.parametrize(
+    ("broken", "args"),
+    [
+        ("wake_summary", ["wake-signals"]),
+        ("wake_summary", ["prompts", "--help"]),
+        ("store", ["index", "--json"]),
+        ("store", ["discover", "--unsynced"]),
+        ("signals", ["discover", "--signals"]),
+    ],
+)
+def test_broken_full_install_shows_the_import_error(
+    tmp_path: Path, broken: str, args: list[str]
+) -> None:
+    """One missing module in a full install is a breakage, not a reader-only install."""
+    code = f"""
+import importlib.abc, sys
+
+class Refuse(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name.rpartition(".")[2] == {broken!r} and name.startswith("gptme_session"):
+            raise ModuleNotFoundError(f"No module named {{name!r}}", name=name)
+
+sys.meta_path.insert(0, Refuse())
+from gptme_sessions.reader_cli import main
+sys.argv = ["gptme-sessions", *{args!r}]
+raise SystemExit(main())
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": "",
+            "HOME": str(tmp_path),
+            "XDG_DATA_HOME": str(tmp_path),
+            "GPTME_SESSIONS_INDEX": str(tmp_path / "index.sqlite"),
+        },
+    )
+    assert res.returncode != 0
+    assert "ModuleNotFoundError" in res.stderr
+    assert broken in res.stderr
+    assert "pip install" not in res.stderr
+
+
+@pytest.mark.parametrize(
+    ("missing", "findable", "expected"),
+    [
+        # Reader-only install: no records module can be found.
+        ("gptme_sessions.store", set(), True),
+        # The records package itself is absent, whatever imports it.
+        ("gptme_session_records", {"gptme_sessions.store"}, True),
+        # Full install with one module missing.
+        ("gptme_sessions.wake_summary", {"gptme_sessions.store"}, False),
+        ("gptme_session_records.store", {"gptme_session_records"}, False),
+        # Someone else's module.
+        ("numpy", set(), False),
+    ],
+)
+def test_records_missing(
+    monkeypatch: pytest.MonkeyPatch, missing: str, findable: set[str], expected: bool
+) -> None:
+    def find_spec(name: str) -> object:
+        if name not in findable:
+            raise ModuleNotFoundError(name=name)
+        return object()
+
+    monkeypatch.setattr(index_cli.importlib.util, "find_spec", find_spec)
+    assert index_cli.records_missing(ModuleNotFoundError(name=missing)) is expected
+
+
+def test_records_missing_survives_a_module_without_a_spec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """find_spec raises ValueError for an imported module whose __spec__ is None."""
+    for name in ("gptme_session_records", "gptme_sessions.store"):
+        stub = types.ModuleType(name)
+        stub.__spec__ = None
+        monkeypatch.setitem(sys.modules, name, stub)
+    with pytest.raises(ValueError):
+        importlib.util.find_spec("gptme_sessions.store")
+    # The unfindable modules count as absent; the real cli module is still found.
+    exc = ModuleNotFoundError(name="gptme_sessions.wake_summary")
+    assert index_cli.records_missing(exc) is False

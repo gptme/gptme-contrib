@@ -30,7 +30,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
@@ -63,6 +63,7 @@ class Pattern:
     # Rejects a match the regex cannot cheaply exclude. Anything that applies
     # ``regex`` directly must call this too.
     accept: Callable[[re.Match[str]], bool] | None = None
+    shell_word: bool = False
 
 
 _PYPI_SLUG = re.compile(r"pypi-[a-z0-9]+(?:-[a-z0-9]+)+")
@@ -81,12 +82,176 @@ def _is_pypi_token(m: re.Match[str]) -> bool:
     return not _PYPI_SLUG.fullmatch(matched) or bool(_PYPI_FLAT_TAIL.search(matched))
 
 
-# A secret-bearing assignment name: a secret keyword, optionally as the last
-# segment of a SNAKE_CASE name (``db_password``, ``OPENAI_API_KEY``).
-_SECRET_NAME = (
-    r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-    r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
+# Credential prefixes that disambiguate plural ``*_KEYS`` / ``*_TOKENS`` from
+# ordinary identifiers like ``max_tokens``, ``input_tokens``, or ``primary_keys``.
+_CRED_PLURAL_PREFIX = (
+    r"(?:API|SECRET|ACCESS|AUTH|REFRESH|BOT|GITHUB|OAUTH|SESSION|BEARER"
+    r"|PRIVATE|SIGNING|ENCRYPTION|MASTER|ADMIN|SERVICE|CLIENT|PERSONAL|PAT"
+    r"|SSH|GPG|PGP|TLS|SSL)"
 )
+# Service/auth prefixes that disambiguate ``*_PASS`` from non-credential names
+# like ``FIRST_PASS`` or ``render_pass``.
+_PASS_PREFIX = (
+    r"(?:DB|DATABASE|SQL|MYSQL|POSTGRES|PG|REDIS|MONGO|LDAP|SMTP|MAIL|EMAIL"
+    r"|IMAP|POP|FTP|SSH|SUDO|ADMIN|ROOT|USER|AUTH|API|APP|PROXY|VPN|WIFI"
+    r"|KEYSTORE|TRUSTSTORE|CERT|SSL|TLS|ENCRYPT|SECRET|MASTER|VAULT|LOGIN"
+    r"|ACCOUNT|SERVICE|CLIENT|BASIC|DOCKER|REGISTRY|GIT|GITHUB|SUPERUSER"
+    r"|DEFAULT|MONGODB|POSTGRESQL|MARIADB|RABBITMQ)"
+)
+# A secret-bearing assignment name:
+# - singular secret keyword, optionally as the last segment of a SNAKE_CASE name
+# - prefixed plural ``*_SECRETS`` / ``*_PASSWORDS`` / ``*_PASSWDS`` / ``*_CREDENTIALS``
+#   (bare ``secrets``/``credentials`` are excluded to avoid config/code false positives)
+# - credential-prefixed plural ``*_KEYS`` / ``*_TOKENS`` (e.g. ``OPENAI_API_KEYS``,
+#   ``GITHUB_TOKENS``; excludes ``max_tokens``, ``primary_keys``, ``cache_keys``)
+# - service/auth-prefixed ``*_PASS`` (e.g. ``DB_PASS``, ``MYSQL_ROOT_PASS``;
+#   excludes bare ``PASS``, ``FIRST_PASS``, ``render_pass``)
+_SECRET_NAME_BODY = (
+    r"(?:(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)"
+    r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL"
+    r"|SECRETS|PASSWORDS|PASSWDS|CREDENTIALS"
+    rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
+    rf"|{_PASS_PREFIX}_PASS)"
+    r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL"
+    rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
+    rf"|{_PASS_PREFIX}_PASS))"
+)
+_SECRET_NAME = rf"\b{_SECRET_NAME_BODY}\b"
+
+# A plural name usually holds a list, which the scalar patterns cannot cover.
+_PLURAL_SECRET_NAME = (
+    r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_(?:SECRETS|PASSWORDS|PASSWDS|CREDENTIALS)"
+    rf"|(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS))\b"
+)
+_QUOTED_ITEM = r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:\\[^\r\n]|[^'\\\r\n])*')"
+# A string cut off by tool output: no closing quote before the line or text ends.
+_CUT_ITEM = (
+    r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*|'(?:\\[^\r\n]|[^'\\\r\n])*)\\?(?=[\r\n]|\Z)"
+)
+_UNQUOTED_FLOW_ITEM = r"[^\s'\"#,\]\[\{\}]+"
+_FLOW_ITEM = rf"(?:{_QUOTED_ITEM}|{_UNQUOTED_FLOW_ITEM})"
+# Possessive: nothing after it starts with whitespace or "#", and backtracking
+# would split a run of "#" into comments in exponentially many ways.
+_FLOW_WS = r"(?:\s|#[^\r\n]*+)*+"
+# A YAML plain scalar: may hold spaces and quotes, but no ``: `` (a mapping) and
+# no whitespace-preceded ``#`` (a comment).
+_UNQUOTED_YAML_ITEM = r"[^\s'\"#\[\{](?:[ \t]*(?:[^\s:#]|:(?!\s|\Z)|(?<![ \t])#))*"
+# A YAML sequence item: one scalar on its line (with optional trailing comment),
+# not a ``name: value`` mapping.
+_YAML_ITEM = (
+    rf"[ \t]*-[ \t]+(?:{_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_YAML_ITEM})"
+    r"[ \t]*(?:#[^\r\n]*)?(?=\r?\n|\Z)"
+)
+_YAML_SKIP_LINE = r"[ \t]*(?:#[^\r\n]*)?\r?\n"
+
+
+def _is_secret_list(m: re.Match[str]) -> bool:
+    """True if a list has an item that is long enough and is not a variable name."""
+    val = m.group("value")
+    if val.startswith("["):
+        raw_items = [
+            item
+            for item in re.findall(
+                rf"#[^\r\n]*|({_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_FLOW_ITEM})", val
+            )
+            if item
+        ]
+    else:
+        raw_items = re.findall(
+            rf"(?m)^[ \t]*-[ \t]+({_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_YAML_ITEM})",
+            val,
+        )
+    return _has_secret_item(raw_items)
+
+
+def _has_secret_item(raw_items: list[str]) -> bool:
+    items = (item.strip().strip("'\"") for item in raw_items)
+    return any(
+        len(item) >= _MIN_SECRET_LEN and not _SECRET_NAME_VALUE_RE.match(item)
+        for item in items
+    )
+
+
+_CLOSED_FLOW_LIST_RE = re.compile(
+    rf"\[{_FLOW_WS}(?:{_FLOW_ITEM}(?:{_FLOW_WS},{_FLOW_WS}{_FLOW_ITEM})*+)?"
+    rf"(?:{_FLOW_WS},)?{_FLOW_WS}\](?=[ \t]*(?:[,;)}}#\r\n]|\\[nr]|\Z))"
+)
+_SHELL_HEAD_RE = re.compile(_SECRET_NAME + r"[ \t]*=(?![ \t]*>)[ \t]*", re.IGNORECASE)
+_QUOTE_ESCAPE_OR_SPACE_RE = re.compile(r"['\"\\]|\s")
+
+
+def _shell_word_matches(regex: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """``regex.finditer(text)`` for the shell-word pattern, without its backtracking.
+
+    Its value needs a quote or a backslash. Trying it at every ``name=`` of a
+    long joined word without one rescans that word each time.
+    """
+    end = 0
+    stop = None
+    for head in _SHELL_HEAD_RE.finditer(text):
+        if head.start() < end:
+            continue
+        if stop is None or stop.start() < head.end():
+            stop = _QUOTE_ESCAPE_OR_SPACE_RE.search(text, head.end())
+        if stop is None:
+            return
+        if not stop[0].isspace() and (match := regex.match(text, head.start())):
+            yield match
+            end = match.end()
+
+
+_PLURAL_SECRET_NAME_RE = re.compile(_PLURAL_SECRET_NAME, re.IGNORECASE)
+_PLURAL_SECRET_PREFIX_RE = re.compile(
+    _PLURAL_SECRET_NAME + r"['\"]?[ \t]*[:=][ \t]*", re.IGNORECASE
+)
+# A character that can join one assignment to the next, right before a secret
+# name (maybe quoted) and its separator. A bare name, as in ``dict[str,Token]``,
+# starts no assignment.
+_ASSIGNMENT_JOINER_RE = re.compile(
+    rf"[:,;&|)}}\]>](?=['\"]?{_SECRET_NAME}['\"]?[ \t]*(?::=|[:=](?!>)))",
+    re.IGNORECASE,
+)
+
+
+def _is_not_name_list(m: re.Match[str]) -> bool:
+    """False if a scalar match is the start of a plural name's harmless list."""
+    if m.group("quote") or not m.group("value").startswith("["):
+        return True
+    if not _PLURAL_SECRET_NAME_RE.match(m.string, m.start()):
+        return True
+    closed = _CLOSED_FLOW_LIST_RE.match(m.string, m.start("value"))
+    return closed is None or _has_secret_item(
+        re.findall(rf"#[^\r\n]*|({_QUOTED_ITEM}|{_UNQUOTED_FLOW_ITEM})", closed[0])
+    )
+
+
+def _escaped_json_list(level: int) -> Pattern:
+    """A list under a plural secret name inside a JSON string (see below)."""
+    bs = 2**level - 1
+    quote = rf"\\{{{bs}}}\""
+    body = (
+        r"(?:[^\\\"\r\n]|\\++(?![\\\"])"
+        rf"|(?!(?:\\{{{2 * (bs + 1)}}})*{quote})\\++\""
+        rf"|(?:\\{{{2 * (bs + 1)}}})+(?={quote}))*+"
+    )
+    item = rf"(?:{quote}{body}(?:{quote}|(?=\"|[\r\n]|\Z))|[A-Za-z0-9_.+-]+)"
+    ws = r"(?:\s|\\++[nrt])*+"
+
+    def accept(m: re.Match[str]) -> bool:
+        return _has_secret_item(re.findall(rf"{quote}({body})(?:{quote})?", m["value"]))
+
+    return Pattern(
+        re.compile(
+            _PLURAL_SECRET_NAME
+            + rf"{quote}[ \t]*:{ws}"
+            + rf"(?P<value>\[{ws}{item}(?:{ws},{ws}{item})*+(?:{ws},)?(?:{ws}\])?)",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "secret_assignment",
+        value_only=True,
+        accept=accept,
+    )
 
 
 def _escaped_json_assignment(level: int) -> Pattern:
@@ -130,7 +295,9 @@ def _escaped_json_assignment(level: int) -> Pattern:
 
 # One and two levels of nesting: tool output in a transcript, and that
 # transcript quoted again in another JSON document.
-_ESCAPED_JSON_ASSIGNMENT_PATTERNS = [_escaped_json_assignment(n) for n in (1, 2)]
+_ESCAPED_JSON_ASSIGNMENT_PATTERNS = [
+    make(n) for make in (_escaped_json_assignment, _escaped_json_list) for n in (1, 2)
+]
 
 # --- Layer 2 deny-list -------------------------------------------------------
 # Ordering matters: specific high-severity patterns run before generic
@@ -445,14 +612,20 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "stripe_webhook_secret",
     ),
-    # PostgreSQL connection strings — the password is embedded in the URL between
-    # the username and the @host. Leak grants full database access. The
-    # `postgres(ql)?://` prefix is distinctive (an optional SQLAlchemy driver
-    # suffix such as `+psycopg2` is allowed); the pattern requires a password
-    # segment (`:password@`) so passwordless URLs are not matched.
+    # Database connection strings — the password is embedded in the URL between
+    # the (optional) username and the @host. Leak grants full database access.
+    # The scheme prefix is distinctive (an optional driver suffix such as
+    # `+psycopg2`, `+pymysql`, or `+srv` is allowed); the pattern requires a
+    # password segment (`:password@`, with username optional for Redis URIs like
+    # `redis://:password@host`) so passwordless URLs are not matched.
+    # `host:port` is told apart from `user:password` only for the schemes'
+    # default ports; any other digits may start a real password.
     Pattern(
         re.compile(
-            r"postgres(?:ql)?(?:\+[A-Za-z0-9_]+)?://[A-Za-z0-9._~!$&'()*+,;=%-]+:[^@\s]+@"
+            r"(?:postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|mssql|amqps?)"
+            r"(?:\+[A-Za-z0-9_]+)?://"
+            r"(?::|[A-Za-z0-9._~!$&'()*+,;=%-]+:(?!(?:1433|3306|5432|5672|5671|6379|6380|27017)[/?#\"',;}\]]))"
+            r"[^@\s]+@"
             r"(?:\[[A-Za-z0-9:.%_-]+\]|[a-zA-Z0-9_.-]+)?"
             r"(?::[0-9]+)?(?:/[a-zA-Z0-9_-]*)?"
         ),
@@ -606,9 +779,7 @@ _PATTERNS: list[Pattern] = [
     # fail-closed block (gptme/gptme-contrib#2619).
     Pattern(
         re.compile(
-            r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
-            r"[ \t]*=(?![ \t]*>)[ \t]*"
+            _SECRET_NAME + r"[ \t]*=(?![ \t]*>)[ \t]*"
             r"(?!\"\"\"|''')"
             r"(?P<value>(?:[^\s'\"\\]++|\\[^\r\n]"
             r"|'(?:\\[\s\S]|[^'\\])*'|\"(?:\\[\s\S]|[^\"\\])*\"){2,})"
@@ -618,6 +789,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        shell_word=True,
     ),
     *_ESCAPED_JSON_ASSIGNMENT_PATTERNS,
     # YAML block scalar: ``password: |`` (or ``>``, ``|-``, ``>+2`` ...) puts the
@@ -657,8 +829,7 @@ _PATTERNS: list[Pattern] = [
     # are downgraded to HIGH in ``redact`` (see _assignment_severity, #2202).
     Pattern(
         re.compile(
-            r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
+            _SECRET_NAME
             # A closing mapping-key quote followed by ':' permits JSON's
             # multiline whitespace. Line-based assignments keep horizontal
             # padding so an empty value cannot consume the next setting.
@@ -666,7 +837,7 @@ _PATTERNS: list[Pattern] = [
             # short HIGH value and the secret leaked. `=>` is deliberately not
             # included: it makes ordinary arrow functions and PHP foreach loops
             # (``key => key.trim()``) a CRITICAL fail-closed block.
-            r"(?P<sep>['\"][ \t\r\n]*:[ \t\r\n]*|['\"]?[ \t]*(?::=|[:=](?!>))[ \t]*)"
+            + r"(?P<sep>['\"][ \t\r\n]*:[ \t\r\n]*|['\"]?[ \t]*(?::=|[:=](?!>))[ \t]*)"
             # Quoted values include punctuation/spaces and escaped delimiters.
             # Prefer a complete quoted value, including embedded newlines.
             # Truncated snippets end at a line boundary or EOF instead of a
@@ -695,6 +866,34 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        accept=_is_not_name_list,
+    ),
+    # A list under a plural secret name: an inline or multi-line array of quoted
+    # or unquoted scalars (possibly truncated), or a YAML sequence. The whole
+    # list is masked.
+    Pattern(
+        re.compile(
+            _PLURAL_SECRET_NAME + r"['\"]?[ \t]*[:=][ \t\r\n]*"
+            rf"(?P<value>\[{_FLOW_WS}(?:{_FLOW_ITEM}(?:{_FLOW_WS},{_FLOW_WS}{_FLOW_ITEM})*"
+            rf"(?:{_FLOW_WS},(?:{_FLOW_WS}{_CUT_ITEM})?)?(?:{_FLOW_WS}\])?|{_CUT_ITEM}))",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "secret_assignment",
+        value_only=True,
+        accept=_is_secret_list,
+    ),
+    Pattern(
+        re.compile(
+            _PLURAL_SECRET_NAME + r"['\"]?:[ \t]*(?:#[^\r\n]*)?\r?\n"
+            rf"(?:{_YAML_SKIP_LINE})*"
+            rf"(?P<value>{_YAML_ITEM}(?:\r?\n(?:{_YAML_SKIP_LINE})*{_YAML_ITEM})*)",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "secret_assignment",
+        value_only=True,
+        accept=_is_secret_list,
     ),
     # PHP/Ruby hash-rocket assignment: a QUOTED key (PHP ``'password' =>``) or a
     # Ruby symbol key (``:password =>``) followed by ``=>`` and a QUOTED value.
@@ -727,12 +926,8 @@ _PATTERNS: list[Pattern] = [
     Pattern(
         re.compile(
             r"(?P<key>"
-            r"['\"](?!keys?['\"])"
-            r"(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)['\"]"
-            r"|:(?!keys?\b)"
-            r"(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b)"
+            rf"['\"](?!keys?['\"]){_SECRET_NAME_BODY}['\"]"
+            rf"|:(?!keys?\b){_SECRET_NAME_BODY}\b)"
             # Like the JSON ``"key":`` separator, ``=>`` may be wrapped onto
             # its own line or have the value wrapped below it: PHP and Ruby
             # formatters (Pint, php-cs-fixer, RuboCop) break long entries as
@@ -773,7 +968,8 @@ _PATTERNS: list[Pattern] = [
 # Regex matching env var names that look like secrets — catches common naming
 # patterns (KEY, TOKEN, SECRET, etc.) without needing an exhaustive explicit list.
 _SECRET_ENV_RE = re.compile(
-    r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API)", re.IGNORECASE
+    rf"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API|(?:^|_){_PASS_PREFIX}_PASS(?:_|$))",
+    re.IGNORECASE,
 )
 _MIN_SECRET_LEN = 8  # don't redact trivially-short env values (e.g. "true", "1")
 
@@ -837,9 +1033,32 @@ _STATUS_WORD_RE = re.compile(
     r"[.,;:!?)]*\Z"
 )
 _SECRET_NAME_VALUE_RE = re.compile(
-    r"(?:(?:[A-Z][A-Z0-9]*_)+(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?"
+    r"(?:(?:(?:[A-Z][A-Z0-9]*_)+(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?"
     r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?(?=_))"
-    r"(?:_[A-Z0-9]+)*[.,;:!?)]*\Z"
+    r"(?:_[A-Z0-9]+)*"
+    # ``PASS`` only with a known prefix and no tail: ``SUPER_PASS_2024`` is a password.
+    rf"|(?:[A-Z][A-Z0-9]*_)*{_PASS_PREFIX}_PASS)"
+    r"[.,;:!?)]*\Z"
+)
+# Collection/generic type annotations after a prose ``:`` separator, e.g.
+# ``def load(api_keys: list[str]) -> None:``, ``api_keys: dict[str, str]``
+# (captured up to the first space as ``dict[str,``), ``api_keys: string[]``,
+# ``api_keys: Array<string>``. Tight ``NAME=value`` and quoted values stay CRITICAL.
+_TYPE_ANNOTATION_VALUE_RE = re.compile(
+    r"(?:(?:list|dict|set|tuple|frozenset|type|List|Dict|Set|Tuple|FrozenSet"
+    r"|Sequence|MutableSequence|Iterable|Iterator|Mapping|MutableMapping"
+    r"|Collection|Optional|Union|Annotated|Callable|Final|ClassVar|Literal"
+    r"|AbstractSet|Deque|DefaultDict|OrderedDict|Counter)"
+    r"\[[A-Za-z0-9_.|,\[\]]+(?:\](?:\|[A-Za-z0-9_.\[\]]+)*|,)"
+    r"|(?:Array|ReadonlyArray|ReadonlySet|ReadonlyMap|Record|Map|Set|Partial"
+    r"|Required|Readonly|Pick|Omit|Promise|Vec|HashMap|HashSet|BTreeMap"
+    r"|BTreeSet|Option|Result|List|Dictionary|IEnumerable|IReadOnlyList"
+    r"|Collection)<[A-Za-z0-9_.|,<>[\]]+(?:>(?:\[\])*|,)"
+    r"|(?:string|number|boolean|unknown|any|object|bigint|symbol|never|void"
+    r"|String|Object|Integer|Boolean|Byte|Char)(?:\[\])+"
+    r"|\[\](?:string|byte|rune|int\d*|uint\d*|any|interface\{\})"
+    r"|map\[[A-Za-z0-9_]+\][A-Za-z0-9_\[\]*]*)"
+    r"[.,;:!?)}]*\Z"
 )
 
 
@@ -851,8 +1070,9 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
     ``key: the`` or ``token= (<a``. A value wholly wrapped in an inline-code
     span is judged by its inner text, and after a spaced or ``:`` separator a
     wrapped lowercase snake_case identifier (``key: <code>sleep_score</code>``)
-    is prose too, as is a bare status word (``key: confirmed``) or the name of
-    another secret variable (``Key: OPENROUTER_API_KEY is not set``). Tight
+    is prose too, as is a bare status word (``key: confirmed``), the name of
+    another secret variable (``Key: OPENROUTER_API_KEY is not set``), or a
+    collection/generic type annotation (``api_keys: list[str]``). Tight
     ``NAME=value`` stays CRITICAL either way.
     """
     groups = match.re.groupindex
@@ -868,6 +1088,7 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
             len(value) < _MIN_SECRET_LEN
             or _STATUS_WORD_RE.match(value)
             or _SECRET_NAME_VALUE_RE.match(value)
+            or _TYPE_ANNOTATION_VALUE_RE.match(value)
         )
     ):
         return min(severity, Severity.HIGH)
@@ -1147,8 +1368,26 @@ def redact(
                 accepted = discover(match)
                 search_from = match.end() if accepted else match.start() + 1
         else:
-            for match in pat.regex.finditer(text):
+            matches = (
+                _shell_word_matches(pat.regex, text)
+                if pat.shell_word
+                else pat.regex.finditer(text)
+            )
+            for match in matches:
                 discover(match)
+            if pat.accept is _is_not_name_list:
+                # A plural name's list or type value can be joined to the next
+                # assignment (``api_keys=[],token=...``) and swallow its name.
+                # Scan two more copies, one without the plural names and one with
+                # a newline at each joiner. Both keep the offsets, and unlike
+                # restarting inside a value they stay linear.
+                if _PLURAL_SECRET_NAME_RE.search(text):
+                    for unjoined in (
+                        _PLURAL_SECRET_PREFIX_RE.sub(lambda m: "\n" * len(m[0]), text),
+                        _ASSIGNMENT_JOINER_RE.sub("\n", text),
+                    ):
+                        for match in pat.regex.finditer(unjoined):
+                            discover(match)
 
     # Mask the union of crossing spans, retaining the highest-priority detector's
     # category (literal, specific credential, assignment, PII). Adjacent spans

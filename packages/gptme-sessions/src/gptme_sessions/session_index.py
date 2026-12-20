@@ -72,7 +72,8 @@ class IndexRecord(Protocol):
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
 # 9: file mtime of timestamp-free Grok captures moved from started_at to recency_at.
-INDEX_VERSION = 9
+# 10: record refs_error separately on files; rebuild recovers transcripts previously dropped on ref-extraction errors.
+INDEX_VERSION = 10
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -113,7 +114,8 @@ CREATE TABLE files (
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
     error TEXT,
-    file_id TEXT
+    file_id TEXT,
+    refs_error TEXT
 );
 CREATE TABLE turn_rows (
     id INTEGER PRIMARY KEY,
@@ -609,6 +611,18 @@ class BuildStats:
     seconds: float = 0.0
 
 
+# Ledger-derived columns of ``sessions``, written only by ``_join_records``.
+_JOIN_FIELDS = (
+    "record_id",
+    "category",
+    "outcome",
+    "duration_seconds",
+    "token_count",
+    "cost_usd",
+    "deliverables",
+)
+
+
 def _delete_session(conn: sqlite3.Connection, path: str) -> None:
     row = conn.execute("SELECT key FROM sessions WHERE path = ?", (path,)).fetchone()
     if row:
@@ -632,18 +646,32 @@ def _index_file(
     as a change on the next build.
     """
     error = None
+    refs_error = None
     transcript = None
     refs = []
     try:
         transcript = read_transcript(path)
         rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.messages)]
-        refs = extract_transcript_refs(transcript, repo_cache=repo_cache)
     except Exception as exc:  # noqa: BLE001 — one bad trajectory must not stop the build
         error = f"{type(exc).__name__}: {exc}"[:200]
         logger.debug("cannot index %s: %s", path, exc)
 
-    _delete_session(conn, str(path))
     if transcript is not None and error is None:
+        try:
+            refs = extract_transcript_refs(transcript, repo_cache=repo_cache)
+        except Exception as exc:  # noqa: BLE001 — ref extraction is optional enrichment
+            refs_error = f"{type(exc).__name__}: {exc}"[:200]
+            logger.debug("cannot extract refs for %s: %s", path, exc)
+
+    # Keep the last-good row (and its ledger join) when this re-read fails.
+    # A record-less build then still has something to copy onto the next
+    # successful INSERT. Only replace the row after a successful parse.
+    joined = conn.execute(
+        f"SELECT {', '.join(_JOIN_FIELDS)} FROM sessions WHERE path = ?",  # noqa: S608
+        (str(path),),
+    ).fetchone()
+    if transcript is not None and error is None:
+        _delete_session(conn, str(path))
         cur = conn.execute(
             "INSERT INTO sessions (session_id, harness, session_name, project, model,"
             " started_at, last_activity, recency_at, path, turn_count)"
@@ -661,6 +689,12 @@ def _index_file(
                 len(rendered),
             ),
         )
+        if joined:
+            conn.execute(
+                f"UPDATE sessions SET {', '.join(f'{f} = ?' for f in _JOIN_FIELDS)}"  # noqa: S608
+                " WHERE key = ?",
+                (*joined, cur.lastrowid),
+            )
         conn.executemany(
             "INSERT INTO turn_rows (session_key, seq, ts, role, tool_name, is_error, text)"
             " VALUES (?,?,?,?,?,?,?)",
@@ -692,8 +726,9 @@ def _index_file(
             )
     # Failures are remembered too, so a broken file is retried only when it changes.
     conn.execute(
-        "INSERT OR REPLACE INTO files (path, size, mtime_ns, error, file_id) VALUES (?,?,?,?,?)",
-        (str(path), size, mtime_ns, error, file_id),
+        "INSERT OR REPLACE INTO files (path, size, mtime_ns, error, file_id, refs_error)"
+        " VALUES (?,?,?,?,?,?)",
+        (str(path), size, mtime_ns, error, file_id, refs_error),
     )
     return error is None
 
@@ -702,23 +737,25 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
     """Copy session-record fields onto indexed sessions, matched by trajectory.
 
     ``records`` is consumed once and may be a stream: only the joined fields of
-    indexed sessions are kept, never the records themselves.
+    indexed sessions are kept, never the records themselves. The stream is
+    authoritative for the sessions it names: a session it does not name clears
+    its joined fields.
+
+    An empty stream is a no-op, not a clear. A reader-only install and a
+    ``--sessions-dir`` with no ledger both yield an empty iterator, and the CLI
+    cannot distinguish them from a deliberate clear; clearing requires an
+    explicit non-empty record set (or a rebuild, which drops the joins anyway).
+    Callers with no ledger should pass ``records=None`` to ``build_index``.
     """
-    fields = (
-        "record_id",
-        "category",
-        "outcome",
-        "duration_seconds",
-        "token_count",
-        "cost_usd",
-        "deliverables",
-    )
+    fields = _JOIN_FIELDS
     key_by_path = {p: k for p, k in conn.execute("SELECT path, key FROM sessions")}
     wanted: dict[int, tuple[Any, ...]] = {}
     resolved: dict[str, str] = {}
+    seen = False
     for rec in records:
         if not rec.trajectory_path:
             continue
+        seen = True
         raw = rec.trajectory_path
         if raw not in resolved:
             resolved[raw] = raw if raw in key_by_path else os.path.realpath(raw)
@@ -733,6 +770,8 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
                 rec.cost_usd,
                 json.dumps(rec.deliverables) if rec.deliverables else None,
             )
+    if not seen:
+        return
     columns = ", ".join(fields)
     current = {
         row[0]: row[1:]
@@ -761,7 +800,10 @@ def build_index(
     """Bring the index up to date with the trajectories on disk.
 
     Only files whose size, mtime or inode changed are re-read. Sessions whose
-    trajectory no longer exists are dropped, so the result equals a rebuild.
+    trajectory no longer exists are dropped, so the result equals a rebuild given
+    the same ``records``. With ``records=None``, or a stream that yields no
+    records, an incremental run keeps existing ledger fields, while a rebuild
+    (or index version change) leaves them empty.
     """
     began = time.monotonic()
     # Use the same target for validation, locking, deletion and creation.
@@ -817,7 +859,8 @@ def build_index(
                     pending = 0
             if progress:
                 progress(i + 1, len(found))
-        _join_records(conn, () if records is None else records)
+        if records is not None:
+            _join_records(conn, records)
         conn.execute(
             "INSERT OR REPLACE INTO meta VALUES ('updated_at', ?)",
             (datetime.now(timezone.utc).isoformat(timespec="seconds"),),

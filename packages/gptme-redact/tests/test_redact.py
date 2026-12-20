@@ -583,6 +583,89 @@ def test_postgres_passwordless_url_not_matched():
     assert not any(f.category == "connection_string" for f in result.findings)
 
 
+@pytest.mark.parametrize(
+    "conn",
+    [
+        "mongodb://u:abcdefghijklmnop@db.example/app",
+        "mongodb+srv://u:abcdefghijklmnop@cluster0.example/app",
+        "mysql://u:abcdefghijklmnop@db.example/app",
+        "mysql+pymysql://u:abcdefghijklmnop@db.example:3306/app",
+        "mariadb://u:abcdefghijklmnop@db.example/app",
+        "redis://:abcdefghijklmnop@db.example:6379/0",
+        "rediss://default:abcdefghijklmnop@db.example:6380/0",
+        "mssql://u:abcdefghijklmnop@db.example:1433/app",
+        "mssql+pyodbc://u:abcdefghijklmnop@db.example/app",
+        "amqp://u:abcdefghijklmnop@broker.example:5672/",
+        "amqps://u:abcdefghijklmnop@broker.example:5671/vhost",
+    ],
+)
+def test_db_connection_strings_redacted_and_blocked(conn):
+    result = redact(conn)
+    assert "abcdefghijklmnop" not in result.redacted
+    assert result.redacted == "[REDACTED:connection_string]"
+    assert result.blocked is True
+    assert any(f.category == "connection_string" for f in result.findings)
+    assert not any(f.category == "email" for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "conn",
+    [
+        "mongodb://user@host/app",
+        "mysql://user@host:3306/app",
+        "redis://host:6379/0",
+        "mssql://host:1433/app",
+        "amqp://broker.example:5672/",
+    ],
+)
+def test_db_passwordless_urls_not_matched(conn):
+    result = redact(conn)
+    assert conn in result.redacted
+    assert not any(f.category == "connection_string" for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"REDIS_URL":"redis://localhost:6379/0","ADMIN":"ops@example.com"}',
+        '{"REDIS_URL":"redis://localhost:6379","ADMIN":"ops@example.com"}',
+        '{"MYSQL_URL":"mysql://db.internal:3306?ssl=true","OWNER":"dev@example.com"}',
+        "redis://localhost:6379,ops@example.com",
+        "redis://localhost:6379;ops@example.com",
+        '{"MQ":"amqp://broker.example:5672/","OWNER":"ops@example.com"}',
+        '{"DB":"mssql://db.example:1433","OWNER":"ops@example.com"}',
+        "amqps://broker.example:5671,ops@example.com",
+    ],
+)
+def test_db_passwordless_url_followed_by_email_not_matched(text):
+    result = redact(text)
+    assert result.blocked is False
+    assert not any(f.category == "connection_string" for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "conn",
+    [
+        "postgres://u:Ab3/xY9+kLmN0pQr@db.example.com/app",
+        "postgres://u:Ab3#xY9+kLmN0pQr@db.example.com/app",
+        "postgres://u:Ab3?xY9+kLmN0pQr@db.example.com/app",
+        "postgres://u:Ab3'xY9+kLmN0pQr@db.example.com/app",
+        "redis://:q7Lm/Zp2@cache:6379/0",
+        # Digits followed by a delimiter are not necessarily a port.
+        "postgres://u:2024,Secret@db.example.com/app",
+        "redis://:1234/Zp2@cache:6379/0",
+        "redis://:6379/Zp2@cache:6379/0",
+        # Raw double-quote in a password must still be redacted as connection_string.
+        'postgres://u:Xk9"@db.example.com/app',
+        'postgres://u:ab"cd@db.example.com/app',
+    ],
+)
+def test_db_connection_string_unencoded_password_delimiters_redacted(conn):
+    result = redact(conn)
+    assert result.blocked is True
+    assert any(f.category == "connection_string" for f in result.findings)
+
+
 def test_discord_webhook_url_found_but_not_blocked_by_default():
     # HIGH severity — lets an attacker post to the channel but not take over the
     # bot, so it is found and redacted but below the CRITICAL block threshold.

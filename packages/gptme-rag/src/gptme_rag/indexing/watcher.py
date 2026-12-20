@@ -23,6 +23,7 @@ class IndexEventHandler(FileSystemEventHandler):
         indexer: Indexer,
         pattern: str = "**/*.*",
         ignore_patterns: list[str] | None = None,
+        roots: list[Path] | None = None,
     ):
         """Initialize the event handler.
 
@@ -30,9 +31,12 @@ class IndexEventHandler(FileSystemEventHandler):
             indexer: The indexer to update
             pattern: Glob pattern for files to index
             ignore_patterns: List of glob patterns to ignore
+            roots: Watched directories. Symlinks that resolve outside all of
+                them are not indexed. None disables the check.
         """
         self.indexer = indexer
         self.pattern = pattern
+        self._roots = None if roots is None else [Path(os.path.realpath(r)) for r in roots]
         self.ignore_patterns = ignore_patterns or [".git", "__pycache__", "*.pyc"]
         self._pending_updates: set[Path] = set()
         self._last_update = time.time()
@@ -121,6 +125,9 @@ class IndexEventHandler(FileSystemEventHandler):
         resolved_path = path.resolve()
 
         with self._lock:
+            if self._leaves_roots(path):
+                self._drop_replaced_source(path)
+                return
             if self._should_skip_file(path, set()):
                 return
 
@@ -178,29 +185,34 @@ class IndexEventHandler(FileSystemEventHandler):
     def _update_file(self, path: Path) -> None:
         """Update the index while serialized with moves and deletions."""
         logger.debug(f"Processing update for {path}")
+        # Checked again here: the file may have become a link since it was queued.
+        if self._leaves_roots(path):
+            self._drop_replaced_source(path)
+            return
 
         try:
             if not path.exists():
                 logger.debug(f"File no longer exists, skipping: {path}")
                 return
 
-            # Read file content to ensure it's readable
-            content = path.read_text(encoding="utf-8")
+            # Read file content to ensure it's readable. Undecodable bytes must
+            # still reach index_file, which drops the file's previous chunks.
+            content = path.read_text(encoding="utf-8", errors="replace")
             canonical_path = str(path)
 
-            # Delete old versions
-            logger.debug(f"Deleting old versions for {canonical_path}")
-            self.indexer.delete_documents({"source": canonical_path})
-
-            # Index new content
+            # Indexer.index_file add-then-sweeps, so a failed embed keeps the
+            # previous chunks. Do not delete first.
             logger.debug(f"Indexing new content for {canonical_path}")
             n_indexed = self.indexer.index_file(path)
+
+            # Clear search cache to ensure fresh results. A tombstone reindex
+            # (zero documents) also changes what is searchable, so this must
+            # happen before the early return.
+            self.indexer.cache.clear()
+
             if n_indexed == 0:
                 logger.warning(f"No documents indexed for {path}")
                 return
-
-            # Clear search cache to ensure fresh results
-            self.indexer.cache.clear()
 
             # Verify the update
             logger.debug(f"Verifying update for {canonical_path}")
@@ -248,8 +260,12 @@ class IndexEventHandler(FileSystemEventHandler):
                 except Exception as e:
                     logger.warning(f"Error removing old path {src_path} from index: {e}")
 
+            # A move onto an out-of-tree link replaces whatever was indexed there.
+            if self._should_process(dest_str) and self._leaves_roots(Path(dest_str)):
+                self._drop_replaced_source(Path(dest_str))
+
             # Index the file at its new location if it matches our patterns
-            if self._should_process(dest_str):
+            if self._should_process(dest_str) and not self._leaves_roots(Path(dest_str)):
                 logger.info(f"Indexing moved file at new location: {dest_path}")
 
                 # A pending or already-fired timer belongs to the old dest.
@@ -259,21 +275,55 @@ class IndexEventHandler(FileSystemEventHandler):
                 if pending is not None:
                     pending.cancel()
 
-                # Renaming over an existing file (an atomic save) replaces its
-                # content, so drop the old chunks before indexing the new ones.
-                try:
-                    self.indexer.delete_documents({"source": str(dest_path)})
-                    # Invalidate even if the replacement cannot be read/indexed.
-                    self.indexer.cache.clear()
-                except Exception as e:
-                    logger.warning(f"Error removing replaced content for {dest_path}: {e}")
-
-                # Wait for the file to be fully moved and readable
+                # Wait for the file to be fully moved and readable. A transient
+                # read error is retried; if the file is still on disk after all
+                # attempts, keep its old chunks. Only drop old chunks when the
+                # destination is gone or was replaced with non-UTF-8 content.
                 max_attempts = 3
+                content = None
+                read_error: Exception | None = None
                 for attempt in range(max_attempts):
                     try:
-                        # Try to read the file to ensure it's ready
                         content = dest_path.read_text(encoding="utf-8")
+                        break
+                    except UnicodeDecodeError as e:
+                        read_error = e
+                        break
+                    except Exception as e:
+                        read_error = e
+                        if attempt < max_attempts - 1:
+                            logger.warning(f"Error reading moved file (attempt {attempt + 1}): {e}")
+                            time.sleep(0.5)  # Wait before retry
+
+                if content is None:
+                    if isinstance(read_error, UnicodeDecodeError):
+                        logger.error(
+                            f"Failed to decode moved file {dest_path} as UTF-8: {read_error}"
+                        )
+                    else:
+                        logger.error(
+                            f"Failed to read moved file after {max_attempts} attempts: {read_error}"
+                        )
+                    if (
+                        isinstance(read_error, UnicodeDecodeError | FileNotFoundError)
+                        or not dest_path.exists()
+                    ):
+                        try:
+                            self.indexer.delete_documents({"source": str(dest_path)})
+                            # Invalidate even though the new content is unindexable.
+                            self.indexer.cache.clear()
+                        except Exception as e:
+                            logger.warning(f"Error removing replaced content for {dest_path}: {e}")
+                    else:
+                        logger.warning(
+                            f"Keeping existing indexed chunks for {dest_path} after transient read error"
+                        )
+                    return
+
+                # index_file add-then-sweeps, so a failed embed keeps the
+                # destination's previous chunks instead of leaving it unsearchable.
+                for attempt in range(max_attempts):
+                    try:
                         # Index the file
                         self.indexer.index_file(dest_path)
 
@@ -323,6 +373,9 @@ class IndexEventHandler(FileSystemEventHandler):
             logger.debug(f"Skipping non-file: {path}")
             return True
 
+        if self._leaves_roots(path):
+            return True
+
         # Skip persist-dir internals (lock file, chroma sqlite, segment dirs)
         if self._is_persist_path(path):
             logger.debug(f"Skipping persist-dir artifact: {path}")
@@ -346,6 +399,33 @@ class IndexEventHandler(FileSystemEventHandler):
         logger.debug(f"File will be processed: {path}")
         return False
 
+    def _leaves_roots(self, path: Path) -> bool:
+        """Whether ``path`` is a link to something outside every watched directory."""
+        if self._roots is None:
+            return False
+        resolved = Path(os.path.realpath(path))
+        if any(resolved.is_relative_to(root) for root in self._roots):
+            return False
+        logger.warning(f"Skipping symlink that leaves the watched tree: {path} -> {resolved}")
+        return True
+
+    def _drop_replaced_source(self, path: Path) -> None:
+        """Drop chunks stored for a file that has since become an out-of-tree link.
+
+        Sources are stored under the file's resolved path, which was ``path``
+        itself before it turned into a link. Only the leaf is looked up: a link
+        higher up would name another corpus's sources, which are not ours to drop.
+        """
+        parent = Path(os.path.realpath(path.parent))
+        if self._roots is None or not any(parent.is_relative_to(r) for r in self._roots):
+            return
+        source = str(parent / path.name)
+        try:
+            self.indexer.delete_documents({"source": source})
+            self.indexer.cache.clear()
+        except Exception as e:
+            logger.warning(f"Error removing replaced source {source} from index: {e}")
+
     def _is_persist_path(self, path: Path) -> bool:
         """Skip the indexer's persist dir — those files are the index, not corpus."""
         is_persist = getattr(self.indexer, "_is_persist_artifact", None)
@@ -363,16 +443,8 @@ class IndexEventHandler(FileSystemEventHandler):
 
     def _update_index_with_retries(self, path: Path, content: str, max_attempts: int = 5) -> bool:
         """Update index for a file with retries."""
-        canonical_path = str(path.resolve())
-
-        # Delete old versions
-        try:
-            self.indexer.delete_documents({"source": canonical_path})
-            logger.debug(f"Cleared old versions for: {canonical_path}")
-        except Exception as e:
-            logger.warning(f"Error clearing old versions for {canonical_path}: {e}")
-
-        # Try indexing with verification
+        # Try indexing with verification. index_file add-then-sweeps, so a
+        # failed embed keeps the previous chunks.
         for attempt in range(max_attempts):
             try:
                 # Exponential backoff
@@ -444,12 +516,10 @@ class IndexEventHandler(FileSystemEventHandler):
                     else:
                         raise
 
-                # Clear old versions before updating
                 canonical_path = str(path.resolve())
-                self.indexer.delete_documents({"source": canonical_path})
-                logger.debug(f"Cleared old versions of {canonical_path}")
 
-                # Update index
+                # Update index. index_file add-then-sweeps, so a failed embed
+                # keeps the previous chunks.
                 if self._update_index_with_retries(path, current_content):
                     processed_paths.add(canonical_path)
                     logger.info(f"Successfully processed update for {path}")
@@ -524,7 +594,7 @@ class FileWatcher:
         """
         self.indexer = indexer
         self.paths = [Path(p) for p in paths]
-        self.event_handler = IndexEventHandler(indexer, pattern, ignore_patterns)
+        self.event_handler = IndexEventHandler(indexer, pattern, ignore_patterns, roots=self.paths)
         # For tests, use minimal delays
         if update_delay == 0:
             self.event_handler._update_delay = 0.1
@@ -568,7 +638,14 @@ class FileWatcher:
             if meta
             and isinstance(source := meta.get("source"), str)
             and (source == root or source.startswith(prefix) or source in dangling)
-            and not os.path.isfile(source)
+            and (
+                not os.path.isfile(source)
+                # A file under root that was replaced by a link to outside it.
+                or (
+                    source.startswith(prefix)
+                    and not Path(os.path.realpath(source)).is_relative_to(root)
+                )
+            )
         }
         for source in sorted(missing):
             self.indexer.delete_documents({"source": source})

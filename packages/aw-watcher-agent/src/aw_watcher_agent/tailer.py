@@ -29,7 +29,7 @@ from .client import AWClient, Event
 from . import core
 
 # Codex marks shell exits as "Process exited with code N" / "exited with code N".
-_EXIT_CODE_RE = re.compile(r"exited with code (\d+)")
+_EXIT_CODE_RE = re.compile(r"(?:exited with code|Exit code:)\s*(-?\d+)")
 
 # How long an unpaired call that precedes a paired one is held back before it
 # is emitted as a zero-duration crash orphan. Codex can write a slow call's
@@ -130,14 +130,73 @@ class ToolActivity:
         )
 
 
+def _result_statuses(value: Any) -> Iterable[str]:
+    """Statuses of the exec results in one decoded JSON block.
+
+    Scripts can print any JSON, so only Codex's own result shapes count:
+    ``output`` with a ``chunk_id``, or with ``metadata`` in older transcripts.
+    Walk is iterative: printed nested lists must not RecursionError the tailer.
+    """
+    stack: list[Any] = [value]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, list):
+            stack.extend(value)
+            continue
+        if not isinstance(value, dict):
+            continue
+        # Promise.allSettled wraps each result; a rejected entry is a call that threw.
+        if value.get("status") == "fulfilled":
+            stack.append(value.get("value"))
+            continue
+        if value.get("status") == "rejected" and "reason" in value:
+            yield "error"
+            continue
+        metadata = value.get("metadata")
+        if "output" not in value or not ("chunk_id" in value or isinstance(metadata, dict)):
+            continue
+        code = value.get("exit_code")
+        if code is None and isinstance(metadata, dict):
+            code = metadata.get("exit_code")
+        if isinstance(code, int) and not isinstance(code, bool):
+            yield "success" if code == 0 else "error"
+        elif value.get("session_id") is not None:
+            yield "running"
+
+
 def _status_from_output(output: Any) -> str:
-    """Coarse success/error/completed status from a tool call output."""
-    if not isinstance(output, str) or not output.strip():
-        return "completed"
-    match = _EXIT_CODE_RE.search(output)
-    if match:
-        return "success" if match.group(1) == "0" else "error"
-    return "completed"
+    """Coarse success/error/completed status from a tool call output.
+
+    Codex returns either a string or a list of text blocks. In a list, the first
+    block frames the script and later ones hold what it printed, usually one JSON
+    exec result each. One failure makes the call an error. A command that is
+    still running leaves it "completed": the call returned, its outcome is
+    unknown, and the later poll is a separate call.
+    """
+    statuses: set[str] = set()
+    for index, block in enumerate(output if isinstance(output, list) else [output]):
+        text = block.get("text") if isinstance(block, dict) else block
+        if not isinstance(text, str):
+            continue
+        try:
+            value = json.loads(text)
+        except (ValueError, RecursionError):
+            value = None
+        if isinstance(value, (dict, list)):
+            statuses.update(_result_statuses(value))
+        elif index == 0:
+            # Command output follows "Output:" and may quote any exit message.
+            header = re.split(r"^Output:\s*$", text, maxsplit=1, flags=re.MULTILINE)[0]
+            match = _EXIT_CODE_RE.search(header)
+            if match:
+                statuses.add("success" if int(match.group(1)) == 0 else "error")
+            elif header.startswith("Script failed"):
+                statuses.add("error")
+            elif "running with" in header:
+                statuses.add("running")
+    if "error" in statuses:
+        return "error"
+    return "success" if statuses == {"success"} else "completed"
 
 
 def _parse_ts(ts: str) -> datetime | None:

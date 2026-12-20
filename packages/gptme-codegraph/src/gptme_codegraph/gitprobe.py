@@ -1,0 +1,166 @@
+"""Git probes used by source discovery."""
+
+import os
+import subprocess
+from collections.abc import Iterable
+from pathlib import Path
+
+
+def _is_git_worktree(directory: Path) -> bool:
+    """True when ``directory`` is inside a git work tree.
+
+    ``directory/.git`` is only a directory at a repository root. A package
+    subdirectory has no ``.git``, and a linked worktree or submodule stores
+    ``.git`` as a file, so the presence test alone fell back to ``rglob`` and
+    indexed gitignored files there (gptme/gptme-contrib#3406). Asking git
+    covers all of those layouts, as the RAG indexer already does.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        # OSError: git missing, ``directory`` is a file, or it is unreadable.
+        return False
+    return result.returncode == 0 and result.stdout.strip() == "true"
+
+
+def _is_git_worktree_root(directory: Path) -> bool:
+    """True when ``directory`` is the top level of its git work tree.
+
+    ``--show-prefix`` prints the path relative to the top level, so it is empty
+    at the top level itself and ``packages/foo/`` in a subdirectory.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-prefix"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == ""
+
+
+def _is_git_ignored(directory: Path) -> bool | None:
+    """Whether the ignore rules match ``directory`` itself.
+
+    Returns ``True``/``False`` for a definitive answer and ``None`` when git
+    could not answer (error exit, timeout, missing binary). ``check-ignore``
+    exits 0 for "ignored", 1 for "not ignored", and 128 on a fatal error;
+    collapsing 128 into "not ignored" would route an errored probe into the
+    ``git ls-files`` fast path instead of the ``rglob`` fallback.
+
+    ``--no-index`` matters: without it a force-added file inside the directory
+    makes git report the directory as not ignored.
+
+    The work-tree root is never ignored: its repo-relative path is empty, which
+    a bare ``*`` rule matches, so an allowlist ``.gitignore`` (``*`` plus
+    negations) reported the root as ignored and discovery fell back to
+    ``rglob`` over the whole tree.
+
+    A path with an empty basename has the same problem one level down: ``.``
+    normalises to ``pkg/`` for a subdirectory, so the allowlist ``*`` in
+    ``pkg/.gitignore`` matched ``pkg`` itself. Querying the absolute path makes
+    git resolve it to ``pkg`` (non-empty) and match only the rules that apply
+    to the directory, not the ones inside it.
+    """
+    if _is_git_worktree_root(directory):
+        return False
+    try:
+        result = subprocess.run(
+            ["git", "check-ignore", "-q", "--no-index", os.path.abspath(directory)],
+            cwd=directory,
+            capture_output=True,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    return None
+
+
+def _git_source_files(directory: Path, extensions: Iterable[str]) -> set[str] | None:
+    """Source files git knows under ``directory``, or ``None`` on probe failure.
+
+    ``None`` means git could not answer (error exit, timeout, missing binary);
+    the caller must fall back to ``rglob`` rather than read it as "no files".
+
+    -z: NUL-separated, unquoted paths (non-ASCII names stay intact).
+    --cached --recurse-submodules: tracked files, descending into populated
+      submodules. git lists a submodule as a single gitlink, so without the
+      recursion its sources would be missing. git refuses
+      --recurse-submodules together with --others, hence the second call.
+    --others --exclude-standard: new files not yet added.
+    """
+    listed: set[str] = set()
+    for mode in (
+        ("--cached", "--recurse-submodules"),
+        ("--others", "--exclude-standard"),
+    ):
+        try:
+            result = subprocess.run(
+                [
+                    "git",
+                    "ls-files",
+                    "-z",
+                    *mode,
+                    "--",
+                    *(f"*{ext}" for ext in extensions),
+                ],
+                cwd=directory,
+                capture_output=True,
+                timeout=15,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if result.returncode != 0:
+            return None
+        # Raw bytes: os.fsdecode maps names that are not valid in the
+        # filesystem encoding to the same str Path/os.listdir would.
+        listed |= {os.fsdecode(p) for p in result.stdout.split(b"\0") if p}
+    # ``--others`` never descends into a submodule, so an untracked source
+    # file inside a populated one is invisible to the listing above; ask each
+    # submodule work tree itself. Tracked submodule files are already covered
+    # by ``--recurse-submodules``, so the union only adds the untracked ones.
+    for sub in _git_submodule_dirs(directory):
+        nested = _git_source_files(sub, extensions)
+        if nested is None:
+            continue
+        prefix = sub.relative_to(directory).as_posix()
+        listed |= {f"{prefix}/{name}" for name in nested}
+    return listed
+
+
+def _git_submodule_dirs(directory: Path) -> list[Path]:
+    """Populated submodule directories directly under ``directory``."""
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "--stage", "-z"],
+            cwd=directory,
+            capture_output=True,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    if result.returncode != 0:
+        return []
+    dirs = []
+    for entry in result.stdout.split(b"\0"):
+        meta, _, path = entry.partition(b"\t")
+        # Mode 160000 is a gitlink: the submodule's recorded commit.
+        if not path or not meta.startswith(b"160000 "):
+            continue
+        sub = directory / os.fsdecode(path)
+        if sub.is_dir():
+            dirs.append(sub)
+    return dirs

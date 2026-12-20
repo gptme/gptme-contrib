@@ -468,8 +468,8 @@ def test_background_task_commit_via_task_output():
         {"type": "text", "data": "done"},
     ]
     signals = extract_signals_grok(msgs)
-    assert signals["git_commits"] == ["abc1234 fix: x"]
-    assert signals["deliverables"] == ["abc1234 fix: x"]
+    assert signals["git_commits"] == ["fix: x (abc1234)"]
+    assert signals["deliverables"] == ["fix: x (abc1234)"]
 
 
 def test_background_task_commit_via_output_file(tmp_path, monkeypatch):
@@ -500,7 +500,7 @@ def test_background_task_commit_via_output_file(tmp_path, monkeypatch):
         {"type": "end", "sessionId": "session-id"},
     ]
     signals = extract_signals_grok(msgs)
-    assert signals["git_commits"] == ["beef123 feat: y"]
+    assert signals["git_commits"] == ["feat: y (beef123)"]
 
 
 def test_background_task_partial_commit_output_falls_back_to_complete_log(tmp_path, monkeypatch):
@@ -550,8 +550,8 @@ def test_background_task_partial_commit_output_falls_back_to_complete_log(tmp_pa
     ]
 
     assert extract_signals_grok(msgs)["git_commits"] == [
-        "beef123 feat: first",
-        "cafe456 feat: second",
+        "feat: first (beef123)",
+        "feat: second (cafe456)",
     ]
 
 
@@ -733,7 +733,7 @@ def test_task_output_list_result_and_exit_code_error():
         },
     ]
     signals = extract_signals_grok(msgs)
-    assert signals["git_commits"] == ["1234abc m"]
+    assert signals["git_commits"] == ["m (1234abc)"]
     assert signals["error_count"] == 1
 
 
@@ -851,3 +851,62 @@ def test_extract_usage_grok_ignores_invalid_reported_cost(bad):
         end["total_cost_usd"] = bad
     usage = extract_usage_grok([_available_commands(), end])
     assert "cost" not in usage
+
+
+def _shell(command: str, output: str, *, exit_code: int | None = 0) -> list[dict]:
+    raw_output: dict = {"output_for_prompt": output}
+    if exit_code is not None:
+        raw_output["exit_code"] = exit_code
+    return [
+        _tool_call("run_terminal_command", {"command": command}, "tc1"),
+        _tool_call_update("tc1", raw_output=raw_output),
+    ]
+
+
+def test_commit_detail_uses_the_shape_shared_by_other_extractors():
+    """Judges read kind=commit/session_committed; a Grok-only shape is invisible to them."""
+    sigs = extract_signals_grok(
+        _shell(
+            "git commit -m 'fix(web): keep visit'",
+            "[fix/495-visit 909c7f00] fix(web): keep visit\n 2 files changed\n",
+        )
+    )
+    value = "fix(web): keep visit (909c7f00)"
+    assert sigs["git_commits"] == [value]
+    assert sigs["deliverables"] == [value]
+    (detail,) = sigs["deliverable_details"]
+    assert (detail["value"], detail["kind"], detail["provenance_class"]) == (
+        value,
+        "commit",
+        "session_committed",
+    )
+
+
+PR_URL = "https://github.com/ActivityWatch/aw-android/pull/496"
+
+
+def test_created_pr_recorded():
+    sigs = extract_signals_grok(
+        _shell("gh pr create --title x --body-file b.md", f"Creating pull request\n{PR_URL}\n")
+    )
+    assert sigs["prs_submitted"] == ["PR #496"]
+    assert sigs["deliverables"] == [PR_URL]
+    (detail,) = sigs["deliverable_details"]
+    assert (detail["kind"], detail["provenance_class"]) == ("pull_request", "session_committed")
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "exit_code"),
+    [
+        ("gh pr create --title x", f"{PR_URL}\n", 1),
+        ("gh pr create --title x", f"{PR_URL}\n", None),
+        ("gh pr view 496 --json url -q .url", f"{PR_URL}\n", 0),
+        ("rg 'gh pr create' scripts/ ; gh pr list --json url -q '.[].url'", f"{PR_URL}\n", 0),
+        ("gh pr create --title x", f"a pull request for x already exists:\n{PR_URL}\n", 0),
+    ],
+    ids=["failed", "unknown-exit", "not-a-create", "quoted-mention", "already-exists"],
+)
+def test_unproven_pr_not_recorded(command, output, exit_code):
+    sigs = extract_signals_grok(_shell(command, output, exit_code=exit_code))
+    assert sigs["prs_submitted"] == []
+    assert sigs["deliverables"] == []

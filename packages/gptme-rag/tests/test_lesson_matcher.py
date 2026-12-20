@@ -2277,3 +2277,36 @@ class TestSkillNameWordBoundary:
         assert self._hits("python-repl", "use the python-repl")
         assert self._hits("python-repl", "use the python repl")
         assert self._hits("python-repl", "use the pythonrepl")
+
+
+def test_utf8_bom_lesson_is_scanned(tmp_path: Path):
+    """Windows editors may save lessons with a UTF-8 BOM before the frontmatter."""
+    _write_lesson(tmp_path / "bom.md", "\ufeff" + _basic_lesson(["alpha"]))
+
+    lessons = lesson_matcher_mod.scan_lessons([tmp_path])
+
+    assert [lesson["keywords"] for lesson in lessons] == [["alpha"]]
+
+
+def test_frontmatter_fence_ignores_triple_dash_inside_a_scalar():
+    """A ``---`` inside a quoted YAML value must not end the frontmatter (#3416)."""
+    from gptme_rag.lesson_matcher import extract_frontmatter
+
+    content = '---\ndescription: "---"\nmatch:\n  keywords: [alpha]\n---\n# Body\n'
+    fm, body = extract_frontmatter(content)
+    assert fm.get("match", {}).get("keywords") == ["alpha"], fm
+    assert "Body" in body
+
+
+def test_frontmatter_fence_requires_a_whole_line():
+    from gptme_rag.lesson_matcher import extract_frontmatter
+
+    # An opening fence needs its own line; ``---not-a-fence`` is not frontmatter.
+    fm, body = extract_frontmatter("---oops\ndescription: x\n---\n# Body\n")
+    assert fm == {}
+    assert body.startswith("---oops")
+
+    # A closing fence followed by EOF is accepted.
+    fm, body = extract_frontmatter("---\ndescription: x\n---")
+    assert fm.get("description") == "x"
+    assert body == ""

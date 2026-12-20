@@ -174,17 +174,21 @@ class DocumentProcessor:
             True if the file appears to be binary
         """
         # Check file extension first
-        binary_extensions = {".db", ".sqlite3", ".bin", ".pyc", ".so", ".dll", ".exe"}
-        if file_path.suffix.lower() in binary_extensions:
+        if self.is_binary_content(file_path, b""):
             return True
 
         # Read first chunk and check for null bytes
         try:
             with open(file_path, "rb") as f:
-                chunk = f.read(1024)
-                return b"\x00" in chunk
+                return self.is_binary_content(file_path, f.read(1024))
         except OSError:
             return True
+
+    @staticmethod
+    def is_binary_content(file_path: Path, data: bytes) -> bool:
+        """Like ``is_binary_file``, for a file whose bytes were already read."""
+        binary_extensions = {".db", ".sqlite3", ".bin", ".pyc", ".so", ".dll", ".exe"}
+        return file_path.suffix.lower() in binary_extensions or b"\x00" in data[:1024]
 
     def process_file(
         self,

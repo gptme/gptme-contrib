@@ -10,6 +10,7 @@ This module contains:
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -1703,7 +1704,11 @@ def parse_tasks_path(value: str) -> List[Tuple[str, Path]]:
             resolved = path.resolve()
             try:
                 info = resolved.stat()
-            except OSError:
+            except OSError as stat_err:
+                # Python 3.13+ Path.resolve(strict=False) no longer raises
+                # RuntimeError on symlink loops; stat() surfaces ELOOP instead.
+                if stat_err.errno == errno.ELOOP:
+                    raise
                 info = None
         except (OSError, RuntimeError) as e:
             raise ValueError(

@@ -167,6 +167,36 @@ def test_unreadable_transcript_does_not_stop_the_build(corpus: list[Path], tmp_p
     assert build_index(paths=[bad, *corpus]).indexed == 0
 
 
+def test_refs_extractor_failure_keeps_transcript_searchable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _gptme(
+        tmp_path / "logs",
+        "2026-03-01-beta",
+        [("user", "Investigate the flaky websocket test")],
+    )
+    assert build_index(paths=[path]).indexed == 1
+    assert search_index("websocket").results
+
+    def _boom(*_args: object, **_kwargs: object) -> list[object]:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(session_index, "extract_transcript_refs", _boom)
+    with path.open("a") as fh:
+        fh.write(json.dumps({"role": "assistant", "content": "still valid"}) + "\n")
+
+    stats = build_index(paths=[path])
+    assert stats.indexed == 1
+    assert stats.failed == 0
+    assert search_index("websocket").results
+    assert search_index("still valid").results
+    with closing(sqlite3.connect(default_index_path())) as conn:
+        row = conn.execute(
+            "SELECT error, refs_error FROM files WHERE path = ?", (str(path),)
+        ).fetchone()
+    assert row == (None, "RuntimeError: boom")
+
+
 def test_undiscovered_but_existing_session_is_kept(corpus: list[Path]) -> None:
     build_index(paths=corpus)
     assert build_index(paths=corpus[:1]).removed == 0
@@ -281,6 +311,123 @@ def test_index_joins_structural_records_without_sessionrecord(corpus: list[Path]
     build_index(paths=corpus, records=[rec])
     query = "SELECT record_id, outcome, category, deliverables FROM sessions WHERE session_id LIKE '%alpha'"
     assert run_sql(query)[1] == [("rec1", "productive", "code", '["abc123"]')]
+
+
+def test_build_index_without_records_preserves_join_columns(corpus: list[Path]) -> None:
+    rec = SessionRecord(
+        session_id="rec-join",
+        outcome="productive",
+        category="code",
+        deliverables=["abc123"],
+        trajectory_path=str(corpus[0]),
+    )
+    query = "SELECT record_id, outcome, category, deliverables FROM sessions WHERE session_id LIKE '%alpha'"
+    build_index(paths=corpus, records=[rec])
+    assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
+
+    build_index(paths=corpus)
+    assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
+
+
+def test_build_index_without_records_preserves_join_of_changed_session(
+    corpus: list[Path],
+) -> None:
+    rec = SessionRecord(
+        session_id="rec-join",
+        outcome="productive",
+        category="code",
+        deliverables=["abc123"],
+        trajectory_path=str(corpus[0]),
+    )
+    query = "SELECT record_id, outcome, category, deliverables FROM sessions WHERE session_id LIKE '%alpha'"
+    build_index(paths=corpus, records=[rec])
+    with corpus[0].open("a") as f:
+        f.write(corpus[0].read_text().splitlines()[-1] + "\n")
+
+    stats = build_index(paths=corpus)
+
+    assert stats.indexed == 1
+    assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
+
+
+def test_build_index_without_records_preserves_join_after_unreadable_reread(
+    corpus: list[Path],
+) -> None:
+    """A torn/invalid rewrite must not drop the ledger join for records=None.
+
+    The reviewer path: join, write the same invalid UTF-8 prefix
+    ``test_unreadable_transcript_does_not_stop_the_build`` uses, rebuild
+    without records, restore the file, rebuild without records again.
+    """
+    rec = SessionRecord(
+        session_id="rec-join",
+        outcome="productive",
+        category="code",
+        deliverables=["abc123"],
+        trajectory_path=str(corpus[0]),
+    )
+    query = "SELECT record_id, outcome, category, deliverables FROM sessions WHERE session_id LIKE '%alpha'"
+    build_index(paths=corpus, records=[rec])
+    original = corpus[0].read_bytes()
+    corpus[0].write_bytes(b'\xff\xfe{"role": "user"}\n')
+
+    stats = build_index(paths=corpus)
+    assert stats.failed == 1
+    assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
+
+    corpus[0].write_bytes(original)
+    stats = build_index(paths=corpus)
+    assert stats.indexed == 1
+    assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
+    assert read_turns("rec-join")[0] == "2026-03-01-alpha"
+
+
+def test_build_index_with_empty_records_stream_preserves_join_columns(
+    corpus: list[Path],
+) -> None:
+    """An empty stream is a no-op, not a clear (issue #3411).
+
+    A reader-only install or a ``--sessions-dir`` with no ledger yields an empty
+    iterator, which the CLI cannot distinguish from a deliberate clear.
+    """
+    rec = SessionRecord(
+        session_id="rec-join",
+        outcome="productive",
+        category="code",
+        deliverables=["abc123"],
+        trajectory_path=str(corpus[0]),
+    )
+    query = "SELECT record_id, outcome, category, deliverables FROM sessions WHERE session_id LIKE '%alpha'"
+    build_index(paths=corpus, records=[rec])
+    assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
+
+    build_index(paths=corpus, records=iter(()))
+    assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
+
+
+def test_build_index_with_empty_session_store_preserves_join_columns(
+    corpus: list[Path], tmp_path: Path
+) -> None:
+    """The CLI path: ``index_cli`` passes ``SessionStore.iter_all()``, never None.
+
+    With ``--sessions-dir`` pointing at a directory that has no ledger file,
+    ``iter_all`` yields nothing and must not clear the join columns.
+    """
+    rec = SessionRecord(
+        session_id="rec-join",
+        outcome="productive",
+        category="code",
+        deliverables=["abc123"],
+        trajectory_path=str(corpus[0]),
+    )
+    query = "SELECT record_id, outcome, category, deliverables FROM sessions WHERE session_id LIKE '%alpha'"
+    build_index(paths=corpus, records=[rec])
+
+    store = SessionStore(sessions_dir=tmp_path / "empty")
+    assert list(store.iter_all(include_archives=True)) == []
+    build_index(paths=corpus, records=store.iter_all(include_archives=True))
+    assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
+    assert read_turns("rec-join")[0] == "2026-03-01-alpha"
 
 
 def test_indexed_fingerprints_track_source_changes(corpus: list[Path]) -> None:

@@ -606,3 +606,9 @@ def test_search_unknown_doc_memory_type_not_penalised(require_sklearn):
     # must be equal (no extra penalty on the unknown-label doc).
     scores = {h.document.metadata["source"]: h.score for h in hits}
     assert abs(scores["typo.md"] - scores["untagged.md"]) < 1e-6
+
+
+def test_classify_document_frontmatter_utf8_bom(rules: dict):
+    """A UTF-8 BOM before the opening --- must not hide the frontmatter."""
+    content = "\ufeff---\npriority: high\nstate: active\n---\n"
+    assert classify_document("tasks/foo.md", content, rules) == "goal"

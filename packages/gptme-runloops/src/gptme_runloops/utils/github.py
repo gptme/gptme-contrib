@@ -300,7 +300,7 @@ def has_unresolved_bot_reviews(repo: str, pr_number: int) -> tuple[bool, list[st
         comments = thread.get("comments", {}).get("nodes", [])
         if comments:
             first_comment = comments[0]
-            author = first_comment.get("author", {})
+            author = first_comment.get("author") or {}
             username = author.get("login", "")
 
             if is_bot_user(username):

@@ -43,6 +43,11 @@ or footers between entries or after the last one.
 
 ## Entries
 
+## 2026-12-20 - gptodo gate sweep --ungated-interval
+
+- **Action:** optional
+- **Do:** If a `gptodo gate sweep` timer probes legacy waiting tasks with no `gate:` only for the receipt, pass `--ungated-interval 1h` (or longer) so those report-only probes run less often than `--event-interval`; the agent's own releaser can own them. Behaviour is unchanged without the flag.
+
 ## 2026-12-06 - gptme-user-memories plugin retired
 
 - **Action:** required

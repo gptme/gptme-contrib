@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from watchdog.events import FileMovedEvent
+from watchdog.events import FileCreatedEvent, FileModifiedEvent, FileMovedEvent
 
 from gptme_rag.indexing.watcher import FileWatcher
 from gptme_rag.indexing.watcher import IndexEventHandler
@@ -338,7 +338,7 @@ def test_file_watcher_start_prunes_files_deleted_while_stopped(tmp_path, indexer
 
 
 def test_file_watcher_start_prunes_deleted_symlink_targets(tmp_path, indexer):
-    """A symlinked file is indexed under its target, outside the watched root."""
+    """An index built before out-of-tree links were refused can hold their targets."""
     outside = tmp_path / "outside"
     outside.mkdir()
     target = outside / "target.txt"
@@ -348,7 +348,7 @@ def test_file_watcher_start_prunes_deleted_symlink_targets(tmp_path, indexer):
     (watched / "link.txt").symlink_to(target)
     # A symlink loop must not stop the watcher from starting.
     (watched / "loop.txt").symlink_to(watched / "loop.txt")
-    indexer.index_directory(watched, "**/*.*")
+    indexer.index_file(target)
     indexed_target = str(target.resolve())
     assert indexed_target in _indexed_sources(indexer)
     target.unlink()
@@ -357,3 +357,336 @@ def test_file_watcher_start_prunes_deleted_symlink_targets(tmp_path, indexer):
         sources = _indexed_sources(indexer)
 
     assert indexed_target not in sources
+
+
+def _watched_tree_with_links(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A watched dir holding one link to a file outside it and one to a file inside."""
+    secret = tmp_path / "secret.txt"
+    secret.write_text("outside the watched tree")
+    watched = tmp_path / "watched"
+    (watched / "docs").mkdir(parents=True)
+    (watched / "docs" / "note.txt").write_text("inside the watched tree")
+    (watched / "escape.txt").symlink_to(secret)
+    (watched / "alias.txt").symlink_to(watched / "docs" / "note.txt")
+    return watched, watched / "escape.txt", watched / "alias.txt"
+
+
+def test_watcher_events_do_not_follow_links_out_of_the_tree(tmp_path):
+    watched, escape, alias = _watched_tree_with_links(tmp_path)
+    handler = IndexEventHandler(_RecordingIndexer(tmp_path / "index"), roots=[watched])
+    try:
+        handler.on_created(FileCreatedEvent(str(escape)))
+        handler.on_modified(FileModifiedEvent(str(escape)))
+        assert not handler._timers
+
+        handler.on_created(FileCreatedEvent(str(alias)))
+        assert list(handler._timers) == [alias.resolve()]
+    finally:
+        handler.cancel_pending_updates()
+
+
+def test_watcher_move_does_not_follow_links_out_of_the_tree(tmp_path):
+    watched, escape, alias = _watched_tree_with_links(tmp_path)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, roots=[watched])
+
+    handler.on_moved(FileMovedEvent(str(watched / "old.txt"), str(escape)))
+    assert indexer.indexed == []
+
+    handler.on_moved(FileMovedEvent(str(watched / "old.txt"), str(alias)))
+    assert indexer.indexed == [alias.resolve()]
+
+
+def test_watcher_rechecks_links_when_a_queued_update_runs(tmp_path):
+    """A queued file can be replaced by a link before its debounce timer fires."""
+    watched, _, _ = _watched_tree_with_links(tmp_path)
+    queued = watched / "queued.txt"
+    queued.symlink_to(tmp_path / "secret.txt")
+    indexer = _RecordingIndexer(tmp_path / "index")
+
+    IndexEventHandler(indexer, roots=[watched])._process_update(queued)
+
+    assert indexer.indexed == []
+
+
+def test_file_watcher_does_not_index_links_out_of_the_tree(tmp_path, indexer):
+    """Covers both the initial scan and a link created while watching."""
+    watched, _, _ = _watched_tree_with_links(tmp_path)
+    secret = str((tmp_path / "secret.txt").resolve())
+    later = watched / "later.txt"
+
+    with FileWatcher(indexer, [str(watched)], update_delay=0):
+        assert secret not in _indexed_sources(indexer)
+        (watched / "escape2.txt").symlink_to(secret)
+        later.write_text("written after the link, so its event comes second")
+        deadline = time.time() + 15
+        while str(later.resolve()) not in _indexed_sources(indexer):
+            assert time.time() < deadline, "watcher never indexed the sentinel file"
+            time.sleep(0.1)
+        sources = _indexed_sources(indexer)
+
+    assert str((watched / "docs" / "note.txt").resolve()) in sources
+    assert secret not in sources
+
+
+class _FailingReindexIndexer:
+    """Indexer that records deletes and fails the subsequent reindex."""
+
+    def __init__(self, persist_directory):
+        self.cache = _RecordingCache()
+        self.persist_directory = persist_directory
+        self.deleted: list[dict] = []
+
+    def delete_documents(self, where: dict) -> None:
+        self.deleted.append(where)
+
+    def index_file(self, _path) -> int:
+        raise RuntimeError("embedding backend unavailable")
+
+    def search(self, *args, **kwargs):
+        return [], [], None
+
+    def verify_document(self, path, content=None) -> bool:
+        return False
+
+
+def test_watcher_update_keeps_old_chunks_when_reindex_fails(tmp_path):
+    """FileWatcher must not delete a source before a reindex that can fail.
+
+    Indexer.index_file already add-then-sweeps so a failed embed keeps the
+    previous chunks. The watcher used to delete first, then swallow the
+    exception, leaving a file that still exists on disk unsearchable.
+    """
+    path = tmp_path / "note.md"
+    path.write_text("hello")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+
+    IndexEventHandler(indexer)._update_file(path)
+
+    assert indexer.deleted == []
+
+
+def test_watcher_retries_keep_old_chunks_when_reindex_fails(tmp_path):
+    path = tmp_path / "note.md"
+    path.write_text("hello")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+
+    with pytest.raises(RuntimeError, match="embedding backend unavailable"):
+        IndexEventHandler(indexer)._update_index_with_retries(path, "hello", max_attempts=1)
+
+    assert indexer.deleted == []
+
+
+def test_watcher_empty_file_drops_old_chunks(tmp_path, indexer):
+    """Emptying a file through the watcher must not leave its old chunks searchable.
+
+    Removing the watcher's pre-delete is safe because ``Indexer.index_file``
+    sweeps even when the file yields zero new documents (a tombstone).
+    """
+    path = (tmp_path / "note.md").resolve()
+    path.write_text("stale zebra content")
+    IndexEventHandler(indexer)._update_file(path)
+    assert indexer.collection.get(where={"source": str(path)})["documents"]
+
+    path.write_text("")
+    IndexEventHandler(indexer)._update_file(path)
+
+    assert indexer.collection.get(where={"source": str(path)})["documents"] == []
+
+
+def test_watcher_empty_file_invalidates_cached_search(tmp_path, indexer):
+    """Emptying a file must invalidate cached search results, not just rows.
+
+    Each update verifies itself with a search, which populates the result
+    cache. A tombstone reindex (zero documents) still changes what is
+    searchable, so the cache must be cleared before the early return.
+    """
+    path = (tmp_path / "note.md").resolve()
+    path.write_text("stale zebra content")
+    handler = IndexEventHandler(indexer)
+    handler._update_file(path)
+    assert indexer.search("stale zebra content", n_results=1)[0]
+
+    path.write_text("")
+    handler._update_file(path)
+
+    assert indexer.search("stale zebra content", n_results=1)[0] == []
+
+
+def test_watcher_move_keeps_dest_chunks_when_reindex_fails(tmp_path):
+    """Atomic-save on_moved must not drop the destination before reindex."""
+    src = tmp_path / "note.md.tmp"
+    dest = tmp_path / "note.md"
+    src.write_text("hello")
+    dest.write_text("old")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer)._process_move(event)
+
+    dest_where = {"source": str(dest.resolve())}
+    assert dest_where not in indexer.deleted
+
+
+class _FlakyReindexIndexer(_FailingReindexIndexer):
+    """Fails ``index_file`` a fixed number of times, then records success."""
+
+    def __init__(self, persist_directory, failures: int):
+        super().__init__(persist_directory)
+        self.failures = failures
+        self.index_calls: list = []
+
+    def index_file(self, path) -> int:
+        self.index_calls.append(path)
+        if len(self.index_calls) <= self.failures:
+            raise RuntimeError("embedding backend unavailable")
+        return 1
+
+    def search(self, *args, **kwargs):
+        if not self.index_calls:
+            return [], [], None
+        doc = SimpleNamespace(metadata={"source": str(self.index_calls[-1])})
+        return [doc], [], None
+
+
+def test_watcher_move_retries_a_failed_reindex_without_dropping_chunks(tmp_path, monkeypatch):
+    """A transient index failure on a move is retried, not treated as final.
+
+    The move path must not delete the destination before reindexing: it retries
+    the index call (``max_attempts``), so one failed embed neither loses the
+    previous chunks nor skips the new content.
+    """
+    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    src = tmp_path / "note.md.tmp"
+    dest = tmp_path / "note.md"
+    src.write_text("hello")
+    dest.write_text("old")
+    indexer = _FlakyReindexIndexer(tmp_path / "index", failures=2)
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer)._process_move(event)
+
+    assert {"source": str(dest.resolve())} not in indexer.deleted
+    assert len(indexer.index_calls) == 3
+
+
+def test_watcher_move_drops_dest_chunks_when_content_unreadable(tmp_path, monkeypatch):
+    """An unreadable replacement drops the old dest chunks after all read attempts.
+
+    This is the only remaining delete on a move, and it is deliberate: the
+    destination was replaced on disk, so its previous chunks describe content
+    that no longer exists there. It runs only after the read retries are
+    exhausted; the pre-fix code deleted before even trying to read.
+    """
+    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    src = tmp_path / "note.md.tmp"
+    dest = tmp_path / "note.md"
+    src.write_text("hello")
+    dest.write_bytes(b"\xff\xfe\x00binary")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer)._process_move(event)
+
+    assert {"source": str(dest.resolve())} in indexer.deleted
+
+
+def test_watcher_move_keeps_dest_chunks_on_transient_read_error(tmp_path, monkeypatch):
+    """A transient read error (e.g. PermissionError) on a file that still exists
+    on disk must keep the destination's old chunks instead of dropping them."""
+    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    src = tmp_path / "note.md.tmp"
+    dest = tmp_path / "note.md"
+    src.write_text("hello")
+    dest.write_text("old")
+    resolved_dest = dest.resolve()
+
+    orig_read_text = Path.read_text
+
+    def _failing_read_text(self, *args, **kwargs):
+        if self == resolved_dest:
+            raise PermissionError("file temporarily locked")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _failing_read_text)
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer)._process_move(event)
+
+    assert {"source": str(resolved_dest)} not in indexer.deleted
+
+
+def test_watcher_move_drops_dest_chunks_without_retry_on_unicode_decode_error(
+    tmp_path, monkeypatch
+):
+    """Replacing a destination with non-UTF-8 bytes drops old chunks immediately
+    without retrying the read loop."""
+    sleep_calls: list[float] = []
+    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", sleep_calls.append)
+    src = tmp_path / "note.md.tmp"
+    dest = tmp_path / "note.md"
+    src.write_text("hello")
+    dest.write_bytes(b"\xff\xfe\x00binary")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer)._process_move(event)
+
+    assert {"source": str(dest.resolve())} in indexer.deleted
+    assert sleep_calls == []
+
+
+def _replace_indexed_note_with_escaping_link(tmp_path, indexer):
+    """An indexed file that is later replaced by a link to a file outside the tree."""
+    watched, _, _ = _watched_tree_with_links(tmp_path)
+    note = watched / "docs" / "note.txt"
+    indexer.index_file(note)
+    indexed = str(note.resolve())
+    assert indexed in _indexed_sources(indexer)
+    note.unlink()
+    note.symlink_to(tmp_path / "secret.txt")
+    return watched, note, indexed
+
+
+def test_watcher_drops_chunks_of_a_file_replaced_by_an_escaping_link(tmp_path, indexer):
+    watched, note, indexed = _replace_indexed_note_with_escaping_link(tmp_path, indexer)
+    handler = IndexEventHandler(indexer, roots=[watched])
+    try:
+        handler.on_modified(FileModifiedEvent(str(note)))
+        assert not handler._timers
+    finally:
+        handler.cancel_pending_updates()
+
+    assert indexed not in _indexed_sources(indexer)
+
+
+def test_watcher_drops_chunks_when_a_queued_update_finds_an_escaping_link(tmp_path, indexer):
+    watched, note, indexed = _replace_indexed_note_with_escaping_link(tmp_path, indexer)
+    handler = IndexEventHandler(indexer, roots=[watched])
+
+    # The timer was queued while the file was regular, so it carries the plain path.
+    handler._process_update(watched / "docs" / "note.txt")
+
+    assert indexed not in _indexed_sources(indexer)
+
+
+def test_watcher_drops_chunks_when_a_move_lands_an_escaping_link(tmp_path, indexer):
+    watched, note, indexed = _replace_indexed_note_with_escaping_link(tmp_path, indexer)
+    handler = IndexEventHandler(indexer, roots=[watched])
+
+    handler.on_moved(FileMovedEvent(str(watched / "elsewhere.txt"), str(note)))
+
+    assert indexed not in _indexed_sources(indexer)
+
+
+def test_file_watcher_start_prunes_files_replaced_by_escaping_links(tmp_path, indexer):
+    """After a restart, a source that is now a link out of the tree must not linger."""
+    watched, _, indexed = _replace_indexed_note_with_escaping_link(tmp_path, indexer)
+    secret = str((tmp_path / "secret.txt").resolve())
+
+    with FileWatcher(indexer, [str(watched)], update_delay=0):
+        sources = _indexed_sources(indexer)
+
+    assert indexed not in sources
+    assert secret not in sources

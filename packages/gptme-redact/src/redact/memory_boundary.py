@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from redact import Severity, redact
+from redact.canonicalize import _DEFAULT_IGNORABLE_CHARS
 
 CLASSIFICATIONS = (
     "durable_project_memory",
@@ -100,10 +101,14 @@ def _safe_metadata(value: str) -> str:
     escape, distinct unsafe names do not collapse into a false collision, and
     equal names still participate in nearest-root resolution. No env reads.
     """
-    if (
-        _METADATA_ASSIGNMENT.search(value)
-        or _CREDENTIAL_SHAPE.search(value)
-        or redact(value, block_severity=Severity.HIGH).blocked
+    # Invisible characters split a name or key shape, so check both views, as
+    # _has_credential does for file content. The hash covers the raw value.
+    visible = "".join(c for c in value if c not in _DEFAULT_IGNORABLE_CHARS)
+    if any(
+        _METADATA_ASSIGNMENT.search(view)
+        or _CREDENTIAL_SHAPE.search(view)
+        or redact(view, block_severity=Severity.HIGH).blocked
+        for view in dict.fromkeys((value, visible))
     ):
         digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
         return f"[REDACTED:sha256:{digest}]"
@@ -293,6 +298,26 @@ def _infer_layer(rel_path: Path, frontmatter: dict[str, str]) -> str:
     return "unknown"
 
 
+def _has_credential(text: str) -> bool:
+    """True if ``text`` looks like it holds a credential.
+
+    Invisible characters (a BOM left by concatenation, a pasted zero-width
+    space) break the line anchor or split the variable name, so the text is
+    also checked without them. The raw text is checked too: removing one can
+    join a token to the word before it.
+    """
+    visible = "".join(c for c in text if c not in _DEFAULT_IGNORABLE_CHARS)
+    return any(
+        _CREDENTIAL_ASSIGNMENT.search(view)
+        or _CREDENTIAL_SHAPE.search(view)
+        # Reuse credential coverage without collecting process-env literals or
+        # treating MEDIUM-severity contextual PII as a credential. The redacted
+        # copy is discarded: this auditor never rewrites source content.
+        or redact(view, block_severity=Severity.HIGH).blocked
+        for view in dict.fromkeys((text, visible))
+    )
+
+
 def _classify(
     text: str, rel_path: Path, frontmatter: dict[str, str]
 ) -> tuple[str, float, str]:
@@ -306,14 +331,7 @@ def _classify(
     parent_parts = {p.lower() for p in rel_path.parts[:-1]}
 
     # 1. Leakage — always wins.
-    if (
-        _CREDENTIAL_ASSIGNMENT.search(text)
-        or _CREDENTIAL_SHAPE.search(text)
-        # Reuse credential coverage without collecting process-env literals or
-        # treating MEDIUM-severity contextual PII as a credential. The redacted
-        # copy is discarded: this auditor never rewrites source content.
-        or redact(text, block_severity=Severity.HIGH).blocked
-    ):
+    if _has_credential(text):
         return (
             "ambiguous_leakage",
             0.99,
@@ -386,6 +404,25 @@ def _classify(
     )
 
 
+def _read_text(file_path: Path) -> tuple[str, bool]:
+    """Return ``(text, inspectable)`` for one file.
+
+    ``inspectable`` is False when the bytes are not plain UTF-8 text: invalid
+    UTF-8, or NUL bytes. BOM-less UTF-16 of ASCII is *valid* UTF-8 with a NUL
+    between characters, which splits every credential past all the patterns.
+    The lossy text is still returned so metadata and cache markers can be read.
+    """
+    raw = file_path.read_bytes()
+    try:
+        # utf-8-sig: a leading BOM would otherwise hide the frontmatter block.
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8-sig", errors="replace"), False
+    # The line-anchored checks only know "\n". Old Mac, form-feed and Unicode
+    # separators also start a new line for whoever reads the note.
+    return "\n".join(text.splitlines()), "\x00" not in text
+
+
 def classify_file(
     path: str | Path,
     *,
@@ -419,9 +456,18 @@ def classify_file(
             },
         )
 
-    text = file_path.read_text(encoding="utf-8", errors="replace")
+    text, inspectable = _read_text(file_path)
     frontmatter = _frontmatter_scalars(text)
     classification, confidence, rationale = _classify(text, rel, frontmatter)
+    if not inspectable and _MIGRATION[classification][1]:
+        # The credential check could not read this content, so no signal below it
+        # may migrate the file. The classes this skips never migrate anyway:
+        # ``cache`` is dropped and ``ambiguous_leakage`` is already refused.
+        classification, confidence, rationale = (
+            "ambiguous_leakage",
+            0.0,
+            "content is not plain UTF-8 text and was not inspected; requires operator review",
+        )
     safe_path = _safe_metadata(str(rel))
     if safe_path != str(rel):
         classification, confidence, rationale = (
@@ -430,12 +476,13 @@ def classify_file(
             "path contains credential-like material",
         )
 
-    layer = _infer_layer(rel, frontmatter)
-    name = _safe_metadata(frontmatter.get("name") or rel.stem)
+    # Text that was not inspected is decoded lossily, so a credential split by a
+    # bad byte no longer matches any pattern. Nothing read from it is reported.
+    reported = frontmatter if inspectable else {}
+    layer = _infer_layer(rel, reported)
+    name = _safe_metadata(reported.get("name") or rel.stem)
     supersedes = (
-        _safe_metadata(frontmatter["supersedes"])
-        if frontmatter.get("supersedes")
-        else None
+        _safe_metadata(reported["supersedes"]) if reported.get("supersedes") else None
     )
 
     action, migrates = _MIGRATION[classification]

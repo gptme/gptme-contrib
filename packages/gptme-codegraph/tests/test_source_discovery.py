@@ -153,3 +153,171 @@ def test_sqlite_cache_stays_fresh_with_relative_directory(tmp_path, monkeypatch)
         assert cache.load() is not None
     finally:
         cache.close()
+
+
+# --- Finding 2 (#3406): git layout detection must not require a .git directory ---
+def test_iter_source_files_respects_gitignore_in_subdirectory(tmp_path):
+    root = _repo(tmp_path / "repo")
+    pkg = root / "pkg"
+    pkg.mkdir()
+    (root / ".gitignore").write_text("pkg/ignored.py\n")
+    (pkg / "keep.py").write_text("def keep():\n    pass\n")
+    (pkg / "ignored.py").write_text("def ignored():\n    pass\n")
+    _git(root, "add", "pkg/keep.py", ".gitignore")
+    listed = {p.name for p in core._iter_source_files(pkg)}
+    assert listed == {"keep.py"}, listed
+
+
+def test_iter_source_files_respects_gitignore_in_linked_worktree(tmp_path):
+    main = _repo(tmp_path / "main")
+    (main / "keep.py").write_text("def keep():\n    pass\n")
+    (main / ".gitignore").write_text("ignored.py\n")
+    _git(main, "add", "keep.py", ".gitignore")
+    _git(main, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    linked = tmp_path / "linked"
+    _git(main, "worktree", "add", "-q", str(linked))
+    # .git is a file in a linked worktree.
+    assert (linked / ".git").is_file()
+    (linked / "ignored.py").write_text("def ignored():\n    pass\n")
+    listed = {p.name for p in core._iter_source_files(linked)}
+    assert listed == {"keep.py"}, listed
+
+
+def test_iter_source_files_on_a_file_does_not_raise(tmp_path):
+    # ``--directory a.py`` passes a regular file as cwd: NotADirectoryError.
+    f = tmp_path / "a.py"
+    f.write_text("def a():\n    pass\n")
+    assert core._iter_source_files(f) == []
+
+
+def test_iter_source_files_indexes_gitignored_directory(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("vendor/\n")
+    (repo / "vendor").mkdir()
+    (repo / "vendor" / "lib.py").write_text("def lib():\n    pass\n")
+    _git(repo, "add", ".gitignore")
+    # Asking about the ignored directory itself: git lists nothing there, but
+    # the sources are what the user pointed at.
+    listed = {p.name for p in core._iter_source_files(repo / "vendor")}
+    assert listed == {"lib.py"}, listed
+    # The repo root still honours the ignore rule.
+    assert {p.name for p in core._iter_source_files(repo)} == set()
+
+
+def test_iter_source_files_ignored_directory_with_force_added_file(tmp_path):
+    # ``git add -f vendor/a.py`` makes ``ls-files`` list one file in an ignored
+    # directory; discovery must not flip between "one file" and "all files".
+    repo = _repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("vendor/\n")
+    (repo / "vendor").mkdir()
+    (repo / "vendor" / "a.py").write_text("def a():\n    pass\n")
+    (repo / "vendor" / "b.py").write_text("def b():\n    pass\n")
+    _git(repo, "add", ".gitignore")
+    before = {p.name for p in core._iter_source_files(repo / "vendor")}
+    _git(repo, "add", "-f", "vendor/a.py")
+    after = {p.name for p in core._iter_source_files(repo / "vendor")}
+    assert before == after == {"a.py", "b.py"}, (before, after)
+
+
+def test_iter_source_files_probe_error_falls_back_to_rglob(tmp_path, monkeypatch):
+    # ``git check-ignore`` exits 128 on a fatal error, not 1 ("not ignored").
+    # A 128 must not be read as "not ignored" and route discovery into the
+    # ``git ls-files`` fast path, whose empty answer would drop every source
+    # file; an errored probe must fall back to rglob instead.
+    d = tmp_path / "proj"
+    d.mkdir()
+    (d / "keep.py").write_text("def keep():\n    pass\n")
+
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        # Answer each probe specifically: a blanket "true" for every rev-parse
+        # would make ``_is_git_worktree_root`` report the directory as the
+        # work-tree root, and ``_is_git_ignored`` would return False through
+        # that special case instead of reaching the 128 this test is about.
+        if "--is-inside-work-tree" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "true\n", "")
+        if "--show-prefix" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "proj/\n", "")
+        if "check-ignore" in cmd:
+            return subprocess.CompletedProcess(cmd, 128, "", "fatal: bad")
+        if "ls-files" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    listed = {p.name for p in core._iter_source_files(d)}
+    assert listed == {"keep.py"}, listed
+
+
+_IDENTITY = (
+    "-c",
+    "user.name=codegraph-test",
+    "-c",
+    "user.email=codegraph@example.invalid",
+)
+
+
+def _commit(d: Path, message: str = "test") -> None:
+    _git(d, *_IDENTITY, "commit", "-q", "-m", message)
+
+
+# An allowlist .gitignore (``*`` plus negations) matches the empty path that
+# ``git check-ignore .`` normalises to, so the work-tree root itself looked
+# ignored and discovery fell back to rglob over the whole tree.
+def test_iter_source_files_allowlist_root_is_not_ignored(tmp_path):
+    d = _repo(tmp_path / "repo")
+    (d / ".gitignore").write_text("*\n!.gitignore\n!keep.py\n")
+    (d / "keep.py").write_text("def keep():\n    pass\n")
+    _git(d, "add", "-f", ".gitignore", "keep.py")
+    (d / "ignored.py").write_text("def ignored():\n    pass\n")
+    assert core._iter_source_files(d) == [d / "keep.py"]
+
+
+# The same allowlist one level down: ``.`` normalises to ``pkg/``, whose empty
+# basename a bare ``*`` matched, so ``pkg`` itself looked ignored and discovery
+# fell back to rglob, indexing ``ignored.py`` for the package layout this PR
+# sets out to fix.
+def test_iter_source_files_allowlist_subdirectory_is_not_ignored(tmp_path):
+    d = _repo(tmp_path / "repo")
+    pkg = d / "pkg"
+    pkg.mkdir()
+    (pkg / ".gitignore").write_text("*\n!.gitignore\n!keep.py\n")
+    (pkg / "keep.py").write_text("def keep():\n    pass\n")
+    _git(d, "add", "-f", "pkg/.gitignore", "pkg/keep.py")
+    (pkg / "ignored.py").write_text("def ignored():\n    pass\n")
+    assert core._iter_source_files(pkg) == [pkg / "keep.py"]
+
+
+# git lists a submodule as a single gitlink, so ``ls-files`` returned nothing
+# for its sources; discovery must descend into populated submodules.
+def test_iter_source_files_descends_into_submodule(tmp_path):
+    sub = _repo(tmp_path / "sub")
+    (sub / "mod.py").write_text("def mod():\n    pass\n")
+    _git(sub, "add", ".")
+    _commit(sub)
+
+    repo = _repo(tmp_path / "repo")
+    (repo / "app.py").write_text("def app():\n    pass\n")
+    _git(
+        repo,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        str(sub),
+        "libs/mod",
+    )
+    _git(repo, "add", ".")
+    _commit(repo)
+
+    listed = {p.relative_to(repo).as_posix() for p in core._iter_source_files(repo)}
+    assert "app.py" in listed, listed
+    assert "libs/mod/mod.py" in listed, listed
+
+    # ``--others`` does not descend into a submodule either: a file added in
+    # the submodule work tree but not committed there must still be indexed.
+    (repo / "libs" / "mod" / "new.py").write_text("def new():\n    pass\n")
+    listed = {p.relative_to(repo).as_posix() for p in core._iter_source_files(repo)}
+    assert "libs/mod/new.py" in listed, listed
