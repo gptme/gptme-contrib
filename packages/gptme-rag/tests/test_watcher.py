@@ -1315,5 +1315,23 @@ def test_linked_directory_event_does_not_drop_the_targets_chunks(tmp_path, monke
 
     handler.on_created(FileCreatedEvent(str(root / "linkdir" / "x.md")))
     handler.on_modified(FileModifiedEvent(str(root / "linkdir" / "x.md")))
+    for timer in list(handler._timers.values()):  # fire what the events queued
+        timer.function(*timer.args, **timer.kwargs)
 
     assert deleted == []
+
+
+def test_replaced_source_is_dropped_without_roots(tmp_path):
+    """With roots=None a symlink above the tree (like /tmp, /var) must not disable the drop."""
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    (tmp_path / "alias").symlink_to(outer, target_is_directory=True)
+    (outer / "ignored.md").write_text("now a link")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted: list[dict] = []
+    indexer.delete_documents = deleted.append  # type: ignore[method-assign]
+    handler = IndexEventHandler(indexer, pattern="*.md")
+
+    handler._drop_replaced_source(tmp_path / "alias" / "ignored.md")
+
+    assert deleted == [{"source": str(outer / "ignored.md")}]

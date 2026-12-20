@@ -57,7 +57,7 @@ class IndexEventHandler(FileSystemEventHandler):
             # Indexed before it became ignored: drop the now-stale chunks
             # instead of leaving outdated content searchable.
             # Keep the link's target intact, but remove its former regular source.
-            if os.path.islink(src):
+            if os.path.islink(src) or self._under_linked_directory(Path(src)):
                 with self._lock:
                     self._drop_replaced_source(Path(src))
             else:
@@ -575,10 +575,15 @@ class IndexEventHandler(FileSystemEventHandler):
         """Whether a symlinked directory sits between a watched root and ``path``'s leaf.
 
         Resolving such a path names the link target's file, not the alias leaf.
+        Without ``roots`` there is no boundary to walk up to, so the check is off
+        (like the other root checks) instead of reacting to links such as
+        ``/var`` or ``/tmp`` above the watched tree.
         """
+        if self._roots is None:
+            return False
         parent = Path(os.path.abspath(path.parent))
         while True:
-            if self._roots is not None and Path(os.path.realpath(parent)) in self._roots:
+            if Path(os.path.realpath(parent)) in self._roots:
                 return False
             if parent.is_symlink():
                 return True
