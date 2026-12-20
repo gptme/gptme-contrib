@@ -1082,8 +1082,9 @@ def extract_session_name(harness: str, path: Path) -> str | None:
 def extract_project(harness: str, path: Path) -> str | None:
     """Extract the project/workspace from a discovered session path.
 
-    - **claude-code**: decode the project directory name via
-      :func:`decode_cc_project_path` (e.g. ``-Users-erb-myproj`` → ``/Users/erb/myproj``)
+    - **claude-code**: the transcript's ``cwd`` when it matches the project
+      directory name, else the lossy :func:`decode_cc_project_path`
+      (e.g. ``-Users-erb-myproj`` → ``/Users/erb/myproj``)
     - **gptme**: read ``workspace`` from the session's ``config.toml``
     - **codex**: read ``payload.cwd`` from the first event in the JSONL file
     - **pi**: read ``cwd`` from the native session header
@@ -1092,8 +1093,12 @@ def extract_project(harness: str, path: Path) -> str | None:
     """
     if harness == "claude-code":
         # path is a JSONL file inside a project dir
-        project_dir_name = path.parent.name
-        return decode_cc_project_path(project_dir_name)
+        dir_name = path.parent.name
+        cwd = extract_cc_cwd(path)
+        # A cwd that doesn't encode to the dir name is from a session that moved.
+        if cwd and re.sub(r"[^A-Za-z0-9]", "-", cwd) == dir_name:
+            return cwd
+        return decode_cc_project_path(dir_name)
     elif harness == "gptme":
         # path is either the session dir or conversation.jsonl inside it
         session_dir = path.parent if path.suffix == ".jsonl" else path
