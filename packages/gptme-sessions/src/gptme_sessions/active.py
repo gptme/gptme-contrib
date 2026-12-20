@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from .discovery import (
+    _get_agy_brain_dir,
     _get_claude_home,
     _get_codex_sessions_dir,
     _get_gptme_logs_dir,
@@ -339,8 +340,8 @@ def _cc_registry(pid: int) -> dict[str, Any]:
     return data if isinstance(data, dict) and data.get("pid") == pid else {}
 
 
-def _open_trajectory(pid: int, roots: list[Path]) -> Path | None:
-    """First open ``*.jsonl`` fd of *pid* under one of *roots* (Linux only)."""
+def _open_trajectory(pid: int, roots: list[Path], suffix: str = ".jsonl") -> Path | None:
+    """First open ``*<suffix>`` fd of *pid* under one of *roots* (Linux only)."""
     # /proc fd targets are canonical; env-derived roots may still be symlinks.
     resolved_roots = [root.resolve() for root in roots]
     try:
@@ -352,9 +353,27 @@ def _open_trajectory(pid: int, roots: list[Path]) -> Path | None:
             target = Path(os.readlink(fd)).resolve()
         except OSError:
             continue
-        if target.suffix == ".jsonl" and any(root in target.parents for root in resolved_roots):
+        if target.suffix == suffix and any(root in target.parents for root in resolved_roots):
             return target
     return None
+
+
+_AGY_CONVERSATION_RE = re.compile(r"conversation (" + _UUID_RE.pattern + r")")
+
+
+def _agy_conversation(log: Path) -> str | None:
+    """Conversation id an agy CLI log names last.
+
+    agy holds ``~/.gemini/antigravity-cli/log/cli-<ts>.log`` open for the whole
+    run and logs ``Created conversation <uuid>`` (or ``found conversation``
+    on resume); it keeps no fd on its transcript, so the log is the join.
+    """
+    try:
+        text = log.read_text(errors="replace")
+    except OSError:
+        return None
+    ids = _AGY_CONVERSATION_RE.findall(text)
+    return ids[-1] if ids else None
 
 
 def _cwd_of(pid: int) -> str | None:
@@ -397,6 +416,20 @@ def _describe(
             if not sid:
                 m = _UUID_RE.search(traj.stem)
                 sid = m.group(0) if m else traj.stem
+    elif harness == "agy":
+        brain = _get_agy_brain_dir()
+        log = _open_trajectory(lookup_pid, [brain.parent / "log"], suffix=".log")
+        # argv ids come from loose flag matching: `agy --resume -p hi` yields "-p"
+        # and `--conversation /x` an absolute path. Only a UUID names a conversation.
+        if sid and not _UUID_RE.fullmatch(sid):
+            sid = None
+        if not sid and log is not None:
+            sid = _agy_conversation(log)
+            if sid:
+                row.source = "agy-log"
+        if sid:
+            candidate = brain / sid / ".system_generated" / "logs" / "transcript.jsonl"
+            traj = candidate if candidate.exists() else None
     elif harness == "gptme":
         traj = _open_trajectory(lookup_pid, [_get_gptme_logs_dir()])
         if traj is not None:
