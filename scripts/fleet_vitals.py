@@ -75,12 +75,10 @@ def authbilling_reason(rec: dict) -> str | None:
     err_raw = rec.get("error") or ""
     err = (err_raw if isinstance(err_raw, str) else json.dumps(err_raw)).lower()
     if any(
-        field.startswith("failed to authenticate: this login reached its time limit")
+        "failed to authenticate: this login reached its time limit" in field
         for field in (fr, err)
     ):
         return "login expired (reauthentication required)"
-    if fr in {"auth_failure", "api_error_401"}:
-        return "authentication failure"
     is_403 = (
         fr == "api_error_403"
         or "403" in fr
@@ -90,6 +88,10 @@ def authbilling_reason(rec: dict) -> str | None:
         or (isinstance(err_raw, dict) and err_raw.get("status") == 403)
     )
     if not is_403:
+        # The recorder uses "auth" for both 401 and 403. Keep the more
+        # specific billing and organization labels when the record has them.
+        if fr in {"auth", "auth_failure", "api_error_401"}:
+            return "authentication failure"
         return None
     if any(w in err for w in ("past due", "payment", "billing", "renew")):
         return "403 billing (payment past due)"

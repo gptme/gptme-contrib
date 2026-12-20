@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import tempfile
@@ -23,7 +22,7 @@ def check(root: Path) -> None:
     )
     stream, stderr = root / "stream", root / "stderr"
     program = Path(__file__).resolve().with_name("inference_failover.py")
-    env = {"HOME": str(root), "PATH": str(root) + os.pathsep + os.defpath}
+    env = {"HOME": str(root), "PATH": str(root)}
 
     def expect(case: str, eligible: bool, model: str = "example/test") -> None:
         result = subprocess.run(

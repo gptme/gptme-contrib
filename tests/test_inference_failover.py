@@ -102,3 +102,22 @@ def test_primary_filter_preserves_cli_exit_contract(tmp_path: Path, capsys) -> N
     for flags in ([], ["--primary-only"]):
         assert _inference_cli(["--records", str(path), *flags]) == 0
         assert capsys.readouterr().out.startswith("healthy:")
+
+
+def test_primary_recorder_auth_errors() -> None:
+    from fleet_vitals import authbilling_reason, inference_status_from_lines
+
+    primary = dict(
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        outcome="failed",
+        failure_reason="auth",
+    )
+    assert authbilling_reason(primary) == "authentication failure"
+    assert "403 billing" in (
+        authbilling_reason(dict(primary, error="HTTP 403 billing")) or ""
+    )
+    primary["error"] = "API Error: " + LOGIN_EXPIRED
+    status, detail, _ = inference_status_from_lines(
+        [json.dumps(primary)], primary_only=True
+    )
+    assert status == "down" and "login expired" in detail
