@@ -3,7 +3,7 @@
 ``gptme_sessions.discovery`` binds its default Claude Code and gptme roots to
 ``Path.home()`` at import time, so a test's ``monkeypatch.setenv("HOME", ...)``
 does not move them. On a host with real sessions the fallback scans would read
-them. Point every store at an empty directory instead; tests that need sessions
+them. Point every store (and HOME) at an empty directory instead; tests that need sessions
 set their own location.
 """
 
@@ -28,3 +28,7 @@ def _isolate_session_stores(
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(empty / "claude"))
     monkeypatch.setenv("GPTME_LOGS_DIR", str(empty / "gptme-logs"))
+    # server._gptme_logs_dir() reads XDG_DATA_HOME, not GPTME_LOGS_DIR, and its
+    # macOS fallback resolves Path.home() at call time.
+    monkeypatch.setenv("XDG_DATA_HOME", str(empty / "xdg"))
+    monkeypatch.setenv("HOME", str(empty / "home"))
