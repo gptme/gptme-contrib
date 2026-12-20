@@ -330,6 +330,67 @@ def _mtime(path: Path | None) -> float | None:
 # -- per-harness session mapping ---------------------------------------------
 
 
+def _locked_gptme_conversations(pid: int) -> list[Path]:
+    """``conversation.jsonl`` of each gptme log dir whose ``.lock`` *pid* holds open.
+
+    gptme keeps ``<logdir>/.lock`` open while a conversation is loaded, but opens
+    ``conversation.jsonl`` only to append, and the log root follows the process's
+    own ``GPTME_LOGS_HOME``. The lock finds the conversation in both cases.
+    """
+    out: list[Path] = []
+    try:
+        fds = list(Path(f"/proc/{pid}/fd").iterdir())
+    except OSError:
+        return out
+    for fd in fds:
+        try:
+            target = Path(os.readlink(fd))
+        except OSError:
+            continue
+        conv = target.parent / "conversation.jsonl"
+        if target.name == ".lock" and conv not in out and conv.is_file():
+            out.append(conv)
+    return out
+
+
+def _is_gptme_server(argv: list[str]) -> bool:
+    """``gptme-server serve``: one process hosting many chats, not itself a session."""
+    if not argv:
+        return False
+    token = _harness_token_index(argv)
+    return os.path.basename(argv[token]) == "gptme-server" and argv[token + 1 : token + 2] == [
+        "serve"
+    ]
+
+
+def _gptme_server_chats(proc: Proc, window: float, now: float) -> list[ActiveSession]:
+    """One row per chat a ``gptme-server`` wrote within *window* seconds.
+
+    The server holds a lock for every loaded chat, including ones idle for hours,
+    so the lock alone is not activity; the conversation's last write is.
+    """
+    rows: list[ActiveSession] = []
+    model = _flag_value(proc.argv, ("--model", "-m"))
+    for conv in _locked_gptme_conversations(proc.pid):
+        mt = _mtime(conv)
+        if mt is None or now - mt > window:
+            continue
+        rows.append(
+            ActiveSession(
+                harness="gptme",
+                pid=proc.pid,
+                session_id=conv.parent.name,
+                model=model,
+                started=_iso(proc.start),
+                last_write=_iso(mt),
+                cwd=_cwd_of(proc.pid),
+                name="gptme-server",
+                source="gptme-server",
+            )
+        )
+    return rows
+
+
 def _cc_registry(pid: int) -> dict[str, Any]:
     home = _get_claude_home() or Path.home() / ".claude"
     try:
@@ -401,6 +462,12 @@ def _describe(
         traj = _open_trajectory(lookup_pid, [_get_gptme_logs_dir()])
         if traj is not None:
             row.source = "open-trajectory"
+        else:
+            locked = _locked_gptme_conversations(lookup_pid)
+            traj = next((c for c in locked if c.parent.name == sid), locked[0] if locked else None)
+            if traj is not None:
+                row.source = "conversation-lock"
+        if traj is not None:
             sid = sid or traj.parent.name
     row.session_id, row.model = sid, model
     row.last_write = _iso(_mtime(traj))
@@ -628,5 +695,10 @@ def find_active_sessions(
             if any(r.search(cmd) for r in regexes):
                 waiting.append({"pid": p.pid, "started": _iso(p.start), "cmd": cmd[:200]})
 
-    ordered = sorted((r for r, _ in rows.values()), key=lambda r: (r.started or "", r.pid))
+    sessions = [r for r, _ in rows.values()]
+    if not harnesses or "gptme" in harnesses:
+        for p in procs:
+            if _is_gptme_server(p.argv):
+                sessions.extend(_gptme_server_chats(p, window, now))
+    ordered = sorted(sessions, key=lambda r: (r.started or "", r.pid, r.session_id or ""))
     return ActiveReport(ordered, waiting)
