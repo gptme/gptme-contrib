@@ -688,6 +688,57 @@ class ActiveReport:
         }
 
 
+_WRAPPER_COMMANDS = frozenset({"uv", "uvx", "timeout", "env", "nice", "nohup", "setsid"})
+_SHELLS = frozenset({"sh", "bash", "dash", "zsh"})
+_SHELL_INLINE_SCRIPT = re.compile(r"-[a-zA-Z]*c[a-zA-Z]*")
+
+
+def _is_launch_wrapper(proc: Proc) -> bool:
+    """True for a process that only launches the scanner: ``uv run``, ``timeout``,
+    ``env``, or an inline-script shell (``sh -c "gptme-sessions active ..."``).
+
+    Decided by process name alone, never by parsing arguments. Argument text can't
+    tell a wrapper from a dispatcher that passes the scanner command as an
+    argument. Known limit: a queued dispatcher that is itself an inline
+    ``bash -c`` script is treated as a wrapper.
+    """
+    if not proc.argv:
+        return False
+    name = os.path.basename(proc.argv[0])
+    if name in _WRAPPER_COMMANDS:
+        return True
+    if name not in _SHELLS:
+        return False
+    # `-c` only counts among the shell's own options, before the script operand.
+    options = iter(proc.argv[1:])
+    for arg in options:
+        if not arg.startswith(("-", "+")) or arg == "--":
+            return False
+        if _SHELL_INLINE_SCRIPT.fullmatch(arg):
+            return True
+        if re.fullmatch(r"[-+][a-zA-Z]*[oO]", arg):
+            next(options, None)  # `-o NAME` / `-O NAME` take a separate value
+    return False
+
+
+def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
+    """PIDs the waiting scan must not report: the scanner and its launch wrappers.
+
+    Any other ancestor is a real process that merely launched the scan (e.g. a
+    queued dispatcher measuring its own queue) and still counts as waiting.
+    """
+    excluded = {scanner_pid}
+    scanner = by_pid.get(scanner_pid)
+    cur = scanner.ppid if scanner is not None else None
+    while cur is not None and cur not in excluded:
+        proc = by_pid.get(cur)
+        if proc is None or not _is_launch_wrapper(proc):
+            break
+        excluded.add(cur)
+        cur = proc.ppid
+    return excluded
+
+
 def find_active_sessions(
     harnesses: tuple[str, ...] | None = None,
     window: float = DEFAULT_ACTIVE_WINDOW,
@@ -823,14 +874,7 @@ def find_active_sessions(
             elif ch == "codex":
                 row.subagents.extend(_active_codex_subagents(child_traj, window, now))
 
-    scanner_pids: set[int] = set()
-    cur_pid: int | None = os.getpid()
-    seen_scan: set[int] = set()
-    while cur_pid is not None and cur_pid not in seen_scan:
-        seen_scan.add(cur_pid)
-        scanner_pids.add(cur_pid)
-        proc = by_pid.get(cur_pid)
-        cur_pid = proc.ppid if proc is not None else None
+    scanner_pids = _scanner_pids(by_pid, os.getpid())
 
     waiting = []
     if waiting_patterns:
