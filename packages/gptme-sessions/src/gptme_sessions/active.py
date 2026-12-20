@@ -497,7 +497,7 @@ def _codex_root_rollout(traj: Path | None) -> Path | None:
         if parent is None:
             return traj
         pattern = f"rollout-*{parent}.jsonl"
-        found = list(traj.parent.glob(pattern)) or _codex_rollouts(pattern)
+        found = _codex_rollouts(pattern) or list(traj.parent.glob(pattern))
         if not found:
             return traj
         # A resumed thread can have a rollout in several partitions: the newest is live.
@@ -522,7 +522,9 @@ def _active_codex_subagents(traj: Path | None, window: float, now: float) -> lis
     parents: dict[str, str] = {}
     mtimes: dict[str, float] = {}
     # Children may sit in a later day's directory than the root rollout.
-    for f in sorted(_codex_rollouts(since=traj)):
+    # A resumed thread owns several rollouts; its children date from the first.
+    first = min([traj, *_codex_rollouts(f"rollout-*{root}.jsonl")], key=lambda f: f.name)
+    for f in sorted(_codex_rollouts(since=first)):
         mt = _mtime(f)
         if f == traj or mt is None:
             continue

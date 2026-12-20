@@ -767,6 +767,19 @@ def test_codex_resumed_thread_in_two_partitions_uses_newest_rollout(
     assert act._codex_root_rollout(child) == new
 
 
+def test_codex_resumed_root_keeps_children_filed_before_the_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rollout_at("2026/12/18", SID_A, None, 86400, tmp_path)
+    child = _rollout_at("2026/12/18", SID_B, SID_A, 10, tmp_path)
+    new = _rollout_at("2026/12/20", SID_A, None, 5, tmp_path)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    # Child's fd first: the newest A rollout wins even though an old one sits beside the child.
+    assert act._codex_root_rollout(child) == new
+    # And B (filed before the resumed rollout existed) is still A's active subagent.
+    assert [s["id"] for s in act._active_codex_subagents(new, 120, NOW)] == [SID_B]
+
+
 def test_codex_malformed_subagent_source_is_not_a_child() -> None:
     for source in ({"subagent": None}, {"subagent": "x"}, {"subagent": {"thread_spawn": 1}}):
         assert act._codex_parent_id({"source": source}) is None
