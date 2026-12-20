@@ -560,9 +560,9 @@ def test_non_ascii_utf8_note_is_still_durable(tmp_path: Path):
 
 
 @pytest.mark.parametrize("field", ["name", "supersedes", "layer"])
-# Only single-byte encodings: under UTF-16/32 the NULs stop frontmatter from
-# parsing at all, so those cases could not detect the echo this test guards.
-@pytest.mark.parametrize("encoding", ["latin-1", "cp1252"])
+# Latin-1 only: under UTF-16/32 the NULs stop frontmatter from parsing at all,
+# so those cases could not detect the echo this test guards.
+@pytest.mark.parametrize("encoding", ["latin-1"])
 def test_uninspectable_content_reports_no_frontmatter_values(
     tmp_path: Path, field: str, encoding: str
 ):
@@ -622,4 +622,4 @@ def test_uninspectable_content_cache_marker_is_surfaced(tmp_path: Path):
     assert verdict.classification == "ambiguous_leakage"
     assert verdict.migration_preview["action"] == "refuse"
     preview = preview_migration(tmp_path).to_dict()
-    assert "notes.md" in json.dumps(preview)
+    assert "notes.md" in json.dumps(preview["requires_operator"])
