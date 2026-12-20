@@ -14,6 +14,7 @@ usage provider reads as "usage unknown" (base effort, never ``no_capacity``).
 from __future__ import annotations
 
 import json
+import math
 import sys
 import uuid
 from dataclasses import dataclass
@@ -115,6 +116,7 @@ def _decide(
     state_dir: Path,
     excluded: dict[str, str | None],
     today: date,
+    explicit_cache_only: bool,
 ) -> None:
     """Fill ``decision`` from the lane policy. Raises on internal errors."""
     policy = parse_routing(_load_raw(config_path), today)
@@ -123,6 +125,25 @@ def _decide(
     if row.cls is None:
         decision["class"] = None  # no such class row: the lane row decided
     pool = policy.pools.get(row.pool) if row.pool else None
+    if pool and explicit_cache_only:
+        # Never spawn a usage probe during auth recovery or silently use the
+        # default profile's cache for a different subscription.
+        cache = pool.options.get("usage_cache")
+        age = pool.options.get("usage_max_age_s")
+        if (
+            pool.provider != "claude-usage"
+            or pool.options.get("usage_command")
+            or not isinstance(cache, str)
+            or not Path(cache).expanduser().is_absolute()
+        ):
+            raise ValueError("expected an explicit subscription usage cache")
+        if age is not None and (
+            isinstance(age, bool)
+            or not isinstance(age, int | float)
+            or not math.isfinite(age)
+            or age <= 0
+        ):
+            raise ValueError("invalid usage_max_age_s")
     reading = (
         read_pool_usage(pool.provider, pool.options)
         if pool
@@ -197,6 +218,7 @@ def select_lane(
     state_dir: Path | None = None,
     log_path: Path | None = None,
     today: date | None = None,
+    explicit_cache_only: bool = False,
 ) -> LaneOutcome:
     """Decide what ``lane`` runs now, log the decision, and never raise.
 
@@ -204,6 +226,7 @@ def select_lane(
     ``no_capacity``; 69 (:data:`NO_ARM_EXIT`) for ``no_arm``; 2 after an
     internal error without ``default_arm``.
     ``shadow`` always exits 0.
+    ``explicit_cache_only`` restricts pool reads to a configured cache file.
     """
     state_dir = state_dir or _select._DEFAULT_STATE_DIR
     decision = _new_decision(lane, cls, work_item, shadow)
@@ -212,7 +235,14 @@ def select_lane(
     error: str | None = None
     excluded, notes = _known_reasons(excluded or {})
     try:
-        _decide(decision, config_path, state_dir, excluded, today or date.today())
+        _decide(
+            decision,
+            config_path,
+            state_dir,
+            excluded,
+            today or date.today(),
+            explicit_cache_only,
+        )
     except Exception as exc:  # fail open on anything, by contract
         text = (
             str(exc) if isinstance(exc, PolicyError) else f"{type(exc).__name__}: {exc}"

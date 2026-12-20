@@ -62,3 +62,25 @@ attach its own usage pool with rank, usage cache and max_width, and supply
 mismatched pool closes the route. The caller must bind the named pool to an
 already authorized profile and acquire its session slot. No credentials or
 profile paths are distributed. Use ordinary lane selection for load sharing.
+
+For example, replace the API lane above with this lane and pool. Use the
+backup account's own absolute cache path. Refresh it separately with the
+account's normal usage collector. An implicit cache or a usage command in
+this pool is rejected during auth recovery.
+
+```toml
+[pools.reserve]
+rank = 1
+max_width = 1
+usage_cache = "/path/to/reserve-usage.json"
+usage_max_age_s = 1800
+
+[lanes.auth_backup]
+arm = "claude-code:claude-opus-5-5"
+pool = "reserve"
+scope = "lights-on"
+```
+
+With this example, use `--backend claude-code --pool reserve --model claude-opus-5-5`.
+The caller still owns the profile mapping. Do a dry run with a local sink and
+confirm that a backup success leaves the primary warning open before enabling it.

@@ -1,10 +1,11 @@
 """Use the real lane policy without live binaries or usage calls."""
 
+import json
+import os
 from unittest.mock import patch
 
 import pytest
 from gptme_runloops.auth_backup import select_auth_backup
-from gptme_runloops.select_usage import PoolReading
 
 
 @pytest.fixture
@@ -38,22 +39,35 @@ def test_independent_backend(choose):
         assert choose(API) is None
 
 
-def test_subscription_requires_matching_pool_and_spare_capacity(choose):
-    policy = """
+def test_subscription_requires_matching_pool_and_spare_capacity(choose, tmp_path):
+    cache = tmp_path / "usage.json"
+    policy = f"""
 [pools.second]
 rank = 1
 max_width = 1
-usage_cache = "/unused"
+usage_cache = "{cache}"
 [lanes.reserve]
 arm = "claude-code:claude-opus-5-5"
 scope = "lights-on"
 pool = "second"
 """
+
+    def select(text=policy, pool="second"):
+        return choose(text, "claude-code", pool)
+
+    assert select() is None
+    data = {"seven_day": {"utilization": 0.8, "resets_in_seconds": 302400}}
+    cache.write_text(json.dumps(data))
+    assert select() is None
+    data["seven_day"]["utilization"] = 0.2
+    cache.write_text(json.dumps(data))
+    assert select(pool="other") is None
+    assert select()["width"] == 1
+    os.utime(cache, (1, 1))
+    assert select() is None
     with patch("gptme_runloops.select_lane.read_pool_usage") as read:
-        read.return_value = PoolReading()
-        assert choose(policy, "claude-code", "second") is None
-        read.return_value = PoolReading(used=0.8, elapsed=0.5)
-        assert choose(policy, "claude-code", "second") is None
-        read.return_value = PoolReading(used=0.2, elapsed=0.5)
-        assert choose(policy, "claude-code", "other") is None
-        assert choose(policy, "claude-code", "second")["width"] == 1
+        for bad in ("", 'usage_command = "probe"'):
+            assert select(policy.replace(f'usage_cache = "{cache}"', bad)) is None
+        assert select(policy.replace("rank = 1", 'usage_command = "probe"')) is None
+        assert select(policy.replace("rank = 1", 'usage_max_age_s = "bad"')) is None
+        read.assert_not_called()

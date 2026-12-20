@@ -28,7 +28,9 @@ def select_auth_backup(
     pacing width (unknown usage closes it). The caller maps that pool to an
     independently authorized profile and reserves the actual session slot.
     """
-    result = select_lane(lane, config_path=config_path, state_dir=state_dir)
+    result = select_lane(
+        lane, config_path=config_path, state_dir=state_dir, explicit_cache_only=True
+    )
     d = result.decision
     if (
         result.exit_code

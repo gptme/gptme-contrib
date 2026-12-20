@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,9 @@ def check(root: Path) -> None:
     program = Path(__file__).resolve().with_name("inference_failover.py")
     env = {"HOME": str(root), "PATH": str(root)}
 
-    def expect(case: str, eligible: bool, model: str = "example/test") -> None:
+    def expect(
+        case: str, eligible: bool, model: str = "example/test", *options: str
+    ) -> None:
         result = subprocess.run(
             [
                 sys.executable,
@@ -41,6 +44,7 @@ def check(root: Path) -> None:
                 str(stderr),
                 "--exit-code",
                 "1",
+                *options,
             ],
             cwd=root,
             env=env,
@@ -48,7 +52,7 @@ def check(root: Path) -> None:
             capture_output=True,
             timeout=20,
         )
-        expected = (0, "example/test\n") if eligible else (1, "")
+        expected = (0, model + "\n") if eligible else (1, "")
         if (result.returncode, result.stdout) != expected or (
             root / "model-started"
         ).exists():
@@ -71,8 +75,24 @@ def check(root: Path) -> None:
     stderr.write_text("rate limited")
     expect("no quota spill", False)
     stderr.write_text(LOGIN_EXPIRED)
-    fake.unlink()
+    fake.rename(root / "claude")
     expect("missing backup", False)
+
+    cache = root / "reserve.json"
+    config.write_text(
+        "[routing]\nschema_version = 1\n[pools.reserve]\nrank = 1\nmax_width = 1\n"
+        f"usage_cache = {json.dumps(str(cache))}\n[lanes.auth_backup]\n"
+        'arm = "claude-code:example"\nscope = "lights-on"\npool = "reserve"\n'
+    )
+    reserve = ("example", "--backend", "claude-code", "--pool", "reserve")
+    expect("unknown subscription capacity", False, *reserve)
+    for used, eligible in [(0.8, False), (0.2, True)]:
+        cache.write_text(
+            json.dumps(
+                {"seven_day": {"utilization": used, "resets_in_seconds": 302400}}
+            )
+        )
+        expect(f"subscription usage {used}", eligible, *reserve)
 
 
 if __name__ == "__main__":
