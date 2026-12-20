@@ -1163,3 +1163,25 @@ def test_queued_deletion_updates_file_that_is_no_longer_ignored(tmp_path, monkey
 
     assert indexer.indexed == [note]
     assert deleted == []
+
+
+def test_queued_update_does_not_follow_replacement_link_to_ignored_target(tmp_path, monkeypatch):
+    """Review finding on #3462: a regular file replaced by a link to an ignored
+    target during debounce must not ingest that target."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "secret.txt")
+    note = root / "notes.md"
+    note.write_text("regular")
+    secret = root / "secret.txt"
+    secret.write_text("private")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    handler.on_modified(FileModifiedEvent(str(note)))
+    pending = handler._timers[note]
+    note.unlink()
+    note.symlink_to(secret)
+    pending.function()
+
+    assert indexer.indexed == []

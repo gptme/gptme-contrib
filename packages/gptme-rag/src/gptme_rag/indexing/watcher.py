@@ -289,6 +289,12 @@ class IndexEventHandler(FileSystemEventHandler):
         if self._is_gitignored(path):
             self._drop_replaced_source(path)
             return
+        # The queued key was canonical when queued; if it has since become a link,
+        # reading follows it, so the target's ignore state counts too.
+        resolved = Path(os.path.realpath(path))
+        if resolved != path and self._is_gitignored(resolved):
+            self._drop_replaced_source(path)
+            return
 
         try:
             if not path.exists():
