@@ -168,3 +168,65 @@ def test_same_author_run_stops_at_other_authors(
     assert same_author_run(thread, "200") == {"200", "300"}
     assert same_author_run(thread, "500") == {"500"}
     assert same_author_run(thread, "700") == {"700"}
+
+
+@pytest.mark.parametrize("mode", ["post-id", "post-all", "auto"])
+def test_covered_approved_reply_records_why_it_was_rejected(
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    _set_status_dirs(workflow_module, tmp_path)
+    posted_path = workflow_module.POSTED_DIR / "first.yml"
+    workflow_module.TweetDraft(
+        text="Already answered both halves.",
+        type="reply",
+        in_reply_to="200",
+        context={"original_tweet": {"thread_context": [_FIRST, _SECOND]}},
+    ).save(posted_path)
+    approved_path = workflow_module.APPROVED_DIR / "second.yml"
+    workflow_module.TweetDraft(
+        text="Another answer to the second half.", type="reply", in_reply_to="300"
+    ).save(approved_path)
+
+    class Client:
+        def get_users_mentions(self, *args: Any, **kwargs: Any) -> Any:
+            return SimpleNamespace(data=[])
+
+        def create_tweet(self, *args: Any, **kwargs: Any) -> Any:
+            pytest.fail("A covered reply must not be posted, even when approved")
+
+    monkeypatch.setattr(workflow_module, "load_twitter_client", lambda **kw: Client())
+    monkeypatch.setattr(
+        workflow_module,
+        "cached_get_me",
+        lambda *a, **kw: SimpleNamespace(
+            data=SimpleNamespace(id="999", username="TimeToBuildBob")
+        ),
+    )
+    if mode == "auto":
+        workflow_module.auto(
+            list_id=None,
+            auto_approve=False,
+            post_approved=True,
+            dry_run=False,
+            max_tweets=10,
+            max_drafts=5,
+            skip_mentions=False,
+            skip_timeline=True,
+        )
+    else:
+        workflow_module.post(
+            dry_run=False,
+            yes=True,
+            draft_id="second" if mode == "post-id" else None,
+        )
+
+    assert not approved_path.exists()
+    rejected = workflow_module.TweetDraft.load(
+        workflow_module.REJECTED_DIR / approved_path.name
+    )
+    assert rejected.reject_reason is not None
+    assert "covering tweet 300" in rejected.reject_reason
+    assert str(posted_path) in rejected.reject_reason

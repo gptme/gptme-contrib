@@ -2045,6 +2045,14 @@ def post(
                         f"[red]  - Live tweet on Twitter: {live_tweet_id}[/red]"
                     )
                 console.print("[red]Skipping duplicate reply.[/red]\n")
+                draft.reject_reason = (
+                    f"Already posted reply covering tweet {draft.in_reply_to}: "
+                    + ", ".join(
+                        [str(p) for p in duplicates.get("posted", [])]
+                        + live_duplicate_ids
+                    )
+                )
+                draft.save(path)
                 move_draft(path, "rejected")
                 continue
 
@@ -3267,6 +3275,14 @@ def auto(
                             console.print(
                                 f"[red]  - Live tweet on Twitter: {live_tweet_id}[/red]"
                             )
+                        draft.reject_reason = (
+                            f"Already posted reply covering tweet {draft.in_reply_to}: "
+                            + ", ".join(
+                                [str(p) for p in duplicates.get("posted", [])]
+                                + live_duplicate_ids
+                            )
+                        )
+                        draft.save(path)
                         move_draft(path, "rejected")
                         continue
 
