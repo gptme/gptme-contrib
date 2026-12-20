@@ -399,3 +399,22 @@ def test_a_quote_published_in_place_of_a_reply_covers_nothing(
     ).save(workflow_module.POSTED_DIR / "quote.yml")
 
     assert workflow_module._find_replies_covering_message("300") == {}
+
+
+def test_a_draft_published_as_a_quote_is_not_blocked_by_a_covering_reply(
+    workflow_module: Any, tmp_path: Path
+) -> None:
+    _set_status_dirs(workflow_module, tmp_path)
+    workflow_module.TweetDraft(
+        text="Answered both halves.",
+        type="reply",
+        in_reply_to="200",
+        context={"original_tweet": {"thread_context": [_FIRST, _SECOND]}},
+    ).save(workflow_module.POSTED_DIR / "reply.yml")
+    quote = workflow_module.TweetDraft(
+        text="A quote.", type="reply", in_reply_to="300", quote_tweet_id="900"
+    )
+    reply = workflow_module.TweetDraft(text="A reply.", type="reply", in_reply_to="300")
+
+    assert workflow_module._check_for_duplicate_replies_internal(quote) == {}
+    assert "posted" in workflow_module._check_for_duplicate_replies_internal(reply)

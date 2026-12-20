@@ -1458,7 +1458,11 @@ def _check_for_duplicate_replies_internal(draft: TweetDraft) -> dict[str, list[P
         if matching_drafts:
             duplicates[status] = matching_drafts
 
-    for status, paths in _find_replies_covering_message(str(tweet_id)).items():
+    # A quote is published without in_reply_to, so no reply can cover it.
+    covering = (
+        {} if draft.quote_tweet_id else _find_replies_covering_message(str(tweet_id))
+    )
+    for status, paths in covering.items():
         duplicates.setdefault(status, []).extend(paths)
 
     return duplicates
