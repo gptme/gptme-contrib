@@ -231,8 +231,14 @@ def test_iter_source_files_probe_error_falls_back_to_rglob(tmp_path, monkeypatch
     real_run = subprocess.run
 
     def fake_run(cmd, *args, **kwargs):
-        if "rev-parse" in cmd:
+        # Answer each probe specifically: a blanket "true" for every rev-parse
+        # would make ``_is_git_worktree_root`` report the directory as the
+        # work-tree root, and ``_is_git_ignored`` would return False through
+        # that special case instead of reaching the 128 this test is about.
+        if "--is-inside-work-tree" in cmd:
             return subprocess.CompletedProcess(cmd, 0, "true\n", "")
+        if "--show-prefix" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "proj/\n", "")
         if "check-ignore" in cmd:
             return subprocess.CompletedProcess(cmd, 128, "", "fatal: bad")
         if "ls-files" in cmd:
