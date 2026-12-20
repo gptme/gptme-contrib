@@ -419,6 +419,10 @@ def _describe(
     elif harness == "agy":
         brain = _get_agy_brain_dir()
         log = _open_trajectory(lookup_pid, [brain.parent / "log"], suffix=".log")
+        # argv ids come from loose flag matching: `agy --resume -p hi` yields "-p"
+        # and `--conversation /x` an absolute path. Only a UUID names a conversation.
+        if sid and not _UUID_RE.fullmatch(sid):
+            sid = None
         if not sid and log is not None:
             sid = _agy_conversation(log)
             if sid:

@@ -645,6 +645,28 @@ def test_agy_session_id_from_open_cli_log(tmp_path: Path, monkeypatch: pytest.Mo
     assert seen == [([tmp_path / "log"], ".log")]
 
 
+@pytest.mark.parametrize("argv", [("--resume", "-p", "hi"), ("--conversation", "/x", "-p", "hi")])
+def test_agy_non_uuid_argv_id_falls_back_to_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: tuple[str, ...]
+) -> None:
+    brain = tmp_path / "brain"
+    traj = brain / SID_A / ".system_generated" / "logs" / "transcript.jsonl"
+    traj.parent.mkdir(parents=True)
+    traj.write_text("{}\n")
+    log = tmp_path / "log" / "cli-20261220_073132.log"
+    log.parent.mkdir()
+    log.write_text(f"I1220 server.go:1579] Created conversation {SID_A} (backend=X)\n")
+    monkeypatch.setattr(
+        act,
+        "_open_trajectory",
+        lambda pid, roots, suffix=".jsonl": log if suffix == ".log" else None,
+    )
+    monkeypatch.setattr(act, "_get_agy_brain_dir", lambda: brain)
+    row = act.find_active_sessions(procs=[_p(60, 1, "agy", *argv)], now=NOW).sessions[0]
+    assert (row.session_id, row.source) == (SID_A, "agy-log")
+    assert row.last_write is not None
+
+
 def test_agy_without_open_log_keeps_argv_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
