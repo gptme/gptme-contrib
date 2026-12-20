@@ -1335,3 +1335,22 @@ def test_replaced_source_is_dropped_without_roots(tmp_path):
     handler._drop_replaced_source(tmp_path / "alias" / "ignored.md")
 
     assert deleted == [{"source": str(outer / "ignored.md")}]
+
+
+def test_directory_link_back_to_the_root_does_not_drop_the_targets_chunks(tmp_path, monkeypatch):
+    """root/linkdir -> root: an event on root/linkdir/x.md must keep root/x.md's chunks."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "x.md").write_text("indexed independently")
+    (root / "linkdir").symlink_to(root, target_is_directory=True)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted: list[dict] = []
+    indexer.delete_documents = deleted.append  # type: ignore[method-assign]
+    handler = IndexEventHandler(indexer, pattern="linkdir/*.md", roots=[root])
+
+    handler._drop_replaced_source(root / "linkdir" / "x.md")
+
+    assert deleted == []

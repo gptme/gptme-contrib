@@ -583,10 +583,13 @@ class IndexEventHandler(FileSystemEventHandler):
             return False
         parent = Path(os.path.abspath(path.parent))
         while True:
+            # A link inside the tree is a link even when it points back at a root.
+            if parent.is_symlink() and any(
+                Path(os.path.realpath(parent.parent)).is_relative_to(root) for root in self._roots
+            ):
+                return True
             if Path(os.path.realpath(parent)) in self._roots:
                 return False
-            if parent.is_symlink():
-                return True
             if parent.parent == parent:
                 return False
             parent = parent.parent
