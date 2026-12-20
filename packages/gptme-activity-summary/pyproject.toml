@@ -22,6 +22,7 @@ classifiers = [
 ]
 dependencies = [
     "gptme",
+    "gptme-session-records",
     "gptme-sessions",
     "click>=8.0",
     "aw-client>=0.5.8",
@@ -48,6 +49,9 @@ test = [
 
 [project.scripts]
 gptme-activity-summary = "gptme_activity_summary.cli:main"
+
+[tool.uv.sources]
+gptme-session-records = { workspace = true }
 
 [build-system]
 requires = ["hatchling"]

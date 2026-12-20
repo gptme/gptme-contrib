@@ -34,7 +34,7 @@ Not published on PyPI. Install from the repository:
 uv tool install "gptme-dashboard[serve] @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-dashboard"
 ```
 
-Extras: `serve` (Flask + gptme-sessions), `sessions` (gptme-sessions), `tasks` (gptodo).
+Extras: `serve` (Flask + gptme-sessions and gptme-session-records), `sessions` (the same without Flask), `tasks` (gptodo).
 Requires Python 3.10+.
 
 ## Quickstart

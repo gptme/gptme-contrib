@@ -1667,6 +1667,7 @@ dependencies = [
     { name = "aw-core" },
     { name = "click" },
     { name = "gptme" },
+    { name = "gptme-session-records" },
     { name = "gptme-sessions" },
     { name = "json-repair" },
     { name = "pyyaml" },
@@ -1689,6 +1690,7 @@ requires-dist = [
     { name = "aw-core", specifier = ">=0.5.13" },
     { name = "click", specifier = ">=8.0" },
     { name = "gptme", git = "https://github.com/gptme/gptme.git?branch=master" },
+    { name = "gptme-session-records", editable = "packages/gptme-session-records" },
     { name = "gptme-sessions", editable = "packages/gptme-sessions" },
     { name = "json-repair", specifier = ">=0.61.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
@@ -2025,6 +2027,7 @@ dev = [
     { name = "pytest" },
 ]
 sessions = [
+    { name = "gptme-session-records" },
     { name = "gptme-sessions" },
 ]
 test = [
@@ -2033,6 +2036,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "gptme-session-records", marker = "extra == 'sessions'", editable = "packages/gptme-session-records" },
     { name = "gptme-sessions", marker = "extra == 'sessions'", editable = "packages/gptme-sessions" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
@@ -2061,6 +2065,7 @@ deadcode = [
 ]
 dev = [
     { name = "flask" },
+    { name = "gptme-session-records" },
     { name = "gptme-sessions" },
     { name = "gptodo" },
     { name = "mypy" },
@@ -2069,9 +2074,11 @@ dev = [
 ]
 serve = [
     { name = "flask" },
+    { name = "gptme-session-records" },
     { name = "gptme-sessions" },
 ]
 sessions = [
+    { name = "gptme-session-records" },
     { name = "gptme-sessions" },
 ]
 tasks = [
@@ -2079,6 +2086,7 @@ tasks = [
 ]
 test = [
     { name = "flask" },
+    { name = "gptme-session-records" },
     { name = "gptme-sessions" },
     { name = "gptodo" },
     { name = "pytest" },
@@ -2094,6 +2102,8 @@ requires-dist = [
     { name = "gptme-dashboard", extras = ["serve"], marker = "extra == 'test'" },
     { name = "gptme-dashboard", extras = ["tasks"], marker = "extra == 'test'" },
     { name = "gptme-dashboard", extras = ["test"], marker = "extra == 'dev'" },
+    { name = "gptme-session-records", marker = "extra == 'serve'", editable = "packages/gptme-session-records" },
+    { name = "gptme-session-records", marker = "extra == 'sessions'", editable = "packages/gptme-session-records" },
     { name = "gptme-sessions", marker = "extra == 'serve'", editable = "packages/gptme-sessions" },
     { name = "gptme-sessions", marker = "extra == 'sessions'", editable = "packages/gptme-sessions" },
     { name = "gptodo", marker = "extra == 'tasks'", editable = "packages/gptodo" },
@@ -2526,6 +2536,7 @@ source = { editable = "packages/gptme-runloops" }
 dependencies = [
     { name = "click" },
     { name = "gptme-block-registry" },
+    { name = "gptme-session-records" },
     { name = "gptme-sessions" },
     { name = "pyyaml" },
 ]
@@ -2541,6 +2552,7 @@ dev = [
 requires-dist = [
     { name = "click", specifier = ">=8.0.0" },
     { name = "gptme-block-registry", editable = "packages/gptme-block-registry" },
+    { name = "gptme-session-records", editable = "packages/gptme-session-records" },
     { name = "gptme-sessions", editable = "packages/gptme-sessions" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },

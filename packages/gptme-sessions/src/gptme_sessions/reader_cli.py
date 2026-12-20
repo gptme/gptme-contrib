@@ -42,7 +42,10 @@ _DISCOVER_DATE_KEYS = (
     ("agy", "agy"),
 )
 
-_INSTALL_HINT = "Install it with: pip install gptme-session-records"
+_INSTALL_HINT = (
+    "Install it with: pip install "
+    '"git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-session-records"'
+)
 
 # Record/analytics commands provided by gptme-session-records.
 # Kept in sync by tests/test_reader_cli.py.
