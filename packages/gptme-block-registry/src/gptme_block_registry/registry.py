@@ -9,6 +9,7 @@ a garbled file fails **open** with a recorded warning.
 
 from __future__ import annotations
 
+import stat
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -97,10 +98,14 @@ class BlockRegistry:
         Returns ``(blocked, until, warning)``. Missing file → not blocked, no
         warning. Unreadable/garbled → not blocked, with a fail-open warning.
         """
-        if not check.path.is_file():
-            return False, None, None
         try:
+            # stat() rather than is_file(): what is_file() does on EACCES depends
+            # on the Python version (raises up to 3.13, silently False on 3.14).
+            if not stat.S_ISREG(check.path.stat().st_mode):
+                return False, None, None
             raw = check.path.read_text(errors="replace")
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            return False, None, None
         except OSError as exc:
             return False, None, f"{check.reason}: unreadable ({exc}) — fail-open"
         until = parse_until(raw)
