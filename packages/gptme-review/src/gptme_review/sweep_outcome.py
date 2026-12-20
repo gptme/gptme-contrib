@@ -99,6 +99,10 @@ TOO_LARGE_MARKER = "gptme-review: unreviewable too_large"
 SUPERSEDED_MARKER = "gptme-review: superseded head"
 QUOTA_MARKER = "gptme-review: quota limited"
 CAPACITY_MARKER = "gptme-review: capacity shortfall"
+#: A deferral because the PR itself could not be read. ``gh_json`` returns None
+#: for quota, a 404, an auth failure or a broken ``gh`` alike, so a sweep whose
+#: every attempt defers this way is a broken read path, not a quiet queue.
+UNREADABLE_MARKER = "gptme-review: unreadable pr"
 
 #: Model output quoted (as a ``repr``) inside a reviewer error. A response that
 #: discusses rate limits but fails to parse is not a quota failure.
@@ -180,6 +184,11 @@ def is_superseded_review(stderr_text: str) -> bool:
 def is_quota_limited_review(stderr_text: str) -> bool:
     """Did the reviewer report that quota or a rate limit stopped it?"""
     return _has_marker_line(stderr_text, QUOTA_MARKER)
+
+
+def is_unreadable_review(stderr_text: str) -> bool:
+    """Did the reviewer defer because it could not read the PR at all?"""
+    return _has_marker_line(stderr_text, UNREADABLE_MARKER)
 
 
 def is_capacity_limited_review(stderr_text: str) -> bool:

@@ -18,6 +18,7 @@ from gptme_review.sweep_outcome import (
     SUPERSEDED_HEAD_MARKER,
     SUPERSEDED_MARKER,
     TOO_LARGE_MARKER,
+    UNREADABLE_MARKER,
     record_failure,
 )
 
@@ -158,6 +159,38 @@ def test_deferred_and_superseded_are_not_failures(candidates):
     )
     report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
     assert (report.deferred, report.superseded, report.failures) == (1, 1, [])
+    assert report.all_failed_class is None
+    assert report.exit_code == 0
+
+
+def test_every_attempt_deferring_on_an_unreadable_pr_exits_nonzero(candidates):
+    # The stderr is exactly what review_main prints when gh_json returns None.
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    unreadable = f"{UNREADABLE_MARKER}\n{DEFERRED_SENTINEL} cannot read o/r#1"
+    runner = Runner(
+        {1: (EXIT_DEFERRED, "", unreadable), 2: (EXIT_DEFERRED, "", unreadable)}
+    )
+    report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
+    assert (report.deferred, report.unreadable, report.failures) == (2, 2, [])
+    assert report.all_failed_class == "unreadable"
+    assert report.exit_code == 1
+
+
+def test_unreadable_defer_beside_a_success_or_other_defer_stays_quiet(candidates):
+    candidates["o/r"] = [_pr(1), _pr(2), _pr(3)]
+    runner = Runner(
+        {
+            1: (
+                EXIT_DEFERRED,
+                "",
+                f"{UNREADABLE_MARKER}\n{DEFERRED_SENTINEL} cannot read",
+            ),
+            2: (EXIT_DEFERRED, "", f"{DEFERRED_SENTINEL} wall clock"),
+            3: (0, "", ""),
+        }
+    )
+    report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
+    assert report.unreadable == 1
     assert report.all_failed_class is None
     assert report.exit_code == 0
 

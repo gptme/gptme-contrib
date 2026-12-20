@@ -256,6 +256,7 @@ def test_unreadable_pr_defers_without_spending(capsys):
     err = capsys.readouterr().err
     assert outcome.is_deferred_review(rc, err), (rc, err)
     assert "cannot read alice/repo#7" in err
+    assert outcome.is_unreadable_review(err)
     assert calls == []
 
 

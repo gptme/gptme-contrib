@@ -60,6 +60,7 @@ from gptme_review.sweep_outcome import (
     is_quota_limited_review,
     is_superseded_review,
     is_too_large_review,
+    is_unreadable_review,
     quarantined_head,
     quota_breaker_tripped,
     record_failure,
@@ -113,6 +114,7 @@ class SweepRunReport:
     attempted: int = 0
     succeeded: int = 0
     deferred: int = 0
+    unreadable: int = 0
     superseded: int = 0
     failures: list[dict] = field(default_factory=list)
     stop_reason: str | None = None
@@ -207,6 +209,7 @@ class _Executor:
             return
         if is_deferred_review(rc, stderr):
             report.deferred += 1
+            report.unreadable += is_unreadable_review(stderr)
             return
         if is_superseded_review(stderr):
             report.superseded += 1
@@ -302,6 +305,14 @@ def run_sweep(
         too_large_failures=executor.too_large,
         capacity_failures=executor.capacity,
     )
+    # An unreadable-PR defer charges nothing, so every attempt can defer that
+    # way and leave the failure count at zero: exit 0 forever, with no backoff.
+    if (
+        report.all_failed_class is None
+        and report.attempted
+        and report.unreadable == report.attempted
+    ):
+        report.all_failed_class = "unreadable"
     return report
 
 

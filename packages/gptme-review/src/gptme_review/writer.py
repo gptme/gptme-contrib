@@ -132,6 +132,7 @@ from gptme_review.sweep import SweepIdentity, _is_reviewer_comment
 from gptme_review.sweep_outcome import (  # noqa: F401
     SUPERSEDED_MARKER,
     TOO_LARGE_MARKER,
+    UNREADABLE_MARKER,
     print_error,
     single_line,
 )
