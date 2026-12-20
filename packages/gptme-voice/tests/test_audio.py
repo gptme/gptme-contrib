@@ -59,6 +59,21 @@ class TestOpenaiToTwilio:
         pcm_back = audioop.ulaw2lin(mulaw, 2)
         assert len(pcm_back) == len(mulaw) * 2
 
+    @pytest.mark.parametrize("chunk_samples", [1, 2, 160, 2401])
+    def test_chunked_stream_matches_one_shot(self, chunk_samples):
+        """Audio deltas of any size downsample like one continuous stream."""
+        pcm = sine_wave_pcm(440, 0.5, AudioConverter.OPENAI_RATE)
+        expected = AudioConverter().openai_to_twilio(pcm)
+
+        converter = AudioConverter()
+        step = chunk_samples * 2
+        chunked = b"".join(
+            converter.openai_to_twilio(pcm[i : i + step])
+            for i in range(0, len(pcm), step)
+        )
+
+        assert chunked == expected
+
     def test_antialiasing_attenuates_high_frequencies(self):
         """A tone above the 8kHz Nyquist has lower energy after anti-aliasing filter."""
         converter_new = AudioConverter()

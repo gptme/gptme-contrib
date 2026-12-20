@@ -27,6 +27,8 @@ class AudioConverter:
         # Pre-filter state persisted across calls to avoid step-response transients
         # at chunk boundaries during continuous streaming.
         self._prefilter_state: tuple | None = None
+        # Downsampler state keeps the 3:1 phase across 24kHz→8kHz chunks.
+        self._downsample_state: tuple | None = None
 
     def pcm_to_openai(self, pcm_data: bytes, input_rate: int) -> bytes:
         """
@@ -106,13 +108,13 @@ class AudioConverter:
         )
 
         # Resample from 24kHz to 8kHz (3x downsample)
-        pcm_8k, _ = audioop.ratecv(
+        pcm_8k, self._downsample_state = audioop.ratecv(
             pcm_filtered,
             2,  # 2 bytes per sample (16-bit)
             1,  # mono
             self.OPENAI_RATE,
             self.TWILIO_RATE,
-            None,
+            self._downsample_state,
         )
 
         # Convert linear PCM to μ-law
