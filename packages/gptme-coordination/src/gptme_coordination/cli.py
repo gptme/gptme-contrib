@@ -273,12 +273,16 @@ def cmd_fact_publish(args: argparse.Namespace) -> int:
     db_path = args.db or get_db_path()
     with CoordinationDB(db_path) as db:
         bus = FactBus(db)
-        fact = bus.publish(
-            args.fact_key,
-            args.value,
-            session_id=args.session,
-            ttl_minutes=args.ttl,
-        )
+        try:
+            fact = bus.publish(
+                args.fact_key,
+                args.value,
+                session_id=args.session,
+                ttl_minutes=args.ttl,
+            )
+        except ValueError as exc:
+            print(f"FAILED — {exc}", file=sys.stderr)
+            return 1
         expires_in = int((fact.expires_at - fact.created_at) / 60)
         print(f"published {fact.fact_key!r} = {fact.value!r} (ttl {expires_in}m)")
         return 0
