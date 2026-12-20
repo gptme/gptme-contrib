@@ -27,7 +27,6 @@ import json
 import os
 import posixpath
 import sqlite3
-import subprocess
 import sys
 import uuid
 from collections import defaultdict
@@ -38,10 +37,11 @@ from typing import TypeVar, cast
 
 if __package__:
     from . import cache_metadata
-    from .gitprobe import _is_git_ignored, _is_git_worktree
+    from .gitprobe import _git_source_files, _is_git_ignored, _is_git_worktree
 else:
     import cache_metadata  # type: ignore[no-redef,import-not-found]
     from gitprobe import (  # type: ignore[no-redef,import-not-found]
+        _git_source_files,
         _is_git_ignored,
         _is_git_worktree,
     )
@@ -350,41 +350,17 @@ def _iter_source_files(directory: Path) -> list[Path]:
     # probe (``_is_git_ignored`` returns ``None``) also falls back to rglob
     # rather than trusting ``git ls-files``.
     if _is_git_worktree(directory) and _is_git_ignored(directory) is False:
-        try:
-            # -z: NUL-separated, unquoted paths (non-ASCII names stay intact).
-            # --others --exclude-standard: include new files not yet added.
-            result = subprocess.run(
-                [
-                    "git",
-                    "ls-files",
-                    "-z",
-                    "--cached",
-                    "--others",
-                    "--exclude-standard",
-                    "--",
-                    *(f"*{ext}" for ext in _SOURCE_EXTENSIONS),
-                ],
-                cwd=directory,
-                capture_output=True,
-                timeout=15,
-            )
-            if result.returncode == 0:
-                # Raw bytes: os.fsdecode maps names that are not valid in the
-                # filesystem encoding to the same str Path/os.listdir would.
-                listed = {
-                    directory / os.fsdecode(p) for p in result.stdout.split(b"\0") if p
-                }
-                # The index can still list files deleted from the worktree.
-                found = sorted(
-                    fp
-                    for fp in listed
-                    if fp.is_file() and not _is_noise_path(fp, directory)
-                )
-                # An empty result is authoritative: falling back to rglob
-                # would pick up files git ignores.
-                return found
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+        listed = _git_source_files(directory, _SOURCE_EXTENSIONS)
+        if listed is not None:
+            # The index can still list files deleted from the worktree. An
+            # empty result is authoritative: falling back to rglob would pick
+            # up files git ignores.
+            found = []
+            for name in sorted(listed):
+                fp = directory / name
+                if fp.is_file() and not _is_noise_path(fp, directory):
+                    found.append(fp)
+            return found
 
     files: list[Path] = []
     for fp in sorted(directory.rglob("*")):

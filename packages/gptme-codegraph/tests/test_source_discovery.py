@@ -242,3 +242,55 @@ def test_iter_source_files_probe_error_falls_back_to_rglob(tmp_path, monkeypatch
     monkeypatch.setattr(subprocess, "run", fake_run)
     listed = {p.name for p in core._iter_source_files(d)}
     assert listed == {"keep.py"}, listed
+
+
+_IDENTITY = (
+    "-c",
+    "user.name=codegraph-test",
+    "-c",
+    "user.email=codegraph@example.invalid",
+)
+
+
+def _commit(d: Path, message: str = "test") -> None:
+    _git(d, *_IDENTITY, "commit", "-q", "-m", message)
+
+
+# An allowlist .gitignore (``*`` plus negations) matches the empty path that
+# ``git check-ignore .`` normalises to, so the work-tree root itself looked
+# ignored and discovery fell back to rglob over the whole tree.
+def test_iter_source_files_allowlist_root_is_not_ignored(tmp_path):
+    d = _repo(tmp_path / "repo")
+    (d / ".gitignore").write_text("*\n!.gitignore\n!keep.py\n")
+    (d / "keep.py").write_text("def keep():\n    pass\n")
+    _git(d, "add", "-f", ".gitignore", "keep.py")
+    (d / "ignored.py").write_text("def ignored():\n    pass\n")
+    assert core._iter_source_files(d) == [d / "keep.py"]
+
+
+# git lists a submodule as a single gitlink, so ``ls-files`` returned nothing
+# for its sources; discovery must descend into populated submodules.
+def test_iter_source_files_descends_into_submodule(tmp_path):
+    sub = _repo(tmp_path / "sub")
+    (sub / "mod.py").write_text("def mod():\n    pass\n")
+    _git(sub, "add", ".")
+    _commit(sub)
+
+    repo = _repo(tmp_path / "repo")
+    (repo / "app.py").write_text("def app():\n    pass\n")
+    _git(
+        repo,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        str(sub),
+        "libs/mod",
+    )
+    _git(repo, "add", ".")
+    _commit(repo)
+
+    listed = {p.relative_to(repo).as_posix() for p in core._iter_source_files(repo)}
+    assert "app.py" in listed, listed
+    assert "libs/mod/mod.py" in listed, listed

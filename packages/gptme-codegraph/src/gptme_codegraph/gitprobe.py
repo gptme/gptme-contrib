@@ -1,6 +1,8 @@
 """Git probes used by source discovery."""
 
+import os
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 
 
@@ -27,6 +29,25 @@ def _is_git_worktree(directory: Path) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "true"
 
 
+def _is_git_worktree_root(directory: Path) -> bool:
+    """True when ``directory`` is the top level of its git work tree.
+
+    ``--show-prefix`` prints the path relative to the top level, so it is empty
+    at the top level itself and ``packages/foo/`` in a subdirectory.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-prefix"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == ""
+
+
 def _is_git_ignored(directory: Path) -> bool | None:
     """Whether the ignore rules match ``directory`` itself.
 
@@ -38,7 +59,14 @@ def _is_git_ignored(directory: Path) -> bool | None:
 
     ``--no-index`` matters: without it a force-added file inside the directory
     makes git report the directory as not ignored.
+
+    The work-tree root is never ignored: ``.`` is normalised to the empty path,
+    which a bare ``*`` rule matches, so an allowlist ``.gitignore`` (``*`` plus
+    negations) reported the root as ignored and discovery fell back to
+    ``rglob`` over the whole tree.
     """
+    if _is_git_worktree_root(directory):
+        return False
     try:
         result = subprocess.run(
             ["git", "check-ignore", "-q", "--no-index", "."],
@@ -53,3 +81,45 @@ def _is_git_ignored(directory: Path) -> bool | None:
     if result.returncode == 1:
         return False
     return None
+
+
+def _git_source_files(directory: Path, extensions: Iterable[str]) -> set[str] | None:
+    """Source files git knows under ``directory``, or ``None`` on probe failure.
+
+    ``None`` means git could not answer (error exit, timeout, missing binary);
+    the caller must fall back to ``rglob`` rather than read it as "no files".
+
+    -z: NUL-separated, unquoted paths (non-ASCII names stay intact).
+    --cached --recurse-submodules: tracked files, descending into populated
+      submodules. git lists a submodule as a single gitlink, so without the
+      recursion its sources would be missing. git refuses
+      --recurse-submodules together with --others, hence the second call.
+    --others --exclude-standard: new files not yet added.
+    """
+    listed: set[str] = set()
+    for mode in (
+        ("--cached", "--recurse-submodules"),
+        ("--others", "--exclude-standard"),
+    ):
+        try:
+            result = subprocess.run(
+                [
+                    "git",
+                    "ls-files",
+                    "-z",
+                    *mode,
+                    "--",
+                    *(f"*{ext}" for ext in extensions),
+                ],
+                cwd=directory,
+                capture_output=True,
+                timeout=15,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if result.returncode != 0:
+            return None
+        # Raw bytes: os.fsdecode maps names that are not valid in the
+        # filesystem encoding to the same str Path/os.listdir would.
+        listed |= {os.fsdecode(p) for p in result.stdout.split(b"\0") if p}
+    return listed
