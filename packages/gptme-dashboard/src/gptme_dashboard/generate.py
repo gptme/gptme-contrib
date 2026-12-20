@@ -523,11 +523,12 @@ def _cc_transcript_cwd(jsonl: Path) -> str | None:
     return None
 
 
-def scan_recent_sessions(workspace: Path, days: int = 30) -> list[dict]:
+def scan_recent_sessions(workspace: Path, days: int = 30, limit: int | None = 50) -> list[dict]:
     """Scan recent agent sessions using gptme-sessions discovery.
 
     Returns sessions run in *workspace* over the past *days* days, sorted by
-    date descending (most recent first).  Returns an empty list if
+    date descending (most recent first).  At most *limit* sessions are returned
+    (the newest ones); pass ``None`` for all of them.  Returns an empty list if
     gptme-sessions is not installed or no matching sessions are found.
 
     Each session dict contains:
@@ -661,7 +662,7 @@ def scan_recent_sessions(workspace: Path, days: int = 30) -> list[dict]:
 
     total_found = len(sessions)
     sessions.sort(key=lambda s: s["date"], reverse=True)
-    sessions = sessions[:50]
+    sessions = sessions[:limit]
     cap_msg = f", showing {len(sessions)}" if total_found > len(sessions) else ""
     print(
         f" done ({gptme_count} gptme + {cc_count} claude-code = {total_found} matching{cap_msg})",
