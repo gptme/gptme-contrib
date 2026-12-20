@@ -106,6 +106,7 @@ from gptodo.browse import (
     normalize_browse_state,
 )
 from gptodo.gate import parse_gate
+from gptodo.gate_sweep import MAX_INTERVAL
 from gptodo.probe_receipts import last_probe_check
 
 # Import utilities directly from utils
@@ -2234,9 +2235,9 @@ def watch(interval: int, fix: bool, once: bool, verbose: bool):
 
 
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-# Upper bound so ``now + interval`` stays inside datetime's range (year 9999);
-# "practically never" spellings like ``9999999d`` would otherwise OverflowError.
-_MAX_DURATION_SECONDS = 100 * 365 * 86400
+# Same bound ``sweep()`` validates, so a parsed option can never overflow
+# ``now + interval``; "practically never" spellings like ``9999999d`` would.
+_MAX_DURATION_SECONDS = MAX_INTERVAL.total_seconds()
 
 
 def _parse_duration(value: str) -> float:

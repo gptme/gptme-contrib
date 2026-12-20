@@ -870,3 +870,94 @@ def test_sweep_cli_rejects_overflowing_ungated_interval(tmp_path: Path, monkeypa
     assert result.exit_code != 0
     assert "too large" in result.output
     assert not isinstance(result.exception, OverflowError)
+
+
+def test_sweep_rejects_overflowing_intervals_at_the_library_boundary(tmp_path: Path) -> None:
+    """The CLI bound is not enough: ``sweep()`` callers pass timedeltas directly."""
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    huge = timedelta(days=9999999)  # valid timedelta; now + interval overflows
+    with pytest.raises(ValueError, match="ungated_interval"):
+        sweep(tasks, now=NOW, ungated_interval=huge)
+    with pytest.raises(ValueError, match="event_interval"):
+        sweep(tasks, now=NOW, event_interval=huge)
+    with pytest.raises(ValueError, match="event_interval"):
+        sweep(tasks, now=NOW, event_interval=timedelta(0))
+
+
+def test_ungated_receipt_carries_a_structured_flag(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    sweep(tasks, now=NOW)
+    [receipt] = load_receipts(receipts_path(tasks)).values()
+    assert receipt["ungated"] is True
+
+
+def test_legacy_ungated_receipt_without_flag_still_caps_gated_probe(tmp_path: Path) -> None:
+    """Receipts written before the flag exist only with the note in ``detail``."""
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    path = _write(tasks, "t", probe=f"echo x >> {marker}; exit 1")
+    store = receipts_path(tasks)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text(
+        json.dumps(
+            {
+                "t": {
+                    "last_checked": NOW.isoformat(),
+                    "result": "resolved",
+                    "source": "probe",
+                    "detail": "probe exited 0 (no gate: report only)",
+                    "next_eligible": (NOW + timedelta(days=1)).isoformat(),
+                    "action": None,
+                    "applied": False,
+                }
+            }
+        )
+    )
+    post = frontmatter.load(path)
+    post.metadata["gate"] = {"kind": "event", "deadline": FUTURE}
+    path.write_text(frontmatter.dumps(post))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=16), ungated_interval=timedelta(days=1))
+    assert r.result == "waiting", r
+    assert marker.read_text().count("x") == 1
+
+
+def test_ungated_receipt_without_last_checked_keeps_stored_schedule(tmp_path: Path) -> None:
+    """No timestamp means no cap; a hand-edited receipt's schedule stands."""
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    path = _write(tasks, "t", probe=f"echo x >> {marker}; exit 1")
+    store = receipts_path(tasks)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text(
+        json.dumps(
+            {
+                "t": {
+                    "result": "resolved",
+                    "source": "probe",
+                    "detail": "probe exited 0 (no gate: report only)",
+                    "ungated": True,
+                    "next_eligible": (NOW + timedelta(days=1)).isoformat(),
+                }
+            }
+        )
+    )
+    post = frontmatter.load(path)
+    post.metadata["gate"] = {"kind": "event", "deadline": FUTURE}
+    path.write_text(frontmatter.dumps(post))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=16))
+    assert r.result == "skipped", r
+    assert not marker.exists()
+
+
+def test_force_ignores_the_ungated_interval_too(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    _write(tasks, "legacy", probe=f"echo x >> {marker}; exit 1")
+    sweep(tasks, now=NOW, ungated_interval=timedelta(hours=1))
+    [r] = sweep(
+        tasks, now=NOW + timedelta(minutes=1), ungated_interval=timedelta(hours=1), force=True
+    )
+    assert r.result == "waiting", r
+    assert marker.read_text().count("x") == 2

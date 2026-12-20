@@ -18,6 +18,9 @@ most once per ``--ungated-interval`` (defaults to ``--event-interval``); an
 agent whose own releaser owns legacy waits can lengthen it so report-only
 probes do not spend API quota at the event-gate rate.
 
+``--force`` ignores both intervals for that run, including the report-only
+probe's.
+
 A gate whose deadline passed unresolved runs its ``on_timeout``:
 
 * ``default``: only for ``reversible: true`` gates. The task is released to
@@ -66,6 +69,11 @@ from gptodo.utils import get_task_stores, parse_wait
 
 RECEIPTS_ENV = "GPTODO_GATE_RECEIPTS"
 DEFAULT_EVENT_INTERVAL = timedelta(minutes=15)
+# Upper bound for any sweep interval: ``now + interval`` must stay inside
+# datetime's range (year 9999). The CLI enforces this bound while parsing its
+# options, but ``sweep()`` is public and its callers pass timedeltas directly,
+# so the bound is also validated at the point of use.
+MAX_INTERVAL = timedelta(days=100 * 365)
 GRAPHQL_BATCH = 50
 
 # (owner, repo, number, kind) — kind is the gate kind value ("pr" or "issue").
@@ -95,6 +103,10 @@ class Receipt:
     next_eligible: str | None = None
     action: str | None = None  # release | default | escalate | drop
     applied: bool = False
+    # Written by the report-only probe of a task without a ``gate:``. The
+    # throttle reads this instead of parsing ``detail`` (kept in the JSON so a
+    # later sweep can tell an ungated receipt from a gated one).
+    ungated: bool = False
 
 
 def _iso(dt: datetime) -> str:
@@ -360,9 +372,14 @@ def _evaluate(
         # the gate was added afterwards), otherwise its timeout would slip. A
         # prior gated receipt keeps its own stored next_eligible.
         last = _parse_iso((prior or {}).get("last_checked"))
-        prior_ungated = (prior or {}).get("source") == "no gate" or str(
-            (prior or {}).get("detail", "")
-        ).endswith(_UNGATED_NOTE)
+        # The structured flag is authoritative. ``source``/``detail`` are
+        # fallbacks for receipts written before it existed, so the throttle
+        # never depends on the human-readable note for new receipts.
+        prior_ungated = (
+            bool((prior or {}).get("ungated"))
+            or (prior or {}).get("source") == "no gate"
+            or str((prior or {}).get("detail", "")).endswith(_UNGATED_NOTE)
+        )
         if cap is not None and prior_ungated and eligible is not None and last is not None:
             eligible = min(eligible, last + cap)
         if not force and eligible is not None and now < eligible:
@@ -388,6 +405,7 @@ def _evaluate(
         result = run_watch(
             "no gate", event_interval if ungated_interval is None else ungated_interval
         )
+        result.ungated = True
         result.detail += _UNGATED_NOTE
         return result, None
 
@@ -488,7 +506,9 @@ def sweep(
     """Evaluate every waiting task in *tasks_dir*; act on them when *apply*.
 
     *ungated_interval* throttles the report-only probe of tasks without a
-    ``gate:`` (``None``: same as *event_interval*).
+    ``gate:`` (``None``: same as *event_interval*). Both intervals must be
+    positive and no larger than :data:`MAX_INTERVAL`; a larger one is rejected
+    here (``ValueError``) rather than overflowing ``now + interval`` later.
 
     *timeout_actions* limits which ``on_timeout`` actions (``default``,
     ``escalate``, ``drop``) this sweep may plan; ``None`` allows all. A held
@@ -496,6 +516,12 @@ def sweep(
     policy, so an agent can adopt the sweep before it trusts every action.
     """
     now = now or datetime.now(timezone.utc)
+    for label, interval in (
+        ("event_interval", event_interval),
+        ("ungated_interval", ungated_interval),
+    ):
+        if interval is not None and not (timedelta(0) < interval <= MAX_INTERVAL):
+            raise ValueError(f"{label} must be positive and at most 100 years, got {interval!r}")
     store = receipts_path(tasks_dir)
     priors = load_receipts(store)
 
