@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 import pytest
+from gptme_coordination.cli import main
 from gptme_coordination.db import CoordinationDB
 from gptme_coordination.fact_bus import FactBus
 
@@ -43,6 +44,26 @@ class TestPublish:
         fact = bus.publish("key:ttl", "val", ttl_minutes=10)
         expected = fact.created_at + 10 * 60
         assert abs(fact.expires_at - expected) < 1
+
+    @pytest.mark.parametrize("ttl", [0, -5])
+    def test_non_positive_ttl_rejected(self, bus: FactBus, ttl: int) -> None:
+        bus.publish("key:ttl", "old")
+        with pytest.raises(ValueError, match="ttl_minutes must be positive"):
+            bus.publish("key:ttl", "new", ttl_minutes=ttl)
+        # The fact already stored under the key stays readable
+        fact = bus.query("key:ttl")
+        assert fact is not None
+        assert fact.value == "old"
+
+    @pytest.mark.parametrize("ttl", ["0", "-5"])
+    def test_cli_non_positive_ttl_fails(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], ttl: str
+    ) -> None:
+        args = ["--db", str(tmp_path / "cli.db"), "fact-publish", "k", "v"]
+        assert main([*args, "--ttl", ttl]) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "ttl_minutes must be positive" in captured.err
 
 
 class TestQuery:
