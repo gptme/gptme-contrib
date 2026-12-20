@@ -716,6 +716,21 @@ def test_waiting_counts_dispatcher_embedding_scanner_command_in_one_argument(
     assert [w["pid"] for w in report.waiting] == [70]
 
 
+def test_waiting_counts_shell_dispatcher_with_quoted_probe_command() -> None:
+    # `bash -c` lexes into a command whose --probe-command value merely CONTAINS the
+    # scanner command; the shell ancestor is a queued dispatcher, not a wrapper.
+    scanner = os.getpid()
+    script = (
+        'python3 dispatch.py --wait-for-slot --probe-command "gptme-sessions active --json"; wait'
+    )
+    procs = [
+        _p(72, 1, "bash", "-c", script),
+        _p(scanner, 72, "gptme-sessions", "active", "--json"),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
+    assert [w["pid"] for w in report.waiting] == [72]
+
+
 def test_waiting_wrapper_only_ancestors_do_not_create_waiters() -> None:
     scanner = os.getpid()
     procs = [

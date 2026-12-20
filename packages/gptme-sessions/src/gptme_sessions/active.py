@@ -711,6 +711,18 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
         own_raw = scanner.argv[_harness_token_index(scanner.argv) :]
         own_raw = [os.path.basename(own_raw[0]), *own_raw[1:]]
         own_command = _whitespace_tokens(own_raw)
+
+    # A lexed shell script keeps quoted arguments whole, so the scanner
+    # executable must stand alone as a command word (a quoted probe string
+    # that merely contains it is not an invocation). Only the arguments after
+    # it are compared word by word, because `ps` splits the scanner's own.
+    def runs_scanner(command: list[str]) -> bool:
+        return any(
+            os.path.basename(command[i]) == own_raw[0]
+            and _whitespace_tokens(command[i + 1 :])[: len(own_command) - 1] == own_command[1:]
+            for i in range(len(command))
+        )
+
     seen = {scanner_pid}
     cur = scanner.ppid if scanner is not None else None
     while cur is not None and cur not in seen:
@@ -756,17 +768,7 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
         if wrapper:
             tail = proc.argv[len(proc.argv) - len(argv_own) :]
             wrapper = [os.path.basename(tail[0]), *tail[1:]] == argv_own
-        # `ps` splits quoted arguments on whitespace; compare both sides split alike.
-        candidates = [_whitespace_tokens(command) for command in commands]
-        if wrapper or (
-            own_command
-            and any(
-                [os.path.basename(command[i]), *command[i + 1 : i + len(own_command)]]
-                == own_command
-                for command in candidates
-                for i in range(len(command) - len(own_command) + 1)
-            )
-        ):
+        if wrapper or (own_raw and any(runs_scanner(command) for command in commands)):
             excluded.add(cur)
         cur = proc.ppid
     return excluded
