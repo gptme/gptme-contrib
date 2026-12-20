@@ -695,6 +695,27 @@ def test_waiting_excludes_wrapper_only_ancestors_of_scanner() -> None:
     assert [w["pid"] for w in report.waiting] == [70]
 
 
+@pytest.mark.parametrize(
+    "probe",
+    [
+        "gptme-sessions active --json",
+        "gptme-sessions active --waiting-pattern --wait-for-slot",
+    ],
+)
+def test_waiting_counts_dispatcher_embedding_scanner_command_in_one_argument(
+    probe: str,
+) -> None:
+    # The scanner command appears as ONE argv token of the queued dispatcher (not
+    # as the tail of a wrapper): the dispatcher is a waiter, not a wrapper.
+    scanner = os.getpid()
+    procs = [
+        _p(70, 1, "python3", "dispatch.py", "--wait-for-slot", "--probe-command", probe),
+        _p(scanner, 70, *probe.split()),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
+    assert [w["pid"] for w in report.waiting] == [70]
+
+
 def test_waiting_wrapper_only_ancestors_do_not_create_waiters() -> None:
     scanner = os.getpid()
     procs = [

@@ -705,11 +705,12 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
     """
     excluded = {scanner_pid}
     scanner = by_pid.get(scanner_pid)
+    own_raw: list[str] = []
     own_command: list[str] = []
     if scanner is not None and scanner.argv:
-        own_command = scanner.argv[_harness_token_index(scanner.argv) :]
-        own_command = [os.path.basename(own_command[0]), *own_command[1:]]
-        own_command = _whitespace_tokens(own_command)
+        own_raw = scanner.argv[_harness_token_index(scanner.argv) :]
+        own_raw = [os.path.basename(own_raw[0]), *own_raw[1:]]
+        own_command = _whitespace_tokens(own_raw)
     seen = {scanner_pid}
     cur = scanner.ppid if scanner is not None else None
     while cur is not None and cur not in seen:
@@ -717,7 +718,7 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
         proc = by_pid.get(cur)
         if proc is None:
             break
-        commands = [proc.argv]
+        commands: list[list[str]] = []
         if proc.argv and os.path.basename(proc.argv[0]) in ("sh", "bash", "dash", "zsh"):
             # Shell -c stores the entire invocation in one argv token. Preserve
             # quoting (including waiting regexes with spaces) when unpacking it.
@@ -745,12 +746,26 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
                 # `-o NAME` / `-O NAME` (and `+o`/`+O`, combined like `-eo`) take a
                 # separate value token that must not end the option scan.
                 i += 2 if re.fullmatch(r"[-+][a-zA-Z]*[oO]", arg) else 1
+        # A plain wrapper (`uv run`, `timeout`) ends with the scanner command. An
+        # argument that merely embeds it (`dispatch.py --probe 'gptme-sessions
+        # active'`) is a dispatcher, so the raw argv must END with the scanner
+        # command, and only a ps-split argv (no token holds whitespace) is
+        # compared word by word.
+        argv_own = own_command if not any(re.search(r"\s", t) for t in proc.argv) else own_raw
+        wrapper = bool(argv_own) and len(proc.argv) >= len(argv_own)
+        if wrapper:
+            tail = proc.argv[len(proc.argv) - len(argv_own) :]
+            wrapper = [os.path.basename(tail[0]), *tail[1:]] == argv_own
         # `ps` splits quoted arguments on whitespace; compare both sides split alike.
         candidates = [_whitespace_tokens(command) for command in commands]
-        if own_command and any(
-            [os.path.basename(command[i]), *command[i + 1 : i + len(own_command)]] == own_command
-            for command in candidates
-            for i in range(len(command) - len(own_command) + 1)
+        if wrapper or (
+            own_command
+            and any(
+                [os.path.basename(command[i]), *command[i + 1 : i + len(own_command)]]
+                == own_command
+                for command in candidates
+                for i in range(len(command) - len(own_command) + 1)
+            )
         ):
             excluded.add(cur)
         cur = proc.ppid
