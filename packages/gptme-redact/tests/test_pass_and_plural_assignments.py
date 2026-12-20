@@ -267,11 +267,18 @@ def test_type_like_tight_or_quoted_or_suffixed_values_still_blocked(text):
         "{'api_keys':[],'db_passwords':'abcdefghijklmnop'}",
         '{"api_keys": [], "db_passwords": "abcdefghijklmnop"}',
         "api_keys=[],token=abcdefghijklmnop,password=qrstuvwxyzabcdef",
+        "api_keys=[a,b],token=abcdefghijklmnop",
+        # A quoted key may put its ':' on the next line.
+        '"api_keys"\n: []-token: abcdefghijklmnop',
+        '"api_keys"\n: []#token=abcdefghijklmnop',
+        '"api_keys"\r\n  : []-"token": "abcdefghijklmnop"',
+        "'api_keys' \n:\n[x]#AUTH_TOKEN=abcdefghijklmnop",
     ],
 )
 def test_assignment_joined_to_harmless_list_is_masked(text: str) -> None:
     result = redact(text, literals=[])
     assert "abcdefghijklmnop" not in result.redacted
+    assert "qrstuvwxyzabcdef" not in result.redacted
     assert result.blocked
 
 
