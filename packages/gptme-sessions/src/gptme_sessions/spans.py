@@ -512,7 +512,7 @@ def extract_spans_from_cc_jsonl(
             if meta_path.is_file():
                 try:
                     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                     pass
             depth = int(meta.get("spawnDepth", 1) or 1)
             a_type = meta.get("agentType") or None

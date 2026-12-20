@@ -857,8 +857,8 @@ def _collect_local_subagents(
         return agent_map, workflow_files
     for meta_path in sorted(sub_dir.glob("agent-*.meta.json")):
         try:
-            meta = json.loads(meta_path.read_text())
-        except (OSError, json.JSONDecodeError):
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
         child_stem = meta_path.name.removesuffix(".meta.json")
         child_path = meta_path.parent / f"{child_stem}.jsonl"

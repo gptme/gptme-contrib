@@ -1,0 +1,92 @@
+"""Regression tests for non-UTF-8 JSON sidecar files in gptme_sessions."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from gptme_sessions.judge import write_alignment_grade
+from gptme_sessions.record import SessionRecord
+from gptme_sessions.session_tree import _collect_local_subagents
+from gptme_sessions.spans import extract_spans_from_cc_jsonl
+from gptme_sessions.store import SessionStore
+
+
+def test_collect_local_subagents_skips_non_utf8_meta(tmp_path: Path) -> None:
+    """Corrupt non-UTF-8 .meta.json sidecar should not crash _collect_local_subagents."""
+    parent_jsonl = tmp_path / "session-1.jsonl"
+    parent_jsonl.write_text("", encoding="utf-8")
+
+    sub_dir = tmp_path / "session-1" / "subagents"
+    sub_dir.mkdir(parents=True)
+
+    child_jsonl = sub_dir / "agent-bad.jsonl"
+    child_jsonl.write_text("", encoding="utf-8")
+    (sub_dir / "agent-bad.meta.json").write_bytes(b"\xff\xfe invalid utf-8")
+
+    agent_map, workflow_files = _collect_local_subagents(parent_jsonl)
+
+    assert agent_map == {}
+    assert child_jsonl in workflow_files
+
+
+def test_extract_spans_from_cc_jsonl_skips_non_utf8_subagent_meta(tmp_path: Path) -> None:
+    """Corrupt non-UTF-8 .meta.json sidecar should not crash extract_spans_from_cc_jsonl."""
+    parent_jsonl = tmp_path / "session-2.jsonl"
+    parent_jsonl.write_text("", encoding="utf-8")
+
+    sub_dir = tmp_path / "session-2" / "subagents"
+    sub_dir.mkdir(parents=True)
+
+    child_jsonl = sub_dir / "agent-1.jsonl"
+    tool_use_entry = {
+        "type": "assistant",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "message": {
+            "content": [
+                {"type": "tool_use", "id": "tu-1", "name": "Bash", "input": {"command": "echo hi"}}
+            ]
+        },
+    }
+    tool_result_entry = {
+        "type": "user",
+        "timestamp": "2026-01-01T00:00:01Z",
+        "message": {
+            "content": [
+                {"type": "tool_result", "tool_use_id": "tu-1", "content": "hi", "is_error": False}
+            ]
+        },
+    }
+    child_jsonl.write_text(
+        json.dumps(tool_use_entry) + "\n" + json.dumps(tool_result_entry) + "\n",
+        encoding="utf-8",
+    )
+    (sub_dir / "agent-1.meta.json").write_bytes(b"\x80\x81\x82")
+
+    spans = extract_spans_from_cc_jsonl(
+        parent_jsonl, session_id="session-2", include_subagents=True
+    )
+
+    assert len(spans) == 1
+    assert spans[0].spawn_depth == 1
+    assert spans[0].agent_type is None
+
+
+def test_write_alignment_grade_skips_non_utf8_trajectory_ref(tmp_path: Path) -> None:
+    """Corrupt non-UTF-8 trajectory_ref.json sidecar should not crash write_alignment_grade."""
+    store = SessionStore(sessions_dir=tmp_path)
+    rec = SessionRecord(session_id="sess-non-utf8", harness="unknown")
+    store.append(rec)
+
+    (tmp_path / "sess-non-utf8.trajectory_ref.json").write_bytes(b"\xff\xfe\xfd")
+
+    ok = write_alignment_grade(
+        session_id="sess-non-utf8",
+        verdict={"score": 0.85, "reason": "good", "model": "test-model"},
+        sessions_dir=tmp_path,
+    )
+
+    assert ok is True
+    loaded = store.load_all()
+    assert len(loaded) == 1
+    assert loaded[0].llm_judge_score == 0.85
