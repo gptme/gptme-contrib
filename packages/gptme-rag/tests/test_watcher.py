@@ -1296,3 +1296,24 @@ def test_file_behind_linked_directory_is_judged_by_its_real_name(tmp_path, monke
     handler.on_created(FileCreatedEvent(str(root / "linkdir" / "x.md")))
 
     assert handler._timers == {}
+
+
+@pytest.mark.parametrize("pattern", ["linkdir/*.md", "**/*.md"])
+def test_linked_directory_event_does_not_drop_the_targets_chunks(tmp_path, monkeypatch, pattern):
+    """An event under a linked directory must not delete the target file's own chunks."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "private/\n" if pattern == "**/*.md" else "")
+    (root / "private").mkdir()
+    (root / "private" / "x.md").write_text("indexed by another run")
+    (root / "linkdir").symlink_to(root / "private", target_is_directory=True)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted: list[dict] = []
+    indexer.delete_documents = deleted.append  # type: ignore[method-assign]
+    handler = IndexEventHandler(indexer, pattern=pattern, roots=[root])
+
+    handler.on_created(FileCreatedEvent(str(root / "linkdir" / "x.md")))
+    handler.on_modified(FileModifiedEvent(str(root / "linkdir" / "x.md")))
+
+    assert deleted == []

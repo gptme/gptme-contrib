@@ -571,6 +571,21 @@ class IndexEventHandler(FileSystemEventHandler):
             return False
         return not self._should_process(resolved)
 
+    def _under_linked_directory(self, path: Path) -> bool:
+        """Whether a symlinked directory sits between a watched root and ``path``'s leaf.
+
+        Resolving such a path names the link target's file, not the alias leaf.
+        """
+        parent = Path(os.path.abspath(path.parent))
+        while True:
+            if self._roots is not None and Path(os.path.realpath(parent)) in self._roots:
+                return False
+            if parent.is_symlink():
+                return True
+            if parent.parent == parent:
+                return False
+            parent = parent.parent
+
     def _drop_replaced_source(self, path: Path) -> None:
         """Drop chunks and pending updates for a file that has become a skipped link.
 
@@ -578,6 +593,8 @@ class IndexEventHandler(FileSystemEventHandler):
         itself before it turned into a link. Only the leaf is looked up: a link
         higher up would name another corpus's sources, which are not ours to drop.
         """
+        if self._under_linked_directory(path):
+            return
         parent = Path(os.path.realpath(path.parent))
         if self._roots is not None and not any(parent.is_relative_to(r) for r in self._roots):
             return
