@@ -250,13 +250,15 @@ class GitWatcher:
                         continue
                     for entry in entries:
                         sub = Path(entry.path)
-                        if entry.is_dir() and sub not in dirs:
-                            try:
-                                dirs[sub] = sub.stat().st_mtime_ns
-                            except OSError:
+                        try:
+                            # is_dir() raises on a symlink loop, as stat() does
+                            if not entry.is_dir() or sub in dirs:
                                 continue
-                            changed.append(sub)
-                            stack.append(sub)
+                            dirs[sub] = sub.stat().st_mtime_ns
+                        except OSError:
+                            continue
+                        changed.append(sub)
+                        stack.append(sub)
         logs: list[Path] = []
         for d in changed:
             log_dir = logs_root / d.relative_to(refs_root)

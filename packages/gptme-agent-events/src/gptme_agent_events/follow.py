@@ -488,7 +488,13 @@ class Follower:
 
         for e in entries:
             name = e.name
-            if node.has_subdirs and e.is_dir():
+            # is_dir() and is_file() follow symlinks, and raise on a loop or an
+            # unreadable target: skip that entry, not the whole listing.
+            try:
+                is_dir = node.has_subdirs and e.is_dir()
+            except OSError:
+                continue
+            if is_dir:
                 targets: list[_TrieNode] = []
                 lit_child = node.dir_literals.get(name)
                 if lit_child is not None:
@@ -502,7 +508,11 @@ class Follower:
             if (file_lit_set is not None and name in file_lit_set) or any(
                 m is None or m(name) for m in node.file_matchers
             ):
-                if e.is_file():
+                try:
+                    is_file = e.is_file()
+                except OSError:
+                    continue
+                if is_file:
                     yield _join_norm(dir_str, name), None, e
 
         if not node.has_subdirs:

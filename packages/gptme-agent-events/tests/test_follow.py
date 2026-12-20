@@ -730,3 +730,24 @@ def test_two_patterns_reaching_one_dir_do_not_rewarm_unchanged_subdirs(tmp_path)
     touch(proj, clock)
     f.poll()
     assert os.fspath(proj / "a") not in f._warm_str and os.fspath(proj / "b") not in f._warm_str
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "p/loop",  # where subdirectories are expected: is_dir() raises
+        "p/sess/subagents/loop.jsonl",  # a files-only directory: is_file() raises
+    ],
+)
+def test_symlink_loop_is_skipped(tmp_path, link):
+    clock = Clock()
+    loop = tmp_path / "projects" / link
+    loop.parent.mkdir(parents=True)
+    loop.symlink_to(loop.name)
+    healthy = loop.parent / "s.jsonl"
+    healthy.write_text(cc_line("a"))
+    touch(healthy, clock)
+
+    events = make(tmp_path, clock, from_start=True).poll()
+
+    assert [e.kind for e in events] == ["tool"]
