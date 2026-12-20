@@ -675,3 +675,125 @@ def test_agy_without_open_log_keeps_argv_fallback(
     procs = [_p(60, 1, "agy", "-p", "hi")]
     row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
     assert (row.session_id, row.last_write) == (None, None)
+
+
+SID_C = "33333333-3333-4333-8333-333333333333"
+
+
+def _rollout(dir_: Path, tid: str, parent: str | None, age: float) -> Path:
+    # Shape of codex-cli 0.177.3 session_meta for a spawn_agent child thread.
+    payload: dict[str, object] = {"id": tid, "session_id": parent or tid}
+    if parent:
+        payload["thread_source"] = "subagent"
+        payload["source"] = {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1}}}
+    else:
+        payload["source"] = "exec"
+    f = dir_ / f"rollout-2026-12-20T07-40-58-{tid}.jsonl"
+    f.write_text(json.dumps({"type": "session_meta", "payload": payload}) + "\n")
+    os.utime(f, (NOW - age, NOW - age))
+    return f
+
+
+def test_codex_in_process_subagents_are_active_subagents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = _rollout(tmp_path, SID_A, None, 5)
+    child = _rollout(tmp_path, SID_B, SID_A, 10)
+    _rollout(tmp_path, SID_C, SID_B, 20)  # grandchild counts too
+    _rollout(tmp_path, "44444444-4444-4444-8444-444444444444", SID_A, 3600)  # stale
+    _rollout(tmp_path, "55555555-5555-4555-8555-555555555555", None, 5)  # unrelated
+
+    # The process holds every thread's rollout open; the first fd may be a child's.
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: child)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    report = act.find_active_sessions(procs=[_p(40, 1, "codex", "exec")], now=NOW, window=120)
+    row = report.sessions[0]
+    assert (row.session_id, row.last_write) == (SID_A, act._iso(act._mtime(parent)))
+    assert [s["id"] for s in row.subagents] == [SID_B, SID_C]
+    assert report.to_dict()["counts"] == {"sessions": 1, "active_subagents": 2}
+
+
+def test_codex_worker_under_idle_intermediate_subagent_still_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The orchestrator pattern: B spawned C and waits on it, so B's rollout is
+    # stale while C (a grandchild of A) is writing.
+    parent = _rollout(tmp_path, SID_A, None, 5)
+    _rollout(tmp_path, SID_B, SID_A, 600)
+    _rollout(tmp_path, SID_C, SID_B, 5)
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: parent)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    report = act.find_active_sessions(procs=[_p(40, 1, "codex", "exec")], now=NOW, window=120)
+    assert [s["id"] for s in report.sessions[0].subagents] == [SID_C]
+
+
+def _rollout_at(day: str, tid: str, parent: str | None, age: float, root: Path) -> Path:
+    d = root / day
+    d.mkdir(parents=True, exist_ok=True)
+    f = _rollout(d, tid, parent, age)
+    stamp = day.replace("/", "-")
+    return f.rename(d / f.name.replace("2026-12-20", stamp))
+
+
+def test_codex_parent_and_children_in_different_day_partitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A session started on the 19th crossed midnight and spawned B on the 20th;
+    # Codex files B under 2026/12/20 while the root stays under 2026/12/19.
+    parent = _rollout_at("2026/12/19", SID_A, None, 5, tmp_path)
+    child = _rollout_at("2026/12/20", SID_B, SID_A, 10, tmp_path)
+    _rollout_at("2026/12/20", SID_C, SID_B, 5, tmp_path)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    procs = [_p(40, 1, "codex", "exec")]
+    # The child's fd comes first: its root must still resolve to the parent's rollout.
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: child)
+    row = act.find_active_sessions(procs=procs, now=NOW, window=120).sessions[0]
+    assert (row.session_id, row.last_write) == (SID_A, act._iso(act._mtime(parent)))
+    assert [s["id"] for s in row.subagents] == [SID_B, SID_C]
+    # Parent first: later-day children are still found.
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: parent)
+    row = act.find_active_sessions(procs=procs, now=NOW, window=120).sessions[0]
+    assert [s["id"] for s in row.subagents] == [SID_B, SID_C]
+
+
+def test_codex_resumed_thread_in_two_partitions_uses_newest_rollout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = _rollout_at("2026/12/18", SID_A, None, 86400, tmp_path)
+    new = _rollout_at("2026/12/20", SID_A, None, 5, tmp_path)
+    child = _rollout_at("2026/12/20", SID_B, SID_A, 10, tmp_path)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    assert old != new
+    assert act._codex_root_rollout(child) == new
+
+
+def test_codex_resumed_root_keeps_children_filed_before_the_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _rollout_at("2026/12/18", SID_A, None, 86400, tmp_path)
+    child = _rollout_at("2026/12/18", SID_B, SID_A, 10, tmp_path)
+    new = _rollout_at("2026/12/20", SID_A, None, 5, tmp_path)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    # Child's fd first: the newest A rollout wins even though an old one sits beside the child.
+    assert act._codex_root_rollout(child) == new
+    # And B (filed before the resumed rollout existed) is still A's active subagent.
+    assert [s["id"] for s in act._active_codex_subagents(new, 120, NOW)] == [SID_B]
+
+
+def test_codex_malformed_subagent_source_is_not_a_child() -> None:
+    for source in ({"subagent": None}, {"subagent": "x"}, {"subagent": {"thread_spawn": 1}}):
+        assert act._codex_parent_id({"source": source}) is None
+
+
+def test_codex_rollout_without_session_meta_falls_back_to_filename_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traj = tmp_path / f"rollout-{SID_A}.jsonl"
+    traj.write_text("{}\n")
+    _rollout(tmp_path, SID_B, SID_A, 10)
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: traj)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    row = act.find_active_sessions(procs=[_p(40, 1, "codex", "exec")], now=NOW).sessions[0]
+    # Falls back to the filename id, so the child is still found.
+    assert row.session_id == SID_A
+    assert [s["id"] for s in row.subagents] == [SID_B]
