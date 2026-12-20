@@ -210,7 +210,10 @@ class IndexEventHandler(FileSystemEventHandler):
                 self._timers[resolved_path].cancel()
 
             # Schedule update after delay (debouncing)
-            timer = Timer(self._update_delay, lambda: self._process_update(resolved_path, timer))
+            timer = Timer(
+                self._update_delay,
+                lambda: self._process_update(resolved_path, timer, event_path=path),
+            )
             self._timers[resolved_path] = timer
             timer.start()
             logger.debug(f"Queued update for {path} (delay: {self._update_delay}s)")
@@ -247,13 +250,21 @@ class IndexEventHandler(FileSystemEventHandler):
             except Exception as e:
                 logger.error(f"Error removing {canonical_path} from index: {e}", exc_info=True)
 
-    def _process_update(self, path: Path, timer: Timer | None = None) -> None:
+    def _process_update(
+        self, path: Path, timer: Timer | None = None, *, event_path: Path | None = None
+    ) -> None:
         """Process an update only if this exact timer is still current."""
         with self._lock:
             if timer is not None and self._timers.get(path) is not timer:
                 logger.debug(f"Skipping superseded update for {path}")
                 return
             self._timers.pop(path, None)
+            # Timers use canonical source keys, but ignore rules apply to the
+            # event name too: an alias can become ignored independently of its target.
+            if event_path is not None and event_path != path:
+                if self._leaves_roots(event_path) or self._is_gitignored(event_path):
+                    self._drop_replaced_source(event_path)
+                    return
             self._update_file(path)
 
     def _update_file(self, path: Path) -> None:

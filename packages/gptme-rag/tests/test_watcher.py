@@ -976,6 +976,34 @@ def test_queued_update_ignored_link_preserves_target(tmp_path, monkeypatch, outs
     assert deleted == [{"source": str(note)}]
 
 
+@pytest.mark.parametrize("event_type", [FileCreatedEvent, FileModifiedEvent])
+def test_queued_alias_rechecks_original_ignore_path(tmp_path, monkeypatch, event_type):
+    """An ignored alias cannot ingest its otherwise unselected target on debounce."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    target = root / "payload.txt"
+    target.write_text("private payload")
+    alias = root / "alias.md"
+    alias.symlink_to(target)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted = []
+    indexer.delete_documents = deleted.append
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    if event_type is FileCreatedEvent:
+        handler.on_created(event_type(str(alias)))
+    else:
+        handler.on_modified(event_type(str(alias)))
+    pending = handler._timers[target]
+    (root / ".gitignore").write_text("alias.md\n")
+    pending.function()
+
+    assert handler._timers == {}
+    assert indexer.indexed == []
+    assert {"source": str(target)} not in deleted
+
+
 def test_ignored_atomic_save_supersedes_destination_update(tmp_path, monkeypatch):
     """An already-fired debounce callback cannot reindex an ignored replacement."""
     from threading import Timer
