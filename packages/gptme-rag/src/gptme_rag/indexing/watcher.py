@@ -56,8 +56,11 @@ class IndexEventHandler(FileSystemEventHandler):
         if self._is_gitignored(Path(src)):
             # Indexed before it became ignored: drop the now-stale chunks
             # instead of leaving outdated content searchable.
-            # A link's chunks live under its target, which is not ignored.
-            if not os.path.islink(src):
+            # Keep the link's target intact, but remove its former regular source.
+            if os.path.islink(src):
+                with self._lock:
+                    self._drop_replaced_source(Path(src))
+            else:
                 self._queue_deletion(Path(src))
         else:
             self._queue_update(Path(src))
@@ -349,6 +352,10 @@ class IndexEventHandler(FileSystemEventHandler):
                     # was a regular file) are ours to drop.
                     self._drop_replaced_source(Path(dest_str))
                 else:
+                    # Supersede callbacks even if they already fired and await our lock.
+                    pending = self._timers.pop(dest_path, None)
+                    if pending is not None:
+                        pending.cancel()
                     try:
                         self.indexer.delete_documents({"source": str(dest_path)})
                         self.indexer.cache.clear()

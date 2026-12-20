@@ -893,3 +893,49 @@ def test_watcher_modify_of_ignored_symlink_keeps_target_chunks(tmp_path):
 
     assert deletions == []
     assert updates == []
+
+
+def test_ignored_atomic_save_supersedes_destination_update(tmp_path, monkeypatch):
+    """An already-fired debounce callback cannot reindex an ignored replacement."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    note = root / "notes.md"
+    note.write_text("old")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    handler.on_modified(FileModifiedEvent(str(note)))
+    pending = handler._timers[note]
+    (root / ".gitignore").write_text("notes.md\n")
+    replacement = root / "notes.md.tmp"
+    replacement.write_text("ignored replacement")
+    replacement.replace(note)
+
+    handler.on_moved(FileMovedEvent(str(replacement), str(note)))
+    # Model a callback that already started and was waiting for the move lock.
+    pending.function()
+
+    assert note not in handler._timers
+    assert indexer.indexed == []
+
+
+@pytest.mark.parametrize("outside_root", [False, True])
+def test_ignored_symlink_modification_drops_former_regular_source(tmp_path, outside_root):
+    """Clean the link's former source, never its unchanged target's chunks."""
+    root = _git_repo_ignoring(tmp_path, "")
+    link = root / "latest.md"
+    link.write_text("formerly indexed regular file")
+    former_source = str(link.resolve())
+    target = (tmp_path if outside_root else root) / "note.md"
+    target.write_text("keep target")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    (root / ".gitignore").write_text("latest.md\n")
+    link.unlink()
+    link.symlink_to(target)
+
+    handler.on_modified(FileModifiedEvent(str(link)))
+
+    assert indexer.deleted == [{"source": former_source}]
+    assert {"source": str(target.resolve())} not in indexer.deleted
