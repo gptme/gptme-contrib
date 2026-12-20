@@ -819,7 +819,12 @@ def test_sweep_cli_passes_ungated_interval(tmp_path: Path, monkeypatch) -> None:
     assert result.exit_code == 0, result.output
     [receipt] = json.loads(result.output)
     checked = datetime.fromisoformat(receipt["last_checked"])
-    assert datetime.fromisoformat(receipt["next_eligible"]) - checked == timedelta(hours=2)
+    # Both stamps are truncated to whole seconds, so a second boundary between
+    # them can shave one second off the difference.
+    assert datetime.fromisoformat(receipt["next_eligible"]) - checked in (
+        timedelta(hours=2),
+        timedelta(hours=2) - timedelta(seconds=1),
+    )
 
 
 def test_gate_added_after_ungated_probe_is_not_held_by_long_interval(tmp_path: Path) -> None:
@@ -882,7 +887,10 @@ def test_sweep_rejects_overflowing_intervals_at_the_library_boundary(tmp_path: P
     with pytest.raises(ValueError, match="event_interval"):
         sweep(tasks, now=NOW, event_interval=huge)
     with pytest.raises(ValueError, match="event_interval"):
-        sweep(tasks, now=NOW, event_interval=timedelta(0))
+        sweep(tasks, now=NOW, event_interval=timedelta(seconds=-1))
+    # Zero keeps its old meaning of "no throttle".
+    [r] = sweep(tasks, now=NOW, event_interval=timedelta(0))
+    assert r.result == "waiting", r
 
 
 def test_ungated_receipt_carries_a_structured_flag(tmp_path: Path) -> None:
@@ -956,8 +964,9 @@ def test_force_ignores_the_ungated_interval_too(tmp_path: Path) -> None:
     marker = tmp_path / "count"
     _write(tasks, "legacy", probe=f"echo x >> {marker}; exit 1")
     sweep(tasks, now=NOW, ungated_interval=timedelta(hours=1))
-    [r] = sweep(
-        tasks, now=NOW + timedelta(minutes=1), ungated_interval=timedelta(hours=1), force=True
-    )
+    later = NOW + timedelta(minutes=1)
+    [r] = sweep(tasks, now=later, ungated_interval=timedelta(hours=1), force=True)
     assert r.result == "waiting", r
     assert marker.read_text().count("x") == 2
+    # The forced probe recomputed the throttle from the new ``now``.
+    assert r.next_eligible == (later + timedelta(hours=1)).isoformat()

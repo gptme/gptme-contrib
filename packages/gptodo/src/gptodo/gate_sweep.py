@@ -506,9 +506,10 @@ def sweep(
     """Evaluate every waiting task in *tasks_dir*; act on them when *apply*.
 
     *ungated_interval* throttles the report-only probe of tasks without a
-    ``gate:`` (``None``: same as *event_interval*). Both intervals must be
-    positive and no larger than :data:`MAX_INTERVAL`; a larger one is rejected
-    here (``ValueError``) rather than overflowing ``now + interval`` later.
+    ``gate:`` (``None``: same as *event_interval*). ``timedelta(0)`` keeps its
+    old meaning of "no throttle". A negative interval, or one larger than
+    :data:`MAX_INTERVAL`, is rejected here (``ValueError``) rather than
+    overflowing ``now + interval`` later.
 
     *timeout_actions* limits which ``on_timeout`` actions (``default``,
     ``escalate``, ``drop``) this sweep may plan; ``None`` allows all. A held
@@ -520,8 +521,8 @@ def sweep(
         ("event_interval", event_interval),
         ("ungated_interval", ungated_interval),
     ):
-        if interval is not None and not (timedelta(0) < interval <= MAX_INTERVAL):
-            raise ValueError(f"{label} must be positive and at most 100 years, got {interval!r}")
+        if interval is not None and not (timedelta(0) <= interval <= MAX_INTERVAL):
+            raise ValueError(f"{label} must be between zero and 100 years, got {interval!r}")
     store = receipts_path(tasks_dir)
     priors = load_receipts(store)
 
