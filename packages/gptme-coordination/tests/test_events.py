@@ -432,7 +432,7 @@ class TestClaimFence:
             "SELECT claimed_at FROM events WHERE id = ?", (claimed.id,)
         ).fetchone()[0]
 
-        _, (_, claimed_by, claimed_at) = _claim_fence(claimed)
+        _, (_, _, claimed_by, claimed_at) = _claim_fence(claimed)
 
         assert claimed_by == "proc-A"
         assert claimed_at == stored  # 'YYYY-MM-DD HH:MM:SS', no fraction/offset
@@ -474,3 +474,24 @@ class TestClaimFence:
         assert queue.fail(claim_x.id, claim=wrong) is False
         assert queue.get(claim_x.id).state == "claimed"
         assert queue.complete(claim_x.id, claim=claim_x) is True
+
+    def test_same_agent_reclaim_in_the_same_second_is_fenced(self, db, queue):
+        """fail() then an immediate re-claim by the same agent shares the claim
+        time to the second; the retry count still tells the claims apart."""
+        queue.ingest(trigger_type="mention", source="github", thread_key="t#7")
+        first = queue.claim_next("proc-A")
+        assert queue.fail(first.id, detail="retry", claim=first) is True
+        queue.claim_next("proc-A")
+        # Pin the re-claim to the first claim's time, as a same-second reclaim has.
+        db.conn.execute(
+            "UPDATE events SET claimed_at = ? WHERE id = ?",
+            (first.claimed_at.isoformat(sep=" "), first.id),
+        )
+        second = queue.get(first.id)
+        assert second.claimed_at == first.claimed_at
+        assert second.retry_count == first.retry_count + 1
+
+        assert queue.complete(first.id, claim=first) is False
+        assert queue.fail(first.id, claim=first) is False
+        assert queue.get(first.id).state == "claimed"
+        assert queue.complete(second.id, claim=second) is True

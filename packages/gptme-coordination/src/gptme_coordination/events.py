@@ -411,17 +411,19 @@ def _claim_fence(claim: Event | None) -> tuple[str, tuple[int | str | None, ...]
     claims apart: both claim paths write it with ``datetime('now')``, in
     ``YYYY-MM-DD HH:MM:SS``. A claim with no claimer or claim time matches
     nothing, so a caller can't finish an event it never held
-    (gptme/gptme-contrib#3508). The claim's id is bound too: claim times have
-    one-second resolution, so a claim taken on another event in the same
-    second would otherwise pass for this one.
+    (gptme/gptme-contrib#3508). Claim times have one-second resolution, so the
+    claim's id and ``retry_count`` are bound too: the id rejects a claim taken
+    on another event in the same second, and ``retry_count`` (bumped by every
+    ``fail()`` and stale release) rejects an earlier claim of the same event
+    by the same agent in the same second.
     """
     if claim is None:
         return "", ()
     claimed_at = claim.claimed_at.isoformat(sep=" ") if claim.claimed_at else None
     return (
-        " AND id IS ? AND claimed_by IS ? AND claimed_at IS ?"
+        " AND id IS ? AND retry_count = ? AND claimed_by IS ? AND claimed_at IS ?"
         " AND claimed_by IS NOT NULL",
-        (claim.id, claim.claimed_by, claimed_at),
+        (claim.id, claim.retry_count, claim.claimed_by, claimed_at),
     )
 
 
