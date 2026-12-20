@@ -143,6 +143,28 @@ Provide feedback in this format:
 
 ## Bundled Utilities
 
+### Find uncovered lines added by a Python PR
+
+If the PR has a coverage.py JSON report, use the bundled
+[`diff-coverage`](./diff-coverage/) helper to focus test suggestions on
+new code. Use a report from the PR head with repository-relative paths.
+The helper cannot confirm the revision of the report.
+
+From the trusted skill's `diff-coverage` directory with Node.js 20+ and npm,
+replace `OWNER/REPO` and `123` with the PR details.
+
+```sh
+npm ci --ignore-scripts --no-bin-links
+gh api --paginate --slurp repos/OWNER/REPO/pulls/123/files > files.json
+node coverage.mjs files.json /path/to/coverage.json
+```
+
+The helper uses Throng's patch reader to map additions to new line numbers.
+It reads only the supplied files. Cite `uncovered` locations in review comments.
+When coverage or patch data is incomplete, check `unavailable` (exit 2).
+An empty result covers only the Python files supplied. Run `npm test` to
+check the helper locally.
+
 ### review_helpers.py
 
 Provides automated analysis functions:
