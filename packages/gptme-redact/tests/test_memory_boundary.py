@@ -345,8 +345,13 @@ def test_invisible_characters_do_not_hide_credential_metadata(
     verdict = classify_file(path, root=tmp_path)
     assert secret not in json.dumps(verdict.to_dict(), ensure_ascii=True)
     assert secret not in json.dumps(verdict.to_dict(), ensure_ascii=False)
-    assert secret not in json.dumps(audit_workspace(tmp_path).to_dict())
-    assert secret not in json.dumps(preview_migration(tmp_path).to_dict())
+    # ensure_ascii=True escapes U+200B/U+FEFF, so it could never match the secret.
+    assert secret not in json.dumps(
+        audit_workspace(tmp_path).to_dict(), ensure_ascii=False
+    )
+    assert secret not in json.dumps(
+        preview_migration(tmp_path).to_dict(), ensure_ascii=False
+    )
 
 
 def test_redacted_names_do_not_create_false_collisions(tmp_path: Path):
@@ -555,7 +560,9 @@ def test_non_ascii_utf8_note_is_still_durable(tmp_path: Path):
 
 
 @pytest.mark.parametrize("field", ["name", "supersedes", "layer"])
-@pytest.mark.parametrize("encoding", ["latin-1", "utf-16-le"])
+# Latin-1 only: under UTF-16/32 the NULs stop frontmatter from parsing at all,
+# so those cases could not detect the echo this test guards.
+@pytest.mark.parametrize("encoding", ["latin-1"])
 def test_uninspectable_content_reports_no_frontmatter_values(
     tmp_path: Path, field: str, encoding: str
 ):
@@ -578,6 +585,19 @@ def test_uninspectable_content_reports_no_frontmatter_values(
         assert "\xe9" not in json.dumps(report, ensure_ascii=False)
 
 
+def test_uninspectable_content_ignores_frontmatter_layer(tmp_path: Path):
+    """A recognised `layer:` in unreadable text must not steer the reported layer."""
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_bytes(
+        "---\nlayer: user\nstatus: living\n---\ncaf\xe9\n".encode("latin-1")
+    )
+
+    verdict = classify_file(note, root=tmp_path)
+    assert verdict.migration_preview["action"] == "refuse"
+    assert verdict.provenance["layer"] == "project"
+
+
 def test_only_cache_and_leakage_are_exempt_from_the_uninspectable_refusal():
     """A new migratable class is refused when uninspectable; a new non-migrating one is a review."""
     from redact.memory_boundary import _MIGRATION
@@ -586,3 +606,33 @@ def test_only_cache_and_leakage_are_exempt_from_the_uninspectable_refusal():
         "cache",
         "ambiguous_leakage",
     }
+
+
+def test_invisible_character_does_not_hide_credential_filename(tmp_path: Path):
+    note = tmp_path / "project-memory" / "pass\u200bword.md"
+    note.parent.mkdir()
+    note.write_text("hunter2\n", encoding="utf-8")
+    verdict = classify_file(note, root=tmp_path)
+    assert verdict.classification == "ambiguous_leakage"
+    assert verdict.migration_preview["action"] == "refuse"
+
+
+def test_uninspectable_fallback_says_it_was_not_inspected(tmp_path: Path):
+    note = tmp_path / "notes.md"
+    note.write_bytes("plain notes\n".encode("utf-16-le"))
+    verdict = classify_file(note, root=tmp_path)
+    assert verdict.migration_preview["action"] == "refuse"
+    assert "not inspected" in verdict.rationale
+    assert verdict.confidence == 0.0
+
+
+def test_uninspectable_content_cache_marker_is_surfaced(tmp_path: Path):
+    """A lossy ttl marker must not drop a file whose credential check never ran."""
+    note = tmp_path / "notes.md"
+    # The \xe9 stands in for a byte that splits a key past the credential patterns.
+    note.write_bytes(b'{"ttl_seconds": 60, "note": "caf\xe9"}\n')
+    verdict = classify_file(note, root=tmp_path)
+    assert verdict.classification == "ambiguous_leakage"
+    assert verdict.migration_preview["action"] == "refuse"
+    preview = preview_migration(tmp_path).to_dict()
+    assert "notes.md" in json.dumps(preview["requires_operator"])
