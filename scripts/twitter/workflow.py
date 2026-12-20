@@ -2617,11 +2617,11 @@ def process_timeline_tweets(
                     },
                 )
 
-                # Only replies that are posted or approved suppress a draft: a
-                # new/review draft can still expire, be rejected or fail to post,
-                # which would leave this half of the message unanswered.
+                # Only published replies suppress durable work for another half
+                # of a message. Even approved drafts can expire, be rejected or
+                # fail to post; posting-time deduplication handles queued copies.
                 if draft.in_reply_to is not None and _find_replies_covering_message(
-                    str(draft.in_reply_to), ("posted", "approved")
+                    str(draft.in_reply_to), ("posted",)
                 ):
                     console.print(
                         f"[yellow]Skipping reply to {draft.in_reply_to}: an existing "
