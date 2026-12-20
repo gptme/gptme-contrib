@@ -464,7 +464,13 @@ def _describe(
             row.source = "open-trajectory"
         else:
             locked = _locked_gptme_conversations(lookup_pid)
-            traj = next((c for c in locked if c.parent.name == sid), locked[0] if locked else None)
+            # Only claim a conversation that is unambiguously this run's: the one
+            # ``--name`` points at, else the sole lock. Another one's last write
+            # would make an idle run look active.
+            if sid:
+                traj = next((c for c in locked if c.parent.name == sid), None)
+            elif len(locked) == 1:
+                traj = locked[0]
             if traj is not None:
                 row.source = "conversation-lock"
         if traj is not None:

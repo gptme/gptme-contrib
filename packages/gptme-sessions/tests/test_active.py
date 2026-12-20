@@ -328,6 +328,31 @@ def test_gptme_finds_its_conversation_through_the_held_lock(
     assert row.last_write == act._iso(NOW - 30)
 
 
+@pytest.mark.parametrize(
+    ("name_flags", "locked_names", "session_id"),
+    [
+        # `--name` whose own log dir is not locked: never borrow another one's mtime.
+        (("--name", "run-default-x"), ["2026-12-20-other"], "run-default-x"),
+        # No `--name` and several locks: fd order must not pick the conversation.
+        ((), ["2026-12-20-one", "2026-12-20-two"], None),
+    ],
+)
+def test_gptme_does_not_claim_an_unrelated_locked_conversation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name_flags: tuple[str, ...],
+    locked_names: list[str],
+    session_id: str | None,
+) -> None:
+    locked = [_conversation(tmp_path, name, NOW - 5) for name in locked_names]
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: None)
+    monkeypatch.setattr(act, "_locked_gptme_conversations", lambda pid: locked)
+    procs = [_p(30, 1, "python3", "/b/gptme", "--non-interactive", *name_flags)]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert (row.session_id, row.last_write) == (session_id, None)
+    assert row.source != "conversation-lock"
+
+
 def test_gptme_server_lists_recently_written_chats_as_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
