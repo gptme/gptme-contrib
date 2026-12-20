@@ -98,6 +98,7 @@ from twitter.llm import (
     process_tweet,
     verify_draft,
 )
+from twitter.reply_coverage import find_replies_covering_message
 from twitter.twitter import (
     POST_DEDUP_TTL,
     DailyReadLimitReached,
@@ -1403,6 +1404,12 @@ def draft(
         raise
 
 
+def _find_replies_covering_message(tweet_id: str) -> dict[str, list[Path]]:
+    return find_replies_covering_message(
+        TWEETS_DIR, tweet_id, _list_draft_files, TweetDraft.load
+    )
+
+
 def _check_for_duplicate_replies_internal(draft: TweetDraft) -> dict[str, list[Path]]:
     """Internal utility to check if we already have replies to the same tweet.
 
@@ -1435,6 +1442,9 @@ def _check_for_duplicate_replies_internal(draft: TweetDraft) -> dict[str, list[P
 
         if matching_drafts:
             duplicates[status] = matching_drafts
+
+    for status, paths in _find_replies_covering_message(str(tweet_id)).items():
+        duplicates.setdefault(status, []).extend(paths)
 
     return duplicates
 
@@ -2551,6 +2561,15 @@ def process_timeline_tweets(
                         ),  # Convert to dict
                     },
                 )
+
+                if draft.in_reply_to is not None and _find_replies_covering_message(
+                    str(draft.in_reply_to)
+                ):
+                    console.print(
+                        f"[yellow]Skipping reply to {draft.in_reply_to}: an existing "
+                        "reply already covers this message"
+                    )
+                    continue
 
                 # Check draft limit before creating main draft
                 # Skip this check for trusted users (they get auto-posted, not drafted)

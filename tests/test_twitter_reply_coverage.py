@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import importlib.util
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+# Share the stubbed workflow module with the drafts tests; tests/ is not a package.
+_spec = importlib.util.spec_from_file_location(
+    "twitter_drafts_helpers",
+    Path(__file__).with_name("test_twitter_workflow_drafts.py"),
+)
+assert _spec and _spec.loader
+_helpers = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_helpers)
+_set_status_dirs = _helpers._set_status_dirs
+workflow_module = _helpers.workflow_module
+
+
+# One author splitting a correction over two tweets, under our announcement.
+def _thread_entry(tweet_id: str, author: str, replied_to: str | None) -> dict[str, Any]:
+    return {
+        "id": tweet_id,
+        "author": author,
+        "replied_to_id": replied_to,
+        "text": f"tweet {tweet_id}",
+    }
+
+
+_ANNOUNCEMENT = _thread_entry("100", "TimeToBuildBob", None)
+_FIRST = _thread_entry("200", "ErikBjare", "100")
+_SECOND = _thread_entry("300", "ErikBjare", "200")
+
+
+@pytest.mark.parametrize(
+    "order, seen, posts",
+    [
+        # Both halves were visible: one reply, whichever is processed first.
+        (["300", "200"], [_ANNOUNCEMENT, _FIRST, _SECOND], ["300"]),
+        (["200", "300"], [_ANNOUNCEMENT, _FIRST, _SECOND], ["200"]),
+        # The second tweet arrived after we answered the first: still answerable.
+        (["200", "300"], None, ["200", "300"]),
+    ],
+)
+def test_autopost_replies_once_to_one_message_split_over_tweets(
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    order: list[str],
+    seen: list[dict[str, Any]] | None,
+    posts: list[str],
+) -> None:
+    _set_status_dirs(workflow_module, tmp_path)
+
+    @dataclass
+    class EvalResult:
+        action: str
+        relevance: int
+        priority: int
+
+    @dataclass
+    class Response:
+        text: str
+        type: str
+        thread_needed: bool
+        follow_up: str | None
+
+    posted: list[str] = []
+
+    class PostingClient:
+        def create_tweet(self, *args: Any, **kwargs: Any) -> Any:
+            posted.append(str(kwargs["in_reply_to_tweet_id"]))
+            return SimpleNamespace(data={"id": f"90{len(posted)}"})
+
+    def fake_thread(client: Any, tweet_id: Any, **kwargs: Any) -> list[dict]:
+        if seen is not None:
+            return seen
+        # The thread as it stood when this tweet was processed.
+        history = [_ANNOUNCEMENT, _FIRST, _SECOND]
+        return history[: 2 if str(tweet_id) == "200" else 3]
+
+    for name, stub in {
+        "cached_get_me": lambda *a, **k: SimpleNamespace(
+            data=SimpleNamespace(id="999")
+        ),
+        "should_evaluate_tweet": lambda *a, **k: (True, ""),
+        "is_reply_restricted": lambda *a, **k: False,
+        "is_tweet_cached": lambda *a, **k: False,
+        "get_conversation_thread": fake_thread,
+        "process_tweet": lambda *a, **k: (
+            EvalResult("respond", 100, 100),
+            Response("Yep, wrong baseline.", "reply", False, None),
+        ),
+        "save_to_cache": lambda *a, **k: None,
+        "is_trusted_user": lambda username: username == "ErikBjare",
+        "_validate_draft_urls": lambda draft: [],
+        "load_twitter_client": lambda *a, **k: PostingClient(),
+        "_git_commit_posted": lambda *a: None,
+        "verify_draft": lambda draft: (
+            True,
+            SimpleNamespace(
+                criteria_results={
+                    "Natural writing style": SimpleNamespace(passed=True, notes="ok")
+                },
+                recommendation="approve",
+                improvements=[],
+            ),
+        ),
+    }.items():
+        monkeypatch.setattr(workflow_module, name, stub)
+
+    user = SimpleNamespace(
+        id="7", username="ErikBjare", public_metrics={"followers_count": 1}
+    )
+    for tweet_id in order:
+        tweet = SimpleNamespace(
+            id=tweet_id,
+            author_id="7",
+            text=f"tweet {tweet_id}",
+            created_at=datetime.now(timezone.utc),
+            public_metrics={},
+            conversation_id="100",
+        )
+        workflow_module.process_timeline_tweets(
+            [tweet],
+            [user],
+            source="mentions",
+            client=object(),
+            times=1,
+            dry_run=False,
+            max_drafts=10,
+        )
+
+    assert posted == posts
+
+
+def test_same_author_run_stops_at_other_authors(
+    workflow_module: Any,
+) -> None:
+    same_author_run = workflow_module.find_replies_covering_message.__globals__[
+        "same_author_run"
+    ]
+    thread = [
+        _ANNOUNCEMENT,
+        _FIRST,
+        _SECOND,
+        _thread_entry("400", "TimeToBuildBob", "300"),
+        _thread_entry("500", "ErikBjare", "400"),
+        _thread_entry("600", "Unknown", None),
+        _thread_entry("700", "Unknown", "600"),
+    ]
+
+    assert same_author_run(thread, "200") == {"200", "300"}
+    assert same_author_run(thread, "500") == {"500"}
+    assert same_author_run(thread, "700") == {"700"}
