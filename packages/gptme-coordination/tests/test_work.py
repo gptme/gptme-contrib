@@ -1,5 +1,8 @@
 """Tests for CAS-based work (task) claiming."""
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -541,23 +544,44 @@ def test_cli_work_claim_error_is_not_denied(
     assert capsys.readouterr().err.startswith("ERROR — work-claim task failed: ")
 
 
-@pytest.mark.parametrize("failure", ["closed-stdout", "db-close"])
-def test_cli_work_claim_failure_after_commit_is_success(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+def test_cli_work_claim_db_close_failure_is_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Once the claim is committed, a later failure must not report it as failed."""
 
     def fail(*args: object) -> None:
-        raise BrokenPipeError
+        raise OSError
 
     db = str(tmp_path / "coord.db")
     with monkeypatch.context() as patch:
-        if failure == "closed-stdout":
-            patch.setattr("sys.stdout.write", fail)
-        else:
-            patch.setattr(CoordinationDB, "__exit__", fail)
+        patch.setattr(CoordinationDB, "__exit__", fail)
         assert main(["--db", db, "work-claim", "alice", "task"]) == 0
 
+    with CoordinationDB(db) as cdb:
+        held = WorkClaimManager(cdb).get("task")
+    assert held is not None and held.claimer == "alice"
+
+
+def test_cli_work_claim_closed_pipe_is_success(tmp_path: Path) -> None:
+    """A real process: the flush at interpreter exit must not fail either."""
+    db = str(tmp_path / "coord.db")
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    argv = ["--db", db, "work-claim", "alice", "task"]
+    code = "import sys; from gptme_coordination.cli import main; sys.exit(main())"
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code, *argv],
+            stdout=write_fd,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=60,
+        )
+    finally:
+        os.close(write_fd)
+
+    assert (proc.returncode, proc.stderr) == (0, b"")
     with CoordinationDB(db) as cdb:
         held = WorkClaimManager(cdb).get("task")
     assert held is not None and held.claimer == "alice"

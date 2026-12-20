@@ -77,8 +77,15 @@ def cmd_work_claim(args: argparse.Namespace) -> int:
 
     if claim:
         # A closed stdout must not turn a held claim into a failure exit.
-        with contextlib.suppress(OSError):
+        try:
             print(f"claimed {claim.task_id} (expires {claim.expires_at})", flush=True)
+        except OSError:
+            # The text is still buffered and the flush at interpreter exit would
+            # fail too (exit 120), so send it to devnull.
+            with contextlib.suppress(OSError):
+                devnull = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(devnull, sys.stdout.fileno())
+                os.close(devnull)
         return 0
     holder = existing.claimer if existing else "unknown"
     print(f"DENIED — {args.task_id} held by {holder}", file=sys.stderr)
