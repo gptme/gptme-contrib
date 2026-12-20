@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from gptme_coordination.db import CoordinationDB
 from gptme_coordination.events import (
@@ -417,6 +419,40 @@ class TestClaimFence:
 
         assert queue.complete(claimed.id, claim=snapshot) is False
         assert queue.fail(claimed.id, claim=snapshot) is False
+        assert queue.get(claimed.id).state == "claimed"
+
+    def test_fence_matches_stored_claim_time_text(self, db, queue):
+        """The fence argument is exactly the text SQLite stored, so a live
+        claim is never rejected by a rendering mismatch."""
+        from gptme_coordination.events import _claim_fence
+
+        queue.ingest(trigger_type="mention", source="github", thread_key="t#3")
+        claimed = queue.claim_next("proc-A")
+        stored = db.conn.execute(
+            "SELECT claimed_at FROM events WHERE id = ?", (claimed.id,)
+        ).fetchone()[0]
+
+        _, (claimed_by, claimed_at) = _claim_fence(claimed)
+
+        assert claimed_by == "proc-A"
+        assert claimed_at == stored  # 'YYYY-MM-DD HH:MM:SS', no fraction/offset
+        assert queue.complete(claimed.id, claim=claimed) is True
+
+    def test_stale_reclaim_has_a_distinct_claim_time(self, db, queue):
+        """The same-agent test relies on the stale claim's time differing from
+        the new one; assert it so the fence is really exercised."""
+        claim_a, claim_b = self._stale_reclaim(db, queue, agent_b="proc-A")
+
+        assert claim_a.claimed_by == claim_b.claimed_by
+        assert claim_a.claimed_at != claim_b.claimed_at
+
+    def test_claim_with_claimer_but_no_claim_time_matches_nothing(self, queue):
+        queue.ingest(trigger_type="mention", source="github", thread_key="t#4")
+        claimed = queue.claim_next("proc-A")
+        partial = replace(claimed, claimed_at=None)
+
+        assert queue.complete(claimed.id, claim=partial) is False
+        assert queue.fail(claimed.id, claim=partial) is False
         assert queue.get(claimed.id).state == "claimed"
 
     def test_unfenced_calls_keep_existing_behaviour(self, db, queue):
