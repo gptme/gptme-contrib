@@ -482,3 +482,34 @@ def test_cli_invalid_waiting_pattern_is_usage_error(monkeypatch: pytest.MonkeyPa
     out = CliRunner().invoke(cli, ["active", "--waiting-pattern", "("])
     assert out.exit_code != 0
     assert "waiting-pattern" in (out.output + str(out.exception)).lower()
+
+
+def test_classify_harness_ignores_inline_code_payload() -> None:
+    # `-c` takes arbitrary code, not a script. A single-token payload must not
+    # turn an unrelated interpreter into a harness session.
+    assert act.classify_harness(["python3", "-c", "gptme"]) is None
+    assert act.classify_harness(["python3", "-c", "import gptme"]) is None
+    assert act.classify_harness(["node", "-e", "codex"]) is None
+
+
+def test_classify_harness_skips_interpreter_value_flags() -> None:
+    # `-W`/`-X` consume their argument; the real script follows it.
+    assert act.classify_harness(["python3", "-W", "ignore", "/usr/bin/gptme", "hello"]) == "gptme"
+    assert act.classify_harness(["python3", "-X", "importtime", "-m", "gptme"]) == "gptme"
+    assert act.classify_harness(["python3", "-m", "gptme", "hello"]) == "gptme"
+
+
+def test_self_parented_session_is_top_level() -> None:
+    # Some namespaces report pid == ppid. The walk must not treat the process
+    # as its own ancestor and drop the row.
+    procs = [_claude(95, 95, SID_A)]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [s.pid for s in report.sessions] == [95]
+
+
+def test_ancestor_walk_terminates_on_cycle_through_starting_pid() -> None:
+    # 90 -> 91 -> 90: a cycle that re-enters the starting pid must terminate
+    # rather than loop or emit a row for a process that nests under itself.
+    procs = [_claude(90, 91, SID_A), _claude(91, 90, SID_B)]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert report.sessions == []

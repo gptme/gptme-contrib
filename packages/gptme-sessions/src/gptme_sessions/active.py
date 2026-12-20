@@ -208,16 +208,36 @@ def _is_interpreter(exe: str) -> bool:
     return exe.startswith("python") or exe in _INTERPRETERS
 
 
+#: Interpreter flags that consume the next argv token as their value. Without
+#: skipping the value, `python3 -W ignore /usr/bin/gptme` reads "ignore" as the
+#: script and the session is missed.
+_INTERPRETER_VALUE_FLAGS = ("-W", "-X", "-Q", "--check-hash-based-pycs")
+
+
 def _harness_token_index(argv: list[str]) -> int:
     """Index of the harness binary/script in *argv*, or 0 if none is found."""
     if not argv:
         return 0
     exe = os.path.basename(argv[0])
-    if exe.startswith("python") or exe in ("node", "uv", "bun"):
-        for i, a in enumerate(argv[1:], start=1):
-            if a.startswith("-"):
-                continue
-            return i
+    if not (exe.startswith("python") or exe in ("node", "uv", "bun")):
+        return 0
+    # Inline-code flags take arbitrary code, not a script: `python3 -c gptme`
+    # and `node -e codex` must not be read as harness sessions.
+    inline = ("-c",) if exe.startswith("python") else ("-e", "--eval", "-p", "--print")
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a in inline or (a.startswith("-c") and len(a) > 2 and "-c" in inline):
+            return 0
+        if a == "-m":
+            return i + 1 if i + 1 < len(argv) else 0
+        if a in _INTERPRETER_VALUE_FLAGS:
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        return i
     return 0
 
 
@@ -226,13 +246,13 @@ def classify_harness(argv: list[str]) -> str | None:
     if not argv:
         return None
     exe = os.path.basename(argv[0])
+    if exe == "uv":  # `uv run gptme ...` is a wrapper only when it resolves to a tool
+        return None
     # `python /path/to/bin/gptme ...`, `node /path/to/claude ...`, `python -m gptme`
-    if exe.startswith("python") or exe in ("node", "uv", "bun"):
-        script = next((a for a in argv[1:] if not a.startswith("-")), "")
-        if exe == "uv":  # `uv run gptme ...` is a wrapper only when it resolves to a tool
-            return None
-        exe = os.path.basename(script)
-    rest = argv[_harness_token_index(argv) + 1 :]
+    token = _harness_token_index(argv)
+    if token:
+        exe = os.path.basename(argv[token])
+    rest = argv[token + 1 :]
     if exe == "claude":
         # `claude mcp serve` is a long-lived MCP server, not a session.
         return None if rest[:2] == ["mcp", "serve"] else "claude-code"
@@ -460,13 +480,19 @@ def find_active_sessions(
     kind = {p.pid: classify_harness(p.argv) for p in procs}
 
     def agent_ancestor(pid: int) -> int | None:
-        seen: set[int] = set()
+        # Seed with the starting pid: a ppid cycle that re-enters it, or a
+        # self-parented pid (pid == ppid, which some namespaces report), must
+        # terminate here rather than return the process as its own ancestor.
+        seen: set[int] = {pid}
         cur = by_pid.get(pid)
-        while cur is not None and cur.ppid not in seen:
-            seen.add(cur.ppid)
-            if kind.get(cur.ppid):
-                return cur.ppid
-            cur = by_pid.get(cur.ppid)
+        while cur is not None:
+            ppid = cur.ppid
+            if ppid == 0 or ppid in seen:
+                return None
+            if kind.get(ppid):
+                return ppid
+            seen.add(ppid)
+            cur = by_pid.get(ppid)
         return None
 
     def is_shim(pid: int) -> bool:
