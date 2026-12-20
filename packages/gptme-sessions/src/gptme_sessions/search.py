@@ -115,24 +115,45 @@ def _message_mentions_file(msg, file_pattern: re.Pattern) -> bool:
 
 
 def _render_input(tool_input: dict[str, Any]) -> str:
-    """Tool arguments as text, with string values verbatim (not JSON-escaped)."""
-    lines = []
-    for name, value in tool_input.items():
-        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        lines.append(f"{name}: {text}")
+    """Tool arguments as text, with every string leaf verbatim (not JSON-escaped).
+
+    Nested strings stay literal so a query like ``print("hi")`` matches them.
+    """
+    lines: list[str] = []
+
+    def walk(value: object, name: str) -> None:
+        if isinstance(value, str):
+            lines.append(f"{name}: {value}")
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                walk(item, f"{name}.{key}")
+        elif isinstance(value, list):
+            for item in value:
+                walk(item, name)
+        else:
+            lines.append(f"{name}: {json.dumps(value, ensure_ascii=False)}")
+
+    for key, value in tool_input.items():
+        walk(value, key)
     return "\n".join(lines)
+
+
+# Embedded images are unsearchable and can dwarf the rest of the session.
+_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{1000,}={0,2}")
 
 
 def _message_text(msg) -> str:
     """Searchable text of one message: content, then tool arguments if any.
 
-    Mirrors what the session index stores, so the fallback scan finds a token
-    that appears only in a tool call's arguments (gptme/gptme-contrib#3403).
+    Shared by the fallback scan and the session index, so both search the same
+    text, including a token that appears only in a tool call's arguments
+    (gptme/gptme-contrib#3403). Long base64 runs are replaced by a marker.
     """
     parts = [msg.content] if msg.content else []
     if msg.tool_input:
         parts.append(_render_input(msg.tool_input))
-    return "\n".join(parts)
+    text = "\n".join(parts)
+    return _BASE64_RUN_RE.sub(lambda m: f"[{len(m.group())} base64 chars omitted]", text)
 
 
 def _extract_summary(messages: list) -> str | None:

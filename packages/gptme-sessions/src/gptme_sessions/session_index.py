@@ -455,14 +455,10 @@ def indexed_fingerprints(path: Path | None = None) -> dict[str, tuple[int, int]]
 # Rendering
 # ---------------------------------------------------------------------------
 
-_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{1000,}={0,2}")
-
 
 def render_turn(msg: NormalizedMessage) -> str:
     """The stored text of one turn: content, then tool arguments if any."""
     text = _message_text(msg)
-    # Embedded images are unsearchable and can dwarf the rest of the session.
-    text = _BASE64_RUN_RE.sub(lambda m: f"[{len(m.group())} base64 chars omitted]", text)
     # Lone surrogates cannot be stored as UTF-8; NUL truncates text in SQL functions.
     return text.encode("utf-8", "replace").decode("utf-8").replace("\x00", "�")
 
