@@ -84,11 +84,13 @@ def cmd_work_claim(args: argparse.Namespace) -> int:
             line = line.encode(encoding, "backslashreplace").decode(encoding)
             print(line, flush=True)
         except (OSError, ValueError):
-            # Text may still be buffered and the flush at interpreter exit would
-            # fail too (exit 120). Closing the stream drops it and leaves fd 1
-            # alone, so an in-process caller keeps its descriptor.
-            with contextlib.suppress(OSError, ValueError):
-                sys.stdout.close()
+            # On the process's own stdout, text may still be buffered and the
+            # flush at interpreter exit would fail too (exit 120). Closing drops
+            # it and leaves fd 1 open. A stream assigned by an in-process caller
+            # may own its descriptor, so it is left to the caller.
+            if sys.__stdout__ is not None and sys.stdout is sys.__stdout__:
+                with contextlib.suppress(OSError, ValueError):
+                    sys.__stdout__.close()
         return 0
     holder = existing.claimer if existing else "unknown"
     print(f"DENIED — {args.task_id} held by {holder}", file=sys.stderr)

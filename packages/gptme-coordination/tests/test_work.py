@@ -1,5 +1,6 @@
 """Tests for CAS-based work (task) claiming."""
 
+import contextlib
 import os
 import stat
 import subprocess
@@ -626,10 +627,13 @@ def test_cli_work_claim_broken_stdout_keeps_the_descriptor(
     db = str(tmp_path / "coord.db")
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
+    stdout = open(write_fd, "w")  # owns write_fd, like an ordinary stream
     try:
-        with open(write_fd, "w", closefd=False) as stdout:
-            monkeypatch.setattr(sys, "stdout", stdout)
-            assert main(["--db", db, "work-claim", "alice", "task"]) == 0
+        monkeypatch.setattr(sys, "stdout", stdout)
+        assert main(["--db", db, "work-claim", "alice", "task"]) == 0
+        assert not stdout.closed
         assert stat.S_ISFIFO(os.fstat(write_fd).st_mode)
     finally:
-        os.close(write_fd)
+        # The unwritten line is still buffered, so close() reports the pipe again.
+        with contextlib.suppress(BrokenPipeError):
+            stdout.close()
