@@ -45,7 +45,13 @@ from .discovery import (
     discover_harness_sessions,
     discover_pi_sessions,
 )
-from .search import SearchResult, Snippet, _extract_summary, citable_session_id
+from .search import (
+    SearchResult,
+    Snippet,
+    _extract_summary,
+    _message_text,
+    citable_session_id,
+)
 from .transcript import NormalizedMessage, read_transcript
 
 logger = logging.getLogger(__name__)
@@ -452,21 +458,9 @@ def indexed_fingerprints(path: Path | None = None) -> dict[str, tuple[int, int]]
 _BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{1000,}={0,2}")
 
 
-def _render_input(tool_input: dict[str, Any]) -> str:
-    """Tool arguments as text, with string values verbatim (not JSON-escaped)."""
-    lines = []
-    for name, value in tool_input.items():
-        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        lines.append(f"{name}: {text}")
-    return "\n".join(lines)
-
-
 def render_turn(msg: NormalizedMessage) -> str:
     """The stored text of one turn: content, then tool arguments if any."""
-    parts = [msg.content] if msg.content else []
-    if msg.tool_input:
-        parts.append(_render_input(msg.tool_input))
-    text = "\n".join(parts)
+    text = _message_text(msg)
     # Embedded images are unsearchable and can dwarf the rest of the session.
     text = _BASE64_RUN_RE.sub(lambda m: f"[{len(m.group())} base64 chars omitted]", text)
     # Lone surrogates cannot be stored as UTF-8; NUL truncates text in SQL functions.

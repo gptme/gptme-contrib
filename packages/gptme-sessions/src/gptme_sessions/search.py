@@ -9,11 +9,13 @@ linear scan, so it defaults to a recent window.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from .discovery import (
     discover_cc_sessions,
@@ -112,6 +114,27 @@ def _message_mentions_file(msg, file_pattern: re.Pattern) -> bool:
     )
 
 
+def _render_input(tool_input: dict[str, Any]) -> str:
+    """Tool arguments as text, with string values verbatim (not JSON-escaped)."""
+    lines = []
+    for name, value in tool_input.items():
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        lines.append(f"{name}: {text}")
+    return "\n".join(lines)
+
+
+def _message_text(msg) -> str:
+    """Searchable text of one message: content, then tool arguments if any.
+
+    Mirrors what the session index stores, so the fallback scan finds a token
+    that appears only in a tool call's arguments (gptme/gptme-contrib#3403).
+    """
+    parts = [msg.content] if msg.content else []
+    if msg.tool_input:
+        parts.append(_render_input(msg.tool_input))
+    return "\n".join(parts)
+
+
 def _extract_summary(messages: list) -> str | None:
     """Extract a short summary from the first substantial user or assistant message.
 
@@ -161,14 +184,15 @@ def _search_path(
     snippets: list[Snippet] = []
 
     for seq, msg in enumerate(transcript.messages):
-        if not msg.content:
+        haystack = _message_text(msg)
+        if not haystack:
             continue
-        matches = list(pattern.finditer(msg.content))
+        matches = list(pattern.finditer(haystack))
         if not matches:
             continue
         total_hits += len(matches)
         if len(snippets) < MAX_SNIPPETS_PER_SESSION:
-            text = _make_snippet(msg.content, pattern)
+            text = _make_snippet(haystack, pattern)
             if text:
                 snippets.append(Snippet(role=msg.role, text=text, citation=f"{session_id}:{seq}"))
 

@@ -234,6 +234,34 @@ class TestMakeSnippet:
 
 
 class TestSearchPath:
+    def test_query_matches_structured_tool_input(self, tmp_path: Path):
+        """A token only in tool_input is found, like the indexed search (#3403)."""
+        import re
+
+        token = "UNIQUE_TOKEN_xyz_2d5d"
+        transcript = SessionTranscript(
+            schema_version=1,
+            session_id="tool-only",
+            harness="claude-code",
+            trajectory_path=str(tmp_path / "tool-only.jsonl"),
+            started_at="2026-03-01T10:00:00+00:00",
+            messages=[
+                NormalizedMessage(role="user", content="please inspect the helper"),
+                NormalizedMessage(
+                    role="assistant",
+                    content="",
+                    tool_name="Read",
+                    tool_input={"path": f"/src/{token}.py", "limit": 40},
+                ),
+            ],
+        )
+        with patch("gptme_sessions.search.read_transcript", return_value=transcript):
+            result = _search_path(tmp_path / "tool-only.jsonl", re.compile(token))
+        assert result is not None
+        assert result.hit_count == 1
+        assert token in result.snippets[0].text
+        assert result.snippets[0].citation.endswith(":1")
+
     def test_returns_none_for_no_match(self, tmp_path: Path):
         import re
 
