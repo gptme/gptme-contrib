@@ -400,7 +400,18 @@ class _NoTimestampLoader(yaml.SafeLoader):
     }
 
 
-def parse_frontmatter(path: Path) -> tuple[dict, str]:
+class _StringScalarLoader(yaml.SafeLoader):
+    """SafeLoader that keeps every scalar except null as the author wrote it."""
+
+    yaml_implicit_resolvers = {
+        key: [r for r in resolvers if r[0] in ("tag:yaml.org,2002:null", "tag:yaml.org,2002:merge")]
+        for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+
+def parse_frontmatter(
+    path: Path, loader: type[yaml.SafeLoader] = yaml.SafeLoader
+) -> tuple[dict, str]:
     """Parse YAML frontmatter from a markdown file.
 
     The closing fence is a line that is exactly ``---``; a ``---`` inside a
@@ -413,7 +424,7 @@ def parse_frontmatter(path: Path) -> tuple[dict, str]:
         return {}, text
 
     try:
-        fm = yaml.safe_load(fm_text) or {}
+        fm = yaml.load(fm_text, Loader=loader) or {}
     except yaml.YAMLError:
         fm = {}
     except ValueError:
@@ -1122,6 +1133,18 @@ def detect_submodules(workspace: Path) -> list[dict]:
     return submodules
 
 
+def _as_text(value: object) -> str | None:
+    """Text of a lesson frontmatter value, or None if it is not plain text.
+
+    An unquoted `shell: command` list item parses as a one-entry mapping.
+    """
+    if isinstance(value, dict) and len(value) == 1:
+        key, val = next(iter(value.items()))
+        if isinstance(key, str) and isinstance(val, str):
+            return f"{key}: {val}"
+    return value if isinstance(value, str) else None
+
+
 def scan_lessons(workspace: Path, source: str = "") -> list[dict]:
     """Scan lessons directory for lesson files."""
     lessons_dir = workspace / "lessons"
@@ -1135,16 +1158,18 @@ def scan_lessons(workspace: Path, source: str = "") -> list[dict]:
         rel = md.relative_to(lessons_dir)
         category = rel.parts[0] if len(rel.parts) > 1 else "uncategorized"
 
-        fm, body = parse_frontmatter(md)
+        # Keep the source text: an unquoted date would break the JSON export,
+        # and values like `3.10` or `yes` must not be rewritten.
+        fm, body = parse_frontmatter(md, loader=_StringScalarLoader)
         title = extract_title(body, md.stem.replace("-", " ").title())
-        status = fm.get("status", "active")
+        status = _as_text(fm.get("status")) or "active"
 
         keywords: list[str] = []
         match_fm = fm.get("match", {})
         if isinstance(match_fm, dict):
             kw = match_fm.get("keywords", [])
             if isinstance(kw, list):
-                keywords = kw
+                keywords = [text for k in kw if (text := _as_text(k))]
             elif isinstance(kw, str):
                 keywords = [kw]
 
