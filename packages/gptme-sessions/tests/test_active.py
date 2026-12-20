@@ -637,6 +637,29 @@ def test_waiting_excludes_shell_wrapper_with_ps_split_script(suffix: str) -> Non
     assert report.waiting == []
 
 
+def test_waiting_excludes_ps_split_shell_wrapper_with_quoted_pattern() -> None:
+    scanner = os.getpid()
+    procs = [
+        _p(
+            72,
+            1,
+            *"bash -c gptme-sessions active --waiting-pattern 'wait for slot'; wait".split(),
+        ),
+        _p(scanner, 72, "gptme-sessions", "active", "--waiting-pattern", "wait", "for", "slot"),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"wait for slot",), procs=procs, now=NOW)
+    assert report.waiting == []
+
+
+def test_incomplete_shell_dash_c_ancestor_does_not_abort_scan() -> None:
+    scanner = os.getpid()
+    procs = [
+        _p(72, 1, "bash", "-c"),
+        _p(scanner, 72, "gptme-sessions", "active"),
+    ]
+    assert act.find_active_sessions(procs=procs, now=NOW).waiting == []
+
+
 def test_waiting_excludes_wrapper_only_ancestors_of_scanner() -> None:
     # `sh -c`/`uv run`/`timeout` wrappers carry the scanner's own arguments in
     # their command line but are not queued dispatchers; the real queued parent

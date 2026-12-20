@@ -689,6 +689,10 @@ class ActiveReport:
         }
 
 
+def _whitespace_tokens(tokens: list[str]) -> list[str]:
+    return [word for token in tokens for word in token.split()]
+
+
 def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
     """PIDs the waiting scan must not report: the scanner and its launch wrappers.
 
@@ -705,6 +709,7 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
     if scanner is not None and scanner.argv:
         own_command = scanner.argv[_harness_token_index(scanner.argv) :]
         own_command = [os.path.basename(own_command[0]), *own_command[1:]]
+        own_command = _whitespace_tokens(own_command)
     seen = {scanner_pid}
     cur = scanner.ppid if scanner is not None else None
     while cur is not None and cur not in seen:
@@ -724,8 +729,12 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
                 if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg):
                     # /proc keeps the script as one token; the `ps` fallback has
                     # already split it on whitespace, so also try the re-joined tail.
-                    scripts = {proc.argv[i + 1], " ".join(proc.argv[i + 1 :])}
-                    for script in scripts if i + 1 < len(proc.argv) else ():
+                    scripts = (
+                        {proc.argv[i + 1], " ".join(proc.argv[i + 1 :])}
+                        if i + 1 < len(proc.argv)
+                        else set()
+                    )
+                    for script in scripts:
                         try:
                             lexer = shlex.shlex(script, posix=True, punctuation_chars=True)
                             lexer.whitespace_split = True
@@ -736,9 +745,11 @@ def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
                 # `-o NAME` / `-O NAME` (and `+o`/`+O`, combined like `-eo`) take a
                 # separate value token that must not end the option scan.
                 i += 2 if re.fullmatch(r"[-+][a-zA-Z]*[oO]", arg) else 1
+        # `ps` splits quoted arguments on whitespace; compare both sides split alike.
+        candidates = [_whitespace_tokens(command) for command in commands]
         if own_command and any(
             [os.path.basename(command[i]), *command[i + 1 : i + len(own_command)]] == own_command
-            for command in commands
+            for command in candidates
             for i in range(len(command) - len(own_command) + 1)
         ):
             excluded.add(cur)
