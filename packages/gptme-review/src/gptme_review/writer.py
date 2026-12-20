@@ -1364,16 +1364,20 @@ def all_dispositions(comments: Sequence[Mapping[str, object]]) -> dict[str, dict
     a re-render can show a reader *why* a finding is settled, not just that it
     is. Read off the PR itself, same as `disposed_fingerprints`: a crashed run
     or a different session sees the same state. Later replies win on a
-    duplicate fingerprint (should not happen — `dispose()` is idempotent — but
-    last-write-wins is the least surprising tiebreak if it ever does).
+    duplicate fingerprint; ``by_root`` also retains the latest stamp for each
+    thread so a historical collision cannot overwrite the own thread's proof.
     """
     out: dict[str, dict] = {}
     for comment, stamp in iter_disposition_stamps(comments):
         # REST reply metadata binds the stamp to its thread, not its payload.
-        out[str(stamp["fp"])] = {
-            **stamp,
-            "root_comment_id": comment.get("in_reply_to_id"),
-        }
+        fp = str(stamp["fp"])
+        roots = dict(out.get(fp, {}).get("by_root", {}))
+        root = comment.get("in_reply_to_id")
+        bound_stamp = {**stamp, "root_comment_id": root}
+        bound_stamp.pop("by_root", None)
+        if isinstance(root, int) and not isinstance(root, bool):
+            roots[str(root)] = bound_stamp
+        out[fp] = {**bound_stamp, "by_root": roots}
     return out
 
 
@@ -2469,11 +2473,16 @@ def build_disposition_rows(
         # An unresolved thread with no replies cannot carry a disposition stamp
         # of its own; do not let an older disposed thread that shares `fp`
         # silently clear it.
-        disp = (
-            dispositions.get(fp)
-            if (t.get("isResolved") or t.get("replyCount"))
-            else None
-        )
+        thread_disp = dispositions.get(fp)
+        if (
+            thread_disp
+            and fp in own_roots
+            and own_roots[fp] == t.get("root_comment_id")
+        ):
+            by_root = thread_disp.get("by_root")
+            if isinstance(by_root, dict):
+                thread_disp = by_root.get(str(t.get("root_comment_id")), thread_disp)
+        disp = thread_disp if (t.get("isResolved") or t.get("replyCount")) else None
         outdated = t.get("isOutdated") is True
         superseded = bool(
             current_fps is not None

@@ -175,3 +175,29 @@ def test_own_thread_requires_its_own_disposition_stamp(alice_io, stamp_root):
     covered = stamp_root == own_root
     assert bool([row for row in rows if row.get("unanchored")]) is (not covered)
     assert core.disposition_verdict(rows).startswith("Safe" if covered else "Not safe")
+
+
+@pytest.mark.parametrize("roots", [[110, 4990253174], [4990253174, 110]])
+def test_own_disposition_survives_later_colliding_stamp(alice_io, roots):
+    w = writer.bind_io(alice_io)
+    fp = "36f8cde49e6e"
+    thread = _disposition_thread(w, fp, outdated=True)
+    thread.update(root_comment_id=4990253174, replyCount=1)
+    comments = [
+        {
+            "in_reply_to_id": root,
+            "body": "<!-- alice-ai-review-disposition "
+            + json.dumps({"fp": fp, "reason": "fixed", "sha": str(root)})
+            + " -->",
+        }
+        for root in roots
+    ]
+    rows = w.build_disposition_rows(
+        [thread],
+        w.all_dispositions(comments),
+        [{"fp": fp, "severity": "P1"}],
+        finding_comment_ids={fp: 4990253174},
+    )
+    assert not any(row.get("unanchored") for row in rows)
+    assert rows[0]["disposition"]["sha"] == "4990253174"
+    assert core.disposition_verdict(rows).startswith("Safe")
