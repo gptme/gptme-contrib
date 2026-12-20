@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import MappingProxyType
 
 import pytest
@@ -124,7 +125,14 @@ def test_marker_own_outdated_resolved_thread_covers_its_finding(
     thread["body"] = thread["body"].replace("**P1**", "**P2**")
     thread["root_comment_id"] = 4990253174
     thread["replyCount"] = replies
-    dispositions = {fp: {"fp": fp, "reason": "fixed", "sha": "9091514c3da3"}}
+    dispositions = {
+        fp: {
+            "fp": fp,
+            "reason": "fixed",
+            "sha": "9091514c3da3",
+            "root_comment_id": 4990253174,
+        }
+    }
     rows = w.build_disposition_rows(
         [thread],
         dispositions,
@@ -135,4 +143,35 @@ def test_marker_own_outdated_resolved_thread_covers_its_finding(
     )
     unanchored = [r for r in rows if r.get("unanchored")]
     assert bool(unanchored) is (not covered)
+    assert core.disposition_verdict(rows).startswith("Safe" if covered else "Not safe")
+
+
+@pytest.mark.parametrize("stamp_root", [110, 4990253174, None])
+def test_own_thread_requires_its_own_disposition_stamp(alice_io, stamp_root):
+    """An ordinary reply cannot borrow a colliding older thread's stamp."""
+    w = writer.bind_io(alice_io)
+    fp = "36f8cde49e6e"
+    own_root = 4990253174
+    thread = _disposition_thread(w, fp, outdated=True)
+    thread["root_comment_id"] = own_root
+    thread["replyCount"] = 1  # e.g. "will fix later", not a disposition
+    # REST review-comment input, including a misleading root id in the payload:
+    # provenance must come from the reply's actual parent, never stamp content.
+    comments = [
+        {
+            "in_reply_to_id": stamp_root,
+            "body": "<!-- alice-ai-review-disposition "
+            + json.dumps({"fp": fp, "reason": "fixed", "root_comment_id": own_root})
+            + " -->",
+        }
+    ]
+    dispositions = w.all_dispositions(comments)
+    rows = w.build_disposition_rows(
+        [thread],
+        dispositions,
+        [{"fp": fp, "severity": "P1"}],
+        finding_comment_ids={fp: own_root},
+    )
+    covered = stamp_root == own_root
+    assert bool([row for row in rows if row.get("unanchored")]) is (not covered)
     assert core.disposition_verdict(rows).startswith("Safe" if covered else "Not safe")

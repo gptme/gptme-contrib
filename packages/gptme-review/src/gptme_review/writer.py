@@ -1368,8 +1368,12 @@ def all_dispositions(comments: Sequence[Mapping[str, object]]) -> dict[str, dict
     last-write-wins is the least surprising tiebreak if it ever does).
     """
     out: dict[str, dict] = {}
-    for _, stamp in iter_disposition_stamps(comments):
-        out[str(stamp["fp"])] = stamp
+    for comment, stamp in iter_disposition_stamps(comments):
+        # REST reply metadata binds the stamp to its thread, not its payload.
+        out[str(stamp["fp"])] = {
+            **stamp,
+            "root_comment_id": comment.get("in_reply_to_id"),
+        }
     return out
 
 
@@ -2523,11 +2527,15 @@ def build_disposition_rows(
             # The marker's own thread (`finding_comment_ids`) also anchors it
             # once a pushed fix made it outdated and a disposition reply on
             # that thread resolved it (gptme/gptme-contrib#3485). A colliding
-            # thread has another root. The reply is required because `disp` is
-            # keyed by fp alone: without it the own thread could borrow an older
-            # thread's stamp and hide an undisposed finding.
+            # thread has another root. Bind the stamp to that root as well:
+            # an ordinary reply must not borrow a colliding thread's stamp.
             covered = fp in auto_resolved or any(
-                (r.get("own_thread") and r.get("replied"))
+                (
+                    r.get("own_thread")
+                    and r.get("replied")
+                    and r.get("disposition")
+                    and r["disposition"].get("root_comment_id") == own_roots[fp]
+                )
                 or not (r.get("isResolved") and r.get("isOutdated"))
                 for r in prior_rows
             )
