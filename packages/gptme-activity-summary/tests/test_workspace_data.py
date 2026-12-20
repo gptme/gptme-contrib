@@ -170,3 +170,29 @@ def test_format_workspace_activity_with_emails() -> None:
     assert "Emails sent**: 1" in result
     assert "Re: Project update" in result
     assert "Erik" in result
+
+
+def test_fetch_emails_non_utf8_file_does_not_abort(tmp_path: Path) -> None:
+    """A Latin-1 byte in one sent email must not break the whole fetch."""
+    email_dir = tmp_path / "email" / "sent"
+    email_dir.mkdir(parents=True)
+    (email_dir / "latin1.md").write_bytes(
+        b"Subject: hi\nDate: Mon, 01 Jan 2024 10:00:00 +0000\n\ncaf\xe9\n"
+    )
+
+    # Out of range: the file is still read before the date check
+    assert fetch_emails(date(2026, 3, 1), date(2026, 3, 1), tmp_path) == []
+
+    emails = fetch_emails(date(2024, 1, 1), date(2024, 1, 1), tmp_path)
+    assert [(e.subject, e.body) for e in emails] == [("hi", "caf\ufffd")]
+
+
+def test_fetch_tweets_non_utf8_file_does_not_abort(tmp_path: Path) -> None:
+    tweets_dir = tmp_path / "tweets" / "posted"
+    tweets_dir.mkdir(parents=True)
+    (tweets_dir / "tweet_20260301_latin1.yml").write_bytes(
+        b"text: caf\xe9\ncreated_at: '2026-03-01T10:00:00'\n"
+    )
+
+    tweets = fetch_tweets(date(2026, 3, 1), date(2026, 3, 1), tmp_path)
+    assert [t.text for t in tweets] == ["caf\ufffd"]
