@@ -2521,10 +2521,14 @@ def build_disposition_rows(
             # reopened hold `retain_reopened_holds` kept under its own thread,
             # so that thread (and its disposition) is the finding's anchor.
             # The marker's own thread (`finding_comment_ids`) also anchors it
-            # once a pushed fix made it outdated and a disposition resolved it
-            # (gptme/gptme-contrib#3485); a colliding thread has another root.
+            # once a pushed fix made it outdated and a disposition reply on
+            # that thread resolved it (gptme/gptme-contrib#3485). A colliding
+            # thread has another root. The reply is required because `disp` is
+            # keyed by fp alone: without it the own thread could borrow an older
+            # thread's stamp and hide an undisposed finding.
             covered = fp in auto_resolved or any(
-                r.get("own_thread") or not (r.get("isResolved") and r.get("isOutdated"))
+                (r.get("own_thread") and r.get("replied"))
+                or not (r.get("isResolved") and r.get("isOutdated"))
                 for r in prior_rows
             )
             if covered:

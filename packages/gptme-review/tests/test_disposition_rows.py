@@ -97,23 +97,33 @@ def test_p2_reply_and_resolution_clear_without_a_stamp(alice_io):
 
 
 @pytest.mark.parametrize(
-    ("published_root", "covered"), [(4990253174, True), (1111, False), (None, False)]
+    ("published_root", "replies", "covered"),
+    [
+        (4990253174, 1, True),
+        (4990253174, 0, False),
+        (1111, 1, False),
+        (None, 1, False),
+    ],
 )
 def test_marker_own_outdated_resolved_thread_covers_its_finding(
-    alice_io, published_root, covered
+    alice_io, published_root, replies, covered
 ):
     """gptme/gptme-contrib#3485 (gptme/gptme#6548 at 00:31Z): the marker lists a
-    P2 the author then fixed. The push made its thread outdated and the
-    disposition resolved it. That thread is the one this marker published
-    (`finding_comment_ids`), so it still covers the finding. Before the fix the
-    #3368 collision guard added an unanchored "not disposed" row and the PR read
-    "Not safe to merge — 1 P2 open". A thread from an older pass that only
-    collides on `fp` (gptme/gptme-cloud#1712) still does not cover it."""
+    P2 the author then fixed. The push made its thread outdated, and a
+    disposition reply on that thread resolved it. That thread is the one this
+    marker published (`finding_comment_ids`), so it still covers the finding.
+    Before the fix the #3368 collision guard added an unanchored "not disposed"
+    row and the PR read "Not safe to merge — 1 P2 open".
+
+    Still not covered: a thread from an older pass that only collides on `fp`
+    (gptme/gptme-cloud#1712), and the own thread resolved with no reply, which
+    would otherwise borrow an older thread's fp-keyed stamp."""
     w = writer.bind_io(alice_io)
     fp = "36f8cde49e6e"
     thread = _disposition_thread(w, fp, outdated=True)
     thread["body"] = thread["body"].replace("**P1**", "**P2**")
     thread["root_comment_id"] = 4990253174
+    thread["replyCount"] = replies
     dispositions = {fp: {"fp": fp, "reason": "fixed", "sha": "9091514c3da3"}}
     rows = w.build_disposition_rows(
         [thread],
