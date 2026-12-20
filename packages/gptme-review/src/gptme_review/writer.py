@@ -2471,7 +2471,9 @@ def build_disposition_rows(
         ):
             by_root = thread_disp.get("by_root")
             if isinstance(by_root, dict):
-                thread_disp = by_root.get(str(t.get("root_comment_id")), thread_disp)
+                # No fallback: a stamp that is not on this root belongs to a
+                # colliding thread and must not dispose this one.
+                thread_disp = by_root.get(str(t.get("root_comment_id")))
         disp = thread_disp if (t.get("isResolved") or t.get("replyCount")) else None
         outdated = t.get("isOutdated") is True
         superseded = bool(

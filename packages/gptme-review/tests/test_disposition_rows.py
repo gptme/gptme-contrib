@@ -201,3 +201,29 @@ def test_own_disposition_survives_later_colliding_stamp(alice_io, roots):
     assert not any(row.get("unanchored") for row in rows)
     assert rows[0]["disposition"]["sha"] == "4990253174"
     assert core.disposition_verdict(rows).startswith("Safe")
+
+
+def test_unresolved_own_thread_does_not_borrow_colliding_stamp(alice_io):
+    """An open own thread with an ordinary reply stays undisposed when only a
+    colliding older thread (a different root) carries the fp's stamp."""
+    w = writer.bind_io(alice_io)
+    fp = "36f8cde49e6e"
+    own_root = 4990253174
+    thread = _disposition_thread(w, fp, outdated=False)
+    thread.update(root_comment_id=own_root, replyCount=1, isResolved=False)
+    comments = [
+        {
+            "in_reply_to_id": 110,
+            "body": "<!-- alice-ai-review-disposition "
+            + json.dumps({"fp": fp, "reason": "fixed"})
+            + " -->",
+        }
+    ]
+    rows = w.build_disposition_rows(
+        [thread],
+        w.all_dispositions(comments),
+        [{"fp": fp, "severity": "P1"}],
+        finding_comment_ids={fp: own_root},
+    )
+    assert rows[0]["disposition"] is None
+    assert core.disposition_verdict(rows).startswith("Not safe")
