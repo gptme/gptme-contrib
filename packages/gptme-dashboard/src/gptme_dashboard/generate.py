@@ -607,7 +607,6 @@ def scan_recent_sessions(workspace: Path, days: int = 30, limit: int | None = 50
             if not (
                 session_ws_path == workspace_resolved
                 or session_ws_path.is_relative_to(workspace_resolved)
-                or workspace_resolved.is_relative_to(session_ws_path)
             ):
                 continue
 
@@ -656,7 +655,6 @@ def scan_recent_sessions(workspace: Path, days: int = 30, limit: int | None = 50
             if not (
                 session_path == workspace_resolved
                 or session_path.is_relative_to(workspace_resolved)
-                or workspace_resolved.is_relative_to(session_path)
             ):
                 continue
 

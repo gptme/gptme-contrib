@@ -228,7 +228,6 @@ def _scan_gptme_logs_basic(ws: Path, days: int = 30) -> list[dict[str, Any]]:
                     if not (
                         session_ws_path == workspace_resolved
                         or session_ws_path.is_relative_to(workspace_resolved)
-                        or workspace_resolved.is_relative_to(session_ws_path)
                     ):
                         continue
             except Exception:
