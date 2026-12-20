@@ -585,3 +585,32 @@ def test_cli_work_claim_closed_pipe_is_success(tmp_path: Path) -> None:
     with CoordinationDB(db) as cdb:
         held = WorkClaimManager(cdb).get("task")
     assert held is not None and held.claimer == "alice"
+
+
+@pytest.mark.parametrize(
+    ("setup", "task"),
+    [
+        ("", "tâche"),  # strict ASCII stdout: UnicodeEncodeError
+        ("sys.stdout.close(); ", "task"),  # ValueError: I/O on closed file
+    ],
+    ids=["unencodable", "closed"],
+)
+def test_cli_work_claim_unwritable_stdout_is_success(
+    tmp_path: Path, setup: str, task: str
+) -> None:
+    db = str(tmp_path / "coord.db")
+    env = {**os.environ, "PYTHONIOENCODING": "ascii", "PYTHONUTF8": "0"}
+    code = (
+        f"import sys; from gptme_coordination.cli import main; {setup}sys.exit(main())"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, "--db", db, "work-claim", "alice", task],
+        capture_output=True,
+        env=env,
+        timeout=60,
+    )
+
+    assert (proc.returncode, proc.stderr) == (0, b"")
+    with CoordinationDB(db) as cdb:
+        held = WorkClaimManager(cdb).get(task)
+    assert held is not None and held.claimer == "alice"
