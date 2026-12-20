@@ -67,11 +67,20 @@ def cmd_work_claim(args: argparse.Namespace) -> int:
         if claim is None:
             # An uncaught exception exits 1, which callers read as "held by
             # someone else" and skip the task. Report an error instead.
-            with contextlib.suppress(OSError, ValueError):
+            try:
                 print(
                     f"ERROR — work-claim {args.task_id} failed: {type(exc).__name__}: {exc}",
                     file=sys.stderr,
+                    flush=True,
                 )
+            except (OSError, ValueError):
+                # On the process's own stderr, text may still be buffered and
+                # the flush at interpreter exit would fail too (exit 120).
+                # Closing drops it. A stream assigned by an in-process caller
+                # is left to the caller.
+                if sys.__stderr__ is not None and sys.stderr is sys.__stderr__:
+                    with contextlib.suppress(OSError, ValueError):
+                        sys.__stderr__.close()
             from gptme_coordination.remote import EXIT_ERROR
 
             return EXIT_ERROR

@@ -648,7 +648,10 @@ def test_cli_work_claim_error_with_unwritable_stderr_exits_2(
     broken_stderr = open(write_fd, "w", buffering=1)
     try:
         monkeypatch.setattr(sys, "stderr", broken_stderr)
-        assert main(["--db", str(tmp_path), "work-claim", "alice", "task"]) == 2
+        assert (
+            main(["--db", str(tmp_path), "work-claim", "alice", "task"]) == EXIT_ERROR
+        )
+        assert not broken_stderr.closed
     finally:
         with contextlib.suppress(BrokenPipeError):
             broken_stderr.close()
@@ -656,4 +659,25 @@ def test_cli_work_claim_error_with_unwritable_stderr_exits_2(
     closed_stderr = open(os.devnull, "w")
     closed_stderr.close()
     monkeypatch.setattr(sys, "stderr", closed_stderr)
-    assert main(["--db", str(tmp_path), "work-claim", "alice", "task"]) == 2
+    assert main(["--db", str(tmp_path), "work-claim", "alice", "task"]) == EXIT_ERROR
+
+
+def test_cli_work_claim_error_closed_stderr_pipe_exits_2(tmp_path: Path) -> None:
+    """A real process: flushing a broken stderr pipe at exit must not turn rc into 120."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    argv = ["--db", str(tmp_path), "work-claim", "alice", "task"]
+    code = "import sys; from gptme_coordination.cli import main; sys.exit(main())"
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code, *argv],
+            stdout=subprocess.PIPE,
+            stderr=write_fd,
+            env=env,
+            timeout=60,
+        )
+    finally:
+        os.close(write_fd)
+
+    assert (proc.returncode, proc.stdout) == (EXIT_ERROR, b"")
