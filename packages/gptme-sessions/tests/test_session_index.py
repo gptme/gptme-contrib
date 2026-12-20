@@ -246,6 +246,55 @@ def test_corrupt_and_outdated_indexes_are_rebuilt(
     assert build_index(paths=corpus).indexed == 3
 
 
+def test_nested_tool_input_rendering_rebuilds_version_10_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool_input = {"edits": [{"old_string": 'print("hi")'}]}
+    paths = [
+        _write(
+            tmp_path / f"nested-{name}.jsonl",
+            [
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "name": "Edit", "input": tool_input}],
+                    },
+                }
+            ],
+        )
+        for name in ("unchanged", "changed")
+    ]
+    legacy_text = "edits: " + json.dumps(tool_input["edits"], ensure_ascii=False)
+    # Seed a real version-10 index with its old top-level JSON rendering.
+    with monkeypatch.context() as old:
+        old.setattr(session_index, "INDEX_VERSION", 10)
+        old.setattr(session_index, "render_turn", lambda msg: legacy_text)
+        assert build_index(paths=paths).indexed == 2
+        assert run_sql("SELECT text FROM turns")[1] == [(legacy_text,), (legacy_text,)]
+
+    unchanged_fingerprint = session_index.source_fingerprint(paths[0])
+    with paths[1].open("a") as fh:
+        fh.write(
+            json.dumps({"type": "user", "message": {"role": "user", "content": "later"}}) + "\n"
+        )
+
+    with pytest.raises(IndexMissing):
+        open_reader()
+    stats = build_index(paths=paths)
+    assert (stats.indexed, stats.unchanged) == (2, 0)
+    assert session_index.source_fingerprint(paths[0]) == unchanged_fingerprint
+    expected = 'edits.old_string: print("hi")'
+    assert run_sql("SELECT text FROM turns WHERE tool_name = 'Edit' ORDER BY session_id")[1] == [
+        (expected,),
+        (expected,),
+    ]
+    for name in ("unchanged", "changed"):
+        assert read_turns(f"nested-{name}", find='print("hi")')[2][0].text == expected
+    assert len(search_index('print("hi")', file_path="edits.old_string").results) == 2
+    assert build_index(paths=paths).unchanged == 2
+
+
 def test_new_index_schema_is_checkpointed_before_indexing(corpus: list[Path]) -> None:
     path = default_index_path()
     with closing(session_index._open_writer(path, False)) as writer:

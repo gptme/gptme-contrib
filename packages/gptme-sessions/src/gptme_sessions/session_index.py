@@ -45,7 +45,13 @@ from .discovery import (
     discover_harness_sessions,
     discover_pi_sessions,
 )
-from .search import SearchResult, Snippet, _extract_summary, citable_session_id
+from .search import (
+    SearchResult,
+    Snippet,
+    _extract_summary,
+    _message_text,
+    citable_session_id,
+)
 from .transcript import NormalizedMessage, read_transcript
 
 logger = logging.getLogger(__name__)
@@ -73,7 +79,8 @@ class IndexRecord(Protocol):
 # rebuilt instead of being mixed.
 # 9: file mtime of timestamp-free Grok captures moved from started_at to recency_at.
 # 10: record refs_error separately on files; rebuild recovers transcripts previously dropped on ref-extraction errors.
-INDEX_VERSION = 10
+# 11: render nested tool-input strings verbatim instead of JSON-escaping them.
+INDEX_VERSION = 11
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -449,26 +456,10 @@ def indexed_fingerprints(path: Path | None = None) -> dict[str, tuple[int, int]]
 # Rendering
 # ---------------------------------------------------------------------------
 
-_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{1000,}={0,2}")
-
-
-def _render_input(tool_input: dict[str, Any]) -> str:
-    """Tool arguments as text, with string values verbatim (not JSON-escaped)."""
-    lines = []
-    for name, value in tool_input.items():
-        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        lines.append(f"{name}: {text}")
-    return "\n".join(lines)
-
 
 def render_turn(msg: NormalizedMessage) -> str:
     """The stored text of one turn: content, then tool arguments if any."""
-    parts = [msg.content] if msg.content else []
-    if msg.tool_input:
-        parts.append(_render_input(msg.tool_input))
-    text = "\n".join(parts)
-    # Embedded images are unsearchable and can dwarf the rest of the session.
-    text = _BASE64_RUN_RE.sub(lambda m: f"[{len(m.group())} base64 chars omitted]", text)
+    text = _message_text(msg)
     # Lone surrogates cannot be stored as UTF-8; NUL truncates text in SQL functions.
     return text.encode("utf-8", "replace").decode("utf-8").replace("\x00", "�")
 
