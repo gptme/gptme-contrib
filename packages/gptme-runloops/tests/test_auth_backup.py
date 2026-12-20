@@ -13,10 +13,15 @@ def choose(tmp_path, monkeypatch):
     cfg = tmp_path / "policy.toml"
     monkeypatch.setattr("gptme_runloops.select._binary_available", lambda _: True)
 
-    def decide(text, backend="gptme", pool=None):
+    def decide(text, backend="gptme", pool=None, context=None):
         cfg.write_text("[routing]\nschema_version = 1\n" + text)
         return select_auth_backup(
-            "reserve", config_path=cfg, state_dir=tmp_path, backend=backend, pool=pool
+            "reserve",
+            config_path=cfg,
+            state_dir=tmp_path,
+            backend=backend,
+            pool=pool,
+            openrouter_context=context,
         )
 
     return decide
@@ -71,3 +76,26 @@ pool = "second"
         assert select(policy.replace("rank = 1", 'usage_command = "probe"')) is None
         assert select(policy.replace("rank = 1", 'usage_max_age_s = "bad"')) is None
         read.assert_not_called()
+
+
+def test_openrouter_requires_an_explicit_unblocked_key(choose, tmp_path):
+    policy = API.replace("gemini/flash", "openrouter/example/test")
+    assert choose(policy) is None
+    assert choose(policy, context="../bad") is None
+    assert choose(policy, context="shared")
+    assert choose(API.replace("gemini/flash", "alias")) is None
+
+    shared = tmp_path / "openrouter-daily-limit-until.txt"
+    scoped = tmp_path / "openrouter-autonomous-daily-limit-until.txt"
+    account = tmp_path / "openrouter-account_credits-daily-limit-until.txt"
+    future = "2099-01-01T00:00:00+00:00"
+    shared.write_text(future)
+    assert choose(policy, context="shared") is None
+    assert choose(policy, context="autonomous")
+    scoped.write_text(future)
+    assert choose(policy, context="autonomous") is None
+    scoped.write_text("2000-01-01T00:00:00+00:00")
+    assert choose(policy, context="autonomous")
+    account.write_text(future)
+    assert choose(policy, context="autonomous") is None
+    assert choose(API)

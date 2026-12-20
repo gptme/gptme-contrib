@@ -105,6 +105,7 @@ def main() -> int:
     parser.add_argument("--lane", default="auth_backup")
     parser.add_argument("--backend", default="gptme")
     parser.add_argument("--pool")
+    parser.add_argument("--openrouter-context", help="Single key context or shared")
     parser.add_argument("--model", help="Exact permitted model, required with --config")
     args = parser.parse_args()
     try:
@@ -128,6 +129,7 @@ def main() -> int:
         state_dir=args.workspace / "state" / "backend-quota",
         backend=args.backend,
         pool=args.pool,
+        openrouter_context=args.openrouter_context,
     )
     if decision is None or decision["model"] != args.model:
         return 1

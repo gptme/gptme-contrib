@@ -19,6 +19,9 @@ uv sync --frozen --package gptme-runloops
 The check uses a disposable home, synthetic login errors and an executable stub.
 It needs no account. A missing binary, unexpected model, rate limit or prior
 assistant turn must produce no selection. Run it before enabling any new route.
+The runloops install includes the block registry. If you manage local path
+dependencies yourself, include `packages/gptme-block-registry` from the same
+revision. Expired and unrelated blocks must leave the route available.
 
 ## Wiring
 
@@ -55,6 +58,12 @@ label does not enforce permissions. Record a separate session with
 `fleet_vitals.py inference --records PATH --primary-only`. The self-outage
 checker always ignores backup attempts when opening and closing login incidents.
 Idle probes check only the primary. The next eligible session starts with the primary again.
+
+Use provider-qualified gptme models. For `openrouter/...`, pass
+`--openrouter-context shared` for the bare shared key or the name of the
+single dedicated context actually used by the launcher. Both its limit and
+the account credit block apply. Never pass a credential. A launcher that
+cannot bind a single key should leave this route disabled.
 
 For a second subscription, set the lane's arm to its actual harness and model,
 attach its own usage pool with rank, usage cache and max_width, and supply
