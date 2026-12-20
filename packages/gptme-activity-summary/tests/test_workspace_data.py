@@ -61,6 +61,23 @@ in_reply_to: null
     assert result[1].tweet_type == "tweet"
 
 
+def test_fetch_tweets_impossible_yaml_timestamp_skipped(tmp_path: Path) -> None:
+    """An unquoted impossible YAML timestamp should be skipped, not crash fetch_tweets."""
+    tweets_dir = tmp_path / "tweets" / "posted"
+    tweets_dir.mkdir(parents=True)
+
+    (tweets_dir / "tweet_20261220_bad.yml").write_text(
+        "text: hello\ncreated_at: 2026-02-30T10:00:00\n"
+    )
+    (tweets_dir / "tweet_20261220_good.yml").write_text(
+        "text: still parsed\ncreated_at: '2026-12-20T10:00:00'\ntype: tweet\n"
+    )
+
+    result = fetch_tweets(date(2026, 12, 20), date(2026, 12, 20), tmp_path)
+    assert len(result) == 1
+    assert result[0].text == "still parsed"
+
+
 def test_fetch_emails_nonexistent_dir(tmp_path: Path) -> None:
     """Returns empty list when email dir doesn't exist."""
     result = fetch_emails(date(2025, 1, 1), date(2025, 1, 31), tmp_path)
