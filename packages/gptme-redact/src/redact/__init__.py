@@ -204,8 +204,13 @@ _PLURAL_SECRET_NAME_RE = re.compile(_PLURAL_SECRET_NAME, re.IGNORECASE)
 _PLURAL_SECRET_PREFIX_RE = re.compile(
     _PLURAL_SECRET_NAME + r"['\"]?[ \t]*[:=][ \t]*", re.IGNORECASE
 )
-# A character that can join one assignment to the next, right before a secret name.
-_ASSIGNMENT_JOINER_RE = re.compile(rf"[:,;&|)}}\]>](?={_SECRET_NAME})", re.IGNORECASE)
+# A character that can join one assignment to the next, right before a secret
+# name (maybe quoted) and its separator. A bare name, as in ``dict[str,Token]``,
+# starts no assignment.
+_ASSIGNMENT_JOINER_RE = re.compile(
+    rf"[:,;&|)}}\]>](?=['\"]?{_SECRET_NAME}['\"]?[ \t]*(?::=|[:=](?!>)))",
+    re.IGNORECASE,
+)
 
 
 def _is_not_name_list(m: re.Match[str]) -> bool:

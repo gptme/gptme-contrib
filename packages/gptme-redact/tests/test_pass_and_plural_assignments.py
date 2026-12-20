@@ -228,6 +228,9 @@ def test_comment_divider_in_flow_list_does_not_backtrack():
         "api_keys: Array<string>;",
         "api_keys: Record<string, string>",
         "api_keys: list[str]|None",
+        "def load(api_keys: dict[str,Token]) -> None:",
+        "api_keys: Record<string,Token>",
+        "def f(api_keys: list[str]):\n    token: Union[str,Token] = None",
     ],
 )
 def test_plural_type_annotations_not_blocked(text):
@@ -260,6 +263,10 @@ def test_type_like_tight_or_quoted_or_suffixed_values_still_blocked(text):
         "api_keys=[],db_passwords=[],token=abcdefghijklmnop",
         "api_keys: list[str],password: abcdefghijklmnop",
         "db_passwords: [a,b]&admin_password: abcdefghijklmnop",
+        '{"api_keys":[],"db_passwords":"abcdefghijklmnop"}',
+        "{'api_keys':[],'db_passwords':'abcdefghijklmnop'}",
+        '{"api_keys": [], "db_passwords": "abcdefghijklmnop"}',
+        "api_keys=[],token=abcdefghijklmnop,password=qrstuvwxyzabcdef",
     ],
 )
 def test_assignment_joined_to_harmless_list_is_masked(text: str) -> None:
