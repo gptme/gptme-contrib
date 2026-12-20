@@ -13,7 +13,9 @@ Dispatchers (``run.sh``, runloops, ``timeout``, ``env``) are not agent sessions,
 so a ``claude -p`` they start is still top-level. Claude Code ``Agent``-tool
 subagents run inside the parent process; they are found through their sidechain
 transcripts (``<session-id>/subagents/*.jsonl``) and are active when their own
-transcript was written recently.
+transcript was written recently. Codex ``spawn_agent`` subagents are threads in
+the parent process too; each writes its own rollout whose ``session_meta`` names the
+parent thread, and is active on the same recent-write rule.
 
 Stdlib only, no tmux dependency (the tmux pane is a best-effort join point).
 """
@@ -411,6 +413,9 @@ def _describe(
                 model = extract_cc_model(traj)
     elif harness == "codex":
         traj = _open_trajectory(lookup_pid, [_get_codex_sessions_dir()])
+        # Subagents run as threads in the same process and hold their own
+        # rollout open, so the first fd may be a child's: use its parent.
+        traj = _codex_root_rollout(traj)
         if traj is not None:
             row.source = "open-trajectory"
             if not sid:
@@ -438,6 +443,83 @@ def _describe(
     row.session_id, row.model = sid, model
     row.last_write = _iso(_mtime(traj))
     return row, traj
+
+
+def _codex_thread_meta(path: Path) -> dict[str, Any]:
+    """``session_meta`` payload from the first line of a Codex rollout, or ``{}``."""
+    try:
+        with path.open(encoding="utf-8") as fh:
+            first = json.loads(fh.readline())
+    except (OSError, ValueError):
+        return {}
+    payload = first.get("payload") if isinstance(first, dict) else None
+    if not isinstance(first, dict) or first.get("type") != "session_meta":
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _codex_parent_id(meta: dict[str, Any]) -> str | None:
+    """Parent thread id when *meta* describes a spawned subagent thread."""
+    source = meta.get("source")
+    spawn = source.get("subagent", {}).get("thread_spawn") if isinstance(source, dict) else None
+    parent = spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
+    return parent if isinstance(parent, str) and parent else None
+
+
+def _codex_root_rollout(traj: Path | None) -> Path | None:
+    """Walk from a subagent rollout to its top-level thread's rollout."""
+    seen: set[Path] = set()
+    while traj is not None and traj not in seen:
+        seen.add(traj)
+        parent = _codex_parent_id(_codex_thread_meta(traj))
+        if parent is None:
+            return traj
+        found = sorted(traj.parent.glob(f"rollout-*{parent}.jsonl"))
+        if not found:
+            return traj
+        traj = found[0]
+    return traj
+
+
+def _active_codex_subagents(traj: Path | None, window: float, now: float) -> list[dict[str, Any]]:
+    """Codex subagent threads of the session at *traj* written within *window* seconds.
+
+    Codex runs spawned agents in-process; each writes its own rollout whose
+    ``session_meta`` names the parent thread. Descendants at any depth count.
+    """
+    if traj is None:
+        return []
+    root = _codex_thread_meta(traj).get("id")
+    if not isinstance(root, str):
+        m = _UUID_RE.search(traj.stem)
+        root = m.group(0) if m else None
+    if root is None:
+        return []
+    parents: dict[str, str] = {}
+    mtimes: dict[str, float] = {}
+    try:
+        files = list(traj.parent.glob("rollout-*.jsonl"))
+    except OSError:
+        return []
+    for f in files:
+        mt = _mtime(f)
+        if f == traj or mt is None or now - mt > window:
+            continue
+        meta = _codex_thread_meta(f)
+        tid, parent = meta.get("id"), _codex_parent_id(meta)
+        if isinstance(tid, str) and parent:
+            parents[tid], mtimes[tid] = parent, mt
+    out: list[dict[str, Any]] = []
+    for tid in parents:
+        cur, seen = tid, set()
+        while cur in parents and cur not in seen:
+            seen.add(cur)
+            cur = parents[cur]
+        if cur == root:
+            out.append(
+                {"id": tid, "kind": "subagent", "last_write": _iso(mtimes[tid]), "active": True}
+            )
+    return sorted(out, key=lambda s: s["id"])
 
 
 def short_session_id(session_id: str) -> str:
@@ -617,6 +699,8 @@ def find_active_sessions(
         row.tmux_pane = panes.get(sid)
         if row.harness == "claude-code":
             row.subagents.extend(_active_cc_subagents(traj, window, now))
+        elif row.harness == "codex":
+            row.subagents.extend(_active_codex_subagents(traj, window, now))
         for child in nested.get(pid, []):
             ch = kind[child.pid]
             if ch is None:
@@ -636,6 +720,8 @@ def find_active_sessions(
             # work too; count them regardless of the --harness filter.
             if ch == "claude-code":
                 row.subagents.extend(_active_cc_subagents(child_traj, window, now))
+            elif ch == "codex":
+                row.subagents.extend(_active_codex_subagents(child_traj, window, now))
 
     scanner_pids: set[int] = set()
     cur_pid: int | None = os.getpid()

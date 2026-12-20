@@ -675,3 +675,53 @@ def test_agy_without_open_log_keeps_argv_fallback(
     procs = [_p(60, 1, "agy", "-p", "hi")]
     row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
     assert (row.session_id, row.last_write) == (None, None)
+
+
+SID_C = "33333333-3333-4333-8333-333333333333"
+
+
+def _rollout(dir_: Path, tid: str, parent: str | None, age: float) -> Path:
+    # Shape of codex-cli 0.177.3 session_meta for a spawn_agent child thread.
+    payload: dict[str, object] = {"id": tid, "session_id": parent or tid}
+    if parent:
+        payload["thread_source"] = "subagent"
+        payload["source"] = {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1}}}
+    else:
+        payload["source"] = "exec"
+    f = dir_ / f"rollout-2026-12-20T07-40-58-{tid}.jsonl"
+    f.write_text(json.dumps({"type": "session_meta", "payload": payload}) + "\n")
+    os.utime(f, (NOW - age, NOW - age))
+    return f
+
+
+def test_codex_in_process_subagents_are_active_subagents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = _rollout(tmp_path, SID_A, None, 5)
+    child = _rollout(tmp_path, SID_B, SID_A, 10)
+    _rollout(tmp_path, SID_C, SID_B, 20)  # grandchild counts too
+    _rollout(tmp_path, "44444444-4444-4444-8444-444444444444", SID_A, 3600)  # stale
+    _rollout(tmp_path, "55555555-5555-4555-8555-555555555555", None, 5)  # unrelated
+
+    # The process holds every thread's rollout open; the first fd may be a child's.
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: child)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    report = act.find_active_sessions(procs=[_p(40, 1, "codex", "exec")], now=NOW, window=120)
+    row = report.sessions[0]
+    assert (row.session_id, row.last_write) == (SID_A, act._iso(act._mtime(parent)))
+    assert [s["id"] for s in row.subagents] == [SID_B, SID_C]
+    assert report.to_dict()["counts"] == {"sessions": 1, "active_subagents": 2}
+
+
+def test_codex_rollout_without_session_meta_has_no_subagents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traj = tmp_path / f"rollout-{SID_A}.jsonl"
+    traj.write_text("{}\n")
+    _rollout(tmp_path, SID_B, SID_A, 10)
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: traj)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    row = act.find_active_sessions(procs=[_p(40, 1, "codex", "exec")], now=NOW).sessions[0]
+    # Falls back to the filename id, so the child is still found.
+    assert row.session_id == SID_A
+    assert [s["id"] for s in row.subagents] == [SID_B]
