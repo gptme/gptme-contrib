@@ -400,7 +400,18 @@ class _NoTimestampLoader(yaml.SafeLoader):
     }
 
 
-def parse_frontmatter(path: Path) -> tuple[dict, str]:
+class _StringScalarLoader(yaml.SafeLoader):
+    """SafeLoader that keeps every scalar except null as the author wrote it."""
+
+    yaml_implicit_resolvers = {
+        key: [r for r in resolvers if r[0] in ("tag:yaml.org,2002:null", "tag:yaml.org,2002:merge")]
+        for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+
+def parse_frontmatter(
+    path: Path, loader: type[yaml.SafeLoader] = yaml.SafeLoader
+) -> tuple[dict, str]:
     """Parse YAML frontmatter from a markdown file.
 
     The closing fence is a line that is exactly ``---``; a ``---`` inside a
@@ -413,7 +424,7 @@ def parse_frontmatter(path: Path) -> tuple[dict, str]:
         return {}, text
 
     try:
-        fm = yaml.safe_load(fm_text) or {}
+        fm = yaml.load(fm_text, Loader=loader) or {}
     except yaml.YAMLError:
         fm = {}
     except ValueError:
@@ -1135,9 +1146,10 @@ def scan_lessons(workspace: Path, source: str = "") -> list[dict]:
         rel = md.relative_to(lessons_dir)
         category = rel.parts[0] if len(rel.parts) > 1 else "uncategorized"
 
-        fm, body = parse_frontmatter(md)
+        # Keep the source text: an unquoted date would break the JSON export,
+        # and values like `3.10` or `yes` must not be rewritten.
+        fm, body = parse_frontmatter(md, loader=_StringScalarLoader)
         title = extract_title(body, md.stem.replace("-", " ").title())
-        # str(): an unquoted YAML date would break the JSON export.
         status = str(fm.get("status", "active") or "active")
 
         keywords: list[str] = []
