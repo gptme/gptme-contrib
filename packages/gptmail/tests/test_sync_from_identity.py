@@ -21,7 +21,15 @@ from gptmail.lib import AgentEmail
         ('"mallory@evil.example\r\nFrom: " <erik@example.com>', False),
         ("erik@exam\r\n ple.com", False),
         ("Erik\r\n <erik@example.com>", True),
-        ("Erik Bjäreholt <erik@example.com>", False),
+        ("Erik Bjäreholt <erik@example.com>", True),
+        ('"Erik Bjäreholt" <erik@example.com>', True),
+        ("Erik\r\n Bjäreholt <erik@example.com>", True),
+        ("Erik <erik@exämple.com>", False),
+        ("Erik <eräk@example.com>", False),
+        ("Erik Bjäreholt <mallory@evil.example>", False),
+        ("Bjäreholt erik@example.com <mallory@evil.example>", False),
+        ("Erik\u2028From: erik@example.com <mallory@evil.example>", False),
+        ("Erik\u0085 <erik@example.com>", False),
     ],
 )
 def test_sync_admits_only_the_original_sender(
@@ -51,7 +59,11 @@ def test_sync_admits_only_the_original_sender(
 
     stored = list((agent.email_dir / "inbox").glob("*.md"))
     assert len(stored) == 1  # Untrusted mail remains available for manual triage.
-    if sender in ("Erik J. Smith <erik@example.com>", "Dr. Erik <erik@example.com>"):
+    if sender in (
+        "Erik J. Smith <erik@example.com>",
+        "Dr. Erik <erik@example.com>",
+        "Erik Bjäreholt <erik@example.com>",
+    ):
         assert f"From: {sender}\n" in stored[0].read_text()
     candidates = agent.get_unreplied_emails()
     assert bool(candidates) is accepted
