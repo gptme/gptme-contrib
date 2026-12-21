@@ -1575,6 +1575,9 @@ def parse_findings(output: str) -> list[dict] | None:
 # ---------------------------------------------------------------------------
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+#: Every content line in a hunk is prefixed (``+``, ``-``, space or ``\``), so
+#: one of these raw starts means the header overcounted the hunk it ended.
+_HUNK_ENDS = ("diff --git ", "@@ ")
 
 
 def commentable_lines(diff: str) -> dict[str, set[int]]:
@@ -1594,7 +1597,8 @@ def commentable_lines(diff: str) -> dict[str, set[int]]:
     # Hunk counts decide where a hunk ends, so an added line whose content
     # starts with ``++ b/`` is not mistaken for a file header (#3574).
     for raw in diff.split("\n"):
-        if old_left or new_left:
+        # Negative = overdrawn, not open; see _HUNK_ENDS for overcounted hunks.
+        if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
             if raw.startswith(("+", " ")):
                 if path is not None:
                     result[path].add(lineno)
@@ -1603,10 +1607,11 @@ def commentable_lines(diff: str) -> dict[str, set[int]]:
             if raw.startswith(("-", " ")):
                 old_left -= 1
             continue
+        old_left = new_left = 0
         if raw.startswith("diff --git "):
             path = None
         elif raw.startswith("+++ "):
-            target = _unquote_path(raw[4:].split("\t", 1)[0])
+            target = _unquote_path(_header_target(raw))
             path = target.removeprefix("b/")
             if path == "/dev/null":
                 path = None
@@ -1617,6 +1622,15 @@ def commentable_lines(diff: str) -> dict[str, set[int]]:
             new_left = int(m.group(2)) if m.group(2) is not None else 1
             old_left = _hunk_old_count(raw)
     return result
+
+
+def _header_target(raw: str) -> str:
+    """The path field of a ``--- ``/``+++ `` header, before unquoting.
+
+    Timestamps follow a tab; a CRLF diff leaves ``\\r`` at the end. Git quotes
+    a path containing CR, so an unquoted trailing CR is never part of it.
+    """
+    return raw[4:].removesuffix("\r").split("\t", 1)[0]
 
 
 def _hunk_old_count(header: str) -> int:
@@ -1658,7 +1672,8 @@ def _changed_lines(diff: str, *, old_side: bool) -> dict[str, set[int]]:
     hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
     # Only LF separates Git records; source Unicode separators are content.
     for raw in diff.split("\n"):
-        if old_left or new_left:
+        # Negative = overdrawn, not open; see _HUNK_ENDS for overcounted hunks.
+        if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
             if raw.startswith(change) and path is not None:
                 result[path].add(lineno)
             if raw.startswith((change, " ")):
@@ -1668,10 +1683,11 @@ def _changed_lines(diff: str, *, old_side: bool) -> dict[str, set[int]]:
             if raw.startswith(("+", " ")):
                 new_left -= 1
             continue
+        old_left = new_left = 0
         if raw.startswith("diff --git "):
             path = None
         elif raw.startswith(header):
-            target = _unquote_path(raw[4:].split("\t", 1)[0])
+            target = _unquote_path(_header_target(raw))
             path = target.removeprefix(prefix) if target != "/dev/null" else None
             if path is not None:
                 result.setdefault(path, set())
@@ -1696,16 +1712,18 @@ def rank_changed_paths_by_hunks(diff: str) -> list[str]:
     path: str | None = None
     old_left = new_left = 0
     for raw in diff.split("\n"):
-        if old_left or new_left:
+        # Negative = overdrawn, not open; see _HUNK_ENDS for overcounted hunks.
+        if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
             if raw.startswith(("+", " ")):
                 new_left -= 1
             if raw.startswith(("-", " ")):
                 old_left -= 1
             continue
+        old_left = new_left = 0
         if raw.startswith("diff --git "):
             path = None
         elif raw.startswith("+++ "):
-            target = _unquote_path(raw[4:].split("\t", 1)[0])
+            target = _unquote_path(_header_target(raw))
             path = target.removeprefix("b/")
             if path == "/dev/null":
                 path = None
@@ -1736,8 +1754,7 @@ def changed_paths(diff: str) -> list[str]:
     old_left = new_left = 0
     for raw in diff.split("\n"):
         # Inside a hunk, ``--- x`` is a removed ``-- x`` line, not a header.
-        # An unprefixed ``diff --git`` also ends a hunk that ran short.
-        if (old_left or new_left) and not raw.startswith("diff --git "):
+        if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
             if raw.startswith(("-", " ")):
                 old_left -= 1
             if raw.startswith(("+", " ")):
@@ -1750,7 +1767,7 @@ def changed_paths(diff: str) -> list[str]:
         if not raw.startswith(("--- ", "+++ ")):
             continue
         # Split timestamps before unquoting: an escaped tab belongs to the path.
-        target = _unquote_path(raw[4:].split("\t", 1)[0])
+        target = _unquote_path(_header_target(raw))
         # Strip only this side's prefix, once: ``--- a/b/foo.py`` is a file
         # under a directory named ``b/``, not ``foo.py`` (#3572).
         path = target.removeprefix("a/" if raw.startswith("--- ") else "b/")

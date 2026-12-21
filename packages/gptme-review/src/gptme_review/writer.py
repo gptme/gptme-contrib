@@ -125,7 +125,7 @@ from gptme_review.shard import (
     sharding_note,
     split_file_sections,
 )
-from gptme_review.shard import _section_path as _shard_section_path
+from gptme_review.shard import section_path as _shard_section_path
 from gptme_review.sweep import SweepIdentity, _is_reviewer_comment
 
 #: Imported for ``review_main``, whose functions are cloned into this module's
