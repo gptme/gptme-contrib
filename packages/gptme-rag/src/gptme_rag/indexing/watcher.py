@@ -830,12 +830,13 @@ class FileWatcher:
             if link.is_symlink() and not os.path.exists(link)
         }
         metadatas = self.indexer.collection.get(include=["metadatas"])["metadatas"] or []
+        sources = {
+            source for meta in metadatas if meta and isinstance(source := meta.get("source"), str)
+        }
         missing = {
             source
-            for meta in metadatas
-            if meta
-            and isinstance(source := meta.get("source"), str)
-            and (source == root or source.startswith(prefix) or source in dangling)
+            for source in sources
+            if (source == root or source.startswith(prefix) or source in dangling)
             and (
                 not os.path.isfile(source)
                 # A file under root that was replaced by a link to outside it.

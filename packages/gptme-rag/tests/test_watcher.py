@@ -389,6 +389,44 @@ def test_file_watcher_start_prunes_files_ignored_while_stopped(tmp_path, indexer
     assert str(secret.resolve()) not in sources
 
 
+@pytest.mark.parametrize("exclusion", ["gitignore", "pattern"])
+def test_file_watcher_start_checks_eligibility_once_per_source(
+    tmp_path, indexer, monkeypatch, exclusion
+):
+    """Restart checks each multi-chunk file once, including newly excluded files."""
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    subprocess.run(["git", "init", "-q", str(watched)], check=True)
+    kept = watched / "kept.md"
+    excluded = watched / "excluded.txt"
+    for path in (kept, excluded):
+        path.write_text(" ".join(f"{path.stem} chunk content {i}" for i in range(100)))
+    indexer.index_directory(watched, "**/*.*")
+    for path in (kept, excluded):
+        assert len(indexer.collection.get(where={"source": str(path.resolve())})["ids"]) > 1
+
+    options = {}
+    if exclusion == "gitignore":
+        (watched / ".gitignore").write_text("excluded.txt\n")
+    else:
+        options["pattern"] = "*.md"
+    watcher = FileWatcher(indexer, [str(watched)], update_delay=0, **options)
+    checks = []
+    should_process = watcher.event_handler._should_process
+
+    def record_check(path):
+        checks.append(path)
+        return should_process(path)
+
+    monkeypatch.setattr(watcher.event_handler, "_should_process", record_check)
+    with watcher:
+        sources = _indexed_sources(indexer)
+
+    assert str(kept.resolve()) in sources
+    assert str(excluded.resolve()) not in sources
+    assert sorted(checks) == sorted([str(kept.resolve()), str(excluded.resolve())])
+
+
 def test_file_watcher_start_prunes_deleted_symlink_targets(tmp_path, indexer):
     """An index built before out-of-tree links were refused can hold their targets."""
     outside = tmp_path / "outside"
