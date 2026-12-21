@@ -157,3 +157,25 @@ def test_removing_the_old_subtree_drops_the_kept_chunks(tmp_path, indexer, no_sl
     handler.on_deleted(DirDeletedEvent(str(watched / "sub")))
 
     assert str(src.resolve()) not in _sources(indexer)
+
+
+def test_symlink_at_old_path_is_pruned(tmp_path, indexer, no_sleep, backend):
+    # The old path becomes a link to another watched file. A link is indexed
+    # under its target, so the kept chunks under the old path would never be
+    # replaced and would keep serving the renamed file's stale content.
+    watched = tmp_path / "w"
+    src, dest = watched / "a.md", watched / "b.md"
+    other = watched / "other.md"
+    handler = _indexed_then_moved(indexer, src, dest, "renamed payload")
+    other.write_text("other payload")
+    backend.down()
+    handler._process_move(FileMovedEvent(str(src), str(dest)))
+    backend.up()
+    src.symlink_to(other)
+
+    with FileWatcher(indexer, [str(watched)], pattern="**/*.md", update_delay=0):
+        sources = _sources(indexer)
+
+    assert str(src.absolute()) not in sources
+    assert str(dest.resolve()) in sources
+    assert str(other.resolve()) in sources
