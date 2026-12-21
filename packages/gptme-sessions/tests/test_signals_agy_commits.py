@@ -183,3 +183,58 @@ def test_prs_listed_after_a_create_are_not_recorded(tmp_path: Path) -> None:
         f"{PR_URL}\r\n{PR_URL[:-1]}1",
     )
     assert result["prs_submitted"] == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git commit -F - <<'EOF'\nfeat: x\n\nbody line\nEOF",
+        "cat > /tmp/msg <<EOF\nfeat: x\n\nbody line\nEOF\ngit commit -F /tmp/msg",
+        "git add -A && cat > /tmp/msg <<'EOF'\nfeat: x\nEOF\ngit commit -F /tmp/msg && git push",
+    ],
+    ids=["stdin-heredoc", "heredoc-to-file", "heredoc-to-file-compound"],
+)
+def test_commit_with_heredoc_message_recorded(tmp_path: Path, command: str) -> None:
+    # Heredoc body lines are not command steps (gptme/gptme-contrib#3446).
+    result = _extract(tmp_path, command, "[main abc1234] feat: x")
+    assert result["git_commits"] == ["feat: x (abc1234)"]
+
+
+def test_subject_matched_stale_line_from_failed_commit_is_ignored(tmp_path: Path) -> None:
+    # The cat printed an old line with the stated subject; the commit itself
+    # failed (gptme/gptme-contrib#3446, review thread on #3434).
+    result = _extract(
+        tmp_path,
+        "cat notes/last-run.txt && git commit -m 'fix: y'",
+        "[main abc1234] fix: y\r\nnothing to commit, working tree clean",
+        code=1,
+    )
+    assert result["git_commits"] == []
+
+
+def test_longer_old_subject_does_not_match_shorter_stated_one(tmp_path: Path) -> None:
+    result = _extract(
+        tmp_path,
+        "cat notes/last-run.txt; git commit -qm 'fix'",
+        "[main abc1234] fix: an older change",
+    )
+    assert result["git_commits"] == []
+
+
+def test_stale_same_subject_line_before_real_commit_counts_once(tmp_path: Path) -> None:
+    # Both lines carry the stated subject; git prints its own line last.
+    result = _extract(
+        tmp_path,
+        "cat notes/last-run.txt && git commit -m 'fix: y'",
+        "[main 1111111] fix: y\r\n[main 2222222] fix: y",
+    )
+    assert result["git_commits"] == ["fix: y (2222222)"]
+
+
+def test_two_stated_commits_both_recorded(tmp_path: Path) -> None:
+    result = _extract(
+        tmp_path,
+        "git commit -m 'fix: a' && git commit -m 'fix: b'",
+        "[main 1111111] fix: a\r\n[main 2222222] fix: b",
+    )
+    assert result["git_commits"] == ["fix: a (1111111)", "fix: b (2222222)"]
