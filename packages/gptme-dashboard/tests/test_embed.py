@@ -191,3 +191,26 @@ def test_cli_page_flag_in_stdout_json_mode(workspace: Path):
     assert result.exit_code == 0, result.output
     data = json.loads(result.output)
     assert [p["page_url"] for p in data["extra_pages"]] == ["site/report.html"]
+
+
+def test_broad_page_glob_does_not_republish_the_output(workspace: Path, tmp_path: Path):
+    """`**/*.html` must not pick up the previous build (default `_site` or --output)."""
+    (workspace / "gptme.toml").write_text('[dashboard]\npages = ["**/*.html"]\n')
+    custom = workspace / "build" / "site"
+    for out in (workspace / "_site", custom):
+        generate(workspace, out)
+        data = generate(workspace, out)  # second run sees the first run's pages
+        urls = sorted(p["page_url"] for p in data["extra_pages"])
+        assert urls == ["site/explainer.html", "site/report.html"], out
+        assert not (out / out.relative_to(workspace)).exists()
+
+
+def test_meta_description_any_attribute_order_and_quotes(workspace: Path, tmp_path: Path):
+    (workspace / "site" / "explainer.html").write_text(
+        "<title>A</title><meta content=\"Weekly summary\" name='description'>"
+    )
+    (workspace / "site" / "report.html").write_text(
+        '<title>B</title><meta name="description" content="It\'s ready">'
+    )
+    data = generate(workspace, tmp_path / "out")
+    assert [p["description"] for p in data["extra_pages"]] == ["Weekly summary", "It's ready"]

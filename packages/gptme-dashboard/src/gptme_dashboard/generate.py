@@ -2308,7 +2308,10 @@ def generate(
         data["codesize"] = codesize
 
     data["extra_pages"], extra_files = resolve_extra_pages(
-        workspace, read_workspace_config(workspace).get("dashboard", {}).get("pages"), pages
+        workspace,
+        read_workspace_config(workspace).get("dashboard", {}).get("pages"),
+        pages,
+        exclude=[output],
     )
 
     template = env.get_template("index.html")

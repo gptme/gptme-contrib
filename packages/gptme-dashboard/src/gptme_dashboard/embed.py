@@ -71,18 +71,19 @@ def _html_title_and_description(path: Path) -> tuple[str, str]:
             title = _text(m.group(1))
             break
     desc = ""
-    m = re.search(
-        r"<meta\s+[^>]*name=[\"']description[\"'][^>]*content=[\"']([^\"']*)[\"']",
-        head,
-        re.IGNORECASE,
-    )
-    if m:
-        desc = _text(m.group(1))
+    for tag in re.findall(r"<meta\b[^>]*>", head, re.IGNORECASE):
+        attrs = {
+            m.group(1).lower(): next(g for g in m.groups()[1:] if g is not None)
+            for m in re.finditer(r"([\w:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>/]+))", tag)
+        }
+        if attrs.get("name", "").lower() == "description" and attrs.get("content"):
+            desc = _text(attrs["content"])
+            break
     return title or path.stem.replace("-", " ").replace("_", " "), desc
 
 
 def scan_extra_pages(
-    workspace: Path, patterns: object, warn: bool = True
+    workspace: Path, patterns: object, warn: bool = True, exclude: Iterable[Path] = ()
 ) -> tuple[list[dict], list[str]]:
     """Resolve ``[dashboard] pages`` globs to files to publish alongside the site.
 
@@ -90,7 +91,8 @@ def scan_extra_pages(
     hand-made pages keep their relative links to each other and to their assets.
     Matched ``.html`` files are also listed on the overview. A match must be a
     regular file inside the workspace whose top-level name the generator does
-    not write itself.
+    not write itself, outside the default ``_site`` output and any *exclude* dir
+    (the output of this run: a broad glob must not re-publish the last build).
 
     Returns ``(pages, files)``: listing entries and every relative path to copy.
     """
@@ -99,6 +101,7 @@ def scan_extra_pages(
     if not isinstance(patterns, list):
         return [], []
     root = workspace.resolve()
+    skip_dirs = [(workspace / "_site").resolve(), *(Path(d).resolve() for d in exclude)]
     files: list[str] = []
     pages: list[dict] = []
     for pattern in patterns:
@@ -115,6 +118,8 @@ def scan_extra_pages(
             try:
                 resolved = path.resolve()
                 if not resolved.is_relative_to(root) or not resolved.is_file():
+                    continue
+                if any(path.parent.resolve().is_relative_to(d) for d in skip_dirs):
                     continue
             except OSError:
                 continue
@@ -137,7 +142,10 @@ def scan_extra_pages(
 
 
 def resolve_extra_pages(
-    workspace: Path, configured: object, extra: Iterable[str] = ()
+    workspace: Path,
+    configured: object,
+    extra: Iterable[str] = (),
+    exclude: Iterable[Path] = (),
 ) -> tuple[list[dict], list[str]]:
     """``[dashboard] pages`` (*configured*) plus host globs (*extra*), resolved.
 
@@ -148,4 +156,4 @@ def resolve_extra_pages(
     if isinstance(configured, str):
         configured = [configured]
     patterns = [*configured, *extra] if isinstance(configured, list) else extra
-    return scan_extra_pages(workspace, patterns, warn=bool(extra))
+    return scan_extra_pages(workspace, patterns, warn=bool(extra), exclude=exclude)
