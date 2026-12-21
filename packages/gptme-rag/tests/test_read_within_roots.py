@@ -4,6 +4,8 @@ A path that passes ``_get_valid_files`` can be swapped for an escaping link
 before ``Document.from_file`` opens it. The read must refuse that link.
 """
 
+import errno
+import os
 from pathlib import Path
 
 import pytest
@@ -58,3 +60,21 @@ def test_collect_documents_skips_a_file_swapped_after_the_path_check(tmp_path, i
     docs = indexer.collect_documents(note, allowed_roots=[root])
 
     assert docs == []
+
+
+def test_collect_documents_skips_a_link_rejected_with_emlink(tmp_path, indexer, monkeypatch):
+    """BSD ``O_NOFOLLOW`` fails with ``EMLINK``; the file must still be skipped."""
+    root, outside = _tree(tmp_path)
+    note = root / "note.txt"
+    note.symlink_to(outside / "secret.txt")
+    indexer._get_valid_files = lambda *args, **kwargs: {note}  # type: ignore[method-assign]
+    real_open = os.open
+
+    def bsd_open(path, flags, *args, **kwargs):
+        if flags & os.O_NOFOLLOW and Path(path).is_symlink():
+            raise OSError(errno.EMLINK, "Too many links", str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", bsd_open)
+
+    assert indexer.collect_documents(note, allowed_roots=[root]) == []

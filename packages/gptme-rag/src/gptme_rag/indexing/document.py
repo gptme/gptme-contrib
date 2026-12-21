@@ -26,8 +26,9 @@ def _read_within_roots(path: Path, allowed_roots: Sequence[Path]) -> tuple[bytes
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as e:
-        if e.errno == errno.ELOOP:
-            raise PathEscapedRootsError(errno.ELOOP, "path became a symlink", str(path)) from e
+        # FreeBSD reports EMLINK, not ELOOP, for O_NOFOLLOW on a symlink.
+        if e.errno in (errno.ELOOP, errno.EMLINK):
+            raise PathEscapedRootsError(e.errno, "path became a symlink", str(path)) from e
         raise
     with os.fdopen(fd, "rb") as f:
         fd_link = Path(f"/proc/self/fd/{fd}")
