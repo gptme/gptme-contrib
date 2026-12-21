@@ -58,19 +58,24 @@ def test_mixed_naive_and_aware_records_are_grouped() -> None:
 
 
 @pytest.mark.parametrize(
-    "raw",
+    "raw,duration",
     [
-        "0001-01-01T00:00:00+05:00",
-        "9999-12-31T23:30:00-05:00",
-        "0001-01-01T00:00:00",
+        ("0001-01-01T00:00:00+05:00", 0),
+        ("9999-12-31T23:30:00-05:00", 0),
+        ("0001-01-01T00:00:00", 0),
+        ("9999-12-31T23:50:00Z", 600),
     ],
 )
 @pytest.mark.parametrize("field", ["start_time", "timestamp", "end_time"])
-def test_dedup_unrepresentable_utc_timestamp(tmp_path: Path, raw: str, field: str) -> None:
+def test_dedup_unrepresentable_utc_timestamp(
+    tmp_path: Path, raw: str, duration: float, field: str
+) -> None:
     """One invalid ledger interval must not abort dedup of the valid records."""
+    if field == "end_time" and duration:
+        pytest.skip("Duration is not used when an explicit end time parses successfully")
     store_dir = tmp_path / "store"
     store = SessionStore(sessions_dir=store_dir)
-    invalid = SessionRecord(session_id="invalid", harness="gptme", duration_seconds=0)
+    invalid = SessionRecord(session_id="invalid", harness="gptme", duration_seconds=duration)
     if field == "end_time":
         invalid.start_time = "2026-05-31T12:00:00Z"
     setattr(invalid, field, raw)

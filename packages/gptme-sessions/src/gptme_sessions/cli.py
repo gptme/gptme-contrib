@@ -755,7 +755,10 @@ def _record_interval(record: SessionRecord) -> tuple[datetime, datetime] | None:
     if record.end_time:
         end = _parse_record_datetime(record.end_time)
     if end is None:
-        end = start + timedelta(seconds=max(record.duration_seconds or 0, 0))
+        try:
+            end = start + timedelta(seconds=max(record.duration_seconds or 0, 0))
+        except OverflowError:
+            return None
     if end < start:
         end = start
     return start, end
