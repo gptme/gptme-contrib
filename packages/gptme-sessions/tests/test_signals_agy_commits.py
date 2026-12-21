@@ -238,3 +238,30 @@ def test_two_stated_commits_both_recorded(tmp_path: Path) -> None:
         "[main 1111111] fix: a\r\n[main 2222222] fix: b",
     )
     assert result["git_commits"] == ["fix: a (1111111)", "fix: b (2222222)"]
+
+
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        # -q: git printed nothing, so the only matching line is cat's.
+        ("cat notes/last-run.txt; git commit -qm 'fix: y'", "[main abc1234] fix: y"),
+        ("cat notes/last-run.txt; git commit --quiet -m 'fix: y'", "[main abc1234] fix: y"),
+        # A later step printed the same subject: which line is git's is unknown.
+        (
+            "git commit -m 'fix: y' && cat old.log",
+            "[main 2222222] fix: y\r\n[main abc1234] fix: y",
+        ),
+    ],
+    ids=["quiet-bundled", "quiet-long", "later-step-prints"],
+)
+def test_stale_line_with_stated_subject_is_not_credited(
+    tmp_path: Path, command: str, output: str
+) -> None:
+    assert _extract(tmp_path, command, output)["git_commits"] == []
+
+
+def test_quiet_letter_inside_the_message_is_not_a_quiet_flag(tmp_path: Path) -> None:
+    result = _extract(
+        tmp_path, "git commit -m 'fix: -q handling'", "[main abc1234] fix: -q handling"
+    )
+    assert result["git_commits"] == ["fix: -q handling (abc1234)"]

@@ -18,7 +18,7 @@ from .signals import (
     _record_deliverable_detail,
     _stated_commit_subjects,
 )
-from .shell_parse import _strip_heredoc_bodies, has_git_commit_command
+from .shell_parse import _mask_quoted, _strip_heredoc_bodies, has_git_commit_command
 
 
 _COMPOUND_SPLIT_RE = re.compile(r"&&|\|\||;|\n")
@@ -29,15 +29,34 @@ _QUIET_STEP_RE = re.compile(
 )
 
 
-def _only_quiet_steps_around_commit(command: str) -> bool:
-    """True when every step is a commit (in command position) or a git/cd step that prints no commit line."""
+def _steps(command: str) -> list[str]:
     # Heredoc bodies (a commit message fed to "git commit -F -" or written to a
     # file first) are data, not steps.
-    return all(
-        has_git_commit_command(step) or _QUIET_STEP_RE.match(step)
-        for step in _COMPOUND_SPLIT_RE.split(_strip_heredoc_bodies(command))
-        if step.strip()
+    return [s for s in _COMPOUND_SPLIT_RE.split(_strip_heredoc_bodies(command)) if s.strip()]
+
+
+def _only_quiet_steps_around_commit(command: str) -> bool:
+    """True when every step is a commit (in command position) or a git/cd step that prints no commit line."""
+    return all(has_git_commit_command(s) or _QUIET_STEP_RE.match(s) for s in _steps(command))
+
+
+# -q / --quiet, alone or bundled ("-qm"), outside quoted text.
+_QUIET_FLAG_RE = re.compile(r"(?<!\S)(?:--quiet|-[A-Za-z]*q[A-Za-z]*)(?!\S)")
+
+
+def _has_quiet_commit(command: str) -> bool:
+    """A quiet commit prints no "[branch sha]" line, so any such line is another step's."""
+    return any(
+        has_git_commit_command(s) and _QUIET_FLAG_RE.search(_mask_quoted(s))
+        for s in _steps(command)
     )
+
+
+def _prints_after_commit(command: str) -> bool:
+    """True when a step that may print follows the last commit step."""
+    steps = _steps(command)
+    last = max((i for i, s in enumerate(steps) if has_git_commit_command(s)), default=-1)
+    return any(not _QUIET_STEP_RE.match(s) for s in steps[last + 1 :])
 
 
 def _same_subject(observed: str, stated: str) -> bool:
@@ -46,16 +65,25 @@ def _same_subject(observed: str, stated: str) -> bool:
     return observed.split() == stated.split()
 
 
-def _stated_subject_lines(matches: list[re.Match[str]], stated: list[str]) -> list[re.Match[str]]:
-    """For each stated subject, the last output line carrying it.
+def _stated_subject_lines(
+    matches: list[re.Match[str]], stated: list[str], command: str
+) -> list[re.Match[str]]:
+    """For each stated subject, the output line this command's commit printed.
 
-    Git prints its own "[branch sha] subject" line after anything an earlier
-    step printed, so the last line with the subject is the one this commit made.
+    Nothing when the commit is quiet: git printed no line, so a match is stale.
+    When only earlier steps may print, git's line is the last with the subject.
+    When a later step may print too and several lines carry the subject, which
+    one is git's is unknown, so that subject is skipped rather than guessed.
     """
+    if _has_quiet_commit(command):
+        return []
+    ambiguous_order = _prints_after_commit(command)
     chosen: list[re.Match[str]] = []
     for subject in stated:
         found = [m for m in matches if _same_subject(m.group(2).strip(), subject)]
-        if found and found[-1] not in chosen:
+        if not found or (ambiguous_order and len(found) > 1):
+            continue
+        if found[-1] not in chosen:
             chosen.append(found[-1])
     return sorted(chosen, key=lambda m: m.start())
 
@@ -79,7 +107,7 @@ def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
         # lines. Prefer lines whose subject this command asked to commit.
         matches = list(_COMMIT_RE.finditer(output))
         stated = _stated_commit_subjects(command)
-        chosen = _stated_subject_lines(matches, stated)
+        chosen = _stated_subject_lines(matches, stated, command)
         if not chosen:
             # No subject to match: -F, --no-edit, an editor, or text the shell
             # rewrites (backslashes) before git prints it. Exit 0 only proves the
