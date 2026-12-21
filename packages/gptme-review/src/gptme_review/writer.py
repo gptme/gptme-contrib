@@ -1982,10 +1982,11 @@ def fetch_review_threads(
     """
     owner, _, name = repo.partition("/")
 
-    def _fetch_once() -> tuple[list[dict], int | None]:
+    def _fetch_once() -> tuple[list[dict], int | None, bool]:
         threads: list[dict] = []
         cursor: str | None = None
         declared_total: int | None = None
+        readable = False
         for _ in range(MAX_THREAD_PAGES):
             cmd = [
                 "api",
@@ -2007,7 +2008,10 @@ def fetch_review_threads(
             pr = (
                 ((data.get("data") or {}).get("repository") or {}).get("pullRequest")
             ) or {}
-            block = pr.get("reviewThreads") or {}
+            block = pr.get("reviewThreads")
+            if not isinstance(block, dict):
+                break
+            readable = True
             if declared_total is None:
                 raw_count = block.get("totalCount")
                 if isinstance(raw_count, int):
@@ -2057,12 +2061,25 @@ def fetch_review_threads(
                     if str(node["id"]) in seen_ids:
                         continue
                     threads.append(_thread_node_to_dict(node))
-        return threads, declared_total
+        return threads, declared_total, readable
 
     threads: list[dict] = []
     declared_total: int | None = None
+    readable = False
     for attempt in range(_max_retries):
-        threads, declared_total = _fetch_once()
+        threads, declared_total, readable = _fetch_once()
+        if not readable:
+            # The first page could not be read: that is "unknown", not "no
+            # threads". Retry, then fail closed below (gptme-contrib#3575).
+            if attempt < _max_retries - 1:
+                print(
+                    f"WARNING: fetch_review_threads({repo}#{number}): the review "
+                    f"thread list could not be read. Retrying in "
+                    f"{_retry_delay:.0f}s (attempt {attempt + 1}/{_max_retries}).",
+                    file=sys.stderr,
+                )
+                time.sleep(_retry_delay)
+            continue
         if declared_total is None or declared_total <= len(threads):
             break
         if attempt < _max_retries - 1:
@@ -2075,6 +2092,17 @@ def fetch_review_threads(
                 file=sys.stderr,
             )
             time.sleep(_retry_delay)
+
+    # An unreadable list is not an empty one: returning [] here would make
+    # reconciliation re-post findings that already have live threads, lose
+    # dismissal memory for the run, and leave superseded threads open. Same
+    # contract as `_find_all_marker_comments`.
+    if not readable:
+        raise ReviewError(
+            f"cannot read review threads for {repo}#{number} after "
+            f"{_max_retries} attempt(s); refusing to treat an unreadable thread "
+            "list as empty"
+        )
 
     # Warn if the retries still didn't recover all threads — both first: and
     # last: queries can miss a freshly-published thread during GitHub's
