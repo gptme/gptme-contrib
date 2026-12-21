@@ -94,6 +94,7 @@ from gptme_review.core import (
 )
 from gptme_review.demotions import demoted_thread_identities
 from gptme_review.disposition_race import dispositions_only_change
+from gptme_review.disposition_stamps import collect_dispositions, disposition_after
 from gptme_review.file_level_threads import post_file_level_comments
 from gptme_review.finding_anchors import (
     published_finding_comment_ids as _anchor_finding_comments,
@@ -1365,13 +1366,10 @@ def all_dispositions(comments: Sequence[Mapping[str, object]]) -> dict[str, dict
     a re-render can show a reader *why* a finding is settled, not just that it
     is. Read off the PR itself, same as `disposed_fingerprints`: a crashed run
     or a different session sees the same state. Later replies win on a
-    duplicate fingerprint (should not happen — `dispose()` is idempotent — but
-    last-write-wins is the least surprising tiebreak if it ever does).
+    duplicate fingerprint; ``by_root`` also retains the latest stamp for each
+    thread so a historical collision cannot overwrite the own thread's proof.
     """
-    out: dict[str, dict] = {}
-    for _, stamp in iter_disposition_stamps(comments):
-        out[str(stamp["fp"])] = stamp
-    return out
+    return collect_dispositions(iter_disposition_stamps(comments))
 
 
 #: Phrases that mark a reply as *rejecting* a finding rather than accepting it.
@@ -2398,6 +2396,8 @@ def build_disposition_rows(
     auto_resolved: Collection[str] = (),
     expected_author: str | None = None,
     non_blocking_findings: Sequence[Mapping[str, object]] = (),
+    finding_comment_ids: Mapping[str, object] | None = None,
+    completed_at: object = None,
 ) -> list[dict]:
     """One row per our own finding thread, current head or not.
 
@@ -2418,7 +2418,16 @@ def build_disposition_rows(
     flagged lines changed after the finding was posted. A retired thread on
     unchanged lines keeps blocking until a reply disposes it
     (ErikBjare/bob#1810, gptme/gptme-cloud#1430).
+    ``finding_comment_ids`` is the same marker's fp -> root inline comment id
+    map. A resolved, outdated thread with that root is the finding's own
+    thread (the author pushed a fix and it was disposed), so it still anchors
+    the finding (gptme/gptme-contrib#3485).
     """
+    own_roots = {
+        str(fp): root
+        for fp, root in (finding_comment_ids or {}).items()
+        if type(root) is int
+    }
     current_fps = (
         {
             str(f.get("fp"))
@@ -2456,11 +2465,18 @@ def build_disposition_rows(
         # An unresolved thread with no replies cannot carry a disposition stamp
         # of its own; do not let an older disposed thread that shares `fp`
         # silently clear it.
-        disp = (
-            dispositions.get(fp)
-            if (t.get("isResolved") or t.get("replyCount"))
-            else None
-        )
+        thread_disp = dispositions.get(fp)
+        if (
+            thread_disp
+            and fp in own_roots
+            and own_roots[fp] == t.get("root_comment_id")
+        ):
+            by_root = thread_disp.get("by_root")
+            if isinstance(by_root, dict):
+                # No fallback: a stamp that is not on this root belongs to a
+                # colliding thread and must not dispose this one.
+                thread_disp = by_root.get(str(t.get("root_comment_id")))
+        disp = thread_disp if (t.get("isResolved") or t.get("replyCount")) else None
         outdated = t.get("isOutdated") is True
         superseded = bool(
             current_fps is not None
@@ -2470,6 +2486,8 @@ def build_disposition_rows(
         )
         row = {
             "fp": fp,
+            "own_thread": own_roots.get(fp) is not None
+            and t.get("root_comment_id") == own_roots[fp],
             "file": entry.get("file") or "",
             "line": entry.get("line"),
             "severity": severity,
@@ -2509,8 +2527,21 @@ def build_disposition_rows(
             # outdated thread. Exception: a fingerprint in `auto_resolved` is a
             # reopened hold `retain_reopened_holds` kept under its own thread,
             # so that thread (and its disposition) is the finding's anchor.
+            # The marker's own thread (`finding_comment_ids`) also anchors it
+            # once a pushed fix made it outdated and a disposition reply on
+            # that thread resolved it (gptme/gptme-contrib#3485). A colliding
+            # thread has another root. Bind the stamp to that root as well:
+            # an ordinary reply must not borrow a colliding thread's stamp.
             covered = fp in auto_resolved or any(
-                not (r.get("isResolved") and r.get("isOutdated")) for r in prior_rows
+                (
+                    r.get("own_thread")
+                    and r.get("replied")
+                    and r.get("disposition")
+                    and r["disposition"].get("root_comment_id") == own_roots[fp]
+                    and disposition_after(r["disposition"], completed_at)
+                )
+                or not (r.get("isResolved") and r.get("isOutdated"))
+                for r in prior_rows
             )
             if covered:
                 continue

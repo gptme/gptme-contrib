@@ -169,6 +169,23 @@ just because the current finding list is empty. A fresh ordinary finding or
 reopened retired thread overrides that demotion. Hosts must not supply a
 historical marker's demotions as evidence for another review.
 
+It also accepts that marker's `finding_comment_ids` (fp to root inline comment
+id). Threads need a `root_comment_id` for it to apply. A resolved, outdated
+thread whose root matches, and that has a disposition reply on that same root,
+is the finding's own disposed thread after a pushed fix, so the finding stays
+anchored to it. `all_dispositions` preserves the REST reply's `in_reply_to_id`
+as `root_comment_id`, with a `by_root` map retaining each thread's latest stamp
+when fingerprints collide; hosts supplying dispositions must retain that provenance.
+Hosts must also pass this marker's `completed_at`. The own-thread exception
+requires the REST disposition reply's `created_at` to be strictly later than
+that completion time. Missing, invalid, or timezone-less timestamps do not
+qualify. This prevents a failed repost followed by fallback to an old root
+from clearing a re-raised finding with its old stamp. `all_dispositions`
+overwrites any payload timestamp with the REST reply's timestamp.
+A thread from an older pass that only shares the fingerprint, or an ordinary
+reply without its own stamp, still does not cover a current finding
+(gptme/gptme-contrib#3485).
+
 Hosts may optionally implement
 `review_carries_to_head(repo, base_ref, marker_sha, head_sha) -> bool`. Selection
 uses this predicate only for finished review markers and a nonempty PR
