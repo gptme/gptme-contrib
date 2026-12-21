@@ -425,7 +425,7 @@ class TestLoadTaskDocuments:
 
 
 def _load_one(tmp_path, text):
-    (tmp_path / "t.md").write_text(text)
+    (tmp_path / "t.md").write_text(text, encoding="utf-8")
     [doc] = load_task_documents(tmp_path)
     return doc.metadata
 
@@ -463,6 +463,7 @@ def test_utf8_bom_does_not_hide_task_frontmatter(tmp_path):
     assert states == {"bom.md": "done", "plain.md": "done"}
 
 
-def test_utf8_bom_does_not_hide_leading_heading_title(tmp_path):
-    md = _load_one(tmp_path, "\ufeff# My task\n")
-    assert md["title"] == "My task"
+@pytest.mark.parametrize("title", ["My task", "Min uppgift: räksmörgås"])
+def test_utf8_bom_does_not_hide_leading_heading_title(tmp_path, title):
+    md = _load_one(tmp_path, f"\ufeff# {title}\n")
+    assert md["title"] == title
