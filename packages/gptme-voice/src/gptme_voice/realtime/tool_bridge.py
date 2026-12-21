@@ -19,6 +19,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from collections import deque
@@ -248,6 +249,39 @@ class _SubagentProcess:
         stdout, stderr = await asyncio.gather(self.stdout.read(), self.stderr.read())
         await self.wait()
         return stdout, stderr
+
+
+def _subagent_env() -> dict[str, str]:
+    """Return the subagent environment without the voice server's own venv.
+
+    The server runs from its deployment venv, so ``VIRTUAL_ENV`` and the
+    venv's ``bin`` on ``PATH`` describe the server, not the workspace. gptme's
+    Python tool adds an active ``VIRTUAL_ENV`` to its own import path, and the
+    mix of the two environments broke the subagent's web search (httpx2 from
+    gptme, an older httpcore2 from the server venv). A ``VIRTUAL_ENV`` that is
+    not the server's own interpreter prefix was set deliberately and is kept.
+    """
+    env = dict(os.environ)
+    virtual_env = env.get("VIRTUAL_ENV")
+    if not virtual_env:
+        return env
+    try:
+        is_server_venv = os.path.samefile(virtual_env, sys.prefix)
+    except OSError:
+        is_server_venv = False
+    if not is_server_venv:
+        return env
+    del env["VIRTUAL_ENV"]
+    env.pop("VIRTUAL_ENV_PROMPT", None)
+    venv_bin = os.path.join(virtual_env, "bin")
+    path = env.get("PATH")
+    if path is not None:
+        env["PATH"] = os.pathsep.join(
+            entry
+            for entry in path.split(os.pathsep)
+            if os.path.normpath(entry) != os.path.normpath(venv_bin)
+        )
+    return env
 
 
 async def _spawn_subagent(*cmd: str, **kwargs) -> _SubagentProcess:
@@ -1047,6 +1081,7 @@ class GptmeToolBridge:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workspace,
+                    env=_subagent_env(),
                     start_new_session=True,
                 )
             )
