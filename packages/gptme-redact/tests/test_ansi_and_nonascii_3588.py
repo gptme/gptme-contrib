@@ -18,6 +18,8 @@ TOKEN = "abcdefghijklmnopqrstuvwxyz0123456789"
         f"\\u001b[1mDB_PASSWORD={VALUE}\\u001b[0m",  # JSON transcript
         f"\\033[32mDB_PASSWORD={VALUE}",
         f"\x1b(B\x1b[mDB_PASSWORD={VALUE}",  # tput sgr0
+        f"\\u001b(B\\u001b[mPASSWORD={VALUE}",  # tput sgr0 in JSON
+        f"\\u001b(B\\u001b[mBearer {TOKEN}",
         f"请设置DB_PASSWORD={VALUE}",
         f"clé_API_KEY={VALUE}",
         f"ключ_TOKEN={VALUE}",

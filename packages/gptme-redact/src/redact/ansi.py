@@ -11,13 +11,16 @@ import re
 from bisect import bisect_right
 from collections.abc import Callable
 
+# ESC, raw or as serialised in JSON and source (``\u001b``, ``\x1b``, ``\033``,
+# ``\e``): agent transcripts carry both forms. Only one backslash is matched, so
+# a long backslash run is not rescanned.
+_ESC = r"(?:\x1b|\\(?:u001[bB]|x1[bB]|033|e))"
 _ANSI_RE = re.compile(
-    # CSI, raw or as serialised in JSON and source (``\u001b[``, ``\x1b[``,
-    # ``\033[``, ``\e[``): agent transcripts carry both forms. Only one
-    # backslash is matched, so a long backslash run is not rescanned.
-    r"(?:\x1b|\\(?:u001[bB]|x1[bB]|033|e))\[[0-?]*+[ -/]*+[@-~]"
+    _ESC + r"(?:"
+    r"\[[0-?]*+[ -/]*+[@-~]"  # CSI
+    r"|[()][A-Za-z0-9]|[=>78]"  # charset and keypad/cursor modes (``tput sgr0``)
+    r")"
     r"|\x1b\][^\x07\x1b]*+(?:\x07|\x1b\\)"  # OSC (titles, hyperlinks)
-    r"|\x1b(?:[()][A-Za-z0-9]|[=>78])"  # charset and keypad/cursor modes
 )
 
 
