@@ -2901,7 +2901,18 @@ class VoiceServer:
                 and identity.is_operator
                 and load_pending_planned_calls(self.workspace, from_number)
             )
-        if from_number and not callback_candidate and not planned_candidate:
+        # An allowlisted prewarm advertises privileged tools and consumes the
+        # resume record. Do not prepare it if the stream cannot receive a grant:
+        # its cold bootstrap must still be able to consume that record.
+        can_claim_prewarm = not self._twilio_body_caller_allowed(from_number) or (
+            signature_validated and bool(incoming_call_sid)
+        )
+        if (
+            from_number
+            and can_claim_prewarm
+            and not callback_candidate
+            and not planned_candidate
+        ):
             self._register_prewarm_task(from_number)
 
         # Forward caller number to WebSocket handler via TwiML custom parameters.

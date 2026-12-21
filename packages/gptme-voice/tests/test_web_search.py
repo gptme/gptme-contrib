@@ -16,6 +16,16 @@ from gptme_voice.realtime.web_search import (
 QUERY = "comma.ai openpilot 1.0 release"
 
 
+@pytest.fixture(autouse=True)
+def hermetic_config(monkeypatch):
+    import os
+    from unittest.mock import Mock
+
+    config = Mock()
+    config.get_env.side_effect = os.environ.get
+    monkeypatch.setattr("gptme.config.get_config", lambda: config)
+
+
 @pytest.mark.asyncio
 async def test_first_backend_answer_is_returned_with_its_name() -> None:
     calls: list[tuple[str, str]] = []

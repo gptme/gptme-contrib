@@ -24,6 +24,11 @@ def test_web_search_without_rag_on_trusted_call_handlers(
     monkeypatch.setenv("GPTME_VOICE_RAG", "0")
     monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
     monkeypatch.setenv("GPTME_VOICE_WEB_SEARCH", "1" if enabled else "0")
+    from unittest.mock import Mock
+
+    config = Mock()
+    config.get_env.return_value = "1" if enabled else "0"
+    monkeypatch.setattr("gptme.config.get_config", lambda: config)
     _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
     configs = []
     permissions = []
@@ -90,5 +95,28 @@ def test_web_search_without_rag_on_trusted_call_handlers(
         assert permissions == [True]
         if transport == "twilio-prewarm":
             assert len(configs) == 1, "Expected the real prewarmed session to be reused"
+
+    asyncio.run(exercise())
+
+
+def test_unsigned_allowlisted_incoming_does_not_consume_resume_in_prewarm(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Without a grant the stream must use cold bootstrap, leaving resume intact."""
+    _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
+
+    class Request:
+        headers = {"host": "voice.example"}
+
+        async def form(self):
+            return {"From": "+15551212", "CallSid": "CA123"}
+
+    async def exercise():
+        server = VoiceServer(workspace=str(tmp_path))
+        registered = []
+        monkeypatch.setattr(server, "_register_prewarm_task", registered.append)
+        response = await server.handle_incoming_call(Request())
+        assert response.status_code == 200
+        assert not registered
 
     asyncio.run(exercise())
