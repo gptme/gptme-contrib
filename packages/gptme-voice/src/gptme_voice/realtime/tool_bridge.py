@@ -46,7 +46,7 @@ from .subagent_progress import (
     seed_completions_from_timings,
 )
 from .tool_call_records import close_call_record, track_call_record
-from .web_search import run_web_search
+from .web_search import run_web_search, web_search_enabled
 
 if TYPE_CHECKING:
     from ..body import BodyAdapter
@@ -427,6 +427,7 @@ class GptmeToolBridge:
         body_adapter: "BodyAdapter | None" = None,
         vision_bridge: "VisionSessionBridge | None" = None,
         rag: "VoiceRag | None" = None,
+        web_search_allowed: bool = False,
         on_cancel: Callable[[], Awaitable[None]] | None = None,
         on_activity: Callable[[], Awaitable[None]] | None = None,
         lookup_runner: Callable[..., Awaitable[ToolResult]] | None = None,
@@ -481,6 +482,7 @@ class GptmeToolBridge:
         self.body_adapter = body_adapter
         self.vision_bridge = vision_bridge
         self.rag = rag
+        self.web_search_allowed = web_search_allowed
         # Sources workspace_search returned in this call: the only files
         # workspace_read may open (search first, then read).
         self._searched_sources: dict[str, bool] = {}
@@ -1774,6 +1776,8 @@ class GptmeToolBridge:
             return result
 
         if name == "web_search":
+            if not self.web_search_allowed or not web_search_enabled():
+                return {"error": "web_search is not enabled for this caller."}
             query = arguments.get("query")
             if not isinstance(query, str) or not query.strip():
                 return {"error": "No query provided"}

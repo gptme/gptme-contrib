@@ -1,5 +1,6 @@
 """Direct web_search tool: bounded, honest about backend and failure."""
 
+import asyncio
 import time
 from pathlib import Path
 
@@ -73,6 +74,8 @@ async def test_a_hung_backend_times_out_and_the_next_one_answers() -> None:
     result = await run_web_search(QUERY, search=search, backend_timeout=0.05)
     assert time.monotonic() - started < 0.4
     assert result["backend"] == "duckduckgo"
+    # The timed-out synchronous worker still owns its slot until it exits.
+    await asyncio.sleep(0.5)
 
 
 @pytest.mark.asyncio
@@ -86,6 +89,7 @@ async def test_total_budget_stops_further_backends() -> None:
     )
     assert result["status"] == "failed"
     assert [a["status"] for a in result["attempts"]] == ["timeout"]
+    await asyncio.sleep(0.3)
 
 
 @pytest.mark.asyncio
@@ -125,7 +129,7 @@ async def test_bridge_dispatches_and_archives_without_the_query(
         return {"status": "ok", "backend": "perplexity", "results": "secret answer"}
 
     monkeypatch.setattr("gptme_voice.realtime.tool_bridge.run_web_search", fake)
-    bridge = GptmeToolBridge(workspace="/fake")
+    bridge = GptmeToolBridge(workspace="/fake", web_search_allowed=True)
     result = await bridge.handle_function_call("web_search", {"query": QUERY})
     assert result["results"] == "secret answer"
     assert seen == [QUERY]
@@ -138,7 +142,7 @@ async def test_bridge_dispatches_and_archives_without_the_query(
 
 @pytest.mark.asyncio
 async def test_bridge_rejects_a_blank_query() -> None:
-    bridge = GptmeToolBridge(workspace="/fake")
+    bridge = GptmeToolBridge(workspace="/fake", web_search_allowed=True)
     assert await bridge.handle_function_call("web_search", {"query": "  "}) == {
         "error": "No query provided"
     }
@@ -153,7 +157,9 @@ def test_session_config_advertises_web_search_for_trusted_callers(
     from gptme_voice.realtime.server import VoiceServer
 
     server = VoiceServer(workspace=str(tmp_path))
-    cfg = server._build_session_config("You are Bob.", include_body_tools=False)
+    cfg = server._build_session_config(
+        "You are Bob.", include_body_tools=False, include_web_search=True
+    )
     assert TOOL_NAME in [tool["name"] for tool in cfg.extra_tools]
     assert "WEB SEARCH" in cfg.instructions
 
@@ -163,5 +169,68 @@ def test_session_config_advertises_web_search_for_trusted_callers(
     assert all(tool["name"] != TOOL_NAME for tool in untrusted.extra_tools)
 
     monkeypatch.setenv("GPTME_VOICE_WEB_SEARCH", "0")
-    off = server._build_session_config("You are Bob.", include_body_tools=False)
+    off = server._build_session_config(
+        "You are Bob.", include_body_tools=False, include_web_search=True
+    )
     assert all(tool["name"] != TOOL_NAME for tool in off.extra_tools)
+
+
+@pytest.mark.asyncio
+async def test_bridge_requires_explicit_web_search_permission(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    search = AsyncMock(return_value={"status": "ok"})
+    monkeypatch.setattr("gptme_voice.realtime.tool_bridge.run_web_search", search)
+    bridge = GptmeToolBridge(workspace="/fake")
+    result = await bridge.handle_function_call("web_search", {"query": QUERY})
+    assert "not enabled" in result["error"]
+    search.assert_not_awaited()
+
+
+def test_operator_switch_reads_gptme_config(monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    config = Mock()
+    config.get_env.return_value = "0"
+    monkeypatch.setattr("gptme.config.get_config", lambda: config)
+    monkeypatch.delenv("GPTME_VOICE_WEB_SEARCH", raising=False)
+    assert not web_search_enabled()
+    config.get_env.assert_called_with("GPTME_VOICE_WEB_SEARCH")
+
+
+@pytest.mark.asyncio
+async def test_timed_out_searches_have_bounded_workers(monkeypatch) -> None:
+    import asyncio
+    import threading
+
+    release = threading.Event()
+    started: list[str] = []
+
+    def hung(query: str, backend: str) -> str:
+        started.append(backend)
+        release.wait(2)
+        return "late"
+
+    try:
+        for _ in range(3):
+            await run_web_search(QUERY, search=hung, backend_timeout=0.01)
+        assert len(started) == 2
+        assert (
+            await asyncio.wait_for(asyncio.to_thread(lambda: "teardown"), 0.5)
+            == "teardown"
+        )
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_bridge_honors_switch_after_session_creation(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    search = AsyncMock()
+    monkeypatch.setattr("gptme_voice.realtime.tool_bridge.run_web_search", search)
+    bridge = GptmeToolBridge(workspace="/fake", web_search_allowed=True)
+    monkeypatch.setenv("GPTME_VOICE_WEB_SEARCH", "0")
+    result = await bridge.handle_function_call("web_search", {"query": QUERY})
+    assert "not enabled" in result["error"]
+    search.assert_not_awaited()

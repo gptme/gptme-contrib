@@ -416,10 +416,14 @@ async def _handle_browser_call(
                 server.workspace,
             )
             rag_for_ws = None
+        web_search_allowed = gateway is None and _srv._is_loopback_host(
+            _srv._websocket_peer_host(websocket)
+        )
         session_cfg = server._build_session_config(
             instructions=instructions,
             include_body_tools=body_adapter is not None,
             include_rag_tools=rag_for_ws is not None,
+            include_web_search=web_search_allowed,
             context_sources=["bound_conversation"] if live_sink else [],
         )
         if operator:
@@ -479,6 +483,7 @@ async def _handle_browser_call(
             transcript_provider=lambda: transcript,
             body_adapter=body_adapter,
             rag=rag_for_ws,
+            web_search_allowed=web_search_allowed,
             lookup_runner=lookup_runner,
             call_group_id=(
                 f"ephemeral-{uuid.uuid4().hex}"

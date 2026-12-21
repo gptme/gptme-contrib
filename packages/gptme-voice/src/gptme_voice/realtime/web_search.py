@@ -15,8 +15,9 @@ The subagent stays the path for larger work.
 
 import asyncio
 import logging
-import os
+import threading
 import time
+from concurrent.futures import Future
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
@@ -33,11 +34,42 @@ _TOTAL_TIMEOUT_SECONDS = 20.0
 _MAX_ANSWER_CHARS = 2500
 _MAX_QUERY_CHARS = 300
 _DISABLE_ENV = "GPTME_VOICE_WEB_SEARCH"
+# A timed-out synchronous backend cannot be cancelled. Keep at most two
+# searches alive process-wide, with no pending queue and no shared-executor use.
+_SEARCH_SLOTS = threading.BoundedSemaphore(2)
+
+
+async def _bounded_search(
+    search: Callable[[str, str], str], query: str, backend: str
+) -> str:
+    if not _SEARCH_SLOTS.acquire(blocking=False):
+        raise RuntimeError("Web search workers are still busy; try again later")
+    result: Future[str] = Future()
+
+    def run() -> None:
+        try:
+            if result.set_running_or_notify_cancel():
+                try:
+                    result.set_result(search(query, backend))
+                except BaseException as exc:
+                    result.set_exception(exc)
+        finally:
+            _SEARCH_SLOTS.release()
+
+    try:
+        # Daemon workers cannot hold call teardown or process shutdown hostage.
+        threading.Thread(target=run, daemon=True, name="voice-web-search").start()
+    except BaseException:
+        _SEARCH_SLOTS.release()
+        raise
+    return await asyncio.wrap_future(result)
 
 
 def web_search_enabled() -> bool:
     """Operator switch: ``GPTME_VOICE_WEB_SEARCH=0`` removes the tool."""
-    return os.environ.get(_DISABLE_ENV, "1").strip().lower() not in {
+    from gptme.config import get_config
+
+    return (get_config().get_env(_DISABLE_ENV) or "1").strip().lower() not in {
         "0",
         "false",
         "no",
@@ -125,7 +157,7 @@ async def run_web_search(
         attempt_started = time.monotonic()
         try:
             text = await asyncio.wait_for(
-                asyncio.to_thread(search, query, backend),
+                _bounded_search(search, query, backend),
                 timeout=min(backend_timeout, remaining),
             )
         except asyncio.TimeoutError:
