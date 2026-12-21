@@ -480,13 +480,17 @@ _PATTERNS: list[Pattern] = [
         "aws_secret_key",
         value_only=True,
     ),
+    # Slack tokens: bot/user/app-config/legacy (xox[baprs]-), refresh tokens
+    # (xoxe-) and rotating user tokens (xoxe.xoxp-...). Rotated tokens run well
+    # past 100 body chars, so the body is unbounded: an {..,80} cap redacted an
+    # 80-char window and left the rest of the token in the output.
     Pattern(
-        re.compile(r"xox[baprs]-[A-Za-z0-9-]{24,80}"),
+        re.compile(r"(?:xoxe\.)?xox[abeprs]-[A-Za-z0-9-]{24,}"),
         Severity.CRITICAL,
         "slack_token",
     ),
     # Slack app-level tokens (Socket Mode) carry the "xapp-" prefix, which the
-    # xox[baprs]- pattern above deliberately does NOT match. They grant
+    # xox[abeprs]- pattern above deliberately does NOT match. They grant
     # connections:write across a workspace, so a leak is a real takeover vector.
     Pattern(
         re.compile(r"xapp-\d-[A-Za-z0-9_-]{20,}"),

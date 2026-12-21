@@ -84,7 +84,7 @@ _CREDENTIAL_SHAPE = re.compile(
     r"|gh[pousr]_[A-Za-z0-9]{20,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
     r"|AKIA[0-9A-Z]{16}"
-    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|xox[abeprs]-[A-Za-z0-9-]{10,}"
     r")"
 )
 # Report fields may embed assignments in prose or paths rather than at a line
