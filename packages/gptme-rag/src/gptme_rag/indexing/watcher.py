@@ -57,7 +57,7 @@ class IndexEventHandler(FileSystemEventHandler):
             # Indexed before it became ignored: drop the now-stale chunks
             # instead of leaving outdated content searchable.
             # Keep the link's target intact, but remove its former regular source.
-            if os.path.islink(src):
+            if os.path.islink(src) or self._under_linked_directory(Path(src)):
                 with self._lock:
                     self._drop_replaced_source(Path(src))
             else:
@@ -159,13 +159,16 @@ class IndexEventHandler(FileSystemEventHandler):
         # file: a nested clone or worktree inside an ignored directory (e.g.
         # ``external/lib``) must not hide the outer repo's ``external/`` rule.
         # Resolve only the parent so an ignored symlink keeps its own name.
-        git_dir, git_path = check_dir, abs_path
         real_path = Path(os.path.realpath(check_dir)) / abs_path.name
-        for root in self._roots or []:
-            if real_path.is_relative_to(root):
-                git_dir, git_path = root, real_path
-                break
+        roots = [r for r in self._roots or [] if real_path.is_relative_to(r)]
+        if not roots:
+            return self._ignored_from(check_dir, abs_path, abs_path, check_dir)
+        # Watched roots can overlap, and each one is scanned on its own: a file
+        # that any enclosing root selects belongs in the index.
+        return all(self._ignored_from(root, real_path, abs_path, check_dir) for root in roots)
 
+    def _ignored_from(self, git_dir: Path, git_path: Path, abs_path: Path, check_dir: Path) -> bool:
+        """Whether ``git_dir``'s repository (or, outside git, the files) ignore the path."""
         try:
             result = subprocess.run(
                 ["git", "-C", str(git_dir), "check-ignore", "-q", "--", str(git_path)],
@@ -199,7 +202,7 @@ class IndexEventHandler(FileSystemEventHandler):
         resolved_path = path.resolve()
 
         with self._lock:
-            if self._leaves_roots(path):
+            if self._leaves_roots(path) or self._links_to_unselected(path):
                 self._drop_replaced_source(path)
                 return
             if self._should_skip_file(path, set()):
@@ -268,7 +271,11 @@ class IndexEventHandler(FileSystemEventHandler):
             # Timers use canonical source keys, but ignore rules apply to the
             # event name too: an alias can become ignored independently of its target.
             if event_path is not None and event_path != path:
-                if self._leaves_roots(event_path) or self._is_gitignored(event_path):
+                if (
+                    self._leaves_roots(event_path)
+                    or self._links_to_unselected(event_path)
+                    or self._is_gitignored(event_path)
+                ):
                     self._drop_replaced_source(event_path)
                     # The alias shared (and replaced) the target's timer. Keep the
                     # target's own pending update if it is selected on its own;
@@ -292,7 +299,7 @@ class IndexEventHandler(FileSystemEventHandler):
         # The queued key was canonical when queued; if it has since become a link,
         # reading follows it, so the target's ignore state counts too.
         resolved = Path(os.path.realpath(path))
-        if resolved != path and self._is_gitignored(resolved):
+        if self._links_to_unselected(path) or (resolved != path and self._is_gitignored(resolved)):
             self._drop_replaced_source(path)
             return
 
@@ -368,8 +375,11 @@ class IndexEventHandler(FileSystemEventHandler):
                 except Exception as e:
                     logger.warning(f"Error removing old path {src_path} from index: {e}")
 
-            # A move onto an out-of-tree link replaces whatever was indexed there.
-            if self._should_process(dest_str) and self._leaves_roots(Path(dest_str)):
+            # A move onto a link we do not follow replaces whatever was indexed there.
+            dest_skipped_link = self._should_process(dest_str) and (
+                self._leaves_roots(Path(dest_str)) or self._links_to_unselected(Path(dest_str))
+            )
+            if dest_skipped_link:
                 self._drop_replaced_source(Path(dest_str))
 
             # Index the file at its new location if it matches our patterns
@@ -385,7 +395,7 @@ class IndexEventHandler(FileSystemEventHandler):
                 # chunks rather than leave the old content searchable.
                 # A link's chunks live under its target, which is neither
                 # ignored nor changed: deleting dest_path would drop those.
-                if os.path.islink(dest_str):
+                if os.path.islink(dest_str) or self._under_linked_directory(Path(dest_str)):
                     # Only chunks stored under the link's own path (from when it
                     # was a regular file) are ours to drop.
                     self._drop_replaced_source(Path(dest_str))
@@ -399,7 +409,7 @@ class IndexEventHandler(FileSystemEventHandler):
                         self.indexer.cache.clear()
                     except Exception as e:
                         logger.warning(f"Error removing ignored destination {dest_path}: {e}")
-            elif dest_eligible and not self._leaves_roots(Path(dest_str)):
+            elif dest_eligible and not dest_skipped_link:
                 logger.info(f"Indexing moved file at new location: {dest_path}")
 
                 # A pending or already-fired timer belongs to the old dest.
@@ -507,7 +517,7 @@ class IndexEventHandler(FileSystemEventHandler):
             logger.debug(f"Skipping non-file: {path}")
             return True
 
-        if self._leaves_roots(path):
+        if self._leaves_roots(path) or self._links_to_unselected(path):
             return True
 
         # Skip persist-dir internals (lock file, chroma sqlite, segment dirs)
@@ -548,6 +558,42 @@ class IndexEventHandler(FileSystemEventHandler):
         logger.warning(f"Skipping symlink that leaves the watched tree: {path} -> {resolved}")
         return True
 
+    def _links_to_unselected(self, path: Path) -> bool:
+        """Whether ``path`` links to a file that is not indexed under its own name.
+
+        The link may be the file itself or a directory above it.
+
+        Chunks are stored under the target, so following such a link would leave
+        nothing to say which alias selected it once that alias is ignored.
+        """
+        resolved = os.path.realpath(path)
+        if resolved == os.path.abspath(path):
+            return False
+        return not self._should_process(resolved)
+
+    def _under_linked_directory(self, path: Path) -> bool:
+        """Whether a symlinked directory sits between a watched root and ``path``'s leaf.
+
+        Resolving such a path names the link target's file, not the alias leaf.
+        Without ``roots`` there is no boundary to walk up to, so the check is off
+        (like the other root checks) instead of reacting to links such as
+        ``/var`` or ``/tmp`` above the watched tree.
+        """
+        if self._roots is None:
+            return False
+        parent = Path(os.path.abspath(path.parent))
+        while True:
+            # A link inside the tree is a link even when it points back at a root.
+            if parent.is_symlink() and any(
+                Path(os.path.realpath(parent.parent)).is_relative_to(root) for root in self._roots
+            ):
+                return True
+            if Path(os.path.realpath(parent)) in self._roots:
+                return False
+            if parent.parent == parent:
+                return False
+            parent = parent.parent
+
     def _drop_replaced_source(self, path: Path) -> None:
         """Drop chunks and pending updates for a file that has become a skipped link.
 
@@ -555,6 +601,8 @@ class IndexEventHandler(FileSystemEventHandler):
         itself before it turned into a link. Only the leaf is looked up: a link
         higher up would name another corpus's sources, which are not ours to drop.
         """
+        if self._under_linked_directory(path):
+            return
         parent = Path(os.path.realpath(path.parent))
         if self._roots is not None and not any(parent.is_relative_to(r) for r in self._roots):
             return

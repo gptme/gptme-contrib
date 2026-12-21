@@ -37,14 +37,14 @@ from typing import TypeVar, cast
 
 if __package__:
     from . import cache_metadata
-    from .gitprobe import _git_source_files, _is_git_ignored, _is_git_worktree
+    from .gitprobe import _git_source_files, _git_worktree_prefix, _is_git_ignored
     from .source_encoding import utf8_source
 else:
     import cache_metadata  # type: ignore[no-redef,import-not-found]
     from gitprobe import (  # type: ignore[no-redef,import-not-found]
         _git_source_files,
+        _git_worktree_prefix,
         _is_git_ignored,
-        _is_git_worktree,
     )
     from source_encoding import utf8_source  # type: ignore[no-redef,import-not-found]
 
@@ -351,7 +351,8 @@ def _iter_source_files(directory: Path) -> list[Path]:
     # ``git add -f`` instead of reflecting what the user pointed at. An errored
     # probe (``_is_git_ignored`` returns ``None``) also falls back to rglob
     # rather than trusting ``git ls-files``.
-    if _is_git_worktree(directory) and _is_git_ignored(directory) is False:
+    prefix = _git_worktree_prefix(directory)
+    if prefix is not None and _is_git_ignored(directory, prefix) is False:
         listed = _git_source_files(directory, _SOURCE_EXTENSIONS)
         if listed is not None:
             # The index can still list files deleted from the worktree. An
