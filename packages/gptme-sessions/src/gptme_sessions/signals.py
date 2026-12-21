@@ -3976,9 +3976,10 @@ def extract_from_path(jsonl_path: Path) -> dict:
         usage = extract_usage_grok(msgs)
     elif fmt == "agy":
         from .agy import combine_agy_usage
+        from .agy_signals import add_agy_commits_and_prs
 
         signals = extract_signals_agy(msgs)
-        signals["deliverable_details"] = _ordered_deliverable_details(signals["deliverables"], {})
+        add_agy_commits_and_prs(signals, msgs)
         parent_usage = extract_usage_agy(parent_msgs)
         usage = combine_agy_usage(parent_usage, [extract_usage_agy(part) for part in subagent_msgs])
     else:
