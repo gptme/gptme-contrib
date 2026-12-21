@@ -1,5 +1,7 @@
 """Space-separated command-line secrets (gptme/gptme-contrib#3561)."""
 
+import time
+
 import pytest
 from redact import Severity, redact
 
@@ -43,6 +45,26 @@ V = "Zq8xK2mP9vLw4RtY7nBc"
             "app --db-password '[REDACTED:cli_flag_secret]' --verbose",
         ),
         (
+            'curl "https://api.example.com/x?a=1&b=2" -u admin:SuperSecretPw1',
+            'curl "https://api.example.com/x?a=1&b=2" -u admin:[REDACTED:cli_flag_secret]',
+        ),
+        (
+            "curl -H 'Content-Type: text/html; charset=utf-8' -u admin:SuperSecretPw1 x",
+            "curl -H 'Content-Type: text/html; charset=utf-8' -u admin:[REDACTED:cli_flag_secret] x",
+        ),
+        (
+            f"curl -d '{{\"q\": \"{"x" * 500}\"}}' -u admin:SuperSecretPw1 x",
+            f"curl -d '{{\"q\": \"{"x" * 500}\"}}' -u admin:[REDACTED:cli_flag_secret] x",
+        ),
+        (
+            "curl -A 'curl/8' -u admin:SuperSecretPw1 x",
+            "curl -A 'curl/8' -u admin:[REDACTED:cli_flag_secret] x",
+        ),
+        (
+            "curl x | curl -u admin:SuperSecretPw1 y",
+            "curl x | curl -u admin:[REDACTED:cli_flag_secret] y",
+        ),
+        (
             f"tool --client-secret {V} --api-key {V}",
             "tool --client-secret [REDACTED:cli_flag_secret] --api-key [REDACTED:cli_flag_secret]",
         ),
@@ -69,6 +91,9 @@ def test_cli_flag_secret_is_masked_and_blocks(text: str, expected: str) -> None:
         "app --no-password x",
         "docker run -p 8080:80 img",
         "ssh -p 2222 host",
+        "docker buildx build --secret id=npmrc,src=.npmrc .",  # a reference
+        "docker service create --secret my_db_password_ref img",
+        "gh auth login --token $(gh auth token)",
     ],
 )
 def test_non_secret_flags_are_untouched(text: str) -> None:
@@ -82,6 +107,7 @@ def test_non_secret_flags_are_untouched(text: str) -> None:
     [
         'gh auth login --token "$GH_TOKEN"',
         "app --password ${DB_PASSWORD}",
+        'gh auth login --token "$(gh auth token)"',
         "use the --password flag",
     ],
 )
@@ -96,3 +122,10 @@ def test_equals_form_keeps_assignment_category() -> None:
     assert (
         redact(f"--password={V}").redacted == "--password=[REDACTED:secret_assignment]"
     )
+
+
+@pytest.mark.parametrize("text", ["curl '" * 40000, 'curl "' * 40000, "curl " * 40000])
+def test_many_command_names_stay_linear(text: str) -> None:
+    start = time.monotonic()
+    redact(text)
+    assert time.monotonic() - start < 5

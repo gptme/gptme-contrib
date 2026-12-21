@@ -328,26 +328,51 @@ _ESCAPED_JSON_ASSIGNMENT_PATTERNS = [
 # ``curl -u user:pass``. The assignment patterns only accept ``=``/``:`` as a
 # separator, and command lines are common transcript content.
 # The value is one shell word, quoted or not. An unquoted value may not start
-# with ``-`` so ``--token --verbose`` does not mask the next flag.
+# with ``-`` so ``--token --verbose`` does not mask the next flag, nor with
+# ``$(`` (an unquoted command substitution holds no literal).
 _CLI_VALUE = (
     r"(?P<quote>['\"])?"
     r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
-    r"|[^\s'\"`;|&<>()\-][^\s'\"`;|&<>()]*))"
+    r"|(?!\$\()[^\s'\"`;|&<>()\-][^\s'\"`;|&<>()]*))"
     r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)))"
 )
-# The rest of the same command before a short flag: bounded so a long line
-# with many command names stays linear.
-_SAME_COMMAND = r"[^\r\n|;&]{0,400}?[ \t]"
+
+
+def _same_command(name: str) -> str:
+    """The rest of a command after ``name``, up to a space before a flag.
+
+    Quoted words may hold ``;``, ``&`` or ``|`` (a URL query, a header). A
+    quote that never closes on the line (truncated output) is a plain byte.
+    The gap never crosses another ``name``, not even inside quotes, so each
+    attempt scans its own stretch and a line with many command names stays
+    linear. A ``-u`` after a quoted ``curl/8`` is still found: that inner
+    ``curl`` starts its own attempt.
+    """
+    return (
+        rf"(?:(?!{name})(?:'(?:(?!{name})[^'\r\n])*'"
+        rf"|\"(?:(?!{name})(?:\\[^\r\n]|[^\"\\\r\n]))*\""
+        r"|['\"](?![^'\"\r\n]*['\"])|[^\r\n|;&'\"]))*?[ \t]"
+    )
+
+
+_CURL = r"(?<![\w-])curl(?![\w-])"
+_LOGIN = r"(?<![\w-])(?:docker|podman|nerdctl)[ \t]+login(?![\w-])"
+_SSHPASS = r"(?<![\w-])sshpass(?![\w-])"
+_REDIS_CLI = r"(?<![\w-])redis-cli(?![\w-])"
+_MYSQL = r"(?<![\w-])(?:mysql|mysqldump|mysqladmin|mariadb)(?![\w-])"
 _CLI_FLAG_PATTERNS = [
     # Long flags whose name ends in a secret word: ``--password``, ``--token``,
     # ``--db-password``, ``--api-key``, ``--client-secret``. ``(?![\w-])`` keeps
     # ``--password-stdin``, ``--token-file`` and ``--max-tokens`` out, and
-    # ``no-`` flags are booleans. A space separator is prose-like, so short or
-    # placeholder values are downgraded to HIGH as for ``key: value``.
+    # ``no-`` flags are booleans. Bare ``--secret`` is a reference in
+    # Docker/BuildKit (``--secret id=npmrc,src=.npmrc``), so ``secret`` needs a
+    # prefix. A space separator is prose-like, so short or placeholder values
+    # are downgraded to HIGH as for ``key: value``.
     Pattern(
         re.compile(
-            r"(?<![\w-])--(?!no-)(?:[a-z0-9]+-)*"
-            r"(?:password|passwd|token|secret|api-?key|secret-key|secret-access-key)"
+            r"(?<![\w-])--(?!no-)"
+            r"(?:(?:[a-z0-9]+-)*(?:password|passwd|token|api-?key|secret-key|secret-access-key)"
+            r"|(?:[a-z0-9]+-)+secret)"
             r"(?![\w-])(?P<sep>[ \t]+)" + _CLI_VALUE,
             re.IGNORECASE,
         ),
@@ -359,9 +384,7 @@ _CLI_FLAG_PATTERNS = [
     # Without a colon curl prompts, so nothing is masked.
     Pattern(
         re.compile(
-            r"(?<![\w-])curl(?![\w-])"
-            + _SAME_COMMAND
-            + r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
+            _CURL + _same_command(_CURL) + r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
             r"(?P<quote>['\"])?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
             r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+|[^\s'\"]+))",
             re.IGNORECASE,
@@ -376,26 +399,21 @@ _CLI_FLAG_PATTERNS = [
     # database name).
     Pattern(
         re.compile(
-            r"(?<![\w-])(?:(?:docker|podman|nerdctl)[ \t]+login(?![\w-])"
-            + _SAME_COMMAND
-            + r"-p[ \t]+|sshpass(?![\w-])"
-            + _SAME_COMMAND
-            + r"-p[ \t]*|redis-cli(?![\w-])"
-            + _SAME_COMMAND
-            + r"-a[ \t]+|(?:mysql|mysqldump|mysqladmin|mariadb)(?![\w-])"
-            + _SAME_COMMAND
-            + r"-p(?=[^\s]))"
-            + _CLI_VALUE,
+            rf"(?:{_LOGIN}{_same_command(_LOGIN)}-p[ \t]+"
+            rf"|{_SSHPASS}{_same_command(_SSHPASS)}-p[ \t]*"
+            rf"|{_REDIS_CLI}{_same_command(_REDIS_CLI)}-a[ \t]+"
+            rf"|{_MYSQL}{_same_command(_MYSQL)}-p(?=\S))" + _CLI_VALUE,
         ),
         Severity.CRITICAL,
         "cli_flag_secret",
         value_only=True,
     ),
 ]
-# A value that only names a shell variable (``--token "$GH_TOKEN"``) is the
-# usual, safe way to pass a secret; it is masked but does not block.
+# A value that only names a shell variable or command substitution
+# (``--token "$GH_TOKEN"``, ``--token "$(gh auth token)"``) is the usual, safe
+# way to pass a secret; it is masked but does not block.
 _SHELL_VAR_REF_RE = re.compile(
-    r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})\Z"
+    r"(?:\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})|\$\([^()`]*\)|`[^`]*`)\Z"
 )
 
 # --- Layer 2 deny-list -------------------------------------------------------
