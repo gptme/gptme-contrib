@@ -1023,8 +1023,8 @@ def test_queued_update_ignored_link_preserves_target(tmp_path, monkeypatch, outs
 
 
 @pytest.mark.parametrize("event_type", [FileCreatedEvent, FileModifiedEvent])
-def test_queued_alias_rechecks_original_ignore_path(tmp_path, monkeypatch, event_type):
-    """An ignored alias cannot ingest its otherwise unselected target on debounce."""
+def test_alias_to_unselected_target_is_not_queued(tmp_path, monkeypatch, event_type):
+    """Chunks are stored under the target, so an alias must not select it alone."""
     from threading import Timer
 
     monkeypatch.setattr(Timer, "start", lambda self: None)
@@ -1041,9 +1041,6 @@ def test_queued_alias_rechecks_original_ignore_path(tmp_path, monkeypatch, event
         handler.on_created(event_type(str(alias)))
     else:
         handler.on_modified(event_type(str(alias)))
-    pending = handler._timers[target]
-    (root / ".gitignore").write_text("alias.md\n")
-    pending.function()
 
     assert handler._timers == {}
     assert indexer.indexed == []
@@ -1231,3 +1228,149 @@ def test_queued_update_does_not_follow_replacement_link_to_ignored_target(tmp_pa
     pending.function()
 
     assert indexer.indexed == []
+
+
+@pytest.mark.parametrize("event_kind", ["move", "queued"])
+def test_file_replaced_by_link_to_unselected_target_drops_former_source(
+    tmp_path, monkeypatch, event_kind
+):
+    """The old regular file's chunks go; the unselected target is not read."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    note = root / "notes.md"
+    note.write_text("old regular content")
+    payload = root / "payload.txt"
+    payload.write_text("unselected")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted = []
+    indexer.delete_documents = deleted.append
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    handler.on_modified(FileModifiedEvent(str(note)))
+    pending = handler._timers[note]
+    replacement = root / "notes.md.tmp"
+    replacement.symlink_to(payload)
+    replacement.replace(note)
+
+    if event_kind == "move":
+        handler.on_moved(FileMovedEvent(str(replacement), str(note)))
+    pending.function()
+
+    assert indexer.indexed == []
+    assert {"source": str(note)} in deleted
+    assert {"source": str(payload)} not in deleted
+
+
+@pytest.mark.parametrize("nested_first", [False, True])
+def test_overlapping_roots_index_a_file_any_root_selects(tmp_path, nested_first):
+    """A nested repo watched on its own is not hidden by the outer repo's rules."""
+    import subprocess
+
+    root = _git_repo_ignoring(tmp_path, "external/")
+    nested = root / "external" / "lib"
+    nested.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(nested)], check=True)
+    readme = nested / "README.md"
+    readme.write_text("vendored")
+    roots = [nested, root] if nested_first else [root, nested]
+
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md", roots=roots)
+
+    assert handler._should_process(str(readme)) is True
+
+
+def test_file_behind_linked_directory_is_judged_by_its_real_name(tmp_path, monkeypatch):
+    """The watcher matches the initial scan for paths through a directory link."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    (root / "real").mkdir()
+    (root / "real" / "x.md").write_text("reached through a linked directory")
+    (root / "linkdir").symlink_to(root / "real", target_is_directory=True)
+    handler = IndexEventHandler(
+        _RecordingIndexer(tmp_path / "index"), pattern="linkdir/*.md", roots=[root]
+    )
+
+    handler.on_created(FileCreatedEvent(str(root / "linkdir" / "x.md")))
+
+    assert handler._timers == {}
+
+
+@pytest.mark.parametrize("pattern", ["linkdir/*.md", "**/*.md"])
+def test_linked_directory_event_does_not_drop_the_targets_chunks(tmp_path, monkeypatch, pattern):
+    """An event under a linked directory must not delete the target file's own chunks."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "private/\n" if pattern == "**/*.md" else "")
+    (root / "private").mkdir()
+    (root / "private" / "x.md").write_text("indexed by another run")
+    (root / "linkdir").symlink_to(root / "private", target_is_directory=True)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted: list[dict] = []
+    indexer.delete_documents = deleted.append  # type: ignore[method-assign]
+    handler = IndexEventHandler(indexer, pattern=pattern, roots=[root])
+
+    handler.on_created(FileCreatedEvent(str(root / "linkdir" / "x.md")))
+    handler.on_modified(FileModifiedEvent(str(root / "linkdir" / "x.md")))
+    for timer in list(handler._timers.values()):  # fire what the events queued
+        timer.function(*timer.args, **timer.kwargs)
+
+    assert deleted == []
+
+
+def test_replaced_source_is_dropped_without_roots(tmp_path):
+    """With roots=None a symlink above the tree (like /tmp, /var) must not disable the drop."""
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    (tmp_path / "alias").symlink_to(outer, target_is_directory=True)
+    (outer / "ignored.md").write_text("now a link")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted: list[dict] = []
+    indexer.delete_documents = deleted.append  # type: ignore[method-assign]
+    handler = IndexEventHandler(indexer, pattern="*.md")
+
+    handler._drop_replaced_source(tmp_path / "alias" / "ignored.md")
+
+    assert deleted == [{"source": str(outer / "ignored.md")}]
+
+
+def test_directory_link_back_to_the_root_does_not_drop_the_targets_chunks(tmp_path, monkeypatch):
+    """root/linkdir -> root: an event on root/linkdir/x.md must keep root/x.md's chunks."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "x.md").write_text("indexed independently")
+    (root / "linkdir").symlink_to(root, target_is_directory=True)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted: list[dict] = []
+    indexer.delete_documents = deleted.append  # type: ignore[method-assign]
+    handler = IndexEventHandler(indexer, pattern="linkdir/*.md", roots=[root])
+
+    handler._drop_replaced_source(root / "linkdir" / "x.md")
+
+    assert deleted == []
+
+
+def test_move_onto_linked_directory_does_not_drop_the_targets_chunks(tmp_path, monkeypatch):
+    """An atomic save to linkdir/x.md (private/ ignored) must keep private/x.md's chunks."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "private/\n")
+    (root / "private").mkdir()
+    (root / "private" / "x.md").write_text("indexed by another run")
+    (root / "linkdir").symlink_to(root / "private", target_is_directory=True)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted: list[dict] = []
+    indexer.delete_documents = deleted.append  # type: ignore[method-assign]
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    tmp_file = root / "linkdir" / ".x.md.tmp"
+
+    handler._process_move(FileMovedEvent(str(tmp_file), str(root / "linkdir" / "x.md")))
+
+    assert {"source": str(root / "private" / "x.md")} not in deleted

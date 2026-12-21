@@ -2265,6 +2265,17 @@ class Indexer:
         logger.debug(f"Deleted {deleted[0]} entries for: {doc_id}")
         return True
 
+    @staticmethod
+    def _is_git_ignored(repo_dir: Path, path: Path) -> bool:
+        """Whether git ignores ``path``; tracked files never count as ignored."""
+        result = subprocess.run(
+            ["git", "-C", str(repo_dir), "check-ignore", "-q", "--", str(path)],
+            capture_output=True,
+            check=False,
+        )
+        # 128 (e.g. a path inside a submodule) means no rule of this repo applies.
+        return result.returncode == 0
+
     def _get_valid_files(
         self, path: Path, glob_pattern: str = "**/*.*", file_limit: int = 100_000
     ) -> set[Path]:
@@ -2348,6 +2359,22 @@ class Indexer:
             if not resolved.is_relative_to(path):
                 logger.warning(f"Skipping symlink that leaves {path}: {f} -> {resolved}")
                 continue
+
+            # Chunks are stored under the target, so a link (the file or a
+            # directory above it) is only followed to a file this scan would
+            # index under its own name.
+            if resolved != f:
+                target_rel = resolved.relative_to(path).as_posix()
+                if not _glob_match_path(target_rel, glob_pattern):
+                    logger.debug(f"Skipping symlink to unselected file: {f} -> {resolved}")
+                    continue
+                if (
+                    self._is_ignored(resolved, gitignore_patterns)
+                    if gitignore_patterns is not None
+                    else self._is_git_ignored(path, resolved)
+                ):
+                    logger.debug(f"Skipping symlink to ignored file: {f} -> {resolved}")
+                    continue
 
             if self._is_persist_artifact(resolved):
                 logger.debug(f"Skipping persist-dir artifact: {resolved}")
