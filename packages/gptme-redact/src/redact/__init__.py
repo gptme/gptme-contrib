@@ -125,7 +125,15 @@ _SECRET_NAME_BODY = (
 # hide the ASCII tail either.
 _NAME_START = r"(?:(?<![A-Za-z0-9_])|(?<=[^\x00-\x7f]_))"
 _NAME_END = r"(?![A-Za-z0-9_])"
-_SECRET_NAME = rf"{_NAME_START}{_SECRET_NAME_BODY}{_NAME_END}"
+# A numbered or environment-tagged secret is still a secret (``OPENAI_API_KEY_2``,
+# ``STRIPE_KEY_LIVE``, Rails' ``SECRET_KEY_BASE``). The set is closed: an open
+# suffix would also take names that hold no secret, such as ``AWS_ACCESS_KEY_ID``,
+# ``TOKEN_URL`` or ``PASSWORD_FILE``.
+_SECRET_NAME_SUFFIX = (
+    r"(?:_(?:[0-9]+|BASE|PROD|PRODUCTION|LIVE|TEST|DEV|DEVELOPMENT|STAGING|STAGE"
+    r"|LOCAL|NEW|OLD|PRIMARY|SECONDARY|BACKUP))*"
+)
+_SECRET_NAME = rf"{_NAME_START}{_SECRET_NAME_BODY}{_SECRET_NAME_SUFFIX}{_NAME_END}"
 
 # A plural name usually holds a list, which the scalar patterns cannot cover.
 _PLURAL_SECRET_NAME = (
