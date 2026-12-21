@@ -1,6 +1,7 @@
 """Preserve sender syntax and evidence when importing maildir messages."""
 
 import re
+import unicodedata
 from email.errors import ObsoleteHeaderDefect, UndecodableBytesDefect
 from email.message import Message
 from email.policy import default
@@ -20,7 +21,12 @@ def _utf8_text(value: str) -> str | None:
         text = value.encode("utf-8", errors="surrogateescape").decode("utf-8")
     except UnicodeError:
         return None
-    if any(not (ch.isprintable() or ch in " \t\r\n") for ch in text):
+    if any(
+        (unicodedata.category(ch) in {"Cc", "Zl", "Zp"} and ch not in "\t\r\n")
+        or unicodedata.bidirectional(ch)
+        in {"LRE", "RLE", "LRO", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"}
+        for ch in text
+    ):
         return None
     return text
 
@@ -43,8 +49,10 @@ def imported_from_headers(message: Message) -> list[str]:
         # Raw UTF-8 (RFC 6532) is not ambiguous syntax: validate the decoded
         # original, before unfolding, with every other check unchanged.
         reparsed = default.header_fetch_parse("From", text)
-        unsafe_defects = [defect for defect in reparsed.defects if not _is_harmless(defect)]
-        if not unsafe_defects:
+        reparsed_defects = [defect for defect in reparsed.defects if not _is_harmless(defect)]
+        # The parser flags non-ASCII local parts, but not every non-ASCII domain.
+        if not reparsed_defects and all(addr.addr_spec.isascii() for addr in reparsed.addresses):
+            unsafe_defects = []
             originals = [text]
     raw_from = [
         # Unfold without adding whitespace to quoted local parts, then sanitize
