@@ -575,6 +575,19 @@ def test_postgres_connection_string_redacted_and_blocked():
     assert any(f.category == "connection_string" for f in result.findings)
 
 
+def test_connection_string_password_with_at_sign_is_fully_redacted():
+    # A hand-written DSN may carry an unencoded `@` in the password. Matching
+    # the userinfo only up to the first `@` left the rest of the password in
+    # the output whenever the host was undotted (`localhost`, docker service
+    # names), because the email pattern did not swallow the tail there.
+    result = redact("postgres://admin:p@ss@localhost/app")
+    assert "ss@localhost" not in result.redacted
+    assert "p@ss" not in result.redacted
+    assert result.redacted == "[REDACTED:connection_string]"
+    assert result.blocked is True
+    assert any(f.category == "connection_string" for f in result.findings)
+
+
 def test_postgres_passwordless_url_not_matched():
     # Passwordless connection strings should NOT be flagged.
     conn = "postgresql://user@host:5432/db"
