@@ -206,6 +206,9 @@ def _print_park_self_check(name: str) -> None:
     click.echo(PARK_SELF_CHECK.format(name=name), err=True)
 
 
+DEFAULT_LIST_LIMIT = 50
+
+
 @click.group()
 @click.option("-v", "--verbose", is_flag=True)
 @click.option(
@@ -780,8 +783,17 @@ def explain_readiness(task_id: str) -> None:
     default=None,
     help="Exclude tasks in this pool (e.g. '--exclude-pool frontier')",
 )
-def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, exclude_pool):
-    """List all tasks in a table format."""
+@click.option(
+    "--limit",
+    type=click.IntRange(min=0),
+    default=None,
+    help=(
+        "Show at most N tasks (0 = unlimited): the newest N for --sort date, "
+        "the first N otherwise. Default: 50 for the table, unlimited for --json/--jsonl."
+    ),
+)
+def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, exclude_pool, limit):
+    """List tasks in a table (at most 50 by default; --json/--jsonl are unbounded)."""
     console = Console()
     try:
         stores = get_task_stores()
@@ -895,10 +907,20 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
     else:  # default: date
         tasks.sort(key=lambda t: t.created)
 
+    # Bound the output. Machine formats stay complete unless --limit is explicit.
+    if limit is None:
+        limit = 0 if (output_json or output_jsonl) else DEFAULT_LIST_LIMIT
+    omitted = 0
+    if limit and len(tasks) > limit:
+        omitted = len(tasks) - limit
+        tasks = tasks[-limit:] if sort == "date" else tasks[:limit]
+
     # JSONL output - one task per line (compact for LLM consumption)
     if output_jsonl:
         for task in tasks:
             print(json.dumps(task_to_dict(task)))
+        if omitted:
+            print(f"{omitted} more task(s) omitted (--limit {limit})", file=sys.stderr)
         return
 
     # JSON output for machine consumption
@@ -907,6 +929,8 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
             "tasks": [task_to_dict(t) for t in tasks],
             "count": len(tasks),
         }
+        if omitted:
+            result["omitted"] = omitted
         print(json.dumps(result, indent=2))
         return
 
@@ -1018,6 +1042,8 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
 
     summary = [f"{count} {state}" for state, count in state_counts.items()]
     console.print(f"\nTotal: {len(tasks)} tasks ({', '.join(summary)})")
+    if omitted:
+        console.print(f"{omitted} more task(s) omitted; --limit 0 shows all.")
 
 
 @cli.command("browse-list", hidden=True)
