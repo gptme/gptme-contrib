@@ -1283,8 +1283,11 @@ def test_untrusted_sessions_do_not_advertise_body_tools(monkeypatch) -> None:
     denied = server._build_session_config("You are Bob.", include_body_tools=False)
     allowed = server._build_session_config("You are Bob.")
 
-    assert denied.extra_tools == []
-    assert [tool["name"] for tool in allowed.extra_tools] == ["body_status"]
+    # web_search is orthogonal to body tools; it has its own tests.
+    assert [t["name"] for t in denied.extra_tools if t["name"] != "web_search"] == []
+    assert [t["name"] for t in allowed.extra_tools if t["name"] != "web_search"] == [
+        "body_status"
+    ]
 
 
 def test_server_lifespan_connects_and_closes_remote_body_adapter(monkeypatch) -> None:
@@ -3278,7 +3281,9 @@ def test_local_session_config_exposes_look_without_body_tools() -> None:
         "You are Bob.", include_body_tools=False, include_vision_tools=True
     )
 
-    assert [tool["name"] for tool in config.extra_tools] == ["look"]
+    assert [t["name"] for t in config.extra_tools if t["name"] != "web_search"] == [
+        "look"
+    ]
 
 
 def test_server_g711_passthrough_off_by_default() -> None:

@@ -103,6 +103,11 @@ from .twilio_integration import (
     sign_stream_params,
     verify_stream_params,
 )
+from .web_search import (
+    web_search_enabled,
+    web_search_instruction_preamble,
+    web_search_tool_schema,
+)
 from .xai_client import XAIRealtimeClient, _get_xai_api_key
 
 # Longest typed message accepted from the browser during a call.
@@ -3469,6 +3474,13 @@ class VoiceServer:
             extra_tools.append(read_tool_schema())
             kwargs["instructions"] = rag_instruction_preamble() + kwargs["instructions"]
             kwargs["context_sources"].append("rag")
+        if include_rag_tools and web_search_enabled():
+            # Same trust boundary as workspace_search: the query leaves the
+            # machine and spends the operator's search quota.
+            extra_tools.append(web_search_tool_schema())
+            kwargs["instructions"] = (
+                web_search_instruction_preamble() + kwargs["instructions"]
+            )
         if extra_tools:
             kwargs["extra_tools"] = extra_tools
         return SessionConfig(**kwargs)

@@ -1,0 +1,173 @@
+"""Direct web search for the voice tool loadout.
+
+A quick web query used to need a full gptme subagent: spawn, run, answer. On a
+live call that took longer than a minute and could fail outright. This runs
+gptme's own ``search()`` (the same integration the subagent calls) in-process,
+so a quick lookup comes back in a few seconds.
+
+Backends are tried one at a time, each under its own deadline. Google is left
+out on purpose: it is Playwright-driven and answers headless requests with a
+CAPTCHA. The result names the backend that produced it, and a failure says
+which backends failed and why, so the model can report honestly.
+
+The subagent stays the path for larger work.
+"""
+
+import asyncio
+import logging
+import os
+import time
+from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
+
+TOOL_NAME = "web_search"
+
+# Tried in order. Perplexity answers in a few seconds and returns a synthesized
+# answer; DuckDuckGo is the keyless fallback and returns result snippets.
+_BACKENDS = ("perplexity", "duckduckgo")
+# Per backend, and for the whole lookup. A caller waits on this in silence.
+_BACKEND_TIMEOUT_SECONDS = 12.0
+_TOTAL_TIMEOUT_SECONDS = 20.0
+# What the realtime model gets back; the rest would only be read aloud.
+_MAX_ANSWER_CHARS = 2500
+_MAX_QUERY_CHARS = 300
+_DISABLE_ENV = "GPTME_VOICE_WEB_SEARCH"
+
+
+def web_search_enabled() -> bool:
+    """Operator switch: ``GPTME_VOICE_WEB_SEARCH=0`` removes the tool."""
+    return os.environ.get(_DISABLE_ENV, "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def web_search_tool_schema() -> dict[str, Any]:
+    """Realtime function schema for a direct web lookup."""
+    return {
+        "type": "function",
+        "name": TOOL_NAME,
+        "description": (
+            "Search the public web and get a short answer in a few seconds. "
+            "Use this for a quick factual or current-events question about "
+            "the outside world (a release, a news item, a price, a definition). "
+            "Prefer it over the subagent for any web lookup: the subagent is "
+            "much slower. Use workspace_search for our own notes and the "
+            "subagent only for larger work. The result names the search "
+            "backend; it carries citation markers but no source links, so "
+            "attribute it to the search and never invent a URL or a quote. "
+            "If it returns an error, say so plainly and do not guess."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "The question or search terms, e.g. 'comma.ai openpilot "
+                        "1.0 release what is new'."
+                    ),
+                },
+            },
+            "required": ["query"],
+        },
+    }
+
+
+def web_search_instruction_preamble() -> str:
+    """Session-instruction block prepended when the tool is advertised."""
+    return (
+        "WEB SEARCH:\n"
+        "- For a quick question about the outside world, call web_search. Do "
+        "NOT dispatch the subagent for it: the subagent takes a minute or more.\n"
+        "- Give the answer in a few spoken sentences and say it came from a web "
+        "search. Do not read out citation markers.\n"
+        "- If web_search returns an error, tell the caller it failed. Do not "
+        "answer from memory as though you had searched.\n\n"
+    )
+
+
+def _is_error(text: str) -> bool:
+    return text.lstrip().startswith("Error")
+
+
+def _search_sync(query: str, backend: str) -> str:
+    # Imported lazily: gptme's browser tool is heavy and is only needed on a
+    # call that actually searches.
+    from gptme.tools.browser import search
+
+    return search(query, engine=backend)  # type: ignore[arg-type]
+
+
+async def run_web_search(
+    query: str,
+    *,
+    search: Callable[[str, str], str] = _search_sync,
+    backends: tuple[str, ...] = _BACKENDS,
+    backend_timeout: float = _BACKEND_TIMEOUT_SECONDS,
+    total_timeout: float = _TOTAL_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Run one web lookup and return a tool result for the realtime model.
+
+    Always returns a dict: ``{"results": ..., "backend": ...}`` on success,
+    ``{"error": ..., "attempts": [...]}`` when every backend failed.
+    """
+    query = query.strip()[:_MAX_QUERY_CHARS]
+    started = time.monotonic()
+    attempts: list[dict[str, Any]] = []
+    for backend in backends:
+        remaining = total_timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            break
+        attempt_started = time.monotonic()
+        try:
+            text = await asyncio.wait_for(
+                asyncio.to_thread(search, query, backend),
+                timeout=min(backend_timeout, remaining),
+            )
+        except asyncio.TimeoutError:
+            status, detail = "timeout", "no answer before the deadline"
+        except Exception as exc:  # a broken backend must not end the call
+            logger.warning("web_search backend %s raised", backend, exc_info=exc)
+            status, detail = "error", f"{type(exc).__name__}: {exc}"[:200]
+        else:
+            if text and not _is_error(text):
+                elapsed = round(time.monotonic() - started, 2)
+                logger.info(
+                    "web_search() backend=%s status=ok elapsed_s=%s chars=%d",
+                    backend,
+                    elapsed,
+                    len(text),
+                )
+                return {
+                    "status": "ok",
+                    "backend": backend,
+                    "elapsed_seconds": elapsed,
+                    "results": text.strip()[:_MAX_ANSWER_CHARS],
+                    "sources": "citation markers only; no source links returned",
+                }
+            status = "error"
+            detail = (text or "empty result").removeprefix("Error:").strip()[:200]
+        attempts.append(
+            {
+                "backend": backend,
+                "status": status,
+                "detail": detail,
+                "seconds": round(time.monotonic() - attempt_started, 2),
+            }
+        )
+    elapsed = round(time.monotonic() - started, 2)
+    logger.warning(
+        "web_search() status=failed elapsed_s=%s attempts=%s",
+        elapsed,
+        [(a["backend"], a["status"]) for a in attempts],
+    )
+    return {
+        "status": "failed",
+        "error": "Web search failed on every backend. Tell the caller it failed.",
+        "elapsed_seconds": elapsed,
+        "attempts": attempts,
+    }

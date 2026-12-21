@@ -46,6 +46,7 @@ from .subagent_progress import (
     seed_completions_from_timings,
 )
 from .tool_call_records import close_call_record, track_call_record
+from .web_search import run_web_search
 
 if TYPE_CHECKING:
     from ..body import BodyAdapter
@@ -65,6 +66,7 @@ _MAX_TASK_PREVIEW = 120
 _DIRECT_TOOL_CUES = {
     "workspace_search": "read",
     "workspace_read": "read",
+    "web_search": "read",
     "look": "camera",
     "handoff_to_agent": "action",
     "fulfill_planned_call": "action",
@@ -80,7 +82,9 @@ _DIRECT_TOOL_CUES = {
 DIRECT_TOOL_NAMES = frozenset(_DIRECT_TOOL_CUES)
 
 # Receipts for these tools omit queries, paths and file content.
-_REDACTED_TOOL_NAMES = frozenset({"workspace_search", "workspace_read"}) | NAMES
+_REDACTED_TOOL_NAMES = (
+    frozenset({"workspace_search", "workspace_read", "web_search"}) | NAMES
+)
 # subagent_status carries subagent answers and child stdout, which is workspace
 # content the subagent read. The archive keeps its status metadata only, as the
 # per-call timing record already does ("output text is not in the timing record").
@@ -1768,6 +1772,12 @@ class GptmeToolBridge:
                             self._searched_sources.get(source, False) or recent_journal
                         )
             return result
+
+        if name == "web_search":
+            query = arguments.get("query")
+            if not isinstance(query, str) or not query.strip():
+                return {"error": "No query provided"}
+            return await run_web_search(query)
 
         if name == "workspace_read":
             if self.rag is None or not self.rag.enabled:
