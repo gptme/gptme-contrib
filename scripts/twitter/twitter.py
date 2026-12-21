@@ -110,6 +110,12 @@ console = Console(stderr=True)
 # the whole limit by 02:00 UTC while the real bill was about a quarter of it.
 READ_COUNTER_DIR_ENV = "TWITTER_READ_COUNTER_DIR"
 DAILY_READ_LIMIT_ENV = "TWITTER_DAILY_READ_LIMIT"
+# Optional caller label ("mentions", "timeline", "dispatch", ...). Charged units
+# are also tallied per "<lane> <route>" so a day that hits the limit can be
+# explained afterwards instead of only showing the total.
+READ_LANE_ENV = "TWITTER_READ_LANE"
+_ROUTE_ID = re.compile(r"/\d{3,}(?=/|$)")  # ids, not the /2 version
+_ROUTE_USERNAME = re.compile(r"/by/username/[^/]+")
 _METER_ACTIVE: ContextVar[bool] = ContextVar("twitter_meter_active", default=False)
 _AUTH_IDENTITY_READ: ContextVar[bool] = ContextVar(
     "twitter_auth_identity_read", default=False
@@ -169,6 +175,21 @@ def _read_day_state() -> tuple[int, set[str]]:
 
 def daily_reads_used() -> int:
     return _read_day_state()[0]
+
+
+def _read_day_breakdown() -> dict[str, int]:
+    """Today's charged units per "<lane> <route>" (empty for old counters)."""
+    try:
+        by = json.loads(_read_counter_path().read_text()).get("by")
+        return {str(k): int(v) for k, v in by.items()} if isinstance(by, dict) else {}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def _attribution_key(route: str) -> str:
+    lane = os.getenv(READ_LANE_ENV, "").strip() or "unlabeled"
+    route = _ROUTE_USERNAME.sub("/by/username/:name", route)
+    return f"{lane} {_ROUTE_ID.sub('/:id', route)}"
 
 
 def count_billable_reads(payload: object, route: str = "") -> int:
@@ -260,15 +281,19 @@ def install_read_meter() -> None:
                 # sleeps/retries across midnight. The account lock stays held.
                 path = _read_counter_path()
                 used, seen = _read_day_state()
+                by = _read_day_breakdown()
                 n = 0
                 for key, units in resources:
                     if key is None or key not in seen:
                         n += units
                     if key is not None:
                         seen.add(key)
+                if n:
+                    attr = _attribution_key(route)
+                    by[attr] = by.get(attr, 0) + n
                 pending = path.with_suffix(".json.tmp")
                 pending.write_text(
-                    json.dumps({"reads": used + n, "seen": sorted(seen)})
+                    json.dumps({"reads": used + n, "seen": sorted(seen), "by": by})
                 )
                 os.replace(pending, path)
             return response
@@ -1041,7 +1066,8 @@ def cli(account: str) -> None:
 
 
 @cli.command("read-budget")
-def read_budget() -> None:
+@click.option("--breakdown", is_flag=True, help="Also print units per lane and route.")
+def read_budget(breakdown: bool) -> None:
     """Print today's billable reads; exit 1 when the daily limit is used up.
 
     No API call is made. Callers (loops) use the exit code to skip a read cycle
@@ -1050,6 +1076,9 @@ def read_budget() -> None:
     _load_environment()
     used, limit = daily_reads_used(), daily_read_limit()
     click.echo(f"{used}/{limit if limit else 'unlimited'} billable reads (UTC day)")
+    if breakdown:
+        for key, units in sorted(_read_day_breakdown().items(), key=lambda kv: -kv[1]):
+            click.echo(f"  {units:5d}  {key}")
     if limit and used >= limit:
         sys.exit(1)
 
