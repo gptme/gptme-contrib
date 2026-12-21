@@ -2409,6 +2409,16 @@ class Indexer:
                 logger.debug(f"Skipping persist-dir artifact: {resolved}")
                 continue
 
+            # The link's own name can be valid UTF-8 while its target is not;
+            # the resolved path is what becomes the stored source.
+            if not _is_utf8_representable(resolved):
+                logger.warning(
+                    "Skipping file with a non-UTF-8 name: %r (from %r)",
+                    str(resolved),
+                    str(f),
+                )
+                continue
+
             valid_files.add(resolved)
 
         # Check file limit. Strict greater-than: a corpus that lands exactly on

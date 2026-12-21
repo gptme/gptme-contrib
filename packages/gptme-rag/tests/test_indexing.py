@@ -1827,8 +1827,11 @@ def test_index_directory_skips_non_utf8_filename(indexer, tmp_path):
     d = tmp_path / "d"
     d.mkdir()
     (d / "good.txt").write_text("good content here")
-    with open(os.path.join(os.fsencode(d), b"caf\xe9.txt"), "wb") as f:
-        f.write(b"latin one name")
+    try:
+        with open(os.path.join(os.fsencode(d), b"caf\xe9.txt"), "wb") as f:
+            f.write(b"latin one name")
+    except OSError as e:  # e.g. APFS rejects non-UTF-8 names (EILSEQ)
+        pytest.skip(f"filesystem rejects non-UTF-8 names: {e}")
 
     indexer.index_directory(d)
 
