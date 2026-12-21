@@ -716,3 +716,13 @@ def test_early_inbound_with_post_call_hook_does_not_ask_caller_to_refile(
     assert planned_calls_mod.LIVE_FEEDBACK_POST_CALL in cfg.instructions
     assert "usual follow-up channel" not in cfg.instructions
     assert "Do not promise automatic follow-up" not in cfg.instructions
+
+
+@pytest.mark.parametrize("command", ["", "   ", "'unterminated"])
+def test_post_call_flag_matches_dispatcher_emptiness(callback_case, command):
+    """A command the dispatcher would ignore must not promise automatic follow-up."""
+    _, server, _, _, _, _, _ = callback_case
+    server.post_call_command = command
+    assert server._post_call_configured() is False
+    server.post_call_command = "/bin/true --flag"
+    assert server._post_call_configured() is True

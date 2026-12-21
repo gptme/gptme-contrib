@@ -1787,6 +1787,13 @@ class VoiceServer:
         self._pending_archive_records.pop(caller_id, None)
         return call_group_id
 
+    def _post_call_configured(self) -> bool:
+        """Whether hangup dispatches a post-call command (same test as the dispatcher)."""
+        try:
+            return bool(shlex.split(self.post_call_command or ""))
+        except ValueError:
+            return False
+
     def _build_post_call_unit_name(
         self, caller_id: str, record_paths: list[Path]
     ) -> str | None:
@@ -1971,7 +1978,7 @@ class VoiceServer:
             return SessionBootstrap(
                 instructions=(
                     _build_standup_instructions_guidance(
-                        post_call_configured=bool(self.post_call_command)
+                        post_call_configured=self._post_call_configured()
                     )
                     + "\n\n"
                     + standup_brief
@@ -3228,7 +3235,7 @@ class VoiceServer:
                                 planned_call_guidance(
                                     pending_plans,
                                     defer_live_feedback=not bool(callback_brief),
-                                    post_call_configured=bool(self.post_call_command),
+                                    post_call_configured=self._post_call_configured(),
                                 )
                                 + "\n\n"
                                 + instructions
