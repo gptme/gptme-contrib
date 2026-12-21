@@ -734,9 +734,9 @@ def _parse_record_datetime(raw: str) -> datetime | None:
     """
     try:
         parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
         return None
-    return parsed.astimezone(timezone.utc)
 
 
 def _record_interval(record: SessionRecord) -> tuple[datetime, datetime] | None:

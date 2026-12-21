@@ -22,6 +22,8 @@ from gptme_sessions.store import SessionStore
 @pytest.fixture(autouse=True)
 def utc_host(monkeypatch: pytest.MonkeyPatch):
     """Keep the original same-wall-clock examples independent of the test host."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("Timezone-controlled tests require time.tzset")
     monkeypatch.setenv("TZ", "UTC0")
     time.tzset()
     try:
@@ -53,6 +55,46 @@ def test_mixed_naive_and_aware_records_are_grouped() -> None:
 
     assert len(groups) == 1
     assert {r.session_id for r in groups[0]} == {"naive", "aware"}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "0001-01-01T00:00:00+05:00",
+        "9999-12-31T23:30:00-05:00",
+        "0001-01-01T00:00:00",
+    ],
+)
+@pytest.mark.parametrize("field", ["start_time", "timestamp", "end_time"])
+def test_dedup_unrepresentable_utc_timestamp(tmp_path: Path, raw: str, field: str) -> None:
+    """One invalid ledger interval must not abort dedup of the valid records."""
+    store_dir = tmp_path / "store"
+    store = SessionStore(sessions_dir=store_dir)
+    invalid = SessionRecord(session_id="invalid", harness="gptme", duration_seconds=0)
+    if field == "end_time":
+        invalid.start_time = "2026-05-31T12:00:00Z"
+    setattr(invalid, field, raw)
+    for record in (
+        invalid,
+        _record("valid-a", "2026-05-31T10:00:00Z", "2026-05-31T10:10:00Z"),
+        _record("valid-b", "2026-05-31T10:00:00Z", "2026-05-31T10:10:00Z"),
+    ):
+        store.append(record)
+
+    result = CliRunner().invoke(cli, ["--sessions-dir", str(store_dir), "dedup", "--json"])
+
+    assert result.exit_code == 0, repr(result.exception)
+    plan = json.loads(result.output)
+    assert len(plan) == 1
+    assert {plan[0]["keeper"], plan[0]["duplicates"][0]["session_id"]} == {
+        "valid-a",
+        "valid-b",
+    }
+    rows = store.load_all()
+    assert len(rows) == 3
+    assert getattr(next(r for r in rows if r.session_id == "invalid"), field) == raw
+    assert not next(r for r in rows if r.session_id == "invalid")._legacy_fields.get("duplicate_of")
+    assert sum(bool(r._legacy_fields.get("duplicate_of")) for r in rows) == 1
 
 
 @pytest.mark.parametrize("tz,local_hour", [("UTC0", 10), ("UTC-2", 12), ("UTC+5", 5)])
