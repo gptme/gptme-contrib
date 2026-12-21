@@ -185,3 +185,50 @@ def test_discover_calendar_range_and_message(tmp_path, frozen_clock, since, expe
     )
     assert result.exit_code == (2 if "future" in expected else 0), result.output
     assert expected in result.output
+
+
+@pytest.mark.parametrize("since", ["all", "ALL"])
+def test_discover_since_all_is_not_narrowed_to_seven_days(tmp_path: Path, frozen_clock, since):
+    """``discover --since all`` returns sessions older than the 7-day default (#3613)."""
+    for day in ["2020-01-02", "2026-12-20"]:
+        session = tmp_path / f"{day}-demo"
+        session.mkdir()
+        (session / "conversation.jsonl").write_text(
+            json.dumps({"role": "user", "content": "hello", "timestamp": f"{day}T01:00:00Z"}) + "\n"
+        )
+    base = [
+        "--sessions-dir",
+        str(tmp_path / "records"),
+        "discover",
+        "--harness",
+        "gptme",
+        "--root",
+        f"gptme={tmp_path}",
+        "--since",
+        since,
+    ]
+    result = CliRunner().invoke(reader_cli.cli, [*base, "--json"])
+    assert result.exit_code == 0, result.output
+    assert [r["session_date"] for r in json.loads(result.output)["sessions"]] == [
+        "2020-01-02",
+        "2026-12-20",
+    ]
+    text = CliRunner().invoke(reader_cli.cli, base)
+    assert text.exit_code == 0, text.output
+    assert "2 session(s) found (all time)" in text.output
+    # The default 7-day window still excludes the old session.
+    narrow = CliRunner().invoke(reader_cli.cli, [*base[:-1], "7d", "--json"])
+    assert [r["session_date"] for r in json.loads(narrow.output)["sessions"]] == ["2026-12-20"]
+
+
+def test_discover_since_all_empty_message(tmp_path: Path):
+    result = CliRunner().invoke(
+        reader_cli.cli,
+        [
+            "--sessions-dir", str(tmp_path / "records"),
+            "discover", "--harness", "gptme", "--root", f"gptme={tmp_path}",
+            "--since", "all",
+        ],
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    assert "No sessions found across all time." in result.output

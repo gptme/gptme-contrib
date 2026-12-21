@@ -329,15 +329,20 @@ def discover(
     """
     roots = _parse_roots(root_specs)
     parsed_since = _parse_since(since)
-    since_days = parsed_since if parsed_since is not None else 7
     today = date.today()
-    # Discovery scans whole-day session dirs; round sub-day windows up to a day.
-    start = today - timedelta(days=math.ceil(since_days))
+    since_all = (since or "").strip().lower() == "all"
     since_date = _parse_since_date(since)
-    if since_date is not None:
+    if since_all:
+        # Discoverers compare dates against [start, end], so an unbounded start is cheap.
+        start = date.min
+        window = "across all time"
+    elif since_date is not None:
         start = since_date
         window = f"from {start} to {today}"
     else:
+        since_days = parsed_since if parsed_since is not None else 7
+        # Discovery scans whole-day session dirs; round sub-day windows up to a day.
+        start = today - timedelta(days=math.ceil(since_days))
         window = f"in the last {_fmt_since(since_days)}"
 
     discovered: list[dict[str, Any]] = []
@@ -467,7 +472,8 @@ def discover(
             unsynced_count = sum(1 for e in discovered if not e["synced"])
             synced_count = len(discovered) - unsynced_count
             footer = f", {synced_count} synced, {unsynced_count} pending"
-        click.echo(f"\n{len(discovered)} session(s) found ({start} to {today})" + footer)
+        span = "all time" if since_all else f"{start} to {today}"
+        click.echo(f"\n{len(discovered)} session(s) found ({span})" + footer)
 
 
 @cli.command()
