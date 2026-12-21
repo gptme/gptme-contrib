@@ -1152,7 +1152,9 @@ def scan_lessons(workspace: Path, source: str = "") -> list[dict]:
 
     lessons = []
     for md in sorted(lessons_dir.rglob("*.md")):
-        if md.name == "README.md":
+        # A fresh agent-template clone without `git submodule update` has
+        # lessons symlinked into a missing submodule; skip what cannot be read.
+        if md.name == "README.md" or not md.is_file():
             continue
         rel = md.relative_to(lessons_dir)
         category = rel.parts[0] if len(rel.parts) > 1 else "uncategorized"
@@ -1317,6 +1319,8 @@ def scan_skills(workspace: Path, source: str = "") -> list[dict]:
 
     skills = []
     for skill_md in sorted(skills_dir.rglob("SKILL.md")):
+        if not skill_md.is_file():  # dangling symlink (uninitialised submodule)
+            continue
         fm, body = parse_frontmatter(skill_md)
         name = fm.get("name")
         if not isinstance(name, str) or not name:

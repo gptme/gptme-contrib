@@ -373,6 +373,17 @@ def test_scan_lessons_with_source(workspace: Path):
     assert all("source" not in lesson for lesson in lessons_no_source)
 
 
+def test_scan_skips_dangling_symlinks(tmp_path: Path):
+    """Lessons/skills symlinked into an uninitialised submodule must not crash."""
+    (tmp_path / "lessons" / "tools").mkdir(parents=True)
+    (tmp_path / "lessons" / "tools" / "gone.md").symlink_to(tmp_path / "missing" / "gone.md")
+    (tmp_path / "lessons" / "tools" / "ok.md").write_text("# OK\n\nBody.\n")
+    (tmp_path / "skills" / "gone").mkdir(parents=True)
+    (tmp_path / "skills" / "gone" / "SKILL.md").symlink_to(tmp_path / "missing" / "SKILL.md")
+    assert [lesson["title"] for lesson in scan_lessons(tmp_path)] == ["OK"]
+    assert scan_skills(tmp_path) == []
+
+
 def test_scan_lessons_empty(tmp_path: Path):
     """Test scanning workspace with no lessons dir."""
     assert scan_lessons(tmp_path) == []
