@@ -729,16 +729,14 @@ def _parse_record_datetime(raw: str) -> datetime | None:
 
     Records reach dedup from two writers: ``sync`` stores a naive local
     ``isoformat()`` while ``append``/``post_session`` store ``+00:00``.
-    Comparing the two raises TypeError, so treat naive as UTC the same way
-    ``trajectory._parse_timestamp`` does.
+    Comparing the two raises TypeError. Interpret naive values in the host's
+    local timezone (like ``_record_timestamp_sort_key``), then convert to UTC.
     """
     try:
         parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
+    return parsed.astimezone(timezone.utc)
 
 
 def _record_interval(record: SessionRecord) -> tuple[datetime, datetime] | None:
