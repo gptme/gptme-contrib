@@ -445,6 +445,12 @@ def test_huggingface_token_redacted_and_blocked():
     assert any(f.category == "huggingface_token" for f in result.findings)
 
 
+def test_gitlab_token_sentence_period_is_not_consumed():
+    glpat = "glpat-" + "A" * 20
+    result = redact(f"Use {glpat}. Then rotate it.")
+    assert result.redacted == "Use [REDACTED:gitlab_token]. Then rotate it."
+
+
 def test_gitlab_token_redacted_and_blocked():
     glpat = "glpat-" + "A" * 20
     result = redact(f"GITLAB_TOKEN={glpat}")
@@ -1415,6 +1421,8 @@ _B62 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
             "phx_" + _B62[:32] + "_tail-Xy",
         ),
         ("gitlab_token", "glpat-" + _B62[:32] + "_tail-Xy"),
+        # Routable GitLab token: ".01.<base36 CRC>" tail (gptme/gptme-contrib#3562).
+        ("gitlab_token", "glpat-" + _B62[:27] + ".01.0abc1de2f"),
         ("pypi_token", "pypi-" + _B62[:24] + "_tail-Xy"),
         ("sendgrid_api_key", "SG." + _B62[:22] + "." + _B62[:43]),
     ],
