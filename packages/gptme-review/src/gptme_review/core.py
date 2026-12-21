@@ -1707,7 +1707,9 @@ def changed_paths(diff: str) -> list[str]:
             continue
         # Split timestamps before unquoting: an escaped tab belongs to the path.
         target = _unquote_path(raw[4:].split("\t", 1)[0])
-        path = target.removeprefix("a/").removeprefix("b/")
+        # Strip only this side's prefix, once: ``--- a/b/foo.py`` is a file
+        # under a directory named ``b/``, not ``foo.py`` (#3572).
+        path = target.removeprefix("a/" if raw.startswith("--- ") else "b/")
         if not path or path == "/dev/null" or path in seen:
             continue
         seen.add(path)

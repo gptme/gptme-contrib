@@ -47,3 +47,27 @@ def test_inline_maps_keep_timestamp_dialect_support():
     diff = "--- a/é.py\t2026-01-01\n+++ b/é.py\t2026-01-02\n@@ -1 +1 @@\n-old\n+new\n"
     assert changed_paths(diff) == ["é.py"]
     assert commentable_lines(diff) == {"é.py": {1}}
+
+
+def test_changed_paths_keeps_a_directory_literally_named_b():
+    """`--- a/b/foo.py` is `b/foo.py`, not `foo.py` (#3572).
+
+    Stripping both prefixes unconditionally turned every path under a
+    directory named `b/` into a phantom path.
+    """
+    from gptme_review.core import changed_paths
+
+    diff = (
+        "diff --git a/b/foo.py b/b/foo.py\n"
+        "--- a/b/foo.py\n"
+        "+++ b/b/foo.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+        "diff --git a/b/gone.py b/b/gone.py\n"
+        "--- a/b/gone.py\n"
+        "+++ /dev/null\n"
+        "@@ -1 +0,0 @@\n"
+        "-gone\n"
+    )
+    assert changed_paths(diff) == ["b/foo.py", "b/gone.py"]
