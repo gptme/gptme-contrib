@@ -667,8 +667,14 @@ class IndexEventHandler(FileSystemEventHandler):
                 # Index the file
                 n_indexed = self.indexer.index_file(path, allowed_roots=self._roots)
                 if n_indexed == 0:
-                    logger.warning(f"No documents indexed for {path}")
-                    continue
+                    # A skipped path or an empty-file tombstone is final, not
+                    # a transient indexing failure. Also stop the batch caller
+                    # from retrying this result.
+                    if self._leaves_roots(path):
+                        self._drop_replaced_source(path)
+                    self.indexer.cache.clear()
+                    logger.info(f"No documents indexed for {path}; update complete")
+                    return True
 
                 # Verify with multiple search attempts
                 for verify_attempt in range(3):

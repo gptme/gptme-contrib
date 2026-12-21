@@ -1290,6 +1290,7 @@ def test_index_file_refuses_a_directory_swapped_in_outside_the_roots(tmp_path, i
     link = root / "link"
     link.symlink_to(outside, target_is_directory=True)
 
+    assert indexer._get_valid_files(link, allowed_roots=[root.resolve()]) == set()
     assert indexer.index_file(link, allowed_roots=[root.resolve()]) == 0
     assert not any(str(outside.resolve()) in s for s in _indexed_sources(indexer))
 
@@ -1328,6 +1329,50 @@ def test_watcher_drops_stale_chunks_when_a_swapped_link_is_rejected(tmp_path, in
     sources = _indexed_sources(indexer)
     assert str(secret) not in sources
     assert old_source not in sources
+
+
+@pytest.mark.parametrize("replacement", ["escaping_link", "empty"])
+def test_batch_update_zero_documents_clears_stale_source_without_retry(
+    tmp_path, indexer, monkeypatch, replacement
+):
+    """The real batch caller treats a skipped path or tombstone as terminal."""
+    root = tmp_path / "root"
+    root.mkdir()
+    note = root / "note.txt"
+    note.write_text("previous batch content")
+    old_source = str(note.resolve())
+    indexer.index_file(note)
+    assert old_source in _indexed_sources(indexer)
+    indexer.search("previous batch content")
+    assert indexer.cache.get_stats()["entries"] > 0
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside content")
+    real_index_file = indexer.index_file
+    indexed = []
+
+    def replace_before_index(path, **kwargs):
+        # _process_single_update has passed its selection check and read the
+        # old file. Replace it immediately before the real indexer opens it.
+        indexed.append(path)
+        if replacement == "escaping_link":
+            note.unlink()
+            note.symlink_to(outside)
+        else:
+            note.write_text("")
+        return real_index_file(path, **kwargs)
+
+    monkeypatch.setattr(indexer, "index_file", replace_before_index)
+    sleep_calls = []
+    monkeypatch.setattr(time, "sleep", sleep_calls.append)
+    handler = IndexEventHandler(indexer, roots=[root])
+    handler._process_single_update(note, set())
+
+    assert old_source not in _indexed_sources(indexer)
+    assert str(outside.resolve()) not in _indexed_sources(indexer)
+    assert indexer.cache.get_stats()["entries"] == 0
+    assert indexed == [note]
+    assert sleep_calls == [0.2]  # Initial batch delay only, no retry backoff.
 
 
 @pytest.mark.parametrize("event_kind", ["move", "queued"])
