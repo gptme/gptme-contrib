@@ -588,6 +588,33 @@ def test_connection_string_password_with_at_sign_is_fully_redacted():
     assert any(f.category == "connection_string" for f in result.findings)
 
 
+@pytest.mark.parametrize(
+    "text, tail",
+    [
+        # JSONL-serialized tool output: the newline is a literal backslash-n.
+        (
+            'postgres://u:pw@db/app\\n","OWNER":"ops@example.com"',
+            '\\n","OWNER":"',
+        ),
+        (
+            '{"DB":"postgres://u:pw@db/app","OWNER":"ops@example.com"}',
+            '","OWNER":"',
+        ),
+    ],
+)
+def test_connection_string_does_not_swallow_serialized_text(text, tail):
+    result = redact(text)
+    assert "[REDACTED:connection_string]" in result.redacted
+    assert tail in result.redacted
+
+
+def test_connection_string_long_password_is_redacted():
+    # Cloud IAM tokens used as DB passwords run well past 512 characters.
+    result = redact("postgres://u:" + "x" * 2000 + "@localhost/app")
+    assert result.redacted == "[REDACTED:connection_string]"
+    assert result.blocked is True
+
+
 def test_postgres_passwordless_url_not_matched():
     # Passwordless connection strings should NOT be flagged.
     conn = "postgresql://user@host:5432/db"
