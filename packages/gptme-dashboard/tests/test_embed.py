@@ -1,0 +1,154 @@
+"""Hooks for hosts that embed the generated site in their own dashboard."""
+
+import json
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from gptme_dashboard.cli import main
+from gptme_dashboard.generate import DATA_SCHEMA_VERSION, generate, generate_json
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Path:
+    ws = tmp_path / "ws"
+    (ws / "lessons" / "workflow").mkdir(parents=True)
+    (ws / "lessons" / "workflow" / "a-lesson.md").write_text("# A Lesson\n\nBody.\n")
+    (ws / "site" / "img").mkdir(parents=True)
+    (ws / "site" / "explainer.html").write_text(
+        "<html><head><title>Architecture &amp; flow</title>"
+        '<meta name="description" content="How the parts fit."></head>'
+        '<body><img src="img/diagram.svg"></body></html>'
+    )
+    (ws / "site" / "report.html").write_text("<h1>Weekly <em>report</em></h1>")
+    (ws / "site" / "img" / "diagram.svg").write_text("<svg/>")
+    (ws / "gptme.toml").write_text(
+        '[agent]\nname = "Host Demo"\n\n[dashboard]\npages = ["site/*.html", "site/img/*"]\n'
+    )
+    return ws
+
+
+def test_extra_pages_are_copied_and_listed(workspace: Path, tmp_path: Path):
+    out = tmp_path / "out"
+    data = generate(workspace, out)
+
+    assert data["extra_pages"] == [
+        {
+            "title": "Architecture & flow",
+            "description": "How the parts fit.",
+            "page_url": "site/explainer.html",
+        },
+        {"title": "Weekly report", "description": "", "page_url": "site/report.html"},
+    ]
+    # Same relative layout, so the pages' own relative links keep working.
+    assert (out / "site" / "explainer.html").read_text() == (
+        workspace / "site" / "explainer.html"
+    ).read_text()
+    assert (out / "site" / "img" / "diagram.svg").is_file()
+    html = (out / "index.html").read_text()
+    assert '<section id="pages">' in html
+    assert '<a href="site/explainer.html">Architecture &amp; flow</a>' in html
+    assert html.index('href="#pages"') < html.index('href="#guidance"')
+
+
+def test_extra_pages_stay_inside_workspace_and_off_generated_paths(
+    workspace: Path, tmp_path: Path, capsys
+):
+    (tmp_path / "secret.html").write_text("<title>secret</title>")
+    (workspace / "site" / "escape.html").symlink_to(tmp_path / "secret.html")
+    (workspace / "tasks").mkdir()
+    (workspace / "tasks" / "notes.html").write_text("<title>clash</title>")
+    (workspace / "gptme.toml").write_text(
+        '[dashboard]\npages = ["../*.html", "/etc/*", "site/*.html", "tasks/*.html", 3]\n'
+    )
+    out = tmp_path / "out"
+    data = generate(workspace, out)
+
+    urls = [p["page_url"] for p in data["extra_pages"]]
+    assert urls == ["site/explainer.html", "site/report.html"]
+    assert not (out / "site" / "escape.html").exists()
+    assert not (out / "secret.html").exists()
+    assert not (out / "tasks" / "notes.html").exists()
+    err = capsys.readouterr().err
+    assert "'../*.html'" in err and "'/etc/*'" in err
+    assert "tasks/notes.html would overwrite generated output" in err
+
+
+def test_host_stylesheet_header_and_theme_key(workspace: Path, tmp_path: Path):
+    css = tmp_path / "host.css"
+    css.write_text(":root { --accent: #c8621a; }\n")
+    out = tmp_path / "out"
+    generate(
+        workspace,
+        out,
+        stylesheets=[css],
+        header_html='<nav class="host-nav"><a href="/">home</a></nav><!--host-nav-->',
+        theme_key="host-theme",
+    )
+    assert (out / "assets" / "host-0.css").read_text() == css.read_text()
+
+    for page, prefix in (("index.html", ""), ("lessons/workflow/a-lesson.html", "../../")):
+        html = (out / page).read_text()
+        builtin = html.index(f'href="{prefix}assets/dashboard.css"')
+        host = html.index(f'href="{prefix}assets/host-0.css"')
+        assert builtin < host < html.index("</head>"), page
+        # The partial is emitted verbatim (markers survive for the host to fill),
+        # at the top of the page and before any page content.
+        body = html.split("<body>", 1)[1]
+        assert '<div class="host-header"><nav class="host-nav">' in body
+        assert body.index("<!--host-nav-->") < body.index('class="topbar"')
+        assert 'var KEY = "host-theme";' in html
+
+
+def test_defaults_add_no_host_markup(workspace: Path, tmp_path: Path):
+    out = tmp_path / "out"
+    generate(workspace, out)
+    html = (out / "index.html").read_text()
+    assert "host-header" not in html.split("</head>", 1)[1]
+    assert "assets/host-" not in html
+    assert 'var KEY = "gptme-dashboard-theme";' in html
+
+
+def test_data_json_has_schema_version(workspace: Path):
+    data = json.loads(generate_json(workspace))
+    assert data["schema_version"] == DATA_SCHEMA_VERSION == 1
+    assert data["extra_pages"][0]["page_url"] == "site/explainer.html"
+
+
+def test_cli_embedding_flags(workspace: Path, tmp_path: Path):
+    css = tmp_path / "host.css"
+    css.write_text(":root { --bg: #000; }\n")
+    header = tmp_path / "header.html"
+    header.write_text("<!--host-nav-->")
+    out = tmp_path / "out"
+    runner = CliRunner()
+    result = runner.invoke(
+        main,
+        [
+            "generate",
+            "--workspace",
+            str(workspace),
+            "--output",
+            str(out),
+            "--base-url",
+            "-",
+            "--stylesheet",
+            str(css),
+            "--header-file",
+            str(header),
+            "--theme-key",
+            "erbot-theme",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    html = (out / "index.html").read_text()
+    assert "assets/host-0.css" in html and "<!--host-nav-->" in html
+    assert 'var KEY = "erbot-theme";' in html
+
+    bad = runner.invoke(
+        main,
+        ["generate", "--workspace", str(workspace), "--output", str(out), "--theme-key", "a b"],
+    )
+    assert bad.exit_code == 2
+    assert "--theme-key" in bad.output

@@ -21,12 +21,16 @@
 })();
 </script>
 <link rel="stylesheet" href="{{ root_prefix }}assets/dashboard.css">
+{%- for css in host_stylesheets or [] %}
+<link rel="stylesheet" href="{{ root_prefix }}assets/{{ css }}">
+{%- endfor %}
 {#- Per-page additions (custom --templates dirs); the bundled pages use the shared sheet. #}
 <style>{% block extra_style %}{% endblock %}</style>
 {% block extra_head %}{% endblock %}
 </head>
 <body>
 <div class="container{% block container_class %}{% endblock %}">
+{% if header_html %}<div class="host-header">{{ header_html }}</div>{% endif %}
 {% block topbar %}
 <div class="topbar">
   {% block breadcrumb %}<a class="brand" href="{{ root_prefix }}index.html">{{ workspace_name }}</a>{% endblock %}

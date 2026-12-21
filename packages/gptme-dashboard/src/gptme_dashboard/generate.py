@@ -32,11 +32,19 @@ import nh3
 import yaml  # type: ignore[import-untyped]
 from gptme_agent_utils.frontmatter import split_frontmatter
 from jinja2 import Environment, FileSystemLoader
+from markupsafe import Markup
+
 from markdown_it import MarkdownIt
 from pygments import highlight  # type: ignore[import-untyped]
 from pygments.formatters import HtmlFormatter  # type: ignore[import-untyped]
 from pygments.lexers import TextLexer, get_lexer_by_name  # type: ignore[import-untyped]
 
+from .embed import (
+    _THEME_KEY_RE,
+    DATA_SCHEMA_VERSION,
+    scan_extra_pages,
+    write_assets,
+)
 from .task_stores import (
     build_dependency_maps,
     get_task_stores as _get_task_stores,
@@ -2182,6 +2190,7 @@ def collect_workspace_data(
     }
 
     workspace_name = config.get("agent_name", workspace.resolve().name)
+    extra_pages, _ = scan_extra_pages(workspace, config.get("dashboard", {}).get("pages"))
 
     return {
         "workspace_name": workspace_name,
@@ -2200,6 +2209,7 @@ def collect_workspace_data(
         "summaries": summaries,
         "stats": stats,
         "lesson_categories": lesson_categories,
+        "extra_pages": extra_pages,
         "core_files": config.get("prompt_files", []),
         # Opt-in (`[dashboard] core_file_excerpts = true`): core files can be private
         # notes that a published site should not quote. The README preview is
@@ -2234,16 +2244,6 @@ def _priority_options(priorities: Iterable[str]) -> list[str]:
     return known + other + ([""] if "" in present else [])
 
 
-STATIC_DIR = Path(__file__).parent / "static"
-
-
-def write_assets(output: Path) -> None:
-    """Copy the shared stylesheet to ``<output>/assets/`` (every page links it)."""
-    assets = output / "assets"
-    assets.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(STATIC_DIR / "dashboard.css", assets / "dashboard.css")
-
-
 def generate(
     workspace: Path,
     output: Path,
@@ -2255,8 +2255,17 @@ def generate(
     *,
     codesize: dict | None = None,
     task_stores_from_env: bool = False,
+    stylesheets: Iterable[Path] = (),
+    header_html: str = "",
+    theme_key: str = "",
 ) -> dict:
     """Generate static HTML dashboard from workspace.
+
+    Hosts that embed the site in their own dashboard can pass *stylesheets*
+    (copied to ``assets/host-N.css`` and linked after ``dashboard.css`` on every
+    page, typically overriding the colour tokens), *header_html* (trusted HTML
+    placed at the top of every page, e.g. the host's nav) and *theme_key* (the
+    ``localStorage`` key of the light/dark choice, to share it with the host).
 
     Returns the collected workspace data dict so callers can reuse it
     (e.g. for JSON export) without rescanning.
@@ -2275,6 +2284,14 @@ def generate(
         autoescape=True,
     )
     env.filters["mdplain"] = markdown_plain
+    stylesheets = list(stylesheets)
+    if theme_key and not _THEME_KEY_RE.match(theme_key):
+        raise ValueError(f"theme key must match {_THEME_KEY_RE.pattern}: {theme_key!r}")
+    env.globals.update(
+        theme_key=theme_key,
+        header_html=Markup(header_html),  # noqa: S704 - operator-supplied partial
+        host_stylesheets=[f"host-{i}.css" for i in range(len(stylesheets))],
+    )
 
     data = collect_workspace_data(
         workspace,
@@ -2325,7 +2342,14 @@ def generate(
 
     output.mkdir(parents=True, exist_ok=True)
     (output / "index.html").write_text(index_html)
-    write_assets(output)
+    write_assets(output, stylesheets)
+    _, extra_files = scan_extra_pages(
+        workspace, read_workspace_config(workspace).get("dashboard", {}).get("pages"), warn=False
+    )
+    for rel in extra_files:
+        dest = output / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(workspace / rel, dest)
 
     # Map repo-relative source paths -> generated pages, so relative links inside
     # detail-page bodies point at real destinations instead of raw .md files.
@@ -2603,6 +2627,7 @@ def generate_json(
     # irrelevant for index search/filtering and dominate task payload size.
     _TASK_JSON_EXTRA_EXCLUDE = _JSON_EXCLUDE | {"next_action", "waiting_for", "depends"}
     export_data = {
+        "schema_version": DATA_SCHEMA_VERSION,
         **data,
         "lessons": [
             {k: v for k, v in lesson.items() if k not in _JSON_EXCLUDE}

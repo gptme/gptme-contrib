@@ -69,6 +69,9 @@ python3 -m http.server -d _site 8000
 | `--base-url URL` | Base URL for `sitemap.xml` and Atom `feed.xml`. Auto-derived from the GitHub remote (`https://<owner>.github.io/<repo>/`); pass `-` to suppress both |
 | `--include-terminal-tasks` | Include done/cancelled tasks in the index listing (their detail pages are always generated) |
 | `--task-stores-from-env` | Opt into named stores from `GPTODO_TASKS_PATH` instead of workspace tasks (default off) |
+| `--stylesheet FILE` | Host stylesheet, copied to `assets/host-N.css` and linked after the built-in one on every page (repeatable). See [Embedding](#embedding-in-another-dashboard) |
+| `--header-file FILE` | Trusted HTML partial placed at the top of every page, e.g. the host's nav |
+| `--theme-key KEY` | `localStorage` key for the light/dark choice (default `gptme-dashboard-theme`) |
 
 ```bash
 gptme-dashboard generate --workspace . --json | jq '.stats'
@@ -212,6 +215,46 @@ loads after `dashboard.css` and overrides `--bg`, `--surface`, `--border`, `--te
 `--text-dim`, `--accent`, `--accent-dim`, `--code-bg`, `--green`, `--red`, `--orange`,
 `--purple` or `--cyan` restyles every page. Type and spacing are tokens too (`--font`,
 `--mono`, `--fs`, `--fs-sm`, `--sp-1` … `--sp-5`, `--page-width`).
+
+## Embedding in another dashboard
+
+A host dashboard that serves the generated site under one of its own paths (for example
+`/workspace/`) can make it look native without post-processing the HTML. Every link in the
+output is relative, so any mount point works.
+
+```bash
+gptme-dashboard generate --workspace ~/notes --output /srv/site/notes \
+  --stylesheet host-theme.css \
+  --header-file host-nav.html \
+  --theme-key host-theme
+```
+
+- **`--stylesheet`** loads after `dashboard.css`. Overriding the colour tokens (see
+  [Look and theming](#look-and-theming)) restyles every page; a host can repeat its own light
+  and dark palettes there.
+- **`--header-file`** is emitted verbatim in a `.host-header` bar above the dashboard's own
+  top bar on every page: the host's nav, or a marker comment its server replaces per request.
+- **`--theme-key`**: the dashboard stores the light/dark choice in `localStorage` under this
+  key and applies it before first paint. A host on the same origin that uses the same key and
+  the same `data-theme="light|dark"` attribute shares one choice with the site.
+- **Extra pages**: hand-made HTML pages in the workspace can be published with the site and
+  listed in a **Pages** section at the top of the overview:
+
+  ```toml
+  [dashboard]
+  pages = ["site/*.html", "site/img/*"]   # globs, relative to the workspace
+  ```
+
+  Matches are copied to the same relative path in the output, so their own relative links
+  keep working. Only `.html` matches are listed (title from `<title>` or the first `<h1>`,
+  description from `<meta name="description">`). Matches outside the workspace and paths that
+  the generator writes itself (`index.html`, `tasks/`, `lessons/`, `assets/`, …) are skipped
+  with a warning.
+- **`data.json`** is the stable contract for a host that renders its own view. It carries a
+  `schema_version` (currently `1`) that is bumped only when a key is removed or changes meaning.
+
+The live `serve` panels call `/api/*` on the site's origin; under a host that does not proxy
+those, the page stays in its static mode.
 
 ## Custom templates
 
