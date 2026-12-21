@@ -9,7 +9,7 @@ session was graded at the 0.25 floor despite committing.
 
 import pytest
 
-from gptme_sessions.signals import extract_signals_cc, grade_signals
+from gptme_sessions.signals import extract_signals, extract_signals_cc, grade_signals
 
 _BRANCH_LABELS = [
     "master",
@@ -92,3 +92,51 @@ def test_non_commit_bracket_line_is_not_credited(result):
 
     assert signals["git_commits"] == []
     assert grade_signals(signals) < 0.6
+
+
+# Captured from real git; each prints "[detached HEAD <sha>]" for a rewritten commit.
+_REBASE_RUNS = [
+    (
+        "git rebase -i HEAD~2",
+        "Rebasing (2/2)\r[detached HEAD 868424d] c2\n"
+        " Date: Mon Dec 21 04:58:43 2026 +0000\n"
+        " 2 files changed, 2 insertions(+)\n"
+        "\r\x1b[KSuccessfully rebased and updated refs/heads/master.\n",
+    ),
+    (
+        "git rebase --continue",
+        "[detached HEAD 0f01be0] side4\n"
+        " 1 file changed, 1 insertion(+), 1 deletion(-)\n"
+        "\r\x1b[KSuccessfully rebased and updated refs/heads/side.\n",
+    ),
+]
+
+
+@pytest.mark.parametrize(("command", "result"), _REBASE_RUNS)
+def test_rebase_rewrites_are_not_credited_as_commits(command, result):
+    signals = extract_signals_cc(_bash("t1", command, result))
+
+    assert signals["git_commits"] == []
+
+
+@pytest.mark.parametrize(("command", "result"), _REBASE_RUNS)
+def test_rebase_rewrites_are_not_credited_by_gptme_extractor(command, result):
+    msgs = [
+        {"role": "assistant", "content": f"```shell\n{command}\n```"},
+        {"role": "system", "content": result, "timestamp": "2026-12-21T01:00:05Z"},
+    ]
+
+    assert extract_signals(msgs)["git_commits"] == []
+
+
+def test_detached_head_commit_is_credited_by_gptme_extractor():
+    msgs = [
+        {"role": "assistant", "content": '```shell\ngit commit -m "fix: thing"\n```'},
+        {
+            "role": "system",
+            "content": "[detached HEAD abc1234] fix: thing\n 1 file changed",
+            "timestamp": "2026-12-21T01:00:05Z",
+        },
+    ]
+
+    assert extract_signals(msgs)["git_commits"] == ["fix: thing (abc1234)"]
