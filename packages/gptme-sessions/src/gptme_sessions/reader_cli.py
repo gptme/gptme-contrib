@@ -142,6 +142,8 @@ _SINCE_UNIT_DAYS: dict[str, float] = {
 }  # fmt: skip
 
 _SINCE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([a-z]*)")
+# ISO calendar date, as advertised by the ``regrade --since`` help text.
+_SINCE_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def _parse_since(since: str | None) -> float | None:
@@ -149,8 +151,9 @@ def _parse_since(since: str | None) -> float | None:
 
     Accepts compact forms (``90s``, ``30m``, ``2h``, ``7d``, ``2w``), a bare
     number (interpreted as days for backward compatibility — ``30`` == ``30d``),
-    natural phrases (``"2 hours ago"``, ``"30 minutes"``, ``"1 week ago"``), and
-    ``all`` (no filter). Sub-day windows are returned as fractions of a day, so
+    natural phrases (``"2 hours ago"``, ``"30 minutes"``, ``"1 week ago"``),
+    ISO calendar dates (``2026-08-24``, counted from today), and ``all`` (no
+    filter). Sub-day windows are returned as fractions of a day, so
     timestamp filters (``query``, ``runs``) get hour/minute precision rather than
     rounding up to a whole day. The unit ``m`` means *minutes*.
     """
@@ -159,6 +162,12 @@ def _parse_since(since: str | None) -> float | None:
     s = since.strip().lower()
     if s == "all":
         return None
+
+    if _SINCE_DATE_RE.fullmatch(s):
+        try:
+            return max((date.today() - date.fromisoformat(s)).days, 0)
+        except ValueError:
+            pass
 
     match = _SINCE_RE.fullmatch(s)
     if not match and s.endswith("ago"):
