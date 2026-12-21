@@ -427,6 +427,33 @@ def test_file_watcher_start_checks_eligibility_once_per_source(
     assert sorted(checks) == sorted([str(kept.resolve()), str(excluded.resolve())])
 
 
+@pytest.mark.parametrize("exclusion", ["gitignore", "pattern"])
+def test_file_watcher_start_prunes_files_replaced_by_unselected_links(tmp_path, indexer, exclusion):
+    """An eligible alias must not keep old chunks after linking to an excluded target."""
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    subprocess.run(["git", "init", "-q", str(watched)], check=True)
+    alias = watched / "alias.md"
+    kept = watched / "kept.md"
+    alias.write_text("old alias content")
+    kept.write_text("keep this ordinary content")
+    indexer.index_directory(watched, "*.md")
+    indexed_alias = str(alias.resolve())
+    assert indexed_alias in _indexed_sources(indexer)
+
+    target = watched / ("payload.md" if exclusion == "gitignore" else "payload.txt")
+    target.write_text("unselected target content")
+    if exclusion == "gitignore":
+        (watched / ".gitignore").write_text("payload.md\n")
+    alias.unlink()
+    alias.symlink_to(target)
+
+    with FileWatcher(indexer, [str(watched)], pattern="*.md", update_delay=0):
+        sources = _indexed_sources(indexer)
+
+    assert sources == {str(kept.resolve())}
+
+
 def test_file_watcher_start_prunes_deleted_symlink_targets(tmp_path, indexer):
     """An index built before out-of-tree links were refused can hold their targets."""
     outside = tmp_path / "outside"

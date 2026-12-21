@@ -849,7 +849,13 @@ class FileWatcher:
                 # ``index_directory`` only sweeps sources it collects this run,
                 # so an ineligible file is never collected and its old chunks
                 # would stay searchable forever.
-                or (source.startswith(prefix) and not self.event_handler._should_process(source))
+                or (
+                    source.startswith(prefix)
+                    and (
+                        not self.event_handler._should_process(source)
+                        or self.event_handler._links_to_unselected(Path(source))
+                    )
+                )
             )
         }
         for source in sorted(missing):
