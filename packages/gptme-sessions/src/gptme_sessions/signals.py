@@ -159,6 +159,11 @@ _MUTATION_FAILED_RE = re.compile(
 # shell_parse.py; this wrapper only adds the file_writes scratch policy.
 
 
+def _is_journal_path(path: str) -> bool:
+    """A journal file, whether the harness spelled it absolute or relative."""
+    return "/journal/" in path or path.startswith("journal/")
+
+
 def _bash_heredoc_write_paths(cmd: str) -> list[str]:
     """Return non-scratch file paths written via heredoc in a Bash command.
 
@@ -538,7 +543,7 @@ def _detect_codex_shell_file_writes(
         path = write_match.group(1).strip("'\"")
         if path.startswith("/dev/"):
             continue
-        elif "/journal/" in path:
+        elif _is_journal_path(path):
             journal_paths.append(path)
         else:
             file_writes.append(path)
@@ -935,7 +940,7 @@ def extract_signals(msgs: list[dict]) -> dict:
                 if tool in ("save", "write", "patch", "edit"):
                     path = _extract_path_from_args(args_str)
                     if path:
-                        if "/journal/" not in path:
+                        if not _is_journal_path(path):
                             file_writes.append(path)
                             _record_deliverable_detail(
                                 detail_by_value,
@@ -1402,7 +1407,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                         else inp.get("file_path", "")
                     )
                     if path:
-                        if "/journal/" not in path:
+                        if not _is_journal_path(path):
                             file_writes.append(path)
                             _record_deliverable_detail(
                                 detail_by_value,
@@ -1521,11 +1526,11 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                     # (cat > path << EOF) rather than the Write tool, so
                     # Write/Edit alone misses them. Uses tree-sitter-bash when
                     # available for reliable heredoc variant detection.
-                    if "/journal/" in cmd:
+                    if "journal/" in cmd:
                         # Journal paths may sit under /tmp scratch (e.g. tests);
                         # use the unfiltered extractor and route /journal/ below.
                         for jpath in _shell_parse_heredoc_write_paths(cmd):
-                            if "/journal/" not in jpath:
+                            if not _is_journal_path(jpath):
                                 continue
                             # Resolve common shell date expansions using
                             # trajectory timestamps (more reliable than wall clock).
@@ -2559,7 +2564,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                         re.MULTILINE,
                     ):
                         path = patch_match.group(1).strip()
-                        if "/journal/" in path or path.startswith("journal/"):
+                        if _is_journal_path(path):
                             journal_paths.append(path)
                         else:
                             file_writes.append(path)
@@ -2781,7 +2786,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                     path = raw_path.strip()
                     if not path:
                         continue
-                    if "/journal/" in path or path.startswith("journal/"):
+                    if _is_journal_path(path):
                         journal_paths.append(path)
                         continue
                     file_writes.append(path)
@@ -2900,7 +2905,7 @@ def extract_signals_copilot(msgs: list[dict]) -> dict:
                     else:
                         path = ""
                     if path:
-                        if "/journal/" not in path:
+                        if not _is_journal_path(path):
                             file_writes.append(path)
                             _record_deliverable_detail(
                                 detail_by_value,
@@ -3401,7 +3406,7 @@ def extract_signals_pi(msgs: list[dict]) -> dict:
                     path = arguments.get("path") or arguments.get("file_path")
                     if isinstance(path, str) and path:
                         normalized_path = path.replace("\\", "/")
-                        if "/journal/" in normalized_path or normalized_path.startswith("journal/"):
+                        if _is_journal_path(normalized_path):
                             journal_paths.append(path)
                         else:
                             file_writes.append(path)
@@ -3683,7 +3688,7 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
             if tool_name in _GROK_WRITE_TOOLS:
                 path = raw_input.get("path", "")
                 if path:
-                    if "/journal/" in path:
+                    if _is_journal_path(path):
                         journal_paths.append(path)
                     else:
                         file_writes.append(path)
