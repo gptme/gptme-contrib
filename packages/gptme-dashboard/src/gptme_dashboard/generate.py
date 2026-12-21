@@ -1151,10 +1151,14 @@ def scan_lessons(workspace: Path, source: str = "") -> list[dict]:
         return []
 
     lessons = []
+    dangling = 0
     for md in sorted(lessons_dir.rglob("*.md")):
+        if md.name == "README.md":
+            continue
         # A fresh agent-template clone without `git submodule update` has
         # lessons symlinked into a missing submodule; skip what cannot be read.
-        if md.name == "README.md" or not md.is_file():
+        if not md.is_file():
+            dangling += 1
             continue
         rel = md.relative_to(lessons_dir)
         category = rel.parts[0] if len(rel.parts) > 1 else "uncategorized"
@@ -1195,6 +1199,13 @@ def scan_lessons(workspace: Path, source: str = "") -> list[dict]:
 
         lessons.append(entry)
 
+    if dangling:
+        logger.warning(
+            "skipped %d unreadable lesson file(s) under %s (dangling symlinks? "
+            "try `git submodule update --init`)",
+            dangling,
+            lessons_dir,
+        )
     return lessons
 
 
@@ -1318,8 +1329,12 @@ def scan_skills(workspace: Path, source: str = "") -> list[dict]:
         return []
 
     skills = []
-    for skill_md in sorted(skills_dir.rglob("SKILL.md")):
+    dangling = 0
+    # The wildcard keeps dangling symlinks in the results on every Python:
+    # 3.11's rglob drops non-existent matches for a literal name like "SKILL.md".
+    for skill_md in sorted(skills_dir.rglob("SKILL.m[d]")):
         if not skill_md.is_file():  # dangling symlink (uninitialised submodule)
+            dangling += 1
             continue
         fm, body = parse_frontmatter(skill_md)
         name = fm.get("name")
@@ -1363,6 +1378,13 @@ def scan_skills(workspace: Path, source: str = "") -> list[dict]:
 
         skills.append(entry)
 
+    if dangling:
+        logger.warning(
+            "skipped %d unreadable SKILL.md file(s) under %s (dangling symlinks? "
+            "try `git submodule update --init`)",
+            dangling,
+            skills_dir,
+        )
     return skills
 
 
