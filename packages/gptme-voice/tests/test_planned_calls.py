@@ -510,7 +510,7 @@ def test_a_rejected_fulfillment_attempt_owes_the_skip_question(tmp_path):
     """2026-12-21: a paraphrased brief, a rejected "Yeah, but ..." and no re-ask."""
     plan = register(tmp_path)
     turns = [
-        say("assistant", "Quick rundown: the release only waits on one confirmation."),
+        say("assistant", "Quick rundown: the release shipped, nothing else waits."),
         say("assistant", "Does that cover the daily standup, so I can skip"),
         say("user", "Yeah But you have a post-call session."),
     ]
@@ -524,6 +524,12 @@ def test_a_rejected_fulfillment_attempt_owes_the_skip_question(tmp_path):
     assert owed() is None
     assert owed(attempted={plan["plan_id"]}) == skip_question(plan)
     assert owed(attempted={"another-plan"}) is None
+    # A reflexive attempt on an unrelated call owes nothing.
+    unrelated = [say("assistant", "Hi Erik."), say("user", "Yeah, hi")]
+    assert (
+        unasked_skip_question(str(tmp_path), [plan], unrelated, {plan["plan_id"]})
+        is None
+    )
     asked = [*turns, say("assistant", QUESTION)]
     assert (
         unasked_skip_question(str(tmp_path), [plan], asked, {plan["plan_id"]}) is None
