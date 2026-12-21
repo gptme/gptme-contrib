@@ -143,6 +143,20 @@ h3 { font-size: var(--fs); font-weight: 650; }
 }
 .container.prose-page { max-width: var(--prose-width); }
 
+/* ---------------------------------------------------------------- host header */
+
+/* `--header-file` partial: the embedding host's own bar (nav, links), above ours. */
+.host-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--sp-2) var(--sp-4);
+  padding: var(--sp-2) 0;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: var(--fs-sm);
+}
+.host-header + .topbar { min-height: 0; }
+
 /* ---------------------------------------------------------------- top bar */
 
 .topbar {
