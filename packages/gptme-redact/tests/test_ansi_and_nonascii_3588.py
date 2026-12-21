@@ -20,6 +20,9 @@ TOKEN = "abcdefghijklmnopqrstuvwxyz0123456789"
         f"\x1b(B\x1b[mDB_PASSWORD={VALUE}",  # tput sgr0
         f"\\u001b(B\\u001b[mPASSWORD={VALUE}",  # tput sgr0 in JSON
         f"\\u001b(B\\u001b[mBearer {TOKEN}",
+        f"\\u001b]0;title\\u0007DB_PASSWORD={VALUE}",  # OSC in JSON
+        f"\\033]8;;https://example.com\\aPASSWORD={VALUE}",
+        f"\\u001b]0;title\\u001b\\\\PASSWORD={VALUE}",
         f"请设置DB_PASSWORD={VALUE}",
         f"clé_API_KEY={VALUE}",
         f"ключ_TOKEN={VALUE}",

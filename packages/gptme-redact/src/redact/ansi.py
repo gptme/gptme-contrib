@@ -21,6 +21,10 @@ _ANSI_RE = re.compile(
     r"|[()][A-Za-z0-9]|[=>78]"  # charset and keypad/cursor modes (``tput sgr0``)
     r")"
     r"|\x1b\][^\x07\x1b]*+(?:\x07|\x1b\\)"  # OSC (titles, hyperlinks)
+    # OSC in serialised form, ended by a serialised BEL or ESC-backslash. The
+    # body stops at any backslash, so an unterminated one is not rescanned.
+    r"|\\(?:u001[bB]|x1[bB]|033|e)\][^\x07\x1b\\\r\n]*+"
+    r"(?:\x07|\\(?:u0007|x07|007|a)|" + _ESC + r"\\{1,2})"
 )
 
 
