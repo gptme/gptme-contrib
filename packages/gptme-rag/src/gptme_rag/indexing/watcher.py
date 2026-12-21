@@ -475,16 +475,22 @@ class IndexEventHandler(FileSystemEventHandler):
                     try:
                         # Index the file
                         n_indexed = self.indexer.index_file(dest_path, allowed_roots=self._roots)
+
+                        # Clear search cache to ensure fresh results. A
+                        # tombstone reindex (zero documents) also changes what
+                        # is searchable, so this must precede the early break.
+                        self.indexer.cache.clear()
+
                         if n_indexed == 0:
                             # Nothing was indexed (the destination resolved
                             # outside the roots, or the file is empty); retrying
                             # only widens the window in which a link can be
-                            # swapped in.
+                            # swapped in. An escaping link's old chunks sit under
+                            # the lexical source, so drop them as _update_file does.
+                            if self._leaves_roots(dest_path):
+                                self._drop_replaced_source(dest_path)
                             logger.warning(f"No documents indexed for moved file: {dest_path}")
                             break
-
-                        # Clear search cache to ensure fresh results for verification
-                        self.indexer.cache.clear()
 
                         # Verify the update with content-based search
                         results, _, _ = self.indexer.search(

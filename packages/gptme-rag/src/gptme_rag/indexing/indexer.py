@@ -28,7 +28,7 @@ from ..embeddings import (
     ModernBERTEmbedding,
     OpenRouterEmbedding,
 )
-from .document import Document
+from .document import Document, PathEscapedRootsError
 from .document_processor import DocumentProcessor
 from .gc import _WRITER_LOCK_NAME, index_writer_lock
 from .search_cache import (
@@ -2290,8 +2290,8 @@ class Indexer:
             glob_pattern: Pattern to match files (only used for directories)
             file_limit: Maximum number of files to return
             allowed_roots: Resolved directories a single file must stay inside.
-                The check runs on the same resolution that is then opened, so a
-                link swapped in after a caller's own check cannot escape.
+                This is a pre-filter on the resolved path; the binding check is
+                made again on the opened descriptor in ``Document.from_file``.
 
         Returns:
             Set of valid file paths
@@ -2441,7 +2441,16 @@ class Indexer:
         for file_path in sorted(valid_files, key=lambda x: len(x.parts)):
             logger.debug(f"Processing {file_path}")
             try:
-                chunks = list(Document.from_file(file_path, processor=self.processor))
+                chunks = list(
+                    Document.from_file(
+                        file_path, processor=self.processor, allowed_roots=allowed_roots
+                    )
+                )
+            except PathEscapedRootsError as e:
+                # Swapped for a link after the resolve above: skip, like the
+                # pre-filter does, rather than read outside the roots.
+                logger.warning(f"Skipping {file_path}: {e}")
+                continue
             except OSError as e:
                 if not is_dir:
                     raise  # an explicitly requested file stays a hard error

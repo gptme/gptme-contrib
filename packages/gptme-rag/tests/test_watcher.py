@@ -525,6 +525,26 @@ def test_watcher_empty_file_invalidates_cached_search(tmp_path, indexer):
     assert indexer.search("stale zebra content", n_results=1)[0] == []
 
 
+def test_watcher_move_of_empty_file_invalidates_cached_search(tmp_path, indexer):
+    """Moving an empty file over an indexed one must clear cached results.
+
+    The tombstone reindex returns zero documents and breaks out of the
+    verification loop; the cache clear has to happen before that break.
+    """
+    dest = (tmp_path / "note.md").resolve()
+    dest.write_text("stale zebra content")
+    handler = IndexEventHandler(indexer)
+    handler._update_file(dest)
+    assert indexer.search("stale zebra content", n_results=1)[0]
+
+    src = tmp_path / "note.md.tmp"
+    src.write_text("")
+    src.replace(dest)
+    handler._process_move(FileMovedEvent(str(src), str(dest)))
+
+    assert indexer.search("stale zebra content", n_results=1)[0] == []
+
+
 def test_watcher_move_keeps_dest_chunks_when_reindex_fails(tmp_path):
     """Atomic-save on_moved must not drop the destination before reindex."""
     src = tmp_path / "note.md.tmp"

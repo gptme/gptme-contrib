@@ -1,11 +1,44 @@
+import errno
 import hashlib
-from collections.abc import Generator
+import os
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from .document_processor import DocumentProcessor
+
+
+class PathEscapedRootsError(OSError):
+    """The file that was opened is not inside any allowed root."""
+
+
+def _read_within_roots(path: Path, allowed_roots: Sequence[Path]) -> tuple[bytes, float]:
+    """Read ``path`` and its mtime, checking the opened file against the roots.
+
+    The check binds to the descriptor, not the name, so a link swapped in
+    after an earlier path check cannot redirect the read: the leaf is opened
+    with ``O_NOFOLLOW``, and where ``/proc/self/fd`` exists the descriptor's
+    real path is compared against ``allowed_roots`` (catching a swapped
+    parent directory too).
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise PathEscapedRootsError(errno.ELOOP, "path became a symlink", str(path)) from e
+        raise
+    with os.fdopen(fd, "rb") as f:
+        fd_link = Path(f"/proc/self/fd/{fd}")
+        if fd_link.exists():
+            opened = Path(os.readlink(fd_link))
+            if not any(opened.is_relative_to(root) for root in allowed_roots):
+                raise PathEscapedRootsError(
+                    errno.EXDEV, f"opened file resolves to {opened}", str(path)
+                )
+        mtime = os.fstat(f.fileno()).st_mtime
+        return f.read(), mtime
 
 
 def xml_file(lang: str, code: str) -> str:
@@ -34,24 +67,31 @@ class Document:
         cls,
         path: Path,
         processor: DocumentProcessor | None = None,
+        allowed_roots: Sequence[Path] | None = None,
     ) -> Generator["Document", None, None]:
         """Create Document(s) from a file.
 
         Args:
             path: Path to the file
             processor: Optional DocumentProcessor for chunking
+            allowed_roots: When given, the opened file must lie inside one of
+                these resolved directories, else ``PathEscapedRootsError``.
 
         Yields:
             Document instances, either a single document or multiple chunks
         """
-        last_modified = datetime.fromtimestamp(path.stat().st_mtime)
         # Content hash is the primary change-detection key: it survives mtime-only
         # rewrites (git restore/checkout, worktree churn) that would otherwise force
         # a full re-embed of an unchanged file. Falls back to mtime in cli.py when a
         # stored document predates this field.
         # Read once so the stored hash and the indexed text cannot diverge if the
         # file is rewritten between a hash pass and a later content read.
-        file_bytes = path.read_bytes()
+        if allowed_roots is None:
+            mtime = path.stat().st_mtime
+            file_bytes = path.read_bytes()
+        else:
+            file_bytes, mtime = _read_within_roots(path, allowed_roots)
+        last_modified = datetime.fromtimestamp(mtime)
         content_hash = hashlib.sha256(file_bytes).hexdigest()
         base_metadata = {
             "source": str(path),
