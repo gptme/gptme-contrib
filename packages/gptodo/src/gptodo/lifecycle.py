@@ -412,6 +412,11 @@ def transform_post(
             # really stuck?" and is meaningless once the task is closed.
             "first_waiting_since",
             "waiting_spell_count",
+            # Wait-review handles from a waiting spell: a terminal task has no
+            # wait left to review or recheck (TASKS.md: terminal tasks carry no
+            # wait fields).
+            "review_by",
+            "recheck_after",
         )
         # An explicit value for a field the strip is about to drop would be
         # reported as a successful edit while writing nothing. Refuse instead;
