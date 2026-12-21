@@ -15,7 +15,7 @@ import json
 import math
 import re
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -152,7 +152,7 @@ def _parse_since(since: str | None) -> float | None:
     Accepts compact forms (``90s``, ``30m``, ``2h``, ``7d``, ``2w``), a bare
     number (interpreted as days for backward compatibility — ``30`` == ``30d``),
     natural phrases (``"2 hours ago"``, ``"30 minutes"``, ``"1 week ago"``),
-    ISO calendar dates (``2026-08-24``, counted from today), and ``all`` (no
+    ISO calendar dates (``2026-08-24``, starting at midnight UTC), and ``all`` (no
     filter). Sub-day windows are returned as fractions of a day, so
     timestamp filters (``query``, ``runs``) get hour/minute precision rather than
     rounding up to a whole day. The unit ``m`` means *minutes*.
@@ -165,9 +165,14 @@ def _parse_since(since: str | None) -> float | None:
 
     if _SINCE_DATE_RE.fullmatch(s):
         try:
-            return max((date.today() - date.fromisoformat(s)).days, 0)
+            start = datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
         except ValueError:
             pass
+        else:
+            now = datetime.now(timezone.utc)
+            if start > now:
+                raise click.BadParameter("date must not be in the future", param_hint="'--since'")
+            return (now - start).total_seconds() / 86400
 
     match = _SINCE_RE.fullmatch(s)
     if not match and s.endswith("ago"):
@@ -182,7 +187,7 @@ def _parse_since(since: str | None) -> float | None:
         if unit in _SINCE_UNIT_DAYS:
             return value * _SINCE_UNIT_DAYS[unit]
     raise click.BadParameter(
-        f"invalid value {since!r} (expected e.g. 90s, 30m, 2h, 7d, 2w, '2 hours ago', or 'all')",
+        f"invalid value {since!r} (expected e.g. 90s, 30m, 2h, 7d, 2w, '2 hours ago', YYYY-MM-DD, or 'all')",
         param_hint="'--since'",
     )
 
@@ -311,10 +316,13 @@ def discover(
     Use --unsynced to list only sessions pending import.
     """
     roots = _parse_roots(root_specs)
-    since_days = _parse_since(since) or 7
+    parsed_since = _parse_since(since)
+    since_days = parsed_since if parsed_since is not None else 7
     today = date.today()
     # Discovery scans whole-day session dirs; round sub-day windows up to a day.
     start = today - timedelta(days=math.ceil(since_days))
+    if since and _SINCE_DATE_RE.fullmatch(since.strip()):
+        start = date.fromisoformat(since.strip())
 
     discovered: list[dict[str, Any]] = []
     for name, date_key in _DISCOVER_DATE_KEYS:
