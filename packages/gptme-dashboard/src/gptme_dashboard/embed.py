@@ -134,3 +134,18 @@ def scan_extra_pages(
                 title, description = _html_title_and_description(path)
                 pages.append({"title": title, "description": description, "page_url": rel})
     return pages, files
+
+
+def resolve_extra_pages(
+    workspace: Path, configured: object, extra: Iterable[str] = ()
+) -> tuple[list[dict], list[str]]:
+    """``[dashboard] pages`` (*configured*) plus host globs (*extra*), resolved.
+
+    Warnings for the configured globs were already printed while collecting the
+    workspace data, so they are repeated only when the host added globs.
+    """
+    extra = list(extra)
+    if isinstance(configured, str):
+        configured = [configured]
+    patterns = [*configured, *extra] if isinstance(configured, list) else extra
+    return scan_extra_pages(workspace, patterns, warn=bool(extra))

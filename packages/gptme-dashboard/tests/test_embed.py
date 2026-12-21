@@ -180,3 +180,14 @@ def test_cli_page_flag_adds_to_toml_pages(workspace: Path, tmp_path: Path):
     assert (out / "site" / "img" / "diagram.svg").is_file()
     assert not (out / "site" / "explainer.html").exists()
     assert '<a href="site/report.html">Weekly report</a>' in (out / "index.html").read_text()
+
+
+def test_cli_page_flag_in_stdout_json_mode(workspace: Path):
+    """`--json` without `--output` lists `--page` matches too."""
+    (workspace / "gptme.toml").unlink()
+    result = CliRunner().invoke(
+        main, ["generate", "--workspace", str(workspace), "--json", "--page", "site/report.html"]
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert [p["page_url"] for p in data["extra_pages"]] == ["site/report.html"]

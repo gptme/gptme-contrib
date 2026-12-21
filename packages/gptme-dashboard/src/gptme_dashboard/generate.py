@@ -42,6 +42,7 @@ from pygments.lexers import TextLexer, get_lexer_by_name  # type: ignore[import-
 from .embed import (
     _THEME_KEY_RE,
     DATA_SCHEMA_VERSION,
+    resolve_extra_pages,
     scan_extra_pages,
     write_assets,
 )
@@ -2306,14 +2307,8 @@ def generate(
     if codesize is not None:
         data["codesize"] = codesize
 
-    toml_pages = read_workspace_config(workspace).get("dashboard", {}).get("pages") or []
-    if isinstance(toml_pages, str):
-        toml_pages = [toml_pages]
-    pages = list(pages)
-    data["extra_pages"], extra_files = scan_extra_pages(
-        workspace,
-        [*toml_pages, *pages] if isinstance(toml_pages, list) else pages,
-        warn=bool(pages),
+    data["extra_pages"], extra_files = resolve_extra_pages(
+        workspace, read_workspace_config(workspace).get("dashboard", {}).get("pages"), pages
     )
 
     template = env.get_template("index.html")
@@ -2355,10 +2350,6 @@ def generate(
     output.mkdir(parents=True, exist_ok=True)
     (output / "index.html").write_text(index_html)
     write_assets(output, stylesheets)
-    for rel in extra_files:
-        dest = output / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(workspace / rel, dest)
     for rel in extra_files:
         dest = output / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2614,8 +2605,11 @@ def generate_json(
     *,
     codesize: dict | None = None,
     task_stores_from_env: bool = False,
+    pages: Iterable[str] = (),
 ) -> str:
     """Generate JSON data dump from workspace.
+
+    *pages* adds globs to ``[dashboard] pages`` for the ``extra_pages`` listing.
 
     If output is provided, writes data.json to that directory.
     Returns the JSON string in all cases.
@@ -2633,6 +2627,11 @@ def generate_json(
             task_stores_from_env=task_stores_from_env,
         )
     )
+    if pages:
+        listed, _ = resolve_extra_pages(
+            workspace, read_workspace_config(workspace).get("dashboard", {}).get("pages"), pages
+        )
+        data = {**data, "extra_pages": listed}
     # Exclude large fields (body, all_keywords) from JSON export — they are only
     # needed for HTML page generation and would bloat data.json unnecessarily.
     _JSON_EXCLUDE = {"body", "all_keywords"}

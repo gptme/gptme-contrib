@@ -227,6 +227,7 @@ def generate(
                     omit_terminal_tasks=omit_terminal,
                     codesize=codesize_data,
                     task_stores_from_env=task_stores_from_env,
+                    pages=pages,
                 )
             )
             return
