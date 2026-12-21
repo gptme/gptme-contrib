@@ -2,6 +2,7 @@
 
 import logging
 import os
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -367,6 +368,25 @@ def test_file_watcher_start_prunes_files_deleted_while_stopped(tmp_path, indexer
 
     assert str(kept.resolve()) in sources
     assert str(gone.resolve()) not in sources
+
+
+def test_file_watcher_start_prunes_files_ignored_while_stopped(tmp_path, indexer):
+    """A file gitignored while no watcher ran is dropped when it starts again."""
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    subprocess.run(["git", "init", "-q", str(watched)], check=True)
+    secret = watched / "secret.md"
+    kept = watched / "kept.md"
+    secret.write_text("sensitive content")
+    kept.write_text("ordinary content")
+    indexer.index_directory(watched, "**/*.*")
+    (watched / ".gitignore").write_text("secret.md\n")
+
+    with FileWatcher(indexer, [str(watched)], update_delay=0):
+        sources = _indexed_sources(indexer)
+
+    assert str(kept.resolve()) in sources
+    assert str(secret.resolve()) not in sources
 
 
 def test_file_watcher_start_prunes_deleted_symlink_targets(tmp_path, indexer):

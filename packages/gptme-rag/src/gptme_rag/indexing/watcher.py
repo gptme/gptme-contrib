@@ -818,7 +818,7 @@ class FileWatcher:
         time.sleep(self.startup_delay)
 
     def _prune_missing_sources(self, path: Path) -> None:
-        """Drop indexed sources under ``path`` whose file no longer exists."""
+        """Drop indexed sources under ``path`` that are gone or no longer eligible."""
         root = str(path.resolve())
         prefix = root.rstrip(os.sep) + os.sep
         # A symlinked file is stored under its target, which may lie outside
@@ -843,6 +843,12 @@ class FileWatcher:
                     source.startswith(prefix)
                     and not Path(os.path.realpath(source)).is_relative_to(root)
                 )
+                # A file that stopped being eligible while no watcher ran (now
+                # gitignored, or no longer matching the pattern). The following
+                # ``index_directory`` only sweeps sources it collects this run,
+                # so an ineligible file is never collected and its old chunks
+                # would stay searchable forever.
+                or (source.startswith(prefix) and not self.event_handler._should_process(source))
             )
         }
         for source in sorted(missing):
