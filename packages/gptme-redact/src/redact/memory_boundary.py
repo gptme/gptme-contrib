@@ -31,7 +31,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -528,6 +530,33 @@ def _validate_root(root: str | Path) -> Path:
     return base
 
 
+def _unreadable_dir_verdict(dir_path: Path, *, base: Path) -> Verdict:
+    """Fail-closed verdict for a directory that could not be listed or searched."""
+    try:
+        rel = dir_path.relative_to(base)
+    except ValueError:
+        rel = Path(dir_path.name)
+    return Verdict(
+        path=_safe_metadata(str(rel)),
+        classification="ambiguous_leakage",
+        confidence=0.0,
+        rationale=(
+            "directory could not be listed; contents were not inspected; "
+            "requires operator review"
+        ),
+        provenance={
+            "layer": "unknown",
+            "name": _safe_metadata(rel.name or base.name),
+            "supersedes": None,
+        },
+        migration_preview={
+            "action": "refuse",
+            "target_layer": None,
+            "warnings": ["directory could not be read; contents were not audited"],
+        },
+    )
+
+
 def audit_workspace(root: str | Path) -> AuditResult:
     """Walk ``root`` (or ``root/workspace`` when present) and classify every file.
 
@@ -538,11 +567,46 @@ def audit_workspace(root: str | Path) -> AuditResult:
     workspace = base / "workspace"
     scan_root = workspace if workspace.is_dir() and not workspace.is_symlink() else base
 
-    result = AuditResult()
-    for file_path in sorted(
-        p for p in scan_root.rglob("*") if p.is_symlink() or p.is_file()
+    file_paths: set[Path] = set()
+    unreadable_dirs: set[Path] = set()
+
+    def _on_walk_error(err: OSError) -> None:
+        failed = Path(err.filename) if err.filename else scan_root
+        unreadable_dirs.add(failed)
+
+    for dirpath, dirnames, filenames in os.walk(
+        scan_root, onerror=_on_walk_error, followlinks=False
     ):
-        result.verdicts.append(classify_file(file_path, root=base))
+        current = Path(dirpath)
+        for dirname in dirnames:
+            d_path = current / dirname
+            try:
+                st = os.lstat(d_path)
+            except OSError:
+                unreadable_dirs.add(current)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                file_paths.add(d_path)
+        for filename in filenames:
+            f_path = current / filename
+            try:
+                st = os.lstat(f_path)
+            except OSError:
+                unreadable_dirs.add(current)
+                continue
+            if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
+                file_paths.add(f_path)
+
+    result = AuditResult()
+    ordered = sorted(
+        [(p, False) for p in file_paths] + [(p, True) for p in unreadable_dirs],
+        key=lambda item: item[0],
+    )
+    for path, is_unreadable_dir in ordered:
+        if is_unreadable_dir:
+            result.verdicts.append(_unreadable_dir_verdict(path, base=base))
+        else:
+            result.verdicts.append(classify_file(path, root=base))
 
     _mark_conflicts(result)
     return result

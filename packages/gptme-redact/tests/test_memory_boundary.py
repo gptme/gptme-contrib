@@ -8,6 +8,7 @@ Exercises the fixture workspace shipped in slice 1.1/1.2 of
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -636,3 +637,82 @@ def test_uninspectable_content_cache_marker_is_surfaced(tmp_path: Path):
     assert verdict.migration_preview["action"] == "refuse"
     preview = preview_migration(tmp_path).to_dict()
     assert "notes.md" in json.dumps(preview["requires_operator"])
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable directories",
+)
+@pytest.mark.parametrize("mode", [0o000, 0o444], ids=["chmod-000", "chmod-444"])
+def test_unreadable_directory_is_refused_and_blocks_migration(
+    tmp_path: Path, mode: int
+):
+    """An unreadable or unsearchable directory must not be silently omitted."""
+    ws = tmp_path / "workspace"
+    locked = ws / "locked"
+    locked.mkdir(parents=True)
+    (locked / "leak.md").write_text("password: hunter2hunter2xx\n", encoding="utf-8")
+    (ws / "clean.md").write_text(
+        "---\nstatus: durable\nlayer: project\nname: clean\n---\nSafe note.\n",
+        encoding="utf-8",
+    )
+
+    locked.chmod(mode)
+    try:
+        result = audit_workspace(tmp_path)
+        verdict = _verdict_by_suffix(result, "workspace/locked")
+        assert verdict.classification == "ambiguous_leakage"
+        assert verdict.confidence == 0.0
+        assert verdict.migration_preview["action"] == "refuse"
+        assert verdict.migration_preview["target_layer"] is None
+
+        preview = preview_migration(tmp_path)
+        assert preview.safe_to_proceed is False
+        assert any(
+            item["path"] == "workspace/locked" for item in preview.requires_operator
+        )
+    finally:
+        locked.chmod(0o755)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable directories",
+)
+def test_unreadable_directory_with_credential_name_is_redacted(tmp_path: Path):
+    """Unreadable directory paths still pass through _safe_metadata redaction."""
+    ws = tmp_path / "workspace"
+    secret_dir = ws / "password=hunter2hunter2xx"
+    secret_dir.mkdir(parents=True)
+    (secret_dir / "note.md").write_text("ok\n", encoding="utf-8")
+
+    secret_dir.chmod(0o000)
+    try:
+        result = audit_workspace(tmp_path)
+        assert len(result.verdicts) == 1
+        verdict = result.verdicts[0]
+        assert verdict.classification == "ambiguous_leakage"
+        assert "hunter2" not in verdict.path
+        assert "hunter2" not in verdict.provenance["name"]
+        assert verdict.path.startswith("[REDACTED:sha256:")
+    finally:
+        secret_dir.chmod(0o755)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable directories",
+)
+def test_unreadable_workspace_root_is_refused(tmp_path: Path):
+    """If workspace/ itself cannot be listed, the audit refuses rather than returning empty."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "note.md").write_text("ok\n", encoding="utf-8")
+
+    ws.chmod(0o000)
+    try:
+        preview = preview_migration(tmp_path)
+        assert preview.safe_to_proceed is False
+        assert any(item["path"] == "workspace" for item in preview.requires_operator)
+    finally:
+        ws.chmod(0o755)
