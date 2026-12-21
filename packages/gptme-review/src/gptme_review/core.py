@@ -1577,30 +1577,39 @@ def commentable_lines(diff: str) -> dict[str, set[int]]:
     result: dict[str, set[int]] = {}
     path: str | None = None
     lineno = 0
-    for raw in diff.splitlines():
-        if raw.startswith("+++ "):
+    old_left = new_left = 0
+    # Only LF separates Git records; source Unicode separators are content.
+    # Hunk counts decide where a hunk ends, so an added line whose content
+    # starts with ``++ b/`` is not mistaken for a file header (#3574).
+    for raw in diff.split("\n"):
+        if old_left or new_left:
+            if raw.startswith(("+", " ")):
+                if path is not None:
+                    result[path].add(lineno)
+                lineno += 1
+                new_left -= 1
+            if raw.startswith(("-", " ")):
+                old_left -= 1
+            continue
+        if raw.startswith("diff --git "):
+            path = None
+        elif raw.startswith("+++ "):
             target = _unquote_path(raw[4:].split("\t", 1)[0])
             path = target.removeprefix("b/")
             if path == "/dev/null":
                 path = None
-            elif path is not None:
+            else:
                 result.setdefault(path, set())
-            continue
-        if path is None:
-            continue
-        m = _HUNK_RE.match(raw)
-        if m:
+        elif m := _HUNK_RE.match(raw):
             lineno = int(m.group(1))
-            continue
-        if raw.startswith("+"):
-            result[path].add(lineno)
-            lineno += 1
-        elif raw.startswith(("-", "\\")):
-            continue
-        elif raw.startswith(" "):
-            result[path].add(lineno)
-            lineno += 1
+            new_left = int(m.group(2)) if m.group(2) is not None else 1
+            old_left = _hunk_old_count(raw)
     return result
+
+
+def _hunk_old_count(header: str) -> int:
+    m = re.match(r"^@@ -\d+(?:,(\d+))? ", header)
+    return int(m.group(1)) if m and m.group(1) is not None else 1
 
 
 def added_lines(diff: str) -> dict[str, set[int]]:
@@ -1673,7 +1682,14 @@ def rank_changed_paths_by_hunks(diff: str) -> list[str]:
     order: list[str] = []
     counts: dict[str, int] = {}
     path: str | None = None
-    for raw in diff.splitlines():
+    old_left = new_left = 0
+    for raw in diff.split("\n"):
+        if old_left or new_left:
+            if raw.startswith(("+", " ")):
+                new_left -= 1
+            if raw.startswith(("-", " ")):
+                old_left -= 1
+            continue
         if raw.startswith("diff --git "):
             path = None
         elif raw.startswith("+++ "):
@@ -1684,8 +1700,11 @@ def rank_changed_paths_by_hunks(diff: str) -> list[str]:
             elif path not in counts:
                 order.append(path)
                 counts[path] = 0
-        elif path is not None and _HUNK_RE.match(raw):
-            counts[path] += 1
+        elif m := _HUNK_RE.match(raw):
+            if path is not None:
+                counts[path] += 1
+            new_left = int(m.group(2)) if m.group(2) is not None else 1
+            old_left = _hunk_old_count(raw)
     position = {path: index for index, path in enumerate(order)}
     ranked = sorted(order, key=lambda item: (-counts[item], position[item]))
     return [item for item in ranked if not is_lockfile(item)] or ranked
