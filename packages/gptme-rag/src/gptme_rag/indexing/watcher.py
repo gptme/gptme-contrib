@@ -818,7 +818,7 @@ class FileWatcher:
         time.sleep(self.startup_delay)
 
     def _prune_missing_sources(self, path: Path) -> None:
-        """Drop indexed sources under ``path`` whose file no longer exists."""
+        """Drop indexed sources under ``path`` that are gone or no longer eligible."""
         root = str(path.resolve())
         prefix = root.rstrip(os.sep) + os.sep
         # A symlinked file is stored under its target, which may lie outside
@@ -830,18 +830,31 @@ class FileWatcher:
             if link.is_symlink() and not os.path.exists(link)
         }
         metadatas = self.indexer.collection.get(include=["metadatas"])["metadatas"] or []
+        sources = {
+            source for meta in metadatas if meta and isinstance(source := meta.get("source"), str)
+        }
         missing = {
             source
-            for meta in metadatas
-            if meta
-            and isinstance(source := meta.get("source"), str)
-            and (source == root or source.startswith(prefix) or source in dangling)
+            for source in sources
+            if (source == root or source.startswith(prefix) or source in dangling)
             and (
                 not os.path.isfile(source)
                 # A file under root that was replaced by a link to outside it.
                 or (
                     source.startswith(prefix)
                     and not Path(os.path.realpath(source)).is_relative_to(root)
+                )
+                # A file that stopped being eligible while no watcher ran (now
+                # gitignored, or no longer matching the pattern). The following
+                # ``index_directory`` only sweeps sources it collects this run,
+                # so an ineligible file is never collected and its old chunks
+                # would stay searchable forever.
+                or (
+                    source.startswith(prefix)
+                    and (
+                        not self.event_handler._should_process(source)
+                        or self.event_handler._links_to_unselected(Path(source))
+                    )
                 )
             )
         }

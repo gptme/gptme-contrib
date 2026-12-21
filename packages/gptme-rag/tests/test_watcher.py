@@ -2,6 +2,7 @@
 
 import logging
 import os
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -367,6 +368,90 @@ def test_file_watcher_start_prunes_files_deleted_while_stopped(tmp_path, indexer
 
     assert str(kept.resolve()) in sources
     assert str(gone.resolve()) not in sources
+
+
+def test_file_watcher_start_prunes_files_ignored_while_stopped(tmp_path, indexer):
+    """A file gitignored while no watcher ran is dropped when it starts again."""
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    subprocess.run(["git", "init", "-q", str(watched)], check=True)
+    secret = watched / "secret.md"
+    kept = watched / "kept.md"
+    secret.write_text("sensitive content")
+    kept.write_text("ordinary content")
+    indexer.index_directory(watched, "**/*.*")
+    (watched / ".gitignore").write_text("secret.md\n")
+
+    with FileWatcher(indexer, [str(watched)], update_delay=0):
+        sources = _indexed_sources(indexer)
+
+    assert str(kept.resolve()) in sources
+    assert str(secret.resolve()) not in sources
+
+
+@pytest.mark.parametrize("exclusion", ["gitignore", "pattern"])
+def test_file_watcher_start_checks_eligibility_once_per_source(
+    tmp_path, indexer, monkeypatch, exclusion
+):
+    """Restart checks each multi-chunk file once, including newly excluded files."""
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    subprocess.run(["git", "init", "-q", str(watched)], check=True)
+    kept = watched / "kept.md"
+    excluded = watched / "excluded.txt"
+    for path in (kept, excluded):
+        path.write_text(" ".join(f"{path.stem} chunk content {i}" for i in range(100)))
+    indexer.index_directory(watched, "**/*.*")
+    for path in (kept, excluded):
+        assert len(indexer.collection.get(where={"source": str(path.resolve())})["ids"]) > 1
+
+    options = {}
+    if exclusion == "gitignore":
+        (watched / ".gitignore").write_text("excluded.txt\n")
+    else:
+        options["pattern"] = "*.md"
+    watcher = FileWatcher(indexer, [str(watched)], update_delay=0, **options)
+    checks = []
+    should_process = watcher.event_handler._should_process
+
+    def record_check(path):
+        checks.append(path)
+        return should_process(path)
+
+    monkeypatch.setattr(watcher.event_handler, "_should_process", record_check)
+    with watcher:
+        sources = _indexed_sources(indexer)
+
+    assert str(kept.resolve()) in sources
+    assert str(excluded.resolve()) not in sources
+    assert sorted(checks) == sorted([str(kept.resolve()), str(excluded.resolve())])
+
+
+@pytest.mark.parametrize("exclusion", ["gitignore", "pattern"])
+def test_file_watcher_start_prunes_files_replaced_by_unselected_links(tmp_path, indexer, exclusion):
+    """An eligible alias must not keep old chunks after linking to an excluded target."""
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    subprocess.run(["git", "init", "-q", str(watched)], check=True)
+    alias = watched / "alias.md"
+    kept = watched / "kept.md"
+    alias.write_text("old alias content")
+    kept.write_text("keep this ordinary content")
+    indexer.index_directory(watched, "*.md")
+    indexed_alias = str(alias.resolve())
+    assert indexed_alias in _indexed_sources(indexer)
+
+    target = watched / ("payload.md" if exclusion == "gitignore" else "payload.txt")
+    target.write_text("unselected target content")
+    if exclusion == "gitignore":
+        (watched / ".gitignore").write_text("payload.md\n")
+    alias.unlink()
+    alias.symlink_to(target)
+
+    with FileWatcher(indexer, [str(watched)], pattern="*.md", update_delay=0):
+        sources = _indexed_sources(indexer)
+
+    assert sources == {str(kept.resolve())}
 
 
 def test_file_watcher_start_prunes_deleted_symlink_targets(tmp_path, indexer):
