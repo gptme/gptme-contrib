@@ -1316,9 +1316,10 @@ def write_alignment_grade(
         # session ID: the verdict was computed from the archived row's
         # trajectory, so stamping it on another row would grade the wrong
         # record (and overwrite its own grade if it has one). Returning False
-        # matches the result for a session that isn't in the store.
-        if rows:
-            logger.warning("Row for %s was archived while judging; grade not saved", session_id)
+        # matches the result for a session that isn't in the store. Reaching
+        # here proves the row was in load_all(), so warn even when no row for
+        # this id remains: that is the archived case, not "never stored".
+        logger.warning("Row for %s was archived while judging; grade not saved", session_id)
         return False
     return False
 
