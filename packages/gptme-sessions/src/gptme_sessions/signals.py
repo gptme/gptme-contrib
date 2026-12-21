@@ -95,10 +95,12 @@ from .shell_parse import has_pr_create_command as _has_pr_create_command
 from .shell_parse import _shell_reads_stdin as _shell_reads_stdin
 from .shell_parse import bash_heredoc_write_paths as _shell_parse_heredoc_write_paths
 
-# Regex for git commit lines in shell output (works for both harnesses)
+# Regex for git commit lines in shell output (works for both harnesses).
+# The branch label accepts any run of non-space, non-`]` characters (git allows
+# `.`, `@`, `+`, `~`, etc. in ref names) and the literal `detached HEAD` label
+# git prints when no branch is checked out.
 _COMMIT_RE = re.compile(
-    r"\[(?:master|main|[a-zA-Z0-9_/-]+)(?: \(root-commit\))?\s+"
-    r"([0-9a-f]{7,12})\]\s+(.+?)(?:\n|$)"
+    r"\[(?:[^\]\s]+|detached HEAD)(?: \(root-commit\))?\s+([0-9a-f]{7,12})\]" r"\s+(.+?)(?:\n|$)"
 )
 
 # Commands that create commits. Used to gate the formatting-independent commit
