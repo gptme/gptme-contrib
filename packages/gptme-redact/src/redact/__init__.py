@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
 
+from redact.ansi import strip_ansi
+
 
 class Severity(IntEnum):
     """Ordered so thresholds compare numerically (critical is highest)."""
@@ -117,13 +119,20 @@ _SECRET_NAME_BODY = (
     rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
     rf"|{_PASS_PREFIX}_PASS))"
 )
-_SECRET_NAME = rf"\b{_SECRET_NAME_BODY}\b"
+# Where a name or header keyword may start and end. ``\b`` counts every Unicode
+# letter as part of the word, which hid ``请设置DB_PASSWORD=``; only ASCII ones
+# continue a name. A non-ASCII word joined by ``_`` (``clé_API_KEY``) does not
+# hide the ASCII tail either.
+_NAME_START = r"(?:(?<![A-Za-z0-9_])|(?<=[^\x00-\x7f]_))"
+_NAME_END = r"(?![A-Za-z0-9_])"
+_SECRET_NAME = rf"{_NAME_START}{_SECRET_NAME_BODY}{_NAME_END}"
 
 # A plural name usually holds a list, which the scalar patterns cannot cover.
 _PLURAL_SECRET_NAME = (
-    r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_(?:SECRETS|PASSWORDS|PASSWDS|CREDENTIALS)"
+    rf"{_NAME_START}(?:"
+    r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_(?:SECRETS|PASSWORDS|PASSWDS|CREDENTIALS)"
     r"|PASSWORDS|PASSWDS"
-    rf"|(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS))\b"
+    rf"|(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)){_NAME_END}"
 )
 _QUOTED_ITEM = r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:\\[^\r\n]|[^'\\\r\n])*')"
 # A string cut off by tool output: no closing quote before the line or text ends.
@@ -667,7 +676,7 @@ _PATTERNS: list[Pattern] = [
     # A digit lookbehind (not ``\b``) so the Bot API URL form
     # ``https://api.telegram.org/bot<id>:<hash>/`` is caught too.
     Pattern(
-        re.compile(r"(?<!\d)\d{8,10}:[A-Za-z0-9_-]{30,40}\b"),
+        re.compile(r"(?<!\d)\d{8,10}:[A-Za-z0-9_-]{30,40}(?![A-Za-z0-9_])"),
         Severity.CRITICAL,
         "telegram_bot_token",
     ),
@@ -684,7 +693,7 @@ _PATTERNS: list[Pattern] = [
     ),
     Pattern(
         re.compile(
-            r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}",
+            rf"{_NAME_START}Bearer\s+[A-Za-z0-9._~+/=-]{{20,}}",
             re.IGNORECASE,
         ),
         Severity.CRITICAL,
@@ -699,7 +708,7 @@ _PATTERNS: list[Pattern] = [
     # level; `\\?` only covered one.
     Pattern(
         re.compile(
-            r"\bAuthorization\\*['\"]?\s*[:=]\s*\\*['\"]?Basic\s+(?:[A-Za-z0-9+]|\\?/){4,}={0,2}",
+            rf"{_NAME_START}Authorization\\*['\"]?\s*[:=]\s*\\*['\"]?Basic\s+(?:[A-Za-z0-9+]|\\?/){{4,}}={{0,2}}",
             re.IGNORECASE,
         ),
         Severity.CRITICAL,
@@ -942,7 +951,7 @@ _PATTERNS: list[Pattern] = [
         re.compile(
             r"(?P<key>"
             rf"['\"](?!keys?['\"]){_SECRET_NAME_BODY}['\"]"
-            rf"|:(?!keys?\b){_SECRET_NAME_BODY}\b)"
+            rf"|:(?!keys?\b){_SECRET_NAME_BODY}{_NAME_END})"
             # Like the JSON ``"key":`` separator, ``=>`` may be wrapped onto
             # its own line or have the value wrapped below it: PHP and Ruby
             # formatters (Pint, php-cs-fixer, RuboCop) break long entries as
@@ -1271,46 +1280,10 @@ def collect_secret_literals(extra: list[str] | None = None) -> list[str]:
     return SecretLiterals(sorted(set(literals), key=len, reverse=True))
 
 
-def redact(
-    text: str,
-    literals: list[str] | None = None,
-    allowlist: list[str] | None = None,
-    block_severity: Severity = Severity.CRITICAL,
-) -> Result:
-    """Run the full deterministic+pattern redaction pipeline (layers 1-2, lite 5).
-
-    Returns a ``Result`` with redacted text, categorized findings, and whether
-    the artifact is blocked. Findings at or above ``block_severity`` block.
-
-    ``allowlist`` holds exact literals known to be public. A layer-2 match
-    equal to an allowlisted literal is left untouched and not recorded as a
-    finding — but **only** when its severity is below ``CRITICAL``. This keeps
-    the fail-closed invariant absolute.
-    """
-    allow = set(allowlist or ())
-    result = Result(input_chars=len(text), redacted=text)
-    findings: dict[str, Finding] = {}
-
-    def record(category: str, severity: Severity, sample: str) -> None:
-        f = findings.get(category)
-        if f is None:
-            findings[category] = Finding(
-                category=category,
-                severity=severity,
-                count=1,
-                preview=_mask_preview(category, sample, severity),
-            )
-        else:
-            f.count += 1
-            # Aggregate at the highest severity seen: a downgraded (HIGH) hit
-            # recorded first must not hide a later CRITICAL one of the same
-            # category from the fail-closed gate.
-            if severity > f.severity:
-                f.severity = severity
-                f.preview = _mask_preview(category, sample, severity)
-
-    # Discover every layer against the original text. Replacing any layer first
-    # can destroy the context another detector needs (even an assignment key).
+def _discover_spans(
+    text: str, literals: list[str] | None, allow: set[str]
+) -> list[tuple[int, int, int, str, Severity]]:
+    """Layers 1-2 over ``text``: ``(start, end, priority, category, severity)``."""
     spans: list[tuple[int, int, int, str, Severity]] = []
 
     # Layer 1: find intervals in the original text before replacing anything.
@@ -1403,6 +1376,61 @@ def redact(
                     ):
                         for match in pat.regex.finditer(unjoined):
                             discover(match)
+    return spans
+
+
+def redact(
+    text: str,
+    literals: list[str] | None = None,
+    allowlist: list[str] | None = None,
+    block_severity: Severity = Severity.CRITICAL,
+) -> Result:
+    """Run the full deterministic+pattern redaction pipeline (layers 1-2, lite 5).
+
+    Returns a ``Result`` with redacted text, categorized findings, and whether
+    the artifact is blocked. Findings at or above ``block_severity`` block.
+
+    ``allowlist`` holds exact literals known to be public. A layer-2 match
+    equal to an allowlisted literal is left untouched and not recorded as a
+    finding — but **only** when its severity is below ``CRITICAL``. This keeps
+    the fail-closed invariant absolute.
+    """
+    allow = set(allowlist or ())
+    result = Result(input_chars=len(text), redacted=text)
+    findings: dict[str, Finding] = {}
+
+    def record(category: str, severity: Severity, sample: str) -> None:
+        f = findings.get(category)
+        if f is None:
+            findings[category] = Finding(
+                category=category,
+                severity=severity,
+                count=1,
+                preview=_mask_preview(category, sample, severity),
+            )
+        else:
+            f.count += 1
+            # Aggregate at the highest severity seen: a downgraded (HIGH) hit
+            # recorded first must not hide a later CRITICAL one of the same
+            # category from the fail-closed gate.
+            if severity > f.severity:
+                f.severity = severity
+                f.preview = _mask_preview(category, sample, severity)
+
+    # Discover every layer against the original text. Replacing any layer first
+    # can destroy the context another detector needs (even an assignment key).
+    spans = _discover_spans(text, literals, allow)
+    # Escape codes glued to or inside a secret hide it from the scan above, so
+    # also scan what a terminal would show. Added to the first scan, never
+    # instead of it: a secret inside an OSC hyperlink is only in the original.
+    if view := strip_ansi(text):
+        stripped, original_span = view
+        spans.extend(
+            (*original_span(start, end), priority, category, severity)
+            for start, end, priority, category, severity in _discover_spans(
+                stripped, literals, allow
+            )
+        )
 
     # Mask the union of crossing spans, retaining the highest-priority detector's
     # category (literal, specific credential, assignment, PII). Adjacent spans
