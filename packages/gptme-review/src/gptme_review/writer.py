@@ -79,6 +79,7 @@ from gptme_review.core import (
     finalize_review,
     is_summary_only_finding,
     matches_entry,
+    merge_suppressions,  # noqa: F401 - used by the cloned review_main
     merge_verdict,
     normalize_finding_class,
     normalize_severity,

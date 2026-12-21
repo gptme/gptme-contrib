@@ -7494,6 +7494,30 @@ def finding_diff(
     }
 
 
+def merge_suppressions(
+    suppressed: Sequence[dict], new_entries: Iterable[dict]
+) -> tuple[list[dict], list[dict]]:
+    """Add *new_entries* to the ledger, one per fingerprint; return (ledger, added).
+
+    A known fingerprint is skipped, except that an explicit dismissal replaces
+    an earlier ``why="resolved"`` entry (#3573).
+    """
+    merged = list(suppressed)
+    added: list[dict] = []
+    for entry in new_entries:
+        fp = entry.get("fp")
+        existing = [e for e in merged if e.get("fp") == fp]
+        if existing:
+            if entry.get("why") == "resolved" or any(
+                e.get("why") != "resolved" for e in existing
+            ):
+                continue
+            merged = [e for e in merged if e.get("fp") != fp]
+        merged.append(entry)
+        added.append(entry)
+    return merged, added
+
+
 def filter_suppressed(
     findings: Sequence[dict],
     suppressed: Sequence[Mapping[str, object]],
@@ -7585,11 +7609,16 @@ def filter_suppressed(
     touched = removed_lines(diff) if (diff and base_head) else {}
 
     for f in findings:
+        # Prefer the strongest matching entry: an explicit dismissal must not be
+        # shadowed by an earlier `resolved` entry for the same finding (#3573).
         suppression = None
         for e in suppressed:
             if matches_entry(f, e):
-                suppression = e
-                break
+                if e.get("why") != "resolved":
+                    suppression = e
+                    break
+                if suppression is None:
+                    suppression = e
 
         # Resolution is a claim, not evidence — never suppress why="resolved"
         # entries. A fixed defect disappears naturally; if the LLM re-derives
