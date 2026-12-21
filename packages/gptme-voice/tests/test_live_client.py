@@ -207,6 +207,68 @@ def test_tool_output_waits_for_delegate_completion_then_continues() -> None:
     asyncio.run(_run())
 
 
+def test_delegate_runs_are_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """A wrong or missing tool call must be traceable to what the delegate did."""
+
+    def _delegate(event: dict) -> dict:
+        return {"type": "response.event", "delegation_id": "item_7", "event": event}
+
+    async def _run() -> None:
+        with pytest.MonkeyPatch.context() as mp:
+            client, ws = await _connected(mp)
+            client.on_function_call = lambda name, args: {"status": "hanging_up"}
+            ws.push({"type": "session.started", "session": {}})
+            ws.push(_delegate({"type": "response.created"}))
+            ws.push(
+                _delegate(
+                    {
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": "No tool."}],
+                        },
+                    }
+                )
+            )
+            ws.push(_delegate({"type": "response.completed"}))
+            ws.push(_delegate({"type": "response.created"}))
+            ws.push(
+                _delegate(
+                    {
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "function_call",
+                            "call_id": "call_9",
+                            "name": "hangup",
+                            "arguments": '{"reason": "caller said goodbye"}',
+                        },
+                    }
+                )
+            )
+            ws.push(
+                _delegate(
+                    {
+                        "type": "response.failed",
+                        "response": {"status": "failed", "error": {"code": "x"}},
+                    }
+                )
+            )
+            await _settle()
+            await client.disconnect()
+
+    with caplog.at_level("INFO", logger=live_client.__name__):
+        asyncio.run(_run())
+    lines = [r.getMessage() for r in caplog.records if "delegate run" in r.getMessage()]
+    assert lines == [
+        "GPT-Live delegate run 1 started (delegation item_7)",
+        "GPT-Live delegate run 1 replied without a tool: No tool.",
+        "GPT-Live delegate run 2 started (delegation item_7)",
+        'GPT-Live delegate run 2 called hangup {"reason": "caller said goodbye"}',
+        "GPT-Live delegate run 2 ended response.failed: "
+        '{"status": "failed", "error": {"code": "x"}}',
+    ]
+
+
 def test_transcripts_are_segmented_by_turn() -> None:
     async def _run() -> None:
         with pytest.MonkeyPatch.context() as mp:
