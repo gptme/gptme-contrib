@@ -371,12 +371,26 @@ class IndexEventHandler(FileSystemEventHandler):
             # Remove old file from index if it was being tracked. Gitignore is
             # not consulted: the source may have been indexed before it was
             # ignored, and its chunks must not outlive the rename.
-            if self._should_process(src_str, check_gitignore=False):
+            # When the destination is indexed below, the source is dropped only
+            # after that succeeds (#3464). If it fails, the old chunks stay
+            # searchable under the old path until the destination indexes or the
+            # next start's prune drops the vanished source. A same-path move
+            # never deletes: index_file add-then-sweeps that source itself.
+            src_tracked = src_path != dest_path and self._should_process(
+                src_str, check_gitignore=False
+            )
+
+            source_dropped = False
+
+            def drop_source() -> None:
+                nonlocal source_dropped
+                if not src_tracked or source_dropped:
+                    return
+                source_dropped = True
                 logger.debug(f"Removing old path from index: {src_path}")
                 try:
                     self.indexer.delete_documents({"source": str(src_path)})
-                    # The search cache may still hold results for the old path,
-                    # and nothing below clears it when dest is not indexed.
+                    # The search cache may still hold results for the old path.
                     self.indexer.cache.clear()
                     logger.debug(f"Deleted old documents for: {src_path}")
                 except Exception as e:
@@ -394,9 +408,12 @@ class IndexEventHandler(FileSystemEventHandler):
             # Indexing reads the resolved target, so its ignore state counts
             # too: a link renamed onto an eligible name must not expose an
             # ignored file (the debounce path checks the target in _update_file).
+            if not dest_eligible or dest_skipped_link:
+                drop_source()
             if dest_eligible and (
                 self._is_gitignored(Path(dest_str)) or self._is_gitignored(dest_path)
             ):
+                drop_source()
                 # The destination is gitignored but may have been indexed before
                 # it was (e.g. an editor's atomic save over it): drop the stale
                 # chunks rather than leave the old content searchable.
@@ -459,6 +476,9 @@ class IndexEventHandler(FileSystemEventHandler):
                         isinstance(read_error, UnicodeDecodeError | FileNotFoundError)
                         or not dest_path.exists()
                     ):
+                        # Nothing indexable arrived, so the source has no content
+                        # to preserve either.
+                        drop_source()
                         try:
                             self.indexer.delete_documents({"source": str(dest_path)})
                             # Invalidate even though the new content is unindexable.
@@ -477,6 +497,7 @@ class IndexEventHandler(FileSystemEventHandler):
                     try:
                         # Index the file
                         self.indexer.index_file(dest_path)
+                        drop_source()
 
                         # Clear search cache to ensure fresh results for verification
                         self.indexer.cache.clear()

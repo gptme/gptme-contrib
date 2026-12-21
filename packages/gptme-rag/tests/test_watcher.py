@@ -918,14 +918,15 @@ def test_watcher_move_removes_source_chunks_when_source_became_gitignored(tmp_pa
 
     Reproduces the review finding on #3462: ``notes.md`` indexed, then added to
     ``.gitignore``, then renamed to ``public.md``. The source cleanup must not
-    consult gitignore, or the old source's chunks outlive the rename.
+    consult gitignore, or the old source's chunks outlive the rename. The
+    destination indexes successfully here: a failed one keeps the source (#3464).
     """
     root = _git_repo_ignoring(tmp_path, "notes.md")
     src = root / "notes.md"
     dest = root / "public.md"
     src.write_text("hello")
     dest.write_text("hello")
-    indexer = _FailingReindexIndexer(tmp_path / "index")
+    indexer = _FlakyReindexIndexer(tmp_path / "index", failures=0)
     event = FileMovedEvent(str(src), str(dest))
 
     IndexEventHandler(indexer, pattern="**/*.md")._process_move(event)
