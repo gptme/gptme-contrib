@@ -7220,6 +7220,11 @@ MAX_SUPPRESSED = 40
 
 def _fingerprint_tokens(body: str) -> list[str]:
     """The most identifying content words of a finding, in a stable order."""
+    # The ASCII tokenizer loses non-ASCII claims even when code identifiers
+    # survive. Use full-body identity instead of matching unrelated claims on
+    # those identifiers alone, including through the marker's fuzzy fallback.
+    if any(not char.isascii() and char.isalnum() for char in body):
+        return []
     tokens = _claim_tokens(body)
     return sorted(sorted(tokens, key=lambda t: (-len(t), t))[:FINGERPRINT_TOKENS])
 
@@ -7235,10 +7240,10 @@ def finding_fingerprint(f: Mapping[str, object]) -> str:
     if tokens:
         payload = f"{f.get('file') or ''}|{' '.join(tokens)}"
     else:
-        # No Latin content words (a non-English body): the token list is empty
-        # for every such finding in a file, so token-only identity would make
-        # them all collide and one dismissal would silence the rest
-        # (gptme/gptme-contrib#3571). Fall back to the normalised body.
+        # No usable claim tokens, including mixed-script bodies: token-only
+        # identity could make unrelated findings collide and one dismissal
+        # silence the rest (gptme/gptme-contrib#3571). Prefer an extra thread
+        # on rewording over silently suppressing a distinct non-ASCII claim.
         payload = f"{f.get('file') or ''}|body:{' '.join(body.lower().split())}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 

@@ -343,6 +343,75 @@ def test_non_ascii_bodies_do_not_share_a_fingerprint():
     assert not core.matches_entry(unrelated, core.suppression_entry(dismissed))
 
 
+@pytest.mark.parametrize(
+    "identifiers", ["`query()`", "`query(user_input, account_id, database)`"]
+)
+@pytest.mark.parametrize("line", [10, 400])
+def test_mixed_script_claims_do_not_share_identity(identifiers, line):
+    dismissed = {
+        "file": "src/auth.py",
+        "line": 10,
+        "body": f"{identifiers} 中存在注入风险，用户输入未经转义。",
+    }
+    unrelated = {
+        **dismissed,
+        "line": line,
+        "body": f"{identifiers} 缺少授权检查，任何用户都可以读取他人数据。",
+    }
+    assert core.finding_fingerprint(dismissed) != core.finding_fingerprint(unrelated)
+    # Persist through the marker's JSON boundary, not just a transient hash.
+    entry = json.loads(json.dumps(core.suppression_entry(dismissed)))
+    assert not core.matches_entry(unrelated, entry)
+    assert core.matches_entry({**dismissed, "line": 900}, entry)
+
+    w = writer.bind_io(SimpleNamespace(MARKER_NAMESPACE="test-review"))
+    thread = {
+        "id": "dismissed-mixed-script",
+        "isResolved": True,
+        "body": (
+            f"{w.inline_finding_marker()}\n"
+            f"<!-- test-review-fp {json.dumps(entry)} -->\n"
+            f"❌ **P1** — {dismissed['body']}"
+        ),
+    }
+    kept, _ = w.reconcile_inline_threads([unrelated], [thread])
+    assert kept == {}  # The unrelated claim must get a new thread.
+
+    # Old markers retained ASCII identifier tokens; they must not capture
+    # fresh mixed-script claims via the fuzzy fallback either.
+    legacy = {
+        **entry,
+        "fp": "old-ascii-hash",
+        "tokens": sorted(core._claim_tokens(str(dismissed["body"]))),
+    }
+    assert not core.matches_entry(unrelated, legacy)
+
+
+def test_mixed_script_identity_normalizes_case_and_whitespace():
+    finding = {
+        "file": "src/auth.py",
+        "line": 10,
+        "body": "`QUERY()` 中存在注入风险，用户输入未经转义。",
+    }
+    fresh = {
+        **finding,
+        "line": 900,
+        "body": "  `query()`\n中存在注入风险，用户输入未经转义。  ",
+    }
+    assert core.matches_entry(fresh, core.suppression_entry(finding))
+
+
+def test_ascii_fingerprint_keeps_its_existing_payload():
+    import hashlib
+
+    tokens = core._fingerprint_tokens(STALE_SNAPSHOT["body"])
+    payload = f"{FILE}|{' '.join(tokens)}"
+    assert (
+        core.finding_fingerprint(STALE_SNAPSHOT)
+        == hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+    )
+
+
 def test_non_ascii_fingerprint_is_stable_for_the_same_body():
     finding = {
         "file": "src/auth.py",
