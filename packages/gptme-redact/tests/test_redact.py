@@ -615,6 +615,12 @@ def test_connection_string_long_password_is_redacted():
     assert result.blocked is True
 
 
+def test_connection_string_long_password_with_several_at_signs():
+    password = "@".join(c * 600 for c in "ABC")
+    result = redact(f"postgres://u:{password}@localhost/app")
+    assert result.redacted == "[REDACTED:connection_string]"
+
+
 def test_postgres_passwordless_url_not_matched():
     # Passwordless connection strings should NOT be flagged.
     conn = "postgresql://user@host:5432/db"
