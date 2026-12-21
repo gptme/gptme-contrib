@@ -323,6 +323,81 @@ _ESCAPED_JSON_ASSIGNMENT_PATTERNS = [
     make(n) for make in (_escaped_json_assignment, _escaped_json_list) for n in (1, 2)
 ]
 
+# A credential passed as a space-separated command-line argument
+# (gptme/gptme-contrib#3561): ``--password X``, ``docker login -p X``,
+# ``curl -u user:pass``. The assignment patterns only accept ``=``/``:`` as a
+# separator, and command lines are common transcript content.
+# The value is one shell word, quoted or not. An unquoted value may not start
+# with ``-`` so ``--token --verbose`` does not mask the next flag.
+_CLI_VALUE = (
+    r"(?P<quote>['\"])?"
+    r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
+    r"|[^\s'\"`;|&<>()\-][^\s'\"`;|&<>()]*))"
+    r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)))"
+)
+# The rest of the same command before a short flag: bounded so a long line
+# with many command names stays linear.
+_SAME_COMMAND = r"[^\r\n|;&]{0,400}?[ \t]"
+_CLI_FLAG_PATTERNS = [
+    # Long flags whose name ends in a secret word: ``--password``, ``--token``,
+    # ``--db-password``, ``--api-key``, ``--client-secret``. ``(?![\w-])`` keeps
+    # ``--password-stdin``, ``--token-file`` and ``--max-tokens`` out, and
+    # ``no-`` flags are booleans. A space separator is prose-like, so short or
+    # placeholder values are downgraded to HIGH as for ``key: value``.
+    Pattern(
+        re.compile(
+            r"(?<![\w-])--(?!no-)(?:[a-z0-9]+-)*"
+            r"(?:password|passwd|token|secret|api-?key|secret-key|secret-access-key)"
+            r"(?![\w-])(?P<sep>[ \t]+)" + _CLI_VALUE,
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "cli_flag_secret",
+        value_only=True,
+    ),
+    # ``curl -u user:pass`` / ``--user user:pass``: only the password part.
+    # Without a colon curl prompts, so nothing is masked.
+    Pattern(
+        re.compile(
+            r"(?<![\w-])curl(?![\w-])"
+            + _SAME_COMMAND
+            + r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
+            r"(?P<quote>['\"])?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
+            r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+|[^\s'\"]+))",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "cli_flag_secret",
+        value_only=True,
+    ),
+    # Short flags are ambiguous (``-p 8080``), so only for commands where they
+    # mean a password: ``docker login -p``, ``sshpass -p``, ``redis-cli -a``,
+    # and the attached ``mysql -pSECRET`` (``mysql -p X`` prompts; X is the
+    # database name).
+    Pattern(
+        re.compile(
+            r"(?<![\w-])(?:(?:docker|podman|nerdctl)[ \t]+login(?![\w-])"
+            + _SAME_COMMAND
+            + r"-p[ \t]+|sshpass(?![\w-])"
+            + _SAME_COMMAND
+            + r"-p[ \t]*|redis-cli(?![\w-])"
+            + _SAME_COMMAND
+            + r"-a[ \t]+|(?:mysql|mysqldump|mysqladmin|mariadb)(?![\w-])"
+            + _SAME_COMMAND
+            + r"-p(?=[^\s]))"
+            + _CLI_VALUE,
+        ),
+        Severity.CRITICAL,
+        "cli_flag_secret",
+        value_only=True,
+    ),
+]
+# A value that only names a shell variable (``--token "$GH_TOKEN"``) is the
+# usual, safe way to pass a secret; it is masked but does not block.
+_SHELL_VAR_REF_RE = re.compile(
+    r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})\Z"
+)
+
 # --- Layer 2 deny-list -------------------------------------------------------
 # Ordering matters: specific high-severity patterns run before generic
 # ones so a token is categorized by its strongest match. All patterns discover
@@ -792,6 +867,7 @@ _PATTERNS: list[Pattern] = [
         Severity.MEDIUM,
         "ethereum_address",
     ),
+    *_CLI_FLAG_PATTERNS,
     # Shell NAME=VALUE words can concatenate quoted and unquoted fragments.
     # Discover the entire word, including quote bytes, when multiple fragments
     # occur. The ordinary fallback below preserves quotes for a single quoted
@@ -1086,6 +1162,19 @@ _TYPE_ANNOTATION_VALUE_RE = re.compile(
 )
 
 
+def _cli_flag_severity(match: re.Match[str], severity: Severity) -> Severity:
+    """Downgrade a cli_flag_secret hit to HIGH when it is not a literal secret.
+
+    A bare shell variable (``--token "$GH_TOKEN"``) names a secret without
+    holding it. A long flag's space separator reads like prose, so its value
+    gets the same prose-shape check as ``key: value``. The command-specific
+    short flags and ``curl -u user:pass`` are unambiguous and stay CRITICAL.
+    """
+    if _SHELL_VAR_REF_RE.match(match.group("value")):
+        return min(severity, Severity.HIGH)
+    return _assignment_severity(match, severity)
+
+
 def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
     """Downgrade an unquoted, prose-shaped secret_assignment hit to HIGH.
 
@@ -1325,6 +1414,8 @@ def _discover_spans(
                 severity = _p.severity
                 if _p.category == "secret_assignment":
                     severity = _assignment_severity(m, severity)
+                elif _p.category == "cli_flag_secret":
+                    severity = _cli_flag_severity(m, severity)
                 spans.append((*m.span("value"), priority, _p.category, severity))
                 return True
             matched = m.group(0)

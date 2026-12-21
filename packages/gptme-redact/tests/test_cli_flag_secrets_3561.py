@@ -1,0 +1,98 @@
+"""Space-separated command-line secrets (gptme/gptme-contrib#3561)."""
+
+import pytest
+from redact import Severity, redact
+
+V = "Zq8xK2mP9vLw4RtY7nBc"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            f"mysql -u root --password {V}",
+            "mysql -u root --password [REDACTED:cli_flag_secret]",
+        ),
+        (
+            f"docker login -u me -p {V}",
+            "docker login -u me -p [REDACTED:cli_flag_secret]",
+        ),
+        (
+            f"gh auth login --token {V}",
+            "gh auth login --token [REDACTED:cli_flag_secret]",
+        ),
+        (
+            "curl -u admin:SuperSecretPw1 https://x.example.com/api",
+            "curl -u admin:[REDACTED:cli_flag_secret] https://x.example.com/api",
+        ),
+        (
+            'curl -s --user "admin:Pass word1" https://x',
+            'curl -s --user "admin:[REDACTED:cli_flag_secret]" https://x',
+        ),
+        (
+            "sshpass -p SuperSecretPw1 ssh host",
+            "sshpass -p [REDACTED:cli_flag_secret] ssh host",
+        ),
+        (
+            f"redis-cli -h h -a {V} ping",
+            "redis-cli -h h -a [REDACTED:cli_flag_secret] ping",
+        ),
+        (f"mysql -uroot -p{V} db", "mysql -uroot -p[REDACTED:cli_flag_secret] db"),
+        (
+            "app --db-password 'my secret pw' --verbose",
+            "app --db-password '[REDACTED:cli_flag_secret]' --verbose",
+        ),
+        (
+            f"tool --client-secret {V} --api-key {V}",
+            "tool --client-secret [REDACTED:cli_flag_secret] --api-key [REDACTED:cli_flag_secret]",
+        ),
+    ],
+)
+def test_cli_flag_secret_is_masked_and_blocks(text: str, expected: str) -> None:
+    result = redact(text)
+    assert result.redacted == expected
+    assert result.blocked
+    assert V not in result.redacted
+    assert "SuperSecretPw1" not in result.redacted
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "mysql -u root -p db",  # -p with a space prompts; "db" is the database
+        "curl -u admin https://x.example.com",  # no colon: curl prompts
+        "docker login --password-stdin",
+        "gh auth login --with-token < token.txt",
+        "app --token-file /run/secrets/t",
+        "llm --max-tokens 4096",
+        "app --token --verbose",
+        "app --no-password x",
+        "docker run -p 8080:80 img",
+        "ssh -p 2222 host",
+    ],
+)
+def test_non_secret_flags_are_untouched(text: str) -> None:
+    result = redact(text)
+    assert result.redacted == text
+    assert not result.findings
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'gh auth login --token "$GH_TOKEN"',
+        "app --password ${DB_PASSWORD}",
+        "use the --password flag",
+    ],
+)
+def test_variable_or_prose_value_is_masked_without_blocking(text: str) -> None:
+    result = redact(text)
+    assert "[REDACTED:cli_flag_secret]" in result.redacted
+    assert not result.blocked
+    assert {f.severity for f in result.findings} == {Severity.HIGH}
+
+
+def test_equals_form_keeps_assignment_category() -> None:
+    assert (
+        redact(f"--password={V}").redacted == "--password=[REDACTED:secret_assignment]"
+    )
