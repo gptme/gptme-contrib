@@ -129,3 +129,56 @@ def test_journal_preview_stays_last_cell_of_its_row(workspace: Path, tmp_path: P
     assert row is not None
     cells = re.findall(r"<td\b[^>]*>.*?</td>", row.group(0), re.DOTALL)
     assert "Private preview text." in cells[-1]
+
+
+def test_phone_stack_wraps_long_names_instead_of_clipping(workspace: Path, tmp_path: Path):
+    """In the phone layout every link in a stacked row stays inside the viewport.
+
+    `scrollWidth <= innerWidth` alone is not enough: the page-level overflow
+    containment clips a too-wide cell without scrolling the document.
+    """
+    import functools
+    import http.server
+    import socketserver
+    import threading
+
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import Error as PlaywrightError
+    from playwright.sync_api import sync_playwright
+
+    long_name = "monitoring-dashboard-theme-and-downstream-compatibility-verification"
+    (workspace / "journal" / "2026-12-21").mkdir(parents=True)
+    (workspace / "journal" / "2026-12-21" / f"{long_name}.md").write_text("Notes.\n")
+    (workspace / "tasks").mkdir()
+    (workspace / "tasks" / "t.md").write_text(
+        "---\nstate: active\n---\n# " + "A very long task title that has to wrap " * 3 + "\n"
+    )
+    output = tmp_path / "site"
+    generate(workspace, output)
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = socketserver.TCPServer(
+        ("127.0.0.1", 0), functools.partial(Handler, directory=str(output))
+    )
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as pw:
+            try:
+                browser = pw.chromium.launch()
+            except PlaywrightError as exc:  # no browser binaries installed
+                pytest.skip(f"chromium unavailable: {exc}")
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/index.html")
+            overflow = page.evaluate(
+                """() => [...document.querySelectorAll('table.stack td a')]
+                    .map(a => [a.textContent.trim(), a.getBoundingClientRect().right])
+                    .filter(([, right]) => right > window.innerWidth)"""
+            )
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert overflow == [], f"links clipped at 390px: {overflow}"

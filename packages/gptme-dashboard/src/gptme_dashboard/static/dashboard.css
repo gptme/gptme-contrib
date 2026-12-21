@@ -575,7 +575,9 @@ footer a { color: var(--text-dim); }
   table.stack, table.stack tbody { display: block; width: 100%; min-width: 0; overflow: visible; }
   table.stack thead { display: none; }
   table.stack tr { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; padding: 4px 0; border-bottom: 1px solid var(--border-soft); }
-  table.stack td { display: inline; padding: 0; border: 0; width: auto; max-width: none; }
+  table.stack td { display: inline; padding: 0; border: 0; width: auto; max-width: 100%; min-width: 0; }
+  /* Names and titles wrap in the stack; nowrap only made sense for table columns. */
+  table.stack td, table.stack td.shrink { white-space: normal; overflow-wrap: anywhere; }
   table.stack td:first-child { flex: 1 0 100%; }
   table.stack td:empty { display: none; }
   table.stack td.preview, table.stack td.excerpt { display: block; flex-basis: 100%; white-space: normal; overflow: visible; font-size: var(--fs-xs); }
