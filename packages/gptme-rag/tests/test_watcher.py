@@ -770,6 +770,34 @@ def test_watcher_does_not_process_gitignored_file_in_non_git_dir(tmp_path, monke
     assert handler._should_process(str(ok)) is True
 
 
+@pytest.mark.parametrize("roots", ["link", None], ids=["root-via-link", "no-roots"])
+def test_watcher_gitignore_honored_for_symlinked_root_outside_git(tmp_path, monkeypatch, roots):
+    """A non-git root reached through a symlink still applies its .gitignore (#3583).
+
+    Watchdog reports events under the scheduled (link) path, while the
+    fallback loads rules from the resolved root; the candidate must be
+    resolved the same way or every file reads as "not ignored".
+    """
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / ".gitignore").write_text("secret.md\nignored_dir/\n")
+    (real / "secret.md").write_text("secret\n")
+    (real / "ignored_dir").mkdir()
+    (real / "ignored_dir" / "note.md").write_text("nested\n")
+    (real / "ok.md").write_text("ok\n")
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+
+    handler = IndexEventHandler(
+        indexer=object(), pattern="**/*.*", roots=None if roots is None else [link]
+    )
+    assert handler._should_process(str(link / "secret.md")) is False
+    assert handler._should_process(str(link / "ignored_dir" / "note.md")) is False
+    assert handler._should_process(str(link / "ok.md")) is True
+
+
 def _git_repo_ignoring(tmp_path, ignored_name):
     import subprocess
 

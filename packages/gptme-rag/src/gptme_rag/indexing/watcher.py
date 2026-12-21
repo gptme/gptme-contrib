@@ -184,15 +184,22 @@ class IndexEventHandler(FileSystemEventHandler):
             pass
 
         # Not in a git repo (exit 128) or git unavailable: fall back to .gitignore parsing.
+        # _load_gitignore roots its rules at the resolved directory, so judge the
+        # candidate under that same resolved directory. Watchdog reports events
+        # under the scheduled (possibly symlinked) path; passing that lexical path
+        # makes every file read as "not ignored" (#3583). Resolve only the
+        # directory part so an ignored symlink keeps its own name.
+        real_dir = Path(os.path.realpath(check_dir))
+        real_file = real_dir / abs_path.relative_to(check_dir)
         load_gitignore = getattr(self.indexer, "_load_gitignore", None)
         is_ignored = getattr(self.indexer, "_is_ignored", None)
         if callable(load_gitignore) and callable(is_ignored):
-            specs = load_gitignore(check_dir)
-            return bool(is_ignored(abs_path, specs))
+            specs = load_gitignore(real_dir)
+            return bool(is_ignored(real_file, specs))
 
         fallback = Indexer.__new__(Indexer)
-        specs = fallback._load_gitignore(check_dir)
-        return fallback._is_ignored(abs_path, specs)
+        specs = fallback._load_gitignore(real_dir)
+        return fallback._is_ignored(real_file, specs)
 
     def _queue_update(self, path: Path) -> None:
         """Queue a file for update with debouncing.
