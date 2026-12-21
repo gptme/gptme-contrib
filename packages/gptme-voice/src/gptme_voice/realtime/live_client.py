@@ -112,6 +112,16 @@ def _delegate_end_detail(inner: dict) -> str:
     return json.dumps(detail)[:_DELEGATE_LOG_CHARS] if detail else "<no detail>"
 
 
+def _delegate_message_text(item: dict) -> str:
+    """A delegate message's text, including a refusal (which has no ``text``)."""
+    parts = item.get("content") or []
+    return " ".join(
+        str(p.get("text") or p.get("refusal") or "")
+        for p in parts
+        if isinstance(p, dict)
+    ).strip()
+
+
 def _message_text(item: dict) -> str:
     parts = item.get("content") or []
     return "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
@@ -431,7 +441,7 @@ class GPTLiveClient(OpenAIRealtimeClient):
                 logger.info(
                     "GPT-Live delegate run %d replied without a tool: %s",
                     self._run,
-                    _message_text(item)[:_DELEGATE_LOG_CHARS],
+                    _delegate_message_text(item)[:_DELEGATE_LOG_CHARS],
                 )
             elif item.get("type") == "function_call":
                 logger.info(

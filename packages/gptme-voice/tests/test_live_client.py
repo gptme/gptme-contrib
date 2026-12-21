@@ -225,7 +225,10 @@ def test_delegate_runs_are_logged(caplog: pytest.LogCaptureFixture) -> None:
                         "type": "response.output_item.done",
                         "item": {
                             "type": "message",
-                            "content": [{"type": "output_text", "text": "No tool."}],
+                            "content": [
+                                {"type": "output_text", "text": "No tool."},
+                                {"type": "refusal", "refusal": "Not allowed."},
+                            ],
                         },
                     }
                 )
@@ -261,7 +264,7 @@ def test_delegate_runs_are_logged(caplog: pytest.LogCaptureFixture) -> None:
     lines = [r.getMessage() for r in caplog.records if "delegate run" in r.getMessage()]
     assert lines == [
         "GPT-Live delegate run 1 started (delegation item_7)",
-        "GPT-Live delegate run 1 replied without a tool: No tool.",
+        "GPT-Live delegate run 1 replied without a tool: No tool. Not allowed.",
         "GPT-Live delegate run 2 started (delegation item_7)",
         'GPT-Live delegate run 2 called hangup {"reason": "caller said goodbye"}',
         "GPT-Live delegate run 2 ended response.failed: "
