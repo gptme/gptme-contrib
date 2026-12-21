@@ -1,6 +1,7 @@
 """``--since`` accepts the ISO date form its help text advertises (#3566)."""
 
 import json
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -13,26 +14,37 @@ from gptme_sessions.reader_cli import _parse_since
 
 
 class FrozenDateTime(datetime):
+    instant = datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
+
     @classmethod
     def now(cls, tz=None):
-        value = cls(2026, 12, 21, 12, tzinfo=timezone.utc)
-        return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+        return cls.fromtimestamp(cls.instant.timestamp(), tz)
 
 
 class FrozenDate(date):
     @classmethod
     def today(cls):
-        return cls(2026, 12, 21)
+        return FrozenDateTime.now().date()
 
 
 @pytest.fixture
-def frozen_clock(monkeypatch):
-    monkeypatch.setattr(reader_cli, "datetime", FrozenDateTime, raising=False)
-    monkeypatch.setattr(reader_cli, "date", FrozenDate)
+def frozen_clock(monkeypatch, request):
+    zone, now = getattr(request, "param", ("UTC", "2026-12-21T12:00:00+00:00"))
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", zone)
+        time.tzset()
+        patch.setattr(FrozenDateTime, "instant", datetime.fromisoformat(now))
+        patch.setattr(reader_cli, "datetime", FrozenDateTime)
+        patch.setattr(reader_cli, "date", FrozenDate)
+        try:
+            yield
+        finally:
+            patch.undo()
+            time.tzset()
 
 
 @pytest.mark.parametrize("value,expected", [("2026-12-16", 5.5), ("2026-12-21", 0.5)])
-def test_since_accepts_iso_date_at_utc_midnight(frozen_clock, value, expected):
+def test_since_accepts_iso_date_at_local_midnight(frozen_clock, value, expected):
     assert _parse_since(value) == expected
 
 
@@ -43,7 +55,17 @@ def test_since_rejects_invalid_or_future_date(frozen_clock, value):
 
 
 @pytest.mark.parametrize("command", ["query", "runs", "regrade"])
-@pytest.mark.parametrize("since", ["2026-12-16", "2026-12-21"])
+@pytest.mark.parametrize(
+    "since,frozen_clock",
+    [
+        ("2026-12-16", ("UTC", "2026-12-21T12:00:00+00:00")),
+        ("2026-12-21", ("UTC", "2026-12-21T12:00:00+00:00")),
+        ("2026-12-22", ("Asia/Tokyo", "2026-12-21T23:00:00+00:00")),
+        ("2026-12-21", ("America/Los_Angeles", "2026-12-22T04:00:00+00:00")),
+        ("2026-03-08", ("America/Los_Angeles", "2026-03-08T20:00:00+00:00")),
+    ],
+    indirect=["frozen_clock"],
+)
 def test_record_commands_include_the_selected_calendar_day(
     tmp_path: Path, monkeypatch, frozen_clock, command: str, since: str
 ):
@@ -54,7 +76,7 @@ def test_record_commands_include_the_selected_calendar_day(
 
     monkeypatch.setattr(store_module, "datetime", FrozenDateTime)
     store = SessionStore(sessions_dir=tmp_path)
-    midnight = datetime.fromisoformat(since).replace(tzinfo=timezone.utc).timestamp()
+    midnight = datetime.fromisoformat(since).timestamp()
     for name, offset in [("before", -1), ("inside", 1)]:
         store.append(
             SessionRecord(
@@ -77,8 +99,17 @@ def test_record_commands_include_the_selected_calendar_day(
         assert "no-trajectory: before" not in result.output
 
 
-def test_discover_today_does_not_fall_back_to_seven_days(tmp_path: Path, frozen_clock):
-    for day in ["2026-12-20", "2026-12-21"]:
+@pytest.mark.parametrize(
+    "since,frozen_clock",
+    [
+        ("2026-12-21", ("UTC", "2026-12-21T12:00:00+00:00")),
+        ("2026-12-22", ("Asia/Tokyo", "2026-12-21T23:00:00+00:00")),
+        ("2026-12-21", ("America/Los_Angeles", "2026-12-22T04:00:00+00:00")),
+    ],
+    indirect=["frozen_clock"],
+)
+def test_discover_today_does_not_fall_back_to_seven_days(tmp_path: Path, frozen_clock, since):
+    for day in ["2026-12-20", "2026-12-21", "2026-12-22"]:
         session = tmp_path / f"{day}-demo"
         session.mkdir()
         (session / "conversation.jsonl").write_text(
@@ -95,9 +126,54 @@ def test_discover_today_does_not_fall_back_to_seven_days(tmp_path: Path, frozen_
             "--root",
             f"gptme={tmp_path}",
             "--since",
-            "2026-12-21",
+            since,
             "--json",
         ],
     )
     assert result.exit_code == 0, result.output
-    assert [r["session_date"] for r in json.loads(result.output)["sessions"]] == ["2026-12-21"]
+    assert [r["session_date"] for r in json.loads(result.output)["sessions"]] == [since]
+
+
+@pytest.mark.parametrize(
+    "since,frozen_clock,expected",
+    [
+        (
+            "2026-12-22",
+            ("Asia/Tokyo", "2026-12-21T23:00:00+00:00"),
+            "No sessions found from 2026-12-22 to 2026-12-22.",
+        ),
+        (
+            "2026-12-22",
+            ("America/Los_Angeles", "2026-12-22T04:00:00+00:00"),
+            "date must not be in the future",
+        ),
+        (
+            "2026-12-16",
+            ("America/Los_Angeles", "2026-12-22T04:00:00+00:00"),
+            "No sessions found from 2026-12-16 to 2026-12-21.",
+        ),
+        (
+            "7d",
+            ("America/Los_Angeles", "2026-12-22T04:00:00+00:00"),
+            "No sessions found in the last 7 days.",
+        ),
+    ],
+    indirect=["frozen_clock"],
+)
+def test_discover_calendar_range_and_message(tmp_path, frozen_clock, since, expected):
+    result = CliRunner().invoke(
+        reader_cli.cli,
+        [
+            "--sessions-dir",
+            str(tmp_path / "records"),
+            "discover",
+            "--harness",
+            "gptme",
+            "--root",
+            f"gptme={tmp_path}",
+            "--since",
+            since,
+        ],
+    )
+    assert result.exit_code == (2 if "future" in expected else 0), result.output
+    assert expected in result.output

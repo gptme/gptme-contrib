@@ -152,7 +152,7 @@ def _parse_since(since: str | None) -> float | None:
     Accepts compact forms (``90s``, ``30m``, ``2h``, ``7d``, ``2w``), a bare
     number (interpreted as days for backward compatibility — ``30`` == ``30d``),
     natural phrases (``"2 hours ago"``, ``"30 minutes"``, ``"1 week ago"``),
-    ISO calendar dates (``2026-08-24``, starting at midnight UTC), and ``all`` (no
+    ISO calendar dates (``2026-08-24``, starting at local midnight), and ``all`` (no
     filter). Sub-day windows are returned as fractions of a day, so
     timestamp filters (``query``, ``runs``) get hour/minute precision rather than
     rounding up to a whole day. The unit ``m`` means *minutes*.
@@ -165,7 +165,8 @@ def _parse_since(since: str | None) -> float | None:
 
     if _SINCE_DATE_RE.fullmatch(s):
         try:
-            start = datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
+            # Resolve the offset at that date, not today's offset (DST may differ).
+            start = datetime.fromisoformat(s).astimezone(timezone.utc)
         except ValueError:
             pass
         else:
@@ -323,6 +324,9 @@ def discover(
     start = today - timedelta(days=math.ceil(since_days))
     if since and _SINCE_DATE_RE.fullmatch(since.strip()):
         start = date.fromisoformat(since.strip())
+        window = f"from {start} to {today}"
+    else:
+        window = f"in the last {_fmt_since(since_days)}"
 
     discovered: list[dict[str, Any]] = []
     for name, date_key in _DISCOVER_DATE_KEYS:
@@ -410,11 +414,9 @@ def discover(
     else:
         if not discovered:
             if unsynced and total_discovered > 0:
-                click.echo(
-                    f"All {total_discovered} session(s) in the last {_fmt_since(since_days)} are already synced."
-                )
+                click.echo(f"All {total_discovered} session(s) {window} are already synced.")
             else:
-                click.echo(f"No sessions found in the last {_fmt_since(since_days)}.")
+                click.echo(f"No sessions found {window}.")
             return
         harness_width = max(len(e["harness"]) for e in discovered)
         for entry in discovered:
