@@ -336,6 +336,15 @@ _CLI_VALUE = (
     r"|(?!\$\()[^\s'\"`;|&<>()\-][^\s'\"`;|&<>()]*))"
     r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)))"
 )
+# Shell joins adjacent fragments into one word (``"$PREFIX"'tail'``,
+# ``ab"cd"``). ``_CLI_VALUE`` would stop at the first fragment and leak the
+# rest, so a word of two or more fragments is masked whole, quotes included.
+_CLI_FRAGMENT = r"(?:'[^'\r\n]*+'|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\"|[^\s'\"`;|&<>()]++)"
+_CLI_WORD = (
+    r"(?P<value>(?!\$\()(?=[^\s\-])(?:'[^'\r\n]*+'|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\"|[^\s'\"`;|&<>()]++)"
+    r"(?:'[^'\r\n]*+'|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\"|[^\s'\"`;|&<>()]++)++)"
+    r"(?=[\s;|&<>()]|\Z)"
+)
 
 
 def _same_command(name: str) -> str:
@@ -357,57 +366,61 @@ def _same_command(name: str) -> str:
 
 _CURL = r"(?<![\w-])curl(?![\w-])"
 _LOGIN = r"(?<![\w-])(?:docker|podman|nerdctl)[ \t]+login(?![\w-])"
-_SSHPASS = r"(?<![\w-])sshpass(?![\w-])"
 _REDIS_CLI = r"(?<![\w-])redis-cli(?![\w-])"
 _MYSQL = r"(?<![\w-])(?:mysql|mysqldump|mysqladmin|mariadb)(?![\w-])"
+# Long flags whose name ends in a secret word: ``--password``, ``--token``,
+# ``--db-password``, ``--api-key``, ``--client-secret``. ``(?![\w-])`` keeps
+# ``--password-stdin``, ``--token-file`` and ``--max-tokens`` out, and
+# ``no-`` flags are booleans. Bare ``--secret`` is a reference in
+# Docker/BuildKit (``--secret id=npmrc,src=.npmrc``), so ``secret`` needs a
+# prefix. A space separator is prose-like, so short or placeholder values
+# are downgraded to HIGH as for ``key: value``.
+_LONG_FLAG = (
+    r"(?<![\w-])--(?!no-)"
+    r"(?:(?:[a-z0-9]+-)*(?:password|passwd|token|api-?key|secret-key|secret-access-key)"
+    r"|(?:[a-z0-9]+-)+secret)"
+    r"(?![\w-])(?P<sep>[ \t]+)"
+)
+# Short flags are ambiguous (``-p 8080``), so only for commands where they
+# mean a password: ``docker login -p``, ``sshpass -p``, ``redis-cli -a``,
+# and the attached ``mysql -pSECRET`` (``mysql -p X`` prompts; X is the
+# database name). ``sshpass`` wraps another command, so only its own options
+# may precede ``-p``: ``sshpass -e ssh -p 2222 host`` is an SSH port. It
+# has few options, so the bound keeps ``sshpass -f`` repeats linear.
+_SHORT_FLAG = (
+    rf"(?:{_LOGIN}{_same_command(_LOGIN)}-p[ \t]+"
+    r"|(?<![\w-])sshpass(?:[ \t]+-(?:[fdP](?:[ \t]*[^\s-]\S*)?|[evh])){0,4}[ \t]+-p[ \t]*"
+    rf"|{_REDIS_CLI}{_same_command(_REDIS_CLI)}-a[ \t]+"
+    rf"|{_MYSQL}{_same_command(_MYSQL)}-p(?=\S))"
+)
+
+
+def _cli_flag_pattern(head: str, value: str, flags: int = 0) -> Pattern:
+    return Pattern(
+        re.compile(head + value, flags),
+        Severity.CRITICAL,
+        "cli_flag_secret",
+        value_only=True,
+    )
+
+
 _CLI_FLAG_PATTERNS = [
-    # Long flags whose name ends in a secret word: ``--password``, ``--token``,
-    # ``--db-password``, ``--api-key``, ``--client-secret``. ``(?![\w-])`` keeps
-    # ``--password-stdin``, ``--token-file`` and ``--max-tokens`` out, and
-    # ``no-`` flags are booleans. Bare ``--secret`` is a reference in
-    # Docker/BuildKit (``--secret id=npmrc,src=.npmrc``), so ``secret`` needs a
-    # prefix. A space separator is prose-like, so short or placeholder values
-    # are downgraded to HIGH as for ``key: value``.
-    Pattern(
-        re.compile(
-            r"(?<![\w-])--(?!no-)"
-            r"(?:(?:[a-z0-9]+-)*(?:password|passwd|token|api-?key|secret-key|secret-access-key)"
-            r"|(?:[a-z0-9]+-)+secret)"
-            r"(?![\w-])(?P<sep>[ \t]+)" + _CLI_VALUE,
-            re.IGNORECASE,
-        ),
-        Severity.CRITICAL,
-        "cli_flag_secret",
-        value_only=True,
-    ),
+    _cli_flag_pattern(_LONG_FLAG, _CLI_WORD, re.IGNORECASE),
+    _cli_flag_pattern(_LONG_FLAG, _CLI_VALUE, re.IGNORECASE),
     # ``curl -u user:pass`` / ``--user user:pass``: only the password part.
-    # Without a colon curl prompts, so nothing is masked.
-    Pattern(
-        re.compile(
-            _CURL + _same_command(_CURL) + r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
-            r"(?P<quote>['\"])?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
-            r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+|[^\s'\"]+))",
-            re.IGNORECASE,
-        ),
-        Severity.CRITICAL,
-        "cli_flag_secret",
-        value_only=True,
+    # Without a colon curl prompts, so nothing is masked. An unquoted
+    # password may carry quoted fragments (``pa"ss"``).
+    _cli_flag_pattern(
+        _CURL + _same_command(_CURL) + r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
+        r"(?P<quote>['\"])?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
+        r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+|"
+        + _CLI_FRAGMENT
+        + r"++))",
+        "",
+        re.IGNORECASE,
     ),
-    # Short flags are ambiguous (``-p 8080``), so only for commands where they
-    # mean a password: ``docker login -p``, ``sshpass -p``, ``redis-cli -a``,
-    # and the attached ``mysql -pSECRET`` (``mysql -p X`` prompts; X is the
-    # database name).
-    Pattern(
-        re.compile(
-            rf"(?:{_LOGIN}{_same_command(_LOGIN)}-p[ \t]+"
-            rf"|{_SSHPASS}{_same_command(_SSHPASS)}-p[ \t]*"
-            rf"|{_REDIS_CLI}{_same_command(_REDIS_CLI)}-a[ \t]+"
-            rf"|{_MYSQL}{_same_command(_MYSQL)}-p(?=\S))" + _CLI_VALUE,
-        ),
-        Severity.CRITICAL,
-        "cli_flag_secret",
-        value_only=True,
-    ),
+    _cli_flag_pattern(_SHORT_FLAG, _CLI_WORD),
+    _cli_flag_pattern(_SHORT_FLAG, _CLI_VALUE),
 ]
 # A value that only names a shell variable or command substitution
 # (``--token "$GH_TOKEN"``, ``--token "$(gh auth token)"``) is the usual, safe

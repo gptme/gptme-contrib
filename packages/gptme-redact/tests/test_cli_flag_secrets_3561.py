@@ -53,9 +53,21 @@ V = "Zq8xK2mP9vLw4RtY7nBc"
             "curl -H 'Content-Type: text/html; charset=utf-8' -u admin:[REDACTED:cli_flag_secret] x",
         ),
         (
-            f"curl -d '{{\"q\": \"{"x" * 500}\"}}' -u admin:SuperSecretPw1 x",
-            f"curl -d '{{\"q\": \"{"x" * 500}\"}}' -u admin:[REDACTED:cli_flag_secret] x",
+            'curl -d \'{"q": "' + "x" * 500 + "\"}' -u admin:SuperSecretPw1 x",
+            'curl -d \'{"q": "'
+            + "x" * 500
+            + "\"}' -u admin:[REDACTED:cli_flag_secret] x",
         ),
+        (
+            "sshpass -v -f pw.txt -p SuperSecretPw1 ssh -p 22 h",
+            "sshpass -v -f pw.txt -p [REDACTED:cli_flag_secret] ssh -p 22 h",
+        ),
+        (
+            "app --password \"$PREFIX\"'Zq8xK2mP9vLw4' --x",
+            "app --password [REDACTED:cli_flag_secret] --x",
+        ),
+        ('app --password Zq8x"K2mP9vLw4"', "app --password [REDACTED:cli_flag_secret]"),
+        ('curl -u admin:pa"ss"word1 x', "curl -u admin:[REDACTED:cli_flag_secret] x"),
         (
             "curl -A 'curl/8' -u admin:SuperSecretPw1 x",
             "curl -A 'curl/8' -u admin:[REDACTED:cli_flag_secret] x",
@@ -91,6 +103,8 @@ def test_cli_flag_secret_is_masked_and_blocks(text: str, expected: str) -> None:
         "app --no-password x",
         "docker run -p 8080:80 img",
         "ssh -p 2222 host",
+        "sshpass -e ssh -p 2222 user@host",  # -p belongs to ssh
+        "sshpass -f pw.txt ssh -p 2222 host",
         "docker buildx build --secret id=npmrc,src=.npmrc .",  # a reference
         "docker service create --secret my_db_password_ref img",
         "gh auth login --token $(gh auth token)",
@@ -124,7 +138,16 @@ def test_equals_form_keeps_assignment_category() -> None:
     )
 
 
-@pytest.mark.parametrize("text", ["curl '" * 40000, 'curl "' * 40000, "curl " * 40000])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "curl '" * 40000,
+        'curl "' * 40000,
+        "curl " * 40000,
+        "sshpass -f " * 30000,
+        "--token " + "a'b'" * 50000 + "`",
+    ],
+)
 def test_many_command_names_stay_linear(text: str) -> None:
     start = time.monotonic()
     redact(text)
