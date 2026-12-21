@@ -1575,6 +1575,9 @@ def parse_findings(output: str) -> list[dict] | None:
 # ---------------------------------------------------------------------------
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+#: Every content line in a hunk is prefixed (``+``, ``-``, space or ``\``), so
+#: one of these raw starts means the header overcounted the hunk it ended.
+_HUNK_ENDS = ("diff --git ", "@@ ")
 
 
 def commentable_lines(diff: str) -> dict[str, set[int]]:
@@ -1594,8 +1597,8 @@ def commentable_lines(diff: str) -> dict[str, set[int]]:
     # Hunk counts decide where a hunk ends, so an added line whose content
     # starts with ``++ b/`` is not mistaken for a file header (#3574).
     for raw in diff.split("\n"):
-        # Negative = overdrawn, not open; ``diff --git`` ends an overcounted hunk.
-        if (old_left > 0 or new_left > 0) and not raw.startswith("diff --git "):
+        # Negative = overdrawn, not open; see _HUNK_ENDS for overcounted hunks.
+        if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
             if raw.startswith(("+", " ")):
                 if path is not None:
                     result[path].add(lineno)
@@ -1669,8 +1672,8 @@ def _changed_lines(diff: str, *, old_side: bool) -> dict[str, set[int]]:
     hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
     # Only LF separates Git records; source Unicode separators are content.
     for raw in diff.split("\n"):
-        # Negative = overdrawn, not open; ``diff --git`` ends an overcounted hunk.
-        if (old_left > 0 or new_left > 0) and not raw.startswith("diff --git "):
+        # Negative = overdrawn, not open; see _HUNK_ENDS for overcounted hunks.
+        if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
             if raw.startswith(change) and path is not None:
                 result[path].add(lineno)
             if raw.startswith((change, " ")):
@@ -1709,8 +1712,8 @@ def rank_changed_paths_by_hunks(diff: str) -> list[str]:
     path: str | None = None
     old_left = new_left = 0
     for raw in diff.split("\n"):
-        # Negative = overdrawn, not open; ``diff --git`` ends an overcounted hunk.
-        if (old_left > 0 or new_left > 0) and not raw.startswith("diff --git "):
+        # Negative = overdrawn, not open; see _HUNK_ENDS for overcounted hunks.
+        if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
             if raw.startswith(("+", " ")):
                 new_left -= 1
             if raw.startswith(("-", " ")):
@@ -1751,8 +1754,7 @@ def changed_paths(diff: str) -> list[str]:
     old_left = new_left = 0
     for raw in diff.split("\n"):
         # Inside a hunk, ``--- x`` is a removed ``-- x`` line, not a header.
-        # An unprefixed ``diff --git`` also ends a hunk that ran short.
-        if (old_left > 0 or new_left > 0) and not raw.startswith("diff --git "):
+        if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
             if raw.startswith(("-", " ")):
                 old_left -= 1
             if raw.startswith(("+", " ")):

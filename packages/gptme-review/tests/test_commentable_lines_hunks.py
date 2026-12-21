@@ -73,3 +73,15 @@ def test_crlf_header_does_not_leave_cr_in_path():
     assert added_lines(diff) == {"f.py": {2}}
     assert rank_changed_paths_by_hunks(diff) == ["f.py"]
     assert changed_paths(diff) == ["f.py"]
+
+
+def test_next_hunk_header_ends_an_overcounted_hunk():
+    # The first header claims one more new line than it has; the second
+    # hunk must still be read at its own coordinates (AI review on #3635).
+    diff = _diff(
+        "a.py", "@@ -1,2 +1,3 @@", [" a", "+b", "@@ -10,1 +11,2 @@", " c", "+d"]
+    )
+    assert commentable_lines(diff) == {"a.py": {1, 2, 11, 12}}
+    assert added_lines(diff) == {"a.py": {2, 12}}
+    assert rank_changed_paths_by_hunks(diff) == ["a.py"]
+    assert changed_paths(diff) == ["a.py"]
