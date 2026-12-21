@@ -125,6 +125,7 @@ from gptme_review.shard import (
     sharding_note,
     split_file_sections,
 )
+from gptme_review.shard import _section_path as _shard_section_path
 from gptme_review.sweep import SweepIdentity, _is_reviewer_comment
 
 #: Imported for ``review_main``, whose functions are cloned into this module's
@@ -4397,30 +4398,15 @@ def _diff_deletes_whole_file(file_diff: list[str]) -> bool:
 def _diff_section_path(section: list[str]) -> str | None:
     """The repository-relative new-side path of one ``diff --git`` section.
 
-    Read from the section's ``+++ b/<path>`` line, not by splitting the
-    ``diff --git a/<old> b/<new>`` header. Git does not escape spaces in
-    paths, so a path that itself contains `` b/ `` (legal) makes that split
-    land mid-path; the section is then keyed under a name no caller looks up
-    and a genuinely visual change is silently exempted from rule 1c. Only the
-    header region is scanned — an added line whose content starts with
-    ``+ b/`` renders as ``+++ b/`` inside a hunk.
-
-    A deletion has ``+++ /dev/null``, so it falls back to the ``--- a/<path>``
-    name that `_diff_deletes_whole_file` expects.
+    Delegates to the shard parser that builds ``touched_files``, so the two
+    always key a file the same way. That parser reads ``+++ b/<path>`` rather
+    than splitting the ``diff --git`` header (Git does not escape spaces, so a
+    path containing `` b/ `` would split mid-path), decodes Git's C-quoting
+    (``+++ "b/B\\303\\274tton.tsx"`` for a non-ASCII name, gptme-contrib#3576),
+    scans only the header region, and falls back to ``--- a/<path>`` for a
+    deletion, as `_diff_deletes_whole_file` expects.
     """
-    new_path: str | None = None
-    old_path: str | None = None
-    for raw in section:
-        if raw.startswith("@@"):
-            break
-        if raw.startswith("+++ b/"):
-            new_path = raw[len("+++ b/") :]
-        elif raw.startswith("--- a/"):
-            old_path = raw[len("--- a/") :]
-    chosen = new_path if new_path is not None else old_path
-    if chosen is None:
-        return None
-    return chosen.split("\t", 1)[0].rstrip() or None
+    return _shard_section_path(section) or None
 
 
 def _check_visual_screenshot(
