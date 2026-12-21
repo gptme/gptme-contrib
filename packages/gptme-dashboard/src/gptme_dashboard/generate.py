@@ -2258,6 +2258,7 @@ def generate(
     stylesheets: Iterable[Path] = (),
     header_html: str = "",
     theme_key: str = "",
+    pages: Iterable[str] = (),
 ) -> dict:
     """Generate static HTML dashboard from workspace.
 
@@ -2266,6 +2267,7 @@ def generate(
     page, typically overriding the colour tokens), *header_html* (trusted HTML
     placed at the top of every page, e.g. the host's nav) and *theme_key* (the
     ``localStorage`` key of the light/dark choice, to share it with the host).
+    *pages* adds globs to ``[dashboard] pages`` (see :func:`scan_extra_pages`).
 
     Returns the collected workspace data dict so callers can reuse it
     (e.g. for JSON export) without rescanning.
@@ -2303,6 +2305,16 @@ def generate(
 
     if codesize is not None:
         data["codesize"] = codesize
+
+    toml_pages = read_workspace_config(workspace).get("dashboard", {}).get("pages") or []
+    if isinstance(toml_pages, str):
+        toml_pages = [toml_pages]
+    pages = list(pages)
+    data["extra_pages"], extra_files = scan_extra_pages(
+        workspace,
+        [*toml_pages, *pages] if isinstance(toml_pages, list) else pages,
+        warn=bool(pages),
+    )
 
     template = env.get_template("index.html")
     readme_html = (
@@ -2343,9 +2355,10 @@ def generate(
     output.mkdir(parents=True, exist_ok=True)
     (output / "index.html").write_text(index_html)
     write_assets(output, stylesheets)
-    _, extra_files = scan_extra_pages(
-        workspace, read_workspace_config(workspace).get("dashboard", {}).get("pages"), warn=False
-    )
+    for rel in extra_files:
+        dest = output / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(workspace / rel, dest)
     for rel in extra_files:
         dest = output / rel
         dest.parent.mkdir(parents=True, exist_ok=True)

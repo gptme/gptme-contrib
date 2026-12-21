@@ -138,6 +138,15 @@ def main() -> None:
     help="Trusted HTML partial placed at the top of every page (e.g. the host's nav).",
 )
 @click.option(
+    "--page",
+    "pages",
+    multiple=True,
+    help=(
+        "Glob (relative to the workspace) of hand-made pages to publish and list on "
+        "the overview, in addition to [dashboard] pages (repeatable)."
+    ),
+)
+@click.option(
     "--theme-key",
     default="",
     help="localStorage key for the light/dark choice, to share it with the host page.",
@@ -158,6 +167,7 @@ def generate(
     ci_packages: Path | None,
     stylesheets: tuple[Path, ...],
     header_file: Path | None,
+    pages: tuple[str, ...],
     theme_key: str,
 ) -> None:
     """Generate a static dashboard and JSON data dump for a gptme workspace."""
@@ -235,6 +245,7 @@ def generate(
             stylesheets=stylesheets,
             header_html=header_file.read_text(encoding="utf-8") if header_file else "",
             theme_key=theme_key,
+            pages=pages,
         )
         json_str = generate_json(ws, out, _data=data)
     except TaskStoreConfigError as exc:

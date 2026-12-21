@@ -152,3 +152,31 @@ def test_cli_embedding_flags(workspace: Path, tmp_path: Path):
     )
     assert bad.exit_code == 2
     assert "--theme-key" in bad.output
+
+
+def test_cli_page_flag_adds_to_toml_pages(workspace: Path, tmp_path: Path):
+    """A host can declare pages without a gptme.toml in the workspace."""
+    (workspace / "gptme.toml").unlink()
+    out = tmp_path / "out"
+    result = CliRunner().invoke(
+        main,
+        [
+            "generate",
+            "--workspace",
+            str(workspace),
+            "--output",
+            str(out),
+            "--base-url",
+            "-",
+            "--page",
+            "site/report.html",
+            "--page",
+            "site/img/*",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads((out / "data.json").read_text())
+    assert [p["page_url"] for p in data["extra_pages"]] == ["site/report.html"]
+    assert (out / "site" / "img" / "diagram.svg").is_file()
+    assert not (out / "site" / "explainer.html").exists()
+    assert '<a href="site/report.html">Weekly report</a>' in (out / "index.html").read_text()

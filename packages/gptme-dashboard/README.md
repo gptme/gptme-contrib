@@ -71,6 +71,7 @@ python3 -m http.server -d _site 8000
 | `--task-stores-from-env` | Opt into named stores from `GPTODO_TASKS_PATH` instead of workspace tasks (default off) |
 | `--stylesheet FILE` | Host stylesheet, copied to `assets/host-N.css` and linked after the built-in one on every page (repeatable). See [Embedding](#embedding-in-another-dashboard) |
 | `--header-file FILE` | Trusted HTML partial placed at the top of every page, e.g. the host's nav |
+| `--page GLOB` | Hand-made pages to publish and list, in addition to `[dashboard] pages` (repeatable) |
 | `--theme-key KEY` | `localStorage` key for the light/dark choice (default `gptme-dashboard-theme`) |
 
 ```bash
@@ -245,7 +246,8 @@ gptme-dashboard generate --workspace ~/notes --output /srv/site/notes \
   pages = ["site/*.html", "site/img/*"]   # globs, relative to the workspace
   ```
 
-  Matches are copied to the same relative path in the output, so their own relative links
+  A host can pass the same globs as `--page GLOB` (repeatable) instead, without a
+  `gptme.toml` in the workspace. Matches are copied to the same relative path in the output, so their own relative links
   keep working. Only `.html` matches are listed (title from `<title>` or the first `<h1>`,
   description from `<meta name="description">`). Matches outside the workspace and paths that
   the generator writes itself (`index.html`, `tasks/`, `lessons/`, `assets/`, …) are skipped
