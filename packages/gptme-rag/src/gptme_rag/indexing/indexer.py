@@ -2304,11 +2304,16 @@ class Indexer:
         valid_files: set[Path] = set()
         path = path.resolve()  # Resolve path first
 
+        # The caller's check and this read must share one resolution: the path
+        # may have been swapped for a link after that check. Check before
+        # branching, so a swapped-in *directory* is rejected too — the
+        # directory branch below compares against the already-resolved path.
+        if allowed_roots is not None and not any(path.is_relative_to(r) for r in allowed_roots):
+            logger.warning(f"Skipping path outside the allowed roots: {path}")
+            return valid_files
+
         # If it's a file, just validate it
         if path.is_file():
-            if allowed_roots is not None and not any(path.is_relative_to(r) for r in allowed_roots):
-                logger.warning(f"Skipping file outside the allowed roots: {path}")
-                return valid_files
             valid_files.add(path)
             return valid_files
 

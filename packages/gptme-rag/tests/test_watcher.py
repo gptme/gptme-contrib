@@ -1254,6 +1254,62 @@ def test_watcher_does_not_index_a_link_swapped_in_after_the_root_check(tmp_path,
     assert str(secret) not in _indexed_sources(indexer)
 
 
+def test_index_file_refuses_a_directory_swapped_in_outside_the_roots(tmp_path, indexer):
+    """A swap to a link pointing at an outside directory must not index it.
+
+    The directory branch of ``_get_valid_files`` compares against the path it
+    already resolved, so the root check has to run before that branch
+    (gptme-contrib#3577 review finding).
+    """
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("private")
+
+    link = root / "link"
+    link.symlink_to(outside, target_is_directory=True)
+
+    assert indexer.index_file(link, allowed_roots=[root.resolve()]) == 0
+    assert not any(str(outside.resolve()) in s for s in _indexed_sources(indexer))
+
+
+def test_watcher_drops_stale_chunks_when_a_swapped_link_is_rejected(tmp_path, indexer):
+    """A file that becomes an escaping link loses its old chunks.
+
+    The caller's checks can pass and the indexer still reject the resolved
+    path; the old chunks live under the lexical source and must go
+    (gptme-contrib#3577 review finding).
+    """
+    watched, _, _ = _watched_tree_with_links(tmp_path)
+    note = watched / "docs" / "note.txt"
+    indexer.index_file(note)
+    old_source = str(note.resolve())
+    assert old_source in _indexed_sources(indexer)
+    secret = (tmp_path / "secret.txt").resolve()
+
+    handler = IndexEventHandler(indexer, roots=[watched])
+    original_leaves = handler._leaves_roots
+    calls = {"n": 0}
+
+    def leaves_roots_stale_once(path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False  # the verdict the caller took before the swap
+        return original_leaves(path)
+
+    handler._leaves_roots = leaves_roots_stale_once  # type: ignore[method-assign]
+    handler._links_to_unselected = lambda _path: False  # type: ignore[method-assign]
+    note.unlink()
+    note.symlink_to(secret)
+
+    handler._update_file(note)
+
+    sources = _indexed_sources(indexer)
+    assert str(secret) not in sources
+    assert old_source not in sources
+
+
 @pytest.mark.parametrize("event_kind", ["move", "queued"])
 def test_file_replaced_by_link_to_unselected_target_drops_former_source(
     tmp_path, monkeypatch, event_kind

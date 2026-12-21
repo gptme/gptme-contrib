@@ -324,6 +324,11 @@ class IndexEventHandler(FileSystemEventHandler):
             self.indexer.cache.clear()
 
             if n_indexed == 0:
+                # The indexer skipped the path: it resolved outside the roots,
+                # so it was swapped for an escaping link after the checks above.
+                # Its old chunks are stored under the lexical source; drop them.
+                if self._leaves_roots(path):
+                    self._drop_replaced_source(path)
                 logger.warning(f"No documents indexed for {path}")
                 return
 
@@ -469,7 +474,14 @@ class IndexEventHandler(FileSystemEventHandler):
                 for attempt in range(max_attempts):
                     try:
                         # Index the file
-                        self.indexer.index_file(dest_path, allowed_roots=self._roots)
+                        n_indexed = self.indexer.index_file(dest_path, allowed_roots=self._roots)
+                        if n_indexed == 0:
+                            # Nothing was indexed (the destination resolved
+                            # outside the roots, or the file is empty); retrying
+                            # only widens the window in which a link can be
+                            # swapped in.
+                            logger.warning(f"No documents indexed for moved file: {dest_path}")
+                            break
 
                         # Clear search cache to ensure fresh results for verification
                         self.indexer.cache.clear()
