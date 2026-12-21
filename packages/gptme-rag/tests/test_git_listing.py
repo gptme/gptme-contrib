@@ -125,3 +125,25 @@ def test_get_valid_files_checks_targets_behind_linked_directories(tmp_path, targ
     indexer = Indexer.__new__(Indexer)
 
     assert indexer._get_valid_files(repo, "docs/linkdir/*.md") == set()
+
+
+@pytest.mark.parametrize("git", [False, True])
+def test_get_valid_files_skips_non_utf8_names(tmp_path, git):
+    """A name that cannot be decoded to UTF-8 must not abort the whole directory."""
+    import os
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "good.txt").write_text("good content\n")
+    with open(os.path.join(os.fsencode(repo), b"caf\xe9.txt"), "wb") as f:
+        f.write(b"latin one name")
+    if git:
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+
+    indexer = Indexer.__new__(Indexer)
+    files = indexer._get_valid_files(repo, "**/*.*")
+
+    names = {p.name for p in files}
+    assert "good.txt" in names
+    assert all("\udce9" not in str(p) for p in files)

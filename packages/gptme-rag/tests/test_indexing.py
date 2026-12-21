@@ -1818,3 +1818,19 @@ def test_non_git_gitignore_skips_only_the_invalid_line(
     for rel in ["secrets/token.md", "id.key", "debug.log"]:
         assert indexer._is_ignored(root / rel, specs), rel
     assert not indexer._is_ignored(root / "public.md", specs)
+
+
+def test_index_directory_skips_non_utf8_filename(indexer, tmp_path):
+    """One undecodable filename must not abort indexing of its siblings (issue #3581)."""
+    import os
+
+    d = tmp_path / "d"
+    d.mkdir()
+    (d / "good.txt").write_text("good content here")
+    with open(os.path.join(os.fsencode(d), b"caf\xe9.txt"), "wb") as f:
+        f.write(b"latin one name")
+
+    indexer.index_directory(d)
+
+    sources = {m["source"] for m in indexer.collection.get(include=["metadatas"])["metadatas"]}
+    assert str(d / "good.txt") in sources

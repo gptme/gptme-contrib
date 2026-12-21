@@ -335,6 +335,20 @@ def _is_tombstone(doc: Document) -> bool:
     return not doc.is_chunk and not (doc.content or "").strip()
 
 
+def _is_utf8_representable(path: Path) -> bool:
+    """Whether ``path`` round-trips through UTF-8.
+
+    ``os.fsdecode`` maps undecodable bytes to lone surrogates. Such a string
+    cannot be stored as a Chroma metadata filter value, so callers must skip
+    the file rather than abort the directory.
+    """
+    try:
+        str(path).encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 class Indexer:
     """Handles document indexing and embedding storage."""
 
@@ -2299,7 +2313,10 @@ class Indexer:
 
         # If it's a file, just validate it
         if path.is_file():
-            valid_files.add(path)
+            if _is_utf8_representable(path):
+                valid_files.add(path)
+            else:
+                logger.warning("Skipping file with a non-UTF-8 name: %r", str(path))
             return valid_files
 
         # For directories, use git ls-files if possible
@@ -2334,6 +2351,18 @@ class Indexer:
             # Not a git repo or git not available, fall back to glob
             files = list(path.glob(glob_pattern))
             gitignore_patterns = self._load_gitignore(path)
+
+        # A filename that is not valid UTF-8 decodes to lone surrogates via
+        # os.fsdecode. Chroma rejects such a string as a metadata filter value,
+        # which used to abort indexing of the whole directory; skip only that
+        # file (and any path component that cannot round-trip through UTF-8).
+        representable = []
+        for f in files:
+            if _is_utf8_representable(f):
+                representable.append(f)
+            else:
+                logger.warning("Skipping file with a non-UTF-8 name: %r", str(f))
+        files = representable
 
         for f in files:
             if not f.is_file():
