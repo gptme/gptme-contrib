@@ -1285,8 +1285,20 @@ def _normalize_findings(items: object) -> list[dict]:
     for item in items:
         if not isinstance(item, dict):
             continue
-        body = item.get("body")
-        if not isinstance(body, str) or not body.strip():
+        # Promote the alternate keys models use instead of ``body``. The
+        # nested/problems recovery passes already map ``message`` and
+        # ``summary``; doing it here too keeps the flat ``findings[]`` path
+        # from silently dropping every finding and scoring a clean 5/5
+        # (gptme/gptme-contrib#3570).
+        body = next(
+            (
+                item[key]
+                for key in ("body", "message", "description", "summary")
+                if isinstance(item.get(key), str) and item[key].strip()
+            ),
+            None,
+        )
+        if body is None:
             continue
         file_raw = item.get("file")
         file = file_raw if isinstance(file_raw, str) else ""
