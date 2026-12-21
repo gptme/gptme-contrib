@@ -6,6 +6,7 @@
  * override any of them in its own stylesheet (loaded after this one) and the
  * whole site follows. The colour names below are kept stable on purpose;
  * downstream post-processors already map their palettes onto them.
+ * --surface-2, --border-soft and --row-hover derive from the primaries.
  *
  * Theme: light or dark follows `prefers-color-scheme`; an explicit
  * `data-theme="light|dark"` on <html> wins (set before first paint by the
@@ -39,9 +40,7 @@
   /* Colour (light) */
   --bg: #f7f7f4;
   --surface: #ffffff;
-  --surface-2: #efefea;
   --border: #dcdcd4;
-  --border-soft: #e8e8e2;
   --text: #1c1f24;
   --text-dim: #646a76;
   --accent: #0a5fc2;
@@ -52,7 +51,6 @@
   --purple: #7442c8;
   --cyan: #0e7686;
   --code-bg: #efefea;
-  --row-hover: rgba(10, 95, 194, 0.05);
   --shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
   --heat-0: #e3e3dc;
   --heat-1: #b7e2c2;
@@ -65,9 +63,7 @@
   :root:not([data-theme="light"]) {
     --bg: #0f1217;
     --surface: #161a21;
-    --surface-2: #1c212a;
     --border: #2a303b;
-    --border-soft: #222833;
     --text: #dde1e8;
     --text-dim: #8b93a3;
     --accent: #6cb0ff;
@@ -78,7 +74,6 @@
     --purple: #c29bff;
     --cyan: #4cc9c0;
     --code-bg: #1c212a;
-    --row-hover: rgba(108, 176, 255, 0.06);
     --shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
     --heat-0: #222833;
     --heat-1: #0e4429;
@@ -90,9 +85,7 @@
 :root[data-theme="dark"] {
   --bg: #0f1217;
   --surface: #161a21;
-  --surface-2: #1c212a;
   --border: #2a303b;
-  --border-soft: #222833;
   --text: #dde1e8;
   --text-dim: #8b93a3;
   --accent: #6cb0ff;
@@ -103,13 +96,19 @@
   --purple: #c29bff;
   --cyan: #4cc9c0;
   --code-bg: #1c212a;
-  --row-hover: rgba(108, 176, 255, 0.06);
   --shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
   --heat-0: #222833;
   --heat-1: #0e4429;
   --heat-2: #006d32;
   --heat-3: #26a641;
   --heat-4: #39d353;
+}
+/* Derived tokens: computed from the primaries on :root, so a host stylesheet that
+   overrides only --surface/--text/--border/--accent still gets matching shades. */
+:root {
+  --surface-2: color-mix(in srgb, var(--text) 6%, var(--surface));
+  --border-soft: color-mix(in srgb, var(--border) 55%, var(--surface));
+  --row-hover: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
