@@ -7230,8 +7230,16 @@ def finding_fingerprint(f: Mapping[str, object]) -> str:
     File plus normalised claim tokens. Not the line number: a finding does not
     become a different argument because the code moved down four lines.
     """
-    tokens = _fingerprint_tokens(str(f.get("body") or ""))
-    payload = f"{f.get('file') or ''}|{' '.join(tokens)}"
+    body = str(f.get("body") or "")
+    tokens = _fingerprint_tokens(body)
+    if tokens:
+        payload = f"{f.get('file') or ''}|{' '.join(tokens)}"
+    else:
+        # No Latin content words (a non-English body): the token list is empty
+        # for every such finding in a file, so token-only identity would make
+        # them all collide and one dismissal would silence the rest
+        # (gptme/gptme-contrib#3571). Fall back to the normalised body.
+        payload = f"{f.get('file') or ''}|body:{' '.join(body.lower().split())}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 

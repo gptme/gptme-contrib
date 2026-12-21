@@ -323,3 +323,30 @@ def test_reopened_hold_disposed_on_outdated_thread_stays_covered():
     assert len(rows) == 1
     assert not rows[0]["blocking"]
     assert rows[0]["disposition"] == dispositions[fp]
+
+
+def test_non_ascii_bodies_do_not_share_a_fingerprint():
+    """An ASCII-only tokenizer emptied the token list for non-English bodies,
+    so every such finding in a file shared one fingerprint and a single
+    dismissal silenced the rest (#3571)."""
+    dismissed = {
+        "file": "src/auth.py",
+        "line": 10,
+        "body": "查询函数中存在注入风险，用户输入未经转义。",
+    }
+    unrelated = {
+        "file": "src/auth.py",
+        "line": 400,
+        "body": "缺少授权检查，任何用户都可以读取他人数据。",
+    }
+    assert core.finding_fingerprint(dismissed) != core.finding_fingerprint(unrelated)
+    assert not core.matches_entry(unrelated, core.suppression_entry(dismissed))
+
+
+def test_non_ascii_fingerprint_is_stable_for_the_same_body():
+    finding = {
+        "file": "src/auth.py",
+        "line": 10,
+        "body": "查询函数中存在注入风险，用户输入未经转义。",
+    }
+    assert core.matches_entry({**finding, "line": 42}, core.suppression_entry(finding))
