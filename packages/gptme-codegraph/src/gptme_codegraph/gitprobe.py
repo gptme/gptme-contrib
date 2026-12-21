@@ -43,17 +43,21 @@ def _git_worktree_prefix(directory: Path) -> str | None:
     if not _may_be_in_git_worktree(directory):
         return None
     try:
+        # Read bytes and ``fsdecode`` the prefix: a non-UTF-8 directory name
+        # below the repo root made the strict text decode raise
+        # ``UnicodeDecodeError``, which no caller catches, so indexing that
+        # directory failed instead of falling back to ``rglob``
+        # (gptme/gptme-contrib#3582). ``_git_source_files`` already does this.
         result = subprocess.run(
             ["git", "rev-parse", "--is-inside-work-tree", "--show-prefix"],
             cwd=directory,
             capture_output=True,
-            text=True,
             timeout=15,
         )
     except (subprocess.TimeoutExpired, OSError):
         # OSError: git missing, ``directory`` is a file, or it is unreadable.
         return None
-    lines = result.stdout.splitlines()
+    lines = os.fsdecode(result.stdout).splitlines()
     if result.returncode != 0 or not lines or lines[0].strip() != "true":
         return None
     return lines[1].strip() if len(lines) > 1 else ""

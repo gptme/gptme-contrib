@@ -376,3 +376,21 @@ def test_iter_source_files_descends_into_submodule(tmp_path):
     (repo / "libs" / "mod" / "new.py").write_text("def new():\n    pass\n")
     listed = {p.relative_to(repo).as_posix() for p in core._iter_source_files(repo)}
     assert "libs/mod/new.py" in listed, listed
+
+
+def test_non_utf8_subdirectory_prefix_does_not_raise(tmp_path, monkeypatch):
+    # ``git rev-parse --show-prefix`` prints the raw bytes of the prefix, so a
+    # strict text decode raised UnicodeDecodeError for a non-UTF-8 directory
+    # name below the repo root and indexing that directory failed outright
+    # (gptme/gptme-contrib#3582).
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    d = _repo(tmp_path / "repo")
+    sub = Path(os.fsdecode(bytes(d) + b"/caf\xe9"))
+    try:
+        sub.mkdir()
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("filesystem rejects non-UTF-8 names")
+    (sub / "a.py").write_text("def f():\n    pass\n")
+    assert [p.name for p in core._iter_source_files(sub)] == ["a.py"]
