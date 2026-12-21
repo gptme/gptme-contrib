@@ -449,3 +449,20 @@ def test_frontmatter_only_file_without_trailing_newline(tmp_path):
     md = _load_one(tmp_path, "---\nstate: done\ntitle: Ship it\n---")
     assert md["task_state"] == "done"
     assert md["title"] == "Ship it"
+
+
+def test_utf8_bom_does_not_hide_task_frontmatter(tmp_path):
+    # A BOM-prefixed task file must parse its frontmatter, so a closed task
+    # does not read as `unknown` and rank as open (#3586).
+    content = "---\nstate: done\n---\n# Old task\n"
+    (tmp_path / "bom.md").write_bytes(b"\xef\xbb\xbf" + content.encode())
+    (tmp_path / "plain.md").write_text(content)
+    states = {
+        doc.source_path.name: doc.metadata["task_state"] for doc in load_task_documents(tmp_path)
+    }
+    assert states == {"bom.md": "done", "plain.md": "done"}
+
+
+def test_utf8_bom_does_not_hide_leading_heading_title(tmp_path):
+    md = _load_one(tmp_path, "\ufeff# My task\n")
+    assert md["title"] == "My task"
