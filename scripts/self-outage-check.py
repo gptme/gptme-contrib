@@ -109,7 +109,7 @@ _SECRET_PATTERNS = (
     # Provider-prefixed keys: sk-..., sk-ant-..., ghp_/gho_/ghs_/github_pat_, xox?-, AIza...
     re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_\-]{6,}"),
     re.compile(r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{6,}"),
-    re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{6,}"),
+    re.compile(r"\bxox[abeprs]-[A-Za-z0-9\-]{6,}"),
     re.compile(r"\bAIza[A-Za-z0-9_\-]{10,}"),
     # Authorization headers / bearer tokens.
     re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{6,}"),
