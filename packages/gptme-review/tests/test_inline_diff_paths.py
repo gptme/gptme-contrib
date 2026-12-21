@@ -71,3 +71,37 @@ def test_changed_paths_keeps_a_directory_literally_named_b():
         "-gone\n"
     )
     assert changed_paths(diff) == ["b/foo.py", "b/gone.py"]
+
+
+def test_changed_paths_ignores_header_lookalikes_inside_hunks(tmp_path):
+    """A removed `-- x` or added `++ x` line is content, not a file header."""
+    from gptme_review.core import changed_paths
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    git("init", "-q")
+    (tmp_path / "q.sql").write_text("-- drop legacy table\nselect 1;\n")
+    (tmp_path / "z.txt").write_text("old\n")
+    git("add", "-A")
+    base = git("write-tree").strip()
+    (tmp_path / "q.sql").write_text("select 1;\n++ counter\n")
+    (tmp_path / "z.txt").write_text("new\n")
+    git("add", "-A")
+
+    assert changed_paths(git("diff", "--cached", base)) == ["q.sql", "z.txt"]
+
+
+def test_changed_paths_recovers_at_next_file_after_a_short_hunk():
+    from gptme_review.core import changed_paths
+
+    diff = (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,9 +1,9 @@\n-x\n+y\n"
+        "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-x\n+y\n"
+    )
+    assert changed_paths(diff) == ["a.py", "b.py"]
