@@ -608,6 +608,40 @@ def test_connection_string_does_not_swallow_serialized_text(text, tail):
     assert tail in result.redacted
 
 
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "/app?owner=ops@example.com",
+        "?owner=ops@example.com",
+        "#owner=ops@example.com",
+        ",owner=ops@example.com",
+        ";owner=ops@example.com",
+        '"owner=ops@example.com',
+        "'owner=ops@example.com",
+        " owner=ops@example.com",
+        "/app,token=ghp_" + "b" * 36,
+    ],
+)
+def test_connection_string_preserves_same_line_url_boundary(tail):
+    text = "postgres://u:p@ss@localhost" + tail
+    result = redact(text)
+    # The existing URL pattern includes a simple database path, not its query
+    # or the next field. Only that path is part of the connection-string span.
+    expected_tail = redact(tail.removeprefix("/app"))
+    assert result.redacted == "[REDACTED:connection_string]" + expected_tail.redacted
+    assert result.blocked is True
+    assert {f.category for f in expected_tail.findings} <= {
+        f.category for f in result.findings
+    }
+
+
+@pytest.mark.parametrize("escape", [r"\n", r"\r"])
+def test_connection_string_literal_backslash_in_password(escape):
+    result = redact("postgres://u:p@a" + escape + "b@localhost/app")
+    assert result.redacted == "[REDACTED:connection_string]"
+    assert result.blocked is True
+
+
 def test_connection_string_long_password_is_redacted():
     # Cloud IAM tokens used as DB passwords run well past 512 characters.
     result = redact("postgres://u:" + "x" * 2000 + "@localhost/app")

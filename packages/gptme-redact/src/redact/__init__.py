@@ -639,18 +639,19 @@ _PATTERNS: list[Pattern] = [
     # stopping at the first one left the rest of it in the output for undotted
     # hosts (`localhost`, docker service names). So the userinfo runs to the
     # first `@` (uncapped, so long token passwords still match) and then through
-    # later `@`s in the same whitespace-free run. `/`, `?` and `#` do not stop
-    # that extension, since passwords carry them unencoded; an escaped newline
-    # or a closing quote followed by `,` `}` `]` does, so serialized output is
-    # not swallowed up to a later email. It can still over-mask to a later `@`
-    # (say in a query string), which is the safe direction.
+    # later `@`s, stopping at URL or surrounding-text delimiters. This keeps a
+    # later email in a path/query/fragment or adjacent CSV/JSON field outside
+    # the connection-string span. Literal backslash-n/r are password bytes,
+    # not necessarily serialized newlines. After an unencoded `@`, passwords
+    # containing these ambiguous delimiters must percent-encode them; before
+    # the first `@`, the existing permissive password matching is unchanged.
     Pattern(
         re.compile(
             r"(?:postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|mssql|amqps?)"
             r"(?:\+[A-Za-z0-9_]+)?://"
             r"(?::|[A-Za-z0-9._~!$&'()*+,;=%-]+:(?!(?:1433|3306|5432|5672|5671|6379|6380|27017)[/?#\"',;}\]]))"
             r"[^@\s]+@"
-            r"""(?:(?:(?!\\[nr]|["'][,}\]])[^@\s])*@)*"""
+            r"""(?:[^@\s/?#"',;{}\[\]]*@)*"""
             r"(?:\[[A-Za-z0-9:.%_-]+\]|[a-zA-Z0-9_.-]+)?"
             r"(?::[0-9]+)?(?:/[a-zA-Z0-9_-]*)?"
         ),
