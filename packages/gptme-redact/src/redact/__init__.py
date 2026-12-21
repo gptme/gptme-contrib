@@ -109,13 +109,24 @@ _PASS_PREFIX = (
 #   ``GITHUB_TOKENS``; excludes ``max_tokens``, ``primary_keys``, ``cache_keys``)
 # - service/auth-prefixed ``*_PASS`` (e.g. ``DB_PASS``, ``MYSQL_ROOT_PASS``;
 #   excludes bare ``PASS``, ``FIRST_PASS``, ``render_pass``)
+# - glued or camelCase credential names (``APIKEY``, ``accessToken``,
+#   ``clientSecret``, ``PGPASSWORD``) and ``PASSPHRASE``; only a credential
+#   word may precede ``Key``/``Token``/``Secret``, so ``cacheKey`` and
+#   ``sortKey`` stay unflagged. ``PWD`` alone is the working directory, so
+#   only ``MYSQL_PWD`` is named.
+_GLUED_SECRET_NAME = (
+    r"(?:(?:ACCESS|REFRESH|AUTH|API|CLIENT|SECRET|PRIVATE)(?:TOKEN|KEY|SECRET)"
+    r"|PGPASSWORD|PASSPHRASE)"
+)
 _SECRET_NAME_BODY = (
     r"(?:(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)"
     r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL"
     r"|SECRETS|PASSWORDS|PASSWDS|CREDENTIALS"
+    rf"|{_GLUED_SECRET_NAME}"
     rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
     rf"|{_PASS_PREFIX}_PASS)"
     r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PASSWORDS|PASSWDS"
+    rf"|{_GLUED_SECRET_NAME}|MYSQL_PWD"
     rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
     rf"|{_PASS_PREFIX}_PASS))"
 )
