@@ -3051,10 +3051,30 @@ class VoiceServer:
                         return _on_speech_started
 
                     pending_plans: list[dict] = []
+                    fulfill_attempts: set[str] = set()
 
                     def _owed_skip_question() -> str | None:
                         return unasked_skip_question(
-                            self.workspace or "", pending_plans, transcript
+                            self.workspace or "",
+                            pending_plans,
+                            transcript,
+                            attempted=fulfill_attempts,
+                        )
+
+                    def _fulfill(arguments: dict) -> dict:
+                        plan_id = arguments.get("plan_id", "")
+                        fulfill_attempts.add(plan_id)
+                        return fulfill_planned_call(
+                            self.workspace or "",
+                            offered_plans=pending_plans,
+                            caller=granted_from or "",
+                            call_sid=call_sid,
+                            transcript=transcript,
+                            plan_id=plan_id,
+                            caller_confirmation=arguments.get(
+                                "caller_confirmation", ""
+                            ),
+                            summary=arguments.get("summary", ""),
                         )
 
                     on_audio = _make_on_audio(stream_sid)
@@ -3281,22 +3301,7 @@ class VoiceServer:
                         on_hangup=_twilio_hangup,
                         on_handoff=self._make_handoff_callback([caller_id], transcript),
                         transcript_provider=lambda: transcript,
-                        on_fulfill_planned_call=(
-                            lambda arguments: fulfill_planned_call(
-                                self.workspace or "",
-                                offered_plans=pending_plans,
-                                caller=granted_from or "",
-                                call_sid=call_sid,
-                                transcript=transcript,
-                                plan_id=arguments.get("plan_id", ""),
-                                caller_confirmation=arguments.get(
-                                    "caller_confirmation", ""
-                                ),
-                                summary=arguments.get("summary", ""),
-                            )
-                        )
-                        if pending_plans
-                        else None,
+                        on_fulfill_planned_call=_fulfill if pending_plans else None,
                         pending_hangup_question=(
                             _owed_skip_question if pending_plans else None
                         ),

@@ -506,6 +506,32 @@ def test_skip_question_is_owed_only_for_a_delivered_unasked_unfulfilled_plan(tmp
     assert owed(delivered) is None
 
 
+def test_a_rejected_fulfillment_attempt_owes_the_skip_question(tmp_path):
+    """2026-12-21: a paraphrased brief, a rejected "Yeah, but ..." and no re-ask."""
+    plan = register(tmp_path)
+    turns = [
+        say("assistant", "Quick rundown: the release only waits on one confirmation."),
+        say("assistant", "Does that cover the daily standup, so I can skip"),
+        say("user", "Yeah But you have a post-call session."),
+    ]
+    rejected = fulfill(
+        tmp_path, plan, transcript=turns, caller_confirmation=turns[-1].text
+    )
+    assert "error" in rejected, rejected
+    owed = lambda **kw: unasked_skip_question(str(tmp_path), [plan], turns, **kw)  # noqa: E731
+
+    # Too little of the prepared text was spoken to count as delivered.
+    assert owed() is None
+    assert owed(attempted={plan["plan_id"]}) == skip_question(plan)
+    assert owed(attempted={"another-plan"}) is None
+    asked = [*turns, say("assistant", QUESTION)]
+    assert (
+        unasked_skip_question(str(tmp_path), [plan], asked, {plan["plan_id"]}) is None
+    )
+    fulfill(tmp_path, plan)
+    assert owed(attempted={plan["plan_id"]}) is None
+
+
 @pytest.mark.asyncio
 async def test_hangup_is_deferred_once_then_always_ends_the_call():
     ended = []

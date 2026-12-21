@@ -11,7 +11,7 @@ import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Collection, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -214,18 +214,27 @@ def _brief_delivered(plan: dict, transcript: Sequence[object]) -> bool:
 
 
 def unasked_skip_question(
-    workspace: str, plans: list[dict], transcript: Sequence[object]
+    workspace: str,
+    plans: list[dict],
+    transcript: Sequence[object],
+    attempted: Collection[str] = (),
 ) -> str | None:
     """The skip question still owed before hanging up, or None.
 
     The hangup rules tell the model to end the call on the caller's goodbye, so
     prompt guidance alone lost the question (2026-12-03): the brief was
     delivered, nobody asked, and the scheduled call rang anyway.
+
+    ``attempted`` holds plan IDs this call already tried to fulfill. A rejected
+    attempt shows the agent judged the purpose covered, even when it put the
+    brief in its own words: on 2026-12-21 a paraphrased standup matched 53% of
+    the prepared words, the confirmation was rejected, nobody asked again, and
+    the scheduled call rang 25 minutes after the standup.
     """
     asked = _turns(transcript, "assistant")
     for plan in plans:
         if (
-            _brief_delivered(plan, transcript)
+            (plan["plan_id"] in attempted or _brief_delivered(plan, transcript))
             and not is_planned_call_fulfilled(workspace, plan["plan_id"])
             and not any(_is_combined_question(t, plan["purpose"]) for t in asked)
         ):
