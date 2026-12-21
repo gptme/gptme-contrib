@@ -1702,12 +1702,27 @@ def changed_paths(diff: str) -> list[str]:
 
     out: list[str] = []
     seen: set[str] = set()
-    for raw in diff.splitlines():
+    old_left = new_left = 0
+    for raw in diff.split("\n"):
+        # Inside a hunk, ``--- x`` is a removed ``-- x`` line, not a header.
+        # An unprefixed ``diff --git`` also ends a hunk that ran short.
+        if (old_left or new_left) and not raw.startswith("diff --git "):
+            if raw.startswith(("-", " ")):
+                old_left -= 1
+            if raw.startswith(("+", " ")):
+                new_left -= 1
+            continue
+        old_left = new_left = 0
+        if hunk := re.match(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", raw):
+            old_left, new_left = (1 if n is None else int(n) for n in hunk.groups())
+            continue
         if not raw.startswith(("--- ", "+++ ")):
             continue
         # Split timestamps before unquoting: an escaped tab belongs to the path.
         target = _unquote_path(raw[4:].split("\t", 1)[0])
-        path = target.removeprefix("a/").removeprefix("b/")
+        # Strip only this side's prefix, once: ``--- a/b/foo.py`` is a file
+        # under a directory named ``b/``, not ``foo.py`` (#3572).
+        path = target.removeprefix("a/" if raw.startswith("--- ") else "b/")
         if not path or path == "/dev/null" or path in seen:
             continue
         seen.add(path)
