@@ -11,7 +11,7 @@ import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Collection, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -202,7 +202,16 @@ def _is_combined_question(text: str, purpose: str) -> bool:
     )
 
 
-def _brief_delivered(plan: dict, transcript: Sequence[object]) -> bool:
+_DELIVERED_SHARE = 0.6
+# After a fulfillment attempt, a paraphrased brief is enough. The share still
+# has to be well above zero, so a reflexive attempt on an unrelated call does
+# not make the question owed.
+_DELIVERED_SHARE_AFTER_ATTEMPT = 0.3
+
+
+def _brief_delivered(
+    plan: dict, transcript: Sequence[object], share: float = _DELIVERED_SHARE
+) -> bool:
     """Whether the assistant has spoken most of the plan's prepared text.
 
     An unrelated early call must not end with a question about a brief the
@@ -210,22 +219,37 @@ def _brief_delivered(plan: dict, transcript: Sequence[object]) -> bool:
     """
     prepared = {word for word in _words(plan["context"]["text"]) if len(word) > 3}
     spoken = set(_words(" ".join(_turns(transcript, "assistant"))))
-    return bool(prepared) and len(prepared & spoken) / len(prepared) >= 0.6
+    return bool(prepared) and len(prepared & spoken) / len(prepared) >= share
 
 
 def unasked_skip_question(
-    workspace: str, plans: list[dict], transcript: Sequence[object]
+    workspace: str,
+    plans: list[dict],
+    transcript: Sequence[object],
+    attempted: Collection[str] = (),
 ) -> str | None:
     """The skip question still owed before hanging up, or None.
 
     The hangup rules tell the model to end the call on the caller's goodbye, so
     prompt guidance alone lost the question (2026-12-03): the brief was
     delivered, nobody asked, and the scheduled call rang anyway.
+
+    ``attempted`` holds plan IDs this call already tried to fulfill. A rejected
+    attempt shows the agent judged the purpose covered, so a paraphrased brief
+    counts as delivered at a lower share: on 2026-12-21 a paraphrased standup
+    matched 53% of the prepared words, the confirmation was rejected, nobody
+    asked again, and the scheduled call rang 25 minutes after the standup.
     """
     asked = _turns(transcript, "assistant")
     for plan in plans:
         if (
-            _brief_delivered(plan, transcript)
+            _brief_delivered(
+                plan,
+                transcript,
+                _DELIVERED_SHARE_AFTER_ATTEMPT
+                if plan["plan_id"] in attempted
+                else _DELIVERED_SHARE,
+            )
             and not is_planned_call_fulfilled(workspace, plan["plan_id"])
             and not any(_is_combined_question(t, plan["purpose"]) for t in asked)
         ):
