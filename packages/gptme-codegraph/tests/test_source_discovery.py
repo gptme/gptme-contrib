@@ -388,6 +388,9 @@ def test_non_utf8_subdirectory_prefix_does_not_raise(tmp_path, monkeypatch):
             monkeypatch.delenv(key)
     d = _repo(tmp_path / "repo")
     sub = Path(os.fsdecode(bytes(d) + b"/caf\xe9"))
-    sub.mkdir()
+    try:
+        sub.mkdir()
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("filesystem rejects non-UTF-8 names")
     (sub / "a.py").write_text("def f():\n    pass\n")
     assert [p.name for p in core._iter_source_files(sub)] == ["a.py"]
