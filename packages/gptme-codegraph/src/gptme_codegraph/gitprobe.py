@@ -105,6 +105,38 @@ def _is_git_ignored(directory: Path, prefix: str) -> bool | None:
     return None
 
 
+def _contents_ignored(directory: Path) -> bool:
+    """Whether every direct child of ``directory`` is ignored.
+
+    A self-ignoring directory (a ``.gitignore`` containing ``*``, as ``.venv``,
+    ``.pytest_cache`` and ``.ruff_cache`` ship) is not reported ignored by
+    ``_is_git_ignored``: its rules apply to the contents, not the directory.
+    Its children are, so discovery should treat it like an ignored directory.
+    An allowlist ``.gitignore`` (``*`` plus negations) keeps some children
+    unignored and is unaffected. Any probe failure answers ``False``.
+    """
+    base = os.path.realpath(directory)
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return False
+    if not names:
+        return False
+    try:
+        result = subprocess.run(
+            ["git", "check-ignore", "-z", "--stdin", "--no-index"],
+            cwd=base,
+            input=b"".join(os.fsencode(os.path.join(base, n)) + b"\0" for n in names),
+            capture_output=True,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    if result.returncode != 0:
+        return False
+    return len([p for p in result.stdout.split(b"\0") if p]) == len(names)
+
+
 def _git_source_files(directory: Path, extensions: Iterable[str]) -> set[str] | None:
     """Source files git knows under ``directory``, or ``None`` on probe failure.
 

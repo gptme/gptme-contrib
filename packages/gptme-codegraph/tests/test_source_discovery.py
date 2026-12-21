@@ -204,6 +204,22 @@ def test_iter_source_files_indexes_gitignored_directory(tmp_path):
     assert {p.name for p in core._iter_source_files(repo)} == set()
 
 
+def test_iter_source_files_self_ignoring_directory_matches_its_children(tmp_path):
+    # A `.gitignore` of `*` (as .venv and tool caches ship) ignores the
+    # contents but not the directory: targeting it must not return [] while
+    # targeting a child gets the rglob fallback (gptme/gptme-contrib#3585).
+    repo = _repo(tmp_path / "repo")
+    venv = repo / "env"
+    child = venv / "lib" / "site"
+    child.mkdir(parents=True)
+    (venv / ".gitignore").write_text("*\n")
+    (child / "mod.py").write_text("def f():\n    pass\n")
+    assert [p.name for p in core._iter_source_files(child)] == ["mod.py"]
+    assert [p.name for p in core._iter_source_files(venv)] == ["mod.py"]
+    # The repo root still honours the ignore rule.
+    assert core._iter_source_files(repo) == []
+
+
 def test_iter_source_files_ignored_directory_with_force_added_file(tmp_path):
     # ``git add -f vendor/a.py`` makes ``ls-files`` list one file in an ignored
     # directory; discovery must not flip between "one file" and "all files".
