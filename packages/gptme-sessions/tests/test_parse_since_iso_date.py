@@ -48,9 +48,17 @@ def test_since_accepts_iso_date_at_local_midnight(frozen_clock, value, expected)
     assert _parse_since(value) == expected
 
 
-@pytest.mark.parametrize("value", ["2026-13-45", "2026-12-22"])
-def test_since_rejects_invalid_or_future_date(frozen_clock, value):
-    with pytest.raises(click.BadParameter):
+@pytest.mark.parametrize(
+    "value,message",
+    [
+        ("2026-13-45", "invalid date"),
+        ("2026-02-30", "invalid date"),
+        ("0001-01-01", "date out of range"),
+        ("2026-12-22", "date must not be in the future"),
+    ],
+)
+def test_since_rejects_unusable_date(frozen_clock, value, message):
+    with pytest.raises(click.BadParameter, match=message):
         _parse_since(value)
 
 

@@ -146,6 +146,17 @@ _SINCE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([a-z]*)")
 _SINCE_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
+def _parse_since_date(since: str | None) -> date | None:
+    """Return the calendar date of an ISO-date ``--since``, or ``None`` for other forms."""
+    s = (since or "").strip()
+    if not _SINCE_DATE_RE.fullmatch(s):
+        return None
+    try:
+        return date.fromisoformat(s)
+    except ValueError as e:
+        raise click.BadParameter(f"invalid date {since!r}: {e}", param_hint="'--since'") from e
+
+
 def _parse_since(since: str | None) -> float | None:
     """Parse a --since value into a number of days (float; None = no filter).
 
@@ -163,17 +174,17 @@ def _parse_since(since: str | None) -> float | None:
     if s == "all":
         return None
 
-    if _SINCE_DATE_RE.fullmatch(s):
+    day = _parse_since_date(s)
+    if day is not None:
         try:
-            # Resolve the offset at that date, not today's offset (DST may differ).
-            start = datetime.fromisoformat(s).astimezone(timezone.utc)
-        except ValueError:
-            pass
-        else:
-            now = datetime.now(timezone.utc)
-            if start > now:
-                raise click.BadParameter("date must not be in the future", param_hint="'--since'")
-            return (now - start).total_seconds() / 86400
+            # Local midnight, with the offset in force on that date (DST may differ).
+            start = datetime(day.year, day.month, day.day).astimezone(timezone.utc)
+        except (OverflowError, ValueError) as e:
+            raise click.BadParameter(f"date out of range: {since!r}", param_hint="'--since'") from e
+        now = datetime.now(timezone.utc)
+        if start > now:
+            raise click.BadParameter("date must not be in the future", param_hint="'--since'")
+        return (now - start).total_seconds() / 86400
 
     match = _SINCE_RE.fullmatch(s)
     if not match and s.endswith("ago"):
@@ -322,8 +333,9 @@ def discover(
     today = date.today()
     # Discovery scans whole-day session dirs; round sub-day windows up to a day.
     start = today - timedelta(days=math.ceil(since_days))
-    if since and _SINCE_DATE_RE.fullmatch(since.strip()):
-        start = date.fromisoformat(since.strip())
+    since_date = _parse_since_date(since)
+    if since_date is not None:
+        start = since_date
         window = f"from {start} to {today}"
     else:
         window = f"in the last {_fmt_since(since_days)}"
