@@ -1330,7 +1330,9 @@ def scan_skills(workspace: Path, source: str = "") -> list[dict]:
 
     skills = []
     dangling = 0
-    for skill_md in sorted(skills_dir.rglob("SKILL.md")):
+    # The wildcard keeps dangling symlinks in the results on every Python:
+    # 3.11's rglob drops non-existent matches for a literal name like "SKILL.md".
+    for skill_md in sorted(skills_dir.rglob("SKILL.m[d]")):
         if not skill_md.is_file():  # dangling symlink (uninitialised submodule)
             dangling += 1
             continue
