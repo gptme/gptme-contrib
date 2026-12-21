@@ -2,6 +2,7 @@
 
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,25 @@ def isolated_git_config(monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.excludesFile")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", os.devnull)
+
+
+def _skip_watcher_sleeps(monkeypatch, calls: list[float] | None = None) -> None:
+    """Skip (and optionally record) watcher sleeps made by the test's own thread.
+
+    ``watcher.time`` is the global ``time`` module, so patching its ``sleep``
+    reaches every thread. Other threads, such as timers left by earlier tests,
+    keep the real sleep; otherwise they busy-loop and land in ``calls``.
+    """
+    real_sleep = time.sleep
+    caller = threading.current_thread()
+
+    def sleep(seconds: float) -> None:
+        if threading.current_thread() is not caller:
+            real_sleep(seconds)
+        elif calls is not None:
+            calls.append(seconds)
+
+    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", sleep)
 
 
 class _RecordingCache:
@@ -568,7 +588,7 @@ def test_watcher_move_retries_a_failed_reindex_without_dropping_chunks(tmp_path,
     the index call (``max_attempts``), so one failed embed neither loses the
     previous chunks nor skips the new content.
     """
-    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    _skip_watcher_sleeps(monkeypatch)
     src = tmp_path / "note.md.tmp"
     dest = tmp_path / "note.md"
     src.write_text("hello")
@@ -590,7 +610,7 @@ def test_watcher_move_drops_dest_chunks_when_content_unreadable(tmp_path, monkey
     that no longer exists there. It runs only after the read retries are
     exhausted; the pre-fix code deleted before even trying to read.
     """
-    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    _skip_watcher_sleeps(monkeypatch)
     src = tmp_path / "note.md.tmp"
     dest = tmp_path / "note.md"
     src.write_text("hello")
@@ -606,7 +626,7 @@ def test_watcher_move_drops_dest_chunks_when_content_unreadable(tmp_path, monkey
 def test_watcher_move_keeps_dest_chunks_on_transient_read_error(tmp_path, monkeypatch):
     """A transient read error (e.g. PermissionError) on a file that still exists
     on disk must keep the destination's old chunks instead of dropping them."""
-    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    _skip_watcher_sleeps(monkeypatch)
     src = tmp_path / "note.md.tmp"
     dest = tmp_path / "note.md"
     src.write_text("hello")
@@ -635,7 +655,7 @@ def test_watcher_move_drops_dest_chunks_without_retry_on_unicode_decode_error(
     """Replacing a destination with non-UTF-8 bytes drops old chunks immediately
     without retrying the read loop."""
     sleep_calls: list[float] = []
-    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", sleep_calls.append)
+    _skip_watcher_sleeps(monkeypatch, sleep_calls)
     src = tmp_path / "note.md.tmp"
     dest = tmp_path / "note.md"
     src.write_text("hello")
