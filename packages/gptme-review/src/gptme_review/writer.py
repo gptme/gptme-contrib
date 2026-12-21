@@ -94,7 +94,7 @@ from gptme_review.core import (
 )
 from gptme_review.demotions import demoted_thread_identities
 from gptme_review.disposition_race import dispositions_only_change
-from gptme_review.disposition_stamps import collect_dispositions
+from gptme_review.disposition_stamps import collect_dispositions, disposition_after
 from gptme_review.file_level_threads import post_file_level_comments
 from gptme_review.finding_anchors import (
     published_finding_comment_ids as _anchor_finding_comments,
@@ -2396,6 +2396,7 @@ def build_disposition_rows(
     expected_author: str | None = None,
     non_blocking_findings: Sequence[Mapping[str, object]] = (),
     finding_comment_ids: Mapping[str, object] | None = None,
+    completed_at: object = None,
 ) -> list[dict]:
     """One row per our own finding thread, current head or not.
 
@@ -2536,6 +2537,7 @@ def build_disposition_rows(
                     and r.get("replied")
                     and r.get("disposition")
                     and r["disposition"].get("root_comment_id") == own_roots[fp]
+                    and disposition_after(r["disposition"], completed_at)
                 )
                 or not (r.get("isResolved") and r.get("isOutdated"))
                 for r in prior_rows

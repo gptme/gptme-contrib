@@ -131,6 +131,7 @@ def test_marker_own_outdated_resolved_thread_covers_its_finding(
             "reason": "fixed",
             "sha": "9091514c3da3",
             "root_comment_id": 4990253174,
+            "created_at": "2026-12-20T01:00:00Z",
         }
     }
     rows = w.build_disposition_rows(
@@ -140,6 +141,7 @@ def test_marker_own_outdated_resolved_thread_covers_its_finding(
         finding_comment_ids=(
             {fp: published_root} if published_root is not None else {}
         ),
+        completed_at="2026-12-20T00:00:00Z",
     )
     unanchored = [r for r in rows if r.get("unanchored")]
     assert bool(unanchored) is (not covered)
@@ -160,6 +162,7 @@ def test_own_thread_requires_its_own_disposition_stamp(alice_io, stamp_root):
     comments = [
         {
             "in_reply_to_id": stamp_root,
+            "created_at": "2026-12-20T01:00:00Z",
             "body": "<!-- alice-ai-review-disposition "
             + json.dumps({"fp": fp, "reason": "fixed", "root_comment_id": own_root})
             + " -->",
@@ -171,6 +174,7 @@ def test_own_thread_requires_its_own_disposition_stamp(alice_io, stamp_root):
         dispositions,
         [{"fp": fp, "severity": "P1"}],
         finding_comment_ids={fp: own_root},
+        completed_at="2026-12-20T00:00:00Z",
     )
     covered = stamp_root == own_root
     assert bool([row for row in rows if row.get("unanchored")]) is (not covered)
@@ -186,6 +190,7 @@ def test_own_disposition_survives_later_colliding_stamp(alice_io, roots):
     comments = [
         {
             "in_reply_to_id": root,
+            "created_at": "2026-12-20T01:00:00Z",
             "body": "<!-- alice-ai-review-disposition "
             + json.dumps({"fp": fp, "reason": "fixed", "sha": str(root)})
             + " -->",
@@ -197,6 +202,7 @@ def test_own_disposition_survives_later_colliding_stamp(alice_io, roots):
         w.all_dispositions(comments),
         [{"fp": fp, "severity": "P1"}],
         finding_comment_ids={fp: 4990253174},
+        completed_at="2026-12-20T00:00:00Z",
     )
     assert not any(row.get("unanchored") for row in rows)
     assert rows[0]["disposition"]["sha"] == "4990253174"
@@ -227,3 +233,44 @@ def test_unresolved_own_thread_does_not_borrow_colliding_stamp(alice_io):
     )
     assert rows[0]["disposition"] is None
     assert core.disposition_verdict(rows).startswith("Not safe")
+
+
+@pytest.mark.parametrize(
+    "reply_at,completed_at,covered",
+    [
+        ("2026-12-20T01:00:00Z", "2026-12-20T00:00:00Z", True),
+        ("2026-12-19T23:00:00Z", "2026-12-20T00:00:00Z", False),
+        ("2026-12-20T00:00:00Z", "2026-12-20T00:00:00Z", False),
+        (None, "2026-12-20T00:00:00Z", False),
+        ("invalid", "2026-12-20T00:00:00Z", False),
+        ("2026-12-20T01:00:00", "2026-12-20T00:00:00Z", False),
+        ("2026-12-20T01:00:00Z", None, False),
+    ],
+)
+def test_own_outdated_thread_requires_post_marker_rest_timestamp(
+    alice_io,
+    reply_at,
+    completed_at,
+    covered,
+):
+    w = writer.bind_io(alice_io)
+    thread = _disposition_thread(w, "abc123", outdated=True)
+    thread.update(root_comment_id=11, replyCount=1)
+    comments = [
+        {
+            "in_reply_to_id": 11,
+            "created_at": reply_at,
+            # A payload timestamp cannot substitute for REST provenance.
+            "body": '<!-- alice-ai-review-disposition {"fp":"abc123","reason":"fixed",'
+            '"created_at":"2099-01-01T00:00:00Z"} -->',
+        }
+    ]
+    rows = w.build_disposition_rows(
+        [thread],
+        w.all_dispositions(comments),
+        [{"fp": "abc123", "severity": "P1"}],
+        finding_comment_ids={"abc123": 11},
+        completed_at=completed_at,
+    )
+    assert bool([row for row in rows if row.get("unanchored")]) is (not covered)
+    assert core.disposition_verdict(rows).startswith("Safe" if covered else "Not safe")
