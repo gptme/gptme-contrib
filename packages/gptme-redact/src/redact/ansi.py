@@ -12,9 +12,10 @@ from bisect import bisect_right
 from collections.abc import Callable
 
 # ESC, raw or as serialised in JSON and source (``\u001b``, ``\x1b``, ``\033``,
-# ``\e``): agent transcripts carry both forms. Only one backslash is matched, so
-# a long backslash run is not rescanned.
-_ESC = r"(?:\x1b|\\(?:u001[bB]|x1[bB]|033|e))"
+# ``\e``): agent transcripts carry both forms. Nested JSON doubles the backslash,
+# so the whole run is taken, and only from its start so it is not rescanned.
+_SLASHES = r"(?<!\\)\\++"
+_ESC = rf"(?:\x1b|{_SLASHES}(?:u001[bB]|x1[bB]|033|e))"
 _ANSI_RE = re.compile(
     _ESC + r"(?:"
     r"\[[0-?]*+[ -/]*+[@-~]"  # CSI
@@ -23,8 +24,8 @@ _ANSI_RE = re.compile(
     r"|\x1b\][^\x07\x1b]*+(?:\x07|\x1b\\)"  # OSC (titles, hyperlinks)
     # OSC in serialised form, ended by a serialised BEL or ESC-backslash. The
     # body stops at any backslash, so an unterminated one is not rescanned.
-    r"|\\(?:u001[bB]|x1[bB]|033|e)\][^\x07\x1b\\\r\n]*+"
-    r"(?:\x07|\\(?:u0007|x07|007|a)|" + _ESC + r"\\{1,2})"
+    r"|" + _SLASHES + r"(?:u001[bB]|x1[bB]|033|e)\][^\x07\x1b\\\r\n]*+"
+    r"(?:\x07|\\++(?:u0007|x07|007|a)|" + _ESC + r"\\++)"
 )
 
 

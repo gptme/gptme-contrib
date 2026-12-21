@@ -49,6 +49,11 @@ def test_escape_codes_outside_the_secret_survive() -> None:
     assert [f.count for f in result.findings] == [1]
 
 
+def test_nested_json_escapes_leave_no_stray_backslash() -> None:
+    text = r"""\"password\": \"\\u001b[1mhunter2xx\\u001b[0m\", \"user\": \"bob\""""
+    assert r"""\", \"user\": \"bob\"""" in redact(text).redacted
+
+
 def test_literal_split_by_escape_codes_is_masked() -> None:
     literal = "correct-horse-battery"
     result = redact("a correct-\x1b[31mhorse\x1b[0m-battery b", literals=[literal])
