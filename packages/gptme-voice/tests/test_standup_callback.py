@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 from gptme_voice.realtime import missed_call_context
+from gptme_voice.realtime import planned_calls as planned_calls_mod
 from gptme_voice.realtime import server as server_mod
 from gptme_voice.realtime.missed_call_context import MAX_CONTEXT_AGE
 from gptme_voice.realtime.twilio_integration import sign_stream_params
@@ -553,7 +554,7 @@ def test_early_inbound_receives_pending_brief_without_outbound_call(callback_cas
     assert MARKER in cfg.instructions
     assert "standup-test" in cfg.instructions
     assert "attempted to reach" not in cfg.instructions.lower()
-    assert server_mod.LIVE_FEEDBACK_DEFERRAL in cfg.instructions
+    assert planned_calls_mod.LIVE_FEEDBACK_DEFERRAL in cfg.instructions
     assert any(tool.get("name") == "fulfill_planned_call" for tool in cfg.extra_tools)
     assert not requests
 
@@ -681,3 +682,37 @@ def test_signed_webhook_with_pending_plan_does_not_start_generic_prewarm(
     cfg = run()
     assert "Resume this conversation." in cfg.instructions
     assert MARKER in cfg.instructions
+
+
+def test_early_inbound_with_post_call_hook_does_not_ask_caller_to_refile(
+    callback_case,
+):
+    """With a post-call hook, the post-call session owns follow-through.
+
+    The 2026-12-21 standup asked Erik three times to record his own decision
+    "in your usual follow-up channel" although his deployment runs a post-call
+    session on every hangup.
+    """
+    run, server, _, _, state, _, brief = callback_case
+    (state / "voice-calls/last-standup-call-sid.txt").unlink()
+    server.post_call_command = "/bin/true"
+    planned = state / "voice-calls/planned"
+    planned.mkdir()
+    (planned / "standup-test.json").write_text(
+        json.dumps(
+            {
+                "plan_id": "standup-test",
+                "caller": PHONE,
+                "scheduled_at": (
+                    datetime.now(timezone.utc) + timedelta(hours=1)
+                ).isoformat(),
+                "purpose": "Daily standup",
+                "context": brief,
+            }
+        )
+    )
+    cfg = run()
+    assert "standup-test" in cfg.instructions
+    assert planned_calls_mod.LIVE_FEEDBACK_POST_CALL in cfg.instructions
+    assert "usual follow-up channel" not in cfg.instructions
+    assert "Do not promise automatic follow-up" not in cfg.instructions
