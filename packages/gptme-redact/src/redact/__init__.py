@@ -532,8 +532,10 @@ _PATTERNS: list[Pattern] = [
         "huggingface_token",
     ),
     # GitLab personal/project/group access tokens (glpat- + >=20 chars).
+    # Routable tokens append ".<2-char version>.<base36 CRC>" (e.g. ".01.0abc1de2f");
+    # without the optional tail the match stops at the first "." and leaks it.
     Pattern(
-        re.compile(r"glpat-[A-Za-z0-9_-]{20,}"),
+        re.compile(r"glpat-[A-Za-z0-9_-]{20,}(?:\.[0-9a-z]{2}\.[0-9a-z]+)?"),
         Severity.CRITICAL,
         "gitlab_token",
     ),
