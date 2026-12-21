@@ -724,6 +724,23 @@ _RICHNESS_FIELDS: tuple[str, ...] = (
 _EMPTY_VALUES: tuple[object, ...] = (None, "", "unknown")
 
 
+def _parse_record_datetime(raw: str) -> datetime | None:
+    """Parse an ISO 8601 timestamp, normalising naive values to UTC.
+
+    Records reach dedup from two writers: ``sync`` stores a naive local
+    ``isoformat()`` while ``append``/``post_session`` store ``+00:00``.
+    Comparing the two raises TypeError, so treat naive as UTC the same way
+    ``trajectory._parse_timestamp`` does.
+    """
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def _record_interval(record: SessionRecord) -> tuple[datetime, datetime] | None:
     """Return ``(start, end)`` datetimes for a record, or ``None`` if unparseable.
 
@@ -733,16 +750,12 @@ def _record_interval(record: SessionRecord) -> tuple[datetime, datetime] | None:
     start_raw = record.start_time or record.timestamp
     if not start_raw:
         return None
-    try:
-        start = datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
-    except ValueError:
+    start = _parse_record_datetime(start_raw)
+    if start is None:
         return None
     end: datetime | None = None
     if record.end_time:
-        try:
-            end = datetime.fromisoformat(record.end_time.replace("Z", "+00:00"))
-        except ValueError:
-            end = None
+        end = _parse_record_datetime(record.end_time)
     if end is None:
         end = start + timedelta(seconds=max(record.duration_seconds or 0, 0))
     if end < start:
