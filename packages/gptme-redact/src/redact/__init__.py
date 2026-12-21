@@ -650,12 +650,23 @@ _PATTERNS: list[Pattern] = [
     # `redis://:password@host`) so passwordless URLs are not matched.
     # `host:port` is told apart from `user:password` only for the schemes'
     # default ports; any other digits may start a real password.
+    # A hand-written DSN may carry an unencoded `@` in the password, and
+    # stopping at the first one left the rest of it in the output for undotted
+    # hosts (`localhost`, docker service names). So the userinfo runs to the
+    # first `@` (uncapped, so long token passwords still match) and then through
+    # later `@`s, stopping at URL or surrounding-text delimiters. This keeps a
+    # later email in a path/query/fragment or adjacent CSV/JSON field outside
+    # the connection-string span. Literal backslash-n/r are password bytes,
+    # not necessarily serialized newlines. After an unencoded `@`, passwords
+    # containing these ambiguous delimiters must percent-encode them; before
+    # the first `@`, the existing permissive password matching is unchanged.
     Pattern(
         re.compile(
             r"(?:postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|mssql|amqps?)"
             r"(?:\+[A-Za-z0-9_]+)?://"
             r"(?::|[A-Za-z0-9._~!$&'()*+,;=%-]+:(?!(?:1433|3306|5432|5672|5671|6379|6380|27017)[/?#\"',;}\]]))"
             r"[^@\s]+@"
+            r"""(?:[^@\s/?#"',;{}\[\]]*@)*"""
             r"(?:\[[A-Za-z0-9:.%_-]+\]|[a-zA-Z0-9_.-]+)?"
             r"(?::[0-9]+)?(?:/[a-zA-Z0-9_-]*)?"
         ),

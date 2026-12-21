@@ -594,6 +594,86 @@ def test_postgres_connection_string_redacted_and_blocked():
     assert any(f.category == "connection_string" for f in result.findings)
 
 
+def test_connection_string_password_with_at_sign_is_fully_redacted():
+    # A hand-written DSN may carry an unencoded `@` in the password. Matching
+    # the userinfo only up to the first `@` left the rest of the password in
+    # the output whenever the host was undotted (`localhost`, docker service
+    # names), because the email pattern did not swallow the tail there.
+    result = redact("postgres://admin:p@ss@localhost/app")
+    assert "ss@localhost" not in result.redacted
+    assert "p@ss" not in result.redacted
+    assert result.redacted == "[REDACTED:connection_string]"
+    assert result.blocked is True
+    assert any(f.category == "connection_string" for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "text, tail",
+    [
+        # JSONL-serialized tool output: the newline is a literal backslash-n.
+        (
+            'postgres://u:pw@db/app\\n","OWNER":"ops@example.com"',
+            '\\n","OWNER":"',
+        ),
+        (
+            '{"DB":"postgres://u:pw@db/app","OWNER":"ops@example.com"}',
+            '","OWNER":"',
+        ),
+    ],
+)
+def test_connection_string_does_not_swallow_serialized_text(text, tail):
+    result = redact(text)
+    assert "[REDACTED:connection_string]" in result.redacted
+    assert tail in result.redacted
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "/app?owner=ops@example.com",
+        "?owner=ops@example.com",
+        "#owner=ops@example.com",
+        ",owner=ops@example.com",
+        ";owner=ops@example.com",
+        '"owner=ops@example.com',
+        "'owner=ops@example.com",
+        " owner=ops@example.com",
+        "/app,token=ghp_" + "b" * 36,
+    ],
+)
+def test_connection_string_preserves_same_line_url_boundary(tail):
+    text = "postgres://u:p@ss@localhost" + tail
+    result = redact(text)
+    # The existing URL pattern includes a simple database path, not its query
+    # or the next field. Only that path is part of the connection-string span.
+    expected_tail = redact(tail.removeprefix("/app"))
+    assert result.redacted == "[REDACTED:connection_string]" + expected_tail.redacted
+    assert result.blocked is True
+    assert {f.category for f in expected_tail.findings} <= {
+        f.category for f in result.findings
+    }
+
+
+@pytest.mark.parametrize("escape", [r"\n", r"\r"])
+def test_connection_string_literal_backslash_in_password(escape):
+    result = redact("postgres://u:p@a" + escape + "b@localhost/app")
+    assert result.redacted == "[REDACTED:connection_string]"
+    assert result.blocked is True
+
+
+def test_connection_string_long_password_is_redacted():
+    # Cloud IAM tokens used as DB passwords run well past 512 characters.
+    result = redact("postgres://u:" + "x" * 2000 + "@localhost/app")
+    assert result.redacted == "[REDACTED:connection_string]"
+    assert result.blocked is True
+
+
+def test_connection_string_long_password_with_several_at_signs():
+    password = "@".join(c * 600 for c in "ABC")
+    result = redact(f"postgres://u:{password}@localhost/app")
+    assert result.redacted == "[REDACTED:connection_string]"
+
+
 def test_postgres_passwordless_url_not_matched():
     # Passwordless connection strings should NOT be flagged.
     conn = "postgresql://user@host:5432/db"
