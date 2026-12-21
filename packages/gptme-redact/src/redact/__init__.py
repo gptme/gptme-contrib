@@ -371,14 +371,15 @@ _MYSQL = r"(?<![\w-])(?:mysql|mysqldump|mysqladmin|mariadb)(?![\w-])"
 # Long flags whose name ends in a secret word: ``--password``, ``--token``,
 # ``--db-password``, ``--api-key``, ``--client-secret``. ``(?![\w-])`` keeps
 # ``--password-stdin``, ``--token-file`` and ``--max-tokens`` out, and
-# ``no-`` flags are booleans. Bare ``--secret`` is a reference in
+# ``no-`` flags are booleans. ``_`` separates segments too (``--db_password``).
+# Bare ``--secret`` is a reference in
 # Docker/BuildKit (``--secret id=npmrc,src=.npmrc``), so ``secret`` needs a
 # prefix. A space separator is prose-like, so short or placeholder values
 # are downgraded to HIGH as for ``key: value``.
 _LONG_FLAG = (
-    r"(?<![\w-])--(?!no-)"
-    r"(?:(?:[a-z0-9]+-)*(?:password|passwd|token|api-?key|secret-key|secret-access-key)"
-    r"|(?:[a-z0-9]+-)+secret)"
+    r"(?<![\w-])--(?!no[-_])"
+    r"(?:(?:[a-z0-9]+[-_])*(?:password|passwd|token|api[-_]?key|secret[-_]key"
+    r"|secret[-_]access[-_]key)|(?:[a-z0-9]+[-_])+secret)"
     r"(?![\w-])(?P<sep>[ \t]+)"
 )
 # Short flags are ambiguous (``-p 8080``), so only for commands where they
@@ -422,12 +423,18 @@ _CLI_FLAG_PATTERNS = [
     _cli_flag_pattern(_SHORT_FLAG, _CLI_WORD),
     _cli_flag_pattern(_SHORT_FLAG, _CLI_VALUE),
 ]
-# A value that only names a shell variable or command substitution
-# (``--token "$GH_TOKEN"``, ``--token "$(gh auth token)"``) is the usual, safe
-# way to pass a secret; it is masked but does not block.
+# A value that only names a shell variable (``--token "$GH_TOKEN"``) or a
+# command substitution that fetches one (``--token "$(gh auth token)"``) is
+# the usual, safe way to pass a secret; it is masked but does not block. A
+# substitution holding a credential-shaped literal (``$(echo Zq8x...)``) does.
 _SHELL_VAR_REF_RE = re.compile(
-    r"(?:\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})|\$\([^()`]*\)|`[^`]*`)\Z"
+    r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})\Z"
 )
+_COMMAND_SUBST_RE = re.compile(r"\$\((?P<a>[^()`]*)\)\Z|`(?P<b>[^`]*)`\Z")
+_LITERAL_IN_SUBST_RE = re.compile(r"(?=[^\s'\"]*[A-Za-z])(?=[^\s'\"]*\d)[^\s'\"/]{12,}")
+# Prose and ``--help`` metavars after a long flag: ``--password PASSWORD``,
+# ``the --password argument``.
+_CLI_PROSE_VALUE_RE = re.compile(r"[A-Z][A-Z0-9_]*|[a-z]+[.,;:!?)]*")
 
 # --- Layer 2 deny-list -------------------------------------------------------
 # Ordering matters: specific high-severity patterns run before generic
@@ -1201,7 +1208,17 @@ def _cli_flag_severity(match: re.Match[str], severity: Severity) -> Severity:
     gets the same prose-shape check as ``key: value``. The command-specific
     short flags and ``curl -u user:pass`` are unambiguous and stay CRITICAL.
     """
-    if _SHELL_VAR_REF_RE.match(match.group("value")):
+    value = match.group("value")
+    subst = _COMMAND_SUBST_RE.match(value)
+    if _SHELL_VAR_REF_RE.match(value) or (
+        subst and not _LITERAL_IN_SUBST_RE.search(subst["a"] or subst["b"] or "")
+    ):
+        return min(severity, Severity.HIGH)
+    if (
+        {"sep", "quote"} <= match.re.groupindex.keys()
+        and not match.group("quote")
+        and _CLI_PROSE_VALUE_RE.fullmatch(value)
+    ):
         return min(severity, Severity.HIGH)
     return _assignment_severity(match, severity)
 

@@ -66,6 +66,15 @@ V = "Zq8xK2mP9vLw4RtY7nBc"
             "app --password \"$PREFIX\"'Zq8xK2mP9vLw4' --x",
             "app --password [REDACTED:cli_flag_secret] --x",
         ),
+        (
+            f"python train.py --wandb_api_key {V}",
+            "python train.py --wandb_api_key [REDACTED:cli_flag_secret]",
+        ),
+        (f"app --db_password {V}", "app --db_password [REDACTED:cli_flag_secret]"),
+        (
+            f'app --password "$(echo {V})"',
+            'app --password "[REDACTED:cli_flag_secret]"',
+        ),
         ('app --password Zq8x"K2mP9vLw4"', "app --password [REDACTED:cli_flag_secret]"),
         ('curl -u admin:pa"ss"word1 x', "curl -u admin:[REDACTED:cli_flag_secret] x"),
         (
@@ -101,6 +110,8 @@ def test_cli_flag_secret_is_masked_and_blocks(text: str, expected: str) -> None:
         "llm --max-tokens 4096",
         "app --token --verbose",
         "app --no-password x",
+        "app --no_password x",
+        "llm --max_tokens 4096",
         "docker run -p 8080:80 img",
         "ssh -p 2222 host",
         "sshpass -e ssh -p 2222 user@host",  # -p belongs to ssh
@@ -123,6 +134,9 @@ def test_non_secret_flags_are_untouched(text: str) -> None:
         "app --password ${DB_PASSWORD}",
         'gh auth login --token "$(gh auth token)"',
         "use the --password flag",
+        "the --password argument is required",
+        "  --password PASSWORD   Database password",
+        'gh auth login --token "$(cat ~/.config/gh/token)"',
     ],
 )
 def test_variable_or_prose_value_is_masked_without_blocking(text: str) -> None:
