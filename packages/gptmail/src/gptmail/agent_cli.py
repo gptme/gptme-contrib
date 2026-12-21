@@ -1499,18 +1499,27 @@ def doctor() -> None:
 @click.option("--all", "-a", "show_all", is_flag=True, help="Include already-read messages.")
 @click.option("--mailbox", default="default", show_default=True, help="Mailbox to inspect.")
 @click.option("--all-mailboxes", is_flag=True, help="Scan default plus every named mailbox.")
-def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool) -> None:
+@click.option(
+    "--limit",
+    "-n",
+    type=click.IntRange(min=0),
+    default=20,
+    show_default=True,
+    help="Show only the newest N matching messages; 0 shows all.",
+)
+def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool, limit: int) -> None:
     """List messages in a folder (default: inbox, unread only).
 
     Mirrors ``agent-msg.py list``: the inbox shows only unread messages by
     default (each line prefixed ``*``); pass ``--all`` to include read ones.
     Non-inbox folders (outbox/sent) always list everything. The line format
     ``  {marker} [{ts}] {sender}: {subject}  ({file})`` matches agent-msg.py so
-    the planned thin shim is a faithful drop-in.
+    the planned thin shim is a faithful drop-in. ``--limit`` keeps the newest
+    N matches (by timestamp) in listing order and reports how many it hid.
     """
     mailboxes = _selected_mailboxes(mailbox, all_mailboxes)
     unread_only = folder == "inbox" and not show_all
-    shown = 0
+    lines: list[tuple[datetime, str]] = []
     show_prefix = all_mailboxes or any(name != "default" for name in mailboxes)
     for mailbox_name in mailboxes:
         folder_dir = _within(_mailbox_root(mailbox_name), folder)
@@ -1518,7 +1527,7 @@ def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool) -> 
             raise click.ClickException(f"Invalid folder name: {folder!r}")
         transport = _transport(mailbox=mailbox_name)
         rows = transport.list_inbox(folder)
-        for message_id, _subject, _ts in rows:
+        for message_id, _subject, sort_ts in rows:
             meta = meta_of(folder_dir / message_id) or {}
             is_read = bool(meta.get("read"))
             if unread_only and is_read:
@@ -1528,11 +1537,22 @@ def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool) -> 
             subject = sanitize_single_line(meta.get("subject", "(no subject)"))
             marker = " " if is_read else "*"
             prefix = _format_mailbox_prefix(mailbox_name, show=show_prefix)
-            click.echo(f"  {marker} {prefix}[{ts}] {sender}: {subject}  ({message_id})")
-            shown += 1
-    if shown == 0:
+            lines.append(
+                (sort_ts, f"  {marker} {prefix}[{ts}] {sender}: {subject}  ({message_id})")
+            )
+    if not lines:
         scope = "across mailboxes" if all_mailboxes else f"in {folder}"
         click.echo("No unread messages." if unread_only else f"No messages {scope}.")
+        return
+    hidden = len(lines) - limit if limit else 0
+    keep: list[int] = list(range(len(lines)))
+    if hidden > 0:
+        newest = sorted(keep, key=lambda i: lines[i][0])[-limit:]
+        keep = sorted(newest)
+    for i in keep:
+        click.echo(lines[i][1])
+    if hidden > 0:
+        click.echo(f"  ... and {hidden} older (pass --limit 0 for all)")
 
 
 @agent.command()
