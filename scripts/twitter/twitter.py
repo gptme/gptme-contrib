@@ -115,6 +115,7 @@ DAILY_READ_LIMIT_ENV = "TWITTER_DAILY_READ_LIMIT"
 # explained afterwards instead of only showing the total.
 READ_LANE_ENV = "TWITTER_READ_LANE"
 _ROUTE_ID = re.compile(r"/\d{3,}(?=/|$)")  # ids, not the /2 version
+_ROUTE_USERNAME = re.compile(r"/by/username/[^/]+")
 _METER_ACTIVE: ContextVar[bool] = ContextVar("twitter_meter_active", default=False)
 _AUTH_IDENTITY_READ: ContextVar[bool] = ContextVar(
     "twitter_auth_identity_read", default=False
@@ -187,6 +188,7 @@ def _read_day_breakdown() -> dict[str, int]:
 
 def _attribution_key(route: str) -> str:
     lane = os.getenv(READ_LANE_ENV, "").strip() or "unlabeled"
+    route = _ROUTE_USERNAME.sub("/by/username/:name", route)
     return f"{lane} {_ROUTE_ID.sub('/:id', route)}"
 
 

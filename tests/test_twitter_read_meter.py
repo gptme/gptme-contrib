@@ -121,6 +121,15 @@ def test_meter_attributes_charged_units_per_lane_and_route(tw, monkeypatch):
     assert tw.daily_reads_used() == 4
 
 
+def test_attribution_aggregates_username_lookups(tw, monkeypatch):
+    monkeypatch.setenv("TWITTER_READ_LANE", "loop-full")
+    keys = {
+        tw._attribution_key(f"/2/users/by/username/{name}")
+        for name in ("karpathy", "AnthropicAI", "1234567")
+    }
+    assert keys == {"loop-full /2/users/by/username/:name"}
+
+
 def test_unlimited_by_default_but_still_counts(tw, monkeypatch):
     monkeypatch.setattr(
         tw.tweepy.client.BaseClient,
