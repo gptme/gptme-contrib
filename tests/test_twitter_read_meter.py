@@ -92,6 +92,35 @@ def test_meter_counts_gets_and_blocks_at_limit(tw, monkeypatch):
     assert tw.daily_reads_used() == 12
 
 
+def test_meter_attributes_charged_units_per_lane_and_route(tw, monkeypatch):
+    pages = iter(
+        [
+            {"data": [{"id": "1"}], "includes": {"users": [{"id": "u"}]}},
+            {"data": [{"id": "1"}]},  # already charged today: no attribution
+            {"data": [{"id": "2"}]},
+        ]
+    )
+    monkeypatch.setattr(
+        tw.tweepy.client.BaseClient,
+        "request",
+        lambda self, m, r, *a, **k: SimpleNamespace(
+            ok=True, json=lambda p=next(pages): p
+        ),
+    )
+    tw.install_read_meter()
+    client = tw.tweepy.Client(bearer_token="x")
+    monkeypatch.setenv("TWITTER_READ_LANE", "mentions")
+    client.request("GET", "/2/users/123/mentions")
+    client.request("GET", "/2/users/456/mentions")
+    monkeypatch.delenv("TWITTER_READ_LANE")
+    client.request("GET", "/2/tweets/search/recent")
+    assert tw._read_day_breakdown() == {
+        "mentions /2/users/:id/mentions": 3,
+        "unlabeled /2/tweets/search/recent": 1,
+    }
+    assert tw.daily_reads_used() == 4
+
+
 def test_unlimited_by_default_but_still_counts(tw, monkeypatch):
     monkeypatch.setattr(
         tw.tweepy.client.BaseClient,
