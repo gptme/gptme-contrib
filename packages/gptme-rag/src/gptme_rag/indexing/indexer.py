@@ -2441,14 +2441,10 @@ class Indexer:
         for file_path in sorted(valid_files, key=lambda x: len(x.parts)):
             logger.debug(f"Processing {file_path}")
             try:
-                chunks = list(
-                    Document.from_file(
-                        file_path, processor=self.processor, allowed_roots=allowed_roots
-                    )
-                )
+                docs = Document.from_file(file_path, self.processor, allowed_roots)
+                chunks = list(docs)
             except PathEscapedRootsError as e:
-                # Swapped for a link after the resolve above: skip, like the
-                # pre-filter does, rather than read outside the roots.
+                # Swapped for an escaping link after the resolve above: skip it.
                 logger.warning(f"Skipping {file_path}: {e}")
                 continue
             except OSError as e:
