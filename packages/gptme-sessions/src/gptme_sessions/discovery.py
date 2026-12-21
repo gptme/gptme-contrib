@@ -745,15 +745,9 @@ def discover_codex_sessions(
 
     dated_sessions: list[tuple[date, Path]] = []
     try:
-        for year_dir in sorted(codex_dir.iterdir()):
-            if not year_dir.is_dir():
-                continue
-            for month_dir in sorted(year_dir.iterdir()):
-                if not month_dir.is_dir():
-                    continue
-                for day_dir in sorted(month_dir.iterdir()):
-                    if not day_dir.is_dir():
-                        continue
+        for year_dir in _safe_subdirs(codex_dir):
+            for month_dir in _safe_subdirs(year_dir):
+                for day_dir in _safe_subdirs(month_dir):
                     try:
                         dir_date = date(
                             int(year_dir.name),
@@ -767,8 +761,34 @@ def discover_codex_sessions(
                     for jsonl_file in sorted(day_dir.glob("*.jsonl")):
                         dated_sessions.append((dir_date, jsonl_file))
     except PermissionError:
-        logger.debug("Permission denied reading: %s", codex_dir)
+        logger.warning("Permission denied reading: %s", codex_dir)
     return [path for _, path in sorted(dated_sessions)]
+
+
+def _safe_iterdir(path: Path) -> list[Path]:
+    """Return ``path``'s entries sorted, skipping an unreadable directory.
+
+    One unreadable entry must not abort a whole harness scan: ``iterdir()`` on a
+    root-owned subdirectory raises ``PermissionError``, and the previous single
+    ``try`` around the loop silently dropped every session visited after it.
+    """
+    try:
+        return sorted(path.iterdir())
+    except OSError as exc:
+        logger.warning("Skipping unreadable directory %s: %s", path, exc)
+        return []
+
+
+def _safe_subdirs(path: Path) -> list[Path]:
+    """List child directories without letting one failed stat abort the scan."""
+    directories = []
+    for entry in _safe_iterdir(path):
+        try:
+            if entry.is_dir():
+                directories.append(entry)
+        except OSError as exc:
+            logger.warning("Skipping unreadable directory %s: %s", entry, exc)
+    return directories
 
 
 def _load_pi_native_records(jsonl_path: Path) -> list[dict] | None:
@@ -1158,8 +1178,8 @@ def discover_agy_sessions(
         return []
 
     sessions_with_dates: list[tuple[date, Path]] = []
-    try:
-        for session_dir in agy_dir.iterdir():
+    for session_dir in _safe_iterdir(agy_dir):
+        try:
             transcript = session_dir / ".system_generated" / "logs" / "transcript.jsonl"
             if not transcript.is_file():
                 continue
@@ -1168,8 +1188,8 @@ def discover_agy_sessions(
                 continue
             if start <= started.date() <= end:
                 sessions_with_dates.append((started.date(), transcript))
-    except PermissionError:
-        logger.debug("Permission denied reading: %s", agy_dir)
+        except OSError as exc:
+            logger.warning("Skipping unreadable session %s: %s", session_dir, exc)
     return [path for _, path in sorted(sessions_with_dates)]
 
 
@@ -1201,7 +1221,9 @@ def discover_grok_sessions(
 
     sessions_with_dates: list[tuple[date, Path]] = []
     try:
-        for path in grok_dir.glob("*.jsonl"):
+        for path in _safe_iterdir(grok_dir):
+            if path.suffix != ".jsonl":
+                continue
             try:
                 modified = datetime.fromtimestamp(path.stat().st_mtime).date()
             except OSError:
@@ -1209,7 +1231,7 @@ def discover_grok_sessions(
             if start <= modified <= end:
                 sessions_with_dates.append((modified, path))
     except PermissionError:
-        logger.debug("Permission denied reading: %s", grok_dir)
+        logger.warning("Permission denied reading: %s", grok_dir)
     return [path for _, path in sorted(sessions_with_dates)]
 
 
@@ -1326,8 +1348,8 @@ def discover_copilot_sessions(
         return []
 
     sessions_with_dates: list[tuple[date, Path]] = []
-    try:
-        for session_dir in copilot_dir.iterdir():
+    for session_dir in _safe_iterdir(copilot_dir):
+        try:
             if not session_dir.is_dir():
                 continue
             events_file = session_dir / "events.jsonl"
@@ -1338,8 +1360,8 @@ def discover_copilot_sessions(
                 continue
             if start <= session_date <= end:
                 sessions_with_dates.append((session_date, events_file))
-    except PermissionError:
-        logger.debug("Permission denied reading: %s", copilot_dir)
+        except OSError as exc:
+            logger.warning("Skipping unreadable session %s: %s", session_dir, exc)
     return [path for _, path in sorted(sessions_with_dates)]
 
 
