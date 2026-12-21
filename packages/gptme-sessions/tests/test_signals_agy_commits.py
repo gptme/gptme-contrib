@@ -87,6 +87,24 @@ def test_unproven_pr_not_recorded(tmp_path: Path, command: str, code: int | None
     assert result["deliverables"] == []
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'grep -rn "git commit" notes/',
+        "rg -A2 'git commit' old.log",
+        'rg -A2 "git commit" old.log',
+        "rg 'git-safe-commit' old.log",
+    ],
+    ids=["grep-double", "rg-single", "rg-double", "safe-commit"],
+)
+def test_quoted_commit_in_read_only_command_is_not_a_commit(tmp_path: Path, command: str) -> None:
+    # Exit 0, no stated subject, no failure text: only the command-position
+    # check keeps old "[branch sha] subject" lines out of the deliverables.
+    result = _extract(tmp_path, command, COMMIT_LINE)
+    assert result["git_commits"] == []
+    assert result["deliverables"] == []
+
+
 def test_repeated_terminal_update_yields_one_command(tmp_path: Path) -> None:
     _extract(tmp_path, "git commit -m 'fix: y'", "[main abc1234] fix: y")
     records = [json.loads(line) for line in (tmp_path / "agy.jsonl").read_text().splitlines()]

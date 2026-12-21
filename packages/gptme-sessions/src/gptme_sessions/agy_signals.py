@@ -10,7 +10,6 @@ import re
 
 from .agy import agy_command_results
 from .signals import (
-    _COMMIT_CMD_RE,
     _COMMIT_FAILED_RE,
     _COMMIT_RE,
     _has_pr_create_command,
@@ -20,6 +19,7 @@ from .signals import (
     _stated_commit_subjects,
     _subject_matches,
 )
+from .shell_parse import has_git_commit_command
 
 
 _COMPOUND_SPLIT_RE = re.compile(r"&&|\|\||;|\n")
@@ -27,9 +27,9 @@ _QUIET_STEP_RE = re.compile(r"\s*(git\s+(add|stage|status|push)\b|cd\b)")
 
 
 def _only_quiet_steps_around_commit(command: str) -> bool:
-    """True when every step is a commit or a git/cd step that prints no commit line."""
+    """True when every step is a commit (in command position) or a git/cd step that prints no commit line."""
     return all(
-        _COMMIT_CMD_RE.search(step) or _QUIET_STEP_RE.match(step)
+        has_git_commit_command(step) or _QUIET_STEP_RE.match(step)
         for step in _COMPOUND_SPLIT_RE.split(command)
         if step.strip()
     )
@@ -44,7 +44,7 @@ def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
     for command, output, exit_code in agy_command_results(msgs):
         if exit_code == 0 and _has_pr_create_command(command):
             _record_created_prs(output, "run_command", prs_submitted, pr_urls, detail_by_value)
-        if not _COMMIT_CMD_RE.search(command):
+        if not has_git_commit_command(command):
             continue
         # Earlier parts of a compound command can print old "[branch sha] subject"
         # lines. Prefer lines whose subject this command asked to commit.
