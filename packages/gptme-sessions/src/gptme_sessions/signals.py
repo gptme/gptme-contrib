@@ -96,11 +96,14 @@ from .shell_parse import _shell_reads_stdin as _shell_reads_stdin
 from .shell_parse import bash_heredoc_write_paths as _shell_parse_heredoc_write_paths
 
 # Regex for git commit lines in shell output (works for both harnesses).
-# The branch label accepts any run of non-space, non-`]` characters (git allows
-# `.`, `@`, `+`, `~`, etc. in ref names) and the literal `detached HEAD` label
-# git prints when no branch is checked out.
+# The branch label accepts any run of characters git permits in a ref name:
+# `.`, `@`, `+` and `/` are allowed, while the characters `git check-ref-format`
+# rejects (space, `~`, `^`, `:`, `?`, `*`, `[`, `\`) are excluded so that log
+# lines like `[12:00:01 deadbeef] done` are not mistaken for commits. The
+# literal `detached HEAD` label is matched too (it has a space in it).
 _COMMIT_RE = re.compile(
-    r"\[(?:[^\]\s]+|detached HEAD)(?: \(root-commit\))?\s+([0-9a-f]{7,12})\]" r"\s+(.+?)(?:\n|$)"
+    r"\[(?:[^\]\s:~^?*\[\\]+|detached HEAD)(?: \(root-commit\))?\s+([0-9a-f]{7,12})\]"
+    r"\s+(.+?)(?:\n|$)"
 )
 
 # Commands that create commits. Used to gate the formatting-independent commit

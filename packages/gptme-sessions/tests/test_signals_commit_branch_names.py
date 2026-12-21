@@ -72,9 +72,23 @@ def test_root_commit_marker_still_matches():
     assert signals["git_commits"] == ["feat: initial (abc1234)"]
 
 
-def test_non_commit_bracket_line_is_not_credited():
-    # A log/tag line that is not a git commit summary must not be counted.
-    result = "[INFO] abc1234 finished"
+@pytest.mark.parametrize(
+    "result",
+    [
+        "[INFO] abc1234 finished",
+        # Timestamped log line: `:` is not allowed in a git ref name, so this
+        # must not be read as branch `12:00:01` + sha `deadbeef`.
+        "[12:00:01 deadbeef] done",
+        "[foo~1 abc1234] tagged",
+        "[foo^ abc1234] caret",
+        "[foo?bar abc1234] glob",
+        "[foo*bar abc1234] glob",
+        "[foo\\bar abc1234] backslash",
+    ],
+)
+def test_non_commit_bracket_line_is_not_credited(result):
+    # Lines that are not git commit summaries must not be counted.
     signals = extract_signals_cc(_bash("t1", "make build", result))
 
     assert signals["git_commits"] == []
+    assert grade_signals(signals) < 0.6
