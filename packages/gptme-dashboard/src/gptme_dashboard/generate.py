@@ -18,6 +18,7 @@ import logging
 import os
 import posixpath
 import re
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -1431,15 +1432,8 @@ def scan_readme(workspace: Path) -> dict:
     if not body:
         return {}
 
-    # Extract first non-empty, non-heading paragraph as the preview.
-    preview = ""
-    for para in body.split("\n\n"):
-        para = para.strip()
-        if para and not para.startswith("#") and not para.startswith("!"):
-            preview = para[:300]
-            if len(para) > 300:
-                preview += "…"
-            break
+    # First prose of the README (badges, headings, comments and code skipped).
+    preview = text_excerpt(body, limit=300)
 
     return {"body": body, "preview": preview}
 
@@ -1469,7 +1463,90 @@ def read_workspace_config(workspace: Path, _data: dict | None = None) -> dict:
     if isinstance(prompt, dict) and prompt.get("files"):
         config["prompt_files"] = list(prompt["files"])
 
+    dashboard = _data.get("dashboard", {})
+    if isinstance(dashboard, dict) and dashboard:
+        config["dashboard"] = dashboard
+
     return config
+
+
+_EXCERPT_DROP_RE = re.compile(
+    r"<!--.*?-->|```.*?```|~~~.*?~~~",  # comments and fenced code are not prose
+    re.DOTALL,
+)
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+
+
+def markdown_plain(text: str) -> str:
+    """Flatten inline markdown to text: images dropped, links to their label."""
+    text = _MD_IMAGE_RE.sub("", text)
+    text = _MD_LINK_RE.sub(r"\1", text)
+    return re.sub(r"[*_`]{1,3}", "", text).strip()
+
+
+def text_excerpt(text: str, limit: int = 220, markdown: bool = True) -> str:
+    """First prose of a file as one plain-text line, at most *limit* characters.
+
+    Markdown: frontmatter, headings, fenced code, HTML comments, images/badges and
+    tables are skipped and inline markup is flattened. Other text files: comment
+    and blank lines are skipped.
+    """
+    if markdown:
+        try:
+            _, text = split_frontmatter(text)
+        except ValueError:
+            pass
+        text = _EXCERPT_DROP_RE.sub("\n", text)
+    words: list[str] = []
+    size = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if markdown:
+            if line.startswith(("#", "|", "<", "---", "===")):
+                continue
+            line = re.sub(r"^(>\s*)+", "", line)  # blockquote markers
+            line = re.sub(r"^\[!\w+\]\s*", "", line)  # GitHub admonition tag
+            line = re.sub(r"^([-*+]|\d+\.)\s+", "", line)
+            line = markdown_plain(line)
+            if not line:
+                continue
+        elif line.startswith(("#", ";", "//")):
+            continue
+        words.append(line)
+        size += len(line) + 1
+        if size > limit:
+            break
+    out = " ".join(words)
+    return out if len(out) <= limit else out[: limit - 1].rstrip() + "…"
+
+
+def scan_core_file_excerpts(workspace: Path, files: list) -> dict[str, str]:
+    """Plain-text excerpts of the workspace's core (``[prompt] files``) files.
+
+    Only regular files inside the workspace are read: a ``../`` entry or a
+    symlink that leaves the workspace gets no excerpt.
+    """
+    root = workspace.resolve()
+    excerpts: dict[str, str] = {}
+    for name in files:
+        if not isinstance(name, str) or not name:
+            continue
+        path = (workspace / name).resolve()
+        try:
+            if not path.is_relative_to(root) or not path.is_file():
+                continue
+            if path.stat().st_size > 1_000_000:
+                continue
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        excerpt = text_excerpt(text, markdown=path.suffix.lower() in (".md", ".markdown", ""))
+        if excerpt:
+            excerpts[name] = excerpt
+    return excerpts
 
 
 def detect_github_url(workspace: Path) -> str:
@@ -2124,6 +2201,14 @@ def collect_workspace_data(
         "stats": stats,
         "lesson_categories": lesson_categories,
         "core_files": config.get("prompt_files", []),
+        # Opt-in (`[dashboard] core_file_excerpts = true`): core files can be private
+        # notes that a published site should not quote. The README preview is
+        # always shown, since the README itself is rendered in full.
+        "core_file_excerpts": (
+            scan_core_file_excerpts(workspace, config.get("prompt_files", []))
+            if config.get("dashboard", {}).get("core_file_excerpts") is True
+            else {}
+        ),
         "submodules": submodule_names,
         "sources": sources,
         "kpi": kpi,
@@ -2147,6 +2232,16 @@ def _priority_options(priorities: Iterable[str]) -> list[str]:
     known = [p for p in _KNOWN_PRIORITIES if p in present]
     other = sorted(present - set(_KNOWN_PRIORITIES) - {""})
     return known + other + ([""] if "" in present else [])
+
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+def write_assets(output: Path) -> None:
+    """Copy the shared stylesheet to ``<output>/assets/`` (every page links it)."""
+    assets = output / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(STATIC_DIR / "dashboard.css", assets / "dashboard.css")
 
 
 def generate(
@@ -2179,6 +2274,7 @@ def generate(
         loader=FileSystemLoader(str(template_dir)),
         autoescape=True,
     )
+    env.filters["mdplain"] = markdown_plain
 
     data = collect_workspace_data(
         workspace,
@@ -2220,11 +2316,16 @@ def generate(
     # data["tasks"] (all tasks) is still used below to generate every task's detail page.
     template_ctx = {k: v for k, v in data.items() if k != "tasks"}
     index_html = template.render(
-        **template_ctx, tasks=data["tasks_index"], readme_html=readme_html, feed_url=feed_url
+        **template_ctx,
+        tasks=data["tasks_index"],
+        readme_html=readme_html,
+        feed_url=feed_url,
+        root_prefix="",
     )
 
     output.mkdir(parents=True, exist_ok=True)
     (output / "index.html").write_text(index_html)
+    write_assets(output)
 
     # Map repo-relative source paths -> generated pages, so relative links inside
     # detail-page bodies point at real destinations instead of raw .md files.

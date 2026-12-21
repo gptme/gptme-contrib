@@ -3,92 +3,40 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>{% block title %}gptme workspace{% endblock %}</title>
-<style>
-:root {
-  --bg: #0d1117;
-  --surface: #161b22;
-  --border: #30363d;
-  --text: #e6edf3;
-  --text-dim: #8b949e;
-  --accent: #58a6ff;
-  --accent-dim: #388bfd26;
-  --green: #3fb950;
-  --red: #e74c3c;
-  --purple: #bc8cff;
-  --orange: #d29922;
-  --cyan: #39d2c0;
-  --code-bg: #1c2128;
-}
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-  background: var(--bg);
-  color: var(--text);
-  line-height: 1.6;
-}
-a { color: var(--accent); text-decoration: none; }
-a:hover { text-decoration: underline; }
-
-header {
-  border-bottom: 1px solid var(--border);
-  padding-bottom: 1.5rem;
-  margin-bottom: 2rem;
-}
-
-/* Tags */
-.tag {
-  display: inline-block;
-  font-size: 0.75rem;
-  padding: 0.15em 0.5em;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  color: var(--text-dim);
-  margin: 0.1em;
-}
-.tag-active { border-color: var(--green); color: var(--green); }
-.tag-deprecated { border-color: var(--orange); color: var(--orange); }
-.tag-category { border-color: var(--purple); color: var(--purple); }
-
-footer {
-  border-top: 1px solid var(--border);
-  padding-top: 1rem;
-  margin-top: 2rem;
-  color: var(--text-dim);
-  font-size: 0.8rem;
-  text-align: center;
-}
-
-{% block extra_style %}{% endblock %}
-
-/* Narrow-viewport containment (must stay last so it wins over per-page styles).
-
-   Wide tables are the dominant source of horizontal page overflow: a table
-   sizes to its content, so one wide row widens `body` and the whole document
-   scrolls sideways. Turning the table into a block-level scroll container
-   keeps the overflow inside the table instead of on the page, while the
-   surrounding headings and controls stay put. `.heatmap-wrap` already does
-   the same thing for the activity heatmap. */
-@media (max-width: 700px) {
-  .container { max-width: 100%; overflow-x: hidden; }
-  table {
-    display: block;
-    width: 100%;
-    max-width: 100%;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-  }
-  /* An overflowing block-level table must not also collapse its own columns. */
-  thead, tbody { width: max-content; min-width: 100%; }
-  pre, code { max-width: 100%; overflow-x: auto; }
-  /* Long unbroken identifiers (paths, slugs, URLs) must wrap, not push. */
-  td, th, li, p { overflow-wrap: anywhere; }
-}
-</style>
+{#- Apply a saved theme choice before first paint (no light/dark flash).
+    Kept in <head>: pages that a host post-processes down to a stub still get it. #}
+<script>
+(function () {
+  var KEY = {{ (theme_key or "gptme-dashboard-theme") | tojson }};
+  var root = document.documentElement;
+  try { var t = localStorage.getItem(KEY); if (t === "light" || t === "dark") root.dataset.theme = t; } catch (e) {}
+  window.dashboardToggleTheme = function () {
+    var dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+    var next = dark ? "light" : "dark";
+    root.dataset.theme = next;
+    try { localStorage.setItem(KEY, next); } catch (e) {}
+  };
+})();
+</script>
+<link rel="stylesheet" href="{{ root_prefix }}assets/dashboard.css">
+{#- Per-page additions (custom --templates dirs); the bundled pages use the shared sheet. #}
+<style>{% block extra_style %}{% endblock %}</style>
 {% block extra_head %}{% endblock %}
 </head>
 <body>
-<div class="container">
+<div class="container{% block container_class %}{% endblock %}">
+{% block topbar %}
+<div class="topbar">
+  {% block breadcrumb %}<a class="brand" href="{{ root_prefix }}index.html">{{ workspace_name }}</a>{% endblock %}
+  <span class="spacer"></span>
+  <div class="topbar-actions">
+    {% block topbar_actions %}{% endblock %}
+    <button type="button" class="icon-btn" id="theme-toggle" onclick="dashboardToggleTheme()" title="Toggle light/dark" aria-label="Toggle light/dark theme"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor"/></svg></button>
+  </div>
+</div>
+{% endblock %}
 
 {% block content %}{% endblock %}
 

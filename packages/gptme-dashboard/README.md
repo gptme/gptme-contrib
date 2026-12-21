@@ -190,6 +190,29 @@ repo      = "https://github.com/example/my-agent"
 
 The auto-detected GitHub remote is always shown alongside these.
 
+The **Core Files** section lists the `[prompt] files` of `gptme.toml` and leads with the
+README's first paragraph. Short excerpts of the other core files are opt-in, because core
+files are often private notes that a published site should not quote:
+
+```toml
+[dashboard]
+core_file_excerpts = true   # one-line excerpt per core file (files outside the workspace are skipped)
+```
+
+## Look and theming
+
+Every page links one stylesheet, `assets/dashboard.css` (copied from
+`src/gptme_dashboard/static/`). It is dense by design (13px type, compact rows, monospace
+for dates, ids and counts) and follows the system light/dark preference. The theme button in
+the top bar stores an explicit choice in `localStorage` and sets `data-theme="light|dark"` on
+`<html>` before first paint, so there is no flash.
+
+The colours are CSS custom properties, which form the theming surface: a stylesheet that
+loads after `dashboard.css` and overrides `--bg`, `--surface`, `--border`, `--text`,
+`--text-dim`, `--accent`, `--accent-dim`, `--code-bg`, `--green`, `--red`, `--orange`,
+`--purple` or `--cyan` restyles every page. Type and spacing are tokens too (`--font`,
+`--mono`, `--fs`, `--fs-sm`, `--sp-1` … `--sp-5`, `--page-width`).
+
 ## Custom templates
 
 `--templates DIR` replaces the bundled templates (`src/gptme_dashboard/templates/`). `index.html`
