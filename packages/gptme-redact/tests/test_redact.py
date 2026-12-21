@@ -289,9 +289,22 @@ def test_slack_token_redacted_and_blocked():
     assert any(f.category == "slack_token" for f in result.findings)
 
 
+@pytest.mark.parametrize("prefix", ["xoxp-", "xoxe-", "xoxe.xoxp-"])
+def test_long_slack_token_redacted_without_tail_leak(prefix):
+    # Rotating user tokens (xoxe.xoxp-...) and refresh tokens (xoxe-...) run
+    # well past 100 body chars. A capped body left the tail in the output, and
+    # xoxe- was not matched at all (gptme/gptme-contrib#3567). Use prose, not
+    # an assignment: the secret_assignment rule would mask the value anyway.
+    token = prefix + "1-" + "K9mN1pQ3rS5tU7vW9xY2" * 7
+    result = redact(f"pasted {token} into chat")
+    assert result.redacted == "pasted [REDACTED:slack_token] into chat"
+    assert result.blocked is True
+    assert [f.category for f in result.findings] == ["slack_token"]
+
+
 def test_slack_app_token_redacted_and_blocked():
     # Socket Mode app-level tokens use the "xapp-" prefix, which the
-    # xox[baprs]- slack_token pattern deliberately does not match.
+    # xox[abeprs]- slack_token pattern deliberately does not match.
     token = "xapp-1-A01B2C3D4E5-1234567890123-" + "a" * 32
     result = redact(f"SLACK_APP_TOKEN={token}")
     assert token not in result.redacted
