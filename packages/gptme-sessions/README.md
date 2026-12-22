@@ -339,6 +339,20 @@ gptme-sessions sql "SELECT harness, count(*) FROM sessions GROUP BY 1"
 FTS5 database, one row per turn. It is a cache: delete it, or pass `--rebuild`, at any time.
 Subagent transcripts that discovery does not list are not indexed.
 
+### Sealing finished transcripts
+
+```bash
+gptme-sessions seal --out ~/archive/sessions --older-than 14 --dry-run   # count only
+gptme-sessions seal --out ~/archive/sessions --older-than 14
+```
+
+`seal` packs transcripts with no writes for `--older-than` days into xz-compressed tar bundles
+(new bundle past `--max-bundle-mb` uncompressed). Each bundle gets a read-only
+`<bundle>.manifest.json` listing every member's original path, size, sha256, mtime and inode.
+Transcripts already listed in a manifest under `--out` are skipped, and a file that changes while it
+is read is left out. Sealing deletes nothing: the raw transcripts stay where they are. Pruning them
+is a separate, later step (gptme/gptme-contrib#3690).
+
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
   is 0600 and is refused inside a git work tree, because it holds full transcript text.
   Existing non-index files are never overwritten, even with `--rebuild`. An unrecognizable

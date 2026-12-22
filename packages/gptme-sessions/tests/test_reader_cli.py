@@ -43,7 +43,14 @@ def _reader_cli_modules() -> set[str]:
     for node in tree.body:
         if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "TRANSCRIPT_LAYER":
             layer: set[str] = ast.literal_eval(node.value)
-            return layer | {"reader_cli", "index_cli", "active", "active_cli"}
+            return layer | {
+                "reader_cli",
+                "index_cli",
+                "active",
+                "active_cli",
+                "archive",
+                "archive_cli",
+            }
     raise AssertionError("TRANSCRIPT_LAYER not found")
 
 
@@ -221,6 +228,7 @@ def test_record_command_table_matches_full_cli() -> None:
         "sql",
         "schema",
         "refs",
+        "seal",
     }
     reader_cli.cli._ensure_records()
     actual_record_commands = set(reader_cli.cli.commands) - reader_only
