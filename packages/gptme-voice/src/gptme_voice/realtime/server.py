@@ -2269,7 +2269,8 @@ class VoiceServer:
         if entry is not None:
             client, _ = entry
             asyncio.create_task(self._disconnect_realtime_client(client))
-        self._prewarm_web_search.pop(from_number, None)
+        if from_number not in self._prewarm_tasks:
+            self._prewarm_web_search.pop(from_number, None)
         # The unused connection owned this caller's prior-leg stash. Drop it
         # so a later inbound does not report those tasks as prior_leg.
         self._drop_prior_subagent_status(from_number)

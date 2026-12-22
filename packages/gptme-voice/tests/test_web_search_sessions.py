@@ -283,3 +283,26 @@ def test_unsigned_prewarm_omits_web_search(
     assert all(
         "web_search" not in [t["name"] for t in cfg.extra_tools] for cfg in configs
     )
+
+
+def test_stale_eviction_keeps_a_replacement_web_search_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Evicting a stale prewarm must not drop the flag the replacement just set."""
+    import time
+
+    _hermetic_web_search_config(monkeypatch, enabled=True)
+    _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
+
+    async def exercise() -> None:
+        server = VoiceServer(workspace=str(tmp_path))
+        server._prewarm_sessions["+15551212"] = (
+            _FakeRealtimeClient(),
+            time.monotonic() - 100,
+        )
+        server._prewarm_web_search["+15551212"] = False
+        server._prewarm_tasks["+15551212"] = object()  # type: ignore[assignment]
+        server._evict_stale_prewarms()
+        assert server._prewarm_web_search["+15551212"] is False
+
+    asyncio.run(exercise())

@@ -58,14 +58,17 @@ class _LookupGate:
         self._live = 0
         self._open = True
         self._lock = threading.Lock()
+        self._slots: threading.BoundedSemaphore | None = None
 
     def try_acquire(self) -> bool:
         with self._lock:
             if self._held:
                 return True
-            if not _SEARCH_SLOTS.acquire(blocking=False):
+            slots = _SEARCH_SLOTS
+            if not slots.acquire(blocking=False):
                 return False
             self._held = True
+            self._slots = slots
             return True
 
     def thread_start(self) -> None:
@@ -84,8 +87,10 @@ class _LookupGate:
 
     def _release_if_idle(self) -> None:
         if self._held and (not self._open) and self._live <= 0:
-            _SEARCH_SLOTS.release()
+            assert self._slots is not None
+            self._slots.release()
             self._held = False
+            self._slots = None
 
 
 async def _wait_for_slot(gate: _LookupGate, deadline: float) -> bool:

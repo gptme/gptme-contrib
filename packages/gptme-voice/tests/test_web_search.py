@@ -21,6 +21,8 @@ def hermetic_config(monkeypatch):
     import os
     from unittest.mock import Mock
 
+    # Ignore the developer's GPTME_VOICE_WEB_SEARCH; tests that need off set it.
+    monkeypatch.setenv("GPTME_VOICE_WEB_SEARCH", "1")
     config = Mock()
     config.get_env.side_effect = os.environ.get
     monkeypatch.setattr("gptme.config.get_config", lambda: config)
@@ -416,6 +418,43 @@ async def test_timed_out_searches_have_bounded_workers(monkeypatch) -> None:
         )
     finally:
         release.set()
+
+
+@pytest.mark.asyncio
+async def test_leftover_worker_releases_the_semaphore_it_acquired(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A leftover thread must not release a later test's monkeypatched cap."""
+    import threading
+
+    from gptme_voice.realtime import web_search as ws
+
+    original = ws._SEARCH_SLOTS
+    test_slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(ws, "_SEARCH_SLOTS", test_slots)
+    release = threading.Event()
+    entered = threading.Event()
+
+    def hung(query: str, backend: str) -> str:
+        entered.set()
+        release.wait(2)
+        return "late"
+
+    held = asyncio.create_task(
+        run_web_search(QUERY, search=hung, backend_timeout=0.05, total_timeout=0.05)
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        await held
+        monkeypatch.setattr(ws, "_SEARCH_SLOTS", original)
+        release.set()
+        await asyncio.sleep(0.1)
+        assert test_slots.acquire(blocking=False)
+        test_slots.release()
+    finally:
+        release.set()
+        if not held.done():
+            await held
 
 
 @pytest.mark.asyncio
