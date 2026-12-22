@@ -4,6 +4,7 @@ Runners reserve the session journal under journal/$(date -u +%Y-%m-%d)/, so a
 local-time "today" tells agents west of UTC that their reserved journal is stale.
 """
 
+import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +20,7 @@ def _run(agent_dir: Path, tz: str) -> str:
         capture_output=True,
         text=True,
         check=True,
-        env={"PATH": "/usr/bin:/bin:/usr/local/bin", "TZ": tz, "HOME": str(agent_dir)},
+        env={**os.environ, "TZ": tz, "HOME": str(agent_dir)},
     )
     return result.stdout
 
@@ -30,9 +31,11 @@ def test_utc_journal_is_today_in_any_timezone(tmp_path: Path) -> None:
     day.mkdir(parents=True)
     (day / "autonomous-session-x.md").write_text("did stuff\n")
 
-    # Etc/GMT+12 is UTC-12 (a day behind UTC for half the day); Etc/GMT-14 is
-    # UTC+14 (a day ahead for 14h). The reserved UTC journal is "today" in all.
-    for tz in ("Etc/GMT+12", "Etc/GMT-14", "UTC"):
+    # POSIX TZ strings need no zoneinfo (an unknown IANA name silently falls
+    # back to UTC in libc). XXX+12 is UTC-12 (a day behind UTC for half the
+    # day); XXX-14 is UTC+14 (a day ahead for 14h). The reserved UTC journal is
+    # "today" in all.
+    for tz in ("XXX+12", "XXX-14", "UTC"):
         out = _run(tmp_path, tz)
         assert "Today's Journal Entry" in out, (tz, out)
         assert "IMPORTANT" not in out, (tz, out)
