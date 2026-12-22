@@ -15,6 +15,9 @@
 find_agent_root() {
     local dir="${1:-$PWD}"
     local fallback=""
+    # Resolve to an absolute path: dirname of a relative path ends at ".", never "/",
+    # so the walk below would loop forever.
+    dir="$(cd "$dir" 2>/dev/null && pwd)" || return 1
     while [ "$dir" != "/" ]; do
         if [ -f "$dir/gptme.toml" ]; then
             # Prefer gptme.toml with [agent] section — marks an actual agent workspace.
