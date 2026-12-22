@@ -313,6 +313,9 @@ def list_cmd(folder: str, limit: int) -> None:
     if not messages:
         click.echo(f"No messages in {folder}")
         return
+    # Newest-N is this command's contract. Sort here so a store that returns
+    # newest-first or unsorted still keeps the newest LIMIT in date order.
+    messages = sorted(messages, key=lambda m: m[2])
     hidden = len(messages) - limit if limit else 0
     if hidden > 0:
         messages = messages[-limit:]

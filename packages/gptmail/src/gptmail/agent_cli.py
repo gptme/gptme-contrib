@@ -1542,7 +1542,10 @@ def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool, lim
             marker = " " if is_read else "*"
             prefix = _format_mailbox_prefix(mailbox_name, show=show_prefix)
             lines.append(
-                (sort_ts, f"  {marker} {prefix}[{ts}] {sender}: {subject}  ({message_id})")
+                (
+                    AgentTransport._parse_ts(sort_ts),
+                    f"  {marker} {prefix}[{ts}] {sender}: {subject}  ({message_id})",
+                )
             )
     if not lines:
         scope = "across mailboxes" if all_mailboxes else f"in {folder}"

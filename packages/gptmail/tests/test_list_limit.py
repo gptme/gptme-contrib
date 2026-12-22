@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from gptmail import agent_cli
 from gptmail import cli as gptmail_cli
 from gptmail.agent_cli import agent
 from gptmail.cli import cli
@@ -54,6 +55,35 @@ def test_email_list_limit_zero_shows_all(fake_email: None) -> None:
     assert "older" not in result.output
 
 
+class _NewestFirstEmail:
+    """Store returns newest-first, the opposite of lib.AgentEmail's date sort."""
+
+    def __init__(self, _workspace: object) -> None:
+        pass
+
+    def list_messages(self, folder: str = "inbox") -> list[tuple[str, str, datetime]]:
+        return [(f"<m{i:02d}@x>", f"s{i}", T0 + timedelta(minutes=i)) for i in range(24, -1, -1)]
+
+
+def test_email_list_newest_n_when_store_returns_newest_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``[-limit:]`` on a newest-first store would keep the oldest N.
+
+    Consensus P1 b4e9d9ed2c24ec9e: the bound's 'newest N' claim is this
+    command's, so it must sort before slicing. The production fake used
+    by the other tests is already oldest-first and cannot catch this.
+    """
+    monkeypatch.setattr(gptmail_cli, "AgentEmail", _NewestFirstEmail)
+    monkeypatch.setattr(gptmail_cli, "get_workspace_dir", lambda **_: Path("/nonexistent"))
+    result = CliRunner().invoke(cli, ["list"])
+    assert result.exit_code == 0, result.output
+    assert "<m04@x>" not in result.stdout
+    assert "<m05@x>" in result.stdout and "<m24@x>" in result.stdout
+    assert result.stdout.index("<m05@x>") < result.stdout.index("<m24@x>")
+    assert "... and 5 older (pass --limit 0 for all)" in result.stderr
+
+
 def _seed(workspace: Path, minute: int) -> str:
     name = f"20261201-{minute:04d}-bob-m{minute}.md"
     ts = (T0 + timedelta(minutes=minute)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -69,6 +99,55 @@ def test_agent_list_limit_keeps_newest(workspace: Path) -> None:
     assert result.exit_code == 0, result.output
     assert names[0] not in result.output
     assert result.stdout.index(names[1]) < result.stdout.index(names[2])
+    assert "... and 1 older (pass --limit 0 for all)" in result.stderr
+
+
+def test_agent_list_newest_n_when_filenames_sort_opposite_timestamps(
+    workspace: Path,
+) -> None:
+    """Real store: glob order is not timestamp order.
+
+    Consensus P2 b3ea294d6d66e829: seeding ``20261201-{minute}`` makes
+    filename order match timestamps, so the slice can look right while
+    still following glob order. Names here sort newest-first.
+    """
+    files = (("z-old.md", 0), ("m-mid.md", 1), ("a-new.md", 2))
+    for name, minute in files:
+        ts = (T0 + timedelta(minutes=minute)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (workspace / "messages" / "inbox" / name).write_text(
+            f"---\nfrom: bob\nto: alice\ntimestamp: {ts}\nsubject: m{minute}\nread: false\n---\n\nhi\n"
+        )
+    result = CliRunner().invoke(agent, ["list", "--limit", "2"])
+    assert result.exit_code == 0, result.output
+    assert "z-old.md" not in result.stdout
+    assert "a-new.md" in result.stdout and "m-mid.md" in result.stdout
+    # Selected rows stay in listing (glob) order, not re-sorted by date.
+    assert result.stdout.index("a-new.md") < result.stdout.index("m-mid.md")
+    assert "... and 1 older (pass --limit 0 for all)" in result.stderr
+
+
+def test_agent_list_limit_coerces_mixed_timestamp_types(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Newest-N must compare timestamps even when list_inbox mixes types.
+
+    Consensus P1 66bbadde624b2541: sorting raw sort_ts raises TypeError on
+    naive-vs-aware (or str-vs-datetime) and silently mis-orders otherwise.
+    """
+
+    class _Mixed:
+        def list_inbox(self, folder: str = "inbox") -> list[tuple[str, str, object]]:
+            return [
+                ("old.md", "old", datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)),
+                ("mid.md", "mid", "2026-12-01T00:01:00Z"),
+                ("new.md", "new", datetime(2026, 12, 1, 0, 2)),  # naive, newest
+            ]
+
+    monkeypatch.setattr(agent_cli, "_transport", lambda **_: _Mixed())
+    result = CliRunner().invoke(agent, ["list", "--limit", "2"])
+    assert result.exit_code == 0, result.output
+    assert "old.md" not in result.stdout
+    assert result.stdout.index("mid.md") < result.stdout.index("new.md")
     assert "... and 1 older (pass --limit 0 for all)" in result.stderr
 
 
