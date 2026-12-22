@@ -295,10 +295,21 @@ def test_masked_failed_commit_exiting_zero_does_not_credit_stale_line(
     assert result["git_commits"] == []
 
 
+def test_failed_commit_masked_by_trailing_git_status_is_ignored(tmp_path: Path) -> None:
+    # `;` lets git status exit 0 over the failed commit, and cat printed the
+    # stale line (review of gptme/gptme-contrib#3631).
+    result = _extract(
+        tmp_path,
+        "cat notes/last-run.txt; git commit -m 'fix: y'; git status",
+        "[main abc1234] fix: y\r\nnothing to commit, working tree clean",
+    )
+    assert result["git_commits"] == []
+
+
 def test_abort_text_is_failure_evidence_even_on_a_zero_exit(tmp_path: Path) -> None:
     result = _extract(
         tmp_path,
-        "cat notes/last-run.txt && git commit -m 'fix: y'",
+        "cat notes/last-run.txt && git commit -m 'fix: y' && git status",
         "[main abc1234] fix: y\r\nAborting commit due to empty commit message.",
     )
     assert result["git_commits"] == []
