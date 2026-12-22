@@ -129,6 +129,12 @@ def index_command(
         f"{stats.archived} newly archived, {stats.reparsed} re-read from bundles "
         f"({stats.seconds:.1f}s)"
     )
+    if stats.unverified:
+        click.echo(
+            f"{stats.unverified} sessions left the disk but their bundle could not be verified; "
+            "rows kept, checked again on the next run",
+            err=True,
+        )
     click.echo(f"Index: {session_index.default_index_path()}")
 
 

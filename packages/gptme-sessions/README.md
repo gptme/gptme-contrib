@@ -364,13 +364,16 @@ size, mtime and inode, and the member's sha256 still verifies), `index --archive
 session's turns, refs and citations and sets `sessions.archived_at`. `search`, `read` and `sql`
 work on it as before. A session with no such bundle is dropped, as it always was. A transcript that
 reappears on disk is re-read and is no longer archived. An unreadable manifest is an error rather
-than a silent drop.
+than a silent drop, and when the bundle itself cannot be read or verified (an unmounted drive, a
+damaged file) the rows stay and the next run checks again.
 
 `index --rebuild` and an index version change would normally discard the index, which holds the
-only copy of an archived session's rows. They park the old index, carry every archived session
-across (columns the two versions share), and only then remove it. When `--archive` is given, each
+only copy of an archived session's rows. They park the old index, carry every session
+whose transcript is gone across (columns the two versions share), and only then remove it. When `--archive` is given, each
 carried session is then re-read from its bundle (sha256 verified) so a parser change reaches it; a
-session whose bundle no longer verifies keeps its carried rows.
+session whose bundle no longer verifies keeps its carried rows. Values that came from beside the
+transcript (the model in a gptme session directory, the repo of a bare `gh` command) are kept when
+the re-read cannot find them any more.
 
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
   is 0600 and is refused inside a git work tree, because it holds full transcript text.

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
+import shutil
 import sqlite3
 import time
 from contextlib import closing
@@ -12,8 +14,9 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from gptme_sessions import archive, session_index
+from gptme_sessions import archive, archived_rows, session_index
 from gptme_sessions.cli import cli
+from gptme_sessions.github_refs import RefEvent
 from gptme_sessions.session_index import SessionIndexError, build_index
 
 DAY = 86400
@@ -101,17 +104,135 @@ def test_member_that_is_not_the_indexed_file_does_not_archive(env: dict) -> None
     assert (stats.archived, stats.removed) == (0, 1)
 
 
-def test_corrupt_bundle_does_not_archive(env: dict) -> None:
+@pytest.mark.parametrize("damage", ["garbage", "truncated", "missing"])
+def test_unverifiable_bundle_keeps_the_rows_and_is_checked_again(env: dict, damage: str) -> None:
+    """The transcript is gone, so one bad read of the bundle must not drop the session."""
     index = env["index"]
     build_index(index, paths=env["paths"])
-    for bundle in env["bundles"].glob(f"*{archive.BUNDLE_SUFFIX}"):
-        bundle.chmod(0o644)
-        bundle.write_bytes(b"not an xz stream")
+    (bundle,) = env["bundles"].glob(f"*{archive.BUNDLE_SUFFIX}")
+    good = bundle.read_bytes()
+    bundle.unlink()
+    if damage != "missing":
+        bundle.write_bytes(b"not an xz stream" if damage == "garbage" else good[: len(good) // 2])
     env["paths"][0].unlink()
+
+    for rebuild in (False, True):
+        stats = build_index(
+            index, rebuild=rebuild, paths=env["paths"][1:], archives=[env["bundles"]]
+        )
+        assert (stats.archived, stats.unverified, stats.removed) == (0, 1, 0)
+        assert _citations(index, "zebra")
+
+    bundle.write_bytes(good)
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    assert (stats.archived, stats.unverified, stats.removed) == (1, 0, 0)
+
+
+def test_rebuild_right_after_the_transcript_is_gone(env: dict) -> None:
+    """No incremental build saw the deletion, so nothing is marked archived yet."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+
+    stats = build_index(index, rebuild=True, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert (stats.archived, stats.removed) == (1, 0)
+    assert _citations(index, "zebra")
+
+
+def test_rebuild_still_drops_unsealed_deletions(env: dict) -> None:
+    index = env["index"]
+    build_index(index, paths=env["paths"])
+    env["paths"][0].unlink()
+
+    stats = build_index(index, rebuild=True, paths=env["paths"][1:])
+
+    assert stats.removed == 1
+    assert not _citations(index, "zebra")
+
+
+def test_rebuild_refuses_while_a_reader_pins_the_wal(env: dict) -> None:
+    """The WAL then holds committed rows that parking the main file would lose."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    with closing(sqlite3.connect(index)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM sessions").fetchone()
+        build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+        with pytest.raises(SessionIndexError, match="being read"):
+            build_index(index, rebuild=True, paths=env["paths"][1:])
+        reader.rollback()
+
+    build_index(index, rebuild=True, paths=env["paths"][1:])
+    assert _citations(index, "zebra")
+    assert _rows(index, "SELECT count(*) FROM sessions WHERE archived_at IS NOT NULL") == [(1,)]
+
+
+def test_transcript_sealed_twice_archives_from_the_matching_version(env: dict) -> None:
+    index, victim = env["index"], env["paths"][0]
+    build_index(index, paths=env["paths"])  # indexed at the first sealed version
+    with victim.open("a") as f:
+        f.write('{"role":"user","content":"later"}\n')
+    old = time.time() - 20 * DAY
+    os.utime(victim, (old, old))
+    assert archive.seal([victim], env["bundles"], older_than_days=7).sealed == 1
+    victim.unlink()
 
     stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
 
-    assert (stats.archived, stats.removed) == (0, 1)
+    assert (stats.archived, stats.removed) == (1, 0)
+
+
+def test_agy_session_with_companion_is_archived(tmp_path: Path) -> None:
+    logs = tmp_path / "brain" / "abc" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    row = {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-03-01T10:00:00Z",
+        "content": "find the zebra",
+    }
+    files = [logs / "transcript.jsonl", logs / "transcript_full.jsonl"]
+    old = time.time() - 30 * DAY
+    for f in files:
+        f.write_text(json.dumps(row) + "\n")
+        os.utime(f, (old, old))
+    index, bundles = tmp_path / "index.db", tmp_path / "bundles"
+    archive.seal(files[:1], bundles, older_than_days=7)
+    assert build_index(index, paths=files[:1]).indexed == 1
+    for f in files:
+        f.unlink()
+
+    stats = build_index(index, paths=[], archives=[bundles])
+    assert (stats.archived, stats.removed) == (1, 0)
+    build_index(index, rebuild=True, paths=[], archives=[bundles])
+    assert _citations(index, "zebra")
+
+
+def test_reparse_keeps_values_read_from_beside_the_transcript(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model came from the session dir and the ref's repo from the cwd; both are gone."""
+    index, victim = env["index"], env["paths"][0]
+    ref = RefEvent("o/r", 7, None, "pr", "merged", 1, 1, None)
+    bare = dataclasses.replace(ref, repo=None)
+    monkeypatch.setattr(session_index, "extract_transcript_refs", lambda t, repo_cache=None: [ref])
+    (victim.parent / "config.toml").write_text('[chat]\nmodel = "some/model"\n')
+    build_index(index, paths=[victim], archives=[env["bundles"]])
+    model = _rows(index, "SELECT model FROM sessions")
+    assert model == [("some/model",)]
+    shutil.rmtree(victim.parent)
+    build_index(index, paths=[], archives=[env["bundles"]])
+
+    monkeypatch.setattr(session_index, "extract_transcript_refs", lambda t, repo_cache=None: [bare])
+    stats = build_index(index, rebuild=True, paths=[], archives=[env["bundles"]])
+
+    assert stats.reparsed == 1
+    assert _rows(index, "SELECT model FROM sessions") == model
+    assert _rows(index, "SELECT repo, number FROM session_refs") == [("o/r", 7)]
 
 
 def test_unreadable_manifest_is_an_error_not_a_silent_drop(env: dict) -> None:
@@ -163,8 +284,8 @@ def test_interrupted_rebuild_restores_parked_index(env: dict) -> None:
     build_index(index, paths=env["paths"], archives=[env["bundles"]])
     env["paths"][0].unlink()
     build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
-    carry = index.with_name(index.name + session_index.CARRY_SUFFIX)
-    assert session_index._park_archived(index, carry)
+    carry = index.with_name(index.name + archived_rows.CARRY_SUFFIX)
+    assert archived_rows.park(index, carry)
     assert not index.exists()
 
     build_index(index, rebuild=True, paths=env["paths"][1:])
