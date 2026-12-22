@@ -58,3 +58,21 @@ def test_genuinely_empty_list_is_not_an_error():
     w, calls = _bound([_page([], 0)])
     assert w.fetch_review_threads("o/r", 1, _retry_delay=0) == []
     assert len(calls) == 1
+
+
+def test_unreadable_retry_keeps_earlier_readable_list():
+    """A readable-but-lagging list followed by an unreadable retry must not raise.
+
+    This is the post-publish window: attempt 0 returns 4 of 5 declared threads
+    (eventual-consistency lag, so the loop retries), attempt 1 hits a transient
+    502. The retry loop used to overwrite the readable result with the
+    unreadable one and refuse the whole run.
+    """
+    nodes = [
+        {"id": f"T{i}", "isResolved": False, "isOutdated": False} for i in range(4)
+    ]
+    # attempt 0: first page readable (4/5) + supplement tail query fails;
+    # attempt 1: first page unreadable.
+    w, _ = _bound([_page(nodes, 5), None, None])
+    threads = w.fetch_review_threads("o/r", 1, _max_retries=2, _retry_delay=0)
+    assert [t["id"] for t in threads] == ["T0", "T1", "T2", "T3"]

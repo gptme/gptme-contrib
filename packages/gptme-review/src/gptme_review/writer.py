@@ -1979,6 +1979,10 @@ def fetch_review_threads(
     Pass `_out_declared_total=container` (a single-element list) to receive the
     GitHub-declared thread count after the call.  Useful for callers that need to
     distinguish "thread genuinely absent" from "GitHub eventual-consistency lag".
+
+    Raises `ReviewError` when no attempt could read the first page — an
+    unreadable list must never be treated as empty. If an earlier attempt was
+    readable, its result is returned instead of raising.
     """
     owner, _, name = repo.partition("/")
 
@@ -2066,6 +2070,11 @@ def fetch_review_threads(
     threads: list[dict] = []
     declared_total: int | None = None
     readable = False
+    # The last attempt whose first page WAS readable. A later attempt can be
+    # unreadable (transient 502) while an earlier one returned a usable list —
+    # typically right after publish, when lag and retries coincide. Keep it so
+    # one bad attempt does not discard a readable list and refuse the run.
+    last_readable: tuple[list[dict], int | None] | None = None
     for attempt in range(_max_retries):
         threads, declared_total, readable = _fetch_once()
         if not readable:
@@ -2080,6 +2089,7 @@ def fetch_review_threads(
                 )
                 time.sleep(_retry_delay)
             continue
+        last_readable = (threads, declared_total)
         if declared_total is None or declared_total <= len(threads):
             break
         if attempt < _max_retries - 1:
@@ -2098,10 +2108,20 @@ def fetch_review_threads(
     # dismissal memory for the run, and leave superseded threads open. Same
     # contract as `_find_all_marker_comments`.
     if not readable:
-        raise ReviewError(
-            f"cannot read review threads for {repo}#{number} after "
-            f"{_max_retries} attempt(s); refusing to treat an unreadable thread "
-            "list as empty"
+        if last_readable is None:
+            raise ReviewError(
+                f"cannot read review threads for {repo}#{number} after "
+                f"{_max_retries} attempt(s); refusing to treat an unreadable thread "
+                "list as empty"
+            )
+        # An earlier attempt read the list fine; only the final retry failed.
+        # Use that readable result rather than refusing the whole run.
+        threads, declared_total = last_readable
+        print(
+            f"WARNING: fetch_review_threads({repo}#{number}): the last attempt "
+            f"could not read the review thread list; using the earlier readable "
+            f"result ({len(threads)} thread(s)).",
+            file=sys.stderr,
         )
 
     # Warn if the retries still didn't recover all threads — both first: and
