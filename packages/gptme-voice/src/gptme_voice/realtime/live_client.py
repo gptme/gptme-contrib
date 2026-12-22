@@ -98,6 +98,30 @@ def _live_audio_format(audio_format: str, sample_rate: int) -> dict[str, Any]:
     raise ValueError(f"GPT-Live does not support audio format {audio_format!r}")
 
 
+_DELEGATE_LOG_CHARS = 300
+
+
+def _delegate_end_detail(inner: dict) -> str:
+    """Status and error of a delegate run that did not complete."""
+    response = inner.get("response") or {}
+    detail = {
+        key: response[key]
+        for key in ("status", "error", "incomplete_details")
+        if response.get(key)
+    }
+    return json.dumps(detail)[:_DELEGATE_LOG_CHARS] if detail else "<no detail>"
+
+
+def _delegate_message_text(item: dict) -> str:
+    """A delegate message's text, including a refusal (which has no ``text``)."""
+    parts = item.get("content") or []
+    return " ".join(
+        str(p.get("text") or p.get("refusal") or "")
+        for p in parts
+        if isinstance(p, dict)
+    ).strip()
+
+
 def _message_text(item: dict) -> str:
     parts = item.get("content") or []
     return "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
@@ -370,7 +394,9 @@ class GPTLiveClient(OpenAIRealtimeClient):
             logger.info("GPT-Live delegation %s", event.get("delegation"))
             return []
         if kind == "response.event":
-            return self._translate_delegate(event.get("event") or {})
+            return self._translate_delegate(
+                event.get("event") or {}, event.get("delegation_id")
+            )
         if kind == "error":
             if self._continue_unacked:
                 # The continuation was rejected: no run will report completion.
@@ -381,20 +407,49 @@ class GPTLiveClient(OpenAIRealtimeClient):
             logger.info("GPT-Live session closed: %s", event.get("reason"))
         return []
 
-    def _translate_delegate(self, inner: dict) -> list[dict]:
+    def _translate_delegate(
+        self, inner: dict, delegation_id: str | None = None
+    ) -> list[dict]:
+        # The delegate's runs are logged so a wrong or missing tool call can be
+        # traced to what the delegate actually did: its input is not visible,
+        # and a transcript-only replay of it does not reproduce its choices.
         kind = inner.get("type", "")
         if kind == "response.created":
             self._run += 1
             self._continue_unacked = False
             self._delegate_idle.clear()
+            logger.info(
+                "GPT-Live delegate run %d started (delegation %s)",
+                self._run,
+                delegation_id,
+            )
             # Part of the reply: a hangup call can precede any speech.
             return self._start_reply()
         if kind in _DELEGATE_DONE_TYPES:
             self._delegate_idle.set()
             self._quiet_seconds = 0.0
+            if kind != "response.completed":
+                logger.warning(
+                    "GPT-Live delegate run %d ended %s: %s",
+                    self._run,
+                    kind,
+                    _delegate_end_detail(inner),
+                )
         elif kind == "response.output_item.done":
             item = inner.get("item") or {}
-            if item.get("type") == "function_call":
+            if item.get("type") == "message":
+                logger.info(
+                    "GPT-Live delegate run %d replied: %s",
+                    self._run,
+                    _delegate_message_text(item)[:_DELEGATE_LOG_CHARS],
+                )
+            elif item.get("type") == "function_call":
+                logger.info(
+                    "GPT-Live delegate run %d called %s %s",
+                    self._run,
+                    item.get("name", ""),
+                    (item.get("arguments") or "{}")[:_DELEGATE_LOG_CHARS],
+                )
                 call_id = item.get("call_id", "")
                 if self.on_function_call:
                     self._call_runs[call_id] = self._run
