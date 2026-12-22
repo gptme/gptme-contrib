@@ -1116,9 +1116,17 @@ _TYPE_ANNOTATION_VALUE_RE = re.compile(
 # downgraded to HIGH like other prose shapes: still masked, not a block.
 _CODE_EXPRESSION_VALUE_RE = re.compile(
     r"(?:(?i:await|new)\s+)?"
-    r"(?:[A-Za-z_$][\w$.]*\([^\n]*"  # call (closing paren may be cut)
-    r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[[^\n]*"  # subscript on a member path
-    r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+;"  # dotted path ending a statement
+    # A call/subscript must END the value with its closer. A credential can
+    # contain ``(`` or ``[`` (``PASSWORD = Zq8xK2mP(v)Lw4RtY7nBc`` is a real
+    # password, not a call), so only a value that finishes like a balanced
+    # expression counts.
+    r"(?:[A-Za-z_$][\w$.]*\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)[;,]?\Z"
+    # A value cut at its own quote delimiter: another assignment pattern stops
+    # at the closing quote, so the captured value is ``…getItem('refreshToken``.
+    r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\(['\"][^\n]*"
+    r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[[^\[\]\n]*\][;,]?\Z"
+    r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[['\"][^\n]*"
+    r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+;\Z"
     r"|(?:this|self|window|document|globalThis|process|os|sys|localStorage"
     r"|sessionStorage|req|res|request|response|config|settings|options|opts"
     r"|ctx|context|params|props|state|env|environ|headers|client|api)"

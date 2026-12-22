@@ -51,7 +51,11 @@ def test_glued_and_camelcase_credential_names_are_masked(text: str):
 )
 def test_non_credential_names_stay_unflagged(text: str):
     r = redact(text, [])
-    assert not r.blocked, r.findings
+    # No secret_assignment finding at all: a HIGH hit would also leave
+    # ``blocked`` False, so asserting only ``not r.blocked`` could not tell the
+    # two apart. Other layers (e.g. the home-path rule on OLDPWD) may still fire.
+    assert not [f for f in r.findings if f.category == "secret_assignment"], r.findings
+    assert not r.blocked
 
 
 # Ordinary source excerpts assign credential-named variables from other code.
@@ -88,3 +92,20 @@ def test_glued_env_names_reach_the_env_layer():
     }
     names = {name for name, _ in _secret_env_items(env)}
     assert names == {"GPG_PASSPHRASE", "MYSQL_PWD", "PASSPHRASE"}, names
+
+
+# A credential is not a code expression just because it contains a bracket or
+# paren: these are real passwords and must stay fail-closed (P1 on the #3627
+# in-band review).
+@pytest.mark.parametrize(
+    "text",
+    [
+        "PASSWORD = Zq8xK2mP(v)Lw4RtY7nBc",
+        "PASSWORD = a[b]c{d}",
+        "PASSWORD = abc('def",
+        "apiKey: Zq8xK2mP(v)Lw4RtY7nBc",
+    ],
+)
+def test_credentials_with_brackets_still_block(text: str):
+    r = redact(text, [])
+    assert r.blocked, r.findings
