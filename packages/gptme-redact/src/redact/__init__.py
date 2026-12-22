@@ -1115,24 +1115,26 @@ _TYPE_ANNOTATION_VALUE_RE = re.compile(
 # dotted JWT (base64 segments, not identifiers) CRITICAL. Such hits are
 # downgraded to HIGH like other prose shapes: still masked, not a block.
 _CALL_ARGS = r"\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)[;,]?\Z"
+_MEMBER_CALL = r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+"
 
 
 def _code_expression_re(*, bare_call: bool) -> re.Pattern[str]:
-    """Build the code-expression matcher; ``bare_call`` admits ``name(...)``."""
+    """Build the code-expression matcher; ``bare_call`` admits ``name()``."""
     # A call/subscript must END the value with its closer. A credential can
     # contain ``(`` or ``[`` (``PASSWORD = Zq8xK2mP(v)Lw4RtY7nBc`` is a real
     # password, not a call), so only a value that finishes like a balanced
-    # expression counts. A bare ``name(...)`` has no member prefix to tell it
-    # from a password that ends in a paren group (``DB_PASSWORD=Zq8xK2mP(v)``),
-    # so it is only admitted after a spaced or ``:`` separator.
+    # expression counts. A bare ``name(args)`` has no member prefix to tell it
+    # from a password that ends in a paren group (``DB_PASSWORD=Zq8xK2mP(v)``,
+    # padded or not), so a bare call only counts with EMPTY arguments
+    # (``getUserPassword()``), and only after a spaced or ``:`` separator.
     call = (
-        r"[A-Za-z_$][\w$.]*"
+        rf"(?:{_MEMBER_CALL}{_CALL_ARGS}|[A-Za-z_$][\w$]*\(\s*\)[;,]?\Z)"
         if bare_call
-        else r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+"
+        else rf"{_MEMBER_CALL}{_CALL_ARGS}"
     )
     return re.compile(
         r"(?:(?i:await|new)\s+)?"
-        rf"(?:{call}{_CALL_ARGS}"
+        rf"(?:{call}"
         # A value cut at its own quote delimiter: another assignment pattern stops
         # at the closing quote, so the captured value is ``…getItem('refreshToken``.
         r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\(['\"][^\n]*"

@@ -117,6 +117,9 @@ def test_glued_env_names_reach_the_env_layer():
         "DB_PASSWORD=Zq8xK2mP(v)",
         "API_KEY=s3cr3t(2024)",
         "export PGPASSWORD=Zq8xK2mP(v)",
+        # Padding does not make a call: a bare call needs empty arguments.
+        "DB_PASSWORD = Zq8xK2mP(v)",
+        "PASSWORD = foo(bar);",
         # Suffixed MYSQL_PWD agrees with the env layer (in-band review P2).
         f"FOO_MYSQL_PWD={SECRET}",
         f"export FOO_MYSQL_PWD={SECRET}",
