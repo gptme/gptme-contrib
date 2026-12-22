@@ -230,7 +230,9 @@ async def run_web_search(
             return {
                 "status": "failed",
                 "error": (
-                    "Web search failed on every backend. Tell the caller it failed."
+                    "Web search is busy: no search worker was free and no backend "
+                    "was contacted. Tell the caller it is busy and to ask again "
+                    "in a moment."
                 ),
                 "elapsed_seconds": wait_s,
                 "attempts": [

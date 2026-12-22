@@ -280,6 +280,10 @@ async def test_a_lookup_that_never_got_a_worker_reports_busy_not_timeout(
             total_timeout=0.08,
         )
         assert result["status"] == "failed"
+        # The headline error is what the model is told to act on: it must say
+        # "busy, retry", not "every backend failed".
+        assert "busy" in result["error"]
+        assert "every backend" not in result["error"]
         assert result["attempts"] == [
             {
                 "status": "busy",
