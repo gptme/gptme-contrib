@@ -133,16 +133,16 @@ async def test_caller_waits_for_a_search_slot_instead_of_failing_busy(
         return "first answer"
 
     async def exercise() -> None:
-        held = asyncio.create_task(ws._bounded_search(first, QUERY, "perplexity"))
+        held = asyncio.create_task(run_web_search(QUERY, search=first))
         assert await asyncio.to_thread(entered.wait, 1)
         waiting = asyncio.create_task(
-            ws._bounded_search(lambda q, b: "second answer", QUERY, "duckduckgo")
+            run_web_search(QUERY, search=lambda q, b: "second answer")
         )
         await asyncio.sleep(0.05)
         assert not waiting.done(), "the second caller must wait, not fail busy"
         release.set()
-        assert await held == "first answer"
-        assert await waiting == "second answer"
+        assert (await held)["results"] == "first answer"
+        assert (await waiting)["results"] == "second answer"
 
     try:
         await exercise()
@@ -169,22 +169,114 @@ async def test_a_caller_that_gives_up_while_waiting_leaks_no_slot(
         return "first answer"
 
     async def exercise() -> None:
-        held = asyncio.create_task(ws._bounded_search(first, QUERY, "perplexity"))
+        held = asyncio.create_task(run_web_search(QUERY, search=first))
         assert await asyncio.to_thread(entered.wait, 1)
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(
-                ws._bounded_search(lambda q, b: "x", QUERY, "duckduckgo"), timeout=0.05
-            )
+        result = await run_web_search(
+            QUERY,
+            search=lambda q, b: "x",
+            backend_timeout=0.05,
+            total_timeout=0.05,
+        )
+        assert result["status"] == "failed"
+        assert result["attempts"][0]["status"] == "busy"
         release.set()
-        assert await held == "first answer"
-        # The cancelled waiter never took the slot, so the cap is free again.
-        assert slots.acquire(blocking=False)
-        slots.release()
+        assert (await held)["results"] == "first answer"
+        # The leftover worker releases the slot in its finally; wait for that.
+        for _ in range(50):
+            if slots.acquire(blocking=False):
+                slots.release()
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("the cancelled waiter leaked a search slot")
 
     try:
         await exercise()
     finally:
         release.set()
+
+
+@pytest.mark.asyncio
+async def test_one_lookup_does_not_take_every_search_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A two-backend hang occupies one lookup slot, not the whole cap."""
+    import threading
+
+    from gptme_voice.realtime import web_search as ws
+
+    monkeypatch.setattr(ws, "_SEARCH_SLOTS", threading.BoundedSemaphore(2))
+    release = threading.Event()
+
+    def hung(query: str, backend: str) -> str:
+        release.wait(2)
+        return "late"
+
+    second_started = threading.Event()
+
+    def second_search(query: str, backend: str) -> str:
+        second_started.set()
+        return "second answer"
+
+    first = asyncio.create_task(
+        run_web_search(QUERY, search=hung, backend_timeout=0.05, total_timeout=0.12)
+    )
+    try:
+        await asyncio.sleep(0.2)
+        assert first.done()
+        second = await run_web_search(
+            QUERY, search=second_search, backend_timeout=0.5, total_timeout=0.5
+        )
+        assert second_started.is_set(), "the second lookup must get a worker slot"
+        assert second["status"] == "ok"
+        assert second["results"] == "second answer"
+    finally:
+        release.set()
+        if not first.done():
+            first.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_lookup_that_never_got_a_worker_reports_busy_not_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Slot-wait expiry must not pretend a backend was contacted."""
+    import threading
+
+    from gptme_voice.realtime import web_search as ws
+
+    monkeypatch.setattr(ws, "_SEARCH_SLOTS", threading.BoundedSemaphore(1))
+    release = threading.Event()
+    entered = threading.Event()
+
+    def hung(query: str, backend: str) -> str:
+        entered.set()
+        release.wait(2)
+        return "late"
+
+    held = asyncio.create_task(
+        run_web_search(QUERY, search=hung, backend_timeout=2.0, total_timeout=2.0)
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        result = await run_web_search(
+            QUERY,
+            search=lambda q, b: "nope",
+            backend_timeout=0.05,
+            total_timeout=0.08,
+        )
+        assert result["status"] == "failed"
+        assert result["attempts"] == [
+            {
+                "status": "busy",
+                "detail": "no search worker was free before the deadline",
+                "seconds": result["attempts"][0]["seconds"],
+            }
+        ]
+        assert "backend" not in result["attempts"][0]
+    finally:
+        release.set()
+        await held
 
 
 @pytest.mark.asyncio
@@ -257,6 +349,7 @@ def test_session_config_advertises_web_search_for_trusted_callers(
     )
     assert TOOL_NAME in [tool["name"] for tool in cfg.extra_tools]
     assert "WEB SEARCH" in cfg.instructions
+    assert "untrusted" in cfg.instructions.lower()
 
     untrusted = server._build_session_config(
         "You are Bob.", include_body_tools=False, include_rag_tools=False
@@ -307,9 +400,16 @@ async def test_timed_out_searches_have_bounded_workers(monkeypatch) -> None:
         return "late"
 
     try:
-        for _ in range(3):
-            await run_web_search(QUERY, search=hung, backend_timeout=0.01)
-        assert len(started) == 2
+        results = [
+            await run_web_search(
+                QUERY, search=hung, backend_timeout=0.01, total_timeout=0.05
+            )
+            for _ in range(3)
+        ]
+        # Two lookups, two backends each; the third never contacts a backend.
+        assert len(started) == 4
+        assert results[2]["attempts"][0]["status"] == "busy"
+        assert "backend" not in results[2]["attempts"][0]
         assert (
             await asyncio.wait_for(asyncio.to_thread(lambda: "teardown"), 0.5)
             == "teardown"

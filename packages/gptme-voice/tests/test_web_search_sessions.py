@@ -2,10 +2,15 @@
 
 import asyncio
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from gptme_voice.realtime.server import SessionBootstrap, VoiceServer
+from gptme_voice.realtime.server import (
+    RecentCallRecord,
+    SessionBootstrap,
+    TranscriptTurn,
+    VoiceServer,
+)
 
 from .test_server import _DummyTwilioWebSocket, _fake_config_env
 from .voice_fakes import (
@@ -104,13 +109,22 @@ def test_web_search_without_rag_on_trusted_call_handlers(
     asyncio.run(exercise())
 
 
+def _hermetic_web_search_config(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool = True
+) -> None:
+    monkeypatch.setenv("GPTME_VOICE_WEB_SEARCH", "1" if enabled else "0")
+    config = Mock()
+    config.get_env.return_value = "1" if enabled else "0"
+    monkeypatch.setattr("gptme.config.get_config", lambda: config)
+
+
 def test_prewarm_registered_when_it_advertises_nothing_privileged(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """An unsigned allowlisted /incoming still prewarms when no tool needs a grant."""
+    """Unsigned allowlisted /incoming still prewarms when web_search defaults on."""
     monkeypatch.setenv("GPTME_VOICE_RAG", "0")
     monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
-    monkeypatch.setenv("GPTME_VOICE_WEB_SEARCH", "0")
+    _hermetic_web_search_config(monkeypatch, enabled=True)
     _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
 
     class Request:
@@ -125,10 +139,10 @@ def test_prewarm_registered_when_it_advertises_nothing_privileged(
         monkeypatch.setattr(server, "_register_prewarm_task", registered.append)
         response = await server.handle_incoming_call(Request())
         assert response.status_code == 200
-        # Body, RAG and web search are all off, so this prewarm advertises no
-        # caller-scoped tool and needs no grant: withholding it only costs the
-        # 1-3 s of dead air it exists to remove.
+        # No body or RAG, and unsigned inbound omits web_search (no grant to
+        # dispatch it), so this prewarm advertises no caller-scoped tool.
         assert registered == ["+15551212"]
+        assert server._prewarm_web_search["+15551212"] is False
 
     asyncio.run(exercise())
 
@@ -200,7 +214,10 @@ def test_web_search_permission_follows_the_caller_allowlist(
 def test_unsigned_allowlisted_incoming_does_not_consume_resume_in_prewarm(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Without a grant the stream must use cold bootstrap, leaving resume intact."""
+    """Without a grant, a privileged prewarm is withheld so resume stays intact."""
+    monkeypatch.setenv("GPTME_VOICE_RAG", "0")
+    monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
+    _hermetic_web_search_config(monkeypatch, enabled=True)
     _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
 
     class Request:
@@ -211,10 +228,58 @@ def test_unsigned_allowlisted_incoming_does_not_consume_resume_in_prewarm(
 
     async def exercise():
         server = VoiceServer(workspace=str(tmp_path))
+        server.body_adapter = object()  # privileged: unsigned must not prewarm
+        server.state_dir = tmp_path / "state"
+        server.state_dir.mkdir()
+        resume_path = server._save_recent_call(
+            RecentCallRecord(
+                caller_id="+15551212",
+                source="twilio",
+                ended_at=1_000.0,
+                transcript=[TranscriptTurn(role="user", text="Hello again")],
+                metadata={"from_number": "+15551212"},
+            )
+        )
         registered = []
         monkeypatch.setattr(server, "_register_prewarm_task", registered.append)
         response = await server.handle_incoming_call(Request())
         assert response.status_code == 200
         assert not registered
+        assert resume_path.exists()
 
     asyncio.run(exercise())
+
+
+def test_unsigned_prewarm_omits_web_search(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An unsigned prewarm must not advertise a tool the stream cannot dispatch."""
+    monkeypatch.setenv("GPTME_VOICE_RAG", "0")
+    monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
+    _hermetic_web_search_config(monkeypatch, enabled=True)
+    _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
+    configs: list = []
+
+    async def exercise():
+        server = VoiceServer(workspace=str(tmp_path))
+        server._prewarm_web_search["+15551212"] = False
+        monkeypatch.setattr(server, "_on_call_end", AsyncMock())
+        monkeypatch.setattr(
+            server,
+            "_build_session_bootstrap",
+            AsyncMock(return_value=SessionBootstrap("Test")),
+        )
+        client = _FakeRealtimeClient()
+
+        def make_client(config, **kwargs):
+            configs.append(config)
+            return client
+
+        monkeypatch.setattr(server, "_make_client", make_client)
+        await server._prewarm_for_inbound("+15551212")
+
+    asyncio.run(exercise())
+    assert configs
+    assert all(
+        "web_search" not in [t["name"] for t in cfg.extra_tools] for cfg in configs
+    )
