@@ -131,5 +131,51 @@ def test_extract_signals_cc_bash_heredoc_relative_journal_resolved_against_sessi
         },
     ]
     sigs = extract_signals_cc(msgs)
-    assert sigs["journal_paths"] == [str(journal_file)]
+    # Recorded with the spelling the harness used, like every other extractor;
+    # what the fix guarantees is that the write is not dropped.
+    assert sigs["journal_paths"] == ["journal/2026-03-18/session.md"]
     assert sigs["file_writes"] == []
+
+
+def test_extract_signals_cc_bash_heredoc_home_journal_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A ``~/journal/...`` heredoc path is expanded before the existence check."""
+    journal_file = tmp_path / "journal" / "2026-03-18" / "session.md"
+    journal_file.parent.mkdir(parents=True)
+    journal_file.write_text("entry")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    msgs = [
+        {
+            "type": "assistant",
+            "timestamp": "2026-03-18T10:00:00.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "Bash",
+                        "input": {
+                            "command": "cat >> ~/journal/2026-03-18/session.md << 'EOF'\n## Entry\nEOF"
+                        },
+                    }
+                ],
+            },
+        },
+    ]
+    sigs = extract_signals_cc(msgs)
+    assert sigs["journal_paths"] == ["~/journal/2026-03-18/session.md"]
+    assert sigs["file_writes"] == []
+
+
+def test_grok_journal_write_is_not_a_deliverable():
+    """Grok records deliverable details only for non-journal writes."""
+    sigs = extract_signals_grok(_grok("journal/2026-03-01/a.md"))
+    assert sigs["journal_paths"] == ["journal/2026-03-01/a.md"]
+    assert sigs["file_writes"] == []
+    assert sigs["deliverables"] == []
+    assert sigs["deliverable_details"] == []

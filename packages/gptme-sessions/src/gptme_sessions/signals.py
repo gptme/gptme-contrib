@@ -1543,18 +1543,22 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                                 ]:
                                     jpath = jpath.replace("\\" + pattern_str, replacement)
                                     jpath = jpath.replace(pattern_str, replacement)
-                            # A relative path resolves against the session's working
-                            # directory, not this analyzer process's cwd: the analyzer
-                            # usually runs post-session from elsewhere, so an
-                            # unresolved relative path would fail the isfile guard
-                            # below (or, worse, match an unrelated journal/ tree).
-                            if not os.path.isabs(jpath) and command_cwd:
-                                jpath = os.path.join(command_cwd, jpath)
+                            # A relative path (or a ~ path) resolves against the
+                            # session's working directory, not this analyzer process's
+                            # cwd: the analyzer usually runs post-session from
+                            # elsewhere, so an unresolved path would fail the isfile
+                            # guard below (or, worse, match an unrelated journal/
+                            # tree). Only the existence check uses the resolved form;
+                            # journal_paths keeps the spelling the harness used, as
+                            # every other extractor does.
+                            resolved = os.path.expanduser(jpath)
+                            if not os.path.isabs(resolved) and command_cwd:
+                                resolved = os.path.join(command_cwd, resolved)
                             # If unresolved ${VAR} remains, glob for a match.
                             # Sort by proximity to session end time (not recency)
                             # to avoid picking a different session's journal.
-                            if "${" in jpath:
-                                pattern = re.sub(r"\$\{[^}]+\}", "*", jpath)
+                            if "${" in resolved:
+                                pattern = re.sub(r"\$\{[^}]+\}", "*", resolved)
                                 session_end = max(timestamps).timestamp() if timestamps else 0
                                 matches = sorted(
                                     _glob.glob(pattern),
@@ -1565,14 +1569,14 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                                     ),
                                 )
                                 if matches:
-                                    jpath = matches[0]
+                                    resolved = jpath = matches[0]
                                 else:
                                     continue  # no match found
-                            elif "$(" in jpath:
+                            elif "$(" in resolved:
                                 continue  # unresolved command substitution
                             # Only include paths that exist on disk — avoids false
                             # positives from debug/inspect commands that print templates
-                            if not os.path.isfile(jpath):
+                            if not os.path.isfile(resolved):
                                 continue
                             journal_paths.append(jpath)
             if ts is not None and dispatch_ids:
