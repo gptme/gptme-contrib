@@ -102,7 +102,9 @@ def record_sub_reset_time(
                         entry = parsed
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 pass  # corrupt file — start fresh
-        entry.setdefault("track_resets", {})[metric_key] = (
+        if not isinstance(entry.get("track_resets"), dict):
+            entry["track_resets"] = {}
+        entry["track_resets"][metric_key] = (
             timestamp or datetime.now(timezone.utc).isoformat()
         )
         atomic_write_text(obs_file, json.dumps(entry, indent=2) + "\n")
@@ -133,8 +135,9 @@ def load_sub_observations(
             if not isinstance(data, dict):
                 continue
             sub = f.stem
+            track_resets = data.get("track_resets")
             observations[sub] = SubscriptionObservation(
-                track_resets=data.get("track_resets", {}),
+                track_resets=track_resets if isinstance(track_resets, dict) else {},
                 metadata=data.get("metadata", {}),
             )
         except (json.JSONDecodeError, OSError, UnicodeDecodeError):
