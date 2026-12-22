@@ -557,6 +557,33 @@ def _unreadable_dir_verdict(dir_path: Path, *, base: Path) -> Verdict:
     )
 
 
+def _unreadable_file_verdict(file_path: Path, *, base: Path) -> Verdict:
+    """Fail-closed verdict for a file that could not be read."""
+    try:
+        rel = file_path.relative_to(base)
+    except ValueError:
+        rel = Path(file_path.name)
+    return Verdict(
+        path=_safe_metadata(str(rel)),
+        classification="ambiguous_leakage",
+        confidence=0.0,
+        rationale=(
+            "file could not be read; contents were not inspected; "
+            "requires operator review"
+        ),
+        provenance={
+            "layer": "unknown",
+            "name": _safe_metadata(rel.stem or rel.name),
+            "supersedes": None,
+        },
+        migration_preview={
+            "action": "refuse",
+            "target_layer": None,
+            "warnings": ["file could not be read; contents were not audited"],
+        },
+    )
+
+
 def audit_workspace(root: str | Path) -> AuditResult:
     """Walk ``root`` (or ``root/workspace`` when present) and classify every file.
 
@@ -606,7 +633,12 @@ def audit_workspace(root: str | Path) -> AuditResult:
         if is_unreadable_dir:
             result.verdicts.append(_unreadable_dir_verdict(path, base=base))
         else:
-            result.verdicts.append(classify_file(path, root=base))
+            try:
+                result.verdicts.append(classify_file(path, root=base))
+            except OSError:
+                # A file can be lstat-able yet unreadable (e.g. chmod 000 inside a
+                # readable directory); refuse it instead of aborting the audit.
+                result.verdicts.append(_unreadable_file_verdict(path, base=base))
 
     _mark_conflicts(result)
     return result
