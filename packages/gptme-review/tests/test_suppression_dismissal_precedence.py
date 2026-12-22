@@ -35,6 +35,13 @@ def test_ledger_upgrades_resolved_entry_to_dismissal():
     assert kept == []
 
 
+def test_replaced_entry_is_not_reported_as_added():
+    """A resolve-then-dismiss batch logs only the entry that was persisted."""
+    merged, added = merge_suppressions([], [_e("resolved"), _e("dismissed")])
+    assert [e["why"] for e in merged] == ["dismissed"]
+    assert added == [merged[0]]
+
+
 def test_ledger_keeps_one_entry_per_fingerprint():
     merged, added = merge_suppressions(
         [_e("dismissed")], [_e("resolved"), _e("dismissed")]

@@ -7501,6 +7501,10 @@ def merge_suppressions(
 
     A known fingerprint is skipped, except that an explicit dismissal replaces
     an earlier ``why="resolved"`` entry (#3573).
+
+    ``added`` mirrors ``merged``: an entry replaced later in the same batch is
+    dropped from both, so callers never log a suppression that was not
+    persisted.
     """
     merged = list(suppressed)
     added: list[dict] = []
@@ -7513,6 +7517,7 @@ def merge_suppressions(
             ):
                 continue
             merged = [e for e in merged if e.get("fp") != fp]
+            added = [e for e in added if e.get("fp") != fp]
         merged.append(entry)
         added.append(entry)
     return merged, added
