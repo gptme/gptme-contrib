@@ -163,12 +163,27 @@ def test_the_last_edited_duplicate_is_kept_not_the_last_created(tmp_path):
     assert fork.reviews[1]["body"] == marker_store.RETIRED_REVIEW_BODY
 
 
-def test_unreadable_edit_times_are_an_error(tmp_path):
+def test_unreadable_edit_times_only_matter_among_duplicates(tmp_path):
     fork = _Fork()
     fork.add_review("<!-- alice-ai-review {} -->")
     fork.graphql_ok = False
+    w = _writer(fork, tmp_path)
+    assert w.find_marker_comment("o/r", 7)["id"] == 1  # one marker: no ordering
+    fork.add_review("<!-- alice-ai-review {} -->")
     with pytest.raises(ReviewError, match="cannot read"):
-        _writer(fork, tmp_path).find_marker_comment("o/r", 7)
+        w.find_marker_comment("o/r", 7)
+    assert fork.writes == []
+
+
+def test_a_review_graphql_has_not_indexed_does_not_hide_the_marker(tmp_path):
+    """A human's or a just-created review lagging in GraphQL is not a marker."""
+    fork = _Fork()
+    w = _writer(fork, tmp_path)
+    assert _publish(w, "a") is True
+    fork.add_review("plain review")
+    del fork.updated[2]  # GraphQL has not caught up with the new review
+    found = w.find_marker_comment("o/r", 7)
+    assert w.marker_state(found["body"])["sha"] == "a" * 12
 
 
 @pytest.mark.parametrize(

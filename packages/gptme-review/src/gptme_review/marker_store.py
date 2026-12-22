@@ -82,7 +82,10 @@ def _review_update_times(
 def read_candidates(
     gh_json: GhJson, run: Run, repo: str, number: int
 ) -> list[object] | None:
-    """Everything that could hold a marker, or ``None`` when it cannot be read."""
+    """Everything that could hold a marker, or ``None`` when it cannot be read.
+
+    Review-stored candidates carry ``updated_at`` when GraphQL reports it.
+    """
     comments = f"repos/{repo}/issues/{number}/comments"
     parsed = gh_json(["api", comments, "--paginate", "--slurp"])
     if isinstance(parsed, list):
@@ -98,11 +101,18 @@ def read_candidates(
     if not isinstance(reviews, list):
         return None
     found = [r for r in _flatten(reviews) if isinstance(r, dict)]
-    updated = _review_update_times(gh_json, repo, number) if found else {}
-    if updated is None or any(r.get("id") not in updated for r in found):
-        return None
+    # An edit time is only needed to pick a keeper among duplicate markers, and
+    # only the caller knows which reviews are markers. A review GraphQL has not
+    # indexed yet (a human's, or one just created) simply carries no
+    # ``updated_at``; the caller refuses to choose among duplicates without it.
+    updated = (_review_update_times(gh_json, repo, number) if found else {}) or {}
     return [
-        {**r, STORE_KEY: REVIEW_STORE, "updated_at": updated[r["id"]]} for r in found
+        {
+            **r,
+            STORE_KEY: REVIEW_STORE,
+            **({"updated_at": updated[r.get("id")]} if r.get("id") in updated else {}),
+        }
+        for r in found
     ]
 
 

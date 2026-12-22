@@ -362,6 +362,17 @@ def find_marker_comment(repo: str, number: int, *, cleanup: bool = True) -> dict
         f"warn: {repo}#{number} has {len(all_markers)} marker comments — cleaning duplicates",
         file=sys.stderr,
     )
+    # A review-stored marker's edit time comes from GraphQL, and submission time
+    # would retire a finished verdict in favour of a newer unfinished one. Without
+    # it there is no safe keeper, so refuse rather than guess.
+    if any(
+        c.get(marker_store.STORE_KEY) == marker_store.REVIEW_STORE
+        and not c.get("updated_at")
+        for c in all_markers
+    ):
+        raise ReviewError(
+            f"cannot read {repo}#{number} comments (review edit times unavailable)"
+        )
     all_markers.sort(
         key=lambda c: c.get("updated_at") or c.get("created_at") or "",
         reverse=True,
