@@ -166,6 +166,12 @@ LISTING = json.dumps([{"html_url": COMMENT_URL}, {"html_url": REVIEW_URL}])
         ),
         ("gh pr comment 7 -b x; head -5 notes.md", "HTTP 403\n" + REVIEW_URL + "\n"),
         ("gh pr comment 7 -b x && tail journal/today.md", "HTTP 403\n" + REVIEW_URL + "\n"),
+        # one foreign permalink: the command gate, not the multi-URL rule, must reject
+        (
+            "gh pr comment 7 -b x; gh api repos/o/r/pulls/7/comments --jq '.[0].html_url'",
+            "HTTP 403\n" + REVIEW_URL + "\n",
+        ),
+        ("gh pr comment 7 -b x; gh pr view 7 --comments", "HTTP 403\n" + REVIEW_URL + "\n"),
         # a review created without `event` stays PENDING: nothing is published
         (
             "gh api repos/o/r/pulls/7/reviews -f body=x",
