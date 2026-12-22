@@ -69,7 +69,7 @@ JOURNALS_BY_MTIME=$(
         if [ -d "journal/${DATE}" ]; then
             find "journal/${DATE}" -maxdepth 1 -name "*.md" -type f 2>/dev/null
         fi
-    } | while read -r f; do python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime), sys.argv[1])" "$f" 2>/dev/null; done | sort -rn | cut -d' ' -f2
+    } | while read -r f; do python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime), sys.argv[1])" "$f" 2>/dev/null; done | sort -rn | cut -d' ' -f2-
 )
 
 # Header
@@ -105,10 +105,11 @@ fi
 MAX_FULL_ENTRIES=10
 
 # Get most recent N entries by mtime, then re-sort chronologically
-RECENT_JOURNALS=$(echo "$JOURNALS_BY_MTIME" | head -n $MAX_FULL_ENTRIES | while read -r f; do python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime), sys.argv[1])" "$f"; done | sort -n | cut -d' ' -f2)
+RECENT_JOURNALS=$(echo "$JOURNALS_BY_MTIME" | head -n $MAX_FULL_ENTRIES | while read -r f; do python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime), sys.argv[1])" "$f"; done | sort -n | cut -d' ' -f2-)
 OLDER_JOURNALS=$(echo "$JOURNALS_BY_MTIME" | tail -n +$((MAX_FULL_ENTRIES + 1)))
 
-for JOURNAL in $RECENT_JOURNALS; do
+while IFS= read -r JOURNAL; do
+    [ -n "$JOURNAL" ] || continue
     BASENAME=$(basename "$JOURNAL" .md)
     PARENT_DIR=$(basename "$(dirname "$JOURNAL")")
     DESCRIPTION=""
@@ -128,14 +129,14 @@ for JOURNAL in $RECENT_JOURNALS; do
     cat "$JOURNAL"
     echo "\`\`\`"
     echo
-done
+done <<< "$RECENT_JOURNALS"
 
 if [ -n "$OLDER_JOURNALS" ]; then
     echo "## Older Sessions (read with cat if relevant)"
     echo
-    for JOURNAL in $OLDER_JOURNALS; do
+    while IFS= read -r JOURNAL; do
         echo "- \`$JOURNAL\`"
-    done
+    done <<< "$OLDER_JOURNALS"
     echo
 fi
 
