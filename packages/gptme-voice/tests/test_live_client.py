@@ -235,6 +235,20 @@ def test_delegate_runs_are_logged(caplog: pytest.LogCaptureFixture) -> None:
             )
             ws.push(_delegate({"type": "response.completed"}))
             ws.push(_delegate({"type": "response.created"}))
+            # A message can be a preamble to a tool call in the same run.
+            ws.push(
+                _delegate(
+                    {
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "message",
+                            "content": [
+                                {"type": "output_text", "text": "Goodbye."},
+                            ],
+                        },
+                    }
+                )
+            )
             ws.push(
                 _delegate(
                     {
@@ -264,8 +278,9 @@ def test_delegate_runs_are_logged(caplog: pytest.LogCaptureFixture) -> None:
     lines = [r.getMessage() for r in caplog.records if "delegate run" in r.getMessage()]
     assert lines == [
         "GPT-Live delegate run 1 started (delegation item_7)",
-        "GPT-Live delegate run 1 replied without a tool: No tool. Not allowed.",
+        "GPT-Live delegate run 1 replied: No tool. Not allowed.",
         "GPT-Live delegate run 2 started (delegation item_7)",
+        "GPT-Live delegate run 2 replied: Goodbye.",
         'GPT-Live delegate run 2 called hangup {"reason": "caller said goodbye"}',
         "GPT-Live delegate run 2 ended response.failed: "
         '{"status": "failed", "error": {"code": "x"}}',

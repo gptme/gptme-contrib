@@ -439,7 +439,7 @@ class GPTLiveClient(OpenAIRealtimeClient):
             item = inner.get("item") or {}
             if item.get("type") == "message":
                 logger.info(
-                    "GPT-Live delegate run %d replied without a tool: %s",
+                    "GPT-Live delegate run %d replied: %s",
                     self._run,
                     _delegate_message_text(item)[:_DELEGATE_LOG_CHARS],
                 )
