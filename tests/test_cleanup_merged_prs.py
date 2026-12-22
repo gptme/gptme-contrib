@@ -178,6 +178,28 @@ def test_delete_keeps_standalone_with_stash(tmp_path: Path) -> None:
         raise AssertionError("standalone checkout with stashed changes was removed")
 
 
+def test_delete_keeps_standalone_when_stash_list_fails(tmp_path: Path) -> None:
+    roots = tmp_path / "checkouts"
+    standalone = roots / "standalone-bad-stash"
+    _init(standalone)
+    _git(standalone, "checkout", "-b", "pr-bad-stash")
+    head_oid = _git(standalone, "rev-parse", "HEAD")
+    (standalone / "README").write_text("base\nstashed edit\n")
+    _git(standalone, "stash", "push", "-m", "wip")
+    # Drop the stash commit object so `git stash list` fails while status works.
+    stash_oid = _git(standalone, "rev-parse", "refs/stash").strip()
+    (standalone / ".git" / "objects" / stash_oid[:2] / stash_oid[2:]).unlink()
+
+    res = _run(roots, _fake_gh(tmp_path, head_oid))
+    if res.returncode != 0 or not standalone.is_dir():
+        raise AssertionError("standalone checkout was removed when stash list fails")
+    if (
+        "Deleted: standalone-bad-stash" in res.stdout
+        or "cannot read stashes" not in res.stdout
+    ):
+        raise AssertionError("standalone checkout was removed when stash list fails")
+
+
 def test_delete_keeps_standalone_when_rev_list_fails(tmp_path: Path) -> None:
     roots = tmp_path / "checkouts"
     standalone = roots / "standalone-bad-oid"
@@ -186,12 +208,12 @@ def test_delete_keeps_standalone_when_rev_list_fails(tmp_path: Path) -> None:
 
     res = _run(roots, _fake_gh(tmp_path, "deadbeef" * 5))
     if res.returncode != 0 or not standalone.is_dir():
-        raise AssertionError("standalone checkout kept when rev-list fails")
+        raise AssertionError("standalone checkout was removed when rev-list fails")
     if (
         "Deleted: standalone-bad-oid" in res.stdout
         or "cannot verify commits against PR head" not in res.stdout
     ):
-        raise AssertionError("standalone checkout kept when rev-list fails")
+        raise AssertionError("standalone checkout was removed when rev-list fails")
 
 
 def test_delete_keeps_standalone_when_head_oid_missing(tmp_path: Path) -> None:
@@ -202,12 +224,16 @@ def test_delete_keeps_standalone_when_head_oid_missing(tmp_path: Path) -> None:
 
     res = _run(roots, _fake_gh(tmp_path, ""))
     if res.returncode != 0 or not standalone.is_dir():
-        raise AssertionError("standalone checkout kept when headRefOid is missing")
+        raise AssertionError(
+            "standalone checkout was removed when headRefOid is missing"
+        )
     if (
         "Deleted: standalone-no-oid" in res.stdout
         or "missing PR headRefOid" not in res.stdout
     ):
-        raise AssertionError("standalone checkout kept when headRefOid is missing")
+        raise AssertionError(
+            "standalone checkout was removed when headRefOid is missing"
+        )
 
 
 def test_delete_removes_squash_merged_standalone_with_pruned_remote(
