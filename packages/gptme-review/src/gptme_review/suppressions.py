@@ -179,10 +179,16 @@ def trusted_reply_bodies(
     """``{root comment id: reply bodies}``, counting only trusted repliers.
 
     A rejecting reply mutes a finding on every later round, so it must come
-    from the reviewer login or from someone with write access
-    (``author_association`` OWNER, MEMBER or COLLABORATOR). Without this, any
-    commenter, including a contributor PR's author, could dismiss a reviewer
-    finding by replying "not a bug" under it (#3610 follow-up).
+    from the reviewer login or from a trusted ``author_association`` (OWNER,
+    MEMBER or COLLABORATOR, the same set that may trigger a review). That is
+    an organisation-level signal, not a per-repository permission check: an
+    org member without write access on this repo still counts. Without this
+    gate, any commenter, including a contributor PR's author, could dismiss a
+    reviewer finding by replying "not a bug" under it (#3610 follow-up).
+
+    The gate applies when dismissals are derived. A standing ledger entry that
+    an untrusted replier caused before this gate existed is not revoked here:
+    entries do not record who replied.
 
     This does not separate the PR author from the reviewer on PRs the reviewer
     login itself authored: there the two are the same account, and only a
