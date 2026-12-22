@@ -1040,7 +1040,7 @@ Tweet details: {detail}
 
 **How to handle:**
 1. Read the thread before you write anything. One page is enough: it costs up to 11 of the shared ~150 daily X reads, and the env helper supplies the tokens and the read meter.
-   `cd {workspace} && source scripts/runs/twitter/read-budget-env.sh && uv run python3 gptme-contrib/scripts/twitter/twitter.py thread TWEET_ID --limit 10 --max-pages 1`
+   `cd {workspace} && bash -c 'source scripts/runs/twitter/read-budget-env.sh && uv run python3 gptme-contrib/scripts/twitter/twitter.py thread TWEET_ID --limit 10 --max-pages 1'`
    Find what the mention replies to or quotes. If a post has an image, video or link, open it before you reply about it.
 2. Work out what the user is asking for: code change, research, an answer, or just banter.
 3. If actionable: do the work, then reply with the result. Check every number you cite against real data, and say which numbers you have not checked.
