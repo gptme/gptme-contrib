@@ -497,8 +497,11 @@ def _run_one_mention(
     monkeypatch.setattr(
         workflow_module,
         "cached_get_me",
-        lambda *a, **k: SimpleNamespace(data=SimpleNamespace(id="999")),
+        lambda *a, **k: SimpleNamespace(
+            data=SimpleNamespace(id="999", username="TimeToBuildBob")
+        ),
     )
+    monkeypatch.setattr(workflow_module, "is_trusted_user", lambda name: True)
     monkeypatch.setattr(
         workflow_module, "should_evaluate_tweet", lambda *a, **k: (True, "")
     )
@@ -579,3 +582,36 @@ def test_pm_owned_ids_tolerate_bad_ledger(
     assert "ledger unreadable" in caplog.text
     monkeypatch.setenv("TWITTER_PM_MENTIONS_LEDGER", str(tmp_path / "missing.json"))
     assert workflow_module._pm_owned_mention_ids() == set()
+
+
+@pytest.mark.parametrize("from_mentions", [True, False])
+@pytest.mark.parametrize(
+    "items, evaluated",
+    [
+        ({}, False),  # detector has not seen it yet: hold for classification
+        ({"555": {"status": "banter"}}, True),  # classified, not a session: loop's
+        ({"555": {"status": "untrusted"}}, True),
+    ],
+)
+def test_trusted_mention_waits_for_pm_classification(
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    items: dict,
+    evaluated: bool,
+    from_mentions: bool,
+) -> None:
+    # The loop polls every ~5 min, the PM detector every ~12 min: without the hold a
+    # new trusted mention is answered here first and the session's reply is blocked.
+    _set_status_dirs(workflow_module, tmp_path)
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps({"items": items}))
+    monkeypatch.setenv("TWITTER_PM_MENTIONS_LEDGER", str(ledger))
+    called: list[str] = []
+    try:
+        _run_one_mention(
+            workflow_module, monkeypatch, "555", called, from_mentions=from_mentions
+        )
+    except _Evaluated:
+        pass
+    assert bool(called) is evaluated

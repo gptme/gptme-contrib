@@ -99,6 +99,7 @@ from twitter.llm import (
     verify_draft,
 )
 from twitter.pm_mentions import pm_owned_mention_ids as _pm_owned_mention_ids
+from twitter.pm_mentions import pm_unclassified as _pm_unclassified
 from twitter.reply_coverage import find_replies_covering_message
 from twitter.twitter import (
     POST_DEDUP_TTL,
@@ -2429,6 +2430,17 @@ def process_timeline_tweets(
             # Get author info
             author = user_lookup.get(tweet.author_id)
             author_username = author.username if author else str(tweet.author_id)
+
+            # A trusted user's mention the PM detector has not classified yet: hold
+            # it, since the detector may route it to a session (it runs less often
+            # than this loop polls). Banter/untrusted/stale get handled next poll.
+            if (
+                (from_mentions or f"@{own_username}".lower() in tweet.text.lower())
+                and is_trusted_user(author_username)
+                and _pm_unclassified(tweet_id_str)
+            ):
+                console.print(f"[yellow]Skip: {tweet_id_str} awaits PM classification")
+                continue
 
             # Determine whether the account can reply to this tweet (restricted
             # reply_settings, or an unmentioned timeline post on the Basic tier).
