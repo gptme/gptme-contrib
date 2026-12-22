@@ -124,6 +124,8 @@ def test_cli_flag_secret_is_masked_and_blocks(text: str, expected: str) -> None:
     [
         "mysql -u root -p db",  # -p with a space prompts; "db" is the database
         "curl -u admin https://x.example.com",  # no colon: curl prompts
+        "curl -u https://example.com",  # a URL argument, not user:pass
+        "curl --user https://example.com",
         "docker login --password-stdin",
         "gh auth login --with-token < token.txt",
         "app --token-file /run/secrets/t",
@@ -161,6 +163,10 @@ def test_non_secret_flags_are_untouched(text: str) -> None:
         'gh auth login --token "$(gh auth token)"',
         # The unquoted form is now masked too (it used to leak untouched).
         "gh auth login --token $(gh auth token)",
+        # A substitution that only fetches a variable holds no literal, so the
+        # unambiguous short flags do not block either.
+        'sshpass -p "$(echo $PW)" ssh h',
+        'docker login -p "$DOCKER_PASSWORD"',
         "use the --password flag",
         "the --password argument is required",
         "  --password PASSWORD   Database password",
@@ -186,6 +192,9 @@ def test_equals_form_keeps_assignment_category() -> None:
         "curl '" * 40000,
         'curl "' * 40000,
         "curl " * 40000,
+        # Many command names followed by a flag, so the quote-aware gap in
+        # _same_command(_CURL) is actually driven by the repetition.
+        ("curl -s 'x' " * 20000) + "-u admin:SuperSecretPw1",
         "sshpass -f " * 30000,
         "--token " + "a'b'" * 50000 + "`",
     ],

@@ -418,11 +418,13 @@ _CLI_FLAG_PATTERNS = [
     _cli_flag_pattern(_LONG_FLAG, _CLI_VALUE, re.IGNORECASE),
     # ``curl -u user:pass`` / ``--user user:pass``: only the password part.
     # Without a colon curl prompts, so nothing is masked. An unquoted
-    # password may carry quoted fragments (``pa"ss"``).
+    # password may carry quoted fragments (``pa"ss"``). ``(?!//)`` keeps the
+    # scheme colon out: ``curl -u https://example.com`` is a URL argument, not
+    # a credential, and masking ``//example.com`` failed closed on public URLs.
     _cli_flag_pattern(
         _CURL + _same_command(_CURL) + r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
         r"(?P<quote>['\"])?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
-        r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+|"
+        r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+|(?!//)"
         + _CLI_FRAGMENT
         + r"++))",
         "",
@@ -1215,9 +1217,14 @@ def _cli_flag_severity(match: re.Match[str], severity: Severity) -> Severity:
     """Downgrade a cli_flag_secret hit to HIGH when it is not a literal secret.
 
     A bare shell variable (``--token "$GH_TOKEN"``) names a secret without
-    holding it. A long flag's space separator reads like prose, so its value
-    gets the same prose-shape check as ``key: value``. The command-specific
-    short flags and ``curl -u user:pass`` are unambiguous and stay CRITICAL.
+    holding it, and a substitution that only fetches one
+    (``sshpass -p "$(echo $PW)"``) is the same: there is no literal to leak, so
+    it is masked but does not block. That applies to every flag form — the
+    command-specific short flags included — because the value, not the flag, is
+    what decides. Only a *literal* value keeps its CRITICAL severity for the
+    unambiguous short flags and ``curl -u user:pass``; a long flag's space
+    separator additionally reads like prose, so its value gets the same
+    prose-shape check as ``key: value``.
     """
     value = match.group("value")
     subst = _COMMAND_SUBST_RE.match(value)
