@@ -60,3 +60,34 @@ def test_explicit_limit_applies_to_json_and_reports_omitted(tasks_dir: Path) -> 
 def test_non_date_sort_keeps_first_n(tasks_dir: Path) -> None:
     out = _run("--sort", "name", "--limit", "3").stdout
     assert out.count("task-") == 3 and "task-000" in out and f"task-{N - 1:03d}" not in out
+
+
+def test_summary_counts_the_whole_filtered_set_not_the_page(tasks_dir: Path) -> None:
+    """`Total` and the state breakdown describe every filtered task (regression:
+    truncating before the summary printed `Total: 50` on a 2,200-task workspace)."""
+    out = _run().stdout
+    assert out.count("task-") == DEFAULT_LIST_LIMIT
+    assert f"Total: {N} tasks ({N} 📋)" in out
+    assert f"Total: {DEFAULT_LIST_LIMIT} tasks" not in out
+    assert f"Showing {DEFAULT_LIST_LIMIT} of {N};" in out
+
+
+def test_summary_state_breakdown_includes_hidden_tasks(tmp_path: Path, monkeypatch) -> None:
+    d = tmp_path / "tasks"
+    d.mkdir()
+    hidden = 7
+    for i in range(N):
+        state = "backlog" if i < hidden else "todo"
+        (d / f"task-{i:03d}.md").write_text(
+            f"---\nstate: {state}\ncreated: 2026-06-01T00:{i // 60:02d}:{i % 60:02d}+00:00\n---\n# t{i}\n"
+        )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GPTODO_TASKS_DIR", str(d))
+    monkeypatch.setenv("TASKS_REPO_ROOT", str(tmp_path))
+    monkeypatch.delenv("GPTODO_TASKS_PATH", raising=False)
+
+    out = _run().stdout
+    # the oldest `backlog` tasks are all off the page, but still counted
+    assert "task-000" not in out
+    assert f"Total: {N} tasks" in out
+    assert f"{hidden} 📥" in out and f"{N - hidden} 📋" in out
