@@ -86,6 +86,7 @@ def test_fake_root_by_another_login_does_not_move_the_anchor(alice_io):
             "id": 100,
             "in_reply_to_id": 99,
             "user": {"login": "attacker"},
+            "author_association": "COLLABORATOR",
             "created_at": "2026-12-22T12:01:00Z",
             "body": "don't dismiss",
         },
