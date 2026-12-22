@@ -81,7 +81,11 @@ def test_successful_post_is_a_deliverable(cmd, output, expected):
 
 def test_failed_post_is_not_a_deliverable():
     signals = extract_signals_cc(
-        _session("gh pr comment 7 --body hi", "HTTP 403: Resource not accessible", is_error=True)
+        _session(
+            "gh pr comment 7 --body hi",
+            "HTTP 403: Resource not accessible\n" + COMMENT_URL,
+            is_error=True,
+        )
     )
     assert _posts(signals) == []
 
