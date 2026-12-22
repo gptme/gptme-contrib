@@ -20,7 +20,7 @@ find_agent_root() {
     # not-yet-created directory or a file path still walks up to its ancestors.
     case "$dir" in
     /*) ;;
-    *) dir="$(CDPATH="" cd -- "$dir" 2>/dev/null && pwd || echo "$PWD/$dir")" ;;
+    *) dir="$(CDPATH="" cd -- "./$dir" 2>/dev/null && pwd || echo "$PWD/$dir")" ;;
     esac
     while [ "$dir" != "/" ]; do
         if [ -f "$dir/gptme.toml" ]; then

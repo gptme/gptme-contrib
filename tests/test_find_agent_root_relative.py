@@ -67,3 +67,27 @@ def test_absolute_nonexistent_dir_and_file_path_find_ancestor_root(
         result = _run(tmp_path, str(start))
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == str(root)
+
+
+def test_relative_start_dir_named_dash_is_not_oldpwd(tmp_path: Path) -> None:
+    root = tmp_path / "agent"
+    (root / "-").mkdir(parents=True)
+    (root / "gptme.toml").write_text("[agent]\nname = 'x'\n")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "-"],
+        cwd=root,
+        env={
+            **os.environ,
+            "OLDPWD": str(elsewhere),
+            "GIT_CEILING_DIRECTORIES": str(tmp_path.parent),
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(root)
