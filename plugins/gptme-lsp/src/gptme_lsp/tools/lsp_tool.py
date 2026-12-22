@@ -470,6 +470,7 @@ _TARGET_SUFFIXES = {
     "actions": (r"\d+:\d+", 1),  # end_line:end_col
     "format": (r"\d+|(?i:tabs|spaces)", 2),  # tab_size, tabs|spaces
     "hints": (r"\d+|\d*:\d*", 1),  # start:end
+    "tokens": (r"\d+|\d*:\d*", 1),  # start:end
 }
 
 

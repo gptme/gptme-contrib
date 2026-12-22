@@ -435,3 +435,18 @@ def test_execute_native_actions_range(tmp_path, target, end):
     call = server.return_value.get_code_actions.call_args
     assert call is not None
     assert call.args[1:5] == (1, 5, *end)
+
+
+@pytest.mark.parametrize("name", ["a.py", "my dir/a.py"])
+def test_execute_native_tokens_range(tmp_path, name):
+    file = tmp_path / name
+    file.parent.mkdir(exist_ok=True)
+    file.write_text("x = 1\n")
+    with (
+        patch("gptme_lsp.tools.lsp_tool._get_workspace", return_value=tmp_path),
+        patch("gptme_lsp.tools.lsp_tool.LSPManager") as manager,
+    ):
+        manager.return_value.get_semantic_tokens.return_value = []
+        result = execute(None, None, {"action": "tokens", "target": f"{name} 1:9"})
+    assert result.content == "No semantic tokens found for a.py"
+    assert manager.return_value.get_semantic_tokens.call_args.args[0] == file
