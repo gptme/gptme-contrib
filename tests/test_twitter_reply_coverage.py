@@ -574,11 +574,8 @@ def test_pm_owned_ids_tolerate_bad_ledger(
     bad = tmp_path / "bad.json"
     bad.write_text("not json")
     monkeypatch.setenv("TWITTER_PM_MENTIONS_LEDGER", str(bad))
-    warned: list[str] = []
-    monkeypatch.setattr(
-        workflow_module.logger, "warning", lambda msg, *a, **k: warned.append(msg)
-    )
-    assert workflow_module._pm_owned_mention_ids() == set()
-    assert warned and "unreadable" in warned[0]
+    with caplog.at_level("WARNING"):
+        assert workflow_module._pm_owned_mention_ids() == set()
+    assert "ledger unreadable" in caplog.text
     monkeypatch.setenv("TWITTER_PM_MENTIONS_LEDGER", str(tmp_path / "missing.json"))
     assert workflow_module._pm_owned_mention_ids() == set()
