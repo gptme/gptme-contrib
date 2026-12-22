@@ -22,6 +22,12 @@ from .shell_parse import _mask_quoted, _strip_heredoc_bodies, has_git_commit_com
 
 
 _COMPOUND_SPLIT_RE = re.compile(r"&&|\|\||;|\n")
+# "git status" prints "nothing to commit" on a clean tree after a successful
+# commit, so failure text only proves the commit failed when the command exited
+# nonzero -- unless it is text only a failed commit prints, whatever the exit.
+_COMMIT_ABORTED_RE = re.compile(
+    r"COMMIT OUTCOME UNCONFIRMED|pre-commit checks failed|hook failed|Aborting commit"
+)
 _QUIET_STEP_RE = re.compile(
     r"\s*(git\s+(add|stage|status|push)\b|cd\b"
     # "cat > msg" left after its heredoc body is stripped: writes a file, prints nothing.
@@ -154,8 +160,12 @@ def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
         if not has_git_commit_command(command):
             continue
         # A failed commit proves nothing, even when an earlier step printed an
-        # old line with the stated subject.
-        if _COMMIT_FAILED_RE.search(output):
+        # old line with the stated subject. "nothing to commit" is also what
+        # `git status` prints after a successful commit, so that phrase only
+        # counts as a failure on a nonzero exit; abort text always counts.
+        if _COMMIT_FAILED_RE.search(output) and (
+            exit_code not in (0, None) or _COMMIT_ABORTED_RE.search(output)
+        ):
             continue
         # A nonzero exit means some step failed. When the other steps are only
         # git/cd setup (a push that failed, say), they print no "[branch sha]"

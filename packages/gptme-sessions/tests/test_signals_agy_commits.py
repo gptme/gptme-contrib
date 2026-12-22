@@ -213,6 +213,60 @@ def test_subject_matched_stale_line_from_failed_commit_is_ignored(tmp_path: Path
     assert result["git_commits"] == []
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git commit -m 'fix: y' && git status",
+        "git commit -m 'fix: y'; git status --short",
+    ],
+    ids=["status-and", "status-semicolon"],
+)
+def test_successful_commit_with_following_git_status_is_recorded(
+    tmp_path: Path, command: str
+) -> None:
+    # A clean tree makes `git status` print "nothing to commit" after a
+    # successful commit; that is not commit-failure evidence.
+    result = _extract(
+        tmp_path,
+        command,
+        "[main abc1234] fix: y\r\nnothing to commit, working tree clean",
+    )
+    assert result["git_commits"] == ["fix: y (abc1234)"]
+
+
+def test_successful_quiet_message_commit_with_following_git_status_is_recorded(
+    tmp_path: Path,
+) -> None:
+    # Same shape with an unstripped message: the fallback path must also keep it.
+    result = _extract(
+        tmp_path,
+        "git commit -F /tmp/msg && git status",
+        "[main abc1234] feat: x\r\nnothing to commit, working tree clean",
+    )
+    assert result["git_commits"] == ["feat: x (abc1234)"]
+
+
+def test_failed_commit_with_git_status_is_still_ignored(tmp_path: Path) -> None:
+    # A nonzero exit keeps "nothing to commit" as failure evidence, so the
+    # stale line cat printed is not credited.
+    result = _extract(
+        tmp_path,
+        "cat notes/last-run.txt && git commit -m 'fix: y' && git status",
+        "[main abc1234] fix: y\r\nnothing to commit, working tree clean",
+        code=1,
+    )
+    assert result["git_commits"] == []
+
+
+def test_abort_text_is_failure_evidence_even_on_a_zero_exit(tmp_path: Path) -> None:
+    result = _extract(
+        tmp_path,
+        "cat notes/last-run.txt && git commit -m 'fix: y'",
+        "[main abc1234] fix: y\r\nAborting commit due to empty commit message.",
+    )
+    assert result["git_commits"] == []
+
+
 def test_longer_old_subject_does_not_match_shorter_stated_one(tmp_path: Path) -> None:
     result = _extract(
         tmp_path,
