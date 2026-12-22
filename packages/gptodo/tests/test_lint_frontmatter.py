@@ -584,3 +584,8 @@ def test_lint_explicit_path_reads_the_named_file_not_the_env_repo(
     monkeypatch.chdir(tmp_path)
     result = CliRunner().invoke(cli, ["lint", "tasks/x.md"])
     assert result.exit_code == 0, result.output
+
+    # A bare name means the task even when cwd holds a file of that name.
+    (tmp_path / "x.md").write_text("# not a task\n")
+    result = CliRunner().invoke(cli, ["lint", "x.md"])
+    assert result.exit_code == 0, result.output

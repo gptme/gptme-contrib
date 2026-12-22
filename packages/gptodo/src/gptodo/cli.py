@@ -7527,9 +7527,10 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
         for file in task_files:
             path = Path(file)
             if not path.is_absolute():
-                if path.is_file():
-                    # An existing file under cwd wins: GPTODO_TASKS_DIR may name
-                    # another repo holding a same-named task.
+                if len(path.parts) > 1 and path.is_file():
+                    # An existing relative path wins: GPTODO_TASKS_DIR may name
+                    # another repo holding a same-named task. A bare name still
+                    # means the task, not a same-named file in cwd.
                     path = path.absolute()
                 elif str(path).startswith("tasks/"):
                     path = repo_root / path
