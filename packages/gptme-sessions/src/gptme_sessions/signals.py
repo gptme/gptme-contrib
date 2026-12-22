@@ -189,6 +189,28 @@ def _bash_heredoc_write_paths(cmd: str) -> list[str]:
     return sorted(found, key=cmd.find)
 
 
+def _heredoc_write_offset(cmd: str, path: str) -> int:
+    """Offset of the redirect that writes *path* in a heredoc command, or -1.
+
+    The first verbatim occurrence of a path is not necessarily the redirect:
+    ``echo journal/a.md; cd sub; cat > journal/a.md <<EOF`` mentions it in an
+    earlier statement. Only an occurrence whose statement carries a ``>``
+    redirect (or starts with ``tee``) is the write, so a ``cd`` between the
+    earlier mention and the write still applies.
+    """
+    start = 0
+    while True:
+        i = cmd.find(path, start)
+        if i < 0:
+            return -1
+        prefix = cmd[:i]
+        stmt_start = max(prefix.rfind(c) for c in ";&|\n") + 1
+        stmt = prefix[stmt_start:]
+        if ">" in stmt or re.match(r"\s*tee\b", stmt):
+            return i
+        start = i + len(path)
+
+
 def _is_push_ref_update(dst: str) -> bool:
     """True for a push ref-update target, False for a fetch remote-tracking ref."""
     return not dst.startswith(("origin/", "upstream/", "refs/remotes/"))
@@ -1466,7 +1488,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                     # file writes just like the Write tool; count them the same.
                     # Journal heredocs are handled by the journal parser below.
                     for hpath in _bash_heredoc_write_paths(cmd):
-                        if "/journal/" in "/" + hpath:  # also relative journal/...
+                        if _is_journal_path(hpath):
                             continue
                         file_writes.append(hpath)
                         _record_deliverable_detail(
@@ -1533,7 +1555,9 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                     # (cat > path << EOF) rather than the Write tool, so
                     # Write/Edit alone misses them. Uses tree-sitter-bash when
                     # available for reliable heredoc variant detection.
-                    if "journal/" in cmd:
+                    # Cheap prefilter over both spellings; _is_journal_path below
+                    # is the real classification.
+                    if "journal/" in cmd or "journal\\" in cmd:
                         # Journal paths may sit under /tmp scratch (e.g. tests);
                         # use the unfiltered extractor and route /journal/ below.
                         for jpath in _shell_parse_heredoc_write_paths(cmd):
@@ -1542,11 +1566,10 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                             # The redirect runs at its own point in the command, so
                             # resolve against the shell's directory *there*: a
                             # `cd work && cat >> journal/...` moves it, and the
-                            # session cwd is only the starting point. Offsets come
-                            # from the path's first occurrence in the command text
-                            # (the redirect precedes any heredoc body); a path not
-                            # found verbatim leaves the session cwd in place.
-                            write_cwd = shell_cwd_at(cmd, command_cwd, cmd.find(jpath))
+                            # session cwd is only the starting point.
+                            write_cwd = shell_cwd_at(
+                                cmd, command_cwd, _heredoc_write_offset(cmd, jpath)
+                            )
                             # Resolve common shell date expansions using
                             # trajectory timestamps (more reliable than wall clock).
                             # Handle both $(date ...) and \$(date ...) (escaped in heredocs).
@@ -1593,7 +1616,12 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                             # Only include paths that exist on disk — avoids false
                             # positives from debug/inspect commands that print templates
                             if not os.path.isfile(resolved):
-                                continue
+                                # A Windows-spelled path (`journal\\a.md`) is not a
+                                # Linux separator; try the normalized form before
+                                # dropping the write.
+                                normalized = resolved.replace("\\", "/")
+                                if normalized == resolved or not os.path.isfile(normalized):
+                                    continue
                             journal_paths.append(jpath)
             if ts is not None and dispatch_ids:
                 batch_size = len(dispatch_ids)

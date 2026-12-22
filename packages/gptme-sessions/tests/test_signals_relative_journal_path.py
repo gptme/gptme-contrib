@@ -189,6 +189,99 @@ def test_extract_signals_cc_bash_heredoc_relative_journal_after_cd(
     assert sigs["file_writes"] == []
 
 
+def test_extract_signals_cc_bash_heredoc_earlier_path_mention_keeps_the_cd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An earlier non-redirect mention of the path must not swallow the ``cd``.
+
+    ``echo journal/x; cd sub; cat > journal/x <<EOF``: the write lands in
+    ``sub/``, so the offset used to resolve the path must be the redirect's, not
+    the echo argument's.
+    """
+    sub = tmp_path / "sub"
+    journal_file = sub / "journal" / "2026-03-18" / "session.md"
+    journal_file.parent.mkdir(parents=True)
+    journal_file.write_text("entry")
+    analyzer_cwd = tmp_path / "analyzer"
+    analyzer_cwd.mkdir()
+    monkeypatch.chdir(analyzer_cwd)
+
+    msgs = [
+        {
+            "type": "user",
+            "timestamp": "2026-03-18T09:59:00.000Z",
+            "cwd": str(tmp_path),
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-03-18T10:00:00.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "Bash",
+                        "input": {
+                            "command": (
+                                f"echo journal/2026-03-18/session.md; cd {sub} &&"
+                                " cat > journal/2026-03-18/session.md << 'EOF'\n## Entry\nEOF"
+                            )
+                        },
+                    }
+                ],
+            },
+        },
+    ]
+    sigs = extract_signals_cc(msgs)
+    assert sigs["journal_paths"] == ["journal/2026-03-18/session.md"]
+    assert sigs["file_writes"] == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat >> journal\\2026-03-18\\session.md << 'EOF'\n## Entry\nEOF",
+        "cd . && cat >> journal\\2026-03-18\\session.md << 'EOF'\n## Entry\nEOF",
+    ],
+)
+def test_extract_signals_cc_bash_heredoc_windows_journal_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+):
+    """A backslash-spelled heredoc journal path is not a code write.
+
+    The heredoc pre-filter and the file-write loop used ``"/journal/"``, so a
+    Windows-spelled journal heredoc was credited as a code write and never
+    reached ``journal_paths``.
+    """
+    journal_file = tmp_path / "journal" / "2026-03-18" / "session.md"
+    journal_file.parent.mkdir(parents=True)
+    journal_file.write_text("entry")
+    analyzer_cwd = tmp_path / "analyzer"
+    analyzer_cwd.mkdir()
+    monkeypatch.chdir(analyzer_cwd)
+
+    msgs = [
+        {
+            "type": "user",
+            "timestamp": "2026-03-18T09:59:00.000Z",
+            "cwd": str(tmp_path),
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-03-18T10:00:00.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "name": "Bash", "input": {"command": command}}],
+            },
+        },
+    ]
+    sigs = extract_signals_cc(msgs)
+    assert sigs["journal_paths"] == ["journal\\2026-03-18\\session.md"]
+    assert sigs["file_writes"] == []
+
+
 def test_extract_signals_cc_bash_heredoc_home_journal_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -202,6 +295,12 @@ def test_extract_signals_cc_bash_heredoc_home_journal_path(
     monkeypatch.chdir(elsewhere)
 
     msgs = [
+        {
+            "type": "user",
+            "timestamp": "2026-03-18T09:59:00.000Z",
+            "cwd": str(elsewhere),
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        },
         {
             "type": "assistant",
             "timestamp": "2026-03-18T10:00:00.000Z",
