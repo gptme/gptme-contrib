@@ -1567,9 +1567,12 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                             # The redirect runs at its own point in the command, so
                             # resolve against the shell's directory *there*: a
                             # `cd work && cat >> journal/...` moves it, and the
-                            # session cwd is only the starting point.
+                            # session cwd is only the starting point. Bodies are
+                            # dropped first: a `cd` line inside an earlier heredoc
+                            # is data, not a directory change.
+                            unbody = _strip_heredoc_bodies(cmd)
                             write_cwd = shell_cwd_at(
-                                cmd, command_cwd, _heredoc_write_offset(cmd, jpath)
+                                unbody, command_cwd, _heredoc_write_offset(unbody, jpath)
                             )
                             # Resolve common shell date expansions using
                             # trajectory timestamps (more reliable than wall clock).

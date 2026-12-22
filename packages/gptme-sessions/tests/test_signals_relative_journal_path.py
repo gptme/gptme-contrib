@@ -290,6 +290,48 @@ def test_extract_signals_cc_bash_heredoc_windows_journal_path(
     assert sigs["file_writes"] == []
 
 
+def test_extract_signals_cc_bash_heredoc_cd_inside_a_body_is_not_executed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A ``cd`` line inside an earlier heredoc body must not move the shell.
+
+    ``cat >> journal/a.md <<EOF1 ... cd /tmp ... EOF1`` feeds that line as data;
+    the following journal write still resolves against the session cwd.
+    """
+    journal_a = tmp_path / "journal" / "a.md"
+    journal_b = tmp_path / "journal" / "b.md"
+    journal_a.parent.mkdir(parents=True)
+    journal_a.write_text("a")
+    journal_b.write_text("b")
+    analyzer_cwd = tmp_path / "analyzer"
+    analyzer_cwd.mkdir()
+    monkeypatch.chdir(analyzer_cwd)
+
+    command = (
+        "cat >> journal/a.md <<'EOF1'\ncd /tmp\nEOF1\n"
+        "cat >> journal/b.md <<'EOF2'\n## Entry\nEOF2"
+    )
+    msgs = [
+        {
+            "type": "user",
+            "timestamp": "2026-03-18T09:59:00.000Z",
+            "cwd": str(tmp_path),
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-03-18T10:00:00.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "name": "Bash", "input": {"command": command}}],
+            },
+        },
+    ]
+    sigs = extract_signals_cc(msgs)
+    assert sigs["journal_paths"] == ["journal/a.md", "journal/b.md"]
+    assert sigs["file_writes"] == []
+
+
 def test_extract_signals_cc_bash_heredoc_home_journal_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
