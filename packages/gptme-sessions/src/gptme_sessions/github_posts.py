@@ -3,7 +3,18 @@
 from __future__ import annotations
 
 import json
+import os.path
 import re
+
+from .shell_parse import (
+    _command_words,
+    _gh_api_args,
+    _gh_api_endpoint,
+    _gh_api_parse,
+    _gh_api_writes,
+    _split_shell_segments,
+    _strip_heredoc_bodies,
+)
 
 # A posted comment or review has a permalink with a fragment that only the post
 # itself carries; a plain PR/issue URL (create, view) never has one.
@@ -33,3 +44,49 @@ def github_post_urls(output: str) -> list[str]:
         if isinstance(html_url, str) and GITHUB_POST_URL_RE.fullmatch(html_url):
             urls.append(html_url)
     return list(dict.fromkeys(urls))
+
+
+# Endpoints that create a comment, review or review-thread reply.
+_POST_ENDPOINT_RE = re.compile(
+    r"repos/[^/\s]+/[^/\s]+/(?:pulls|issues)/\d+/(?:comments(?:/\d+/replies)?|reviews)$"
+)
+_NON_CREATING_METHODS = frozenset({"PATCH", "PUT", "DELETE"})
+
+
+def is_single_creating_post(cmd: str) -> bool:
+    """Whether ``cmd`` creates exactly one comment/review and reads nothing else.
+
+    The output's permalinks are only attributable to the session when the
+    command cannot have printed anyone else's: one creating segment
+    (``gh pr|issue comment``, or a ``gh api`` POST to a comment/review
+    endpoint) and no other ``gh api`` call or ``gh ... view``/``list`` that
+    could list existing comments. Edits (``--edit-last``, PATCH/PUT) print an
+    old comment's permalink, so they do not count. Ambiguous compounds record
+    nothing: under-crediting is the safe error.
+    """
+    posts = 0
+    for segment in _split_shell_segments(_strip_heredoc_bodies(cmd)):
+        api_args = _gh_api_args(segment)
+        if api_args is not None:
+            methods = [v for n, v in _gh_api_parse(api_args).options if n == "--method" and v]
+            method = (methods[-1] if methods else "POST").upper()
+            endpoint = _gh_api_endpoint(api_args) or ""
+            if (
+                not _gh_api_writes(api_args)
+                or method in _NON_CREATING_METHODS
+                or not _POST_ENDPOINT_RE.search(endpoint)
+            ):
+                return False
+            posts += 1
+            continue
+        words = _command_words(segment)
+        if not words or os.path.basename(words[0]) != "gh":
+            continue
+        verb = words[1:3]
+        if verb in (["pr", "comment"], ["issue", "comment"]):
+            if "--edit-last" in words:
+                return False
+            posts += 1
+        elif verb[1:] in (["view"], ["list"]):
+            return False
+    return posts == 1

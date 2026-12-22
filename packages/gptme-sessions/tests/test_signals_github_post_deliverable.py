@@ -110,3 +110,47 @@ def test_pr_create_is_not_a_github_post():
         )
     )
     assert _posts(signals) == []
+
+
+LISTING = json.dumps([{"html_url": COMMENT_URL}, {"html_url": REVIEW_URL}])
+
+
+@pytest.mark.parametrize(
+    "cmd,output",
+    [
+        # a force push or a post beside a read that lists other people's comments
+        (
+            "git push --force-with-lease && gh api repos/o/r/issues/7/comments --jq '.[].html_url'",
+            COMMENT_URL + "\n" + REVIEW_URL + "\n",
+        ),
+        (
+            "gh pr comment 7 -b x; gh api repos/o/r/pulls/7/comments --jq '.[].html_url'",
+            COMMENT_URL + "\n" + REVIEW_URL + "\n",
+        ),
+        ("gh pr comment 7 -b x && gh pr view 7 --comments", COMMENT_URL + "\n"),
+        # edits print an existing comment's permalink
+        ("gh pr comment 7 --edit-last -b x", COMMENT_URL + "\n"),
+        (
+            "gh api -X PATCH repos/o/r/issues/comments/123 -f body=x",
+            json.dumps({"html_url": COMMENT_URL}),
+        ),
+        # two creating posts in one command: undercount rather than guess
+        ("gh pr comment 7 -b a && gh pr comment 8 -b b", COMMENT_URL + "\n" + COMMENT_URL + "\n"),
+        # a write wrapper that is not a recognised creating post
+        ("comment-from-stdin.sh o/r 7", COMMENT_URL + "\n"),
+    ],
+)
+def test_ambiguous_or_non_creating_commands_record_nothing(cmd, output):
+    assert _posts(extract_signals_cc(_session(cmd, output))) == []
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "gh pr comment 7 --repo example/project --body-file - <<'EOF'\nbody\nEOF",
+        "gh pr comment 7 --repo example/project -b hi 2>&1 | tail -3",
+        "cd /tmp && gh pr comment 7 -b hi",
+    ],
+)
+def test_single_post_in_a_pipeline_or_heredoc_still_counts(cmd):
+    assert _posts(extract_signals_cc(_session(cmd, COMMENT_URL + "\n"))) == [COMMENT_URL]

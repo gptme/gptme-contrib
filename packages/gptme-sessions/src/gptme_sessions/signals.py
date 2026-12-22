@@ -31,7 +31,7 @@ from typing import Any
 
 from .cc_usage import CCUsage, token_counter as _as_int
 from .deliverables import build_deliverable_detail, project_deliverable_details
-from .github_posts import github_post_urls
+from .github_posts import github_post_urls, is_single_creating_post
 from .gptme_tool_calls import (
     has_tool_format_call,
     markdown_format_calls,
@@ -1484,7 +1484,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                         comments_posted += 1
                     if _GH_ISSUE_CREATE_CMD_RE.search(cmd):
                         issues_created += 1
-                    if tool_id and _github_side_write(cmd):
+                    if tool_id and is_single_creating_post(cmd):
                         _github_post_pending.add(tool_id)
 
                     # Track PR creation commands for output-side URL detection.
