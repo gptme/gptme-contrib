@@ -476,3 +476,84 @@ def test_approved_coverage_does_not_discard_the_other_message_half(
     pending = list(workflow_module.NEW_DIR.glob("*.yml"))
     assert len(pending) == 1
     assert str(workflow_module.TweetDraft.load(pending[0]).in_reply_to) == "300"
+
+
+class _Evaluated(BaseException):
+    """Raised by the process_tweet stub; BaseException escapes the loop's handlers."""
+
+
+def _run_one_mention(workflow_module: Any, tweet_id: str, called: list[str]) -> None:
+    def must_not_evaluate(*a: Any, **k: Any) -> Any:
+        called.append(tweet_id)
+        raise _Evaluated()
+
+    workflow_module.cached_get_me = lambda *a, **k: SimpleNamespace(
+        data=SimpleNamespace(id="999")
+    )
+    workflow_module.should_evaluate_tweet = lambda *a, **k: (True, "")
+    workflow_module.is_reply_restricted = lambda *a, **k: False
+    workflow_module.is_tweet_cached = lambda *a, **k: False
+    workflow_module.process_tweet = must_not_evaluate
+    tweet = SimpleNamespace(
+        id=tweet_id,
+        author_id="7",
+        text="@TimeToBuildBob q?",
+        created_at=datetime.now(timezone.utc),
+        public_metrics={},
+        conversation_id="100",
+    )
+    user = SimpleNamespace(
+        id="7", username="ErikBjare", public_metrics={"followers_count": 1}
+    )
+    workflow_module.process_timeline_tweets(
+        [tweet],
+        [user],
+        source="mentions",
+        client=object(),
+        times=1,
+        dry_run=True,
+        max_drafts=10,
+        from_mentions=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "status, env_set, evaluated",
+    [
+        ("session", True, False),  # PM owns it: this pipeline stays out
+        ("untrusted", True, True),  # PM did not take it
+        ("session", False, True),  # no ledger configured: unchanged behaviour
+    ],
+)
+def test_mentions_owned_by_pm_session_are_skipped(
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    env_set: bool,
+    evaluated: bool,
+) -> None:
+    _set_status_dirs(workflow_module, tmp_path)
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps({"items": {"555": {"status": status}}}))
+    if env_set:
+        monkeypatch.setenv("TWITTER_PM_MENTIONS_LEDGER", str(ledger))
+    else:
+        monkeypatch.delenv("TWITTER_PM_MENTIONS_LEDGER", raising=False)
+    called: list[str] = []
+    try:
+        _run_one_mention(workflow_module, "555", called)
+    except _Evaluated:
+        pass
+    assert bool(called) is evaluated
+
+
+def test_pm_owned_ids_tolerate_bad_ledger(
+    workflow_module: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = tmp_path / "bad.json"
+    bad.write_text("not json")
+    monkeypatch.setenv("TWITTER_PM_MENTIONS_LEDGER", str(bad))
+    assert workflow_module._pm_owned_mention_ids() == set()
+    monkeypatch.setenv("TWITTER_PM_MENTIONS_LEDGER", str(tmp_path / "missing.json"))
+    assert workflow_module._pm_owned_mention_ids() == set()

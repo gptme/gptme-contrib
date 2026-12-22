@@ -2224,6 +2224,28 @@ def should_evaluate_tweet(tweet_text: str, min_length: int = 50) -> Tuple[bool, 
     return True, ""
 
 
+def _pm_owned_mention_ids() -> set[str]:
+    """Mention ids that the PM mention ledger routed to a session.
+
+    The ledger path comes from ``TWITTER_PM_MENTIONS_LEDGER``. Unset, missing or
+    unreadable means no ids are owned, so this pipeline behaves as before.
+    """
+    path = os.environ.get("TWITTER_PM_MENTIONS_LEDGER")
+    if not path:
+        return set()
+    try:
+        items = json.loads(Path(path).read_text()).get("items", {})
+    except (OSError, ValueError, AttributeError):
+        return set()
+    if not isinstance(items, dict):
+        return set()
+    return {
+        str(tweet_id)
+        for tweet_id, item in items.items()
+        if isinstance(item, dict) and item.get("status") == "session"
+    }
+
+
 def is_reply_restricted(
     tweet,
     from_mentions: bool = False,
@@ -2379,6 +2401,12 @@ def process_timeline_tweets(
                     _replied_tweet_ids.add(str(original_tweet["id"]))
             except Exception:
                 continue
+
+    # Mentions the PM mention detector handed to a full session are answered
+    # there. Replying from this pipeline first would block that session's reply
+    # (duplicate guard) and cost the quality the cut-over is for.
+    if from_mentions:
+        _replied_tweet_ids |= _pm_owned_mention_ids()
 
     console.print(f"\n[bold]Processing tweets from {source}[/bold]")
     console.print(f"[blue]Existing drafts: {existing_drafts}")
