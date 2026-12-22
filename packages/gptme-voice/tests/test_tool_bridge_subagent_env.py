@@ -74,15 +74,45 @@ def test_a_subagent_in_the_servers_own_venv_is_resolved_before_stripping(
     """
     server_venv = tmp_path / "server-venv"
     gptme = _make_executable(server_venv / "bin" / "gptme")
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
     monkeypatch.setattr(sys, "prefix", str(server_venv))
     monkeypatch.setenv("VIRTUAL_ENV", str(server_venv))
-    monkeypatch.setenv("PATH", os.pathsep.join([str(gptme.parent), "/usr/bin", "/bin"]))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(gptme.parent), str(empty_bin)]))
 
     cmd, env = _dispatch(monkeypatch, tmp_path)
 
     assert "VIRTUAL_ENV" not in env
     assert str(gptme.parent) not in env["PATH"].split(os.pathsep)
     assert str(gptme) in cmd
+    assert "gptme" not in cmd
+
+
+def test_a_server_venv_gptme_is_pinned_when_another_gptme_remains_on_path(
+    monkeypatch, tmp_path
+) -> None:
+    """Stripping the venv must not silently switch to another gptme on PATH.
+
+    Production PATH is ``<venv>/bin:...:~/.local/bin:/usr/local/bin``. After
+    ``_subagent_env`` drops the venv bin, a later install is still visible.
+    Returning the bare name would exec that other binary.
+    """
+    server_venv = tmp_path / "server-venv"
+    venv_gptme = _make_executable(server_venv / "bin" / "gptme")
+    other_gptme = _make_executable(tmp_path / "other-bin" / "gptme")
+    monkeypatch.setattr(sys, "prefix", str(server_venv))
+    monkeypatch.setenv("VIRTUAL_ENV", str(server_venv))
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join([str(venv_gptme.parent), str(other_gptme.parent)])
+    )
+
+    cmd, env = _dispatch(monkeypatch, tmp_path)
+
+    assert "VIRTUAL_ENV" not in env
+    assert str(venv_gptme.parent) not in env["PATH"].split(os.pathsep)
+    assert str(other_gptme.parent) in env["PATH"].split(os.pathsep)
+    assert str(venv_gptme) in cmd
+    assert str(other_gptme) not in cmd
     assert "gptme" not in cmd
 
 
