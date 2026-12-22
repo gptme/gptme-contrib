@@ -14,6 +14,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "cleanup-worktrees.sh"
 
 
@@ -152,10 +154,7 @@ def test_delete_keeps_standalone_with_commits_ahead_of_pr_head(tmp_path: Path) -
     res = _run(roots, _fake_gh(tmp_path, pr_head_oid))
     if res.returncode != 0 or not standalone.is_dir():
         raise AssertionError("standalone checkout ahead of PR head was removed")
-    if (
-        "Deleted: standalone-ahead" in res.stdout
-        or "ahead of PR head" not in res.stdout
-    ):
+    if "Deleted: standalone-ahead" in res.stdout or "unpushed commit" not in res.stdout:
         raise AssertionError("standalone checkout ahead of PR head was removed")
 
 
@@ -211,7 +210,7 @@ def test_delete_keeps_standalone_when_rev_list_fails(tmp_path: Path) -> None:
         raise AssertionError("standalone checkout was removed when rev-list fails")
     if (
         "Deleted: standalone-bad-oid" in res.stdout
-        or "cannot verify commits against PR head" not in res.stdout
+        or "cannot verify local commits" not in res.stdout
     ):
         raise AssertionError("standalone checkout was removed when rev-list fails")
 
@@ -229,7 +228,7 @@ def test_delete_keeps_standalone_when_head_oid_missing(tmp_path: Path) -> None:
         )
     if (
         "Deleted: standalone-no-oid" in res.stdout
-        or "missing PR headRefOid" not in res.stdout
+        or "missing or invalid PR headRefOid" not in res.stdout
     ):
         raise AssertionError(
             "standalone checkout was removed when headRefOid is missing"
@@ -259,3 +258,42 @@ def test_delete_removes_squash_merged_standalone_with_pruned_remote(
         raise AssertionError(
             "squash-merged standalone checkout with pruned remote should be removed"
         )
+
+
+@pytest.mark.parametrize("ref_kind", ["branch", "tag"])
+def test_delete_keeps_standalone_with_unpushed_commit_off_head(
+    tmp_path: Path, ref_kind: str
+) -> None:
+    roots = tmp_path / "checkouts"
+    standalone = roots / "standalone-side"
+    _init(standalone)
+    _git(standalone, "checkout", "-b", "pr-side")
+    pr_head_oid = _git(standalone, "rev-parse", "HEAD")
+    _git(standalone, "checkout", "-b", "side")
+    (standalone / "README").write_text("base\nside work\n")
+    _git(standalone, "commit", "-am", "local work off HEAD")
+    if ref_kind == "tag":
+        _git(standalone, "tag", "local-tag")
+    _git(standalone, "checkout", "pr-side")
+    if ref_kind == "tag":
+        _git(standalone, "branch", "-D", "side")
+
+    res = _run(roots, _fake_gh(tmp_path, pr_head_oid))
+    if res.returncode != 0 or not standalone.is_dir():
+        raise AssertionError(f"checkout with an unpushed {ref_kind} was removed")
+    if "1 unpushed commit" not in res.stdout:
+        raise AssertionError(f"checkout with an unpushed {ref_kind} was removed")
+
+
+def test_delete_keeps_standalone_when_head_oid_is_not_a_sha(tmp_path: Path) -> None:
+    roots = tmp_path / "checkouts"
+    standalone = roots / "standalone-ref-oid"
+    _init(standalone)
+    _git(standalone, "checkout", "-b", "pr-ref-oid")
+
+    # "HEAD" resolves as a revision, so it would hide every commit on HEAD.
+    res = _run(roots, _fake_gh(tmp_path, "HEAD"))
+    if res.returncode != 0 or not standalone.is_dir():
+        raise AssertionError("checkout with an invalid headRefOid was removed")
+    if "missing or invalid PR headRefOid" not in res.stdout:
+        raise AssertionError("checkout with an invalid headRefOid was removed")

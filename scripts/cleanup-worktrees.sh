@@ -12,8 +12,9 @@
 # --untracked-files=normal overrides status.showUntrackedFiles=no, which
 # otherwise hides untracked files. Ignored files (e.g. `.env`) are not
 # checked. Uncommitted or untracked files, a status that cannot be read,
-# and (for standalone clones) stashes or commits ahead of the PR head
-# (`headRefOid`) are kept.
+# and (for standalone clones) stashes, or commits on any local branch or tag that
+# are reachable from neither the PR head (`headRefOid`) nor a remote-tracking
+# ref, are kept.
 #
 # Environment variables:
 #   WORKTREE_DIR    Directory containing worktrees (default: /tmp/worktrees)
@@ -120,22 +121,24 @@ for dir in "$WORKTREE_DIR"/*/; do
             echo "  KEEP:   $name (PR #$pr_number $pr_state, uncommitted changes)"
         elif [[ -d "$dir/.git" ]]; then
             # Standalone clone: rm -rf destroys its entire object store, so
-            # also keep if there are stashes or commits ahead of the PR head.
+            # also keep if there are stashes, or commits on any branch or tag
+            # that neither the PR head nor a remote has.
             if ! stashes=$(git -C "$dir" stash list 2>/dev/null); then
                 KEEP+=("$name")
                 echo "  KEEP:   $name (PR #$pr_number $pr_state, cannot read stashes)"
             elif [[ -n "$stashes" ]]; then
                 KEEP+=("$name")
                 echo "  KEEP:   $name (PR #$pr_number $pr_state, stashed changes)"
-            elif [[ -z "$pr_head_oid" || "$pr_head_oid" == "null" ]]; then
+            elif [[ ! "$pr_head_oid" =~ ^[0-9a-f]{40}$ ]]; then
                 KEEP+=("$name")
-                echo "  KEEP:   $name (PR #$pr_number $pr_state, missing PR headRefOid)"
-            elif ! ahead=$(git -C "$dir" rev-list --count "${pr_head_oid}..HEAD" 2>/dev/null); then
+                echo "  KEEP:   $name (PR #$pr_number $pr_state, missing or invalid PR headRefOid)"
+            elif ! unpushed=$(git -C "$dir" rev-list --count --branches --tags \
+                --not "$pr_head_oid" --remotes 2>/dev/null); then
                 KEEP+=("$name")
-                echo "  KEEP:   $name (PR #$pr_number $pr_state, cannot verify commits against PR head)"
-            elif [[ "$ahead" != "0" ]]; then
+                echo "  KEEP:   $name (PR #$pr_number $pr_state, cannot verify local commits)"
+            elif [[ "$unpushed" != "0" ]]; then
                 KEEP+=("$name")
-                echo "  KEEP:   $name (PR #$pr_number $pr_state, $ahead commit(s) ahead of PR head)"
+                echo "  KEEP:   $name (PR #$pr_number $pr_state, $unpushed unpushed commit(s))"
             else
                 SAFE_TO_DELETE+=("$name")
                 echo "✓ DELETE: $name (PR #$pr_number $pr_state, $dir_size)"
