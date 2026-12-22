@@ -106,6 +106,7 @@ def test_parse_json_ignores_prose_with_braces():
         '{"choice": "S1", "meta": {"confidence": 0.9}',  # truncated
         '{choice: "}", "meta": {"confidence": 0.9}}',  # brace inside a string
         '{"choice": "S1, "meta": {"confidence": 0.9}}',  # unbalanced quote
+        '{"choice": "S1", "reason": "use } here", "meta": {"confidence": 0.9}, "note": "cut',  # truncated inside string after brace in string
     ],
 )
 def test_parse_json_never_returns_a_fragment(reply: str):

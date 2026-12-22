@@ -95,7 +95,8 @@ def _raw_closing_brace_end(text: str, start: int) -> int:
     for m in _BRACE.finditer(text, start):
         depth += 1 if m.group() == "{" else -1
         if depth == 0:
-            return m.end()
+            rest = text[m.end() :].lstrip()
+            return m.end() if not rest or rest.startswith("{") else len(text)
     return len(text)
 
 
