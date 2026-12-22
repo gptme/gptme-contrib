@@ -35,6 +35,11 @@ def github_post_urls(output: str) -> list[str]:
     urls = [
         line.strip() for line in output.splitlines() if GITHUB_POST_URL_RE.fullmatch(line.strip())
     ]
+    if len(urls) > 1:
+        # A creating post prints exactly one permalink; several means the
+        # output also carries someone else's (a file, a listing), so none is
+        # attributable.
+        return []
     if not urls:
         try:
             body = json.loads(output)
@@ -50,7 +55,6 @@ def github_post_urls(output: str) -> list[str]:
 _POST_ENDPOINT_RE = re.compile(
     r"repos/[^/\s]+/[^/\s]+/(?:pulls|issues)/\d+/(?:comments(?:/\d+/replies)?|reviews)$"
 )
-_NON_CREATING_METHODS = frozenset({"PATCH", "PUT", "DELETE"})
 
 
 def is_single_creating_post(cmd: str) -> bool:
@@ -61,7 +65,8 @@ def is_single_creating_post(cmd: str) -> bool:
     (``gh pr|issue comment``, or a ``gh api`` POST to a comment/review
     endpoint) and no other ``gh api`` call or ``gh ... view``/``list`` that
     could list existing comments. Edits (``--edit-last``, PATCH/PUT) print an
-    old comment's permalink, so they do not count. Ambiguous compounds record
+    old comment's permalink, and a GET carrying ``-f`` lists them, so only an
+    explicit or default POST counts. Ambiguous compounds record
     nothing: under-crediting is the safe error.
     """
     posts = 0
@@ -71,9 +76,10 @@ def is_single_creating_post(cmd: str) -> bool:
             methods = [v for n, v in _gh_api_parse(api_args).options if n == "--method" and v]
             method = (methods[-1] if methods else "POST").upper()
             endpoint = _gh_api_endpoint(api_args) or ""
+            # Only POST creates; GET with -f is a query (listing), PATCH/PUT edit.
             if (
                 not _gh_api_writes(api_args)
-                or method in _NON_CREATING_METHODS
+                or method != "POST"
                 or not _POST_ENDPOINT_RE.search(endpoint)
             ):
                 return False

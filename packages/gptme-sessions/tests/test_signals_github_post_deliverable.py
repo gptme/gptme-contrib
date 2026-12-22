@@ -134,6 +134,21 @@ LISTING = json.dumps([{"html_url": COMMENT_URL}, {"html_url": REVIEW_URL}])
             "gh api -X PATCH repos/o/r/issues/comments/123 -f body=x",
             json.dumps({"html_url": COMMENT_URL}),
         ),
+        # GET with -f is a query that lists existing comments, not a creation
+        (
+            "gh api --method GET repos/o/r/issues/7/comments -f per_page=100 --jq '.[].html_url'",
+            COMMENT_URL + "\n" + REVIEW_URL + "\n",
+        ),
+        (
+            "gh api -X GET repos/o/r/issues/7/comments -f per_page=1 --jq '.[].html_url'",
+            COMMENT_URL + "\n",
+        ),
+        # a non-gh segment that prints other permalinks beside the post
+        ("gh pr comment 7 -b x && cat notes.md", COMMENT_URL + "\n" + REVIEW_URL + "\n"),
+        (
+            "gh pr comment 7 -b x && grep -h '#issuecomment' journal/*.md",
+            COMMENT_URL + "\n" + COMMENT_URL.replace("123456", "1") + "\n",
+        ),
         # two creating posts in one command: undercount rather than guess
         ("gh pr comment 7 -b a && gh pr comment 8 -b b", COMMENT_URL + "\n" + COMMENT_URL + "\n"),
         # a write wrapper that is not a recognised creating post
