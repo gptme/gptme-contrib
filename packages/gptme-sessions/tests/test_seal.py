@@ -167,7 +167,7 @@ def test_seal_removes_the_bundle_when_the_manifest_cannot_be_written(
     def full_disk(path: Path, text: str) -> None:
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(archive, "_write_once", full_disk)
+    monkeypatch.setattr(archive, "_write_synced", full_disk)
     with pytest.raises(OSError):
         archive.seal([old], out, older_than_days=7)
 
@@ -232,3 +232,68 @@ def test_seal_cli_reports_an_unwritable_out_dir_without_a_traceback(tmp_path: Pa
     assert run.exit_code == 1
     assert "Error:" in run.output
     assert run.exception is None or isinstance(run.exception, SystemExit)
+
+
+def _sealed_sets(out: Path) -> list[set[str]]:
+    manifests = sorted(out.glob(f"*{archive.MANIFEST_SUFFIX}"))
+    return [{m.path for m in archive.read_manifest(p)} for p in manifests]
+
+
+def test_seal_never_splits_an_agy_session_over_two_bundles(tmp_path: Path) -> None:
+    sessions = [_agy_session(tmp_path / name, 10, 10) for name in ("a", "b")]
+    size = sessions[0][0].stat().st_size
+
+    archive.seal(
+        [c for c, _ in sessions], tmp_path / "out", older_than_days=7, max_bundle_bytes=size
+    )
+
+    assert _sealed_sets(tmp_path / "out") == [{str(f.resolve()) for f in s} for s in sessions]
+
+
+def test_seal_leaves_out_both_agy_files_when_one_is_recent_or_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recent, _ = _agy_session(tmp_path / "recent", 0, 10)
+    result = archive.seal([recent], tmp_path / "out", older_than_days=7)
+    assert (result.sealed, result.too_recent) == (0, 2)
+
+    compact, _ = _agy_session(tmp_path / "changing", 10, 10)
+    real = archive._read
+    monkeypatch.setattr(
+        archive, "_read", lambda p: None if p.name == "transcript.jsonl" else real(p)
+    )
+    result = archive.seal([compact], tmp_path / "out", older_than_days=7)
+    assert (result.sealed, result.changed) == (0, 2)
+    assert _sealed_sets(tmp_path / "out") == []
+
+
+def test_seal_reseals_the_pair_when_only_the_companion_changed(tmp_path: Path) -> None:
+    compact, full = _agy_session(tmp_path / "agy", 10, 10)
+    out = tmp_path / "out"
+    archive.seal([compact], out, older_than_days=7)
+    full.write_bytes(full.read_bytes() + b"{}\n")
+    when = time.time() - 9 * DAY
+    os.utime(full, (when, when))
+
+    assert archive.seal([compact], out, older_than_days=7).sealed == 2
+    assert len(_sealed_sets(out)) == 2
+
+
+def test_seal_clears_what_a_killed_run_left(tmp_path: Path) -> None:
+    old = _transcript(tmp_path / "logs", "a", b"x\n", 10)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / ".sessions-20260101T000000000000Z.tar.xz.tmp").write_bytes(b"half")
+    (out / ".sessions-20260101T000000000000Z.manifest.json.tmp").write_bytes(b"{")
+
+    assert archive.seal([old], out, older_than_days=7).sealed == 1
+
+    assert not list(out.glob(".*.tmp"))
+
+
+def test_two_seal_runs_do_not_share_a_directory(tmp_path: Path) -> None:
+    old = _transcript(tmp_path / "logs", "a", b"x\n", 10)
+    out = tmp_path / "out"
+    out.mkdir()
+    with archive._seal_lock(out), pytest.raises(archive.ArchiveError, match="another seal run"):
+        archive.seal([old], out, older_than_days=7)

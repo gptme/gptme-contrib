@@ -11,13 +11,15 @@ caller chooses, so an external backup can copy them as plain files.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import io
 import json
 import os
 import tarfile
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,22 +74,22 @@ def sealed_versions(out_dir: Path) -> set[tuple[str, int, int]]:
     return found
 
 
-def _with_companions(paths: Iterable[Path]) -> dict[Path, Path | None]:
+def _groups(paths: Iterable[Path]) -> list[tuple[Path, ...]]:
     """Resolved transcript paths, each with its agy full-log companion (if any).
 
     The companion is part of the transcript: fields the compact log truncates
-    are restored from it, so a bundle without it loses data.
+    are restored from it. So the two are sealed together, in one bundle, or
+    not at all.
     """
-    found: dict[Path, Path | None] = {}
+    found: dict[Path, tuple[Path, ...]] = {}
     for path in {p.resolve() for p in paths}:
         try:
             companion = native_full_companion(path)
         except OSError:
             companion = None
-        found[path] = companion.resolve() if companion and companion.is_file() else None
-    for companion in [c for c in found.values() if c is not None]:
-        found.setdefault(companion, None)
-    return found
+        found[path] = (path, companion.resolve()) if companion and companion.is_file() else (path,)
+    companions = {group[1] for group in found.values() if len(group) == 2}
+    return [found[path] for path in sorted(found.keys() - companions)]
 
 
 def read_manifest(manifest: Path) -> list[Member]:
@@ -133,49 +135,75 @@ def seal(
     cutoff_ns = int(((time.time() if now is None else now) - older_than_days * 86400) * 1e9)
     out_dir = out_dir.resolve()
     result = SealResult()
-    done = sealed_versions(out_dir)
-    batch: list[Path] = []
-    batch_bytes = 0
-    companions = _with_companions(paths)
-    for path in sorted(companions):
-        try:
-            st = path.stat()
-        except OSError:
-            result.unreadable += 1
-            continue
-        if (str(path), st.st_size, st.st_mtime_ns) in done:
-            result.already_sealed += 1
-            continue
-        newest_ns = st.st_mtime_ns
-        companion = companions[path]
-        if companion is not None:
-            try:
-                newest_ns = max(newest_ns, companion.stat().st_mtime_ns)
-            except OSError:
-                pass
-        if newest_ns >= cutoff_ns:
-            result.too_recent += 1
-            continue
-        if batch and batch_bytes + st.st_size > max_bundle_bytes:
-            _flush(batch, out_dir, result, dry_run)
-            batch, batch_bytes = [], 0
-        batch.append(path)
-        batch_bytes += st.st_size
-    if batch:
-        _flush(batch, out_dir, result, dry_run)
+    if dry_run:
+        _seal(paths, out_dir, result, cutoff_ns, max_bundle_bytes, dry_run=True)
+        return result
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with _seal_lock(out_dir):
+        for leftover in out_dir.glob(".sessions-*.tmp"):
+            leftover.unlink()  # a killed run; never published, so nothing refers to it
+        _seal(paths, out_dir, result, cutoff_ns, max_bundle_bytes, dry_run=False)
     return result
 
 
-def _flush(batch: Sequence[Path], out_dir: Path, result: SealResult, dry_run: bool) -> None:
+@contextmanager
+def _seal_lock(out_dir: Path) -> Iterator[None]:
+    fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ArchiveError(f"another seal run is writing to {out_dir}") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _seal(
+    paths: Iterable[Path],
+    out_dir: Path,
+    result: SealResult,
+    cutoff_ns: int,
+    max_bundle_bytes: int,
+    *,
+    dry_run: bool,
+) -> None:
+    done = sealed_versions(out_dir)
+    batch: list[tuple[Path, ...]] = []
+    batch_bytes = 0
+    for group in _groups(paths):
+        try:
+            stats = [path.stat() for path in group]
+        except OSError:
+            result.unreadable += len(group)
+            continue
+        if all((str(p), st.st_size, st.st_mtime_ns) in done for p, st in zip(group, stats)):
+            result.already_sealed += len(group)
+            continue
+        if max(st.st_mtime_ns for st in stats) >= cutoff_ns:
+            result.too_recent += len(group)
+            continue
+        size = sum(st.st_size for st in stats)
+        if batch and batch_bytes + size > max_bundle_bytes:
+            _flush(batch, out_dir, result, dry_run)
+            batch, batch_bytes = [], 0
+        batch.append(group)
+        batch_bytes += size
+    if batch:
+        _flush(batch, out_dir, result, dry_run)
+
+
+def _flush(
+    batch: Sequence[tuple[Path, ...]], out_dir: Path, result: SealResult, dry_run: bool
+) -> None:
     if dry_run:
-        for path in batch:
+        for path in (p for group in batch for p in group):
             try:
                 result.sealed_bytes += path.stat().st_size
                 result.sealed += 1
             except OSError:
                 result.unreadable += 1
         return
-    out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     name = f"sessions-{stamp}"
     bundle = out_dir / f"{name}{BUNDLE_SUFFIX}"
@@ -184,17 +212,20 @@ def _flush(batch: Sequence[Path], out_dir: Path, result: SealResult, dry_run: bo
         raise ArchiveError(f"refusing to overwrite an existing bundle: {bundle}")
     tmp = out_dir / f".{name}{BUNDLE_SUFFIX}.tmp"
     members: list[Member] = []
+    manifest_tmp = out_dir / f".{manifest.name}.tmp"
     published = False
     try:
         with open(tmp, "xb") as raw, tarfile.open(fileobj=raw, mode="w:xz") as tar:
-            for i, path in enumerate(batch):
-                member = _add(tar, path, f"{i:06d}-{path.name}")
-                if member is None:
-                    result.changed += 1
-                elif isinstance(member, OSError):
-                    result.unreadable += 1
-                else:
-                    members.append(member)
+            for group in batch:
+                read = [_read(path) for path in group]
+                good = [r for r in read if isinstance(r, tuple)]
+                failed = sum(isinstance(r, OSError) for r in read)
+                if len(good) < len(group):
+                    result.unreadable += failed
+                    result.changed += len(group) - failed
+                    continue
+                for path, (st, data) in zip(group, good):
+                    members.append(_add(tar, path, f"{len(members):06d}-{path.name}", st, data))
             tar.close()
             raw.flush()
             os.fsync(raw.fileno())
@@ -213,13 +244,16 @@ def _flush(batch: Sequence[Path], out_dir: Path, result: SealResult, dry_run: bo
             },
             indent=1,
         )
+        _write_synced(manifest_tmp, manifest_text)
+        # Two renames back to back: a kill between them can only waste space.
         os.rename(tmp, bundle)
         published = True
-        _write_once(manifest, manifest_text)
+        os.rename(manifest_tmp, manifest)
         published = False  # the manifest owns the bundle from here on
         _fsync_dir(out_dir)
     except BaseException:
         tmp.unlink(missing_ok=True)
+        manifest_tmp.unlink(missing_ok=True)
         if published:
             # A bundle with no manifest is invisible to ``sealed_versions``, so
             # the next run would pack the same files again; drop it instead.
@@ -230,8 +264,8 @@ def _flush(batch: Sequence[Path], out_dir: Path, result: SealResult, dry_run: bo
     result.sealed_bytes += sum(m.size for m in members)
 
 
-def _add(tar: tarfile.TarFile, path: Path, arcname: str) -> Member | OSError | None:
-    """Add *path* to *tar*; None if it changed while being read."""
+def _read(path: Path) -> tuple[os.stat_result, bytes] | OSError | None:
+    """The file's stat and bytes; None if it changed while being read."""
     try:
         with open(path, "rb") as f:
             before = os.fstat(f.fileno())
@@ -243,6 +277,12 @@ def _add(tar: tarfile.TarFile, path: Path, arcname: str) -> Member | OSError | N
         data
     ) != before.st_size:
         return None
+    return before, data
+
+
+def _add(
+    tar: tarfile.TarFile, path: Path, arcname: str, before: os.stat_result, data: bytes
+) -> Member:
     info = tarfile.TarInfo(arcname)
     info.size = len(data)
     info.mtime = before.st_mtime_ns // 1_000_000_000
@@ -260,18 +300,12 @@ def _add(tar: tarfile.TarFile, path: Path, arcname: str) -> Member | OSError | N
     )
 
 
-def _write_once(path: Path, text: str) -> None:
-    tmp = path.with_name(f".{path.name}.tmp")
-    try:
-        with open(tmp, "x", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, 0o444)
-        os.rename(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+def _write_synced(path: Path, text: str) -> None:
+    with open(path, "x", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(path, 0o444)
 
 
 def _sha256_file(path: Path) -> str:
