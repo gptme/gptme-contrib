@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from . import config
 
 API_URL = "https://api.anthropic.com/v1/messages"
-_STRING_OR_BRACE = re.compile(r'"(?:\\.|[^"\\])*"|[{}]')
+_STRING_OR_BRACE = re.compile(r'"(?:\\.|[^"\\])*"|[{}"]')
+_BRACE = re.compile(r"[{}]")
 
 
 @dataclass
@@ -89,11 +90,24 @@ def complete(
     return Completion(text=text.strip(), seconds=time.monotonic() - t0)
 
 
+def _raw_closing_brace_end(text: str, start: int) -> int:
+    depth = 0
+    for m in _BRACE.finditer(text, start):
+        depth += 1 if m.group() == "{" else -1
+        if depth == 0:
+            return m.end()
+    return len(text)
+
+
 def _closing_brace_end(text: str, start: int) -> int:
     """Index after the brace closing ``text[start]``, or the end of ``text``."""
     depth = 0
     for m in _STRING_OR_BRACE.finditer(text, start):
-        depth += {"{": 1, "}": -1}.get(m.group(), 0)
+        tok = m.group()
+        if tok == '"':
+            # Unbalanced quotes shifted string pairing; recount braces raw.
+            return _raw_closing_brace_end(text, start)
+        depth += {"{": 1, "}": -1}.get(tok, 0)
         if depth == 0:
             return m.end()
     return len(text)

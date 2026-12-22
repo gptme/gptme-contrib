@@ -90,6 +90,9 @@ def test_parse_json_ignores_prose_with_braces():
     assert llm.parse_json(
         'pre {draft} {"choice": "S1", "reason": "use {braces}"} post }'
     ) == {"choice": "S1", "reason": "use {braces}"}
+    assert llm.parse_json(
+        '{"choice": "S1, "confidence": 0.9} {"choice": "S1", "confidence": 0.9}'
+    ) == {"choice": "S1", "confidence": 0.9}
     with pytest.raises(ValueError, match="no JSON object in reply"):
         llm.parse_json("no json here")
     with pytest.raises(ValueError, match="no JSON object in reply"):
@@ -102,6 +105,7 @@ def test_parse_json_ignores_prose_with_braces():
         '{"choice": "S1" "meta": {"confidence": 0.9}}',  # missing comma
         '{"choice": "S1", "meta": {"confidence": 0.9}',  # truncated
         '{choice: "}", "meta": {"confidence": 0.9}}',  # brace inside a string
+        '{"choice": "S1, "meta": {"confidence": 0.9}}',  # unbalanced quote
     ],
 )
 def test_parse_json_never_returns_a_fragment(reply: str):
