@@ -124,6 +124,21 @@ def test_a_listed_bundle_goes_and_its_archived_sessions_stay(
     assert _turns(index) == before
 
 
+def test_removing_a_bundle_first_archives_what_only_it_vouches_for(
+    tmp_path: Path, paths: list[Path], index: Path
+) -> None:
+    """A transcript deleted by hand, with no index run before the bundle goes."""
+    before = _turns(index)
+    (bundle,) = archive.seal(paths, tmp_path / "bundles", older_than_days=7).bundles
+    paths[0].unlink()
+
+    prune_by_receipt(_receipt(tmp_path, bundle), index=index, apply=True)
+
+    assert not bundle.exists()
+    build_index(index, paths=paths[1:], rebuild=True)
+    assert _turns(index) == before
+
+
 def test_hard_links_must_all_be_known(tmp_path: Path, paths: list[Path], index: Path) -> None:
     copies = tmp_path / "copies"
     copies.mkdir()

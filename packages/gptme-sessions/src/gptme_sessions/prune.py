@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import stat
 from collections.abc import Callable, Collection, Iterable, Sequence
 from contextlib import closing
@@ -134,13 +135,17 @@ Known = dict[str, archived_rows.Fingerprint]
 
 def _indexed(index: Path) -> Known:
     with closing(session_index.open_reader(index)) as conn:
-        return {
-            path: (size, token, file_id)
-            for path, size, token, file_id in conn.execute(
-                "SELECT f.path, f.size, f.mtime_ns, f.file_id"
-                " FROM files f JOIN sessions s ON s.path = f.path WHERE f.error IS NULL"
-            )
-        }
+        return _fingerprints(conn)
+
+
+def _fingerprints(conn: sqlite3.Connection) -> Known:
+    return {
+        path: (size, token, file_id)
+        for path, size, token, file_id in conn.execute(
+            "SELECT f.path, f.size, f.mtime_ns, f.file_id"
+            " FROM files f JOIN sessions s ON s.path = f.path WHERE f.error IS NULL"
+        )
+    }
 
 
 def _sealed_units(
@@ -407,6 +412,7 @@ def _prune(
             # The marks must be on disk before the first unlink. Under NORMAL a
             # commit is not, and a reader can block the checkpoint that syncs it.
             conn.execute("PRAGMA synchronous=FULL")
+            _mark_gone(conn, [Path(u.path) for u in todo.units if not u.is_session])
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             conn.executemany(
                 "UPDATE sessions SET archived_at = ? WHERE path = ? AND archived_at IS NULL",
@@ -421,6 +427,20 @@ def _prune(
             conn.commit()
     _count(result, [u for u in todo.units if not os.path.lexists(u.path)])
     return result
+
+
+def _mark_gone(conn: sqlite3.Connection, bundles: Sequence[Path]) -> None:
+    """Archive sessions that already lost their transcript, while the bundle that
+    vouches for them is still there. Afterwards nothing on this host could.
+    """
+    sealed: dict[str, list[SealedMember]] = {}
+    for bundle in bundles:
+        for member in archive.read_manifest(_bundle_of(bundle)[1]):
+            sealed.setdefault(member.path, []).append(SealedMember(bundle, member))
+    if sealed:
+        known = _fingerprints(conn)
+        gone = [p for p in sealed if p in known and not os.path.lexists(p)]
+        archived_rows.archive_gone(conn, gone, known, sealed)
 
 
 def _count(result: PruneResult, units: Sequence[_Unit]) -> None:
