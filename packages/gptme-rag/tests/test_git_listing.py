@@ -146,6 +146,8 @@ def test_get_valid_files_skips_non_utf8_names(tmp_path, git):
         (repo / "link.txt").symlink_to(os.fsdecode(bad))
     except OSError as e:  # e.g. APFS rejects non-UTF-8 names (EILSEQ)
         pytest.skip(f"filesystem rejects non-UTF-8 names: {e}")
+    if "\udce9" not in os.fsdecode(bad):
+        pytest.skip("non-UTF-8 locale: fsdecode yields an encodable name")
     if git:
         subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
         subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)

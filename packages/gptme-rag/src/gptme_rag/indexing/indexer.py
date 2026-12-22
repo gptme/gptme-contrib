@@ -2315,10 +2315,13 @@ class Indexer:
         valid_files: set[Path] = set()
         path = path.resolve()  # Resolve path first
 
+        # An explicitly requested file or directory fails loudly rather than
+        # silently indexing nothing; entries *inside* a directory are skipped.
+        if not _utf8_representable_paths([path]):
+            raise ValueError(f"Cannot index a path with a non-UTF-8 name: {str(path)!r}")
+
         # If it's a file, just validate it
         if path.is_file():
-            if not _utf8_representable_paths([path]):
-                raise ValueError(f"Cannot index file with a non-UTF-8 name: {str(path)!r}")
             valid_files.add(path)
             return valid_files
 

@@ -1850,5 +1850,33 @@ def test_index_file_rejects_non_utf8_filename(indexer, tmp_path):
     except OSError as e:  # e.g. APFS rejects non-UTF-8 names (EILSEQ)
         pytest.skip(f"filesystem rejects non-UTF-8 names: {e}")
 
+    if _utf8_encodable(os.fsdecode(bad)):
+        pytest.skip("non-UTF-8 locale: fsdecode yields an encodable name")
     with pytest.raises(ValueError, match="non-UTF-8 name"):
         indexer.index_file(Path(os.fsdecode(bad)))
+
+
+def test_index_directory_rejects_non_utf8_root(indexer, tmp_path):
+    """An explicitly requested directory with an undecodable name fails loudly."""
+    import os
+
+    root = os.path.join(os.fsencode(tmp_path), b"caf\xe9")
+    try:
+        os.mkdir(root)
+        with open(os.path.join(root, b"a.txt"), "wb") as f:
+            f.write(b"content")
+    except OSError as e:  # e.g. APFS rejects non-UTF-8 names (EILSEQ)
+        pytest.skip(f"filesystem rejects non-UTF-8 names: {e}")
+    if _utf8_encodable(os.fsdecode(root)):
+        pytest.skip("non-UTF-8 locale: fsdecode yields an encodable name")
+
+    with pytest.raises(ValueError, match="non-UTF-8 name"):
+        indexer.index_directory(Path(os.fsdecode(root)))
+
+
+def _utf8_encodable(s: str) -> bool:
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
