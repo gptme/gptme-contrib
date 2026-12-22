@@ -193,6 +193,12 @@ def test_cli_flag_secret_is_masked_and_blocks(text: str, expected: str) -> None:
         'train.py --bos-token "<s>"',
         'train.py --unk_token "<unk>"',
         'train.py --sep-token "<sep>"',
+        # A command name earlier in prose must not anchor to a later,
+        # unrelated command's flag (-u is a UID, -p a port).
+        "Install curl, then run `docker run -u 1000:1000 app`",
+        "After docker login ghcr.io, start it with docker run -p 8080:80 img",
+        "curl is installed; docker run -u 1000:1000 app",
+        "curl it and then docker run -u 1000:1000 app",
     ],
 )
 def test_non_secret_flags_are_untouched(text: str) -> None:
@@ -217,6 +223,11 @@ def test_non_secret_flags_are_untouched(text: str) -> None:
         "the --password argument is required",
         "  --password PASSWORD   Database password",
         'gh auth login --token "$(cat ~/.config/gh/token)"',
+        # Positional parameters and operator expansions with no literal word
+        # (wrapper scripts, CI snippets).
+        'mysql --password "$1"',
+        'run.sh --token "$@"',
+        'gh auth login --token "${GH_TOKEN:-}"',
     ],
 )
 def test_variable_or_prose_value_is_masked_without_blocking(text: str) -> None:
@@ -224,6 +235,34 @@ def test_variable_or_prose_value_is_masked_without_blocking(text: str) -> None:
     assert "[REDACTED:cli_flag_secret]" in result.redacted
     assert not result.blocked
     assert {f.severity for f in result.findings} == {Severity.HIGH}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # A literal behind a trivial command or default is still a literal: the
+        # gate holds substitutions to the same bar as a direct value (8+ chars).
+        'sshpass -p "$(echo Pa55w0rd99)" ssh h',
+        "app --password $(printf %s Hunter2024x)",
+        'gh auth login --token "${GH_TOKEN:-Hunter2024x}"',
+        'docker login -p "$(echo Pa55w0rd99)"',
+    ],
+)
+def test_literal_behind_substitution_still_blocks(text: str) -> None:
+    result = redact(text)
+    assert result.blocked
+    for secret in ("Pa55w0rd99", "Hunter2024x"):
+        assert secret not in result.redacted
+
+
+def test_curl_after_prose_mention_still_finds_its_own_flag() -> None:
+    # The URL path ``/run`` and a comma inside quotes are not command breaks.
+    result = redact("curl -s https://x.example.com/run -u admin:SuperSecretPw1 y")
+    assert result.blocked
+    assert "SuperSecretPw1" not in result.redacted
+    result = redact("curl -H 'Accept: a, b' -u admin:SuperSecretPw1 y")
+    assert result.blocked
+    assert "SuperSecretPw1" not in result.redacted
 
 
 def test_equals_form_keeps_assignment_category() -> None:

@@ -359,6 +359,15 @@ _CLI_WORD = (
 )
 
 
+# Unquoted words that start another command in prose or a shell line, so a
+# mention of ``curl`` or ``docker login`` does not anchor to a later
+# ``docker run -u 1000:1000``. A comma or backtick ends the gap as well. The
+# lookbehind keeps a URL path (``https://x/run``) from counting.
+_GAP_STOP = (
+    r"(?<![\w/.:=-])(?:docker|podman|nerdctl|run|exec|then|and|start)(?![\w/.:=-])"
+)
+
+
 def _same_command(name: str) -> str:
     """The rest of a command after ``name``, up to a space before a flag.
 
@@ -372,7 +381,8 @@ def _same_command(name: str) -> str:
     return (
         rf"(?:(?!{name})(?:'(?:(?!{name})[^'\r\n])*'"
         rf"|\"(?:(?!{name})(?:\\[^\r\n]|[^\"\\\r\n]))*\""
-        r"|['\"](?![^'\"\r\n]*['\"])|[^\r\n|;&'\"]))*?[ \t]"
+        r"|['\"](?![^'\"\r\n]*['\"])"
+        rf"|(?!{_GAP_STOP})[^\r\n|;&'\"`,]))*?[ \t]"
     )
 
 
@@ -462,16 +472,18 @@ _CLI_FLAG_PATTERNS = [
 # the usual, safe way to pass a secret; it is masked but does not block. A
 # substitution holding a credential-shaped literal (``$(echo Zq8x...)``) does.
 _SHELL_VAR_REF_RE = re.compile(
-    r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})\Z"
+    r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?]"
+    r"|\{(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*])(?::?[-=?+](?P<word>[^{}]*))?\})\Z"
 )
 _COMMAND_SUBST_RE = re.compile(r"\$\((?P<a>[^()`]*)\)|`(?P<b>[^`]*)`")
 # A substitution body holds a literal when it contains a credential-shaped
-# token: a 12+ char mixed letter+digit run, or a 13+ all-letter run. The
+# token: an 8+ char mixed letter+digit run (a direct value blocks at the same
+# length), or a 13+ all-letter run. The
 # all-letter arm matches the direct-value prose cap (``[a-z]{1,12}``), so
 # ``$(echo correcthorsebatterystaple)`` blocks the same way the bare
 # passphrase does. Command names and ``$(gh auth token)`` stay below both.
 _LITERAL_IN_SUBST_RE = re.compile(
-    r"(?:(?=[^\s'\"]*[A-Za-z])(?=[^\s'\"]*\d)[^\s'\"/]{12,}|[A-Za-z]{13,})"
+    r"(?:(?=[^\s'\"]*[A-Za-z])(?=[^\s'\"]*\d)[^\s'\"/]{8,}|[A-Za-z]{13,})"
 )
 # Prose and ``--help`` metavars after a long flag: ``--password PASSWORD``,
 # ``the --password argument``. Metavars carry no digits and prose words are
@@ -1260,8 +1272,12 @@ def _cli_flag_severity(match: re.Match[str], severity: Severity) -> Severity:
     """
     value = match.group("value")
     subst = _COMMAND_SUBST_RE.fullmatch(value)
-    if _SHELL_VAR_REF_RE.match(value) or (
-        subst and not _LITERAL_IN_SUBST_RE.search(subst["a"] or subst["b"] or "")
+    var_ref = _SHELL_VAR_REF_RE.match(value)
+    if (
+        var_ref
+        and not _LITERAL_IN_SUBST_RE.search(var_ref["word"] or "")
+        or subst
+        and not _LITERAL_IN_SUBST_RE.search(subst["a"] or subst["b"] or "")
     ):
         return min(severity, Severity.HIGH)
     if (
