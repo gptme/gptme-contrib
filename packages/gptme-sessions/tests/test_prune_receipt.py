@@ -1,0 +1,196 @@
+"""``prune --receipt``: remove only what an outside receipt vouches for (gptme/gptme-contrib#3690)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from gptme_sessions import archive, session_index
+from gptme_sessions.cli import cli
+from gptme_sessions.prune import prune_by_receipt, read_receipt
+from gptme_sessions.session_index import build_index
+
+DAY = 86400
+
+
+def _transcript(root: Path, name: str, text: str) -> Path:
+    path = root / name / "conversation.jsonl"
+    path.parent.mkdir(parents=True)
+    row = {"role": "user", "content": text, "timestamp": "2026-03-01T10:00:00+00:00"}
+    path.write_text(json.dumps(row) + "\n")
+    old = time.time() - 30 * DAY
+    os.utime(path, (old, old))
+    return path.resolve()
+
+
+def _receipt(tmp: Path, *files: Path) -> Path:
+    out = tmp / "receipt.json"
+    entries = [
+        {
+            "path": str(f),
+            "size": f.stat().st_size,
+            "sha256": hashlib.sha256(f.read_bytes()).hexdigest(),
+        }
+        for f in files
+    ]
+    out.write_text(json.dumps({"version": 1, "files": entries}))
+    return out
+
+
+def _turns(index: Path) -> list[tuple]:
+    with closing(session_index.open_reader(index)) as conn:
+        return conn.execute("SELECT citation, text FROM turns ORDER BY citation").fetchall()
+
+
+@pytest.fixture
+def paths(tmp_path: Path) -> list[Path]:
+    return [_transcript(tmp_path / "logs", n, f"find the {n}") for n in ("zebra", "gnu")]
+
+
+@pytest.fixture
+def index(tmp_path: Path, paths: list[Path]) -> Path:
+    build_index(tmp_path / "index.db", paths=paths)
+    return tmp_path / "index.db"
+
+
+def test_only_listed_files_go_and_rows_survive_a_rebuild(
+    tmp_path: Path, paths: list[Path], index: Path
+) -> None:
+    before = _turns(index)
+    receipt = _receipt(tmp_path, paths[0])
+    blocks = paths[0].stat().st_blocks * 512
+
+    dry = prune_by_receipt(receipt, index=index)
+    assert (dry.sessions, dry.files, dry.freed_bytes) == (1, 1, blocks)
+    assert all(p.exists() for p in paths)
+
+    result = prune_by_receipt(receipt, index=index, apply=True)
+
+    assert (result.sessions, result.files, result.freed_bytes) == (1, 1, blocks)
+    assert [p.exists() for p in paths] == [False, True]
+    build_index(index, paths=paths[1:])
+    build_index(index, paths=paths[1:], rebuild=True)
+    assert _turns(index) == before
+
+
+def test_mismatch_and_foreign_files_stay(tmp_path: Path, paths: list[Path], index: Path) -> None:
+    foreign = tmp_path / "notes.txt"
+    foreign.write_text("mine")
+    receipt = _receipt(tmp_path, *paths, foreign)
+    data = json.loads(receipt.read_text())
+    data["files"][0]["sha256"] = "0" * 64
+    data["files"][1]["size"] += 1
+    receipt.write_text(json.dumps(data))
+
+    result = prune_by_receipt(receipt, index=index, apply=True)
+
+    assert (result.files, len(result.kept)) == (0, 3)
+    assert foreign.exists() and all(p.exists() for p in paths)
+
+
+def test_a_transcript_newer_than_the_index_stays(
+    tmp_path: Path, paths: list[Path], index: Path
+) -> None:
+    with paths[0].open("a") as f:
+        f.write('{"role":"user","content":"later"}\n')
+    receipt = _receipt(tmp_path, paths[0])
+
+    result = prune_by_receipt(receipt, index=index, apply=True)
+
+    assert "run 'gptme-sessions index' first" in result.kept[str(paths[0])]
+    assert paths[0].exists()
+
+
+def test_a_listed_bundle_goes_and_its_archived_sessions_stay(
+    tmp_path: Path, paths: list[Path], index: Path
+) -> None:
+    before = _turns(index)
+    out = tmp_path / "bundles"
+    (bundle,) = archive.seal(paths, out, older_than_days=7).bundles
+    receipt = _receipt(tmp_path, bundle, *paths)
+
+    result = prune_by_receipt(receipt, index=index, apply=True)
+
+    assert (result.sessions, result.bundles, result.files, result.kept) == (2, 1, 3, {})
+    assert [p.suffix for p in out.iterdir()] == [".json"]
+    build_index(index, paths=[], rebuild=True, archives=[out])
+    assert _turns(index) == before
+
+
+def test_hard_links_must_all_be_known(tmp_path: Path, paths: list[Path], index: Path) -> None:
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    os.link(paths[0], copies / "x")
+    receipt = _receipt(tmp_path, paths[0])
+
+    kept = prune_by_receipt(receipt, index=index, apply=True).kept
+    assert "--link-dir" in kept[str(paths[0])]
+    result = prune_by_receipt(receipt, index=index, link_dirs=[copies], apply=True)
+    assert result.files == 2
+    assert not list(copies.iterdir())
+
+
+def test_agy_companion_must_be_listed_too(tmp_path: Path) -> None:
+    logs = tmp_path / "abc" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    row = {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-03-01T10:00:00Z",
+        "content": "find the zebra",
+    }
+    files = [logs / "transcript.jsonl", logs / "transcript_full.jsonl"]
+    for f in files:
+        f.write_text(json.dumps(row) + "\n")
+    index = tmp_path / "index.db"
+    build_index(index, paths=files[:1])
+
+    result = prune_by_receipt(_receipt(tmp_path, files[0]), index=index, apply=True)
+    assert "companion" in result.kept[str(files[0])]
+    result = prune_by_receipt(_receipt(tmp_path, *files), index=index, apply=True)
+    assert (result.sessions, result.files, result.kept) == (1, 2, {})
+
+
+def test_a_bundle_manifest_is_not_a_receipt(tmp_path: Path, paths: list[Path]) -> None:
+    """gptme-sessions wrote it, so it proves no copy outside this host."""
+    archive.seal(paths, tmp_path / "out", older_than_days=7)
+    (manifest,) = (tmp_path / "out").glob(f"*{archive.MANIFEST_SUFFIX}")
+    with pytest.raises(archive.ArchiveError, match="unusable receipt"):
+        read_receipt(manifest)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"path": "relative.jsonl", "size": 1, "sha256": "0" * 64},
+        {"path": "/x", "size": "1", "sha256": "0" * 64},
+        {"path": "/x", "size": 1, "sha256": "abc"},
+        {"path": "/x", "size": 1},
+        "/x",
+    ],
+)
+def test_malformed_entries_reject_the_whole_receipt(tmp_path: Path, entry: object) -> None:
+    receipt = tmp_path / "r.json"
+    receipt.write_text(json.dumps({"version": 1, "files": [entry]}))
+    with pytest.raises(archive.ArchiveError, match="unusable receipt"):
+        read_receipt(receipt)
+
+
+def test_cli_needs_exactly_one_proof(tmp_path: Path, paths: list[Path], index: Path) -> None:
+    env = {"GPTME_SESSIONS_INDEX": str(index)}
+    none = CliRunner().invoke(cli, ["prune", "--apply"], env=env)
+    assert none.exit_code == 2
+    receipt = _receipt(tmp_path, paths[0])
+    dry = CliRunner().invoke(cli, ["prune", "--receipt", str(receipt)], env=env)
+    assert dry.exit_code == 0, dry.output
+    assert "would remove 1 files of 1 sessions" in dry.output
+    assert paths[0].exists()

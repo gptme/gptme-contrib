@@ -94,9 +94,13 @@ def seal_command(
     "--local-bundle",
     "bundles",
     multiple=True,
-    required=True,
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     help="Sealed bundle on this host that replaces its raw transcripts; repeatable",
+)
+@click.option(
+    "--receipt",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="JSON list of transcripts and bundles that are safe elsewhere, written by your backup",
 )
 @click.option(
     "--link-dir",
@@ -109,16 +113,26 @@ def seal_command(
 @click.option("--apply", is_flag=True, help="Remove the files; the default only counts")
 @click.option("--json", "as_json", is_flag=True, help="Output statistics as JSON")
 def prune_command(
-    bundles: tuple[Path, ...], link_dirs: tuple[Path, ...], apply: bool, as_json: bool
+    bundles: tuple[Path, ...],
+    receipt: Path | None,
+    link_dirs: tuple[Path, ...],
+    apply: bool,
+    as_json: bool,
 ) -> None:
-    """Remove raw transcripts that a verified local bundle replaces.
+    """Remove raw transcripts that exist elsewhere.
 
-    Every member of every bundle is re-read against its sha256 first; one
-    mismatch removes nothing. Sessions stay in the index, so search, read and
+    With --local-bundle, every member of every bundle is re-read against its
+    sha256 first; one mismatch removes nothing. With --receipt, only listed
+    files whose size and sha256 match are removed. Sessions stay in the index, so search, read and
     sql keep working. Dry run unless --apply is given.
     """
+    if bool(bundles) == (receipt is not None):
+        raise click.UsageError("give either --local-bundle or --receipt")
     try:
-        result = prune.prune_local_bundles(bundles, link_dirs=link_dirs, apply=apply)
+        if receipt is not None:
+            result = prune.prune_by_receipt(receipt, link_dirs=link_dirs, apply=apply)
+        else:
+            result = prune.prune_local_bundles(bundles, link_dirs=link_dirs, apply=apply)
     except (archive.ArchiveError, session_index.SessionIndexError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     if as_json:
@@ -126,7 +140,8 @@ def prune_command(
         return
     verb, freed = ("removed", "freed") if apply else ("would remove", "would free")
     click.echo(
-        f"{verb} {result.files} files of {result.sessions} sessions, {freed} "
+        f"{verb} {result.files} files of {result.sessions} sessions"
+        f"{f' and {result.bundles} bundles' if receipt else ''}, {freed} "
         f"{result.freed_bytes / 2**20:.1f} MiB on disk; {result.already_gone} already gone, "
         f"{len(result.kept)} kept"
     )

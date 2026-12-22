@@ -1,32 +1,38 @@
-"""Free raw transcripts whose exact bytes sit in a verified bundle on this host.
+"""Free raw transcripts that exist elsewhere, without losing them from the index.
 
-Nothing is removed unless every member of every given bundle re-reads to its
-manifest sha256, the raw file still is that member, the index will keep the
-session, and all names of the file's inode are known (removing only some hard
-links frees nothing).
+Two proofs that a copy exists are accepted: a sealed bundle on this host whose
+members all re-read to their manifest sha256, or a receipt file written by
+something outside gptme-sessions. Either way a file goes only if its content
+still hashes to the listed sha256, the index will keep the session, and all
+names of its inode are known (removing only some hard links frees nothing).
+
+This module never writes a receipt.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import archive, archived_rows, session_index
+from .agy import full_companion_path
 from .archive import ArchiveError, Member, SealedMember
 
 Inode = tuple[int, int]
+RECEIPT_VERSION = 1
 
 
 @dataclass
 class PruneResult:
     applied: bool = False
-    bundles: int = 0
+    bundles: int = 0  # bundles verified (--local-bundle) or removed (--receipt)
     sessions: int = 0
     files: int = 0  # names removed, hard links included
     freed_bytes: int = 0  # allocated blocks, each inode once
@@ -36,10 +42,13 @@ class PruneResult:
 
 @dataclass(frozen=True)
 class _Unit:
-    """One indexed session: its transcript, plus the companion for a native agy log."""
+    """Files that go together: an indexed transcript, with the companion of a
+    native agy log, or a single bundle.
+    """
 
     path: str
-    members: tuple[Member, ...]
+    files: dict[str, os.stat_result]
+    is_session: bool = True
 
 
 def _bundle_of(path: Path) -> tuple[Path, Path]:
@@ -120,41 +129,42 @@ class _Plan:
     stats: dict[Inode, os.stat_result]
 
 
-def _plan(
-    index: Path,
-    sealed: dict[str, list[SealedMember]],
-    link_dirs: Sequence[Path],
-    result: PruneResult,
-) -> _Plan:
+Known = dict[str, archived_rows.Fingerprint]
+
+
+def _indexed(index: Path) -> Known:
     with closing(session_index.open_reader(index)) as conn:
-        known = {
+        return {
             path: (size, token, file_id)
             for path, size, token, file_id in conn.execute(
                 "SELECT f.path, f.size, f.mtime_ns, f.file_id"
                 " FROM files f JOIN sessions s ON s.path = f.path WHERE f.error IS NULL"
             )
         }
+
+
+def _sealed_units(
+    known: Known, sealed: dict[str, list[SealedMember]], result: PruneResult
+) -> list[_Unit]:
+    """Sessions whose raw files still are the members the index read."""
     units: list[_Unit] = []
     covered: set[str] = set()
-    names: dict[Inode, set[str]] = {}
-    stats: dict[Inode, os.stat_result] = {}
     for path in sorted(sealed):
         if path not in known or not os.path.lexists(path):
             continue
         match = archived_rows.sealed_as(path, known[path], sealed)
         if match is None:
             continue
-        members = tuple(m.member for m in match)
-        covered.update(m.path for m in members)
-        checked = [(m, _is_member(m.path, m)) for m in members]
-        if any(st is None or _sha256(m.path) != m.sha256 for m, st in checked):
+        files: dict[str, os.stat_result] = {}
+        for m in (entry.member for entry in match):
+            covered.add(m.path)
+            st = _is_member(m.path, m)
+            if st is not None and _sha256(m.path) == m.sha256:
+                files[m.path] = st
+        if len(files) == len(match):
+            units.append(_Unit(path, files))
+        else:
             result.kept[path] = "changed since it was sealed"
-            continue
-        units.append(_Unit(path, members))
-        for m, st in checked:
-            assert st is not None
-            names.setdefault((st.st_dev, st.st_ino), set()).add(m.path)
-            stats[(st.st_dev, st.st_ino)] = st
     for path in sealed:
         if path in covered:
             continue
@@ -167,7 +177,118 @@ def _plan(
                 if path in known
                 else "not indexed; run 'gptme-sessions index' first"
             )
+    return units
 
+
+def read_receipt(receipt: Path) -> dict[str, tuple[int, str]]:
+    """``{path: (size, sha256)}`` from ``{"version": 1, "files": [...]}``.
+
+    Strict on purpose: a file this tool wrote itself, such as a bundle
+    manifest, must not pass for proof of a copy elsewhere.
+    """
+    try:
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        if data["version"] != RECEIPT_VERSION:
+            raise ArchiveError(f"{receipt}: unsupported receipt version {data['version']!r}")
+        found: dict[str, tuple[int, str]] = {}
+        for entry in data["files"]:
+            path, size, sha256 = entry["path"], entry["size"], entry["sha256"].lower()
+            if type(size) is not int or len(bytes.fromhex(sha256)) != 32:
+                raise ValueError(f"bad size or sha256 for {path!r}")
+            if not os.path.isabs(path):
+                raise ValueError(f"not an absolute path: {path!r}")
+            path = os.path.realpath(path)
+            if found.setdefault(path, (size, sha256)) != (size, sha256):
+                raise ValueError(f"listed twice with different content: {path!r}")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ArchiveError(f"{receipt}: unusable receipt: {exc!r}") from exc
+    return found
+
+
+def _receipt_units(
+    known: Known, receipt: dict[str, tuple[int, str]], result: PruneResult
+) -> list[_Unit]:
+    """Listed transcripts the index is up to date with, and listed bundles."""
+    units: list[_Unit] = []
+    companions: set[str] = set()
+    for path in receipt:
+        if not os.path.lexists(path):
+            result.already_gone += 1
+    present = [path for path in sorted(receipt) if os.path.lexists(path)]
+    for path in present:
+        if path not in known:
+            continue
+        parts = [path]
+        if "|" in (known[path][2] or ""):
+            companion = str(full_companion_path(Path(path)))
+            parts.append(companion)
+            companions.add(companion)
+        if not _index_is_current(path, known[path]):
+            result.kept[path] = "changed since it was indexed; run 'gptme-sessions index' first"
+        elif any(p not in receipt for p in parts):
+            result.kept[path] = "its full-log companion is not in the receipt"
+        else:
+            files = {p: st for p in parts if (st := _matches(p, *receipt[p])) is not None}
+            if len(files) == len(parts):
+                units.append(_Unit(path, files))
+            else:
+                result.kept[path] = "size or sha256 differs from the receipt"
+    for path in present:
+        if path in known or path in companions:
+            continue
+        if not _is_bundle(path):
+            result.kept[path] = "neither an indexed transcript nor a sealed bundle"
+        elif (st := _matches(path, *receipt[path])) is not None:
+            units.append(_Unit(path, {path: st}, is_session=False))
+        else:
+            result.kept[path] = "size or sha256 differs from the receipt"
+    return units
+
+
+def _is_bundle(path: str) -> bool:
+    if not path.endswith(archive.BUNDLE_SUFFIX):
+        return False
+    bundle, manifest = _bundle_of(Path(path))
+    return manifest.is_file()
+
+
+def _index_is_current(path: str, stored: archived_rows.Fingerprint) -> bool:
+    source = Path(path)
+    try:
+        now = (
+            *session_index.source_fingerprint(source),
+            session_index._source_identity(source),
+        )
+    except OSError:
+        return False
+    return now == stored or session_index._only_device_changed(source, stored)
+
+
+def _matches(path: str, size: int, sha256: str) -> os.stat_result | None:
+    """The file's stat if its content is the listed one."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size != size or _sha256(path) != sha256:
+        return None
+    return st
+
+
+def _plan(
+    units: list[_Unit],
+    known: Known,
+    listed: Collection[str],
+    link_dirs: Sequence[Path],
+    result: PruneResult,
+) -> _Plan:
+    """Keep only units whose inodes can go entirely, and collect all their names."""
+    names: dict[Inode, set[str]] = {}
+    stats: dict[Inode, os.stat_result] = {}
+    for unit in units:
+        for path, st in unit.files.items():
+            names.setdefault((st.st_dev, st.st_ino), set()).add(path)
+            stats[(st.st_dev, st.st_ino)] = st
     linked = {inode for inode, st in stats.items() if st.st_nlink > len(names[inode])}
     for inode, more in _links(linked, link_dirs).items():
         names[inode] |= more
@@ -175,26 +296,26 @@ def _plan(
     # A name may only go if its own session is going too, or if no session is
     # indexed under it. Dropping one unit can strand an inode it shares.
     while True:
-        going = {m.path for u in units for m in u.members}
+        going = {p for u in units for p in u.files}
         stay = {
-            inode: "it has hard links outside the bundle; pass their directory with --link-dir"
+            inode: "it has other hard links; pass their directory with --link-dir"
             for inode, st in stats.items()
             if len(names[inode]) != st.st_nlink
         }
         for inode, paths in names.items():
-            if any(p not in going and (p in known or p in sealed) for p in paths):
+            if any(p not in going and (p in known or p in listed) for p in paths):
                 stay.setdefault(inode, "a hard link belongs to a session that stays")
         blocked = {
             u.path: stay[inode]
             for u in units
             for inode, paths in names.items()
-            if inode in stay and any(m.path in paths for m in u.members)
+            if inode in stay and any(p in paths for p in u.files)
         }
         if not blocked:
             break
         result.kept.update(blocked)
         units = [u for u in units if u.path not in blocked]
-    going = {m.path for u in units for m in u.members}
+    going = {p for u in units for p in u.files}
     live = {inode for inode, paths in names.items() if paths & going}
     return _Plan(units, {i: names[i] for i in live}, {i: stats[i] for i in live})
 
@@ -221,22 +342,67 @@ def prune_local_bundles(
     verification. Sessions are marked archived in the index before their files
     go, so a run that stops half way loses no rows.
     """
-    index = (index or session_index.default_index_path()).resolve()
     result = PruneResult(applied=apply, bundles=len({_bundle_of(b) for b in bundles}))
+    index = _index_file(index)
+    sealed = _verified_members(bundles)
+    return _prune(
+        index, result, sealed, lambda known: _sealed_units(known, sealed, result), link_dirs, apply
+    )
+
+
+def prune_by_receipt(
+    receipt: Path,
+    *,
+    index: Path | None = None,
+    link_dirs: Sequence[Path] = (),
+    apply: bool = False,
+) -> PruneResult:
+    """Remove transcripts and bundles listed in *receipt*; without *apply*, only count.
+
+    An entry counts only if its size and sha256 match the file now. A pruned
+    session keeps its rows in the index. With no bundle left they can no longer
+    be re-read, so an index version change carries them across as they are. A
+    removed bundle leaves its manifest behind as the record of what it held.
+    """
+    index = _index_file(index)
+    listed = read_receipt(receipt)
+    result = PruneResult(applied=apply)
+    return _prune(
+        index, result, listed, lambda known: _receipt_units(known, listed, result), link_dirs, apply
+    )
+
+
+def _index_file(index: Path | None) -> Path:
+    index = (index or session_index.default_index_path()).resolve()
     if not index.is_file():
         raise session_index.IndexMissing(
             f"no session index at {index}; run 'gptme-sessions index' first"
         )
-    sealed = _verified_members(bundles)
+    return index
+
+
+def _prune(
+    index: Path,
+    result: PruneResult,
+    listed: Collection[str],
+    find_units: Callable[[Known], list[_Unit]],
+    link_dirs: Sequence[Path],
+    apply: bool,
+) -> PruneResult:
+    def plan() -> _Plan:
+        known = _indexed(index)
+        return _plan(find_units(known), known, listed, link_dirs, result)
+
     if not apply:
-        plan = _plan(index, sealed, link_dirs, result)
-        result.sessions = len(plan.units)
-        result.files = sum(map(len, plan.names.values()))
-        result.freed_bytes = sum(st.st_blocks * 512 for st in plan.stats.values())
+        todo = plan()
+        _count(result, todo.units)
+        result.files = sum(map(len, todo.names.values()))
+        result.freed_bytes = sum(st.st_blocks * 512 for st in todo.stats.values())
         return result
     # The lock keeps an index run from seeing files gone before they are marked.
     with session_index._writer_lock(index):
-        plan = _plan(index, sealed, link_dirs, result)
+        todo = plan()
+        sessions = [u.path for u in todo.units if u.is_session]
         with closing(session_index._open_writer(index, False)) as conn:
             # The marks must be on disk before the first unlink. Under NORMAL a
             # commit is not, and a reader can block the checkpoint that syncs it.
@@ -244,17 +410,22 @@ def prune_local_bundles(
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             conn.executemany(
                 "UPDATE sessions SET archived_at = ? WHERE path = ? AND archived_at IS NULL",
-                [(now, u.path) for u in plan.units],
+                [(now, p) for p in sessions],
             )
             conn.commit()
-            _remove(plan, result)
-            left = [u.path for u in plan.units if os.path.lexists(u.path)]
+            _remove(todo, result)
             conn.executemany(
-                "UPDATE sessions SET archived_at = NULL WHERE path = ?", [(p,) for p in left]
+                "UPDATE sessions SET archived_at = NULL WHERE path = ?",
+                [(p,) for p in sessions if os.path.lexists(p)],
             )
             conn.commit()
-        result.sessions = len(plan.units) - len(left)
+    _count(result, [u for u in todo.units if not os.path.lexists(u.path)])
     return result
+
+
+def _count(result: PruneResult, units: Sequence[_Unit]) -> None:
+    result.sessions = sum(u.is_session for u in units)
+    result.bundles += len(units) - result.sessions
 
 
 def _remove(plan: _Plan, result: PruneResult) -> None:

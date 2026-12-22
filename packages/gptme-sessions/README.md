@@ -408,6 +408,26 @@ All hard links go together. When a transcript has a link outside the bundle, nam
 allocated blocks, counted once per inode. Keep passing `--archive` to `index` so a later parser
 change can re-read the pruned sessions.
 
+### Pruning by receipt
+
+```bash
+gptme-sessions prune --receipt /path/to/receipt.json            # dry run
+gptme-sessions prune --receipt /path/to/receipt.json --apply
+```
+
+A receipt says that something outside gptme-sessions, such as an off-host backup, holds a copy.
+gptme-sessions only reads it and never writes one:
+
+```json
+{"version": 1, "files": [{"path": "/abs/path.jsonl", "size": 1234, "sha256": "..."}]}
+```
+
+A listed file is removed only if its size and sha256 match now and it is either a transcript the
+index is up to date with or a sealed bundle. Anything else is kept and reported. Hard links follow
+the rules above. Pruned sessions stay searchable. Once neither a raw file nor a bundle is left, a
+later parser change cannot re-read them, so their rows are carried across unchanged. A pruned
+bundle leaves its manifest behind.
+
 ### Scoped index API for tool integrations
 
 `session_index.search_index` and `read_turns` accept optional `sources` and
