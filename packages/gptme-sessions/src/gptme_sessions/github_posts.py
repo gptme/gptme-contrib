@@ -57,6 +57,11 @@ _POST_ENDPOINT_RE = re.compile(
 )
 
 
+_HARMLESS_PROGRAMS = frozenset(
+    {"cd", "export", "set", "true", ":", "sleep", "tail", "head", "tee", "wc", "cut", "tr"}
+)
+
+
 def is_single_creating_post(cmd: str) -> bool:
     """Whether ``cmd`` creates exactly one comment/review and reads nothing else.
 
@@ -86,7 +91,14 @@ def is_single_creating_post(cmd: str) -> bool:
             posts += 1
             continue
         words = _command_words(segment)
-        if not words or os.path.basename(words[0]) != "gh":
+        if not words:
+            continue
+        if os.path.basename(words[0]) != "gh":
+            # Anything that could print a permalink of its own (cat, grep, curl,
+            # bash -c ...) makes the output unattributable; only setup and
+            # output trimming are allowed beside the post.
+            if os.path.basename(words[0]) not in _HARMLESS_PROGRAMS:
+                return False
             continue
         verb = words[1:3]
         if verb in (["pr", "comment"], ["issue", "comment"]):

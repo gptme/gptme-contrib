@@ -149,6 +149,12 @@ LISTING = json.dumps([{"html_url": COMMENT_URL}, {"html_url": REVIEW_URL}])
             "gh pr comment 7 -b x && grep -h '#issuecomment' journal/*.md",
             COMMENT_URL + "\n" + COMMENT_URL.replace("123456", "1") + "\n",
         ),
+        # a failed post beside a reader that prints one foreign permalink
+        ("gh pr comment 7 -b x; cat notes.md", "HTTP 403\n" + REVIEW_URL + "\n"),
+        (
+            "gh pr comment 7 -b x; curl -s https://api.github.com/x | jq -r '.[0].html_url'",
+            "HTTP 403\n" + REVIEW_URL + "\n",
+        ),
         # two creating posts in one command: undercount rather than guess
         ("gh pr comment 7 -b a && gh pr comment 8 -b b", COMMENT_URL + "\n" + COMMENT_URL + "\n"),
         # a write wrapper that is not a recognised creating post
