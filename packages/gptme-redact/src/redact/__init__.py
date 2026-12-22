@@ -1114,28 +1114,47 @@ _TYPE_ANNOTATION_VALUE_RE = re.compile(
 # path only counts when it ends a statement (``…accessToken;``), which keeps a
 # dotted JWT (base64 segments, not identifiers) CRITICAL. Such hits are
 # downgraded to HIGH like other prose shapes: still masked, not a block.
-_CODE_EXPRESSION_VALUE_RE = re.compile(
-    r"(?:(?i:await|new)\s+)?"
+_CALL_ARGS = r"\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)[;,]?\Z"
+
+
+def _code_expression_re(*, bare_call: bool) -> re.Pattern[str]:
+    """Build the code-expression matcher; ``bare_call`` admits ``name(...)``."""
     # A call/subscript must END the value with its closer. A credential can
     # contain ``(`` or ``[`` (``PASSWORD = Zq8xK2mP(v)Lw4RtY7nBc`` is a real
     # password, not a call), so only a value that finishes like a balanced
-    # expression counts.
-    r"(?:[A-Za-z_$][\w$.]*\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)[;,]?\Z"
-    # A value cut at its own quote delimiter: another assignment pattern stops
-    # at the closing quote, so the captured value is ``…getItem('refreshToken``.
-    r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\(['\"][^\n]*"
-    r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[[^\[\]\n]*\][;,]?\Z"
-    r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[['\"][^\n]*"
-    r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+;\Z"
-    # A known code receiver needs a multi-segment tail (``process.env.OPENAI_API_KEY``,
-    # ``response.data.accessToken``). A two-word dotted value such as
-    # ``APIKEY=client.secret`` is a credential, not a member path.
-    r"|(?:this|self|window|document|globalThis|process|os|sys|localStorage"
-    r"|sessionStorage|req|res|request|response|config|settings|options|opts"
-    r"|ctx|context|params|props|state|env|environ|headers|client|api)"
-    r"\.[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)"
-    r"(?:\.[A-Za-z_$][\w$]*)*)\Z"
-)
+    # expression counts. A bare ``name(...)`` has no member prefix to tell it
+    # from a password that ends in a paren group (``DB_PASSWORD=Zq8xK2mP(v)``),
+    # so it is only admitted after a spaced or ``:`` separator.
+    call = (
+        r"[A-Za-z_$][\w$.]*"
+        if bare_call
+        else r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+"
+    )
+    return re.compile(
+        r"(?:(?i:await|new)\s+)?"
+        rf"(?:{call}{_CALL_ARGS}"
+        # A value cut at its own quote delimiter: another assignment pattern stops
+        # at the closing quote, so the captured value is ``…getItem('refreshToken``.
+        r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\(['\"][^\n]*"
+        r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[[^\[\]\n]*\][;,]?\Z"
+        r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[['\"][^\n]*"
+        r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+;\Z"
+        # A known code receiver needs a multi-segment tail (``process.env.OPENAI_API_KEY``,
+        # ``response.data.accessToken``). A two-word dotted value such as
+        # ``APIKEY=client.secret`` is a credential, not a member path.
+        r"|(?:this|self|window|document|globalThis|process|os|sys|localStorage"
+        r"|sessionStorage|req|res|request|response|config|settings|options|opts"
+        r"|ctx|context|params|props|state|env|environ|headers|client|api)"
+        r"\.[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)"
+        r"(?:\.[A-Za-z_$][\w$]*)*)\Z"
+    )
+
+
+_CODE_EXPRESSION_VALUE_RE = _code_expression_re(bare_call=True)
+# Tight ``NAME=value`` (and patterns with no separator group) is where env
+# files and shell put real credentials, so a bare call-shaped value stays
+# CRITICAL there; only member-path expressions downgrade.
+_TIGHT_CODE_EXPRESSION_VALUE_RE = _code_expression_re(bare_call=False)
 
 
 def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
@@ -1151,7 +1170,7 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
     collection/generic type annotation (``api_keys: list[str]``), or a code
     expression (``response.data.accessToken;``, ``process.env.OPENAI_API_KEY``,
     ``getUserPassword()``). Tight ``NAME=value`` stays CRITICAL either way,
-    except for a code expression: source is never a credential literal.
+    except for a member-path code expression (``response.data.accessToken;``).
     """
     value = match.group("value")
     groups = match.re.groupindex
@@ -1165,9 +1184,13 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
     # A code expression is never a credential literal, whatever the pattern,
     # separator or quoting: ``localStorage.getItem('refreshToken')`` wraps a
     # quoted string inside a call, and some secret_assignment patterns capture
-    # the value without ``sep``/``quote`` groups. This is the only shape that
-    # also downgrades tight ``NAME=value``.
-    if _CODE_EXPRESSION_VALUE_RE.match(value):
+    # the value without ``sep``/``quote`` groups. Tight ``NAME=value`` (or no
+    # separator group) only downgrades member-path expressions: a bare
+    # ``name(...)`` there is indistinguishable from a password ending in a
+    # paren group.
+    tight = "sep" not in groups or match.group("sep").lstrip("'\"") == "="
+    code_re = _TIGHT_CODE_EXPRESSION_VALUE_RE if tight else _CODE_EXPRESSION_VALUE_RE
+    if code_re.match(value):
         return min(severity, Severity.HIGH)
     if "sep" not in groups or "quote" not in groups:
         return severity

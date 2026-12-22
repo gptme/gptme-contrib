@@ -112,6 +112,11 @@ def test_glued_env_names_reach_the_env_layer():
         # Tight env assignment stays CRITICAL: a two-word dotted value is not a
         # member path (in-band review P2).
         "APIKEY=client.secret",
+        # A tight password that ends in a paren group is not a bare call
+        # (P1 on the #3627 in-band review, afd5f7c5f).
+        "DB_PASSWORD=Zq8xK2mP(v)",
+        "API_KEY=s3cr3t(2024)",
+        "export PGPASSWORD=Zq8xK2mP(v)",
         # Suffixed MYSQL_PWD agrees with the env layer (in-band review P2).
         f"FOO_MYSQL_PWD={SECRET}",
         f"export FOO_MYSQL_PWD={SECRET}",
