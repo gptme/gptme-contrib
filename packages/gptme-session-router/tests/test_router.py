@@ -68,12 +68,32 @@ def test_labels_map_back_to_session_ids():
             False,
         ),  # below the gate -> picker
         ('```json\n{"choice": "S1", "confidence": "bad"}\n```', "sid-0", False),
+        (
+            '{"choice": "S1", "confidence": 0.9} {"extra": true}',
+            "sid-0",
+            True,
+        ),  # second JSON object after the first
+        (
+            '{"choice": "S1", "confidence": 0.9} trailing prose {with braces}',
+            "sid-0",
+            True,
+        ),  # prose with braces after the object
     ],
 )
 def test_choice_and_gate(reply, choice, auto):
     fake_reply(reply)
     d = router.route("x", _cards(2))
     assert d.choice == choice and d.auto is auto
+
+
+def test_parse_json_ignores_prose_with_braces():
+    assert llm.parse_json(
+        'pre {draft} {"choice": "S1", "reason": "use {braces}"} post }'
+    ) == {"choice": "S1", "reason": "use {braces}"}
+    with pytest.raises(ValueError, match="no JSON object in reply"):
+        llm.parse_json("no json here")
+    with pytest.raises(ValueError, match="no JSON object in reply"):
+        llm.parse_json('{"choice": "S1", "extra": {"a": 1},}')
 
 
 def test_no_sessions_means_new():

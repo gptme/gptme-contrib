@@ -4,7 +4,6 @@ processes). The API key never appears in errors or logs."""
 from __future__ import annotations
 
 import json
-import re
 import time
 import urllib.error
 import urllib.request
@@ -90,8 +89,19 @@ def complete(
 
 def parse_json(text: str) -> dict:
     """The first JSON object in a model reply (tolerates code fences)."""
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        raise ValueError("no JSON object in reply")
-    data: dict = json.loads(m.group(0))
-    return data
+    decoder = json.JSONDecoder()
+    start = 0
+    while True:
+        start = text.find("{", start)
+        if start == -1:
+            break
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+        except json.JSONDecodeError as e:
+            # Resume where decoding failed, so an object nested inside a
+            # broken one is not returned in its place.
+            start = max(e.pos, start + 1)
+            continue
+        data: dict = obj
+        return data
+    raise ValueError("no JSON object in reply")
