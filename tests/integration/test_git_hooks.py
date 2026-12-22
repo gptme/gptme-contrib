@@ -504,6 +504,44 @@ class TestUpstreamTracksDefaultBranch:
         )
         assert result.returncode == 0
 
+    @pytest.mark.parametrize("checkout", ["master", "other", "--detach"])
+    def test_blocks_pushed_branch_tracking_master_from_other_checkout(
+        self, hook_env, checkout
+    ):
+        """gptme/gptme-contrib#3666: the check follows the pushed branch, not HEAD."""
+        _checkout_branch(hook_env, "trap-branch")
+        self._set_upstream_to_master(hook_env, "trap-branch")
+        args = (
+            ["git", "checkout", "--detach"]
+            if checkout == "--detach"
+            else ["git", "checkout", "-B", checkout]
+        )
+        subprocess.run(
+            args, cwd=hook_env, check=True, capture_output=True, env=_clean_git_env()
+        )
+        result = run_validate_worktree_tracking(
+            hook_env,
+            "refs/heads/trap-branch abc123 refs/heads/master def456",
+        )
+        assert result.returncode == 1, result.stdout
+        assert "Branch 'trap-branch' tracks 'origin/master'" in result.stdout
+
+    def test_allows_master_checkout_pushing_tracked_branch_to_itself(self, hook_env):
+        _checkout_branch(hook_env, "trap-branch")
+        self._set_upstream_to_master(hook_env, "trap-branch")
+        subprocess.run(
+            ["git", "checkout", "-B", "master"],
+            cwd=hook_env,
+            check=True,
+            capture_output=True,
+            env=_clean_git_env(),
+        )
+        result = run_validate_worktree_tracking(
+            hook_env,
+            "refs/heads/trap-branch abc123 refs/heads/trap-branch def456",
+        )
+        assert result.returncode == 0, result.stdout
+
 
 class TestUpstreamOnFork:
     """A fork-PR branch tracks the fork; pushing it to origin misses the PR.

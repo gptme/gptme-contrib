@@ -122,6 +122,33 @@ if [ -n "$dest_url" ] && [ "${GIT_ALLOW_PUSH_OFF_UPSTREAM:-}" != "1" ]; then
     done
 fi
 
+# Block a pushed feature branch that tracks origin/master or origin/main from
+# landing on master/main. Check each pushed branch, not HEAD: the push may run
+# from the main checkout while the branch is checked out in a worktree
+# (gptme/gptme-contrib#3666). The HEAD-based check below still covers pushes
+# whose source is not a branch name.
+for i in "${!push_local_refs[@]}"; do
+    [ "${push_local_shas[$i]}" = "$ZERO" ] && continue
+    local_ref="${push_local_refs[$i]}"
+    [[ "$local_ref" == refs/heads/* ]] || continue
+    pushed_branch="${local_ref#refs/heads/}"
+    case "$pushed_branch" in master|main) continue ;; esac
+    case "${push_remote_refs[$i]}" in refs/heads/master|refs/heads/main) ;; *) continue ;; esac
+    [ "$(git config --get "branch.$pushed_branch.remote" 2>/dev/null || true)" = "origin" ] || continue
+    pushed_merge=$(git config --get "branch.$pushed_branch.merge" 2>/dev/null || true)
+    case "$pushed_merge" in refs/heads/master|refs/heads/main) ;; *) continue ;; esac
+    echo "🚫 ERROR: Branch '$pushed_branch' tracks 'origin/${pushed_merge#refs/heads/}'!"
+    echo ""
+    echo "   This will push your feature branch directly to master/main."
+    echo "   This is almost always a mistake from worktree creation."
+    echo ""
+    echo "   Fix with:"
+    echo "     git branch --unset-upstream $pushed_branch"
+    echo "     git push -u origin $pushed_branch"
+    echo ""
+    exit 1
+done
+
 # Get current branch (after reading stdin so we don't leave the pipe unread).
 current_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
 if [ -z "$current_branch" ]; then
