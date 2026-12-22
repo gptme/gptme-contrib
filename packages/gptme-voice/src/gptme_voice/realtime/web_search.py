@@ -33,17 +33,26 @@ _TOTAL_TIMEOUT_SECONDS = 20.0
 # What the realtime model gets back; the rest would only be read aloud.
 _MAX_ANSWER_CHARS = 2500
 _MAX_QUERY_CHARS = 300
+# Mirrors gptme.tools.browser.SEARCH_ENGINE_ERROR_PREFIX; kept local because the
+# browser module is imported lazily.
+_ERROR_PREFIX = "Error:"
 _DISABLE_ENV = "GPTME_VOICE_WEB_SEARCH"
 # A timed-out synchronous backend cannot be cancelled. Keep at most two
 # searches alive process-wide, with no pending queue and no shared-executor use.
 _SEARCH_SLOTS = threading.BoundedSemaphore(2)
+# How often a caller blocked on a full slot retries.
+_SLOT_POLL_SECONDS = 0.02
 
 
 async def _bounded_search(
     search: Callable[[str, str], str], query: str, backend: str
 ) -> str:
-    if not _SEARCH_SLOTS.acquire(blocking=False):
-        raise RuntimeError("Web search workers are still busy; try again later")
+    # A timed-out backend keeps its slot until its own call returns, so a burst
+    # of lookups can find both slots taken. Wait for one instead of failing the
+    # caller: `run_web_search` already bounds this wait with ``asyncio.wait_for``,
+    # and a cancelled wait never takes a slot, so nothing leaks.
+    while not _SEARCH_SLOTS.acquire(blocking=False):
+        await asyncio.sleep(_SLOT_POLL_SECONDS)
     result: Future[str] = Future()
 
     def run() -> None:
@@ -123,7 +132,10 @@ def web_search_instruction_preamble() -> str:
 
 
 def _is_error(text: str) -> bool:
-    return text.lstrip().startswith("Error")
+    # gptme's own sentinel is ``SEARCH_ENGINE_ERROR_PREFIX = "Error:"`` (see
+    # gptme.tools.browser._search_failed). Match that exactly: a real answer can
+    # begin with an error code, e.g. "Error 1603 is a Windows Installer...".
+    return text.startswith(_ERROR_PREFIX)
 
 
 def _search_sync(query: str, backend: str) -> str:

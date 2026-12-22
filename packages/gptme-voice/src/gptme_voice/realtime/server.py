@@ -1194,6 +1194,29 @@ class VoiceServer:
         allowlist = {n.strip() for n in raw.split(",") if n.strip()}
         return caller_id in allowlist
 
+    def _web_search_for_caller(self, caller_id: str | None) -> bool:
+        """Whether a session for ``caller_id`` should advertise web_search.
+
+        Caller trust and the operator switch are separate gates. The bridge
+        permission stays caller-only (the switch is re-checked at execution),
+        while advertisement needs both, so a disabled switch never yields an
+        advertised-but-refusing tool.
+        """
+        return web_search_enabled() and self._twilio_body_caller_allowed(caller_id)
+
+    def _prewarm_advertises_privileged_tools(self) -> bool:
+        """Whether any prewarm session would carry caller-scoped privileged tools.
+
+        ``/incoming`` and the media-stream start guard must test the same thing:
+        a prewarm is only dangerous when it would advertise body, RAG or
+        web_search tools that an unauthenticated start event must not inherit.
+        """
+        return (
+            self.body_adapter is not None
+            or (self._rag is not None and self._rag.enabled)
+            or web_search_enabled()
+        )
+
     def _expire_twilio_body_grants(self) -> None:
         now = time.monotonic()
         expired = [
@@ -2068,7 +2091,7 @@ class VoiceServer:
                 ),
                 include_body_tools=self._twilio_body_caller_allowed(from_number),
                 include_rag_tools=self._twilio_body_caller_allowed(from_number),
-                include_web_search=self._twilio_body_caller_allowed(from_number),
+                include_web_search=self._web_search_for_caller(from_number),
                 context_sources=bootstrap.context_sources,
             )
             client = self._make_client(session_cfg, hold_initial_response=True)
@@ -2901,11 +2924,14 @@ class VoiceServer:
                 and identity.is_operator
                 and load_pending_planned_calls(self.workspace, from_number)
             )
-        # An allowlisted prewarm advertises privileged tools and consumes the
-        # resume record. Do not prepare it if the stream cannot receive a grant:
-        # its cold bootstrap must still be able to consume that record.
-        can_claim_prewarm = not self._twilio_body_caller_allowed(from_number) or (
-            signature_validated and bool(incoming_call_sid)
+        # A prewarm that advertises privileged tools also consumes the resume
+        # record. Do not prepare that one if the stream cannot receive a grant:
+        # its cold bootstrap must still be able to consume the record. A prewarm
+        # with nothing privileged to advertise is safe to claim either way.
+        can_claim_prewarm = (
+            not self._twilio_body_caller_allowed(from_number)
+            or not self._prewarm_advertises_privileged_tools()
+            or (signature_validated and bool(incoming_call_sid))
         )
         if (
             from_number
@@ -3200,11 +3226,7 @@ class VoiceServer:
                         prewarm_eligible
                         and self._twilio_body_caller_allowed(from_number)
                         and granted_from is None
-                        and (
-                            self.body_adapter is not None
-                            or (self._rag is not None and self._rag.enabled)
-                            or web_search_enabled()
-                        )
+                        and self._prewarm_advertises_privileged_tools()
                     ):
                         prewarm_eligible = False
                     prewarm_client = (
@@ -3281,7 +3303,7 @@ class VoiceServer:
                             initial_response_instructions=initial_response_instructions,
                             include_body_tools=body_adapter is not None,
                             include_rag_tools=rag_for_ws is not None,
-                            include_web_search=self._twilio_body_caller_allowed(
+                            include_web_search=self._web_search_for_caller(
                                 granted_from
                             ),
                             context_sources=bootstrap.context_sources

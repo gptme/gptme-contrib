@@ -1278,16 +1278,22 @@ def test_twilio_spoof_cannot_steal_rag_capable_prewarm(
 
 def test_untrusted_sessions_do_not_advertise_body_tools(monkeypatch) -> None:
     monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    # web_search is opt-in per session (`include_web_search`), so it is absent
+    # from the defaults below and nothing has to be filtered out.
+    monkeypatch.setattr("gptme_voice.realtime.server.web_search_enabled", lambda: True)
     server = VoiceServer()
 
     denied = server._build_session_config("You are Bob.", include_body_tools=False)
     allowed = server._build_session_config("You are Bob.")
+    web = server._build_session_config(
+        "You are Bob.", include_body_tools=False, include_web_search=True
+    )
 
-    # web_search is orthogonal to body tools; it has its own tests.
-    assert [t["name"] for t in denied.extra_tools if t["name"] != "web_search"] == []
-    assert [t["name"] for t in allowed.extra_tools if t["name"] != "web_search"] == [
-        "body_status"
-    ]
+    assert [t["name"] for t in denied.extra_tools] == []
+    assert [t["name"] for t in allowed.extra_tools] == ["body_status"]
+    # web_search is orthogonal to body tools: asking for it alone yields it
+    # alone, so a default-on regression in _build_session_config fails here.
+    assert [t["name"] for t in web.extra_tools] == ["web_search"]
 
 
 def test_server_lifespan_connects_and_closes_remote_body_adapter(monkeypatch) -> None:
@@ -3275,15 +3281,14 @@ class TestTranscriptPromotion:
         assert len(calls) == 0
 
 
-def test_local_session_config_exposes_look_without_body_tools() -> None:
+def test_local_session_config_exposes_look_without_body_tools(monkeypatch) -> None:
+    monkeypatch.setattr("gptme_voice.realtime.server.web_search_enabled", lambda: True)
     server = VoiceServer()
     config = server._build_session_config(
         "You are Bob.", include_body_tools=False, include_vision_tools=True
     )
 
-    assert [t["name"] for t in config.extra_tools if t["name"] != "web_search"] == [
-        "look"
-    ]
+    assert [t["name"] for t in config.extra_tools] == ["look"]
 
 
 def test_server_g711_passthrough_off_by_default() -> None:

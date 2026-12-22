@@ -92,11 +92,109 @@ def test_web_search_without_rag_on_trusted_call_handlers(
             ("web_search" in [t["name"] for t in cfg.extra_tools]) == enabled
             for cfg in configs
         )
+        # The bridge permission is the caller grant alone: the operator switch
+        # is applied at advertisement (asserted above) and re-checked at
+        # execution, so a disabled switch still reports the caller as permitted.
+        # `test_web_search_permission_follows_the_caller_allowlist` pins the
+        # other half, that an unauthorized caller reports False.
         assert permissions == [True]
         if transport == "twilio-prewarm":
             assert len(configs) == 1, "Expected the real prewarmed session to be reused"
 
     asyncio.run(exercise())
+
+
+def test_prewarm_registered_when_it_advertises_nothing_privileged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An unsigned allowlisted /incoming still prewarms when no tool needs a grant."""
+    monkeypatch.setenv("GPTME_VOICE_RAG", "0")
+    monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
+    monkeypatch.setenv("GPTME_VOICE_WEB_SEARCH", "0")
+    _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
+
+    class Request:
+        headers = {"host": "voice.example"}
+
+        async def form(self):
+            return {"From": "+15551212", "CallSid": "CA123"}
+
+    async def exercise():
+        server = VoiceServer(workspace=str(tmp_path))
+        registered = []
+        monkeypatch.setattr(server, "_register_prewarm_task", registered.append)
+        response = await server.handle_incoming_call(Request())
+        assert response.status_code == 200
+        # Body, RAG and web search are all off, so this prewarm advertises no
+        # caller-scoped tool and needs no grant: withholding it only costs the
+        # 1-3 s of dead air it exists to remove.
+        assert registered == ["+15551212"]
+
+    asyncio.run(exercise())
+
+
+def test_web_search_permission_follows_the_caller_allowlist(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An unauthorized caller gets neither the tool nor the bridge permission."""
+    monkeypatch.setenv("GPTME_VOICE_RAG", "0")
+    monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
+    monkeypatch.setenv("GPTME_VOICE_WEB_SEARCH", "1")
+    from unittest.mock import Mock
+
+    config = Mock()
+    config.get_env.return_value = "1"
+    monkeypatch.setattr("gptme.config.get_config", lambda: config)
+    _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15559999"})
+    configs = []
+    permissions = []
+
+    class CapturingBridge(_DummyToolBridge):
+        def __init__(self, *args, **kwargs):
+            permissions.append(kwargs.get("web_search_allowed", False))
+
+    async def exercise():
+        server = VoiceServer(workspace=str(tmp_path))
+        monkeypatch.setattr(server, "_on_call_end", AsyncMock())
+        monkeypatch.setattr(
+            server, "_build_session_instructions", AsyncMock(return_value="Test")
+        )
+        monkeypatch.setattr(
+            server,
+            "_build_session_bootstrap",
+            AsyncMock(return_value=SessionBootstrap("Test")),
+        )
+        monkeypatch.setattr(
+            "gptme_voice.realtime.server.GptmeToolBridge", CapturingBridge
+        )
+        client = _FakeRealtimeClient()
+
+        def make_client(session_config, **kwargs):
+            configs.append(session_config)
+            return client
+
+        monkeypatch.setattr(server, "_make_client", make_client)
+        websocket = _DummyTwilioWebSocket(
+            [
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZ123",
+                        "callSid": "CA123",
+                        "customParameters": {"from_number": "+15551212"},
+                    },
+                },
+                {"event": "stop"},
+            ]
+        )
+        await server.handle_twilio_websocket(websocket)
+
+    asyncio.run(exercise())
+    assert configs
+    assert all(
+        "web_search" not in [t["name"] for t in cfg.extra_tools] for cfg in configs
+    )
+    assert permissions == [False]
 
 
 def test_unsigned_allowlisted_incoming_does_not_consume_resume_in_prewarm(

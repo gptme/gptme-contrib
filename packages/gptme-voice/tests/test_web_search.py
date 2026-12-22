@@ -103,6 +103,91 @@ async def test_total_budget_stops_further_backends() -> None:
 
 
 @pytest.mark.asyncio
+async def test_answer_that_starts_with_an_error_code_is_not_a_failure() -> None:
+    """Only gptme's ``Error:`` sentinel means failure, not an error-code answer."""
+
+    def search(query: str, backend: str) -> str:
+        return "Error 1603 is a Windows Installer failure code."
+
+    result = await run_web_search(QUERY, search=search)
+    assert result["status"] == "ok"
+    assert result["results"].startswith("Error 1603")
+
+
+@pytest.mark.asyncio
+async def test_caller_waits_for_a_search_slot_instead_of_failing_busy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A burst must queue on the worker cap, not return a spurious failure."""
+    import threading
+
+    from gptme_voice.realtime import web_search as ws
+
+    monkeypatch.setattr(ws, "_SEARCH_SLOTS", threading.BoundedSemaphore(1))
+    release = threading.Event()
+    entered = threading.Event()
+
+    def first(query: str, backend: str) -> str:
+        entered.set()
+        release.wait(2)
+        return "first answer"
+
+    async def exercise() -> None:
+        held = asyncio.create_task(ws._bounded_search(first, QUERY, "perplexity"))
+        assert await asyncio.to_thread(entered.wait, 1)
+        waiting = asyncio.create_task(
+            ws._bounded_search(lambda q, b: "second answer", QUERY, "duckduckgo")
+        )
+        await asyncio.sleep(0.05)
+        assert not waiting.done(), "the second caller must wait, not fail busy"
+        release.set()
+        assert await held == "first answer"
+        assert await waiting == "second answer"
+
+    try:
+        await exercise()
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_a_caller_that_gives_up_while_waiting_leaks_no_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from gptme_voice.realtime import web_search as ws
+
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(ws, "_SEARCH_SLOTS", slots)
+    release = threading.Event()
+    entered = threading.Event()
+
+    def first(query: str, backend: str) -> str:
+        entered.set()
+        release.wait(2)
+        return "first answer"
+
+    async def exercise() -> None:
+        held = asyncio.create_task(ws._bounded_search(first, QUERY, "perplexity"))
+        assert await asyncio.to_thread(entered.wait, 1)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                ws._bounded_search(lambda q, b: "x", QUERY, "duckduckgo"), timeout=0.05
+            )
+        release.set()
+        assert await held == "first answer"
+        # The cancelled waiter never took the slot, so the cap is free again.
+        assert slots.acquire(blocking=False)
+        slots.release()
+
+    try:
+        await exercise()
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
 async def test_answer_is_bounded() -> None:
     result = await run_web_search(QUERY, search=lambda q, b: "x" * 10_000)
     assert len(result["results"]) <= 2500
