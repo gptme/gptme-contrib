@@ -780,3 +780,32 @@ def test_unreadable_file_with_credential_name_is_redacted(tmp_path: Path):
         assert verdict.path.startswith("[REDACTED:sha256:")
     finally:
         secret.chmod(0o644)
+
+
+def test_lstat_failure_names_the_entry_not_the_parent(tmp_path: Path, monkeypatch):
+    """A child that cannot be stat'ed is refused by name; the listed parent is not blamed."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "clean.md").write_text(
+        "---\nstatus: durable\nlayer: project\nname: clean\n---\nSafe note.\n",
+        encoding="utf-8",
+    )
+    ghost = ws / "ghost.md"
+    ghost.write_text("x\n", encoding="utf-8")
+
+    real_lstat = os.lstat
+
+    def flaky_lstat(path, *args, **kwargs):
+        if Path(path).name == "ghost.md":
+            raise PermissionError(13, "denied", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", flaky_lstat)
+
+    result = audit_workspace(tmp_path)
+    paths = [v.path for v in result.verdicts]
+    assert "workspace/ghost.md" in paths
+    assert "workspace" not in paths
+    verdict = _verdict_by_suffix(result, "workspace/ghost.md")
+    assert verdict.classification == "ambiguous_leakage"
+    assert verdict.migration_preview["action"] == "refuse"

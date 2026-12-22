@@ -541,8 +541,8 @@ def _unreadable_dir_verdict(dir_path: Path, *, base: Path) -> Verdict:
         classification="ambiguous_leakage",
         confidence=0.0,
         rationale=(
-            "directory could not be listed; contents were not inspected; "
-            "requires operator review"
+            "directory could not be listed or searched; contents were not "
+            "inspected; requires operator review"
         ),
         provenance={
             "layer": "unknown",
@@ -596,6 +596,7 @@ def audit_workspace(root: str | Path) -> AuditResult:
 
     file_paths: set[Path] = set()
     unreadable_dirs: set[Path] = set()
+    unreadable_files: set[Path] = set()
 
     def _on_walk_error(err: OSError) -> None:
         failed = Path(err.filename) if err.filename else scan_root
@@ -610,7 +611,12 @@ def audit_workspace(root: str | Path) -> AuditResult:
             try:
                 st = os.lstat(d_path)
             except OSError:
-                unreadable_dirs.add(current)
+                # An unsearchable parent is the fault (and an empty one would
+                # otherwise yield no verdict at all); otherwise name the entry.
+                if not os.access(current, os.X_OK):
+                    unreadable_dirs.add(current)
+                else:
+                    unreadable_dirs.add(d_path)
                 continue
             if stat.S_ISLNK(st.st_mode):
                 file_paths.add(d_path)
@@ -619,19 +625,26 @@ def audit_workspace(root: str | Path) -> AuditResult:
             try:
                 st = os.lstat(f_path)
             except OSError:
-                unreadable_dirs.add(current)
+                if not os.access(current, os.X_OK):
+                    unreadable_dirs.add(current)
+                else:
+                    unreadable_files.add(f_path)
                 continue
             if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
                 file_paths.add(f_path)
 
     result = AuditResult()
     ordered = sorted(
-        [(p, False) for p in file_paths] + [(p, True) for p in unreadable_dirs],
+        [(p, "file") for p in file_paths]
+        + [(p, "unreadable_dir") for p in unreadable_dirs]
+        + [(p, "unreadable_file") for p in unreadable_files],
         key=lambda item: item[0],
     )
-    for path, is_unreadable_dir in ordered:
-        if is_unreadable_dir:
+    for path, kind in ordered:
+        if kind == "unreadable_dir":
             result.verdicts.append(_unreadable_dir_verdict(path, base=base))
+        elif kind == "unreadable_file":
+            result.verdicts.append(_unreadable_file_verdict(path, base=base))
         else:
             try:
                 result.verdicts.append(classify_file(path, root=base))
