@@ -23,7 +23,7 @@ rust-analyzer (Rust), and any other LSP-compliant server.
 """
 
 import logging
-import shlex
+import re
 import shutil
 import subprocess
 from collections.abc import Generator
@@ -463,25 +463,32 @@ def _get_lsp_callees(
     return target, callees
 
 
+# Trailing arguments that may follow the path or position in ``target``,
+# as (pattern, maximum count). Actions not listed take a single argument.
+_TARGET_SUFFIXES = {
+    "rename": (r"\S+", 1),  # new_name
+    "actions": (r"\d+:\d+", 1),  # end_line:end_col
+    "format": (r"\d+|(?i:tabs|spaces)", 2),  # tab_size, tabs|spaces
+    "hints": (r"\d+|\d*:\d*", 1),  # start:end
+}
+
+
 def _split_target(action: str, target: str) -> list[str]:
     """Split a native tool call's ``target`` into arguments, keeping paths whole."""
-    target = target.strip()
-    if not target:
+    head = target.strip()
+    if not head:
         return []
-    action = action.lower()
-    if action in ("format", "hints"):
-        lexer = shlex.shlex(target, posix=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        lexer.escape = ""  # keep backslashes in Windows paths
-        try:
-            return list(lexer)
-        except ValueError:  # unbalanced quote, e.g. an apostrophe in a name
-            return target.split()
-    parts = target.rsplit(maxsplit=1) if action == "rename" else [target]
-    return [
-        p[1:-1] if len(p) > 1 and p[0] == p[-1] and p[0] in "\"'" else p for p in parts
-    ]
+    pattern, count = _TARGET_SUFFIXES.get(action.lower(), ("", 0))
+    suffixes: list[str] = []
+    while len(suffixes) < count:
+        parts = head.rsplit(maxsplit=1)
+        if len(parts) < 2 or not re.fullmatch(pattern, parts[1]):
+            break
+        head = parts[0]
+        suffixes.insert(0, parts[1])
+    if len(head) > 1 and head[0] == head[-1] and head[0] in "\"'":
+        head = head[1:-1]
+    return [head, *suffixes]
 
 
 def execute(

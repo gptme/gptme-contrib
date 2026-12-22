@@ -19,7 +19,11 @@ if _plugin_src not in sys.path:
 from gptme_lsp.hooks import register  # noqa: E402
 from gptme_lsp.lsp_client import TextEdit, WorkspaceEdit  # noqa: E402
 from gptme_lsp.tools import tool  # noqa: E402
-from gptme_lsp.tools.lsp_tool import _get_workspace, _split_target, execute  # noqa: E402
+from gptme_lsp.tools.lsp_tool import (  # noqa: E402
+    _get_workspace,
+    _split_target,
+    execute,
+)
 
 
 def test_tool_spec():
@@ -396,7 +400,38 @@ def test_execute_native_rename_path_with_spaces(tmp_path, target):
         ("format", '"my dir/a.py" 2 tabs', ["my dir/a.py", "2", "tabs"]),
         ("hints", r"src\a.py 1:9", [r"src\a.py", "1:9"]),
         ("hints", "it's.py 1:9", ["it's.py", "1:9"]),
+        ("hints", "my dir/a.py 1:9", ["my dir/a.py", "1:9"]),
+        ("format", "my dir/a.py 2 tabs", ["my dir/a.py", "2", "tabs"]),
+        ("actions", "my dir/a.py:1:5", ["my dir/a.py:1:5"]),
     ],
 )
 def test_split_target_multiple_arguments(action, target, expected):
     assert _split_target(action, target) == expected
+
+
+@pytest.mark.parametrize(
+    "target,end",
+    [
+        ("a.py:1:5 3:10", (3, 10)),
+        ("my dir/a.py:1:5 3:10", (3, 10)),
+        ('"my dir/a.py:1:5" 3:10', (3, 10)),
+        ("my dir/a.py:1:5", (1, 5)),
+    ],
+)
+def test_execute_native_actions_range(tmp_path, target, end):
+    """actions still separates the optional end position of a range."""
+    (tmp_path / "my dir").mkdir()
+    for name in ("a.py", "my dir/a.py"):
+        (tmp_path / name).write_text("x = 1\n")
+
+    with (
+        patch("gptme_lsp.tools.lsp_tool._get_workspace", return_value=tmp_path),
+        patch("gptme_lsp.tools.lsp_tool._get_or_start_server") as server,
+    ):
+        server.return_value.get_diagnostics.return_value = []
+        server.return_value.get_code_actions.return_value = []
+        execute(None, None, {"action": "actions", "target": target})
+
+    call = server.return_value.get_code_actions.call_args
+    assert call is not None
+    assert call.args[1:5] == (1, 5, *end)
