@@ -511,10 +511,15 @@ def extract_spans_from_cc_jsonl(
             meta: dict = {}
             if meta_path.is_file():
                 try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
+                    parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                     pass
-            depth = int(meta.get("spawnDepth", 1) or 1)
+            try:
+                depth = int(meta.get("spawnDepth") or 1)
+            except (TypeError, ValueError):
+                depth = 1
             a_type = meta.get("agentType") or None
 
             try:

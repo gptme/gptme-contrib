@@ -773,7 +773,7 @@ def read_subagent_metadata(path: Path) -> dict:
     native = path.name == "conversation.jsonl"
     meta_path = path.parent / "subagent-meta.json" if native else path.with_suffix(".meta.json")
     try:
-        meta = json.loads(meta_path.read_text())
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     if not isinstance(meta, dict):
@@ -857,14 +857,16 @@ def _collect_local_subagents(
         return agent_map, workflow_files
     for meta_path in sorted(sub_dir.glob("agent-*.meta.json")):
         try:
-            meta = json.loads(meta_path.read_text())
-        except (OSError, json.JSONDecodeError):
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(meta, dict):
             continue
         child_stem = meta_path.name.removesuffix(".meta.json")
         child_path = meta_path.parent / f"{child_stem}.jsonl"
         if not child_path.exists():
             continue
-        tool_use_id = meta.get("toolUseId", "")
+        tool_use_id = meta.get("toolUseId") if isinstance(meta.get("toolUseId"), str) else ""
         if tool_use_id:
             agent_map[tool_use_id] = (meta, child_path)
         else:
@@ -898,11 +900,13 @@ def _make_subagent_node(
 
     child_records = parse_trajectory(child_path)
     visited.add(str(child_path.resolve()))
-    spawn_depth = (
-        depth_override
-        if depth_override is not None
-        else int(meta.get("spawnDepth", parent_depth + 1) or parent_depth + 1)
-    )
+    if depth_override is not None:
+        spawn_depth = depth_override
+    else:
+        try:
+            spawn_depth = int(meta.get("spawnDepth") or parent_depth + 1)
+        except (TypeError, ValueError):
+            spawn_depth = parent_depth + 1
     return SubagentNode(
         session_id=str(meta.get("session_id") or child_path.stem),
         agent_type=meta.get("agentType"),
