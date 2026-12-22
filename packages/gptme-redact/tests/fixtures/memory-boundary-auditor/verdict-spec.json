@@ -40,7 +40,8 @@
       "type": "object",
       "required": [
         "layer",
-        "name"
+        "name",
+        "inspected"
       ],
       "properties": {
         "layer": {

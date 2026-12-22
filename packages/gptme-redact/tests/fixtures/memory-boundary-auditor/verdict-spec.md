@@ -50,7 +50,7 @@ the spec it must satisfy.
     },
     "provenance": {
       "type": "object",
-      "required": ["layer", "name"],
+      "required": ["layer", "name", "inspected"],
       "properties": {
         "layer": {
           "type": "string",

@@ -111,6 +111,8 @@ def test_every_verdict_conforms_to_the_spec():
             payload["provenance"]["layer"]
             in SPEC["properties"]["provenance"]["properties"]["layer"]["enum"]
         )
+        for required in SPEC["properties"]["provenance"]["required"]:
+            assert required in payload["provenance"], (verdict.path, required)
         assert (
             payload["migration_preview"]["action"]
             in SPEC["properties"]["migration_preview"]["properties"]["action"]["enum"]
