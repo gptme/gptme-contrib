@@ -15,9 +15,13 @@
 find_agent_root() {
     local dir="${1:-$PWD}"
     local fallback=""
-    # Resolve to an absolute path: dirname of a relative path ends at ".", never "/",
-    # so the walk below would loop forever.
-    dir="$(cd "$dir" 2>/dev/null && pwd)" || return 1
+    # Make a relative path absolute: dirname of a relative path ends at ".", never "/",
+    # so the walk below would loop forever. Absolute inputs are left alone so a
+    # not-yet-created directory or a file path still walks up to its ancestors.
+    case "$dir" in
+    /*) ;;
+    *) dir="$(CDPATH="" cd -- "$dir" 2>/dev/null && pwd || echo "$PWD/$dir")" ;;
+    esac
     while [ "$dir" != "/" ]; do
         if [ -f "$dir/gptme.toml" ]; then
             # Prefer gptme.toml with [agent] section — marks an actual agent workspace.
