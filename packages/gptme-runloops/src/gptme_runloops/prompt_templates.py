@@ -1053,9 +1053,9 @@ Second paragraph if needed.
 EOF
 ```
 
-To mark the mention as dispatched (so it won't re-trigger):
+A posted reply closes the mention. If you decide NOT to reply (valid outcome), close it so it won't re-trigger:
 ```bash
-cd {workspace} && uv run python3 scripts/runs/twitter/twitter-dispatch.py --mark-dispatched --scan-replies
+cd {workspace} && uv run python3 scripts/runs/twitter/twitter-dispatch.py --mark-handled TWEET_ID --reason no-reply
 ```
 """
 
