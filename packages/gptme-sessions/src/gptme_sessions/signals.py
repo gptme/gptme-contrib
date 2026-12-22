@@ -87,13 +87,17 @@ from .shell_parse import (
     _strip_heredoc_bodies,
     command_repo_dir,
     has_git_commit_command,
+    heredoc_write_offset,
+    shell_cwd_at,
 )
 from .shell_parse import _gh_api_parse as _gh_api_parse
 from .shell_parse import _COMMIT_CMD_RE as _COMMIT_CMD_RE
 from .shell_parse import _PUSH_CMD_RE as _GIT_PUSH_CMD_RE
 from .shell_parse import has_pr_create_command as _has_pr_create_command
 from .shell_parse import _shell_reads_stdin as _shell_reads_stdin
+from .journal_paths import is_journal_path as _is_journal_path
 from .shell_parse import bash_heredoc_write_paths as _shell_parse_heredoc_write_paths
+from .shell_parse import non_scratch_heredoc_write_paths as _bash_heredoc_write_paths
 
 # Regex for git commit lines in shell output (works for both harnesses).
 # The branch label accepts any run of characters git permits in a ref name:
@@ -180,24 +184,6 @@ _MUTATION_FAILED_RE = re.compile(
 # plain redirects of command output (`cmd > log`) are not credited.
 # Path extraction (tree-sitter-bash when available, regex otherwise) lives in
 # shell_parse.py; this wrapper only adds the file_writes scratch policy.
-
-
-def _bash_heredoc_write_paths(cmd: str) -> list[str]:
-    """Return non-scratch file paths written via heredoc in a Bash command.
-
-    Excludes /dev/* and /tmp scratch (except /tmp/worktrees/, where real
-    feature work happens). Journal paths are returned too; callers route them.
-    """
-    found = [
-        path
-        for path in _shell_parse_heredoc_write_paths(cmd)
-        if not path.startswith("/dev/")
-        and not path.startswith("/proc/")
-        and not (path.startswith("/tmp/") and not path.startswith("/tmp/worktrees/"))
-    ]
-    # Deterministic order independent of the extractor (tree-sitter vs regex):
-    # order by first appearance in the command.
-    return sorted(found, key=cmd.find)
 
 
 def _is_push_ref_update(dst: str) -> bool:
@@ -561,7 +547,7 @@ def _detect_codex_shell_file_writes(
         path = write_match.group(1).strip("'\"")
         if path.startswith("/dev/"):
             continue
-        elif "/journal/" in path:
+        elif _is_journal_path(path):
             journal_paths.append(path)
         else:
             file_writes.append(path)
@@ -958,7 +944,7 @@ def extract_signals(msgs: list[dict]) -> dict:
                 if tool in ("save", "write", "patch", "edit"):
                     path = _extract_path_from_args(args_str)
                     if path:
-                        if "/journal/" not in path:
+                        if not _is_journal_path(path):
                             file_writes.append(path)
                             _record_deliverable_detail(
                                 detail_by_value,
@@ -1425,7 +1411,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                         else inp.get("file_path", "")
                     )
                     if path:
-                        if "/journal/" not in path:
+                        if not _is_journal_path(path):
                             file_writes.append(path)
                             _record_deliverable_detail(
                                 detail_by_value,
@@ -1477,7 +1463,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                     # file writes just like the Write tool; count them the same.
                     # Journal heredocs are handled by the journal parser below.
                     for hpath in _bash_heredoc_write_paths(cmd):
-                        if "/journal/" in "/" + hpath:  # also relative journal/...
+                        if _is_journal_path(hpath):
                             continue
                         file_writes.append(hpath)
                         _record_deliverable_detail(
@@ -1544,12 +1530,24 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                     # (cat > path << EOF) rather than the Write tool, so
                     # Write/Edit alone misses them. Uses tree-sitter-bash when
                     # available for reliable heredoc variant detection.
-                    if "/journal/" in cmd:
+                    # Cheap prefilter over both spellings; _is_journal_path below
+                    # is the real classification.
+                    if "journal/" in cmd or "journal\\" in cmd:
                         # Journal paths may sit under /tmp scratch (e.g. tests);
                         # use the unfiltered extractor and route /journal/ below.
                         for jpath in _shell_parse_heredoc_write_paths(cmd):
-                            if "/journal/" not in jpath:
+                            if not _is_journal_path(jpath):
                                 continue
+                            # The redirect runs at its own point in the command, so
+                            # resolve against the shell's directory *there*: a
+                            # `cd work && cat >> journal/...` moves it, and the
+                            # session cwd is only the starting point. Bodies are
+                            # dropped first: a `cd` line inside an earlier heredoc
+                            # is data, not a directory change.
+                            unbody = _strip_heredoc_bodies(cmd)
+                            write_cwd = shell_cwd_at(
+                                unbody, command_cwd, heredoc_write_offset(unbody, jpath)
+                            )
                             # Resolve common shell date expansions using
                             # trajectory timestamps (more reliable than wall clock).
                             # Handle both $(date ...) and \$(date ...) (escaped in heredocs).
@@ -1561,11 +1559,23 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                                 ]:
                                     jpath = jpath.replace("\\" + pattern_str, replacement)
                                     jpath = jpath.replace(pattern_str, replacement)
+                            # A relative path (or a ~ path) resolves against the
+                            # session's working directory, not this analyzer process's
+                            # cwd: the analyzer usually runs post-session from
+                            # elsewhere, so an unresolved path would fail the isfile
+                            # guard below (or, worse, match an unrelated journal/
+                            # tree). Only the existence check uses the resolved form;
+                            # journal_paths keeps the spelling the harness used, as
+                            # every other extractor does (an env-var template is the
+                            # exception: it is recorded as the glob match, as before).
+                            resolved = os.path.expanduser(jpath)
+                            if not os.path.isabs(resolved) and write_cwd:
+                                resolved = os.path.join(write_cwd, resolved)
                             # If unresolved ${VAR} remains, glob for a match.
                             # Sort by proximity to session end time (not recency)
                             # to avoid picking a different session's journal.
-                            if "${" in jpath:
-                                pattern = re.sub(r"\$\{[^}]+\}", "*", jpath)
+                            if "${" in resolved:
+                                pattern = re.sub(r"\$\{[^}]+\}", "*", resolved)
                                 session_end = max(timestamps).timestamp() if timestamps else 0
                                 matches = sorted(
                                     _glob.glob(pattern),
@@ -1576,15 +1586,20 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                                     ),
                                 )
                                 if matches:
-                                    jpath = matches[0]
+                                    resolved = jpath = matches[0]
                                 else:
                                     continue  # no match found
-                            elif "$(" in jpath:
+                            elif "$(" in resolved:
                                 continue  # unresolved command substitution
                             # Only include paths that exist on disk — avoids false
                             # positives from debug/inspect commands that print templates
-                            if not os.path.isfile(jpath):
-                                continue
+                            if not os.path.isfile(resolved):
+                                # A Windows-spelled path (`journal\\a.md`) is not a
+                                # Linux separator; try the normalized form before
+                                # dropping the write.
+                                normalized = resolved.replace("\\", "/")
+                                if normalized == resolved or not os.path.isfile(normalized):
+                                    continue
                             journal_paths.append(jpath)
             if ts is not None and dispatch_ids:
                 batch_size = len(dispatch_ids)
@@ -2582,7 +2597,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                         re.MULTILINE,
                     ):
                         path = patch_match.group(1).strip()
-                        if "/journal/" in path or path.startswith("journal/"):
+                        if _is_journal_path(path):
                             journal_paths.append(path)
                         else:
                             file_writes.append(path)
@@ -2804,7 +2819,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                     path = raw_path.strip()
                     if not path:
                         continue
-                    if "/journal/" in path or path.startswith("journal/"):
+                    if _is_journal_path(path):
                         journal_paths.append(path)
                         continue
                     file_writes.append(path)
@@ -2923,7 +2938,7 @@ def extract_signals_copilot(msgs: list[dict]) -> dict:
                     else:
                         path = ""
                     if path:
-                        if "/journal/" not in path:
+                        if not _is_journal_path(path):
                             file_writes.append(path)
                             _record_deliverable_detail(
                                 detail_by_value,
@@ -3424,8 +3439,7 @@ def extract_signals_pi(msgs: list[dict]) -> dict:
                 if tool in _PI_WRITE_TOOLS:
                     path = arguments.get("path") or arguments.get("file_path")
                     if isinstance(path, str) and path:
-                        normalized_path = path.replace("\\", "/")
-                        if "/journal/" in normalized_path or normalized_path.startswith("journal/"):
+                        if _is_journal_path(path):
                             journal_paths.append(path)
                         else:
                             file_writes.append(path)
@@ -3707,17 +3721,17 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
             if tool_name in _GROK_WRITE_TOOLS:
                 path = raw_input.get("path", "")
                 if path:
-                    if "/journal/" in path:
+                    if _is_journal_path(path):
                         journal_paths.append(path)
                     else:
                         file_writes.append(path)
-                    _record_deliverable_detail(
-                        detail_by_value,
-                        value=path,
-                        kind="file",
-                        provenance_class="tool_authored",
-                        evidence={"source": "trajectory", "tool_name": tool_name},
-                    )
+                        _record_deliverable_detail(
+                            detail_by_value,
+                            value=path,
+                            kind="file",
+                            provenance_class="tool_authored",
+                            evidence={"source": "trajectory", "tool_name": tool_name},
+                        )
 
         elif rec_type == "tool_call_update":
             if record.get("status") != "completed":
