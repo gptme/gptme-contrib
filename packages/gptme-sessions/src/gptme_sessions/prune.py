@@ -161,7 +161,12 @@ def _plan(
         if not os.path.lexists(path):
             result.already_gone += 1
         else:
-            result.kept[path] = "not indexed as sealed; run 'gptme-sessions index' first"
+            result.kept[path] = (
+                "the indexed version is not in the given bundles; run 'gptme-sessions index'"
+                " or name the bundle that holds it"
+                if path in known
+                else "not indexed; run 'gptme-sessions index' first"
+            )
 
     linked = {inode for inode, st in stats.items() if st.st_nlink > len(names[inode])}
     for inode, more in _links(linked, link_dirs).items():
@@ -233,13 +238,15 @@ def prune_local_bundles(
     with session_index._writer_lock(index):
         plan = _plan(index, sealed, link_dirs, result)
         with closing(session_index._open_writer(index, False)) as conn:
+            # The marks must be on disk before the first unlink. Under NORMAL a
+            # commit is not, and a reader can block the checkpoint that syncs it.
+            conn.execute("PRAGMA synchronous=FULL")
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             conn.executemany(
                 "UPDATE sessions SET archived_at = ? WHERE path = ? AND archived_at IS NULL",
                 [(now, u.path) for u in plan.units],
             )
             conn.commit()
-            conn.execute("PRAGMA wal_checkpoint(FULL)")  # durable before the first unlink
             _remove(plan, result)
             left = [u.path for u in plan.units if os.path.lexists(u.path)]
             conn.executemany(
