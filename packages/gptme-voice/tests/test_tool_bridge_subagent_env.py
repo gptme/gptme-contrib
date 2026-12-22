@@ -16,7 +16,9 @@ def _make_executable(path):
     return path
 
 
-def _dispatch(monkeypatch, tmp_path) -> tuple[tuple[str, ...], dict[str, str]]:
+def _dispatch(
+    monkeypatch, tmp_path, workspace=None
+) -> tuple[tuple[str, ...], dict[str, str]]:
     """Run one fast-mode dispatch and return (cmd, env) at the spawn boundary."""
     seen: list[tuple[tuple[str, ...], dict[str, str]]] = []
 
@@ -28,7 +30,7 @@ def _dispatch(monkeypatch, tmp_path) -> tuple[tuple[str, ...], dict[str, str]]:
 
         monkeypatch.delenv("GPTME_VOICE_SUBAGENT_PATH", raising=False)
         monkeypatch.setattr(tool_bridge, "_spawn_subagent", fake_spawn)
-        bridge = GptmeToolBridge(workspace=str(tmp_path))
+        bridge = GptmeToolBridge(workspace=str(workspace or tmp_path))
         await bridge._execute("Look up a release", mode="fast")
 
     asyncio.run(exercise())
@@ -114,6 +116,59 @@ def test_a_server_venv_gptme_is_pinned_when_another_gptme_remains_on_path(
     assert str(venv_gptme) in cmd
     assert str(other_gptme) not in cmd
     assert "gptme" not in cmd
+
+
+def test_a_relative_venv_gptme_is_pinned_absolute_against_the_workspace(
+    monkeypatch, tmp_path
+) -> None:
+    """shutil.which can return a relative path; Popen then resolves it at cwd.
+
+    ``_execute`` sets cwd to the workspace, which is not the server cwd, so a
+    relative pin would exec ``<workspace>/venv/bin/gptme`` instead of the
+    server's binary.
+    """
+    server_venv = tmp_path / "server-venv"
+    venv_gptme = _make_executable(server_venv / "bin" / "gptme")
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "prefix", str(server_venv))
+    monkeypatch.setenv("VIRTUAL_ENV", "server-venv")
+    monkeypatch.setenv("PATH", os.pathsep.join(["server-venv/bin", str(empty_bin)]))
+
+    cmd, env = _dispatch(monkeypatch, tmp_path, workspace=workspace)
+
+    assert "VIRTUAL_ENV" not in env
+    assert str(venv_gptme) in cmd
+    assert "server-venv/bin/gptme" not in cmd
+    assert "gptme" not in cmd
+
+
+def test_timeout_is_pinned_when_it_lives_in_the_stripped_venv(
+    monkeypatch, tmp_path
+) -> None:
+    """Bare ``timeout`` is resolved through the child's PATH, same as gptme.
+
+    A PATH that is only the server venv's bin loses ``timeout`` when that
+    entry is stripped. Popen then raises FileNotFoundError before gptme starts.
+    """
+    server_venv = tmp_path / "server-venv"
+    gptme = _make_executable(server_venv / "bin" / "gptme")
+    timeout = _make_executable(server_venv / "bin" / "timeout")
+    monkeypatch.setattr(sys, "prefix", str(server_venv))
+    monkeypatch.setattr(tool_bridge, "_TIMEOUT_BINARY_AVAILABLE", True)
+    monkeypatch.setenv("VIRTUAL_ENV", str(server_venv))
+    monkeypatch.setenv("PATH", str(gptme.parent))
+
+    cmd, env = _dispatch(monkeypatch, tmp_path)
+
+    assert "VIRTUAL_ENV" not in env
+    assert env.get("PATH") in ("", None)
+    assert cmd[0] == str(timeout)
+    assert cmd[0] != "timeout"
+    assert str(gptme) in cmd
 
 
 def _make_executable_dir(path):

@@ -274,14 +274,16 @@ def _resolve_subagent_executable(path: str, env: Mapping[str, str]) -> str:
             if entry
         }
         if server_dir not in child_dirs:
+            pinned = os.path.abspath(server_resolved)
             logger.debug(
-                "Pinning subagent gptme to %s; that binary is not on the child's PATH",
-                server_resolved,
+                "Pinning subagent %s to %s; that binary is not on the child's PATH",
+                path,
+                pinned,
             )
-            return server_resolved
+            return pinned
     if child_path is not None and shutil.which(path, path=child_path):
         return path
-    return server_resolved or path
+    return os.path.abspath(server_resolved) if server_resolved else path
 
 
 def _subagent_env() -> dict[str, str]:
@@ -1040,13 +1042,18 @@ class GptmeToolBridge:
             else _SMART_MODE_SUBPROCESS_TIMEOUT_SECONDS
         )
 
-        # Pin the server's gptme when stripping the venv would leave a
-        # different install on PATH; otherwise resolve against the spawn env.
+        # Pin the server's gptme (and timeout) when stripping the venv would
+        # leave a different install on PATH, or drop the binary entirely.
         subagent_env = _subagent_env()
         gptme_executable = _resolve_subagent_executable(self.gptme_path, subagent_env)
-        if _TIMEOUT_BINARY_AVAILABLE:
+        timeout_bin = (
+            _resolve_subagent_executable("timeout", subagent_env)
+            if _TIMEOUT_BINARY_AVAILABLE
+            else None
+        )
+        if timeout_bin:
             cmd = [
-                "timeout",
+                timeout_bin,
                 "--signal=TERM",
                 "--kill-after=5s",
                 f"{subprocess_timeout_seconds}s",
