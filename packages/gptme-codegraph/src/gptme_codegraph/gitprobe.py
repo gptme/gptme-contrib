@@ -105,15 +105,23 @@ def _is_git_ignored(directory: Path, prefix: str) -> bool | None:
     return None
 
 
-def _contents_ignored(directory: Path) -> bool:
-    """Whether every direct child of ``directory`` is ignored.
+def _contents_ignored(directory: Path, prefix: str) -> bool:
+    """Whether ``directory`` ignores its own contents.
 
     A self-ignoring directory (a ``.gitignore`` containing ``*``, as ``.venv``,
     ``.pytest_cache`` and ``.ruff_cache`` ship) is not reported ignored by
     ``_is_git_ignored``: its rules apply to the contents, not the directory.
     Its children are, so discovery should treat it like an ignored directory.
-    An allowlist ``.gitignore`` (``*`` plus negations) keeps some children
-    unignored and is unaffected. Any probe failure answers ``False``.
+
+    "Every child happens to be ignored" is not enough. A parent rule such as
+    ``gen/*.py`` ignores a ``gen/`` directory's sources without the directory
+    ignoring itself, and there the empty git listing must stay authoritative;
+    otherwise indexing would flip with unrelated non-source siblings. So the
+    answer is yes only when the rule that decides every child lives in
+    ``directory/.gitignore``, which ``prefix`` (``directory`` relative to the
+    work-tree top level) names. An allowlist ``.gitignore`` (``*`` plus
+    negations) keeps some children unignored and is unaffected. Any probe
+    failure answers ``False``.
     """
     base = os.path.realpath(directory)
     try:
@@ -124,7 +132,7 @@ def _contents_ignored(directory: Path) -> bool:
         return False
     try:
         result = subprocess.run(
-            ["git", "check-ignore", "-z", "--stdin", "--no-index"],
+            ["git", "check-ignore", "-v", "-z", "--stdin", "--no-index"],
             cwd=base,
             input=b"".join(os.fsencode(os.path.join(base, n)) + b"\0" for n in names),
             capture_output=True,
@@ -134,7 +142,16 @@ def _contents_ignored(directory: Path) -> bool:
         return False
     if result.returncode != 0:
         return False
-    return len([p for p in result.stdout.split(b"\0") if p]) == len(names)
+    # -v -z emits four NUL-terminated fields per match: source, line, pattern,
+    # pathname. The source is relative to the work-tree top level, so a rule
+    # from the directory's own .gitignore is ``<prefix>.gitignore``.
+    # ``check-ignore`` reports only the rule that decides each path, so this is
+    # the winning rule even when a parent also matches.
+    expected = os.fsencode(prefix + ".gitignore")
+    fields = [f for f in result.stdout.split(b"\0") if f]
+    if len(fields) != 4 * len(names):  # not every child matched
+        return False
+    return all(source == expected for source in fields[0::4])
 
 
 def _git_source_files(directory: Path, extensions: Iterable[str]) -> set[str] | None:

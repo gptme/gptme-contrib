@@ -361,8 +361,15 @@ def _iter_source_files(directory: Path) -> list[Path]:
     if prefix is not None and _is_git_ignored(directory, prefix) is False:
         listed = _git_source_files(directory, _SOURCE_EXTENSIONS)
         # A self-ignoring directory lists nothing; treat it as ignored, like
-        # its children already are, instead of returning [] for it alone.
-        if listed is not None and (listed or not _contents_ignored(directory)):
+        # its children already are, instead of returning [] for it alone. The
+        # work-tree root is never ignored, so it keeps the empty listing.
+        self_ignoring = (
+            listed is not None
+            and not listed
+            and prefix != ""
+            and _contents_ignored(directory, prefix)
+        )
+        if listed is not None and not self_ignoring:
             # The index can still list files deleted from the worktree. An
             # empty result is authoritative: falling back to rglob would pick
             # up files git ignores.

@@ -220,6 +220,27 @@ def test_iter_source_files_self_ignoring_directory_matches_its_children(tmp_path
     assert core._iter_source_files(repo) == []
 
 
+def test_iter_source_files_parent_ignored_sources_stay_unindexed(tmp_path):
+    # A parent rule that ignores a directory's sources (`gen/*.py`) is not the
+    # directory ignoring itself. The empty git listing stays authoritative, and
+    # the answer must not depend on unrelated non-source siblings
+    # (gptme/gptme-contrib#3616 review).
+    repo = _repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("gen/*.py\n")
+    gen = repo / "gen"
+    gen.mkdir()
+    (gen / "out.py").write_text("def f():\n    pass\n")
+    assert core._iter_source_files(gen) == []
+    # An untracked non-source sibling leaves it alone ...
+    (gen / "README.md").write_text("# notes\n")
+    assert core._iter_source_files(gen) == []
+    # ... and so does a tracked one.
+    _git(repo, "add", "-f", "gen/README.md")
+    assert core._iter_source_files(gen) == []
+    # The repo root is never treated as self-ignoring either.
+    assert core._iter_source_files(repo) == []
+
+
 def test_iter_source_files_ignored_directory_with_force_added_file(tmp_path):
     # ``git add -f vendor/a.py`` makes ``ls-files`` list one file in an ignored
     # directory; discovery must not flip between "one file" and "all files".
