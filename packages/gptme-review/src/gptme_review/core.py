@@ -7494,63 +7494,6 @@ def finding_diff(
     }
 
 
-def merge_suppressions(
-    suppressed: Sequence[dict], new_entries: Iterable[dict]
-) -> tuple[list[dict], list[dict]]:
-    """Add *new_entries* to the ledger, one per fingerprint; return (ledger, added).
-
-    A known fingerprint is skipped, except that an explicit dismissal replaces
-    an earlier ``why="resolved"`` entry (#3573).
-
-    ``added`` mirrors ``merged``: an entry replaced later in the same batch is
-    dropped from both, so callers never log a suppression that was not
-    persisted.
-    """
-    merged = list(suppressed)
-    added: list[dict] = []
-    for entry in new_entries:
-        fp = entry.get("fp")
-        existing = [e for e in merged if e.get("fp") == fp]
-        if existing:
-            if entry.get("why") == "resolved" or any(
-                e.get("why") != "resolved" for e in existing
-            ):
-                continue
-            merged = [e for e in merged if e.get("fp") != fp]
-            added = [e for e in added if e.get("fp") != fp]
-        merged.append(entry)
-        added.append(entry)
-    return merged, added
-
-
-def select_suppression(
-    finding: Mapping[str, object],
-    suppressed: Sequence[Mapping[str, object]],
-) -> Mapping[str, object] | None:
-    """Pick the entry that decides *finding*, or None if nothing matches.
-
-    The strongest match wins: an explicit dismissal must not be shadowed by an
-    earlier ``why="resolved"`` entry for the same finding (#3573). Among several
-    non-resolved entries the last one wins, so the diff guard anchors on the
-    dismissal a human made most recently rather than an older, superseded one.
-
-    Both the muting decision (`filter_suppressed`) and the diff guard
-    (`guarded_filter_suppressed`) must select through this helper: if they
-    disagree, the guard checks an anchor the suppression never used.
-    """
-    chosen: Mapping[str, object] | None = None
-    fallback: Mapping[str, object] | None = None
-    for entry in suppressed:
-        if not matches_entry(finding, entry):
-            continue
-        if entry.get("why") == "resolved":
-            if fallback is None:
-                fallback = entry
-            continue
-        chosen = entry
-    return chosen if chosen is not None else fallback
-
-
 def filter_suppressed(
     findings: Sequence[dict],
     suppressed: Sequence[Mapping[str, object]],
@@ -7640,6 +7583,9 @@ def filter_suppressed(
     muted: list[dict] = []
 
     touched = removed_lines(diff) if (diff and base_head) else {}
+
+    # Local import: suppressions imports matches_entry from this module.
+    from .suppressions import select_suppression
 
     for f in findings:
         suppression = select_suppression(f, suppressed)

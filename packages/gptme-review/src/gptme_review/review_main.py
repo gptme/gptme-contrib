@@ -20,8 +20,8 @@ from datetime import UTC, datetime
 from typing import cast
 
 from gptme_review import lifecycle
-from gptme_review.core import merge_suppressions
 from gptme_review.shard import Shard
+from gptme_review.suppressions import merge_suppressions
 from gptme_review.sweep_outcome import (
     SUPERSEDED_MARKER,
     TOO_LARGE_MARKER,

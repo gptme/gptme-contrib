@@ -2,12 +2,8 @@
 
 from __future__ import annotations
 
-from gptme_review.core import (
-    filter_suppressed,
-    merge_suppressions,
-    select_suppression,
-    suppression_entry,
-)
+from gptme_review.core import filter_suppressed, suppression_entry
+from gptme_review.suppressions import merge_suppressions, select_suppression
 from gptme_review.writer import guarded_filter_suppressed
 
 FINDING = {
