@@ -90,7 +90,6 @@ from gptme_review.core import (
     review,
     review_api_key,
     select_aspects,
-    select_suppression,
     summary_disclaims_coverage,
     suppression_entry,
 )
@@ -1622,10 +1621,10 @@ def guarded_filter_suppressed(
 
     The PR diff must never be the guard's input: it always contains the lines a
     finding was written against, so it would re-enable every suppression. Each
-    muted finding is instead re-checked against the incremental diff from the
-    commit its dismissal was anchored to (``entry["head"]``) up to ``head_sha``.
-    Unstamped entries, and entries whose diff cannot be decided, keep
-    suppressing — the library's own default.
+    muted finding is instead re-checked against the incremental diff from every
+    commit one of its dismissals was anchored to (``entry["head"]``) up to
+    ``head_sha``. Unstamped entries, and entries whose diff cannot be decided,
+    keep suppressing — the library's own default.
 
     Diffs are fetched only for heads that actually muted something, once each.
     """
@@ -1636,23 +1635,27 @@ def guarded_filter_suppressed(
     diffs: dict[str, str | None] = {}
     revived: set[int] = set()
     for f in muted:
-        entry = select_suppression(f, suppressed)
-        base = str((entry or {}).get("head") or "")
-        if (
-            not entry
-            or not base
-            or head_sha.startswith(base)
-            or base.startswith(head_sha)
-        ):
-            continue
-        if base not in diffs:
-            diffs[base] = fetch(base)
-        diff = diffs[base]
-        if not diff:
-            continue
-        back, _ = filter_suppressed([f], [entry], diff, base_head=base)
-        if back:
-            revived.add(id(f))
+        # Anchor on every stamped dismissal, not just the selected one: a
+        # re-dismissal recorded without a head stamp (rejected_findings omits
+        # it when original_commit_id is unavailable) must not hide an earlier
+        # dismissal whose lines were rewritten. Erring toward one repeated
+        # comment beats burying a real finding.
+        entries = [
+            e for e in suppressed if e.get("why") != "resolved" and matches_entry(f, e)
+        ]
+        for entry in entries:
+            base = str(entry.get("head") or "")
+            if not base or head_sha.startswith(base) or base.startswith(head_sha):
+                continue
+            if base not in diffs:
+                diffs[base] = fetch(base)
+            diff = diffs[base]
+            if not diff:
+                continue
+            back, _ = filter_suppressed([f], [entry], diff, base_head=base)
+            if back:
+                revived.add(id(f))
+                break
     if not revived:
         return kept, muted
     still_muted = {id(f) for f in muted} - revived

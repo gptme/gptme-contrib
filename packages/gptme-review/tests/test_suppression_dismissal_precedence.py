@@ -63,6 +63,21 @@ def test_diff_guard_anchors_on_the_dismissal_not_the_resolved_entry():
     assert (len(kept), len(muted)) == (1, 0)
 
 
+def test_diff_guard_checks_every_stamped_dismissal():
+    """A later unstamped re-dismissal must not hide an earlier stamped anchor."""
+    stamped = {**_e("dismissed"), "head": "bbbbbbb"}
+    unstamped = _e("dismissed")
+
+    kept, muted = guarded_filter_suppressed(
+        [FINDING],
+        [stamped, unstamped],
+        repo="gptme/gptme-contrib",
+        head_sha="ccccccc",
+        diff_for=lambda base: DIFF_REWRITES_LINE_4 if base == "bbbbbbb" else None,
+    )
+    assert (len(kept), len(muted)) == (1, 0)
+
+
 def test_dismissal_after_resolved_still_mutes():
     kept, muted = filter_suppressed([FINDING], [_e("resolved"), _e("dismissed")])
     assert (len(kept), len(muted)) == (0, 1)
