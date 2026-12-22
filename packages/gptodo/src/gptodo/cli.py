@@ -908,8 +908,6 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
         tasks.sort(key=lambda t: t.created)
 
     # Bound the output. Machine formats stay complete unless --limit is explicit.
-    # The pre-truncation list is kept so the table summary still describes the
-    # whole filtered set rather than the displayed page.
     filtered_tasks = tasks
     if limit is None:
         limit = 0 if (output_json or output_jsonl) else DEFAULT_LIST_LIMIT
@@ -1037,9 +1035,7 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
                 dep_str = ", ".join(dep_strs)
                 console.print(f"  {task_store_key(task)} ({enum_id}) -> {dep_str}")
 
-    # Print summary over the whole filtered set, not just the displayed page:
-    # `Total` is the workspace count and the state breakdown covers every
-    # filtered task, matching pre---limit behaviour.
+    # Print summary over the whole filtered set, not just the displayed page.
     state_counts: Dict[str, int] = {}
     for task in filtered_tasks:
         emoji = STATE_EMOJIS.get(task.state or "untracked", "•")
@@ -1048,10 +1044,7 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
     summary = [f"{count} {state}" for state, count in state_counts.items()]
     console.print(f"\nTotal: {len(filtered_tasks)} tasks ({', '.join(summary)})")
     if omitted:
-        console.print(
-            f"Showing {len(tasks)} of {len(filtered_tasks)}; "
-            f"{omitted} more task(s) omitted, --limit 0 shows all."
-        )
+        console.print(f"{omitted} more task(s) omitted; --limit 0 shows all.")
 
 
 @cli.command("browse-list", hidden=True)

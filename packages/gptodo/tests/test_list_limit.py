@@ -69,7 +69,6 @@ def test_summary_counts_the_whole_filtered_set_not_the_page(tasks_dir: Path) -> 
     assert out.count("task-") == DEFAULT_LIST_LIMIT
     assert f"Total: {N} tasks ({N} 📋)" in out
     assert f"Total: {DEFAULT_LIST_LIMIT} tasks" not in out
-    assert f"Showing {DEFAULT_LIST_LIMIT} of {N};" in out
 
 
 def test_summary_state_breakdown_includes_hidden_tasks(tmp_path: Path, monkeypatch) -> None:
