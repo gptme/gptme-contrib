@@ -110,8 +110,10 @@ def _rejecting_reply(cid, parent, login, association):
 
 
 @pytest.mark.parametrize("association", ["NONE", "CONTRIBUTOR", "FIRST_TIMER", ""])
-def test_rejecting_reply_without_write_access_dismisses_nothing(alice_io, association):
-    """A commenter without write access, e.g. a contributor PR's author, cannot
+def test_rejecting_reply_from_untrusted_association_dismisses_nothing(
+    alice_io, association
+):
+    """A commenter outside OWNER/MEMBER/COLLABORATOR, e.g. a contributor PR's author, cannot
     dismiss a reviewer finding by replying under it (#3610 follow-up)."""
     w = writer.bind_io(alice_io)
     comments = [
@@ -130,7 +132,7 @@ def test_rejecting_reply_without_write_access_dismisses_nothing(alice_io, associ
         ("alice-agent", "NONE"),  # the reviewer login itself
     ],
 )
-def test_rejecting_reply_from_reviewer_or_write_access_dismisses(
+def test_rejecting_reply_from_reviewer_or_trusted_association_dismisses(
     alice_io, login, association
 ):
     w = writer.bind_io(alice_io)
