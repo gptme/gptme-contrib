@@ -946,3 +946,51 @@ def test_symlink_refusal_does_not_fabricate_a_name_collision(tmp_path: Path):
         "name collision" in warning for warning in verdict.migration_preview["warnings"]
     )
     assert preview_migration(tmp_path).safe_to_proceed is False
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable directories",
+)
+def test_unsearchable_directory_is_reported_once_not_per_child(tmp_path: Path):
+    """An unsearchable parent still lists names, so the walk tries each child.
+
+    Only the unsearchable directory itself is a finding; reporting its children
+    as separate unreachable entries is phantom noise for the operator.
+    """
+    ws = tmp_path / "workspace"
+    locked = ws / "locked"
+    (locked / "sub1").mkdir(parents=True)
+    (locked / "sub2").mkdir()
+    (locked / "note.md").write_text("ok\n", encoding="utf-8")
+
+    locked.chmod(0o444)
+    try:
+        result = audit_workspace(tmp_path)
+        assert [verdict.path for verdict in result.verdicts] == ["workspace/locked"]
+        preview = preview_migration(tmp_path)
+        assert [item["path"] for item in preview.requires_operator] == [
+            "workspace/locked"
+        ]
+    finally:
+        locked.chmod(0o755)
+
+
+def test_uninspectable_content_does_not_fabricate_a_name_collision(tmp_path: Path):
+    """A file whose content was never inspected has a path name, not a memory name.
+
+    Both copies are refused and surfaced; claiming one shadows the other by
+    memory name is a claim the auditor never read.
+    """
+    ws = tmp_path / "workspace"
+    for layer in ("project", "user"):
+        note = ws / layer / "notes.md"
+        note.parent.mkdir(parents=True)
+        note.write_bytes("plain notes\n".encode("utf-16-le"))
+
+    result = audit_workspace(tmp_path)
+    assert result.conflicts == []
+    for verdict in result.verdicts:
+        assert verdict.migration_preview["action"] == "refuse"
+        assert verdict.provenance["inspected"] is False
+    assert preview_migration(tmp_path).safe_to_proceed is False

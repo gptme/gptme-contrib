@@ -514,7 +514,12 @@ def classify_file(
         classification=classification,
         confidence=confidence,
         rationale=_safe_metadata(rationale),
-        provenance={"layer": layer, "name": name, "supersedes": supersedes},
+        provenance={
+            "layer": layer,
+            "name": name,
+            "supersedes": supersedes,
+            "inspected": inspectable,
+        },
         migration_preview={
             "action": action,
             "target_layer": layer if migrates else None,
@@ -611,6 +616,12 @@ def audit_workspace(root: str | Path) -> AuditResult:
 
     def _on_walk_error(err: OSError) -> None:
         failed = Path(err.filename) if err.filename else scan_root
+        # A subdirectory of a directory already reported unreadable is not an
+        # independent finding: an unsearchable parent still lists its names, so
+        # the walk tries (and fails) to descend into each child. Blame the
+        # parent once instead of reporting unreachable phantom entries.
+        if any(parent in unreadable_dirs for parent in failed.parents):
+            return
         unreadable_dirs.add(failed)
 
     for dirpath, dirnames, filenames in os.walk(
