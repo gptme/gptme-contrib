@@ -9,7 +9,11 @@ import pytest
 
 from gptme_sessions.judge import write_alignment_grade
 from gptme_sessions.record import SessionRecord
-from gptme_sessions.session_tree import _collect_local_subagents, read_session_tree
+from gptme_sessions.session_tree import (
+    _collect_local_subagents,
+    read_session_tree,
+    read_subagent_metadata,
+)
 from gptme_sessions.spans import extract_spans_from_cc_jsonl
 from gptme_sessions.store import SessionStore
 
@@ -220,3 +224,21 @@ def test_read_session_tree_tolerates_non_string_tool_use_id(
     assert len(tree.subagents) == 1
     assert tree.subagents[0].tool_use_id is None
     assert tree.subagents[0].spawn_depth == 1
+
+
+def test_read_subagent_metadata_decodes_utf8_regardless_of_locale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A UTF-8 sidecar must decode the same way when the locale default is cp1252."""
+    child_jsonl = tmp_path / "agent-1.jsonl"
+    child_jsonl.with_suffix(".meta.json").write_text(
+        json.dumps({"description": "č"}, ensure_ascii=False), encoding="utf-8"
+    )
+    real_read_text = Path.read_text
+
+    def cp1252_read_text(path: Path, encoding: str | None = None, errors=None) -> str:
+        return real_read_text(path, encoding or "cp1252", errors)
+
+    monkeypatch.setattr(Path, "read_text", cp1252_read_text)
+
+    assert read_subagent_metadata(child_jsonl) == {"description": "č"}

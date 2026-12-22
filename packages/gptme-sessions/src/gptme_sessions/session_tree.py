@@ -773,7 +773,7 @@ def read_subagent_metadata(path: Path) -> dict:
     native = path.name == "conversation.jsonl"
     meta_path = path.parent / "subagent-meta.json" if native else path.with_suffix(".meta.json")
     try:
-        meta = json.loads(meta_path.read_text())
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     if not isinstance(meta, dict):
