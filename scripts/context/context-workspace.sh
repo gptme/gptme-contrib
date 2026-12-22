@@ -20,12 +20,27 @@ pushd "$AGENT_DIR" > /dev/null
 
 echo -e "# Workspace structure\n"
 
-TREE_HARNESS="$(LANG=C tree -a --dirsfirst --noreport . -L 1)"
-TREE_TASKS="$(LANG=C tree -a --dirsfirst --noreport ./tasks 2>/dev/null || echo '(no tasks directory)')"
-TREE_PROJECTS="$(LANG=C tree -a --dirsfirst --noreport ./projects -L 1 2>/dev/null || echo '(no projects directory)')"
-TREE_JOURNAL="$(LANG=C tree -a --dirsfirst --noreport ./journal 2>/dev/null || echo '(no journal directory)')"
-TREE_KNOWLEDGE="$(LANG=C tree -a -L 2 --dirsfirst --noreport ./knowledge 2>/dev/null || echo '(no knowledge directory)')"
-TREE_PEOPLE="$(LANG=C tree -a --dirsfirst --noreport ./people 2>/dev/null || echo '(no people directory)')"
+# `tree` is recommended, not required (the agent template's install-deps.sh),
+# and stock Debian/Ubuntu/Docker images lack it. Fall back to `find` so a fresh
+# agent keeps its workspace overview, and only report a directory as missing
+# when it actually is.
+list_dir() {
+    local dir="$1" depth="$2" missing="$3"
+    if [ ! -d "$dir" ]; then
+        echo "$missing"
+    elif command -v tree > /dev/null 2>&1; then
+        LANG=C tree -a --dirsfirst --noreport ${depth:+-L "$depth"} "$dir" || true
+    else
+        find "$dir" ${depth:+-maxdepth "$depth"} | LC_ALL=C sort || true
+    fi
+}
+
+TREE_HARNESS="$(list_dir . 1 '')"
+TREE_TASKS="$(list_dir ./tasks '' '(no tasks directory)')"
+TREE_PROJECTS="$(list_dir ./projects 1 '(no projects directory)')"
+TREE_JOURNAL="$(list_dir ./journal '' '(no journal directory)')"
+TREE_KNOWLEDGE="$(list_dir ./knowledge 2 '(no knowledge directory)')"
+TREE_PEOPLE="$(list_dir ./people '' '(no people directory)')"
 
 cat << EOF
 \`\`\`tree $AGENT_DIR
