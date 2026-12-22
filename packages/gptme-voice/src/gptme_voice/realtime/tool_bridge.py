@@ -251,6 +251,21 @@ class _SubagentProcess:
         return stdout, stderr
 
 
+def _resolve_subagent_executable(path: str) -> str:
+    """Resolve a bare command name against the server's own ``PATH``.
+
+    ``_subagent_env()`` removes the server venv's ``bin`` from the child's
+    ``PATH``, and ``Popen``/``timeout`` resolve the subagent command through
+    that same ``PATH``. A bare ``gptme`` that only exists in the venv would
+    therefore stop resolving, which breaks a single-venv deployment (gptme and
+    the voice server installed together). Resolve it first, while the server's
+    ``PATH`` is still intact.
+    """
+    if os.sep in path or (os.altsep is not None and os.altsep in path):
+        return path
+    return shutil.which(path) or path
+
+
 def _subagent_env() -> dict[str, str]:
     """Return the subagent environment without the voice server's own venv.
 
@@ -1007,20 +1022,22 @@ class GptmeToolBridge:
             else _SMART_MODE_SUBPROCESS_TIMEOUT_SECONDS
         )
 
+        # Resolve before the spawn env strips the server venv from PATH.
+        gptme_executable = _resolve_subagent_executable(self.gptme_path)
         if _TIMEOUT_BINARY_AVAILABLE:
             cmd = [
                 "timeout",
                 "--signal=TERM",
                 "--kill-after=5s",
                 f"{subprocess_timeout_seconds}s",
-                self.gptme_path,
+                gptme_executable,
                 "--non-interactive",
                 "--context",
                 "files",
             ]
         else:
             cmd = [
-                self.gptme_path,
+                gptme_executable,
                 "--non-interactive",
                 "--context",
                 "files",

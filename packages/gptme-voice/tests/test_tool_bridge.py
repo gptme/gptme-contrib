@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import shutil
 import signal
 import time
 from pathlib import Path
@@ -14,6 +15,13 @@ from gptme_voice.realtime.tool_bridge import (
     _TIMEOUT_BINARY_AVAILABLE,
     GptmeToolBridge,
 )
+
+
+def _gptme() -> str:
+    """The subagent binary is resolved to an absolute path before spawning."""
+    resolved = shutil.which("gptme")
+    assert resolved is not None, "the test environment must have gptme installed"
+    return resolved
 
 
 @pytest.mark.asyncio
@@ -177,7 +185,7 @@ def test_execute_uses_legacy_env_override_for_smart_model() -> None:
             f"{_SMART_MODE_SUBPROCESS_TIMEOUT_SECONDS}s",
         )
         assert args[4:11] == (
-            "gptme",
+            _gptme(),
             "--non-interactive",
             "--context",
             "files",
@@ -246,7 +254,7 @@ def test_execute_uses_smart_model_override_without_touching_fast() -> None:
             f"{_SMART_MODE_SUBPROCESS_TIMEOUT_SECONDS}s",
         )
         assert args[4:11] == (
-            "gptme",
+            _gptme(),
             "--non-interactive",
             "--context",
             "files",
@@ -339,7 +347,7 @@ def test_execute_smart_mode_keeps_context_loading() -> None:
             "--signal=TERM",
             "--kill-after=5s",
             f"{_SMART_MODE_SUBPROCESS_TIMEOUT_SECONDS}s",
-            "gptme",
+            _gptme(),
             "--non-interactive",
             "--context",
             "files",
