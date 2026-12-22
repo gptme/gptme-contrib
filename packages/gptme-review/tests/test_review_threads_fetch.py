@@ -60,6 +60,64 @@ def test_genuinely_empty_list_is_not_an_error():
     assert len(calls) == 1
 
 
+def _paged(nodes: list[dict], total: int, cursor: str | None) -> dict:
+    """A page that declares more pages via `hasNextPage`."""
+    return {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "reviewThreads": {
+                        "totalCount": total,
+                        "nodes": nodes,
+                        "pageInfo": {"hasNextPage": True, "endCursor": cursor},
+                    }
+                }
+            }
+        }
+    }
+
+
+def test_later_page_unreadable_raises_instead_of_returning_partial():
+    """A failed page 2 must not leave page 1 looking like the whole list."""
+    nodes = [{"id": "T0", "isResolved": False, "isOutdated": False}]
+    w, _ = _bound([_paged(nodes, 2, "c1"), None])
+    with pytest.raises(ReviewError, match="cannot read review threads"):
+        w.fetch_review_threads("o/r", 1, _max_retries=1, _retry_delay=0)
+
+
+def test_missing_cursor_with_next_page_raises():
+    w, _ = _bound([_paged([], 5, None)])
+    with pytest.raises(ReviewError, match="cannot read review threads"):
+        w.fetch_review_threads("o/r", 1, _max_retries=1, _retry_delay=0)
+
+
+def test_page_cap_exhausted_raises():
+    """Hitting MAX_THREAD_PAGES while more pages remain is a truncated list."""
+    responses: list[object] = [
+        _paged([], 100, f"c{i}") for i in range(writer.MAX_THREAD_PAGES)
+    ]
+    w, _ = _bound(responses)
+    with pytest.raises(ReviewError, match="cannot read review threads"):
+        w.fetch_review_threads("o/r", 1, _max_retries=1, _retry_delay=0)
+
+
+def test_graphql_errors_with_partial_data_raises():
+    """A non-empty `errors` array alongside data means the data is partial."""
+    page = _page([], 0)
+    page["errors"] = [{"message": "timeout"}]
+    w, _ = _bound([page])
+    with pytest.raises(ReviewError, match="cannot read review threads"):
+        w.fetch_review_threads("o/r", 1, _max_retries=1, _retry_delay=0)
+
+
+def test_retry_after_truncated_page_recovers():
+    """A truncated attempt is not a fallback; the retry can still return all."""
+    nodes = [{"id": "T0", "isResolved": False, "isOutdated": False}]
+    w, _ = _bound([_paged(nodes, 2, "c1"), None, _page(nodes, 1)])
+    threads = w.fetch_review_threads("o/r", 1, _max_retries=2, _retry_delay=0)
+    assert [t["id"] for t in threads] == ["T0"]
+
+
 def test_unreadable_retry_keeps_earlier_readable_list():
     """A readable-but-lagging list followed by an unreadable retry must not raise.
 

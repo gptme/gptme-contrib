@@ -1991,7 +1991,12 @@ def fetch_review_threads(
         threads: list[dict] = []
         cursor: str | None = None
         declared_total: int | None = None
-        readable = False
+        # Only a pagination that reaches `hasNextPage == false` is a readable
+        # list. Every other exit — a failed later page, a missing cursor, the
+        # page cap, or a GraphQL `errors` array alongside partial data — yields
+        # a silently truncated list, which must not be mistaken for "all
+        # threads" (gptme-contrib#3575, erbot review 2026-12-22).
+        complete = False
         for _ in range(MAX_THREAD_PAGES):
             cmd = [
                 "api",
@@ -2010,13 +2015,16 @@ def fetch_review_threads(
             data = _io.gh_json(cmd)
             if not isinstance(data, dict):
                 break
+            if data.get("errors"):
+                # GraphQL can serve partial `data` alongside a non-empty
+                # `errors` array; the missing portion would be dropped.
+                break
             pr = (
                 ((data.get("data") or {}).get("repository") or {}).get("pullRequest")
             ) or {}
             block = pr.get("reviewThreads")
             if not isinstance(block, dict):
                 break
-            readable = True
             if declared_total is None:
                 raw_count = block.get("totalCount")
                 if isinstance(raw_count, int):
@@ -2027,15 +2035,22 @@ def fetch_review_threads(
                 threads.append(_thread_node_to_dict(node))
             page = block.get("pageInfo") or {}
             if not page.get("hasNextPage"):
+                complete = True
                 break
             cursor = page.get("endCursor")
             if not cursor:
                 break
 
+        readable = complete
+
         # Supplement: GitHub's eventual consistency can cause `first:100` to return
         # fewer nodes than totalCount for a just-published thread. Fetch from the
         # tail with `last:` to capture the missing ones, deduplicated by id.
-        if isinstance(declared_total, int) and declared_total > len(threads):
+        if (
+            complete
+            and isinstance(declared_total, int)
+            and declared_total > len(threads)
+        ):
             missing = min(declared_total - len(threads), _MAX_SUPPLEMENT_THREADS)
             tail_cmd = [
                 "api",
