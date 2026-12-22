@@ -98,8 +98,7 @@ from twitter.llm import (
     process_tweet,
     verify_draft,
 )
-from twitter.pm_mentions import pm_owned_mention_ids as _pm_owned_mention_ids
-from twitter.pm_mentions import pm_unclassified as _pm_unclassified
+from twitter.pm_mentions import pm_defers as _pm_defers
 from twitter.reply_coverage import find_replies_covering_message
 from twitter.twitter import (
     POST_DEDUP_TTL,
@@ -2382,12 +2381,6 @@ def process_timeline_tweets(
             except Exception:
                 continue
 
-    # Mentions the PM mention detector handed to a full session are answered
-    # there. Replying from this pipeline first would block that session's reply
-    # (duplicate guard) and cost the quality the cut-over is for. Applied for every
-    # source: a followed user's "@handle ..." tweet also reaches the home timeline.
-    _replied_tweet_ids |= _pm_owned_mention_ids()
-
     console.print(f"\n[bold]Processing tweets from {source}[/bold]")
     console.print(f"[blue]Existing drafts: {existing_drafts}")
     if max_drafts:
@@ -2431,15 +2424,17 @@ def process_timeline_tweets(
             author = user_lookup.get(tweet.author_id)
             author_username = author.username if author else str(tweet.author_id)
 
-            # A trusted user's mention the PM detector has not classified yet: hold
-            # it, since the detector may route it to a session (it runs less often
-            # than this loop polls). Banter/untrusted/stale get handled next poll.
-            if (
+            # The PM mention pipeline answers session-routed mentions, and trusted
+            # mentions it has not classified yet (it runs less often than this loop
+            # polls). Replying here first blocks the session's reply (duplicate
+            # guard). Applied to every source: a followed user's "@handle ..."
+            # tweet also reaches the home timeline.
+            if _pm_defers(
+                tweet_id_str,
                 (from_mentions or f"@{own_username}".lower() in tweet.text.lower())
-                and is_trusted_user(author_username)
-                and _pm_unclassified(tweet_id_str)
+                and is_trusted_user(author_username),
             ):
-                console.print(f"[yellow]Skip: {tweet_id_str} awaits PM classification")
+                console.print(f"[yellow]Skip: {tweet_id_str} is PM-owned or pending")
                 continue
 
             # Determine whether the account can reply to this tweet (restricted

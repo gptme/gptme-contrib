@@ -24,30 +24,21 @@ def _ledger_items() -> dict | None:
     return items if isinstance(items, dict) else None
 
 
-def pm_unclassified(tweet_id: str) -> bool:
-    """True when the ledger is readable and the PM detector has not seen this id yet.
+def pm_defers(tweet_id: str, hold_if_unclassified: bool) -> bool:
+    """True when the PM pipeline owns this mention, so this loop must not reply.
 
-    The detector runs less often than this loop polls, so a new trusted-user mention
-    reaches the loop first. Holding it until the detector classifies it (session,
-    banter, untrusted, stale) is what lets a session answer it. Unconfigured or
-    unreadable means no hold.
-    """
-    items = _ledger_items()
-    return items is not None and str(tweet_id) not in items
-
-
-def pm_owned_mention_ids() -> set[str]:
-    """Mention ids that the PM mention ledger routed to a session.
-
-    The ledger path comes from ``TWITTER_PM_MENTIONS_LEDGER``. Unset or missing
-    means no ids are owned, so this pipeline behaves as before. A ledger that is
-    set but unreadable is logged: the PM detector writes it from another process.
+    One ledger read decides both cases, so a detector write between two reads
+    cannot slip a session-routed id past both. Owned: the ledger marks the id
+    ``session``. Held: ``hold_if_unclassified`` and the detector has not seen the id
+    yet. The detector runs less often than this loop polls, so a new trusted-user
+    mention reaches the loop first; holding it until the detector classifies it
+    (session, banter, untrusted, stale) lets a session answer it. Unconfigured or
+    unreadable ledger means no deferral.
     """
     items = _ledger_items()
     if items is None:
-        return set()
-    return {
-        str(tweet_id)
-        for tweet_id, item in items.items()
-        if isinstance(item, dict) and item.get("status") == "session"
-    }
+        return False
+    item = items.get(str(tweet_id))
+    if item is None:
+        return hold_if_unclassified
+    return isinstance(item, dict) and item.get("status") == "session"
