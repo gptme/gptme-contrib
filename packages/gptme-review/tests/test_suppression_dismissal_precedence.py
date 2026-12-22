@@ -68,6 +68,15 @@ def test_stamped_re_dismissal_refreshes_the_anchor():
     assert added == [merged[0]]
 
 
+def test_same_head_re_dismissal_is_not_re_persisted():
+    """Callers re-derive stamped dismissals every sweep; an identical one is a no-op."""
+    standing = {**_e("dismissed"), "head": "bbbbbbb"}
+    again = {**_e("dismissed"), "head": "bbbbbbb"}
+    merged, added = merge_suppressions([standing], [again])
+    assert merged == [standing]
+    assert added == []
+
+
 def test_unstamped_re_dismissal_keeps_the_stamped_anchor():
     stamped = {**_e("dismissed"), "head": "bbbbbbb"}
     merged, added = merge_suppressions([stamped], [_e("dismissed")])

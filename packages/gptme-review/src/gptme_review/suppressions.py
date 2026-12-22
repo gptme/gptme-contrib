@@ -23,7 +23,10 @@ def merge_suppressions(
     refreshes the anchor of a standing one — otherwise a human re-dismissing
     the same finding at a newer head could never stop the diff guard from
     reviving it. An unstamped re-dismissal only loses information, so it is
-    skipped.
+    skipped, and a re-dismissal stamped at the *same* head the ledger already
+    holds is a no-op: the callers re-derive one stamped dismissal per rejected
+    thread on every sweep, so re-persisting it would report and reorder every
+    long-settled dismissal each round.
 
     ``added`` mirrors ``merged``: an entry replaced later in the same batch is
     dropped from both, so callers never log a suppression that was not
@@ -39,6 +42,14 @@ def merge_suppressions(
                 continue
             standing = any(e.get("why") != "resolved" for e in existing)
             if standing and not entry.get("head"):
+                continue
+            if any(
+                e.get("why") != "resolved"
+                and e.get("head")
+                and e.get("head") == entry.get("head")
+                and (e.get("why") or "dismissed") == (entry.get("why") or "dismissed")
+                for e in existing
+            ):
                 continue
             merged = [e for e in merged if e.get("fp") != fp]
             added = [e for e in added if e.get("fp") != fp]
