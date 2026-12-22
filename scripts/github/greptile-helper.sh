@@ -749,8 +749,12 @@ _our_trigger_status() {
     local comment_info
     # Paginate first, then filter (--paginate + --jq applies per-page).
     # Also compute count_since_review = number of our triggers after review_cutoff (for max-retries guard).
+    # Match the anchored trigger regex, not any comment mentioning "greptileai".
+    # The loose match counted our own replies (which quote the command) and other
+    # mentions, so three of those could exhaust MAX_RE_TRIGGERS without a single
+    # real trigger. _total_trigger_count already uses this anchored form.
     comment_info=$(_issue_comments_json | jq '
-          [.[][] | select(.user.login == "'"${GITHUB_AUTHOR}"'" and (.body | test("greptileai"; "i")))]
+          [.[][] | select(.user.login == "'"${GITHUB_AUTHOR}"'" and (.body | test("^@greptileai review( comment)?(\\s|$)")))]
           | sort_by(.created_at)
           | {
               last: last,

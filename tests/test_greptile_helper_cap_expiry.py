@@ -59,6 +59,13 @@ def test_exhausted_cycle_cap_expires_to_backoff(
     result, gh_log = _run_helper("trigger", fixture, capture_gh_log=True)
     assert result.returncode == 0, result.stderr
     assert not gh_log, f"cap must still block posting, got: {gh_log}"
+    # The stdout must distinguish the two skip reasons; otherwise a test that
+    # only checks exit 0 + no post cannot tell in-progress from capped.
+    if expected == "backoff":
+        assert "BACKOFF" in result.stdout
+    else:
+        assert "in-flight" in result.stdout
+        assert "BACKOFF" not in result.stdout
 
 
 def _capped_fixture(*, newest_minutes: int = 600, commit_minutes: int = 2) -> dict:
@@ -152,3 +159,43 @@ def test_no_review_cutoff_keeps_the_initial_review_contract():
     result, gh_log = _run_helper("trigger", fixture, capture_gh_log=True)
     assert result.returncode == 0
     assert "BACKOFF" not in result.stdout
+
+
+def _make_mention_comment(author: str, created_at: str, body: str) -> dict:
+    return {
+        "id": 99999,
+        "user": {"login": author},
+        "created_at": created_at,
+        "updated_at": created_at,
+        "body": body,
+    }
+
+
+def test_replies_quoting_the_command_do_not_exhaust_the_cap():
+    """Only real `@greptileai review` comments count toward MAX_RE_TRIGGERS.
+
+    The per-cycle count used to match any comment containing "greptileai", so
+    replies that quote the command could burn the cap with no trigger fired.
+    """
+    fixture = {
+        "pr_number": 3334,
+        "raw_comments": [
+            _make_greptile_comment(4, reviewed_at=_iso_ago(minutes=900)),
+            _make_trigger_comment("test-user", _iso_ago(minutes=700)),
+            *[
+                _make_mention_comment(
+                    "test-user",
+                    _iso_ago(minutes=690 - 10 * i),
+                    "I already ran @greptileai review here, no need to repeat it.",
+                )
+                for i in range(3)
+            ],
+        ],
+        "raw_commits": [_make_commit(_iso_ago(minutes=2))],
+        "raw_pr": {"created_at": _iso_ago(minutes=1000)},
+        "bot_reaction_count": 0,
+    }
+    # One real trigger, three quoted mentions: not capped, so a new commit makes
+    # this actionable rather than backoff.
+    assert _run_helper("status", fixture).stdout.strip() == "needs-re-review"
+    assert _run_helper("check", fixture).returncode == 0
