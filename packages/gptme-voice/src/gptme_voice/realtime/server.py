@@ -3974,6 +3974,9 @@ class VoiceServer:
             host=self.host,
             port=self.port,
             ws_max_size=_WS_MAX_FRAME_BYTES,
+            # The websocket URL carries ?ticket= and ?resume= credentials; the
+            # ingress already keeps them out of its logs, so uvicorn must too.
+            access_log=False,
         )
 
 

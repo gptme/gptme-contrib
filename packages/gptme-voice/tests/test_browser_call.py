@@ -275,6 +275,8 @@ def test_voice_server_run_bounds_websocket_frame_size(
     )
     VoiceServer().run()
     assert captured["ws_max_size"] == 1024 * 1024
+    # ?ticket= / ?resume= credentials in the websocket URL stay out of access logs
+    assert captured["access_log"] is False
 
 
 def test_probe_call_leaves_no_call_record(monkeypatch: pytest.MonkeyPatch) -> None:
