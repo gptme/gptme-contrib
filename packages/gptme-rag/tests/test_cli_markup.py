@@ -33,9 +33,13 @@ def test_source_path_brackets_are_kept() -> None:
     assert "1. app/[id]/page.tsx" in out.getvalue()
 
 
-def test_index_error_with_brackets_is_reported(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "error_msg",
+    ["cannot read [/data/notes]", "cannot read ./notes:fire:"],
+)
+def test_index_error_with_brackets_is_reported(error_msg: str, tmp_path, monkeypatch) -> None:
     def fail(*args, **kwargs):
-        raise RuntimeError("cannot read [/data/notes]")
+        raise RuntimeError(error_msg)
 
     out = StringIO()
     monkeypatch.setattr(cli_module, "Indexer", fail)
@@ -46,10 +50,10 @@ def test_index_error_with_brackets_is_reported(tmp_path, monkeypatch) -> None:
     )
 
     assert result.exit_code == 1
-    assert "cannot read [/data/notes]" in out.getvalue()
+    assert error_msg in out.getvalue()
 
 
-@pytest.mark.parametrize("name", ["x[/y]", "app/[id]"])
+@pytest.mark.parametrize("name", ["x[/y]", "app/[id]", "notes:fire:"])
 @pytest.mark.parametrize(
     ("command", "message"),
     [("index", "Processing directory: "), ("watch", "Performing initial indexing of ")],
