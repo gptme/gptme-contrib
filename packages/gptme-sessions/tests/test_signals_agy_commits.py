@@ -309,7 +309,7 @@ def test_failed_commit_masked_by_trailing_git_status_is_ignored(tmp_path: Path) 
 def test_abort_text_is_failure_evidence_even_on_a_zero_exit(tmp_path: Path) -> None:
     result = _extract(
         tmp_path,
-        "cat notes/last-run.txt && git commit -m 'fix: y' && git status",
+        "git commit -m 'fix: y' && git status",
         "[main abc1234] fix: y\r\nAborting commit due to empty commit message.",
     )
     assert result["git_commits"] == []
