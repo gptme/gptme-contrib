@@ -274,6 +274,27 @@ def test_failed_commit_with_git_status_is_still_ignored(tmp_path: Path) -> None:
     assert result["git_commits"] == []
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat notes/last-run.txt && git commit -m 'fix: y' || true",
+        "cat notes/last-run.txt && git commit -m 'fix: y'; echo done",
+    ],
+    ids=["or-true", "echo-done"],
+)
+def test_masked_failed_commit_exiting_zero_does_not_credit_stale_line(
+    tmp_path: Path, command: str
+) -> None:
+    # The shell masks the failed commit, so the exit is 0, but no git status
+    # step explains the clean-tree text (review of gptme/gptme-contrib#3631).
+    result = _extract(
+        tmp_path,
+        command,
+        "[main abc1234] fix: y\r\nnothing to commit, working tree clean",
+    )
+    assert result["git_commits"] == []
+
+
 def test_abort_text_is_failure_evidence_even_on_a_zero_exit(tmp_path: Path) -> None:
     result = _extract(
         tmp_path,

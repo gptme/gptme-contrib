@@ -104,6 +104,16 @@ def _prints_after_commit(command: str) -> bool:
     )
 
 
+_STATUS_STEP_RE = re.compile(r"\s*git\s+status\b")
+
+
+def _status_after_commit(command: str) -> bool:
+    """True when a `git status` step follows a commit step in the command."""
+    steps = _steps(command)
+    first = next((i for i, s in enumerate(steps) if has_git_commit_command(s)), len(steps))
+    return any(_STATUS_STEP_RE.match(s) for s in steps[first + 1 :])
+
+
 def _same_subject(observed: str, stated: str) -> bool:
     # Exact, unlike signals._subject_matches: here the line may come from an
     # earlier step, and an older "fix: ..." must not match a stated "fix".
@@ -164,8 +174,11 @@ def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
         # `git status` prints after a successful commit, so that phrase only
         # counts as a failure when the exit is not a known 0. Unknown exit
         # (no code in the log) is not success. Abort text always counts.
+        # At exit 0 the phrase is excused only by a `git status` step after the
+        # commit: without one nothing in the command prints it after a success,
+        # and a masked failure (`... || true`) exits 0 too.
         if _COMMIT_FAILED_RE.search(output) and (
-            exit_code != 0 or _COMMIT_ABORTED_RE.search(output)
+            exit_code != 0 or _COMMIT_ABORTED_RE.search(output) or not _status_after_commit(command)
         ):
             continue
         # A nonzero exit means some step failed. When the other steps are only
