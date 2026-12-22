@@ -866,7 +866,7 @@ def _collect_local_subagents(
         child_path = meta_path.parent / f"{child_stem}.jsonl"
         if not child_path.exists():
             continue
-        tool_use_id = meta.get("toolUseId", "")
+        tool_use_id = meta.get("toolUseId") if isinstance(meta.get("toolUseId"), str) else ""
         if tool_use_id:
             agent_map[tool_use_id] = (meta, child_path)
         else:

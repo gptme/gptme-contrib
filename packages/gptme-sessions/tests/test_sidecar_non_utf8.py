@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from gptme_sessions.judge import write_alignment_grade
 from gptme_sessions.record import SessionRecord
 from gptme_sessions.session_tree import _collect_local_subagents, read_session_tree
@@ -194,3 +196,27 @@ def test_read_session_tree_tolerates_invalid_spawn_depth(tmp_path: Path) -> None
     tree = read_session_tree(parent_jsonl)
 
     assert [child.spawn_depth for child in tree.subagents] == [1]
+
+
+@pytest.mark.parametrize("bad_tool_use_id", [["tu-1"], {"a": 1}])
+def test_read_session_tree_tolerates_non_string_tool_use_id(
+    tmp_path: Path, bad_tool_use_id: object
+) -> None:
+    """Non-string toolUseId in .meta.json should fall back to workflow_files, not crash."""
+    parent_jsonl = tmp_path / "session-6.jsonl"
+    parent_jsonl.write_text("", encoding="utf-8")
+
+    sub_dir = tmp_path / "session-6" / "subagents"
+    sub_dir.mkdir(parents=True)
+
+    child_jsonl = sub_dir / "agent-1.jsonl"
+    child_jsonl.write_text("", encoding="utf-8")
+    (sub_dir / "agent-1.meta.json").write_text(
+        json.dumps({"toolUseId": bad_tool_use_id}), encoding="utf-8"
+    )
+
+    tree = read_session_tree(parent_jsonl)
+
+    assert len(tree.subagents) == 1
+    assert tree.subagents[0].tool_use_id is None
+    assert tree.subagents[0].spawn_depth == 1
