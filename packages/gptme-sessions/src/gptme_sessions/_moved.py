@@ -74,7 +74,16 @@ def _sibling_src() -> Path | None:
     parents = Path(__file__).resolve().parents
     if len(parents) < 4:  # a frozen or vendored copy has no source tree around it
         return None
-    return parents[3] / "gptme-session-records" / "src"
+    # Only trust the checkout layout packages/<pkg>/src/<module>/_moved.py.
+    # A non-checkout install (e.g. ``pip install --target /tmp/deps/vendor``)
+    # has an arbitrary ancestor at parents[3]; appending a records tree found
+    # there would import code the user never installed.
+    if parents[1].name != "src" or parents[2].name != "gptme-sessions":
+        return None
+    sibling = parents[3] / "gptme-session-records" / "src"
+    if not (sibling / TARGET / "__init__.py").is_file():
+        return None
+    return sibling
 
 
 def records_available() -> bool:

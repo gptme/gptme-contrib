@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -56,3 +57,28 @@ def test_old_path_fails_as_missing_when_records_are_absent() -> None:
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "gptme_sessions.store"
+
+
+def test_sibling_fallback_requires_the_checkout_layout(tmp_path: Path) -> None:
+    """A non-checkout install must not append an arbitrary ancestor to sys.path.
+
+    ``pip install --target /tmp/deps/vendor`` puts ``_moved.py`` at
+    ``/tmp/deps/vendor/gptme_sessions/_moved.py``. The old fallback took
+    ``parents[3]`` unconditionally, so it pointed at ``/tmp`` and would import
+    ``/tmp/gptme-session-records/src`` if that tree existed.
+    """
+    module = tmp_path / "deps" / "vendor" / "gptme_sessions" / "_moved.py"
+    module.parent.mkdir(parents=True)
+    module.write_text(Path(_moved.__file__).read_text())
+
+    # The trap: parents[3] is tmp_path, and it holds a plausible records tree.
+    trap = tmp_path / "gptme-session-records" / "src" / "gptme_session_records"
+    trap.mkdir(parents=True)
+    (trap / "__init__.py").write_text("")
+
+    spec = importlib.util.spec_from_file_location("_moved_noncheckout", module)
+    assert spec is not None and spec.loader is not None
+    vendored = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vendored)
+
+    assert vendored._sibling_src() is None
