@@ -19,7 +19,11 @@ def merge_suppressions(
     """Add *new_entries* to the ledger, one per fingerprint; return (ledger, added).
 
     A known fingerprint is skipped, except that an explicit dismissal replaces
-    an earlier ``why="resolved"`` entry (#3573).
+    an earlier ``why="resolved"`` entry (#3573), and a *stamped* re-dismissal
+    refreshes the anchor of a standing one — otherwise a human re-dismissing
+    the same finding at a newer head could never stop the diff guard from
+    reviving it. An unstamped re-dismissal only loses information, so it is
+    skipped.
 
     ``added`` mirrors ``merged``: an entry replaced later in the same batch is
     dropped from both, so callers never log a suppression that was not
@@ -31,9 +35,10 @@ def merge_suppressions(
         fp = entry.get("fp")
         existing = [e for e in merged if e.get("fp") == fp]
         if existing:
-            if entry.get("why") == "resolved" or any(
-                e.get("why") != "resolved" for e in existing
-            ):
+            if entry.get("why") == "resolved":
+                continue
+            standing = any(e.get("why") != "resolved" for e in existing)
+            if standing and not entry.get("head"):
                 continue
             merged = [e for e in merged if e.get("fp") != fp]
             added = [e for e in added if e.get("fp") != fp]

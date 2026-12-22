@@ -59,19 +59,46 @@ def test_diff_guard_anchors_on_the_dismissal_not_the_resolved_entry():
     assert (len(kept), len(muted)) == (1, 0)
 
 
-def test_diff_guard_checks_every_stamped_dismissal():
-    """A later unstamped re-dismissal must not hide an earlier stamped anchor."""
+def test_stamped_re_dismissal_refreshes_the_anchor():
+    """A human re-dismissing at a newer head must not be overridden by the old anchor."""
+    old = {**_e("dismissed"), "head": "aaaaaaa"}
+    new = {**_e("dismissed"), "head": "bbbbbbb"}
+    merged, added = merge_suppressions([old], [new])
+    assert [e["head"] for e in merged] == ["bbbbbbb"]
+    assert added == [merged[0]]
+
+
+def test_unstamped_re_dismissal_keeps_the_stamped_anchor():
     stamped = {**_e("dismissed"), "head": "bbbbbbb"}
-    unstamped = _e("dismissed")
+    merged, added = merge_suppressions([stamped], [_e("dismissed")])
+    assert [e.get("head") for e in merged] == ["bbbbbbb"]
+    assert added == []
+
+
+def test_diff_guard_anchors_on_the_newest_dismissal():
+    """An older dismissal's rewritten lines must not revive a re-dismissed finding."""
+    old = {**_e("dismissed"), "head": "aaaaaaa"}
+    new = {**_e("dismissed"), "head": "bbbbbbb"}
+    seen: list[str] = []
+
+    def diff_for(base: str) -> str | None:
+        seen.append(base)
+        # Only the OLD anchor's lines were rewritten; the new dismissal's were not.
+        return (
+            DIFF_REWRITES_LINE_4
+            if base == "aaaaaaa"
+            else "diff --git a/other.py b/other.py"
+        )
 
     kept, muted = guarded_filter_suppressed(
         [FINDING],
-        [stamped, unstamped],
+        [old, new],
         repo="gptme/gptme-contrib",
         head_sha="ccccccc",
-        diff_for=lambda base: DIFF_REWRITES_LINE_4 if base == "bbbbbbb" else None,
+        diff_for=diff_for,
     )
-    assert (len(kept), len(muted)) == (1, 0)
+    assert seen == ["bbbbbbb"]
+    assert (len(kept), len(muted)) == (0, 1)
 
 
 def test_dismissal_after_resolved_still_mutes():

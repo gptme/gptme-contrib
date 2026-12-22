@@ -129,6 +129,7 @@ from gptme_review.shard import (
 from gptme_review.shard import section_path as _shard_section_path
 from gptme_review.suppressions import (
     merge_suppressions,  # noqa: F401 - used by the cloned review_main
+    select_suppression,
 )
 from gptme_review.sweep import SweepIdentity, _is_reviewer_comment
 
@@ -1637,27 +1638,27 @@ def guarded_filter_suppressed(
     diffs: dict[str, str | None] = {}
     revived: set[int] = set()
     for f in muted:
-        # Anchor on every stamped dismissal, not just the selected one: a
-        # re-dismissal recorded without a head stamp (rejected_findings omits
-        # it when original_commit_id is unavailable) must not hide an earlier
-        # dismissal whose lines were rewritten. Erring toward one repeated
-        # comment beats burying a real finding.
-        entries = [
-            e for e in suppressed if e.get("why") != "resolved" and matches_entry(f, e)
-        ]
-        for entry in entries:
-            base = str(entry.get("head") or "")
-            if not base or head_sha.startswith(base) or base.startswith(head_sha):
-                continue
-            if base not in diffs:
-                diffs[base] = fetch(base)
-            diff = diffs[base]
-            if not diff:
-                continue
-            back, _ = filter_suppressed([f], [entry], diff, base_head=base)
-            if back:
-                revived.add(id(f))
-                break
+        # Anchor on the entry that actually muted the finding: the newest
+        # dismissal. Checking an older one would revive a finding a human has
+        # already re-dismissed against later code (#3610 P1). A re-dismissal
+        # refreshes the anchor in `merge_suppressions`.
+        entry = select_suppression(f, suppressed)
+        base = str((entry or {}).get("head") or "")
+        if (
+            not entry
+            or not base
+            or head_sha.startswith(base)
+            or base.startswith(head_sha)
+        ):
+            continue
+        if base not in diffs:
+            diffs[base] = fetch(base)
+        diff = diffs[base]
+        if not diff:
+            continue
+        back, _ = filter_suppressed([f], [entry], diff, base_head=base)
+        if back:
+            revived.add(id(f))
     if not revived:
         return kept, muted
     still_muted = {id(f) for f in muted} - revived
