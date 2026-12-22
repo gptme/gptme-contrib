@@ -138,6 +138,7 @@ from gptme_review.sweep_outcome import (  # noqa: F401
     print_error,
     single_line,
 )
+from gptme_review.thread_fetch import ThreadListUnreadable, fetch_thread_list
 
 #: Imported for ``review_main``, which reaches them only through ``_io``: a peer
 #: bound with :func:`default_io` falls back to these module globals.
@@ -935,9 +936,17 @@ def publish_review(
         isinstance(entry, dict) and entry.get("non_blocking") is True
         for entry in advisories
     ):
+        try:
+            threads = _io.fetch_review_threads(repo, number)
+        except ReviewError as exc:
+            # Unreadable thread state would make the demotion aliases wrong;
+            # refuse the run like the marker read below, keeping the bool
+            # contract so direct hosts skip cleanly instead of crashing.
+            print_error(f"error: {exc}; not publishing this run")
+            return False
         aliases = demoted_thread_identities(
             final_state,
-            _io.fetch_review_threads(repo, number),
+            threads,
             reviewer_login=_io.REVIEWER_IDENTITY.login,
             marker_namespace=_io.MARKER_NAMESPACE,
         )
@@ -1978,13 +1987,24 @@ def fetch_review_threads(
     Pass `_out_declared_total=container` (a single-element list) to receive the
     GitHub-declared thread count after the call.  Useful for callers that need to
     distinguish "thread genuinely absent" from "GitHub eventual-consistency lag".
+
+    Raises `ReviewError` when no attempt read the complete list — any page
+    failed, a cursor was missing, the page cap was hit, or GraphQL returned
+    `errors`. An unreadable or truncated list is never treated as empty. If an
+    earlier attempt was readable, its result is returned instead.
     """
     owner, _, name = repo.partition("/")
 
-    def _fetch_once() -> tuple[list[dict], int | None]:
+    def _fetch_once() -> tuple[list[dict], int | None, bool]:
         threads: list[dict] = []
         cursor: str | None = None
         declared_total: int | None = None
+        # Only a pagination that reaches `hasNextPage == false` is a readable
+        # list. Every other exit — a failed later page, a missing cursor, the
+        # page cap, or a GraphQL `errors` array alongside partial data — yields
+        # a silently truncated list, which must not be mistaken for "all
+        # threads" (gptme-contrib#3575, erbot review 2026-12-22).
+        complete = False
         for _ in range(MAX_THREAD_PAGES):
             cmd = [
                 "api",
@@ -2003,10 +2023,16 @@ def fetch_review_threads(
             data = _io.gh_json(cmd)
             if not isinstance(data, dict):
                 break
+            if data.get("errors"):
+                # GraphQL can serve partial `data` alongside a non-empty
+                # `errors` array; the missing portion would be dropped.
+                break
             pr = (
                 ((data.get("data") or {}).get("repository") or {}).get("pullRequest")
             ) or {}
-            block = pr.get("reviewThreads") or {}
+            block = pr.get("reviewThreads")
+            if not isinstance(block, dict):
+                break
             if declared_total is None:
                 raw_count = block.get("totalCount")
                 if isinstance(raw_count, int):
@@ -2017,15 +2043,22 @@ def fetch_review_threads(
                 threads.append(_thread_node_to_dict(node))
             page = block.get("pageInfo") or {}
             if not page.get("hasNextPage"):
+                complete = True
                 break
             cursor = page.get("endCursor")
             if not cursor:
                 break
 
+        readable = complete
+
         # Supplement: GitHub's eventual consistency can cause `first:100` to return
         # fewer nodes than totalCount for a just-published thread. Fetch from the
         # tail with `last:` to capture the missing ones, deduplicated by id.
-        if isinstance(declared_total, int) and declared_total > len(threads):
+        if (
+            complete
+            and isinstance(declared_total, int)
+            and declared_total > len(threads)
+        ):
             missing = min(declared_total - len(threads), _MAX_SUPPLEMENT_THREADS)
             tail_cmd = [
                 "api",
@@ -2056,24 +2089,21 @@ def fetch_review_threads(
                     if str(node["id"]) in seen_ids:
                         continue
                     threads.append(_thread_node_to_dict(node))
-        return threads, declared_total
+        return threads, declared_total, readable
 
-    threads: list[dict] = []
-    declared_total: int | None = None
-    for attempt in range(_max_retries):
-        threads, declared_total = _fetch_once()
-        if declared_total is None or declared_total <= len(threads):
-            break
-        if attempt < _max_retries - 1:
-            print(
-                f"WARNING: fetch_review_threads({repo}#{number}): fetched "
-                f"{len(threads)}/{declared_total} threads — GitHub eventual-consistency "
-                f"lag (both first: and last: queries missed a recently-published "
-                f"thread). Retrying in {_retry_delay:.0f}s (attempt {attempt + 1}/"
-                f"{_max_retries}).",
-                file=sys.stderr,
-            )
-            time.sleep(_retry_delay)
+    # An unreadable list is not an empty one: returning [] would re-post
+    # findings that already have live threads, lose dismissal memory and leave
+    # superseded threads open. Same contract as `_find_all_marker_comments`.
+    try:
+        threads, declared_total = fetch_thread_list(
+            _fetch_once,
+            label=f"fetch_review_threads({repo}#{number})",
+            subject=f"{repo}#{number}",
+            max_retries=_max_retries,
+            retry_delay=_retry_delay,
+        )
+    except ThreadListUnreadable as exc:
+        raise ReviewError(str(exc)) from exc
 
     # Warn if the retries still didn't recover all threads — both first: and
     # last: queries can miss a freshly-published thread during GitHub's
