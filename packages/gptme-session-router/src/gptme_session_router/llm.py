@@ -133,12 +133,12 @@ def parse_json(text: str) -> dict:
         except json.JSONDecodeError:
             # Skip the whole broken span, so an object nested inside it is
             # not returned in its place.
-            end = _closing_brace_end(text, start)
-            if end is None:
+            close = _closing_brace_end(text, start)
+            if close is None:
                 # A lone brace in prose is stepped over; a truncated object
                 # takes the rest of the reply with it.
-                end = len(text) if _OBJECT_OPENING.match(text, start) else start + 1
-            start = end
+                close = len(text) if _OBJECT_OPENING.match(text, start) else start + 1
+            start = close
             continue
         found.append(obj)
         start = end
