@@ -229,19 +229,31 @@ class Source:
     patterns: tuple[str, ...]
 
 
+def _expand_path(value: str | Path) -> Path:
+    path = Path(value)
+    try:
+        return path.expanduser()
+    except RuntimeError:
+        return path
+
+
 def claude_code_source(root: Path | None = None) -> Source:
-    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    base = _expand_path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     return Source("claude-code", root or base / "projects", ("*/*.jsonl", "*/*/subagents/*.jsonl"))
 
 
 def gptme_source(root: Path | None = None) -> Source:
     base = os.environ.get("GPTME_LOGS_HOME") or Path.home() / ".local/share/gptme/logs"
     # Agent workspaces may nest per-session log homes one level deeper.
-    return Source("gptme", root or Path(base), ("*/conversation.jsonl", "*/*/conversation.jsonl"))
+    return Source(
+        "gptme",
+        root or _expand_path(base),
+        ("*/conversation.jsonl", "*/*/conversation.jsonl"),
+    )
 
 
 def codex_source(root: Path | None = None) -> Source:
-    base = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    base = _expand_path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     return Source("codex", root or base / "sessions", ("*/*/*/*.jsonl",))
 
 

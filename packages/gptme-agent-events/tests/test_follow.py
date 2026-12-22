@@ -47,6 +47,35 @@ def make(tmp_path: Path, clock: Clock, **kw) -> Follower:
     )
 
 
+def test_sources_expand_tilde_in_env_dirs(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "~/.claude-work")
+    monkeypatch.setenv("GPTME_LOGS_HOME", "~/logs/gptme")
+    monkeypatch.setenv("CODEX_HOME", "~/.codex-work")
+    assert claude_code_source().root == tmp_path / ".claude-work" / "projects"
+    assert gptme_source().root == tmp_path / "logs" / "gptme"
+    assert codex_source().root == tmp_path / ".codex-work" / "sessions"
+
+
+def test_sources_unresolvable_tilde_falls_back(tmp_path, monkeypatch):
+    from gptme_agent_events.follow import default_sources
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "~/.claude-work")
+    monkeypatch.setenv("GPTME_LOGS_HOME", "~/logs/gptme")
+    monkeypatch.setenv("CODEX_HOME", "~nosuchuser_gptme_test/.codex")
+
+    sources = {s.harness: s for s in default_sources()}
+    assert sources["claude-code"].root == tmp_path / ".claude-work" / "projects"
+    assert sources["gptme"].root == tmp_path / "logs" / "gptme"
+    assert sources["codex"].root == Path("~nosuchuser_gptme_test/.codex/sessions")
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "~nosuchuser_gptme_test/.claude")
+    monkeypatch.setenv("GPTME_LOGS_HOME", "~nosuchuser_gptme_test/logs")
+    assert claude_code_source().root == Path("~nosuchuser_gptme_test/.claude/projects")
+    assert gptme_source().root == Path("~nosuchuser_gptme_test/logs")
+
+
 def test_existing_files_followed_from_end(tmp_path):
     clock = Clock()
     proj = tmp_path / "projects" / "-home-bob"
