@@ -176,6 +176,8 @@ def test_symlink_at_old_path_is_pruned(tmp_path, indexer, no_sleep, backend):
     with FileWatcher(indexer, [str(watched)], pattern="**/*.md", update_delay=0):
         sources = _sources(indexer)
 
-    assert str(src.absolute()) not in sources
+    # Sources are stored under the path resolved only up to the parent: the
+    # leaf is now a link, so resolving it would name other.md instead.
+    assert str(src.parent.resolve() / src.name) not in sources
     assert str(dest.resolve()) in sources
     assert str(other.resolve()) in sources
