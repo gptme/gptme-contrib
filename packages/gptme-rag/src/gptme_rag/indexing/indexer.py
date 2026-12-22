@@ -335,6 +335,24 @@ def _is_tombstone(doc: Document) -> bool:
     return not doc.is_chunk and not (doc.content or "").strip()
 
 
+def _utf8_representable_paths(paths: Iterable[Path]) -> list[Path]:
+    """Drop paths that cannot round-trip through UTF-8.
+
+    ``os.fsdecode`` maps undecodable bytes to lone surrogates, which Chroma
+    rejects as a metadata filter value. Callers skip those files instead of
+    aborting the whole directory.
+    """
+    kept = []
+    for path in paths:
+        try:
+            str(path).encode("utf-8")
+        except UnicodeEncodeError:
+            logger.warning("Skipping file with a non-UTF-8 name: %r", str(path))
+            continue
+        kept.append(path)
+    return kept
+
+
 class Indexer:
     """Handles document indexing and embedding storage."""
 
@@ -2294,8 +2312,13 @@ class Indexer:
         if file_limit < 0:
             raise ValueError("file_limit must be >= 0")
 
-        valid_files = set()
+        valid_files: set[Path] = set()
         path = path.resolve()  # Resolve path first
+
+        # An explicitly requested file or directory fails loudly rather than
+        # silently indexing nothing; entries *inside* a directory are skipped.
+        if not _utf8_representable_paths([path]):
+            raise ValueError(f"Cannot index a path with a non-UTF-8 name: {str(path)!r}")
 
         # If it's a file, just validate it
         if path.is_file():
@@ -2334,6 +2357,9 @@ class Indexer:
             # Not a git repo or git not available, fall back to glob
             files = list(path.glob(glob_pattern))
             gitignore_patterns = self._load_gitignore(path)
+
+        # An undecodable name used to abort indexing of the whole directory.
+        files = _utf8_representable_paths(files)
 
         for f in files:
             if not f.is_file():
@@ -2378,6 +2404,10 @@ class Indexer:
 
             if self._is_persist_artifact(resolved):
                 logger.debug(f"Skipping persist-dir artifact: {resolved}")
+                continue
+
+            # The link's own name can be valid UTF-8 while its target is not.
+            if not _utf8_representable_paths([resolved]):
                 continue
 
             valid_files.add(resolved)
