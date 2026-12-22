@@ -19,6 +19,7 @@ uv run python -c "import gptme_review"
 |--------|---------------|
 | `core` | Shared reviewer pieces: the one-shot `llm` engine, finding normalisation (severity, class, summary-only), `confidence_score`, merge/disposition verdicts, subscription-model availability |
 | `writer` | Per-PR review writer: marker comment, publish, threads, disposition, rendering, checkout and preflight. I/O resolves at call time through `bind_io`, so a host injects its own GitHub access and identity |
+| `marker_store` | Where the marker lives: a PR comment, or a `COMMENT` review body on an advisory private fork, whose issues (and so PR comments) are disabled |
 | `routing` | Transport admission: which reviewer (OpenRouter or a subscription CLI) may serve a request, consensus admission across distinct model families |
 | `panel` | One-shot subscription transports (Codex, Claude Code, Grok, Copilot) and multi-model panels; see below |
 | `lifecycle` | Append-only, best-effort review lifecycle ledger; `python -m gptme_review.lifecycle` prints a read-only per-run JSON summary |
