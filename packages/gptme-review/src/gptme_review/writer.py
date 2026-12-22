@@ -128,11 +128,16 @@ from gptme_review.shard import (
 )
 from gptme_review.shard import section_path as _shard_section_path
 from gptme_review.suppressions import (
+    is_trusted_replier,
     merge_suppressions,  # noqa: F401 - used by the cloned review_main
     select_suppression,
     trusted_reply_bodies,
 )
-from gptme_review.sweep import SweepIdentity, _is_reviewer_comment
+from gptme_review.sweep import (
+    TRUSTED_ASSOCIATIONS,
+    SweepIdentity,
+    _is_reviewer_comment,
+)
 
 #: Imported for ``review_main``, whose functions are cloned into this module's
 #: globals by :func:`bind_io` and so cannot see ``review_main``'s own imports.
@@ -247,6 +252,7 @@ def default_io(
         REVIEWER_IDENTITY=identity,
         WRITER_HOST=host if host is not None else DefaultWriterHost(),
         MAINTAINER_COMMANDS=("review",),
+        TRUSTED_ASSOCIATIONS=TRUSTED_ASSOCIATIONS,
         review=review,
         fetch_file_contents=fetch_file_contents,
         _ORIGINAL_FETCH_FILE_CONTENTS=fetch_file_contents,
@@ -1289,14 +1295,36 @@ def _disposition_re() -> re.Pattern[str]:
     )
 
 
+def _trusted_associations() -> Collection[str]:
+    """The host's trusted author associations, else the shared default.
+
+    A host that narrows who may trigger a review (``SweepConfig``) exposes the
+    same set as ``TRUSTED_ASSOCIATIONS`` on its bound namespace, so dismissals
+    and stamps follow it instead of the module constant.
+    """
+    return frozenset(_io.TRUSTED_ASSOCIATIONS)
+
+
 def iter_disposition_stamps(
     comments: Sequence[Mapping[str, object]],
     *,
     diagnostics: list[str] | None = None,
 ) -> Iterable[tuple[Mapping[str, object], dict]]:
-    """Every source reply/stamp in order, before collapsing duplicate findings."""
+    """Every source reply/stamp in order, before collapsing duplicate findings.
+
+    Only a stamp posted by the reviewer login or a trusted author association
+    counts, the same rule as a rejecting reply (`trusted_reply_bodies`): a
+    stamp settles a finding on every later round, so an untrusted commenter
+    must not be able to write one by pasting the marker into a reply.
+    """
     for comment in comments:
         if type(comment.get("in_reply_to_id")) is not int:
+            continue
+        if not is_trusted_replier(
+            comment,
+            is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
+            trusted_associations=_trusted_associations(),
+        ):
             continue
         body = str(comment.get("body") or "")
         payloads = _disposition_re().findall(body)
@@ -1529,6 +1557,7 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
         comments,
         is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
         is_machine=_is_machine_comment,
+        trusted_associations=_trusted_associations(),
     )
     posted_at = _comment_posting_heads(comments)
     posted_when = _comment_posting_times(comments)

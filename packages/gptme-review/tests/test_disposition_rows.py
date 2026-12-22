@@ -162,6 +162,7 @@ def test_own_thread_requires_its_own_disposition_stamp(alice_io, stamp_root):
     comments = [
         {
             "in_reply_to_id": stamp_root,
+            "author_association": "OWNER",
             "created_at": "2026-12-20T01:00:00Z",
             "body": "<!-- alice-ai-review-disposition "
             + json.dumps({"fp": fp, "reason": "fixed", "root_comment_id": own_root})
@@ -190,6 +191,7 @@ def test_own_disposition_survives_later_colliding_stamp(alice_io, roots):
     comments = [
         {
             "in_reply_to_id": root,
+            "author_association": "OWNER",
             "created_at": "2026-12-20T01:00:00Z",
             "body": "<!-- alice-ai-review-disposition "
             + json.dumps({"fp": fp, "reason": "fixed", "sha": str(root)})
@@ -220,6 +222,7 @@ def test_unresolved_own_thread_does_not_borrow_colliding_stamp(alice_io):
     comments = [
         {
             "in_reply_to_id": 110,
+            "author_association": "OWNER",
             "body": "<!-- alice-ai-review-disposition "
             + json.dumps({"fp": fp, "reason": "fixed"})
             + " -->",
@@ -259,6 +262,7 @@ def test_own_outdated_thread_requires_post_marker_rest_timestamp(
     comments = [
         {
             "in_reply_to_id": 11,
+            "author_association": "OWNER",
             "created_at": reply_at,
             # A payload timestamp cannot substitute for REST provenance.
             "body": '<!-- alice-ai-review-disposition {"fp":"abc123","reason":"fixed",'
