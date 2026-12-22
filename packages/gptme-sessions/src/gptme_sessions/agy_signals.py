@@ -38,7 +38,16 @@ _QUIET_STEP_RE = re.compile(
 def _steps(command: str) -> list[str]:
     # Heredoc bodies (a commit message fed to "git commit -F -" or written to a
     # file first) are data, not steps.
-    return [s for s in _COMPOUND_SPLIT_RE.split(_strip_heredoc_bodies(command)) if s.strip()]
+    command = _strip_heredoc_bodies(command)
+    # Find separators in the quote-masked text (same length), so a ";" or "&&"
+    # inside a quoted commit message does not split it, then slice the original.
+    steps: list[str] = []
+    start = 0
+    for sep in _COMPOUND_SPLIT_RE.finditer(_mask_quoted(command)):
+        steps.append(command[start : sep.start()])
+        start = sep.end()
+    steps.append(command[start:])
+    return [s for s in steps if s.strip()]
 
 
 def _only_quiet_steps_around_commit(command: str) -> bool:

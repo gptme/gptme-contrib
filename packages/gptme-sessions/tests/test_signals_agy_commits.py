@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from gptme_sessions.agy import agy_command_results
-from gptme_sessions.agy_signals import _has_quiet_commit
+from gptme_sessions.agy_signals import _has_quiet_commit, _steps
 from gptme_sessions.signals import extract_from_path
 
 PR_URL = "https://github.com/gptme/gptme-contrib/pull/3430"
@@ -375,6 +375,38 @@ def test_failed_push_does_not_erase_the_commit(tmp_path: Path) -> None:
         code=1,
     )
     assert result["git_commits"] == ["fix: y (abc1234)"]
+
+
+def test_failed_push_after_message_with_quoted_separators_keeps_the_commit(
+    tmp_path: Path,
+) -> None:
+    # ';' and '&&' inside the quoted message are not step separators: the
+    # fragment after them must not count as a printing step (#3688).
+    result = _extract(
+        tmp_path,
+        "git commit -m 'fix: a; b' && git push",
+        "[main abc1234] fix: a; b\r\nerror: failed to push some refs to 'origin'",
+        code=1,
+    )
+    assert result["git_commits"] == ["fix: a; b (abc1234)"]
+    result = _extract(
+        tmp_path,
+        'git commit -m "fix: a && b || c" && git push',
+        "[main abc1234] fix: a && b || c\r\nerror: failed to push some refs to 'origin'",
+        code=1,
+    )
+    assert result["git_commits"] == ["fix: a && b || c (abc1234)"]
+
+
+def test_steps_split_only_on_unquoted_separators() -> None:
+    assert _steps("git commit -m 'fix: a; b' && git push") == [
+        "git commit -m 'fix: a; b' ",
+        " git push",
+    ]
+    assert _steps('git add x; git commit -m "a && b"') == [
+        "git add x",
+        ' git commit -m "a && b"',
+    ]
 
 
 def test_failed_step_that_may_print_before_commit_is_not_credited(tmp_path: Path) -> None:
