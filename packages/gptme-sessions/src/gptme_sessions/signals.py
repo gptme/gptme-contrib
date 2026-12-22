@@ -160,8 +160,14 @@ _MUTATION_FAILED_RE = re.compile(
 
 
 def _is_journal_path(path: str) -> bool:
-    """A journal file, whether the harness spelled it absolute or relative."""
-    return "/journal/" in path or path.startswith("journal/")
+    """A journal file, whether the harness spelled it absolute or relative.
+
+    Backslashes are normalized first: a Windows harness records
+    ``C:\\work\\journal\\a.md``, and the Pi extractor already normalized before
+    calling here.
+    """
+    normalized = path.replace("\\", "/")
+    return "/journal/" in normalized or normalized.startswith("journal/")
 
 
 def _bash_heredoc_write_paths(cmd: str) -> list[str]:
@@ -1550,7 +1556,8 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                             # guard below (or, worse, match an unrelated journal/
                             # tree). Only the existence check uses the resolved form;
                             # journal_paths keeps the spelling the harness used, as
-                            # every other extractor does.
+                            # every other extractor does (an env-var template is the
+                            # exception: it is recorded as the glob match, as before).
                             resolved = os.path.expanduser(jpath)
                             if not os.path.isabs(resolved) and command_cwd:
                                 resolved = os.path.join(command_cwd, resolved)
@@ -3416,8 +3423,7 @@ def extract_signals_pi(msgs: list[dict]) -> dict:
                 if tool in _PI_WRITE_TOOLS:
                     path = arguments.get("path") or arguments.get("file_path")
                     if isinstance(path, str) and path:
-                        normalized_path = path.replace("\\", "/")
-                        if _is_journal_path(normalized_path):
+                        if _is_journal_path(path):
                             journal_paths.append(path)
                         else:
                             file_writes.append(path)
@@ -3703,13 +3709,13 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
                         journal_paths.append(path)
                     else:
                         file_writes.append(path)
-                    _record_deliverable_detail(
-                        detail_by_value,
-                        value=path,
-                        kind="file",
-                        provenance_class="tool_authored",
-                        evidence={"source": "trajectory", "tool_name": tool_name},
-                    )
+                        _record_deliverable_detail(
+                            detail_by_value,
+                            value=path,
+                            kind="file",
+                            provenance_class="tool_authored",
+                            evidence={"source": "trajectory", "tool_name": tool_name},
+                        )
 
         elif rec_type == "tool_call_update":
             if record.get("status") != "completed":

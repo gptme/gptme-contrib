@@ -179,3 +179,14 @@ def test_grok_journal_write_is_not_a_deliverable():
     assert sigs["file_writes"] == []
     assert sigs["deliverables"] == []
     assert sigs["deliverable_details"] == []
+
+
+@pytest.mark.parametrize(
+    "path", ["C:\\work\\journal\\2026-03-01\\a.md", "journal\\2026-03-01\\a.md"]
+)
+@pytest.mark.parametrize("name,build,extract", HARNESSES, ids=[h[0] for h in HARNESSES])
+def test_windows_journal_write_routes_to_journal_paths(name, build, extract, path):
+    """A backslash-spelled journal path is a journal write in every extractor."""
+    sigs = extract(build(path))
+    assert path not in sigs["file_writes"]
+    assert sigs["journal_paths"] == [path]
