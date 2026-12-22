@@ -60,6 +60,11 @@ def _posts(signals: dict) -> list[str]:
             REVIEW_URL,
         ),
         (
+            "gh api repos/example/project/pulls/7/reviews/99/events -f event=COMMENT",
+            json.dumps({"id": 99, "html_url": REVIEW_URL}),
+            REVIEW_URL,
+        ),
+        (
             "gh api repos/example/project/pulls/7/comments/55/replies -f body=x",
             json.dumps({"id": 555, "html_url": REPLY_URL}),
             REPLY_URL,
@@ -157,6 +162,15 @@ LISTING = json.dumps([{"html_url": COMMENT_URL}, {"html_url": REVIEW_URL}])
         ),
         ("gh pr comment 7 -b x; head -5 notes.md", "HTTP 403\n" + REVIEW_URL + "\n"),
         ("gh pr comment 7 -b x && tail journal/today.md", "HTTP 403\n" + REVIEW_URL + "\n"),
+        # a review created without `event` stays PENDING: nothing is published
+        (
+            "gh api repos/o/r/pulls/7/reviews -f body=x",
+            json.dumps({"id": 99, "html_url": REVIEW_URL}),
+        ),
+        (
+            "gh api repos/o/r/pulls/7/reviews -f body=x -f event=PENDING",
+            json.dumps({"id": 99, "html_url": REVIEW_URL}),
+        ),
         # two creating posts in one command: undercount rather than guess
         ("gh pr comment 7 -b a && gh pr comment 8 -b b", COMMENT_URL + "\n" + COMMENT_URL + "\n"),
         # a write wrapper that is not a recognised creating post

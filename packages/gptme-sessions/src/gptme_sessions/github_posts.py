@@ -51,10 +51,29 @@ def github_post_urls(output: str) -> list[str]:
     return list(dict.fromkeys(urls))
 
 
-# Endpoints that create a comment, review or review-thread reply.
+# Endpoints that create a comment or review-thread reply, publish a review
+# (POST .../reviews/N/events), or create a review (POST .../reviews).
 _POST_ENDPOINT_RE = re.compile(
-    r"repos/[^/\s]+/[^/\s]+/(?:pulls|issues)/\d+/(?:comments(?:/\d+/replies)?|reviews)$"
+    r"repos/[^/\s]+/[^/\s]+/(?:pulls|issues)/\d+/"
+    r"(?:comments(?:/\d+/replies)?|reviews(?:/\d+/events)?)$"
 )
+_REVIEW_CREATE_RE = re.compile(r"/pulls/\d+/reviews$")
+_REVIEW_EVENTS = frozenset({"APPROVE", "COMMENT", "REQUEST_CHANGES"})
+
+
+def _publishes_review(api_args: list[str]) -> bool:
+    """Whether a POST to ``pulls/N/reviews`` carries an ``event`` field.
+
+    Without ``event`` GitHub creates a PENDING review that only its author
+    sees; it is published by a later POST to ``reviews/N/events``. ``--input``
+    bodies are not inspected, so they are not credited.
+    """
+    for name, value in _gh_api_parse(api_args).options:
+        if name in ("--raw-field", "--field") and value:
+            key, _, val = value.partition("=")
+            if key == "event" and val.upper() in _REVIEW_EVENTS:
+                return True
+    return False
 
 
 _SETUP_PROGRAMS = frozenset({"cd", "export", "set", "true", ":", "sleep"})
@@ -88,6 +107,8 @@ def is_single_creating_post(cmd: str) -> bool:
                 or method != "POST"
                 or not _POST_ENDPOINT_RE.search(endpoint)
             ):
+                return False
+            if _REVIEW_CREATE_RE.search(endpoint) and not _publishes_review(api_args):
                 return False
             posts += 1
             continue
