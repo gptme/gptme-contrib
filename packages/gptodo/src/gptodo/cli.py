@@ -7527,11 +7527,21 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
         for file in task_files:
             path = Path(file)
             if not path.is_absolute():
-                if str(path).startswith("tasks/"):
+                if path.is_file():
+                    # An existing file under cwd wins: GPTODO_TASKS_DIR may name
+                    # another repo holding a same-named task.
+                    path = path.absolute()
+                elif str(path).startswith("tasks/"):
                     path = repo_root / path
                 else:
                     path = tasks_dir / path
             paths.append(path)
+        # Read known fields and sibling ids from the repo that holds the files.
+        holder = paths[0].absolute().parent
+        if holder.name == "archive":
+            holder = holder.parent
+        if holder.name == "tasks":
+            tasks_dir, repo_root = holder, holder.parent
     else:
         paths = sorted(tasks_dir.glob("*.md"))
 

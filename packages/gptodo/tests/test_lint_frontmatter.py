@@ -559,3 +559,28 @@ def test_known_fields_include_all_documented_ones() -> None:
         f"gptodo edit exposes fields not in KNOWN_FRONTMATTER_FIELDS: {missing}. "
         "Add them to gptodo/utils.py to avoid spurious lint warnings."
     )
+
+
+@pytest.mark.parametrize("env_var", ["GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"])
+def test_lint_explicit_path_reads_the_named_file_not_the_env_repo(
+    tmp_path: Path, monkeypatch, env_var: str
+) -> None:
+    """A pre-commit hook passes cwd-relative paths; a same-named task in the
+    repo the environment points at must not be linted in their place."""
+    other, here = tmp_path / "other", tmp_path / "here"
+    for repo, state in ((other, "active"), (here, "bogus")):
+        (repo / "tasks" / "archive").mkdir(parents=True)
+        for directory in (repo / "tasks", repo / "tasks" / "archive"):
+            _write(directory, "x", f"---\nstate: {state}\ncreated: 2026-11-13\n---\n# T\n")
+    monkeypatch.setenv(env_var, str(other / "tasks" if env_var == "GPTODO_TASKS_DIR" else other))
+    monkeypatch.chdir(here)
+
+    for name in ("tasks/x.md", "tasks/archive/x.md"):
+        result = CliRunner().invoke(cli, ["lint", name])
+        assert result.exit_code == 1, result.output
+        assert "bogus" in result.output
+
+    # A name that is not a file under cwd still resolves in the configured repo.
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli, ["lint", "tasks/x.md"])
+    assert result.exit_code == 0, result.output
