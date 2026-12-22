@@ -47,6 +47,16 @@ def make(tmp_path: Path, clock: Clock, **kw) -> Follower:
     )
 
 
+def test_sources_expand_tilde_in_env_dirs(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "~/.claude-work")
+    monkeypatch.setenv("GPTME_LOGS_HOME", "~/logs/gptme")
+    monkeypatch.setenv("CODEX_HOME", "~/.codex-work")
+    assert claude_code_source().root == tmp_path / ".claude-work" / "projects"
+    assert gptme_source().root == tmp_path / "logs" / "gptme"
+    assert codex_source().root == tmp_path / ".codex-work" / "sessions"
+
+
 def test_existing_files_followed_from_end(tmp_path):
     clock = Clock()
     proj = tmp_path / "projects" / "-home-bob"
