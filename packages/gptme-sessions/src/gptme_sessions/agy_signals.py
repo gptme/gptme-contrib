@@ -68,6 +68,27 @@ def _has_quiet_commit(command: str) -> bool:
     return any(has_git_commit_command(s) and _asks_quiet(s) for s in _steps(command))
 
 
+def _quiet_by_subject(command: str, stated: list[str]) -> list[bool] | None:
+    """Quiet flag per stated subject, or None when the pairing is unclear.
+
+    A quiet commit suppresses only its own subject: another commit in the same
+    compound still prints its line. Heredoc messages are parsed only from the
+    whole command, so a step whose subjects do not add up to *stated* leaves the
+    pairing unclear and the caller falls back to the whole-command rule.
+    """
+    per_step = [
+        (_asks_quiet(step), _stated_commit_subjects(step))
+        for step in _steps(command)
+        if has_git_commit_command(step)
+    ]
+    if sum(len(subjects) for _, subjects in per_step) != len(stated):
+        return None
+    flags: list[bool] = []
+    for quiet, subjects in per_step:
+        flags.extend([quiet] * len(subjects))
+    return flags
+
+
 def _prints_after_commit(command: str) -> bool:
     """True when a non-commit step that may print follows any commit step."""
     steps = _steps(command)
@@ -88,7 +109,7 @@ def _stated_subject_lines(
 ) -> list[re.Match[str]]:
     """For each stated subject, the output line this command's commit printed.
 
-    Nothing when the commit is quiet: git printed no line, so a match is stale.
+    Nothing for a quiet commit: git printed no line, so a match is stale.
     When only earlier steps may print, git's line is the last with the subject.
     When a subject is stated several times (the same message committed in two
     repos), the k-th occurrence takes the k-th-from-last matching line, so each
@@ -96,12 +117,17 @@ def _stated_subject_lines(
     When a later step may print too and several lines carry the subject, which
     one is git's is unknown, so that subject is skipped rather than guessed.
     """
-    if _has_quiet_commit(command):
-        return []
+    flags = _quiet_by_subject(command, stated) if stated else None
+    if flags is None:
+        if _has_quiet_commit(command):
+            return []
+        flags = [False] * len(stated)
     ambiguous_order = _prints_after_commit(command)
     chosen: list[re.Match[str]] = []
     seen: dict[tuple[str, ...], int] = {}
-    for subject in stated:
+    for subject, quiet in zip(stated, flags):
+        if quiet:
+            continue
         found = [m for m in matches if _same_subject(m.group(2).strip(), subject)]
         if not found or (ambiguous_order and len(found) > 1):
             continue

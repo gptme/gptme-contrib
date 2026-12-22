@@ -287,6 +287,27 @@ def test_failed_step_that_may_print_before_commit_is_not_credited(tmp_path: Path
     assert result["git_commits"] == []
 
 
+def test_quiet_commit_does_not_suppress_another_commit(tmp_path: Path) -> None:
+    # The quiet commit prints nothing; the other commit still printed its line,
+    # and cat before them does not make it ambiguous.
+    result = _extract(
+        tmp_path,
+        "cat old.log && git commit -m 'fix: a' && git commit -qm 'fix: b'",
+        "[main 1111111] fix: a",
+    )
+    assert result["git_commits"] == ["fix: a (1111111)"]
+
+
+def test_quiet_subject_is_not_credited_from_a_stale_line(tmp_path: Path) -> None:
+    # "fix: b" belongs to the quiet commit, so the line cat printed is stale.
+    result = _extract(
+        tmp_path,
+        "cat old.log && git commit -m 'fix: a' && git commit -qm 'fix: b'",
+        "[main 1111111] fix: a\r\n[main abc1234] fix: b",
+    )
+    assert result["git_commits"] == ["fix: a (1111111)"]
+
+
 def test_attached_short_argument_is_not_a_quiet_flag() -> None:
     # "-mquiet" passes "quiet" as the message; only a cluster char is a flag.
     assert not _has_quiet_commit("git commit -mquiet")
