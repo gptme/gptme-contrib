@@ -70,8 +70,9 @@ def seal_command(
             max_bundle_bytes=max_bundle_mb << 20,
             dry_run=dry_run,
         )
-    except archive.ArchiveError as exc:
-        raise click.ClickException(str(exc))
+    except (archive.ArchiveError, OSError) as exc:
+        # Bundles finished earlier in this run keep their manifests; a rerun resumes.
+        raise click.ClickException(str(exc)) from exc
     if as_json:
         data = dataclasses.asdict(result)
         data["bundles"] = [str(b) for b in result.bundles]

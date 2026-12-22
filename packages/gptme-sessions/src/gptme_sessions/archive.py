@@ -22,6 +22,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .agy import native_full_companion
+
 MANIFEST_SUFFIX = ".manifest.json"
 BUNDLE_SUFFIX = ".tar.xz"
 MANIFEST_VERSION = 1
@@ -56,13 +58,35 @@ class SealResult:
     unreadable: int = 0
 
 
-def sealed_paths(out_dir: Path) -> set[str]:
-    """Original paths already listed in a manifest in *out_dir*."""
-    found: set[str] = set()
+def sealed_versions(out_dir: Path) -> set[tuple[str, int, int]]:
+    """``(path, size, mtime_ns)`` of every member listed in a manifest in *out_dir*.
+
+    A transcript that was appended to after sealing has a new size or mtime, so
+    it is no longer covered and is sealed again.
+    """
+    found: set[tuple[str, int, int]] = set()
     if not out_dir.is_dir():
         return found
     for manifest in sorted(out_dir.glob(f"*{MANIFEST_SUFFIX}")):
-        found.update(m.path for m in read_manifest(manifest))
+        found.update((m.path, m.size, m.mtime_ns) for m in read_manifest(manifest))
+    return found
+
+
+def _with_companions(paths: Iterable[Path]) -> dict[Path, Path | None]:
+    """Resolved transcript paths, each with its agy full-log companion (if any).
+
+    The companion is part of the transcript: fields the compact log truncates
+    are restored from it, so a bundle without it loses data.
+    """
+    found: dict[Path, Path | None] = {}
+    for path in {p.resolve() for p in paths}:
+        try:
+            companion = native_full_companion(path)
+        except OSError:
+            companion = None
+        found[path] = companion.resolve() if companion and companion.is_file() else None
+    for companion in [c for c in found.values() if c is not None]:
+        found.setdefault(companion, None)
     return found
 
 
@@ -109,19 +133,27 @@ def seal(
     cutoff_ns = int(((time.time() if now is None else now) - older_than_days * 86400) * 1e9)
     out_dir = out_dir.resolve()
     result = SealResult()
-    done = sealed_paths(out_dir)
+    done = sealed_versions(out_dir)
     batch: list[Path] = []
     batch_bytes = 0
-    for path in sorted({p.resolve() for p in paths}):
-        if str(path) in done:
-            result.already_sealed += 1
-            continue
+    companions = _with_companions(paths)
+    for path in sorted(companions):
         try:
             st = path.stat()
         except OSError:
             result.unreadable += 1
             continue
-        if st.st_mtime_ns >= cutoff_ns:
+        if (str(path), st.st_size, st.st_mtime_ns) in done:
+            result.already_sealed += 1
+            continue
+        newest_ns = st.st_mtime_ns
+        companion = companions[path]
+        if companion is not None:
+            try:
+                newest_ns = max(newest_ns, companion.stat().st_mtime_ns)
+            except OSError:
+                pass
+        if newest_ns >= cutoff_ns:
             result.too_recent += 1
             continue
         if batch and batch_bytes + st.st_size > max_bundle_bytes:
@@ -152,6 +184,7 @@ def _flush(batch: Sequence[Path], out_dir: Path, result: SealResult, dry_run: bo
         raise ArchiveError(f"refusing to overwrite an existing bundle: {bundle}")
     tmp = out_dir / f".{name}{BUNDLE_SUFFIX}.tmp"
     members: list[Member] = []
+    published = False
     try:
         with open(tmp, "xb") as raw, tarfile.open(fileobj=raw, mode="w:xz") as tar:
             for i, path in enumerate(batch):
@@ -169,23 +202,28 @@ def _flush(batch: Sequence[Path], out_dir: Path, result: SealResult, dry_run: bo
             tmp.unlink()
             return
         os.chmod(tmp, 0o444)
-        os.rename(tmp, bundle)
-        _write_once(
-            manifest,
-            json.dumps(
-                {
-                    "version": MANIFEST_VERSION,
-                    "bundle": bundle.name,
-                    "bundle_sha256": _sha256_file(bundle),
-                    "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                    "members": [asdict(m) for m in members],
-                },
-                indent=1,
-            ),
+        bundle_sha256 = _sha256_file(tmp)
+        manifest_text = json.dumps(
+            {
+                "version": MANIFEST_VERSION,
+                "bundle": bundle.name,
+                "bundle_sha256": bundle_sha256,
+                "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "members": [asdict(m) for m in members],
+            },
+            indent=1,
         )
+        os.rename(tmp, bundle)
+        published = True
+        _write_once(manifest, manifest_text)
+        published = False  # the manifest owns the bundle from here on
         _fsync_dir(out_dir)
     except BaseException:
         tmp.unlink(missing_ok=True)
+        if published:
+            # A bundle with no manifest is invisible to ``sealed_versions``, so
+            # the next run would pack the same files again; drop it instead.
+            bundle.unlink(missing_ok=True)
         raise
     result.bundles.append(bundle)
     result.sealed += len(members)

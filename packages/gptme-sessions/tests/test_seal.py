@@ -139,3 +139,96 @@ def test_seal_cli_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert data["sealed"] == 1
     assert len(data["bundles"]) == 1
     assert [list(r) for r in seen] == [["gptme"]]
+
+
+def test_seal_again_after_a_sealed_transcript_is_appended_to(tmp_path: Path) -> None:
+    old = _transcript(tmp_path / "logs", "a", b"turn 1\n", 10)
+    out = tmp_path / "out"
+    archive.seal([old], out, older_than_days=7)
+    old.write_bytes(b"turn 1\nturn 2\n")
+    when = time.time() - 9 * DAY
+    os.utime(old, (when, when))
+
+    result = archive.seal([old], out, older_than_days=7)
+
+    assert (result.sealed, result.already_sealed, len(result.bundles)) == (1, 0, 1)
+    assert (
+        archive.read_member(result.bundles[0], "000000-conversation.jsonl") == b"turn 1\nturn 2\n"
+    )
+    assert archive.seal([old], out, older_than_days=7).already_sealed == 1
+
+
+def test_seal_removes_the_bundle_when_the_manifest_cannot_be_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = _transcript(tmp_path / "logs", "a", b"x\n", 10)
+    out = tmp_path / "out"
+
+    def full_disk(path: Path, text: str) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(archive, "_write_once", full_disk)
+    with pytest.raises(OSError):
+        archive.seal([old], out, older_than_days=7)
+
+    assert list(out.iterdir()) == []
+    monkeypatch.undo()
+    assert archive.seal([old], out, older_than_days=7).sealed == 1
+
+
+def _agy_session(root: Path, age_days: float, full_age_days: float) -> tuple[Path, Path]:
+    logs = root / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    compact = logs / "transcript.jsonl"
+    full = logs / "transcript_full.jsonl"
+    compact.write_bytes(b'{"step_index": 0, "truncated_fields": ["content"]}\n')
+    full.write_bytes(b'{"step_index": 0, "content": "the whole thing"}\n')
+    for path, age in ((compact, age_days), (full, full_age_days)):
+        when = time.time() - age * DAY
+        os.utime(path, (when, when))
+    return compact, full
+
+
+def test_seal_bundles_the_agy_full_companion_with_the_compact_log(tmp_path: Path) -> None:
+    compact, full = _agy_session(tmp_path / "agy", 10, 10)
+    out = tmp_path / "out"
+
+    result = archive.seal([compact], out, older_than_days=7)
+
+    assert result.sealed == 2
+    (manifest,) = out.glob(f"*{archive.MANIFEST_SUFFIX}")
+    sealed = {m.path: m for m in archive.read_manifest(manifest)}
+    assert set(sealed) == {str(compact.resolve()), str(full.resolve())}
+    assert (
+        archive.read_member(result.bundles[0], sealed[str(full.resolve())].arcname)
+        == full.read_bytes()
+    )
+
+
+def test_seal_waits_for_a_recent_agy_companion(tmp_path: Path) -> None:
+    compact, _full = _agy_session(tmp_path / "agy", 10, 0)
+
+    result = archive.seal([compact], tmp_path / "out", older_than_days=7)
+
+    assert (result.sealed, result.too_recent, result.bundles) == (0, 2, [])
+
+
+def test_seal_cli_reports_an_unwritable_out_dir_without_a_traceback(tmp_path: Path) -> None:
+    old = _transcript(tmp_path / "logs", "a", b"x\n", 10)
+    blocker = tmp_path / "file"
+    blocker.write_text("not a directory")
+
+    def discover(days: object, roots: dict[str, list[Path]]) -> list[Path]:
+        return [old]
+
+    cli_module = archive_cli
+    original = cli_module.session_index.discover_paths
+    cli_module.session_index.discover_paths = discover  # type: ignore[assignment]
+    try:
+        run = CliRunner().invoke(archive_cli.seal_command, ["--out", str(blocker / "out")])
+    finally:
+        cli_module.session_index.discover_paths = original  # type: ignore[assignment]
+
+    assert run.exit_code == 1
+    assert "Error:" in run.output
+    assert run.exception is None or isinstance(run.exception, SystemExit)
