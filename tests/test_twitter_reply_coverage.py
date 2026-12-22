@@ -476,3 +476,142 @@ def test_approved_coverage_does_not_discard_the_other_message_half(
     pending = list(workflow_module.NEW_DIR.glob("*.yml"))
     assert len(pending) == 1
     assert str(workflow_module.TweetDraft.load(pending[0]).in_reply_to) == "300"
+
+
+class _Evaluated(BaseException):
+    """Raised by the process_tweet stub; BaseException escapes the loop's handlers."""
+
+
+def _run_one_mention(
+    workflow_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tweet_id: str,
+    called: list[str],
+    *,
+    from_mentions: bool = True,
+) -> None:
+    def must_not_evaluate(*a: Any, **k: Any) -> Any:
+        called.append(tweet_id)
+        raise _Evaluated()
+
+    monkeypatch.setattr(
+        workflow_module,
+        "cached_get_me",
+        lambda *a, **k: SimpleNamespace(
+            data=SimpleNamespace(id="999", username="TimeToBuildBob")
+        ),
+    )
+    monkeypatch.setattr(workflow_module, "is_trusted_user", lambda name: True)
+    monkeypatch.setattr(
+        workflow_module, "should_evaluate_tweet", lambda *a, **k: (True, "")
+    )
+    monkeypatch.setattr(workflow_module, "is_reply_restricted", lambda *a, **k: False)
+    monkeypatch.setattr(workflow_module, "is_tweet_cached", lambda *a, **k: False)
+    monkeypatch.setattr(workflow_module, "process_tweet", must_not_evaluate)
+    tweet = SimpleNamespace(
+        id=tweet_id,
+        author_id="7",
+        text="@TimeToBuildBob q?",
+        created_at=datetime.now(timezone.utc),
+        public_metrics={},
+        conversation_id="100",
+    )
+    user = SimpleNamespace(
+        id="7", username="ErikBjare", public_metrics={"followers_count": 1}
+    )
+    workflow_module.process_timeline_tweets(
+        [tweet],
+        [user],
+        source="mentions" if from_mentions else "timeline",
+        client=object(),
+        times=1,
+        dry_run=True,
+        max_drafts=10,
+        from_mentions=from_mentions,
+    )
+
+
+@pytest.mark.parametrize("from_mentions", [True, False])
+@pytest.mark.parametrize(
+    "status, env_set, evaluated",
+    [
+        ("session", True, False),  # PM owns it: this pipeline stays out
+        ("untrusted", True, True),  # PM did not take it
+        ("session", False, True),  # no ledger configured: unchanged behaviour
+    ],
+)
+def test_mentions_owned_by_pm_session_are_skipped(
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    env_set: bool,
+    evaluated: bool,
+    from_mentions: bool,
+) -> None:
+    # from_mentions=False is the auto()/monitor timeline pass: a followed trusted
+    # user's "@handle ..." tweet reaches it too, so ownership must hold there.
+    _set_status_dirs(workflow_module, tmp_path)
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps({"items": {"555": {"status": status}}}))
+    if env_set:
+        monkeypatch.setenv("TWITTER_PM_MENTIONS_LEDGER", str(ledger))
+    else:
+        monkeypatch.delenv("TWITTER_PM_MENTIONS_LEDGER", raising=False)
+    called: list[str] = []
+    try:
+        _run_one_mention(
+            workflow_module, monkeypatch, "555", called, from_mentions=from_mentions
+        )
+    except _Evaluated:
+        pass
+    assert bool(called) is evaluated
+
+
+def test_pm_owned_ids_tolerate_bad_ledger(
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bad = tmp_path / "bad.json"
+    bad.write_text("not json")
+    monkeypatch.setenv("TWITTER_PM_MENTIONS_LEDGER", str(bad))
+    with caplog.at_level("WARNING"):
+        assert workflow_module._pm_defers("1", True) is False
+    assert "ledger unreadable" in caplog.text
+    monkeypatch.setenv("TWITTER_PM_MENTIONS_LEDGER", str(tmp_path / "missing.json"))
+    assert workflow_module._pm_defers("1", True) is False
+
+
+@pytest.mark.parametrize("from_mentions", [True, False])
+@pytest.mark.parametrize(
+    "items, evaluated",
+    [
+        ({}, False),  # detector has not seen it yet: hold for classification
+        ({"555": {"status": "banter"}}, True),  # classified, not a session: loop's
+        ({"555": {"status": "untrusted"}}, True),
+    ],
+)
+def test_trusted_mention_waits_for_pm_classification(
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    items: dict,
+    evaluated: bool,
+    from_mentions: bool,
+) -> None:
+    # The loop polls every ~5 min, the PM detector every ~12 min: without the hold a
+    # new trusted mention is answered here first and the session's reply is blocked.
+    _set_status_dirs(workflow_module, tmp_path)
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps({"items": items}))
+    monkeypatch.setenv("TWITTER_PM_MENTIONS_LEDGER", str(ledger))
+    called: list[str] = []
+    try:
+        _run_one_mention(
+            workflow_module, monkeypatch, "555", called, from_mentions=from_mentions
+        )
+    except _Evaluated:
+        pass
+    assert bool(called) is evaluated
