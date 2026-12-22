@@ -53,10 +53,12 @@ def _has_quiet_commit(command: str) -> bool:
 
 
 def _prints_after_commit(command: str) -> bool:
-    """True when a step that may print follows the last commit step."""
+    """True when a non-commit step that may print follows any commit step."""
     steps = _steps(command)
-    last = max((i for i, s in enumerate(steps) if has_git_commit_command(s)), default=-1)
-    return any(not _QUIET_STEP_RE.match(s) for s in steps[last + 1 :])
+    first = next((i for i, s in enumerate(steps) if has_git_commit_command(s)), len(steps))
+    return any(
+        not has_git_commit_command(s) and not _QUIET_STEP_RE.match(s) for s in steps[first + 1 :]
+    )
 
 
 def _same_subject(observed: str, stated: str) -> bool:

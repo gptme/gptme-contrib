@@ -260,6 +260,22 @@ def test_stale_line_with_stated_subject_is_not_credited(
     assert _extract(tmp_path, command, output)["git_commits"] == []
 
 
+@pytest.mark.parametrize("separator", [" && ", "; ", "\n"])
+def test_printing_between_commits_does_not_replace_first_sha(
+    tmp_path: Path, separator: str
+) -> None:
+    result = _extract(
+        tmp_path,
+        separator.join(["git commit -m 'fix: a'", "cat old.log", "git commit -m 'fix: b'"]),
+        "[main 1111111] fix: a\r\n[main abc1234] fix: a\r\n[main 2222222] fix: b",
+    )
+    # The first subject is ambiguous; retain the independently matched second
+    # commit, never cat's stale SHA for the first.
+    assert result["git_commits"] == ["fix: b (2222222)"]
+    assert result["deliverables"] == ["fix: b (2222222)"]
+    assert [d["value"] for d in result["deliverable_details"]] == ["fix: b (2222222)"]
+
+
 def test_quiet_letter_inside_the_message_is_not_a_quiet_flag(tmp_path: Path) -> None:
     result = _extract(
         tmp_path, "git commit -m 'fix: -q handling'", "[main abc1234] fix: -q handling"
