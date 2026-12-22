@@ -1000,14 +1000,14 @@ def test_queued_update_rechecks_gitignore_before_reading(
     (root / ".gitignore").write_text("notes.md\n")
     handler.on_modified(FileModifiedEvent(str(root / ".gitignore")))
     reads = []
-    read_text = Path.read_text
+    read_content = handler._read_content
 
     def record_read(path, *args, **kwargs):
         if path == note:
             reads.append(path)
-        return read_text(path, *args, **kwargs)
+        return read_content(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", record_read)
+    monkeypatch.setattr(handler, "_read_content", record_read)
     pending.function()
 
     assert note not in handler._timers
@@ -1331,11 +1331,10 @@ def test_watcher_drops_stale_chunks_when_a_swapped_link_is_rejected(tmp_path, in
     assert old_source not in sources
 
 
-@pytest.mark.parametrize("replacement", ["escaping_link", "empty"])
 def test_batch_update_zero_documents_clears_stale_source_without_retry(
-    tmp_path, indexer, monkeypatch, replacement
+    tmp_path, indexer, monkeypatch
 ):
-    """The real batch caller treats a skipped path or tombstone as terminal."""
+    """The real batch caller treats an escaping link as terminal."""
     root = tmp_path / "root"
     root.mkdir()
     note = root / "note.txt"
@@ -1355,11 +1354,8 @@ def test_batch_update_zero_documents_clears_stale_source_without_retry(
         # _process_single_update has passed its selection check and read the
         # old file. Replace it immediately before the real indexer opens it.
         indexed.append(path)
-        if replacement == "escaping_link":
-            note.unlink()
-            note.symlink_to(outside)
-        else:
-            note.write_text("")
+        note.unlink()
+        note.symlink_to(outside)
         return real_index_file(path, **kwargs)
 
     monkeypatch.setattr(indexer, "index_file", replace_before_index)
@@ -1519,3 +1515,70 @@ def test_move_onto_linked_directory_does_not_drop_the_targets_chunks(tmp_path, m
     handler._process_move(FileMovedEvent(str(tmp_file), str(root / "linkdir" / "x.md")))
 
     assert {"source": str(root / "private" / "x.md")} not in deleted
+
+
+@pytest.mark.parametrize("caller", ["queued", "batch", "move"])
+def test_watcher_verification_read_refuses_a_swap(tmp_path, indexer, monkeypatch, caller):
+    """All three real update callers refuse a link before verification reads."""
+    root = tmp_path / "root"
+    root.mkdir()
+    note = root / "note.txt"
+    note.write_text("previous content")
+    indexer.index_file(note)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside content")
+    handler = IndexEventHandler(indexer, roots=[root])
+    real_read = handler._read_content
+    reads = []
+
+    def swap_then_read(path, **kwargs):
+        reads.append(path)
+        note.unlink()
+        note.symlink_to(outside)
+        return real_read(path, **kwargs)
+
+    monkeypatch.setattr(handler, "_read_content", swap_then_read)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    if caller == "queued":
+        handler._update_file(note)
+    elif caller == "batch":
+        handler._process_single_update(note, set())
+    else:
+        handler.on_moved(FileMovedEvent(str(root / "old.txt"), str(note)))
+
+    assert reads == [note]
+    assert str(note) not in _indexed_sources(indexer)
+    assert str(outside) not in _indexed_sources(indexer)
+
+
+def test_batch_update_retries_a_transiently_empty_file(tmp_path, indexer, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    note = root / "note.txt"
+    note.write_text("previous content")
+    indexer.index_file(note)
+    real_index_file = indexer.index_file
+    indexed = []
+
+    def truncate_on_first_index(path, **kwargs):
+        indexed.append(path)
+        if len(indexed) == 1:
+            note.write_text("")
+        return real_index_file(path, **kwargs)
+
+    def finish_write_during_backoff(delay):
+        if indexed:
+            note.write_text("replacement content")
+
+    monkeypatch.setattr(indexer, "index_file", truncate_on_first_index)
+    monkeypatch.setattr(time, "sleep", finish_write_during_backoff)
+
+    handler = IndexEventHandler(indexer, roots=[root])
+    handler._process_single_update(note, set())
+
+    # The empty result was retried rather than treated as a final tombstone.
+    # (Verification still compares against the pre-read content, as on master,
+    # so later attempts may repeat; what matters is the rewrite is indexed.)
+    assert len(indexed) >= 2
+    result = indexer.collection.get(where={"source": str(note)})
+    assert any("replacement content" in text for text in result["documents"])

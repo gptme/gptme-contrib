@@ -14,30 +14,46 @@ class PathEscapedRootsError(OSError):
     """The file that was opened is not inside any allowed root."""
 
 
+# Opening each component relative to its parent needs both of these.
+_DESCRIPTOR_WALK = hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+
+
 def _read_within_roots(path: Path, allowed_roots: Sequence[Path]) -> tuple[bytes, float]:
     """Read ``path`` and its mtime, checking the opened file against the roots.
 
-    The check binds to the descriptor, not the name, so a link swapped in
-    after an earlier path check cannot redirect the read: the leaf is opened
-    with ``O_NOFOLLOW``, and where ``/proc/self/fd`` exists the descriptor's
-    real path is compared against ``allowed_roots`` (catching a swapped
-    parent directory too).
+    Resolve aliases once, check that name, then open every component relative
+    to its parent descriptor with ``O_NOFOLLOW``. A parent swapped for a link
+    cannot redirect the read, including on systems without Linux procfs.
+    Platforms without ``O_NOFOLLOW``/``dir_fd`` (Windows) get the name check
+    only.
     """
+    resolved = path.parent.resolve() / path.name
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        raise PathEscapedRootsError(errno.EXDEV, "path leaves allowed roots", str(path))
+    if not _DESCRIPTOR_WALK:
+        # Windows has neither; creating a symlink there needs privilege, so a
+        # fully resolved name check is the best available guard.
+        full = path.resolve()
+        if not any(full.is_relative_to(root) for root in allowed_roots):
+            raise PathEscapedRootsError(errno.EXDEV, "path leaves allowed roots", str(path))
+        with open(full, "rb") as f:
+            return f.read(), os.fstat(f.fileno()).st_mtime
+
+    parent_fd = os.open(resolved.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        for part in resolved.parts[1:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = next_fd
+        fd = os.open(resolved.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
     except OSError as e:
-        # FreeBSD reports EMLINK, not ELOOP, for O_NOFOLLOW on a symlink.
-        if e.errno in (errno.ELOOP, errno.EMLINK):
+        # A no-follow directory open can report ENOTDIR; BSD uses EMLINK.
+        if e.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
             raise PathEscapedRootsError(e.errno, "path became a symlink", str(path)) from e
         raise
+    finally:
+        os.close(parent_fd)
     with os.fdopen(fd, "rb") as f:
-        fd_link = Path(f"/proc/self/fd/{fd}")
-        if fd_link.exists():
-            opened = Path(os.readlink(fd_link))
-            if not any(opened.is_relative_to(root) for root in allowed_roots):
-                raise PathEscapedRootsError(
-                    errno.EXDEV, f"opened file resolves to {opened}", str(path)
-                )
         mtime = os.fstat(f.fileno()).st_mtime
         return f.read(), mtime
 

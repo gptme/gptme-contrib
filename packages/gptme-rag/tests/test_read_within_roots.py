@@ -78,3 +78,49 @@ def test_collect_documents_skips_a_link_rejected_with_emlink(tmp_path, indexer, 
     monkeypatch.setattr(os, "open", bsd_open)
 
     assert indexer.collect_documents(note, allowed_roots=[root]) == []
+
+
+def test_parent_swap_is_refused_without_procfs(tmp_path, monkeypatch):
+    """The actual open must stay inside the roots even without Linux procfs."""
+    root, outside = _tree(tmp_path)
+    sub = root / "sub"
+    sub.mkdir()
+    note = sub / "secret.txt"
+    note.write_text("inside")
+    real_open = os.open
+    real_exists = Path.exists
+    swapped = False
+
+    def swap_then_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if not swapped:
+            swapped = True
+            note.unlink()
+            sub.rmdir()
+            sub.symlink_to(outside, target_is_directory=True)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap_then_open)
+    monkeypatch.setattr(
+        Path, "exists", lambda p: False if str(p).startswith("/proc/") else real_exists(p)
+    )
+
+    with pytest.raises(PathEscapedRootsError):
+        list(Document.from_file(note, allowed_roots=[root]))
+    assert swapped
+
+
+def test_fallback_without_descriptor_walk_still_refuses_an_escaping_link(tmp_path, monkeypatch):
+    """Platforms without ``dir_fd`` (Windows) still check the resolved target."""
+    from gptme_rag.indexing import document
+
+    root, outside = _tree(tmp_path)
+    note = root / "note.txt"
+    note.symlink_to(outside / "secret.txt")
+    monkeypatch.setattr(document, "_DESCRIPTOR_WALK", False)
+
+    with pytest.raises(PathEscapedRootsError):
+        document._read_within_roots(note, [root])
+    inside = root / "ok.txt"
+    inside.write_text("fine")
+    assert document._read_within_roots(inside, [root])[0] == b"fine"
