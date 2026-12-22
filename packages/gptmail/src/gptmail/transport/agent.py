@@ -89,6 +89,20 @@ def current_session_id() -> str | None:
     return None
 
 
+class _FrontmatterLoader(yaml.SafeLoader):
+    """SafeLoader that keeps an impossible date (``2026-02-30``) as a string."""
+
+
+def _construct_timestamp(loader: _FrontmatterLoader, node: yaml.ScalarNode) -> object:
+    try:
+        return loader.construct_yaml_timestamp(node)
+    except ValueError:
+        return str(node.value)
+
+
+_FrontmatterLoader.add_constructor("tag:yaml.org,2002:timestamp", _construct_timestamp)
+
+
 def split_frontmatter(content: str) -> tuple[dict | None, str]:
     """Split a message's leading YAML frontmatter from its markdown body.
 
@@ -109,8 +123,8 @@ def split_frontmatter(content: str) -> tuple[dict | None, str]:
     if len(parts) < 3:
         return None, content
     try:
-        meta = yaml.safe_load(parts[1])
-    except yaml.YAMLError:
+        meta = yaml.load(parts[1], Loader=_FrontmatterLoader)
+    except (yaml.YAMLError, ValueError):
         return None, content
     if not isinstance(meta, dict):
         return None, content
@@ -160,8 +174,8 @@ def stamp_frontmatter_flags(content: str, flags: dict[str, bool]) -> str | None:
     fm = parts[1]
     try:
         node = yaml.compose(fm, Loader=yaml.SafeLoader)
-        meta = yaml.safe_load(fm)
-    except yaml.YAMLError:
+        meta = yaml.load(fm, Loader=_FrontmatterLoader)
+    except (yaml.YAMLError, ValueError):
         return None
     if not isinstance(node, yaml.MappingNode) or node.flow_style or not isinstance(meta, dict):
         return None
