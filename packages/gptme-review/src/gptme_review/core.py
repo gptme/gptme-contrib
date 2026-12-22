@@ -7584,12 +7584,11 @@ def filter_suppressed(
 
     touched = removed_lines(diff) if (diff and base_head) else {}
 
+    # Local import: suppressions imports matches_entry from this module.
+    from .suppressions import select_suppression
+
     for f in findings:
-        suppression = None
-        for e in suppressed:
-            if matches_entry(f, e):
-                suppression = e
-                break
+        suppression = select_suppression(f, suppressed)
 
         # Resolution is a claim, not evidence — never suppress why="resolved"
         # entries. A fixed defect disappears naturally; if the LLM re-derives

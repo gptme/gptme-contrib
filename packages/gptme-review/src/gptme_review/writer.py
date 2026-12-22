@@ -127,6 +127,10 @@ from gptme_review.shard import (
     split_file_sections,
 )
 from gptme_review.shard import section_path as _shard_section_path
+from gptme_review.suppressions import (
+    merge_suppressions,  # noqa: F401 - used by the cloned review_main
+    select_suppression,
+)
 from gptme_review.sweep import SweepIdentity, _is_reviewer_comment
 
 #: Imported for ``review_main``, whose functions are cloned into this module's
@@ -1524,6 +1528,11 @@ def _classify_review_comments(
     ride on that: a quote-reply ("> <our finding>\\n\\nNot a bug") must not be
     misread as another finding of ours, and a second root-level finding must not
     be miscounted as a reply to the first.
+
+    A root counts as a finding only when its author is the reviewer login. The
+    fp marker is public: anyone can post a fake root and a dismissal-phrase
+    reply, and without this check `rejected_findings` would stamp that root as
+    a newer anchor and move the diff guard (#3610).
     """
     ours: dict[int, dict] = {}
     replies: dict[int, list[str]] = {}
@@ -1536,7 +1545,11 @@ def _classify_review_comments(
             continue
         entry = _thread_entry(body)
         cid = c.get("id")
-        if entry is not None and isinstance(cid, int):
+        if (
+            entry is not None
+            and isinstance(cid, int)
+            and _is_reviewer_comment(c, _io.REVIEWER_IDENTITY)
+        ):
             ours[cid] = entry
     return ours, replies
 
@@ -1552,6 +1565,7 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
     """
     ours, replies = _classify_review_comments(comments)
     posted_at = _comment_posting_heads(comments)
+    posted_when = _comment_posting_times(comments)
     out: list[dict] = []
     for cid, entry in ours.items():
         if not any(is_rejection(b) for b in replies.get(cid, ())):
@@ -1563,8 +1577,37 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
         head = posted_at.get(cid)
         if head and "head" not in dismissed:
             dismissed["head"] = head
+        # When the *finding* was posted, not when the dismissal reply was: the
+        # ledger replays every historical rejecting thread on each sweep, so
+        # `merge_suppressions` needs an order. The anchor is the right one — a
+        # re-raised finding is a new thread with a newer anchor, while a late
+        # reply on an old thread must not outrank the newer thread's dismissal.
+        anchor_at = posted_when.get(cid)
+        if anchor_at:
+            dismissed["anchor_at"] = anchor_at
         out.append(dismissed)
     return out
+
+
+def _comment_posting_times(comments: Sequence[Mapping[str, object]]) -> dict[int, str]:
+    """``{root comment id: created_at}`` for the reviewer's finding comments.
+
+    Used to order dismissal entries: a replayed thread from an older anchor
+    must not overwrite the ledger's dismissal from a newer one. Third-party
+    roots carrying the fp marker are ignored — they must not become anchors.
+    """
+    times: dict[int, str] = {}
+    for c in comments:
+        cid = c.get("id")
+        created = str(c.get("created_at") or "")
+        if (
+            isinstance(cid, int)
+            and created
+            and _thread_entry(str(c.get("body") or ""))
+            and _is_reviewer_comment(c, _io.REVIEWER_IDENTITY)
+        ):
+            times[cid] = created
+    return times
 
 
 def _comment_posting_heads(comments: Sequence[Mapping[str, object]]) -> dict[int, str]:
@@ -1630,7 +1673,9 @@ def guarded_filter_suppressed(
     The PR diff must never be the guard's input: it always contains the lines a
     finding was written against, so it would re-enable every suppression. Each
     muted finding is instead re-checked against the incremental diff from the
-    commit its dismissal was anchored to (``entry["head"]``) up to ``head_sha``.
+    commit its *selected* dismissal was anchored to (``select_suppression``'s
+    ``entry["head"]``) up to ``head_sha``. Checking an older matching dismissal
+    would revive a finding a human has already re-dismissed against later code.
     Unstamped entries, and entries whose diff cannot be decided, keep
     suppressing — the library's own default.
 
@@ -1643,7 +1688,11 @@ def guarded_filter_suppressed(
     diffs: dict[str, str | None] = {}
     revived: set[int] = set()
     for f in muted:
-        entry = next((e for e in suppressed if matches_entry(f, e)), None)
+        # Anchor on the entry that actually muted the finding: the newest
+        # dismissal. Checking an older one would revive a finding a human has
+        # already re-dismissed against later code (#3610 P1). A re-dismissal
+        # refreshes the anchor in `merge_suppressions`.
+        entry = select_suppression(f, suppressed)
         base = str((entry or {}).get("head") or "")
         if (
             not entry

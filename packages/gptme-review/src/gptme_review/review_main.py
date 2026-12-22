@@ -21,6 +21,7 @@ from typing import cast
 
 from gptme_review import lifecycle
 from gptme_review.shard import Shard
+from gptme_review.suppressions import merge_suppressions
 from gptme_review.sweep_outcome import (
     SUPERSEDED_MARKER,
     TOO_LARGE_MARKER,
@@ -1198,22 +1199,22 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
     suppressed: list[dict] = [
         e for e in (state.get("suppressed") or []) if isinstance(e, dict)
     ]
-    known_fps = {e.get("fp") for e in suppressed}
     review_comments = _io.fetch_review_comments(args.repo, args.number)
-    for entry in _io.dismissed_findings(
-        args.repo,
-        args.number,
-        threads=threads,
-        auto_resolved=auto_resolved,
-        comments=review_comments,
-    ):
-        if entry["fp"] not in known_fps:
-            suppressed.append(entry)
-            known_fps.add(entry["fp"])
-            print(
-                f"  suppressing {entry.get('why') or 'dismissed'} finding "
-                f"{entry['fp']} ({entry['file']})"
-            )
+    suppressed, added = merge_suppressions(
+        suppressed,
+        _io.dismissed_findings(
+            args.repo,
+            args.number,
+            threads=threads,
+            auto_resolved=auto_resolved,
+            comments=review_comments,
+        ),
+    )
+    for entry in added:
+        print(
+            f"  suppressing {entry.get('why') or 'dismissed'} finding "
+            f"{entry['fp']} ({entry['file']})"
+        )
     suppressed = suppressed[-_io.MAX_SUPPRESSED :]
 
     if not args.no_suppression:
