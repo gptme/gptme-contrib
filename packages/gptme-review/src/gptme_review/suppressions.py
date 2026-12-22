@@ -31,7 +31,7 @@ def merge_suppressions(
     A replayed thread may also be *older* than the standing dismissal: the
     ledger holds head B while the sweep re-derives a rejection on the finding's
     original thread at head A, which happens when the newer thread is no longer
-    readable. Entries carry ``dismissed_at`` for exactly this ordering, and an
+    readable. Entries carry ``anchor_at`` for exactly this ordering, and an
     older one never replaces a newer standing dismissal (#3610).
 
     ``added`` mirrors ``merged``: an entry replaced later in the same batch is
@@ -56,6 +56,7 @@ def merge_suppressions(
                 and (e.get("why") or "dismissed") == (entry.get("why") or "dismissed")
                 for e in existing
             ):
+                merged = _stamp_same_head_entries(merged, fp, entry)
                 continue
             if not _supersedes_standing(entry, existing):
                 continue
@@ -66,6 +67,32 @@ def merge_suppressions(
     return merged, added
 
 
+def _stamp_same_head_entries(
+    merged: list[dict], fp: object, entry: Mapping[str, object]
+) -> list[dict]:
+    """Persist a newly learned ``anchor_at`` on same-head standing entries.
+
+    Ledgers written before #3610 hold dismissals without the timestamp. The
+    sweep re-derives the entry with it, so the same-head no-op must still keep
+    the metadata — otherwise the entry stays unordered and a later replayed
+    dismissal from an older anchor replaces it.
+    """
+    anchor_at = str(entry.get("anchor_at") or "")
+    if not anchor_at:
+        return merged
+    out: list[dict] = []
+    for e in merged:
+        if (
+            e.get("fp") == fp
+            and e.get("why") != "resolved"
+            and e.get("head") == entry.get("head")
+            and not e.get("anchor_at")
+        ):
+            e = {**e, "anchor_at": anchor_at}
+        out.append(e)
+    return out
+
+
 def _supersedes_standing(
     entry: Mapping[str, object], existing: Sequence[Mapping[str, object]]
 ) -> bool:
@@ -73,18 +100,19 @@ def _supersedes_standing(
 
     ``dismissed_findings`` replays historical rejecting threads on every sweep,
     so a batch can carry an older dismissal of a finding whose newer dismissal
-    the ledger already holds. ``dismissed_at`` (the rejecting reply's
-    ``created_at``) is the only reliable order: the entry's ``head`` is the
-    finding's anchor commit and different anchors do not imply which thread was
-    dismissed last. Entries without a timestamp (legacy markers, hand-built
-    tests) are treated as unordered and keep the previous replace-on-different-
-    head behavior unless the standing entry is timestamped.
+    the ledger already holds. ``anchor_at`` (when the dismissed *finding* was
+    posted) is the right order: a re-raised finding is a new thread with a newer
+    anchor, while a late rejection reply on an old thread keeps the old anchor
+    and must not outrank the newer thread's dismissal. Entries without a
+    timestamp (legacy markers, hand-built tests) are treated as unordered and
+    keep the previous replace-on-different-head behavior unless the standing
+    entry is timestamped.
     """
     standing_at = [
-        str(e.get("dismissed_at") or "") for e in existing if e.get("why") != "resolved"
+        str(e.get("anchor_at") or "") for e in existing if e.get("why") != "resolved"
     ]
     old_at = max(standing_at, default="")
-    new_at = str(entry.get("dismissed_at") or "")
+    new_at = str(entry.get("anchor_at") or "")
     if not new_at:
         return not old_at
     return not old_at or new_at > old_at

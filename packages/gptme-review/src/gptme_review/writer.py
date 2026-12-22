@@ -1545,13 +1545,12 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
     dismisses on its own, resolved or not. See `filter_suppressed` for why
     "raised once, never again" would hide real unfixed bugs behind a 5/5.
     """
-    ours = _classify_review_comments(comments)[0]
+    ours, replies = _classify_review_comments(comments)
     posted_at = _comment_posting_heads(comments)
-    reply_times = _reply_times_by_root(comments)
+    posted_when = _comment_posting_times(comments)
     out: list[dict] = []
     for cid, entry in ours.items():
-        rejecting = [at for at, body in reply_times.get(cid, ()) if is_rejection(body)]
-        if not rejecting:
+        if not any(is_rejection(b) for b in replies.get(cid, ())):
             continue
         dismissed = {**entry, "why": "dismissed"}
         # The entry's line anchor is in the coordinates of the commit the
@@ -1560,36 +1559,31 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
         head = posted_at.get(cid)
         if head and "head" not in dismissed:
             dismissed["head"] = head
-        # When the dismissal was *said*, which is not when the finding was
-        # posted: the ledger replays every historical rejecting thread on each
-        # sweep, so `merge_suppressions` needs this to keep a newer dismissal
-        # from being overwritten by an older one (#3610).
-        stamped_at = max(rejecting)
-        if stamped_at:
-            dismissed["dismissed_at"] = stamped_at
+        # When the *finding* was posted, not when the dismissal reply was: the
+        # ledger replays every historical rejecting thread on each sweep, so
+        # `merge_suppressions` needs an order. The anchor is the right one — a
+        # re-raised finding is a new thread with a newer anchor, while a late
+        # reply on an old thread must not outrank the newer thread's dismissal.
+        anchor_at = posted_when.get(cid)
+        if anchor_at:
+            dismissed["anchor_at"] = anchor_at
         out.append(dismissed)
     return out
 
 
-def _reply_times_by_root(
-    comments: Sequence[Mapping[str, object]],
-) -> dict[int, list[tuple[str, str]]]:
-    """`{root comment id: [(created_at, body), ...]}` for non-machine replies.
+def _comment_posting_times(comments: Sequence[Mapping[str, object]]) -> dict[int, str]:
+    """``{root comment id: created_at}`` for our finding comments (#3610).
 
-    The same `in_reply_to_id` split as `_classify_review_comments`, but keeping
-    the timestamp: a dismissing reply is ordered in the ledger by when it was
-    posted, not by the commit the finding it answers was anchored to (#3610).
+    Used to order dismissal entries: a replayed thread from an older anchor
+    must not overwrite the ledger's dismissal from a newer one.
     """
-    replies: dict[int, list[tuple[str, str]]] = {}
+    times: dict[int, str] = {}
     for c in comments:
-        parent = c.get("in_reply_to_id")
-        if not isinstance(parent, int):
-            continue
-        body = str(c.get("body") or "")
-        if _is_machine_comment(body):
-            continue
-        replies.setdefault(parent, []).append((str(c.get("created_at") or ""), body))
-    return replies
+        cid = c.get("id")
+        created = str(c.get("created_at") or "")
+        if isinstance(cid, int) and created and _thread_entry(str(c.get("body") or "")):
+            times[cid] = created
+    return times
 
 
 def _comment_posting_heads(comments: Sequence[Mapping[str, object]]) -> dict[int, str]:

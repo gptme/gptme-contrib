@@ -38,6 +38,7 @@ def test_rejected_finding_records_when_the_dismissal_was_said(alice_io):
         {
             **_finding_comment(10, "aaa111"),
             "original_commit_id": "a" * 40,
+            "created_at": "2026-12-20T09:55:00Z",
         },
         {
             "id": 11,
@@ -49,5 +50,5 @@ def test_rejected_finding_records_when_the_dismissal_was_said(alice_io):
     ]
     entries = w.dismissed_findings("o/r", 7, threads=[], comments=comments)
     assert len(entries) == 1
-    assert entries[0]["dismissed_at"] == "2026-12-20T10:00:00Z"
+    assert entries[0]["anchor_at"] == "2026-12-20T09:55:00Z"
     assert entries[0]["head"] == "a" * 40

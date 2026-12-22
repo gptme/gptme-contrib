@@ -88,12 +88,12 @@ def test_replayed_older_dismissal_does_not_replace_a_newer_one():
     newer = {
         **_e("dismissed"),
         "head": "bbbbbbb",
-        "dismissed_at": "2026-12-22T01:40:00Z",
+        "anchor_at": "2026-12-22T01:40:00Z",
     }
     older = {
         **_e("dismissed"),
         "head": "aaaaaaa",
-        "dismissed_at": "2026-12-20T10:00:00Z",
+        "anchor_at": "2026-12-20T10:00:00Z",
     }
     merged, added = merge_suppressions([newer], [older])
     assert merged == [newer]
@@ -104,16 +104,51 @@ def test_replayed_newer_dismissal_replaces_the_older_one():
     older = {
         **_e("dismissed"),
         "head": "aaaaaaa",
-        "dismissed_at": "2026-12-20T10:00:00Z",
+        "anchor_at": "2026-12-20T10:00:00Z",
     }
     newer = {
         **_e("dismissed"),
         "head": "bbbbbbb",
-        "dismissed_at": "2026-12-22T01:40:00Z",
+        "anchor_at": "2026-12-22T01:40:00Z",
     }
     merged, added = merge_suppressions([older], [newer])
     assert merged == [newer]
     assert added == [newer]
+
+
+def test_same_head_replay_learns_the_anchor_for_a_legacy_entry():
+    """A ledger entry without anchor_at gains it on the next sweep (#3610).
+
+    Without the metadata the entry stays unordered, and a later replayed
+    dismissal from an older anchor would replace it.
+    """
+    legacy = {**_e("dismissed"), "head": "bbbbbbb"}
+    replayed = {
+        **_e("dismissed"),
+        "head": "bbbbbbb",
+        "anchor_at": "2026-12-22T01:40:00Z",
+    }
+    merged, added = merge_suppressions([legacy], [replayed])
+    assert merged[0]["anchor_at"] == "2026-12-22T01:40:00Z"
+    assert added == []
+
+
+def test_late_reply_on_an_old_thread_does_not_replace_the_newer_thread():
+    """Ordering follows the finding's anchor, not the reply time (#3610 P2)."""
+    newer_thread = {
+        **_e("dismissed"),
+        "head": "bbbbbbb",
+        "anchor_at": "2026-12-22T01:40:00Z",
+    }
+    old_thread_replied_late = {
+        **_e("dismissed"),
+        "head": "aaaaaaa",
+        "anchor_at": "2026-12-20T10:00:00Z",
+        "dismissed_at": "2026-12-22T02:30:00Z",
+    }
+    merged, added = merge_suppressions([newer_thread], [old_thread_replied_late])
+    assert merged == [newer_thread]
+    assert added == []
 
 
 def test_unstamped_re_dismissal_keeps_the_stamped_anchor():
