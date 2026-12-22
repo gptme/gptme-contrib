@@ -4,6 +4,7 @@ processes). The API key never appears in errors or logs."""
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -13,6 +14,7 @@ from dataclasses import dataclass
 from . import config
 
 API_URL = "https://api.anthropic.com/v1/messages"
+_STRING_OR_BRACE = re.compile(r'"(?:\\.|[^"\\])*"|[{}]')
 
 
 @dataclass
@@ -87,6 +89,16 @@ def complete(
     return Completion(text=text.strip(), seconds=time.monotonic() - t0)
 
 
+def _closing_brace_end(text: str, start: int) -> int:
+    """Index after the brace closing ``text[start]``, or the end of ``text``."""
+    depth = 0
+    for m in _STRING_OR_BRACE.finditer(text, start):
+        depth += {"{": 1, "}": -1}.get(m.group(), 0)
+        if depth == 0:
+            return m.end()
+    return len(text)
+
+
 def parse_json(text: str) -> dict:
     """The first JSON object in a model reply (tolerates code fences)."""
     decoder = json.JSONDecoder()
@@ -97,10 +109,10 @@ def parse_json(text: str) -> dict:
             break
         try:
             obj, _ = decoder.raw_decode(text, start)
-        except json.JSONDecodeError as e:
-            # Resume where decoding failed, so an object nested inside a
-            # broken one is not returned in its place.
-            start = max(e.pos, start + 1)
+        except json.JSONDecodeError:
+            # Skip the whole broken span, so an object nested inside it is
+            # not returned in its place.
+            start = _closing_brace_end(text, start)
             continue
         data: dict = obj
         return data

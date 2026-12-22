@@ -96,6 +96,19 @@ def test_parse_json_ignores_prose_with_braces():
         llm.parse_json('{"choice": "S1", "extra": {"a": 1},}')
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"choice": "S1" "meta": {"confidence": 0.9}}',  # missing comma
+        '{"choice": "S1", "meta": {"confidence": 0.9}',  # truncated
+        '{choice: "}", "meta": {"confidence": 0.9}}',  # brace inside a string
+    ],
+)
+def test_parse_json_never_returns_a_fragment(reply: str):
+    with pytest.raises(ValueError, match="no JSON object in reply"):
+        llm.parse_json(reply)
+
+
 def test_no_sessions_means_new():
     assert router.route("x", []).choice is None
 
