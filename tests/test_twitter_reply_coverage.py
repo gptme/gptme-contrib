@@ -618,14 +618,15 @@ def test_trusted_mention_waits_for_pm_classification(
 
 
 @pytest.mark.parametrize(
-    ("hours", "bounded"), [("48", True), (None, False), ("0", False), ("x", False)]
+    ("hours", "expected"),
+    [("48", 48), ("99999999999", 24 * 365), (None, None), ("0", None), ("x", None)],
 )
 def test_auto_bounds_the_mentions_poll_by_age(
     workflow_module: Any,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     hours: str | None,
-    bounded: bool,
+    expected: int | None,
 ) -> None:
     """Old mentions are billed again each UTC day unless the poll excludes them."""
     _set_status_dirs(workflow_module, tmp_path)
@@ -660,8 +661,8 @@ def test_auto_bounds_the_mentions_poll_by_age(
     )
 
     assert len(polls) == 1
-    if not bounded:
+    if expected is None:
         assert "start_time" not in polls[0]
         return
     age = datetime.now(timezone.utc) - polls[0]["start_time"]
-    assert timedelta(hours=48) <= age < timedelta(hours=48, minutes=5)
+    assert timedelta(hours=expected) <= age < timedelta(hours=expected, minutes=5)

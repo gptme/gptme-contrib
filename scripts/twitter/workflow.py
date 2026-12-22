@@ -2237,6 +2237,8 @@ def _mentions_window() -> dict[str, datetime]:
         hours = 0
     if hours <= 0:
         return {}
+    # X rejects a start_time before 2010-11-06, which would fail every poll.
+    hours = min(hours, 24 * 365)
     return {"start_time": datetime.now(timezone.utc) - timedelta(hours=hours)}
 
 
