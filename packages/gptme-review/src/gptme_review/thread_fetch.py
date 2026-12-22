@@ -37,10 +37,15 @@ def fetch_thread_list(
     one failed retry must not refuse a run that already has a usable list.
     """
     fallback: tuple[Threads, int | None] | None = None
+    # Whether the loop ended because the most recent attempt was unreadable.
+    # The loop can also end with every attempt readable but still lagging, and
+    # the closing warning must not misreport that as a read failure.
+    last_attempt_unreadable = False
     for attempt in range(max_retries):
         threads, declared_total, readable = fetch_once()
         if readable:
             fallback = (threads, declared_total)
+            last_attempt_unreadable = False
             if declared_total is None or declared_total <= len(threads):
                 return fallback
             reason = (
@@ -49,8 +54,10 @@ def fetch_thread_list(
                 "a recently-published thread)"
             )
         elif fallback is not None:
+            last_attempt_unreadable = True
             break
         else:
+            last_attempt_unreadable = True
             reason = "the review thread list could not be read"
         if attempt < max_retries - 1:
             print(
@@ -61,9 +68,15 @@ def fetch_thread_list(
             time.sleep(retry_delay)
 
     if fallback is not None:
+        if last_attempt_unreadable:
+            detail = "the last attempt could not read the review thread list"
+        else:
+            detail = (
+                "every attempt was readable but short of totalCount "
+                "(eventual-consistency lag persists)"
+            )
         print(
-            f"WARNING: {label}: the last attempt could not read the review "
-            f"thread list; using the earlier readable result "
+            f"WARNING: {label}: {detail}; using the last readable result "
             f"({len(fallback[0])} thread(s)).",
             file=sys.stderr,
         )
