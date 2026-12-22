@@ -7523,6 +7523,34 @@ def merge_suppressions(
     return merged, added
 
 
+def select_suppression(
+    finding: Mapping[str, object],
+    suppressed: Sequence[Mapping[str, object]],
+) -> Mapping[str, object] | None:
+    """Pick the entry that decides *finding*, or None if nothing matches.
+
+    The strongest match wins: an explicit dismissal must not be shadowed by an
+    earlier ``why="resolved"`` entry for the same finding (#3573). Among several
+    non-resolved entries the last one wins, so the diff guard anchors on the
+    dismissal a human made most recently rather than an older, superseded one.
+
+    Both the muting decision (`filter_suppressed`) and the diff guard
+    (`guarded_filter_suppressed`) must select through this helper: if they
+    disagree, the guard checks an anchor the suppression never used.
+    """
+    chosen: Mapping[str, object] | None = None
+    fallback: Mapping[str, object] | None = None
+    for entry in suppressed:
+        if not matches_entry(finding, entry):
+            continue
+        if entry.get("why") == "resolved":
+            if fallback is None:
+                fallback = entry
+            continue
+        chosen = entry
+    return chosen if chosen is not None else fallback
+
+
 def filter_suppressed(
     findings: Sequence[dict],
     suppressed: Sequence[Mapping[str, object]],
@@ -7614,16 +7642,7 @@ def filter_suppressed(
     touched = removed_lines(diff) if (diff and base_head) else {}
 
     for f in findings:
-        # Prefer the strongest matching entry: an explicit dismissal must not be
-        # shadowed by an earlier `resolved` entry for the same finding (#3573).
-        suppression = None
-        for e in suppressed:
-            if matches_entry(f, e):
-                if e.get("why") != "resolved":
-                    suppression = e
-                    break
-                if suppression is None:
-                    suppression = e
+        suppression = select_suppression(f, suppressed)
 
         # Resolution is a claim, not evidence — never suppress why="resolved"
         # entries. A fixed defect disappears naturally; if the LLM re-derives

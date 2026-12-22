@@ -90,6 +90,7 @@ from gptme_review.core import (
     review,
     review_api_key,
     select_aspects,
+    select_suppression,
     summary_disclaims_coverage,
     suppression_entry,
 )
@@ -1635,7 +1636,7 @@ def guarded_filter_suppressed(
     diffs: dict[str, str | None] = {}
     revived: set[int] = set()
     for f in muted:
-        entry = next((e for e in suppressed if matches_entry(f, e)), None)
+        entry = select_suppression(f, suppressed)
         base = str((entry or {}).get("head") or "")
         if (
             not entry

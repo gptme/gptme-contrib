@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from gptme_review.core import filter_suppressed, merge_suppressions, suppression_entry
+from gptme_review.core import (
+    filter_suppressed,
+    merge_suppressions,
+    select_suppression,
+    suppression_entry,
+)
+from gptme_review.writer import guarded_filter_suppressed
 
 FINDING = {
     "file": "counter.py",
@@ -13,8 +19,48 @@ FINDING = {
 }
 
 
+# Rewrites FINDING's anchor line (counter.py:4) in the old-side coordinates.
+DIFF_REWRITES_LINE_4 = """diff --git a/counter.py b/counter.py
+--- a/counter.py
++++ b/counter.py
+@@ -3,2 +3,2 @@
+ x = 1
+-y = 2
++y = 3
+"""
+
+
 def _e(why: str) -> dict:
     return suppression_entry(FINDING, why=why)
+
+
+def test_select_suppression_prefers_the_dismissal():
+    resolved, dismissed = _e("resolved"), _e("dismissed")
+    assert select_suppression(FINDING, [resolved, dismissed]) is dismissed
+    assert select_suppression(FINDING, [dismissed, resolved]) is dismissed
+    assert select_suppression(FINDING, [resolved]) is resolved
+    assert select_suppression(FINDING, []) is None
+
+
+def test_diff_guard_anchors_on_the_dismissal_not_the_resolved_entry():
+    """The guard must use the entry that actually muted the finding (#3610)."""
+    resolved = _e("resolved")  # resolution_dismissals never stamps a head
+    dismissed = {**_e("dismissed"), "head": "bbbbbbb"}
+    seen: list[str] = []
+
+    def diff_for(base: str) -> str | None:
+        seen.append(base)
+        return DIFF_REWRITES_LINE_4 if base == "bbbbbbb" else None
+
+    kept, muted = guarded_filter_suppressed(
+        [FINDING],
+        [resolved, dismissed],
+        repo="gptme/gptme-contrib",
+        head_sha="ccccccc",
+        diff_for=diff_for,
+    )
+    assert seen == ["bbbbbbb"]
+    assert (len(kept), len(muted)) == (1, 0)
 
 
 def test_dismissal_after_resolved_still_mutes():
