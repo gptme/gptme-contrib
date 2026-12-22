@@ -8,6 +8,7 @@ Exercises the fixture workspace shipped in slice 1.1/1.2 of
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ from redact.memory_boundary import (
     CONFIDENCE_FLOOR,
     audit_workspace,
     classify_file,
+    main,
     preview_migration,
 )
 
@@ -109,6 +111,8 @@ def test_every_verdict_conforms_to_the_spec():
             payload["provenance"]["layer"]
             in SPEC["properties"]["provenance"]["properties"]["layer"]["enum"]
         )
+        for required in SPEC["properties"]["provenance"]["required"]:
+            assert required in payload["provenance"], (verdict.path, required)
         assert (
             payload["migration_preview"]["action"]
             in SPEC["properties"]["migration_preview"]["properties"]["action"]["enum"]
@@ -636,3 +640,359 @@ def test_uninspectable_content_cache_marker_is_surfaced(tmp_path: Path):
     assert verdict.migration_preview["action"] == "refuse"
     preview = preview_migration(tmp_path).to_dict()
     assert "notes.md" in json.dumps(preview["requires_operator"])
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable directories",
+)
+@pytest.mark.parametrize("mode", [0o000, 0o444], ids=["chmod-000", "chmod-444"])
+def test_unreadable_directory_is_refused_and_blocks_migration(
+    tmp_path: Path, mode: int
+):
+    """An unreadable or unsearchable directory must not be silently omitted."""
+    ws = tmp_path / "workspace"
+    locked = ws / "locked"
+    locked.mkdir(parents=True)
+    (locked / "leak.md").write_text("password: hunter2hunter2xx\n", encoding="utf-8")
+    (ws / "clean.md").write_text(
+        "---\nstatus: durable\nlayer: project\nname: clean\n---\nSafe note.\n",
+        encoding="utf-8",
+    )
+
+    locked.chmod(mode)
+    try:
+        result = audit_workspace(tmp_path)
+        verdict = _verdict_by_suffix(result, "workspace/locked")
+        assert verdict.classification == "ambiguous_leakage"
+        assert verdict.confidence == 0.0
+        assert verdict.migration_preview["action"] == "refuse"
+        assert verdict.migration_preview["target_layer"] is None
+
+        preview = preview_migration(tmp_path)
+        assert preview.safe_to_proceed is False
+        assert any(
+            item["path"] == "workspace/locked" for item in preview.requires_operator
+        )
+    finally:
+        locked.chmod(0o755)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable directories",
+)
+def test_unreadable_directory_with_credential_name_is_redacted(tmp_path: Path):
+    """Unreadable directory paths still pass through _safe_metadata redaction."""
+    ws = tmp_path / "workspace"
+    secret_dir = ws / "password=hunter2hunter2xx"
+    secret_dir.mkdir(parents=True)
+    (secret_dir / "note.md").write_text("ok\n", encoding="utf-8")
+
+    secret_dir.chmod(0o000)
+    try:
+        result = audit_workspace(tmp_path)
+        assert len(result.verdicts) == 1
+        verdict = result.verdicts[0]
+        assert verdict.classification == "ambiguous_leakage"
+        assert "hunter2" not in verdict.path
+        assert "hunter2" not in verdict.provenance["name"]
+        assert verdict.path.startswith("[REDACTED:sha256:")
+    finally:
+        secret_dir.chmod(0o755)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable directories",
+)
+def test_unreadable_workspace_root_is_refused(tmp_path: Path):
+    """If workspace/ itself cannot be listed, the audit refuses rather than returning empty."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "note.md").write_text("ok\n", encoding="utf-8")
+
+    ws.chmod(0o000)
+    try:
+        preview = preview_migration(tmp_path)
+        assert preview.safe_to_proceed is False
+        assert any(item["path"] == "workspace" for item in preview.requires_operator)
+    finally:
+        ws.chmod(0o755)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable files",
+)
+def test_unreadable_file_is_refused_and_blocks_migration(tmp_path: Path, capsys):
+    """An lstat-able but unreadable file must be refused, not abort the audit."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    locked = ws / "locked.md"
+    locked.write_text("password: hunter2hunter2xx\n", encoding="utf-8")
+    (ws / "clean.md").write_text(
+        "---\nstatus: durable\nlayer: project\nname: clean\n---\nSafe note.\n",
+        encoding="utf-8",
+    )
+
+    locked.chmod(0o000)
+    try:
+        result = audit_workspace(tmp_path)
+        verdict = _verdict_by_suffix(result, "workspace/locked.md")
+        assert verdict.classification == "ambiguous_leakage"
+        assert verdict.confidence == 0.0
+        assert verdict.migration_preview["action"] == "refuse"
+        assert verdict.migration_preview["target_layer"] is None
+        # The rest of the workspace is still audited.
+        assert _verdict_by_suffix(result, "workspace/clean.md").classification
+
+        preview = preview_migration(tmp_path)
+        assert preview.safe_to_proceed is False
+        assert any(
+            item["path"] == "workspace/locked.md" for item in preview.requires_operator
+        )
+
+        # The CLI path must not traceback on an unreadable file.
+        assert main([str(tmp_path), "--dry-run"]) == 0
+        assert "safe_to_proceed: False" in capsys.readouterr().out
+    finally:
+        locked.chmod(0o644)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable files",
+)
+def test_unreadable_file_with_credential_name_is_redacted(tmp_path: Path):
+    """Unreadable file paths still pass through _safe_metadata redaction."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    secret = ws / "password=hunter2hunter2xx.md"
+    secret.write_text("ok\n", encoding="utf-8")
+
+    secret.chmod(0o000)
+    try:
+        result = audit_workspace(tmp_path)
+        assert len(result.verdicts) == 1
+        verdict = result.verdicts[0]
+        assert verdict.classification == "ambiguous_leakage"
+        assert "hunter2" not in verdict.path
+        assert "hunter2" not in verdict.provenance["name"]
+        assert verdict.path.startswith("[REDACTED:sha256:")
+    finally:
+        secret.chmod(0o644)
+
+
+def test_lstat_failure_names_the_entry_not_the_parent(tmp_path: Path, monkeypatch):
+    """A child that cannot be stat'ed is refused by name; the listed parent is not blamed."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "clean.md").write_text(
+        "---\nstatus: durable\nlayer: project\nname: clean\n---\nSafe note.\n",
+        encoding="utf-8",
+    )
+    ghost = ws / "ghost.md"
+    ghost.write_text("x\n", encoding="utf-8")
+
+    real_lstat = os.lstat
+
+    def flaky_lstat(path, *args, **kwargs):
+        if Path(path).name == "ghost.md":
+            raise PermissionError(13, "denied", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", flaky_lstat)
+
+    result = audit_workspace(tmp_path)
+    paths = [v.path for v in result.verdicts]
+    assert "workspace/ghost.md" in paths
+    assert "workspace" not in paths
+    verdict = _verdict_by_suffix(result, "workspace/ghost.md")
+    assert verdict.classification == "ambiguous_leakage"
+    assert verdict.migration_preview["action"] == "refuse"
+
+
+@pytest.mark.skipif(
+    os.name != "posix",
+    reason="POSIX special files (FIFO) required",
+)
+def test_non_regular_entry_is_refused(tmp_path: Path):
+    """A FIFO cannot be content-audited; it must be refused, not silently dropped."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    os.mkfifo(ws / "pipe")
+    (ws / "clean.md").write_text(
+        "---\nstatus: durable\nlayer: project\nname: clean\n---\nSafe note.\n",
+        encoding="utf-8",
+    )
+
+    result = audit_workspace(tmp_path)
+    verdict = _verdict_by_suffix(result, "workspace/pipe")
+    assert verdict.classification == "ambiguous_leakage"
+    assert verdict.migration_preview["action"] == "refuse"
+
+    preview = preview_migration(tmp_path)
+    assert preview.safe_to_proceed is False
+    assert any(item["path"] == "workspace/pipe" for item in preview.requires_operator)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test an unreadable root",
+)
+def test_unreadable_audit_root_is_named(tmp_path: Path):
+    """An unlistable audit root is named, not reported as a bare '.'."""
+    root = tmp_path / "audit-root"
+    root.mkdir()
+    (root / "note.md").write_text("ok\n", encoding="utf-8")
+
+    root.chmod(0o000)
+    try:
+        preview = preview_migration(root)
+        assert preview.safe_to_proceed is False
+        assert any(item["path"] == "audit-root" for item in preview.requires_operator)
+        assert not any(item["path"] == "." for item in preview.requires_operator)
+    finally:
+        root.chmod(0o755)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable directories",
+)
+def test_unreadable_directory_does_not_fabricate_a_name_collision(tmp_path: Path):
+    """An uninspected refusal names a path entry, not a memory entry.
+
+    ``_mark_conflicts`` grouped the refusal's bare basename with a durable
+    entry of the same name in another layer, reporting layered-root shadowing
+    that does not exist and warning the real entry that it lost.
+    """
+    ws = tmp_path / "workspace"
+    locked = ws / "locked"
+    locked.mkdir(parents=True)
+    (locked / "leak.md").write_text("password: hunter2hunter2xx\n", encoding="utf-8")
+    durable = ws / "project" / "locked.md"
+    durable.parent.mkdir()
+    durable.write_text(
+        "---\nstatus: durable\nname: locked\n---\nSafe note.\n", encoding="utf-8"
+    )
+
+    locked.chmod(0o000)
+    try:
+        result = audit_workspace(tmp_path)
+        assert result.conflicts == []
+        verdict = _verdict_by_suffix(result, "workspace/project/locked.md")
+        assert not any(
+            "name collision" in warning
+            for warning in verdict.migration_preview["warnings"]
+        )
+        assert verdict.migration_preview["action"] == "migrate_verbatim"
+
+        preview = preview_migration(tmp_path)
+        assert preview.conflicts == []
+        # The refusal itself still blocks the migration.
+        assert preview.safe_to_proceed is False
+    finally:
+        locked.chmod(0o755)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable files",
+)
+def test_unreadable_file_does_not_fabricate_a_name_collision(tmp_path: Path):
+    """An unreadable file's stem is not a memory name it can shadow with."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    locked = ws / "locked.md"
+    locked.write_text("password: hunter2hunter2xx\n", encoding="utf-8")
+    durable = ws / "project" / "locked.md"
+    durable.parent.mkdir()
+    durable.write_text(
+        "---\nstatus: durable\nname: locked\n---\nSafe note.\n", encoding="utf-8"
+    )
+
+    locked.chmod(0o000)
+    try:
+        result = audit_workspace(tmp_path)
+        assert result.conflicts == []
+        verdict = _verdict_by_suffix(result, "workspace/project/locked.md")
+        assert not any(
+            "name collision" in warning
+            for warning in verdict.migration_preview["warnings"]
+        )
+        assert preview_migration(tmp_path).safe_to_proceed is False
+    finally:
+        locked.chmod(0o644)
+
+
+def test_symlink_refusal_does_not_fabricate_a_name_collision(tmp_path: Path):
+    """A symlink refusal is not a memory entry that can collide by name."""
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "note.md").write_text("ok\n", encoding="utf-8")
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "locked").symlink_to(target, target_is_directory=True)
+    durable = ws / "project" / "locked.md"
+    durable.parent.mkdir()
+    durable.write_text(
+        "---\nstatus: durable\nname: locked\n---\nSafe note.\n", encoding="utf-8"
+    )
+
+    result = audit_workspace(tmp_path)
+    assert result.conflicts == []
+    verdict = _verdict_by_suffix(result, "workspace/project/locked.md")
+    assert not any(
+        "name collision" in warning for warning in verdict.migration_preview["warnings"]
+    )
+    assert preview_migration(tmp_path).safe_to_proceed is False
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable directories",
+)
+def test_unsearchable_directory_is_reported_once_not_per_child(tmp_path: Path):
+    """An unsearchable parent still lists names, so the walk tries each child.
+
+    Only the unsearchable directory itself is a finding; reporting its children
+    as separate unreachable entries is phantom noise for the operator.
+    """
+    ws = tmp_path / "workspace"
+    locked = ws / "locked"
+    (locked / "sub1").mkdir(parents=True)
+    (locked / "sub2").mkdir()
+    (locked / "note.md").write_text("ok\n", encoding="utf-8")
+
+    locked.chmod(0o444)
+    try:
+        result = audit_workspace(tmp_path)
+        assert [verdict.path for verdict in result.verdicts] == ["workspace/locked"]
+        preview = preview_migration(tmp_path)
+        assert [item["path"] for item in preview.requires_operator] == [
+            "workspace/locked"
+        ]
+    finally:
+        locked.chmod(0o755)
+
+
+def test_uninspectable_content_does_not_fabricate_a_name_collision(tmp_path: Path):
+    """A file whose content was never inspected has a path name, not a memory name.
+
+    Both copies are refused and surfaced; claiming one shadows the other by
+    memory name is a claim the auditor never read.
+    """
+    ws = tmp_path / "workspace"
+    for layer in ("project", "user"):
+        note = ws / layer / "notes.md"
+        note.parent.mkdir(parents=True)
+        note.write_bytes("plain notes\n".encode("utf-16-le"))
+
+    result = audit_workspace(tmp_path)
+    assert result.conflicts == []
+    for verdict in result.verdicts:
+        assert verdict.migration_preview["action"] == "refuse"
+        assert verdict.provenance["inspected"] is False
+    assert preview_migration(tmp_path).safe_to_proceed is False
