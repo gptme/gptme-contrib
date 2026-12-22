@@ -130,6 +130,7 @@ from gptme_review.shard import section_path as _shard_section_path
 from gptme_review.suppressions import (
     merge_suppressions,  # noqa: F401 - used by the cloned review_main
     select_suppression,
+    trusted_reply_bodies,
 )
 from gptme_review.sweep import SweepIdentity, _is_reviewer_comment
 
@@ -1563,7 +1564,12 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
     dismisses on its own, resolved or not. See `filter_suppressed` for why
     "raised once, never again" would hide real unfixed bugs behind a 5/5.
     """
-    ours, replies = _classify_review_comments(comments)
+    ours, _ = _classify_review_comments(comments)
+    replies = trusted_reply_bodies(
+        comments,
+        is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
+        is_machine=_is_machine_comment,
+    )
     posted_at = _comment_posting_heads(comments)
     posted_when = _comment_posting_times(comments)
     out: list[dict] = []
