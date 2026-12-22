@@ -80,9 +80,14 @@ def test_readers_accept_bom_and_crlf(tmp_path: Path):
         assert item.mentions == ["alice"]
 
 
-def test_impossible_yaml_date_does_not_crash_frontmatter_or_readers(tmp_path: Path):
-    text = "---\nauthor: bob\ndate: 2026-02-30\n---\n\nHi @alice.\n"
-    assert _parse_frontmatter(text) == ({}, "Hi @alice.\n")
+def test_impossible_yaml_date_keeps_other_metadata(tmp_path: Path):
+    text = (
+        "---\nauthor: bob\ndate: 2026-02-30\ntitle: Fix\ntags: [a]\n---\n\nHi @alice.\n"
+    )
+    assert _parse_frontmatter(text) == (
+        {"author": "bob", "date": "2026-02-30", "title": "Fix", "tags": ["a"]},
+        "Hi @alice.\n",
+    )
 
     path = tmp_path / "post.md"
     path.write_text(text)
@@ -90,23 +95,25 @@ def test_impossible_yaml_date_does_not_crash_frontmatter_or_readers(tmp_path: Pa
     post = Post.from_file(path, "project")
     comment = Comment.from_file(path)
 
-    assert post.title == "post"
+    assert post.title == "Fix"
+    assert post.tags == ["a"]
     for item in (post, comment):
-        assert item.author == "unknown"
+        assert item.author == "bob"
+        assert item.date.timestamp() == pytest.approx(path.stat().st_mtime)
         assert item.body == "Hi @alice."
         assert item.mentions == ["alice"]
 
 
-def test_msg_list_skips_impossible_yaml_date(tmp_path: Path):
+def test_msg_list_shows_message_with_impossible_yaml_date(tmp_path: Path):
     msg_dir = tmp_path / "messages"
     msg_dir.mkdir()
-    (msg_dir / "2026-02-30-bad.md").write_text(
-        "---\nfrom: alice\nto: bob\ndate: 2026-02-30\nsubject: bad\n---\n\nHi\n"
-    )
-    (msg_dir / "2026-02-28-good.md").write_text(
-        "---\nfrom: alice\nto: bob\ndate: 2026-02-28\nsubject: good\n---\n\nHi\n"
+    (msg_dir / "bad-date.md").write_text(
+        "---\nfrom: alice\nto: bob\ndate: 2026-02-30\nsubject: hello\n---\n\nHi\n"
     )
 
-    result = CliRunner().invoke(cli, ["--forum-dir", str(tmp_path), "msg", "list"])
+    result = CliRunner().invoke(
+        cli, ["--forum-dir", str(tmp_path), "msg", "list", "--to", "bob"]
+    )
     assert result.exit_code == 0, result.output
-    assert "good" in result.output
+    assert "2026-02-30  from:alice" in result.output
+    assert "hello" in result.output
