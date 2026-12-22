@@ -215,7 +215,7 @@ def test_subject_matched_stale_line_from_failed_commit_is_ignored(tmp_path: Path
 def test_longer_old_subject_does_not_match_shorter_stated_one(tmp_path: Path) -> None:
     result = _extract(
         tmp_path,
-        "cat notes/last-run.txt; git commit -qm 'fix'",
+        "cat notes/last-run.txt; git commit -m 'fix'",
         "[main abc1234] fix: an older change",
     )
     assert result["git_commits"] == []
