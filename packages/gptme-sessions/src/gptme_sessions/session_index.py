@@ -26,14 +26,14 @@ import sqlite3
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
 from .agy import native_full_companion
-from .archive import ArchiveError, SealedMember, load_sealed, verify_members
+from .archive import ArchiveError, SealedMember, iter_verified, load_sealed, verify_members
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
 from .discovery import (
     discover_cc_sessions,
@@ -394,14 +394,16 @@ def _park_archived(path: Path, carry: Path) -> bool:
     return True
 
 
-def _carry_archived(conn: sqlite3.Connection, carry: Path) -> None:
+def _carry_archived(conn: sqlite3.Connection, carry: Path) -> int:
     """Copy the archived sessions of a parked index into the fresh one, then drop it.
 
     Runs on an empty index, so the old row keys carry over unchanged and the
     turns, refs and file records stay attached. Columns present in both
     versions are copied, so a schema change does not lose the sessions.
     Idempotent: a non-empty index means an earlier run already committed the copy.
+    Returns the number of sessions carried.
     """
+    carried = 0
     if conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchone() is None:
         conn.execute("ATTACH DATABASE ? AS old", (str(carry),))
         try:
@@ -421,13 +423,21 @@ def _carry_archived(conn: sqlite3.Connection, carry: Path) -> None:
                         f"INSERT INTO main.{table} ({cols}) SELECT {cols} FROM old.{table}"  # noqa: S608
                         f" WHERE {where[table]}"
                     )
+            carried = conn.execute("SELECT count(*) FROM sessions").fetchone()[0]
         finally:
             conn.execute("DETACH DATABASE old")
     carry.unlink(missing_ok=True)
+    return carried
 
 
 def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
+    return _open_writer_counting(path, rebuild)[0]
+
+
+def _open_writer_counting(path: Path, rebuild: bool) -> tuple[sqlite3.Connection, int]:
     """Open the index for writing; caller holds the writer lock.
+
+    Also returns how many archived sessions were carried into a fresh index.
 
     Inspect existing files read-only before chmod, WAL setup or deletion. Even
     --rebuild only discards a recognizable index, never an arbitrary file at a
@@ -478,9 +488,8 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
             # Keep the recognition schema in the main file, even if a later
             # indexing batch crashes before SQLite checkpoints its WAL.
             conn.execute("PRAGMA wal_checkpoint(FULL)")
-        if carry.exists():
-            _carry_archived(conn, carry)
-        return conn
+        carried = _carry_archived(conn, carry) if carry.exists() else 0
+        return conn, carried
     except sqlite3.DatabaseError as exc:
         conn.close()
         raise SessionIndexError(f"could not initialize the session index at {path}: {exc}") from exc
@@ -674,6 +683,7 @@ class BuildStats:
     failed: int = 0
     removed: int = 0
     archived: int = 0
+    reparsed: int = 0
     seconds: float = 0.0
 
 
@@ -704,6 +714,9 @@ def _index_file(
     mtime_ns: int,
     repo_cache: dict[str, str | None] | None = None,
     file_id: str | None = None,
+    *,
+    data: bytes | None = None,
+    data_mtime_ns: int | None = None,
 ) -> bool:
     """(Re)index one trajectory. Returns False when it could not be parsed.
 
@@ -716,7 +729,11 @@ def _index_file(
     transcript = None
     refs = []
     try:
-        transcript = read_transcript(path)
+        transcript = (
+            read_transcript(path)
+            if data is None
+            else read_transcript(path, data=data, mtime_ns=data_mtime_ns)
+        )
         rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.messages)]
     except Exception as exc:  # noqa: BLE001 — one bad trajectory must not stop the build
         error = f"{type(exc).__name__}: {exc}"[:200]
@@ -890,6 +907,45 @@ def _archivable(
     return keep
 
 
+def _reparse_archived(
+    conn: sqlite3.Connection,
+    known: Mapping[str, tuple[int, int, str | None]],
+    sealed: Mapping[str, SealedMember],
+) -> int:
+    """Re-read carried archived sessions from their bundles, so they follow the
+    current parser. A session whose member no longer verifies keeps its carried rows.
+    """
+    wanted: dict[Path, dict[str, str]] = {}
+    by_member: dict[tuple[Path, str], tuple[str, str]] = {}
+    for path, archived_at in conn.execute(
+        "SELECT path, archived_at FROM sessions WHERE archived_at IS NOT NULL"
+    ).fetchall():
+        entry = sealed.get(path)
+        if entry is not None and path in known and _member_is_indexed_file(entry, known[path]):
+            wanted.setdefault(entry.bundle, {})[entry.member.arcname] = entry.member.sha256
+            by_member[(entry.bundle, entry.member.arcname)] = (path, archived_at)
+    done = 0
+    for bundle, expected in wanted.items():
+        for arcname, data in iter_verified(bundle, expected):
+            path, archived_at = by_member[(bundle, arcname)]
+            size, token, file_id = known[path]
+            member = sealed[path].member
+            if _index_file(
+                conn,
+                Path(path),
+                size,
+                token,
+                file_id=file_id,
+                data=data,
+                data_mtime_ns=member.mtime_ns,
+            ):
+                conn.execute(
+                    "UPDATE sessions SET archived_at = ? WHERE path = ?", (archived_at, path)
+                )
+                done += 1
+    return done
+
+
 def _member_is_indexed_file(entry: SealedMember, stored: tuple[int, int, str | None]) -> bool:
     """Whether a sealed member is the file a ``files`` row describes.
 
@@ -942,7 +998,9 @@ def build_index(
         sealed = load_sealed(archives or ())
     except ArchiveError as exc:
         raise SessionIndexError(str(exc)) from exc
-    with _writer_lock(path), closing(_open_writer(path, rebuild)) as conn:
+    with _writer_lock(path), ExitStack() as stack:
+        conn, carried = _open_writer_counting(path, rebuild)
+        stack.callback(conn.close)
         found = (
             discover_paths(days, roots) if paths is None else sorted({p.resolve() for p in paths})
         )
@@ -965,6 +1023,8 @@ def build_index(
             [(datetime.now(timezone.utc).isoformat(timespec="seconds"), p) for p in newly],
         )
         stats.archived = len(newly)
+        if carried and sealed:
+            stats.reparsed = _reparse_archived(conn, known, sealed)
         pending = 0
         for i, source in enumerate(found):
             try:

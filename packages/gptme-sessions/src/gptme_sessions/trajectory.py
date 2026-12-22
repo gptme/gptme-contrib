@@ -8,6 +8,7 @@ analytics modules (``signals``, ``judge``, ``store``); see
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import re
@@ -155,8 +156,11 @@ def _torn_prefix_is_format_header(raw_line: bytes, end: int) -> bool:
     return bool(_HEADER_PREFIX_RE.match(prefix))
 
 
-def parse_trajectory(jsonl_path: Path) -> list[dict]:
+def parse_trajectory(jsonl_path: Path, data: bytes | None = None) -> list[dict]:
     """Parse a JSONL trajectory file into a list of records.
+
+    ``data`` is the file's content when it is no longer on disk (a sealed
+    bundle member): *jsonl_path* then only names it.
 
     A line that is not valid UTF-8 is skipped like a malformed JSON line: a
     process killed mid-append leaves a partial multi-byte sequence, and the
@@ -181,7 +185,7 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
     # up later, the file is Pi and that skip must surface instead of returning
     # partial records.
     skipped_malformed: tuple[int, str] | None = None
-    with open(jsonl_path, "rb") as f:
+    with io.BytesIO(data) if data is not None else open(jsonl_path, "rb") as f:
         for line_number, raw_line in enumerate(f, start=1):
             record: dict | None = None
             try:
@@ -265,7 +269,7 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
             undecodable_lines,
             last_bad_line,
         )
-    if is_agy_native(msgs):
+    if data is None and is_agy_native(msgs):
         msgs = restore_truncated_fields(msgs, jsonl_path)
     return msgs
 

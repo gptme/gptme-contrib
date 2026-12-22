@@ -1574,7 +1574,13 @@ def _extract_model(fmt: str, msgs: list[dict], path: Path) -> str | None:
     return None
 
 
-def read_transcript(path: Path, *, include_reasoning: bool = False) -> SessionTranscript:
+def read_transcript(
+    path: Path,
+    *,
+    include_reasoning: bool = False,
+    data: bytes | None = None,
+    mtime_ns: int | None = None,
+) -> SessionTranscript:
     """Read a trajectory file and return a normalized SessionTranscript.
 
     Auto-detects the harness format (gptme, claude-code, codex, copilot, grok, pi, agy).
@@ -1587,6 +1593,10 @@ def read_transcript(path: Path, *, include_reasoning: bool = False) -> SessionTr
         Path to a harness JSONL file (conversation.jsonl, session UUID.jsonl,
         codex rollout.jsonl, or copilot events.jsonl), or a gptme session
         directory containing ``conversation.jsonl``.
+    data, mtime_ns:
+        Content and modification time of a transcript that is no longer on disk
+        (a sealed bundle member). *path* then only names it, so every field
+        derived from the path stays what it was.
     include_reasoning:
         Include available thinking text for gptme, Claude Code and Pi, or
         summary text for Codex. Existing agy and Grok events are unchanged.
@@ -1596,7 +1606,7 @@ def read_transcript(path: Path, *, include_reasoning: bool = False) -> SessionTr
     SessionTranscript
         Normalized transcript with schema_version=1.
     """
-    source = read_transcript_source(path)
+    source = read_transcript_source(path, data)
     path, fmt, msgs, harness = source.path, source.format, source.rows, source.harness
 
     # Normalize messages
@@ -1632,7 +1642,8 @@ def read_transcript(path: Path, *, include_reasoning: bool = False) -> SessionTr
     # it, without presenting it as a measured first/last-message time.
     file_modified_at = None
     if fmt == "grok" and not timestamps:
-        file_modified_at = _ts_str(datetime.fromtimestamp(path.stat().st_mtime, timezone.utc))
+        modified = mtime_ns / 1e9 if mtime_ns is not None else path.stat().st_mtime
+        file_modified_at = _ts_str(datetime.fromtimestamp(modified, timezone.utc))
 
     # Extract session metadata from path
     session_name = extract_session_name(harness, path)
