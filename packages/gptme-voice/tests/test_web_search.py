@@ -484,3 +484,35 @@ async def test_bridge_honors_switch_after_session_creation(monkeypatch) -> None:
     result = await bridge.handle_function_call("web_search", {"query": QUERY})
     assert "not enabled" in result["error"]
     search.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("perplexity_key", "lynx", "expected"),
+    [
+        (False, None, False),
+        (True, None, True),
+        (False, "/usr/bin/lynx", True),
+    ],
+)
+def test_backend_availability_follows_key_and_lynx(
+    monkeypatch: pytest.MonkeyPatch,
+    perplexity_key: bool,
+    lynx: str | None,
+    expected: bool,
+) -> None:
+    from gptme_voice.realtime import web_search
+
+    monkeypatch.undo()  # drop the autouse "backend present" stub
+    monkeypatch.setattr(
+        "gptme.tools._browser_perplexity.has_perplexity_key", lambda: perplexity_key
+    )
+    monkeypatch.setattr(web_search.shutil, "which", lambda name: lynx)
+    assert web_search.web_search_backend_available() is expected
+
+
+def test_no_backend_means_not_enabled_even_with_the_switch_on(monkeypatch) -> None:
+    monkeypatch.setenv("GPTME_VOICE_WEB_SEARCH", "1")
+    monkeypatch.setattr(
+        "gptme_voice.realtime.web_search.web_search_backend_available", lambda: False
+    )
+    assert not web_search_enabled()

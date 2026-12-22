@@ -15,6 +15,7 @@ The subagent stays the path for larger work.
 
 import asyncio
 import logging
+import shutil
 import threading
 import time
 from concurrent.futures import Future
@@ -129,8 +130,7 @@ async def _bounded_search(
     return await asyncio.wrap_future(result)
 
 
-def web_search_enabled() -> bool:
-    """Operator switch: ``GPTME_VOICE_WEB_SEARCH=0`` removes the tool."""
+def _switch_on() -> bool:
     from gptme.config import get_config
 
     return (get_config().get_env(_DISABLE_ENV) or "1").strip().lower() not in {
@@ -139,6 +139,28 @@ def web_search_enabled() -> bool:
         "no",
         "off",
     }
+
+
+def web_search_backend_available() -> bool:
+    """Whether any backend in ``_BACKENDS`` can answer on this host.
+
+    Perplexity needs ``PERPLEXITY_API_KEY`` or ``OPENROUTER_API_KEY``. gptme's
+    DuckDuckGo path only works through the lynx browser backend; without lynx it
+    returns an error, so a host with neither would fail every call.
+    """
+    from gptme.tools._browser_perplexity import has_perplexity_key
+
+    return has_perplexity_key() or shutil.which("lynx") is not None
+
+
+def web_search_enabled() -> bool:
+    """Whether to advertise and run ``web_search``.
+
+    Needs the operator switch on (``GPTME_VOICE_WEB_SEARCH=0`` removes the tool)
+    and a usable backend, so the tool is never advertised on a host where every
+    call would fail while the prompt tells the model to skip the subagent.
+    """
+    return _switch_on() and web_search_backend_available()
 
 
 def web_search_tool_schema() -> dict[str, Any]:

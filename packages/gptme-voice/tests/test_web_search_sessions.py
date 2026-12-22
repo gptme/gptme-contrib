@@ -330,3 +330,23 @@ def test_failed_prewarm_does_not_drop_a_replacement_web_search_flag(
         assert server._prewarm_tasks["+15551212"] is replacement
 
     asyncio.run(exercise())
+
+
+def test_no_backend_session_advertises_no_web_search(monkeypatch) -> None:
+    """No key and no lynx: the tool and its 'skip the subagent' prompt are absent."""
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    monkeypatch.setenv("GPTME_VOICE_RAG", "0")
+    monkeypatch.setenv("GPTME_VOICE_WEB_SEARCH", "1")
+    monkeypatch.setattr(
+        "gptme_voice.realtime.web_search.web_search_backend_available", lambda: False
+    )
+    config = Mock()
+    config.get_env.side_effect = (
+        lambda name: "1" if name == "GPTME_VOICE_WEB_SEARCH" else None
+    )
+    monkeypatch.setattr("gptme.config.get_config", lambda: config)
+    session = VoiceServer()._build_session_config(
+        "You are Bob.", include_body_tools=False, include_web_search=True
+    )
+    assert [t["name"] for t in session.extra_tools] == []
+    assert "WEB SEARCH:" not in session.instructions
