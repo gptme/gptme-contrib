@@ -43,7 +43,7 @@ import os
 import re
 import time
 from dataclasses import asdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import (
     Any,
@@ -2225,6 +2225,21 @@ def should_evaluate_tweet(tweet_text: str, min_length: int = 50) -> Tuple[bool, 
     return True, ""
 
 
+def _mentions_window() -> dict[str, datetime]:
+    """``start_time`` for the mentions poll, from TWITTER_MENTIONS_MAX_AGE_HOURS.
+
+    X bills a post again on every UTC day it is returned, so an unbounded poll pays
+    for the same old mentions daily. Unset, 0 or invalid keeps the poll unbounded.
+    """
+    try:
+        hours = int(os.getenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "0"))
+    except ValueError:
+        hours = 0
+    if hours <= 0:
+        return {}
+    return {"start_time": datetime.now(timezone.utc) - timedelta(hours=hours)}
+
+
 def is_reply_restricted(
     tweet,
     from_mentions: bool = False,
@@ -3041,6 +3056,7 @@ def auto(
             mentions = client.get_users_mentions(
                 me.data.id,
                 max_results=max_tweets,
+                **_mentions_window(),
                 tweet_fields=[
                     "created_at",
                     "author_id",

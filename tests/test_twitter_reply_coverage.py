@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -615,3 +615,53 @@ def test_trusted_mention_waits_for_pm_classification(
     except _Evaluated:
         pass
     assert bool(called) is evaluated
+
+
+@pytest.mark.parametrize(
+    ("hours", "bounded"), [("48", True), (None, False), ("0", False), ("x", False)]
+)
+def test_auto_bounds_the_mentions_poll_by_age(
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hours: str | None,
+    bounded: bool,
+) -> None:
+    """Old mentions are billed again each UTC day unless the poll excludes them."""
+    _set_status_dirs(workflow_module, tmp_path)
+    if hours is None:
+        monkeypatch.delenv("TWITTER_MENTIONS_MAX_AGE_HOURS", raising=False)
+    else:
+        monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", hours)
+    polls: list[dict[str, Any]] = []
+
+    class Client:
+        def get_users_mentions(self, *args: Any, **kwargs: Any) -> Any:
+            polls.append(kwargs)
+            return SimpleNamespace(data=[])
+
+    monkeypatch.setattr(workflow_module, "load_twitter_client", lambda **kw: Client())
+    monkeypatch.setattr(
+        workflow_module,
+        "cached_get_me",
+        lambda *a, **kw: SimpleNamespace(
+            data=SimpleNamespace(id="999", username="TimeToBuildBob")
+        ),
+    )
+    workflow_module.auto(
+        list_id=None,
+        auto_approve=False,
+        post_approved=False,
+        dry_run=False,
+        max_tweets=10,
+        max_drafts=5,
+        skip_mentions=False,
+        skip_timeline=True,
+    )
+
+    assert len(polls) == 1
+    if not bounded:
+        assert "start_time" not in polls[0]
+        return
+    age = datetime.now(timezone.utc) - polls[0]["start_time"]
+    assert timedelta(hours=48) <= age < timedelta(hours=48, minutes=5)
