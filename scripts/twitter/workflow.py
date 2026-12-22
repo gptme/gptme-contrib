@@ -2424,19 +2424,6 @@ def process_timeline_tweets(
             author = user_lookup.get(tweet.author_id)
             author_username = author.username if author else str(tweet.author_id)
 
-            # The PM mention pipeline answers session-routed mentions, and trusted
-            # mentions it has not classified yet (it runs less often than this loop
-            # polls). Replying here first blocks the session's reply (duplicate
-            # guard). Applied to every source: a followed user's "@handle ..."
-            # tweet also reaches the home timeline.
-            if _pm_defers(
-                tweet_id_str,
-                (from_mentions or f"@{own_username}".lower() in tweet.text.lower())
-                and is_trusted_user(author_username),
-            ):
-                console.print(f"[yellow]Skip: {tweet_id_str} is PM-owned or pending")
-                continue
-
             # Determine whether the account can reply to this tweet (restricted
             # reply_settings, or an unmentioned timeline post on the Basic tier).
             # Evaluation is still cached, but blocked replies never become
@@ -2453,6 +2440,19 @@ def process_timeline_tweets(
                     f"[dim]Reply-restricted ({reply_restriction_reason(tweet)}) - "
                     f"@{author_username}; evaluate and cache, skip drafting[/dim]"
                 )
+
+            # The PM mention pipeline answers session-routed mentions, and trusted
+            # mentions it has not classified yet (it runs less often than this loop
+            # polls). Replying here first blocks the session's reply (duplicate
+            # guard). Applied to every source: a followed user's mention of, or reply to,
+            # the account also reaches the home timeline (the same engagement test
+            # as is_reply_restricted).
+            if _pm_defers(
+                tweet_id_str,
+                not reply_blocked and is_trusted_user(author_username),
+            ):
+                console.print(f"[yellow]Skip: {tweet_id_str} is PM-owned or pending")
+                continue
 
             # Prepare tweet data for processing
             tweet_data = {
