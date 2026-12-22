@@ -18,7 +18,7 @@ def _run(workspace: Path, context_cmd: str, tmp_path: Path) -> str:
     (workspace / "gptme.toml").write_text(f'[prompt]\ncontext_cmd = "{context_cmd}"\n')
     script = workspace / "scripts" / "ctx.sh"
     script.parent.mkdir(parents=True, exist_ok=True)
-    script.write_text('#!/bin/bash\necho "CTX-OK pwd=$PWD arg=$1"\n')
+    script.write_text('#!/bin/bash\necho "CTX-OK pwd=$PWD ws=$WORKSPACE"\n')
     script.chmod(0o755)
     env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
     result = subprocess.run(
@@ -31,11 +31,14 @@ def _run(workspace: Path, context_cmd: str, tmp_path: Path) -> str:
     return result.stdout
 
 
-@pytest.mark.parametrize("context_cmd", ["scripts/ctx.sh", "bash scripts/ctx.sh"])
+@pytest.mark.parametrize(
+    "context_cmd",
+    ["scripts/ctx.sh", "bash scripts/ctx.sh", "scripts/ctx.sh | head -c 20000"],
+)
 @pytest.mark.parametrize("dirname", ["ws", "sp ace"])
 def test_context_cmd_runs_in_workspace(tmp_path, dirname, context_cmd):
     workspace = tmp_path / dirname / "agent"
     workspace.mkdir(parents=True)
     out = _run(workspace, context_cmd, tmp_path)
     assert "(context generation failed)" not in out
-    assert f"CTX-OK pwd={workspace} arg={workspace}" in out
+    assert f"CTX-OK pwd={workspace} ws={workspace}" in out
