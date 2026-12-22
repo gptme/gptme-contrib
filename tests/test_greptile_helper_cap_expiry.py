@@ -59,3 +59,96 @@ def test_exhausted_cycle_cap_expires_to_backoff(
     result, gh_log = _run_helper("trigger", fixture, capture_gh_log=True)
     assert result.returncode == 0, result.stderr
     assert not gh_log, f"cap must still block posting, got: {gh_log}"
+
+
+def _capped_fixture(*, newest_minutes: int = 600, commit_minutes: int = 2) -> dict:
+    """Three in-cycle triggers on one review, i.e. a used-up per-cycle cap."""
+    return {
+        "pr_number": 3334,
+        "raw_comments": [
+            _make_greptile_comment(4, reviewed_at=_iso_ago(minutes=900)),
+            _make_trigger_comment("test-user", _iso_ago(minutes=newest_minutes + 120)),
+            _make_trigger_comment("test-user", _iso_ago(minutes=newest_minutes + 60)),
+            _make_trigger_comment("test-user", _iso_ago(minutes=newest_minutes)),
+        ],
+        "raw_commits": [_make_commit(_iso_ago(minutes=commit_minutes))],
+        "raw_pr": {"created_at": _iso_ago(minutes=1000)},
+        "bot_reaction_count": 0,
+    }
+
+
+def test_trigger_reports_backoff_instead_of_exiting_silently():
+    """Exit 0 on a cap skip is the documented contract, but it must say why.
+
+    `trigger` exits 0 for every skip (in-flight, lifetime cap, no-new-commit),
+    so the only way a caller can tell a skip from a real trigger is the message.
+    """
+    result, gh_log = _run_helper("trigger", _capped_fixture(), capture_gh_log=True)
+    assert result.returncode == 0, result.stderr
+    assert "BACKOFF" in result.stdout
+    assert not gh_log, f"cap must still block posting, got: {gh_log}"
+
+
+def test_capped_status_wins_over_no_new_commit_guard():
+    """No commit since the last trigger must not hide an exhausted cap.
+
+    The old per-cycle cap returned `in-progress` before the no-new-commit guard,
+    so `already-reviewed` was unreachable there. The new `capped` branch keeps
+    that ordering: backoff, never `already-reviewed`.
+    """
+    fixture = _capped_fixture(commit_minutes=800)  # commit predates the last trigger
+    assert _run_helper("status", fixture).stdout.strip() == "backoff"
+    assert _run_helper("check", fixture).returncode == 2
+
+
+@pytest.mark.parametrize(
+    ("triggers", "max_re", "expected"),
+    [
+        (2, "2", "backoff"),  # cap reached at the overridden value
+        (1, "2", "needs-re-review"),  # one below the overridden cap, new commit
+    ],
+)
+def test_cap_follows_max_re_triggers_override(
+    triggers: int, max_re: str, expected: str
+):
+    """MAX_RE_TRIGGERS is env-configurable; the new branch must honour it."""
+    fixture = {
+        "pr_number": 3334,
+        "raw_comments": [
+            _make_greptile_comment(4, reviewed_at=_iso_ago(minutes=900)),
+            *[
+                _make_trigger_comment("test-user", _iso_ago(minutes=600 + 60 * i))
+                for i in range(triggers)
+            ],
+        ],
+        "raw_commits": [_make_commit(_iso_ago(minutes=2))],
+        "raw_pr": {"created_at": _iso_ago(minutes=1000)},
+        "bot_reaction_count": 0,
+    }
+    result = _run_helper("status", fixture, extra_env={"MAX_RE_TRIGGERS": max_re})
+    assert result.stdout.strip() == expected
+
+
+def test_no_review_cutoff_keeps_the_initial_review_contract():
+    """With no Greptile review yet, review_cutoff is empty and `capped` cannot fire.
+
+    `_our_trigger_status` only applies the per-cycle cap when a review cutoff
+    exists, so a PR with several unanswered triggers must still report the
+    stable initial-review state, not backoff.
+    """
+    fixture = {
+        "pr_number": 3334,
+        "raw_comments": [
+            *[
+                _make_trigger_comment("test-user", _iso_ago(minutes=600 + 60 * i))
+                for i in range(3)
+            ],
+        ],
+        "raw_commits": [_make_commit(_iso_ago(minutes=2))],
+        "raw_pr": {"created_at": _iso_ago(minutes=1000)},
+        "bot_reaction_count": 0,
+    }
+    assert _run_helper("status", fixture).stdout.strip() == "awaiting-initial-review"
+    result, gh_log = _run_helper("trigger", fixture, capture_gh_log=True)
+    assert result.returncode == 0
+    assert "BACKOFF" not in result.stdout

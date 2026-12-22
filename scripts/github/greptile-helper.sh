@@ -916,13 +916,21 @@ check)
             # without new commits so the acked-but-not-reviewed failure mode (gptme#1651)
             # can escape. Plain "stale" (never acked) still applies the no-new-commit guard.
             trigger_status=$(_our_trigger_status "$reviewed_at" || echo "in-progress")
-            if [ "$trigger_status" = "in-progress" ]; then
-                exit 1  # Re-review trigger in-flight
-            fi
-            if [ "$trigger_status" = "capped" ]; then
-                echo "  [greptile] BACKOFF: $REPO#$PR_NUMBER used all $MAX_RE_TRIGGERS triggers since the last review. Skipping." >&2
-                exit 2  # Ceiling hit — skip
-            fi
+            # Closed set: none | in-progress | stale | stale-acked | capped. An
+            # unrecognized value must never fall through to "ok to trigger", so the
+            # case has an explicit fail-closed arm.
+            case "$trigger_status" in
+                in-progress)
+                    exit 1 ;;  # Re-review trigger in-flight
+                capped)
+                    echo "  [greptile] BACKOFF: $REPO#$PR_NUMBER used all $MAX_RE_TRIGGERS triggers since the last review. Skipping." >&2
+                    exit 2 ;;  # Ceiling hit — skip
+                none|stale|stale-acked)
+                    : ;;
+                *)
+                    echo "  [greptile] Unknown trigger status '$trigger_status' for $REPO#$PR_NUMBER — skipping (fail closed)." >&2
+                    exit 2 ;;
+            esac
             # Root guard: no new commit since our last in-cycle trigger → not safe to trigger.
             # ONLY bypass for "stale-acked" (Greptile acked but never reviewed = truly stuck).
             # "stale" (never acked) must NOT bypass this guard: re-trigger only with new commits.
@@ -984,14 +992,23 @@ trigger)
             # without new commits so the acked-but-not-reviewed failure mode (gptme#1651)
             # can escape. Plain "stale" (never acked) still applies the no-new-commit guard.
             trigger_status=$(_our_trigger_status "$reviewed_at" || echo "in-progress")
-            if [ "$trigger_status" = "in-progress" ]; then
-                echo "  [greptile] Re-review trigger in-flight on $REPO#$PR_NUMBER. Skipping."
-                exit 0
-            fi
-            if [ "$trigger_status" = "capped" ]; then
-                echo "  [greptile] BACKOFF: $REPO#$PR_NUMBER used all $MAX_RE_TRIGGERS triggers since the last review. Not re-triggering."
-                exit 0
-            fi
+            # Closed set: none | in-progress | stale | stale-acked | capped. Every arm
+            # that must not post exits 0 (the documented "handled, possibly skipped"
+            # trigger contract) and prints why, so an unrecognized value cannot fall
+            # through to a post.
+            case "$trigger_status" in
+                in-progress)
+                    echo "  [greptile] Re-review trigger in-flight on $REPO#$PR_NUMBER. Skipping."
+                    exit 0 ;;
+                capped)
+                    echo "  [greptile] BACKOFF: $REPO#$PR_NUMBER used all $MAX_RE_TRIGGERS triggers since the last review. Not re-triggering."
+                    exit 0 ;;
+                none|stale|stale-acked)
+                    : ;;
+                *)
+                    echo "  [greptile] Unknown trigger status '$trigger_status' for $REPO#$PR_NUMBER — not re-triggering (fail closed)."
+                    exit 0 ;;
+            esac
             # ROOT GUARD: never re-review without a new commit since OUR last in-cycle trigger.
             # _needs_re_review (SHA-based) stays true when Greptile acks but doesn't advance
             # its review commit_id to head, so this catches the "re-reviewing without pushing"
@@ -1207,8 +1224,13 @@ status)
                     echo "already-reviewed"
                 elif [ "$trigger_status" = "stale-acked" ]; then
                     echo "stale"
-                else
+                elif [ "$trigger_status" = "none" ] || [ "$trigger_status" = "stale" ]; then
                     echo "needs-re-review"
+                else
+                    # Closed set is none | in-progress | stale | stale-acked | capped
+                    # (capped handled by the earlier branch). An unrecognized value must
+                    # not read as actionable; report an error state so callers skip.
+                    echo "error"
                 fi
             fi
         else
