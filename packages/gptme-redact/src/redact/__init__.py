@@ -109,13 +109,24 @@ _PASS_PREFIX = (
 #   ``GITHUB_TOKENS``; excludes ``max_tokens``, ``primary_keys``, ``cache_keys``)
 # - service/auth-prefixed ``*_PASS`` (e.g. ``DB_PASS``, ``MYSQL_ROOT_PASS``;
 #   excludes bare ``PASS``, ``FIRST_PASS``, ``render_pass``)
+# - glued or camelCase credential names (``APIKEY``, ``accessToken``,
+#   ``clientSecret``, ``PGPASSWORD``) and ``PASSPHRASE``; only a credential
+#   word may precede ``Key``/``Token``/``Secret``, so ``cacheKey`` and
+#   ``sortKey`` stay unflagged. ``PWD`` alone is the working directory, so
+#   only ``MYSQL_PWD`` is named.
+_GLUED_SECRET_NAME = (
+    r"(?:(?:ACCESS|REFRESH|AUTH|API|CLIENT|SECRET|PRIVATE)(?:TOKEN|KEY|SECRET)"
+    r"|PGPASSWORD|PASSPHRASE)"
+)
 _SECRET_NAME_BODY = (
     r"(?:(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)"
     r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL"
-    r"|SECRETS|PASSWORDS|PASSWDS|CREDENTIALS"
+    r"|SECRETS|PASSWORDS|PASSWDS|CREDENTIALS|MYSQL_PWD"
+    rf"|{_GLUED_SECRET_NAME}"
     rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
     rf"|{_PASS_PREFIX}_PASS)"
     r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PASSWORDS|PASSWDS"
+    rf"|{_GLUED_SECRET_NAME}|MYSQL_PWD"
     rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
     rf"|{_PASS_PREFIX}_PASS))"
 )
@@ -1017,8 +1028,16 @@ _PATTERNS: list[Pattern] = [
 
 # Regex matching env var names that look like secrets — catches common naming
 # patterns (KEY, TOKEN, SECRET, etc.) without needing an exhaustive explicit list.
+# PASSPHRASE and MYSQL_PWD are anchored to a name segment so the layer-1
+# collector agrees with the layer-2 glued/camelCase pattern (#3560): without
+# them ``export GPG_PASSPHRASE=…`` / ``MYSQL_PWD=…`` were masked in free text
+# but invisible as env literals, so the two layers disagreed. Anchoring keeps
+# ``PASSPHRASE_FILE`` (a path) out of the set.
 _SECRET_ENV_RE = re.compile(
-    rf"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API|(?:^|_){_PASS_PREFIX}_PASS(?:_|$))",
+    rf"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API"
+    rf"|(?:^|_)PASSPHRASE$"
+    rf"|(?:^|_)MYSQL_PWD$"
+    rf"|(?:^|_){_PASS_PREFIX}_PASS(?:_|$))",
     re.IGNORECASE,
 )
 _MIN_SECRET_LEN = 8  # don't redact trivially-short env values (e.g. "true", "1")
@@ -1110,6 +1129,60 @@ _TYPE_ANNOTATION_VALUE_RE = re.compile(
     r"|map\[[A-Za-z0-9_]+\][A-Za-z0-9_\[\]*]*)"
     r"[.,;:!?)}]*\Z"
 )
+# A value that is a CODE EXPRESSION, never a credential literal. Source excerpts
+# assign credential-named variables from other code: ``const accessToken =
+# response.data.accessToken;``, ``apiKey: process.env.OPENAI_API_KEY``,
+# ``refreshToken = localStorage.getItem('refreshToken')``, ``password =
+# getUserPassword()``. Glued/camelCase names (#3560) made these ordinary
+# assignments match, and every assignment pattern is IGNORECASE, so a quoted
+# source line fail-closed the whole export. A real credential carries no call
+# or index punctuation and no known code receiver's dotted prefix; a dotted
+# path only counts when it ends a statement (``…accessToken;``), which keeps a
+# dotted JWT (base64 segments, not identifiers) CRITICAL. Such hits are
+# downgraded to HIGH like other prose shapes: still masked, not a block.
+_CALL_ARGS = r"\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)[;,]?\Z"
+_MEMBER_CALL = r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+"
+
+
+def _code_expression_re(*, bare_call: bool) -> re.Pattern[str]:
+    """Build the code-expression matcher; ``bare_call`` admits ``name()``."""
+    # A call/subscript must END the value with its closer. A credential can
+    # contain ``(`` or ``[`` (``PASSWORD = Zq8xK2mP(v)Lw4RtY7nBc`` is a real
+    # password, not a call), so only a value that finishes like a balanced
+    # expression counts. A bare ``name(args)`` has no member prefix to tell it
+    # from a password that ends in a paren group (``DB_PASSWORD=Zq8xK2mP(v)``,
+    # padded or not), so a bare call only counts with EMPTY arguments
+    # (``getUserPassword()``), and only after a spaced or ``:`` separator.
+    call = (
+        rf"(?:{_MEMBER_CALL}{_CALL_ARGS}|[A-Za-z_$][\w$]*\(\)[;,]?\Z)"
+        if bare_call
+        else rf"{_MEMBER_CALL}{_CALL_ARGS}"
+    )
+    return re.compile(
+        r"(?:(?i:await|new)\s+)?"
+        rf"(?:{call}"
+        # A value cut at its own quote delimiter: another assignment pattern stops
+        # at the closing quote, so the captured value is ``…getItem('refreshToken``.
+        r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\(['\"][^\n]*"
+        r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[[^\[\]\n]*\][;,]?\Z"
+        r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[['\"][^\n]*"
+        r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+;\Z"
+        # A known code receiver needs a multi-segment tail (``process.env.OPENAI_API_KEY``,
+        # ``response.data.accessToken``). A two-word dotted value such as
+        # ``APIKEY=client.secret`` is a credential, not a member path.
+        r"|(?:this|self|window|document|globalThis|process|os|sys|localStorage"
+        r"|sessionStorage|req|res|request|response|config|settings|options|opts"
+        r"|ctx|context|params|props|state|env|environ|headers|client|api)"
+        r"\.[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)"
+        r"(?:\.[A-Za-z_$][\w$]*)*[;,]?)\Z"
+    )
+
+
+_CODE_EXPRESSION_VALUE_RE = _code_expression_re(bare_call=True)
+# Tight ``NAME=value`` (and patterns with no separator group) is where env
+# files and shell put real credentials, so a bare call-shaped value stays
+# CRITICAL there; only member-path expressions downgrade.
+_TIGHT_CODE_EXPRESSION_VALUE_RE = _code_expression_re(bare_call=False)
 
 
 def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
@@ -1122,15 +1195,41 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
     wrapped lowercase snake_case identifier (``key: <code>sleep_score</code>``)
     is prose too, as is a bare status word (``key: confirmed``), the name of
     another secret variable (``Key: OPENROUTER_API_KEY is not set``), or a
-    collection/generic type annotation (``api_keys: list[str]``). Tight
-    ``NAME=value`` stays CRITICAL either way.
+    collection/generic type annotation (``api_keys: list[str]``), or a code
+    expression (``response.data.accessToken;``, ``process.env.OPENAI_API_KEY``,
+    ``getUserPassword()``). Tight ``NAME=value`` stays CRITICAL either way,
+    except for a member-path code expression (``response.data.accessToken;``).
     """
+    value = match.group("value")
     groups = match.re.groupindex
+    # An explicitly quoted value is a string literal, never source code: the
+    # quotes are the strongest signal, and ``(``/``[`` are valid password
+    # characters (``PASSWORD="Zq8xK2mP(v)"`` is a credential, not a call).
+    # Check this before the code-expression shape test, which would otherwise
+    # read the quoted value's parens as a call and downgrade it to HIGH.
+    if "quote" in groups and match.group("quote") is not None:
+        return severity
+    # Patterns without a ``quote`` group (escaped JSON strings, YAML block
+    # scalars) still carry the value's quotes in the separator or just after the
+    # value: that is a literal too. A value cut at its own quote delimiter
+    # leaves the quote unconsumed.
+    if "sep" in groups and match.group("sep").rstrip().endswith(('"', "'")):
+        return severity
+    if any(c in "\"'" for c in match.string[match.end("value") : match.end()]):
+        return severity
+    # A code expression is never a credential literal, whatever the pattern,
+    # separator or quoting: ``localStorage.getItem('refreshToken')`` wraps a
+    # quoted string inside a call, and some secret_assignment patterns capture
+    # the value without ``sep``/``quote`` groups. Tight ``NAME=value`` (or no
+    # separator group) only downgrades member-path expressions: a bare
+    # ``name(...)`` there is indistinguishable from a password ending in a
+    # paren group.
+    tight = "sep" not in groups or match.group("sep").lstrip("'\"") == "="
+    code_re = _TIGHT_CODE_EXPRESSION_VALUE_RE if tight else _CODE_EXPRESSION_VALUE_RE
+    if code_re.match(value):
+        return min(severity, Severity.HIGH)
     if "sep" not in groups or "quote" not in groups:
         return severity
-    if match.group("quote") is not None:
-        return severity
-    value = match.group("value")
     prose_separator = match.group("sep").lstrip("'\"") != "="
     if _NON_CREDENTIAL_VALUE_RE.match(value) or (
         prose_separator
