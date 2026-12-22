@@ -698,7 +698,7 @@ def search(
                 # stdout was redirected to /dev/null above, taking RichHandler's
                 # output with it. Re-emit before propagating any search failure.
                 for message in captured_warnings:
-                    console.print(f"⚠️  {message}", style="yellow", markup=False)
+                    console.print(f"⚠️  {message}", style="yellow", markup=False, emoji=False)
 
     if not documents:
         if output_json:

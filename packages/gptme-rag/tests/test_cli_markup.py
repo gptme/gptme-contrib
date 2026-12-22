@@ -1,5 +1,6 @@
 """Document text, paths and errors must not be parsed as Rich markup."""
 
+import logging
 from io import StringIO
 from unittest.mock import MagicMock
 
@@ -78,3 +79,24 @@ def test_directory_brackets_are_kept(
 
     assert result.exit_code == 0, result.exception
     assert message + name in out.getvalue()
+
+
+def test_search_captured_warning_keeps_emoji_literal(tmp_path, monkeypatch) -> None:
+    warning_msg = "persist dir ./notes:fire: uses mismatched model"
+
+    def warn_and_return_empty(*args, **kwargs):
+        logging.getLogger("gptme_rag").warning(warning_msg)
+        indexer = MagicMock()
+        indexer.search.return_value = ([], [], None)
+        return indexer
+
+    out = StringIO()
+    monkeypatch.setattr(cli_module, "Indexer", warn_and_return_empty)
+    monkeypatch.setattr(cli_module, "console", Console(file=out, width=200))
+
+    result = CliRunner().invoke(
+        cli_module.cli, ["search", "query", "--persist-dir", str(tmp_path / "db")]
+    )
+
+    assert result.exit_code == 0, result.exception
+    assert warning_msg in out.getvalue()
