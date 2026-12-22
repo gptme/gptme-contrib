@@ -8,6 +8,7 @@ spelling of the same file was routed to ``journal_paths``.
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 from gptme_sessions.signals import (
@@ -87,3 +88,48 @@ def test_journal_write_routes_to_journal_paths(name, build, extract, path):
     sigs = extract(build(path))
     assert path not in sigs["file_writes"]
     assert sigs["journal_paths"] == [path]
+
+
+def test_extract_signals_cc_bash_heredoc_relative_journal_resolved_against_session_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A relative heredoc journal path resolves against the session's cwd.
+
+    The analyzer runs post-session from an unrelated directory, so a relative
+    ``journal/...`` path must not be resolved against the analyzer process cwd.
+    """
+    journal_file = tmp_path / "journal" / "2026-03-18" / "session.md"
+    journal_file.parent.mkdir(parents=True)
+    journal_file.write_text("entry")
+    # Analyzer cwd is elsewhere: nothing here should be used for resolution.
+    analyzer_cwd = tmp_path / "analyzer"
+    analyzer_cwd.mkdir()
+    monkeypatch.chdir(analyzer_cwd)
+
+    msgs = [
+        {
+            "type": "user",
+            "timestamp": "2026-03-18T09:59:00.000Z",
+            "cwd": str(tmp_path),
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-03-18T10:00:00.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "Bash",
+                        "input": {
+                            "command": "cat >> journal/2026-03-18/session.md << 'EOF'\n## Entry\nEOF"
+                        },
+                    }
+                ],
+            },
+        },
+    ]
+    sigs = extract_signals_cc(msgs)
+    assert sigs["journal_paths"] == [str(journal_file)]
+    assert sigs["file_writes"] == []

@@ -1543,6 +1543,13 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                                 ]:
                                     jpath = jpath.replace("\\" + pattern_str, replacement)
                                     jpath = jpath.replace(pattern_str, replacement)
+                            # A relative path resolves against the session's working
+                            # directory, not this analyzer process's cwd: the analyzer
+                            # usually runs post-session from elsewhere, so an
+                            # unresolved relative path would fail the isfile guard
+                            # below (or, worse, match an unrelated journal/ tree).
+                            if not os.path.isabs(jpath) and command_cwd:
+                                jpath = os.path.join(command_cwd, jpath)
                             # If unresolved ${VAR} remains, glob for a match.
                             # Sort by proximity to session end time (not recency)
                             # to avoid picking a different session's journal.
