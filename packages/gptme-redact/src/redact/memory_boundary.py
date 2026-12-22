@@ -536,6 +536,9 @@ def _unreadable_dir_verdict(dir_path: Path, *, base: Path) -> Verdict:
         rel = dir_path.relative_to(base)
     except ValueError:
         rel = Path(dir_path.name)
+    if str(rel) == ".":
+        # The audit root itself failed: name it instead of reporting a bare ".".
+        rel = Path(base.name)
     return Verdict(
         path=_safe_metadata(str(rel)),
         classification="ambiguous_leakage",
@@ -592,7 +595,12 @@ def audit_workspace(root: str | Path) -> AuditResult:
     """
     base = _validate_root(root)
     workspace = base / "workspace"
-    scan_root = workspace if workspace.is_dir() and not workspace.is_symlink() else base
+    try:
+        has_workspace = workspace.is_dir() and not workspace.is_symlink()
+    except OSError:
+        # An unsearchable base: walk it anyway so onerror records the refusal.
+        has_workspace = False
+    scan_root = workspace if has_workspace else base
 
     file_paths: set[Path] = set()
     unreadable_dirs: set[Path] = set()
@@ -632,6 +640,9 @@ def audit_workspace(root: str | Path) -> AuditResult:
                 continue
             if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
                 file_paths.add(f_path)
+            elif not stat.S_ISDIR(st.st_mode):
+                # FIFOs, sockets and device nodes cannot be content-audited.
+                unreadable_files.add(f_path)
 
     result = AuditResult()
     ordered = sorted(

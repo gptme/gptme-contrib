@@ -809,3 +809,47 @@ def test_lstat_failure_names_the_entry_not_the_parent(tmp_path: Path, monkeypatc
     verdict = _verdict_by_suffix(result, "workspace/ghost.md")
     assert verdict.classification == "ambiguous_leakage"
     assert verdict.migration_preview["action"] == "refuse"
+
+
+@pytest.mark.skipif(
+    os.name != "posix",
+    reason="POSIX special files (FIFO) required",
+)
+def test_non_regular_entry_is_refused(tmp_path: Path):
+    """A FIFO cannot be content-audited; it must be refused, not silently dropped."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    os.mkfifo(ws / "pipe")
+    (ws / "clean.md").write_text(
+        "---\nstatus: durable\nlayer: project\nname: clean\n---\nSafe note.\n",
+        encoding="utf-8",
+    )
+
+    result = audit_workspace(tmp_path)
+    verdict = _verdict_by_suffix(result, "workspace/pipe")
+    assert verdict.classification == "ambiguous_leakage"
+    assert verdict.migration_preview["action"] == "refuse"
+
+    preview = preview_migration(tmp_path)
+    assert preview.safe_to_proceed is False
+    assert any(item["path"] == "workspace/pipe" for item in preview.requires_operator)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test an unreadable root",
+)
+def test_unreadable_audit_root_is_named(tmp_path: Path):
+    """An unlistable audit root is named, not reported as a bare '.'."""
+    root = tmp_path / "audit-root"
+    root.mkdir()
+    (root / "note.md").write_text("ok\n", encoding="utf-8")
+
+    root.chmod(0o000)
+    try:
+        preview = preview_migration(root)
+        assert preview.safe_to_proceed is False
+        assert any(item["path"] == "audit-root" for item in preview.requires_operator)
+        assert not any(item["path"] == "." for item in preview.requires_operator)
+    finally:
+        root.chmod(0o755)
