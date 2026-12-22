@@ -74,6 +74,9 @@ def _stated_subject_lines(
 
     Nothing when the commit is quiet: git printed no line, so a match is stale.
     When only earlier steps may print, git's line is the last with the subject.
+    When a subject is stated several times (the same message committed in two
+    repos), the k-th occurrence takes the k-th-from-last matching line, so each
+    real commit keeps its own line instead of collapsing onto the last one.
     When a later step may print too and several lines carry the subject, which
     one is git's is unknown, so that subject is skipped rather than guessed.
     """
@@ -81,12 +84,19 @@ def _stated_subject_lines(
         return []
     ambiguous_order = _prints_after_commit(command)
     chosen: list[re.Match[str]] = []
+    seen: dict[tuple[str, ...], int] = {}
     for subject in stated:
         found = [m for m in matches if _same_subject(m.group(2).strip(), subject)]
         if not found or (ambiguous_order and len(found) > 1):
             continue
-        if found[-1] not in chosen:
-            chosen.append(found[-1])
+        key = tuple(subject.split())
+        nth = seen.get(key, 0)
+        seen[key] = nth + 1
+        if nth >= len(found):
+            continue
+        line = found[-1 - nth]
+        if line not in chosen:
+            chosen.append(line)
     return sorted(chosen, key=lambda m: m.start())
 
 

@@ -240,6 +240,28 @@ def test_two_stated_commits_both_recorded(tmp_path: Path) -> None:
     assert result["git_commits"] == ["fix: a (1111111)", "fix: b (2222222)"]
 
 
+def test_repeated_stated_subject_keeps_each_commit(tmp_path: Path) -> None:
+    # The same message committed in two repos: each occurrence needs its own
+    # line, so the second must not collapse onto the first commit's SHA.
+    result = _extract(
+        tmp_path,
+        "cd a && git commit -m 'chore: bump' && cd ../b && git commit -m 'chore: bump'",
+        "[main 1111111] chore: bump\r\n[main 2222222] chore: bump",
+    )
+    assert result["git_commits"] == ["chore: bump (1111111)", "chore: bump (2222222)"]
+
+
+def test_repeated_stated_subject_ignores_stale_line_before_both(tmp_path: Path) -> None:
+    # cat prints an old line with the same subject; the two real commits still
+    # take the two latest matching lines.
+    result = _extract(
+        tmp_path,
+        "cat notes/last-run.txt && git commit -m 'chore: bump' && git commit -m 'chore: bump'",
+        "[main aaaa] chore: bump\r\n[main 1111111] chore: bump\r\n[main 2222222] chore: bump",
+    )
+    assert result["git_commits"] == ["chore: bump (1111111)", "chore: bump (2222222)"]
+
+
 @pytest.mark.parametrize(
     ("command", "output"),
     [
