@@ -401,7 +401,7 @@ def heredoc_write_offset(cmd: str, path: str) -> int:
         prefix = cmd[:i]
         stmt_start = max(prefix.rfind(c) for c in ";&|\n") + 1
         stmt = prefix[stmt_start:]
-        if re.search(r">\s*[\"']?$", prefix) or re.match(r"\s*tee\b", stmt):
+        if re.search(r">\s*[\"']?$", prefix) or re.match(rf"\s*{_CMD_WRAPPERS}tee\b", stmt):
             return i
         start = i + len(path)
 

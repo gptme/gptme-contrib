@@ -137,8 +137,11 @@ def test_extract_signals_cc_bash_heredoc_relative_journal_resolved_against_sessi
     assert sigs["file_writes"] == []
 
 
+@pytest.mark.parametrize(
+    "writer", ["cat >>", "tee -a", "sudo tee", "command tee", "env tee", "timeout 5 tee"]
+)
 def test_extract_signals_cc_bash_heredoc_relative_journal_after_cd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str
 ):
     """A ``cd worktree && cat >> journal/...`` heredoc resolves against the cd target.
 
@@ -175,7 +178,7 @@ def test_extract_signals_cc_bash_heredoc_relative_journal_after_cd(
                         "name": "Bash",
                         "input": {
                             "command": (
-                                f"cd {worktree} && cat >> journal/2026-03-18/session.md"
+                                f"cd {worktree} && {writer} journal/2026-03-18/session.md"
                                 " << 'EOF'\n## Entry\nEOF"
                             )
                         },
