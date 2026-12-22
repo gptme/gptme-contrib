@@ -57,9 +57,10 @@ _POST_ENDPOINT_RE = re.compile(
 )
 
 
-_HARMLESS_PROGRAMS = frozenset(
-    {"cd", "export", "set", "true", ":", "sleep", "tail", "head", "tee", "wc", "cut", "tr"}
-)
+_SETUP_PROGRAMS = frozenset({"cd", "export", "set", "true", ":", "sleep"})
+# Filters read stdin only while they have no file operand (``tail -3``, not
+# ``tail notes.md``).
+_FILTER_PROGRAMS = frozenset({"tail", "head", "wc"})
 
 
 def is_single_creating_post(cmd: str) -> bool:
@@ -96,8 +97,13 @@ def is_single_creating_post(cmd: str) -> bool:
         if os.path.basename(words[0]) != "gh":
             # Anything that could print a permalink of its own (cat, grep, curl,
             # bash -c ...) makes the output unattributable; only setup and
-            # output trimming are allowed beside the post.
-            if os.path.basename(words[0]) not in _HARMLESS_PROGRAMS:
+            # stdin-only output trimming are allowed beside the post.
+            program = os.path.basename(words[0])
+            if program in _FILTER_PROGRAMS and all(
+                w.startswith("-") or w.isdigit() for w in words[1:]
+            ):
+                continue
+            if program not in _SETUP_PROGRAMS:
                 return False
             continue
         verb = words[1:3]
