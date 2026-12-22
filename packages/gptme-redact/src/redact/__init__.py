@@ -331,21 +331,27 @@ _ESCAPED_JSON_ASSIGNMENT_PATTERNS = [
 # with ``-`` so ``--token --verbose`` does not mask the next flag. An unquoted
 # command substitution (``--password $(cat pw)``, ``--password `cat pw```) is a
 # value too: masking it whole lets the severity check look inside the body, and
-# skipping it entirely leaked a literal (``$(echo Zq8x...)``).
+# skipping it entirely leaked a literal (``$(echo Zq8x...)``). A backslash
+# escapes the next byte, including a space (``FirstHalf9\ SecondHalf7``).
+_CLI_UNQUOTED = r"(?:\\[^\r\n]|[^\s'\"`;|&<>()\\])"
 _CLI_VALUE = (
     r"(?P<quote>['\"])?"
     r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
-    r"|(?:(?:\$\([^()\r\n]*\)|`[^`\r\n]*`)[^\s'\"`;|&<>()]*"
-    r"|(?!\$\()[^\s'\"`;|&<>()\-][^\s'\"`;|&<>()]*)))"
+    r"|(?:(?:\$\([^()\r\n]*\)|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
+    r"|(?!\$\()(?:\\[^\r\n]|[^\s'\"`;|&<>()\\\-])" + _CLI_UNQUOTED + r"*)))"
     r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)))"
 )
 # Shell joins adjacent fragments into one word (``"$PREFIX"'tail'``,
 # ``ab"cd"``). ``_CLI_VALUE`` would stop at the first fragment and leak the
 # rest, so a word of two or more fragments is masked whole, quotes included.
-_CLI_FRAGMENT = r"(?:'[^'\r\n]*+'|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\"|[^\s'\"`;|&<>()]++)"
+_CLI_FRAGMENT = (
+    r"(?:'[^'\r\n]*+'|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\"" r"|" + _CLI_UNQUOTED + r"++)"
+)
 _CLI_WORD = (
-    r"(?P<value>(?!\$\()(?=[^\s\-])(?:'[^'\r\n]*+'|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\"|[^\s'\"`;|&<>()]++)"
-    r"(?:'[^'\r\n]*+'|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\"|[^\s'\"`;|&<>()]++)++)"
+    r"(?P<value>(?!\$\()(?=[^\s\-])(?:'[^'\r\n]*+'|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\""
+    r"|" + _CLI_UNQUOTED + r"++)"
+    r"(?:'[^'\r\n]*+'|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\""
+    r"|" + _CLI_UNQUOTED + r"++)++)"
     r"(?=[\s;|&<>()]|\Z)"
 )
 
@@ -368,6 +374,7 @@ def _same_command(name: str) -> str:
 
 
 _CURL = r"(?<![\w-])curl(?![\w-])"
+_NEXT = r"(?<![\w-])--next(?![\w-])"
 _LOGIN = r"(?<![\w-])(?:docker|podman|nerdctl)[ \t]+login(?![\w-])"
 _REDIS_CLI = r"(?<![\w-])redis-cli(?![\w-])"
 _MYSQL = r"(?<![\w-])(?:mysql|mysqldump|mysqladmin|mariadb)(?![\w-])"
@@ -413,6 +420,15 @@ def _cli_flag_pattern(head: str, value: str, flags: int = 0) -> Pattern:
     )
 
 
+_CURL_USER_FLAG = (
+    r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
+    r"(?P<quote>['\"])?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
+    r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+|(?!//)"
+    + _CLI_FRAGMENT
+    + r"++))"
+)
+
+
 _CLI_FLAG_PATTERNS = [
     _cli_flag_pattern(_LONG_FLAG, _CLI_WORD, re.IGNORECASE),
     _cli_flag_pattern(_LONG_FLAG, _CLI_VALUE, re.IGNORECASE),
@@ -421,12 +437,15 @@ _CLI_FLAG_PATTERNS = [
     # password may carry quoted fragments (``pa"ss"``). ``(?!//)`` keeps the
     # scheme colon out: ``curl -u https://example.com`` is a URL argument, not
     # a credential, and masking ``//example.com`` failed closed on public URLs.
+    # ``--next`` starts another transfer on the same curl line, so a second
+    # ``-u`` after it has no command name left for finditer; match it too.
     _cli_flag_pattern(
-        _CURL + _same_command(_CURL) + r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
-        r"(?P<quote>['\"])?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
-        r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+|(?!//)"
-        + _CLI_FRAGMENT
-        + r"++))",
+        _CURL + _same_command(_CURL) + _CURL_USER_FLAG,
+        "",
+        re.IGNORECASE,
+    ),
+    _cli_flag_pattern(
+        _NEXT + _same_command(_NEXT) + _CURL_USER_FLAG,
         "",
         re.IGNORECASE,
     ),
@@ -1226,7 +1245,8 @@ def _cli_flag_severity(match: re.Match[str], severity: Severity) -> Severity:
     A bare shell variable (``--token "$GH_TOKEN"``) names a secret without
     holding it, and a substitution that only fetches one
     (``sshpass -p "$(echo $PW)"``) is the same: there is no literal to leak, so
-    it is masked but does not block. That applies to every flag form — the
+    it is masked but does not block. The substitution must be the whole value
+    (``$(cmd)literal`` keeps CRITICAL). That applies to every flag form — the
     command-specific short flags included — because the value, not the flag, is
     what decides. Only a *literal* value keeps its CRITICAL severity for the
     unambiguous short flags and ``curl -u user:pass``; a long flag's space
@@ -1234,7 +1254,7 @@ def _cli_flag_severity(match: re.Match[str], severity: Severity) -> Severity:
     prose-shape check as ``key: value``.
     """
     value = match.group("value")
-    subst = _COMMAND_SUBST_RE.match(value)
+    subst = _COMMAND_SUBST_RE.fullmatch(value)
     if _SHELL_VAR_REF_RE.match(value) or (
         subst and not _LITERAL_IN_SUBST_RE.search(subst["a"] or subst["b"] or "")
     ):

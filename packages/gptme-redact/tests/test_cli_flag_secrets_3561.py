@@ -130,6 +130,21 @@ V = "Zq8xK2mP9vLw4RtY7nBc"
             "train.py --boson-token abcDEF123",
             "train.py --boson-token [REDACTED:cli_flag_secret]",
         ),
+        # A substitution prefix plus a literal suffix is not a pure fetch.
+        (
+            'app --password "$(gh auth token)correcthorsebatterystaple"',
+            'app --password "[REDACTED:cli_flag_secret]"',
+        ),
+        # Backslash-escaped space is one shell word.
+        (
+            r"app --password FirstHalf9\ SecondHalf7",
+            "app --password [REDACTED:cli_flag_secret]",
+        ),
+        # curl --next starts another transfer; its -u is a second credential.
+        (
+            "curl -u a:FirstPassword9 --next -u b:SecondPassword8 https://x",
+            "curl -u a:[REDACTED:cli_flag_secret] --next -u b:[REDACTED:cli_flag_secret] https://x",
+        ),
     ],
 )
 def test_cli_flag_secret_is_masked_and_blocks(text: str, expected: str) -> None:
