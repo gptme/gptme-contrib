@@ -135,7 +135,8 @@ class SearchOutputFormatter:
         """Print content with optional syntax highlighting."""
         lexer = doc.metadata.get("extension", "").lstrip(".") or "text"
         if self.raw:
-            self.console.print(content, markup=False, emoji=False)
+            self.console.file.write(f"{content}\n")
+            self.console.file.flush()
         else:
             self.console.print(Syntax(content, lexer, theme="monokai", word_wrap=True))
 

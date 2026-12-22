@@ -20,10 +20,18 @@ def _formatter(raw: bool = False) -> tuple[SearchOutputFormatter, StringIO]:
 
 @pytest.mark.parametrize(
     "content",
-    ["closing [/usr] tag", "keep [bold]this[/bold] literal", "keep :smile: literal"],
+    [
+        "closing [/usr] tag",
+        "keep [bold]this[/bold] literal",
+        "keep :smile: literal",
+        "\tindented\tcolumn",
+        "word " * 25 + "end",
+        "x" * 120,
+    ],
 )
 def test_raw_content_is_printed_verbatim(content: str) -> None:
-    formatter, out = _formatter(raw=True)
+    out = StringIO()
+    formatter = SearchOutputFormatter(Console(file=out, width=80), raw=True)
     formatter.print_content(content, Document(content=content, metadata={}, doc_id="1"))
     assert out.getvalue() == content + "\n"
 
