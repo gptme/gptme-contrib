@@ -15,6 +15,7 @@ import fcntl
 import hashlib
 import io
 import json
+import lzma
 import os
 import tarfile
 import time
@@ -32,6 +33,8 @@ BUNDLE_SUFFIX = ".tar.xz"
 MANIFEST_VERSION = 1
 DEFAULT_MAX_BUNDLE_BYTES = 1 << 30
 _CHUNK = 1 << 20
+# tarfile lets a mid-stream LZMAError through.
+_BUNDLE_ERRORS = (OSError, EOFError, tarfile.TarError, lzma.LZMAError)
 
 
 class ArchiveError(Exception):
@@ -111,21 +114,21 @@ class SealedMember:
     member: Member
 
 
-def load_sealed(dirs: Iterable[Path]) -> dict[str, SealedMember]:
-    """``{original path: SealedMember}`` over every manifest in *dirs*.
+def load_sealed(dirs: Iterable[Path]) -> dict[str, list[SealedMember]]:
+    """``{original path: sealed versions}`` over every manifest in *dirs*.
 
-    A path listed in several manifests resolves to the latest seal. An
-    unreadable manifest raises :class:`ArchiveError`: dropping it silently
+    A transcript that grew after it was sealed is sealed again, so a path can
+    have several versions. An unreadable manifest raises :class:`ArchiveError`: dropping it silently
     would make the sessions it covers look unbundled.
     """
-    found: dict[str, SealedMember] = {}
+    found: dict[str, list[SealedMember]] = {}
     for out_dir in dirs:
         if not out_dir.is_dir():
             raise ArchiveError(f"{out_dir}: not a directory")
         for manifest in sorted(out_dir.glob(f"*{MANIFEST_SUFFIX}")):
             bundle = manifest.with_name(manifest.name[: -len(MANIFEST_SUFFIX)] + BUNDLE_SUFFIX)
             for member in read_manifest(manifest):
-                found[member.path] = SealedMember(bundle, member)
+                found.setdefault(member.path, []).append(SealedMember(bundle, member))
     return found
 
 
@@ -150,7 +153,7 @@ def verify_members(bundle: Path, expected: Mapping[str, str]) -> set[str]:
                     ok.add(info.name)
                 if len(ok) == len(expected):
                     break
-    except (OSError, tarfile.TarError, EOFError):
+    except _BUNDLE_ERRORS:
         pass
     return ok
 
@@ -175,7 +178,7 @@ def iter_verified(bundle: Path, expected: Mapping[str, str]) -> Iterator[tuple[s
                 seen += 1
                 if seen == len(expected):
                     break
-    except (OSError, tarfile.TarError, EOFError):
+    except _BUNDLE_ERRORS:
         return
 
 
@@ -187,7 +190,7 @@ def read_member(bundle: Path, arcname: str) -> bytes:
             if handle is None:
                 raise ArchiveError(f"{bundle}: {arcname} is not a regular member")
             return handle.read()
-    except (OSError, tarfile.TarError, KeyError) as exc:
+    except (*_BUNDLE_ERRORS, KeyError) as exc:
         raise ArchiveError(f"{bundle}: cannot read {arcname}: {exc}") from exc
 
 

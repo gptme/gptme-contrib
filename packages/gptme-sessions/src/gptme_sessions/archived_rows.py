@@ -1,0 +1,282 @@
+"""Index rows of sessions whose transcript left the disk but sits in a sealed bundle.
+
+For these sessions the index is no longer a cache of a file on disk, so every
+step here prefers keeping rows over dropping them: only a session with no
+matching sealed member is dropped.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from itertools import product
+from pathlib import Path
+
+from . import session_index
+from .agy import full_companion_path
+from .archive import SealedMember, iter_verified, verify_members
+
+logger = logging.getLogger(__name__)
+
+CARRY_SUFFIX = ".carry"
+_CARRIED = ("sessions", "turn_rows", "session_refs", "files")
+
+# ``(size, metadata token, file_id)`` of a ``files`` row.
+Fingerprint = tuple[int, int, "str | None"]
+Sealed = Mapping[str, Sequence[SealedMember]]
+
+
+def _gone(paths: Iterable[str]) -> list[str]:
+    return [p for p in paths if not os.path.lexists(p)]
+
+
+def park(path: Path, carry: Path) -> bool:
+    """Move an index aside if it holds sessions whose transcript is gone.
+
+    Those have no file to re-read, so discarding the index would lose them.
+    Returns False when there is nothing to keep. Raises when that cannot be
+    established, or when a reader stops the WAL from being folded in: the WAL
+    may hold the only copy of the rows.
+    """
+    try:
+        with closing(sqlite3.connect(path)) as old:
+            columns = {row[1] for row in old.execute("PRAGMA table_info(sessions)")}
+            if "archived_at" not in columns:
+                return False  # predates sealing
+            if not _gone(p for (p,) in old.execute("SELECT path FROM sessions")):
+                return False
+            busy = old.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+    except sqlite3.DatabaseError as exc:
+        raise session_index.SessionIndexError(
+            f"cannot tell whether {path} holds archived sessions, so it was not discarded "
+            f"({exc}); retry, or move it aside yourself"
+        ) from exc
+    if busy:
+        raise session_index.SessionIndexError(
+            f"{path} is being read and holds archived sessions; retry the rebuild when the "
+            "reader is done"
+        )
+    for suffix in ("-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    os.replace(path, carry)
+    return True
+
+
+def carry_over(conn: sqlite3.Connection, carry: Path) -> int:
+    """Copy sessions whose transcript is gone from a parked index, then drop it.
+
+    Runs on an empty index, so the old row keys carry over unchanged and the
+    turns, refs and file records stay attached. Columns present in both
+    versions are copied, so a schema change does not lose the sessions.
+    Idempotent: a non-empty index means an earlier run already committed the copy.
+    Returns the number of sessions carried. The caller still decides which of
+    them a sealed bundle vouches for.
+    """
+    carried = 0
+    if conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchone() is None:
+        conn.execute("ATTACH DATABASE ? AS old", (str(carry),))
+        try:
+            gone = _gone(p for (p,) in conn.execute("SELECT path FROM old.sessions"))
+            conn.execute("CREATE TEMP TABLE gone (path TEXT PRIMARY KEY)")
+            keys = "SELECT key FROM old.sessions WHERE path IN (SELECT path FROM temp.gone)"
+            where = {
+                "sessions": "path IN (SELECT path FROM temp.gone)",
+                "turn_rows": f"session_key IN ({keys})",
+                "session_refs": f"session_key IN ({keys})",
+                "files": "path IN (SELECT path FROM temp.gone)",
+            }
+            with conn:
+                conn.executemany("INSERT INTO temp.gone VALUES (?)", [(p,) for p in gone])
+                for table in _CARRIED:
+                    new_cols = [r[1] for r in conn.execute(f"PRAGMA main.table_info({table})")]
+                    old_cols = {r[1] for r in conn.execute(f"PRAGMA old.table_info({table})")}
+                    cols = ", ".join(c for c in new_cols if c in old_cols)
+                    conn.execute(
+                        f"INSERT INTO main.{table} ({cols}) SELECT {cols} FROM old.{table}"  # noqa: S608
+                        f" WHERE {where[table]}"
+                    )
+            carried = len(gone)
+            conn.execute("DROP TABLE temp.gone")
+        finally:
+            conn.execute("DETACH DATABASE old")
+    # A synchronous=NORMAL commit is not durable until a checkpoint, and the
+    # parked index is the only other copy. If a reader blocks it, the parked
+    # file stays and the next run drops it.
+    if not conn.execute("PRAGMA wal_checkpoint(FULL)").fetchone()[0]:
+        carry.unlink(missing_ok=True)
+    return carried
+
+
+def sealed_as(path: str, stored: Fingerprint, sealed: Sealed) -> tuple[SealedMember, ...] | None:
+    """The sealed members holding exactly the bytes a ``files`` row describes.
+
+    One member, or two for a native agy log read together with its full
+    companion. Compares size, inode and the metadata token (mtime plus
+    identity). A device number may have been renumbered since, so the stored
+    one is trusted for the token. Every sealed version of the path is tried.
+    """
+    size, token, file_id = stored
+    if file_id is None or path not in sealed:
+        return None
+    ids = file_id.split("|")
+    versions = [sealed[path]]
+    if len(ids) == 2:
+        companion = full_companion_path(Path(path))
+        versions.append(sealed.get(str(companion), ()))
+    for members in product(*versions):
+        stamp = ":".join(f"{m.member.mtime_ns}:{i}" for m, i in zip(members, ids))
+        if (
+            len(members) == len(ids)
+            and size == sum(m.member.size for m in members)
+            and [i.rpartition(":")[2] for i in ids] == [str(m.member.ino) for m in members]
+            and token == session_index._stamp_token(stamp)
+        ):
+            return members
+    return None
+
+
+@dataclass
+class Kept:
+    """Gone transcripts whose rows must stay."""
+
+    archived: set[str] = field(default_factory=set)  # already marked
+    newly: set[str] = field(default_factory=set)  # verified in a bundle just now
+    unverified: set[str] = field(default_factory=set)  # sealed, but the bundle did not verify
+
+    def __contains__(self, path: str) -> bool:
+        return path in self.archived or path in self.newly or path in self.unverified
+
+
+def archive_gone(
+    conn: sqlite3.Connection,
+    gone: Sequence[str],
+    known: Mapping[str, Fingerprint],
+    sealed: Sealed,
+) -> Kept:
+    """Mark gone sessions that a sealed bundle holds, and say which rows to keep.
+
+    A session stays archived once marked. A newly missing one is marked when
+    the exact file that was indexed is sealed and its sha256 holds in the
+    bundle; the bundle is read once, here, not on every build. When the bundle
+    cannot be read or no longer matches (an unmounted drive, a damaged file),
+    the rows are kept unmarked and the check runs again on the next build:
+    they may be the last readable copy.
+    """
+    kept = Kept()
+    if not gone:
+        return kept
+    indexed = dict(conn.execute("SELECT path, archived_at FROM sessions"))
+    members: dict[str, tuple[SealedMember, ...]] = {}
+    wanted: dict[Path, dict[str, str]] = {}  # bundle -> {arcname: sha256}
+    for path in gone:
+        if path not in indexed:
+            continue
+        if indexed[path] is not None:
+            kept.archived.add(path)
+        elif found := sealed_as(path, known[path], sealed):
+            members[path] = found
+            for m in found:
+                wanted.setdefault(m.bundle, {})[m.member.arcname] = m.member.sha256
+    ok = {
+        (bundle, name) for bundle, names in wanted.items() for name in verify_members(bundle, names)
+    }
+    for path, found in members.items():
+        if all((m.bundle, m.member.arcname) in ok for m in found):
+            kept.newly.add(path)
+        else:
+            kept.unverified.add(path)
+            logger.warning("%s left the disk and its bundle does not verify; rows kept", path)
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn.executemany(
+        "UPDATE sessions SET archived_at = ? WHERE path = ?", [(now, p) for p in kept.newly]
+    )
+    return kept
+
+
+def reparse(conn: sqlite3.Connection, known: Mapping[str, Fingerprint], sealed: Sealed) -> int:
+    """Re-read carried archived sessions from their bundles, so they follow the
+    current parser. A session whose member no longer verifies keeps its carried
+    rows, and so does an agy session with a companion, whose two files the
+    parser only reads from disk.
+    """
+    wanted: dict[Path, dict[str, str]] = {}
+    by_member: dict[tuple[Path, str], tuple[str, str, SealedMember]] = {}
+    for path, archived_at in conn.execute(
+        "SELECT path, archived_at FROM sessions WHERE archived_at IS NOT NULL"
+    ).fetchall():
+        found = sealed_as(path, known[path], sealed) if path in known else None
+        if found and len(found) == 1:
+            (entry,) = found
+            wanted.setdefault(entry.bundle, {})[entry.member.arcname] = entry.member.sha256
+            by_member[(entry.bundle, entry.member.arcname)] = (path, archived_at, entry)
+    done = 0
+    for bundle, expected in wanted.items():
+        for arcname, data in iter_verified(bundle, expected):
+            path, archived_at, entry = by_member[(bundle, arcname)]
+            size, token, file_id = known[path]
+            context = _live_context(conn, path)
+            if session_index._index_file(
+                conn,
+                Path(path),
+                size,
+                token,
+                file_id=file_id,
+                data=data,
+                data_mtime_ns=entry.member.mtime_ns,
+            ):
+                conn.execute(
+                    "UPDATE sessions SET archived_at = ? WHERE path = ?", (archived_at, path)
+                )
+                _restore_context(conn, path, context)
+                done += 1
+    return done
+
+
+_RefKey = tuple[object, ...]
+_Context = tuple[tuple[object, ...], dict[_RefKey, set[tuple[str, "str | None"]]]]
+
+
+def _live_context(conn: sqlite3.Connection, path: str) -> _Context:
+    """What the parser once read from around the transcript, not from its bytes.
+
+    The session directory (gptme's model) and the working directory (the repo
+    of a bare ``gh`` command) are usually gone by the time a bundle is re-read.
+    """
+    key, *fields = conn.execute(
+        "SELECT key, model, project, session_name FROM sessions WHERE path = ?", (path,)
+    ).fetchone()
+    refs: dict[_RefKey, set[tuple[str, str | None]]] = {}
+    for repo, head_repo, *ref in conn.execute(
+        "SELECT repo, head_repo, seq, kind, action, number, branch FROM session_refs"
+        " WHERE session_key = ? AND repo IS NOT NULL",
+        (key,),
+    ):
+        refs.setdefault(tuple(ref), set()).add((repo, head_repo))
+    return tuple(fields), refs
+
+
+def _restore_context(conn: sqlite3.Connection, path: str, context: _Context) -> None:
+    fields, refs = context
+    conn.execute(
+        "UPDATE sessions SET model = COALESCE(model, ?), project = COALESCE(project, ?),"
+        " session_name = COALESCE(session_name, ?) WHERE path = ?",
+        (*fields, path),
+    )
+    for rowid, *ref in conn.execute(
+        "SELECT r.rowid, r.seq, r.kind, r.action, r.number, r.branch FROM session_refs r"
+        " JOIN sessions s ON s.key = r.session_key WHERE s.path = ? AND r.repo IS NULL",
+        (path,),
+    ).fetchall():
+        known = refs.get(tuple(ref), set())
+        if len(known) == 1:
+            ((repo, head_repo),) = known
+            conn.execute(
+                "UPDATE session_refs SET repo = ?, head_repo = COALESCE(head_repo, ?)"
+                " WHERE rowid = ?",
+                (repo, head_repo, rowid),
+            )
