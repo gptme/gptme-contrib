@@ -18,7 +18,7 @@ import json
 import os
 import tarfile
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -100,6 +100,58 @@ def read_manifest(manifest: Path) -> list[Member]:
         return [Member(**m) for m in data["members"]]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ArchiveError(f"{manifest}: unreadable manifest: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class SealedMember:
+    """A manifest member together with the bundle that holds its bytes."""
+
+    bundle: Path
+    member: Member
+
+
+def load_sealed(dirs: Iterable[Path]) -> dict[str, SealedMember]:
+    """``{original path: SealedMember}`` over every manifest in *dirs*.
+
+    A path listed in several manifests resolves to the latest seal. An
+    unreadable manifest raises :class:`ArchiveError`: dropping it silently
+    would make the sessions it covers look unbundled.
+    """
+    found: dict[str, SealedMember] = {}
+    for out_dir in dirs:
+        if not out_dir.is_dir():
+            raise ArchiveError(f"{out_dir}: not a directory")
+        for manifest in sorted(out_dir.glob(f"*{MANIFEST_SUFFIX}")):
+            bundle = manifest.with_name(manifest.name[: -len(MANIFEST_SUFFIX)] + BUNDLE_SUFFIX)
+            for member in read_manifest(manifest):
+                found[member.path] = SealedMember(bundle, member)
+    return found
+
+
+def verify_members(bundle: Path, expected: Mapping[str, str]) -> set[str]:
+    """Arcnames in *bundle* whose bytes hash to the sha256 in *expected*.
+
+    One sequential pass over the bundle, however many members are asked for.
+    A damaged bundle yields the members verified before the damage.
+    """
+    ok: set[str] = set()
+    try:
+        with tarfile.open(bundle, "r:xz") as tar:
+            for info in tar:
+                want = expected.get(info.name)
+                handle = tar.extractfile(info) if want is not None else None
+                if handle is None:
+                    continue
+                digest = hashlib.sha256()
+                while chunk := handle.read(_CHUNK):
+                    digest.update(chunk)
+                if digest.hexdigest() == want:
+                    ok.add(info.name)
+                if len(ok) == len(expected):
+                    break
+    except (OSError, tarfile.TarError, EOFError):
+        pass
+    return ok
 
 
 def read_member(bundle: Path, arcname: str) -> bytes:

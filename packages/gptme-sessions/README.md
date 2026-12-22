@@ -353,6 +353,24 @@ Transcripts already listed in a manifest under `--out` are skipped, and a file t
 is read is left out. Sealing deletes nothing: the raw transcripts stay where they are. Pruning them
 is a separate, later step (gptme/gptme-contrib#3690).
 
+### Archived sessions
+
+```bash
+gptme-sessions index --archive ~/archive/sessions   # repeatable; the directories passed to 'seal --out'
+```
+
+When a transcript has left the disk but a sealed bundle holds the exact file the index read (same
+size, mtime and inode, and the member's sha256 still verifies), `index --archive` keeps the
+session's turns, refs and citations and sets `sessions.archived_at`. `search`, `read` and `sql`
+work on it as before. A session with no such bundle is dropped, as it always was. A transcript that
+reappears on disk is re-read and is no longer archived. An unreadable manifest is an error rather
+than a silent drop.
+
+`index --rebuild` and an index version change would normally discard the index, which holds the
+only copy of an archived session's rows. They park the old index, carry every archived session
+across (columns the two versions share), and only then remove it. An archived session is never
+re-read, so a parser change does not reach it.
+
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
   is 0600 and is refused inside a git work tree, because it holds full transcript text.
   Existing non-index files are never overwritten, even with `--rebuild`. An unrecognizable

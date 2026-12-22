@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .agy import native_full_companion
+from .archive import ArchiveError, SealedMember, load_sealed, verify_members
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
 from .discovery import (
     discover_cc_sessions,
@@ -80,7 +81,7 @@ class IndexRecord(Protocol):
 # 9: file mtime of timestamp-free Grok captures moved from started_at to recency_at.
 # 10: record refs_error separately on files; rebuild recovers transcripts previously dropped on ref-extraction errors.
 # 11: render nested tool-input strings verbatim instead of JSON-escaping them.
-INDEX_VERSION = 11
+INDEX_VERSION = 12
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -111,7 +112,10 @@ CREATE TABLE sessions (
     duration_seconds INTEGER,
     token_count INTEGER,
     cost_usd REAL,
-    deliverables TEXT
+    deliverables TEXT,
+    -- Set when the transcript left the disk but a verified sealed bundle holds
+    -- it: the rows stay, so search and read keep working.
+    archived_at TEXT
 );
 CREATE INDEX sessions_by_id ON sessions(session_id);
 CREATE INDEX sessions_by_record ON sessions(record_id);
@@ -361,6 +365,67 @@ def _sweep_stale_probes(path: Path) -> None:
             shutil.rmtree(stale, ignore_errors=True)
 
 
+CARRY_SUFFIX = ".carry"
+_CARRIED = ("sessions", "turn_rows", "session_refs", "files")
+
+
+def _park_archived(path: Path, carry: Path) -> bool:
+    """Move an index that holds archived sessions aside so a rebuild can keep them.
+
+    Archived sessions have no transcript to re-read, so discarding the index
+    would lose them. Returns False when there is nothing to keep.
+    """
+    try:
+        with closing(sqlite3.connect(path)) as old:
+            columns = {row[1] for row in old.execute("PRAGMA table_info(sessions)")}
+            if "archived_at" not in columns:
+                return False
+            if (
+                old.execute("SELECT 1 FROM sessions WHERE archived_at IS NOT NULL").fetchone()
+                is None
+            ):
+                return False
+            old.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.DatabaseError:
+        return False
+    for suffix in ("-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    os.replace(path, carry)
+    return True
+
+
+def _carry_archived(conn: sqlite3.Connection, carry: Path) -> None:
+    """Copy the archived sessions of a parked index into the fresh one, then drop it.
+
+    Runs on an empty index, so the old row keys carry over unchanged and the
+    turns, refs and file records stay attached. Columns present in both
+    versions are copied, so a schema change does not lose the sessions.
+    Idempotent: a non-empty index means an earlier run already committed the copy.
+    """
+    if conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchone() is None:
+        conn.execute("ATTACH DATABASE ? AS old", (str(carry),))
+        try:
+            keep = "SELECT key FROM old.sessions WHERE archived_at IS NOT NULL"
+            where = {
+                "sessions": "archived_at IS NOT NULL",
+                "turn_rows": f"session_key IN ({keep})",
+                "session_refs": f"session_key IN ({keep})",
+                "files": "path IN (SELECT path FROM old.sessions WHERE archived_at IS NOT NULL)",
+            }
+            with conn:
+                for table in _CARRIED:
+                    new_cols = [r[1] for r in conn.execute(f"PRAGMA main.table_info({table})")]  # noqa: S608
+                    old_cols = {r[1] for r in conn.execute(f"PRAGMA old.table_info({table})")}  # noqa: S608
+                    cols = ", ".join(c for c in new_cols if c in old_cols)
+                    conn.execute(
+                        f"INSERT INTO main.{table} ({cols}) SELECT {cols} FROM old.{table}"  # noqa: S608
+                        f" WHERE {where[table]}"
+                    )
+        finally:
+            conn.execute("DETACH DATABASE old")
+    carry.unlink(missing_ok=True)
+
+
 def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     """Open the index for writing; caller holds the writer lock.
 
@@ -371,6 +436,9 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     """
     version = None
     _sweep_stale_probes(path)
+    carry = path.with_name(path.name + CARRY_SUFFIX)
+    if carry.exists() and not path.exists():
+        carry.rename(path)  # an earlier run stopped between parking and rebuilding
     if path.exists():
         try:
             version, tables = _probe_index(path)
@@ -393,7 +461,8 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
                 f"set {INDEX_ENV} to a new path or move this file aside yourself"
             )
         if rebuild or version != INDEX_VERSION:
-            _remove_db(path)
+            if not _park_archived(path, carry):
+                _remove_db(path)
             version = None
     _create_private(path)
     conn = sqlite3.connect(path)
@@ -409,6 +478,8 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
             # Keep the recognition schema in the main file, even if a later
             # indexing batch crashes before SQLite checkpoints its WAL.
             conn.execute("PRAGMA wal_checkpoint(FULL)")
+        if carry.exists():
+            _carry_archived(conn, carry)
         return conn
     except sqlite3.DatabaseError as exc:
         conn.close()
@@ -518,7 +589,10 @@ def _metadata_token(stats: Iterable[os.stat_result], ids: Iterable[str]) -> int:
     # Keep the two-integer receipt shape, but bind it to file identity too.
     # Otherwise an old receipt becomes valid again after an atomic rewrite and
     # rebuild with the same size/mtime, silently changing citation coordinates.
-    stamp = ":".join(f"{st.st_mtime_ns}:{file_id}" for st, file_id in zip(stats, ids))
+    return _stamp_token(":".join(f"{st.st_mtime_ns}:{file_id}" for st, file_id in zip(stats, ids)))
+
+
+def _stamp_token(stamp: str) -> int:
     return int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
 
 
@@ -599,6 +673,7 @@ class BuildStats:
     unchanged: int = 0
     failed: int = 0
     removed: int = 0
+    archived: int = 0
     seconds: float = 0.0
 
 
@@ -778,6 +853,60 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
     conn.executemany(f"UPDATE sessions SET {assignments} WHERE key = ?", updates)  # noqa: S608
 
 
+def _archivable(
+    conn: sqlite3.Connection,
+    gone: Sequence[str],
+    known: Mapping[str, tuple[int, int, str | None]],
+    sealed: Mapping[str, SealedMember],
+) -> dict[str, bool]:
+    """Missing transcripts whose rows must be kept: ``{path: newly archived}``.
+
+    A session stays archived once marked. A session newly missing is kept only
+    when a sealed member is the very file that was indexed (same size, mtime and
+    inode, so the same bytes the rows came from) and its sha256 still holds in
+    the bundle. The bundle is read once, here, not on every build.
+    """
+    if not gone:
+        return {}
+    indexed = {
+        path: archived for path, archived in conn.execute("SELECT path, archived_at FROM sessions")
+    }
+    keep: dict[str, bool] = {}
+    wanted: dict[Path, dict[str, str]] = {}  # bundle -> {arcname: sha256}
+    by_member: dict[tuple[Path, str], str] = {}
+    for path in gone:
+        if path not in indexed:
+            continue
+        if indexed[path] is not None:
+            keep[path] = False
+            continue
+        entry = sealed.get(path)
+        if entry is not None and _member_is_indexed_file(entry, known[path]):
+            wanted.setdefault(entry.bundle, {})[entry.member.arcname] = entry.member.sha256
+            by_member[(entry.bundle, entry.member.arcname)] = path
+    for bundle, expected in wanted.items():
+        for arcname in verify_members(bundle, expected):
+            keep[by_member[(bundle, arcname)]] = True
+    return keep
+
+
+def _member_is_indexed_file(entry: SealedMember, stored: tuple[int, int, str | None]) -> bool:
+    """Whether a sealed member is the file a ``files`` row describes.
+
+    Compares size, inode and the metadata token (mtime plus identity). A device
+    number may have been renumbered since, so the stored one is trusted for the
+    token. A native agy log with a companion has a two-part identity that a
+    sealed single file never matches.
+    """
+    size, token, file_id = stored
+    member = entry.member
+    if file_id is None or "|" in file_id or size != member.size:
+        return False
+    if file_id.rpartition(":")[2] != str(member.ino):
+        return False
+    return token == _stamp_token(f"{member.mtime_ns}:{file_id}")
+
+
 def build_index(
     path: Path | None = None,
     *,
@@ -786,6 +915,7 @@ def build_index(
     paths: list[Path] | None = None,
     roots: Mapping[str, Sequence[Path]] | None = None,
     records: Iterable[IndexRecord] | None = None,
+    archives: Sequence[Path] | None = None,
     progress: Callable[[int, int], None] | None = None,
 ) -> BuildStats:
     """Bring the index up to date with the trajectories on disk.
@@ -795,6 +925,11 @@ def build_index(
     the same ``records``. With ``records=None``, or a stream that yields no
     records, an incremental run keeps existing ledger fields, while a rebuild
     (or index version change) leaves them empty.
+
+    ``archives`` lists directories of sealed bundles (``seal --out``). A session
+    whose transcript is gone but whose exact bytes sit in a verified bundle is
+    marked ``archived_at`` and keeps its rows, across rebuilds too. A session
+    with no such bundle is dropped as before.
     """
     began = time.monotonic()
     # Use the same target for validation, locking, deletion and creation.
@@ -803,6 +938,10 @@ def build_index(
     if not path.parent.exists():
         path.parent.mkdir(parents=True, mode=0o700)
     stats = BuildStats()
+    try:
+        sealed = load_sealed(archives or ())
+    except ArchiveError as exc:
+        raise SessionIndexError(str(exc)) from exc
     with _writer_lock(path), closing(_open_writer(path, rebuild)) as conn:
         found = (
             discover_paths(days, roots) if paths is None else sorted({p.resolve() for p in paths})
@@ -812,11 +951,20 @@ def build_index(
             row[0]: (row[1], row[2], row[3])
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
-        for known_path in known:
-            if not os.path.lexists(known_path):
-                _delete_session(conn, known_path)
-                conn.execute("DELETE FROM files WHERE path = ?", (known_path,))
-                stats.removed += 1
+        gone = [p for p in known if not os.path.lexists(p)]
+        keep = _archivable(conn, gone, known, sealed)
+        for known_path in gone:
+            if known_path in keep:
+                continue
+            _delete_session(conn, known_path)
+            conn.execute("DELETE FROM files WHERE path = ?", (known_path,))
+            stats.removed += 1
+        newly = [p for p, archived in keep.items() if archived]
+        conn.executemany(
+            "UPDATE sessions SET archived_at = ? WHERE path = ? AND archived_at IS NULL",
+            [(datetime.now(timezone.utc).isoformat(timespec="seconds"), p) for p in newly],
+        )
+        stats.archived = len(newly)
         pending = 0
         for i, source in enumerate(found):
             try:
