@@ -16,19 +16,15 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "cleanup-worktrees.sh"
 
-# gh applies --jq in the real CLI. This stand-in prints the same two fields.
-_FAKE_GH = """#!/usr/bin/env bash
-echo "7 MERGED"
-"""
 
-
-def _git(cwd: Path, *args: str) -> None:
-    subprocess.run(
+def _git(cwd: Path, *args: str) -> str:
+    res = subprocess.run(
         ["git", "-C", str(cwd), *args],
         check=True,
         capture_output=True,
         text=True,
     )
+    return res.stdout.strip()
 
 
 def _init(path: Path) -> None:
@@ -46,11 +42,13 @@ def _init(path: Path) -> None:
     _git(path, "remote", "add", "origin", "https://github.com/example/widget.git")
 
 
-def _fake_gh(tmp: Path) -> Path:
+def _fake_gh(tmp: Path, head_oid: str = "") -> Path:
+    """Stand-in for gh returning the three --jq fields: number, state, headRefOid."""
     bindir = tmp / "bin"
-    bindir.mkdir()
+    bindir.mkdir(exist_ok=True)
     gh = bindir / "gh"
-    gh.write_text(_FAKE_GH)
+    line = f"7 MERGED {head_oid}".rstrip()
+    gh.write_text(f'#!/usr/bin/env bash\necho "{line}"\n')
     gh.chmod(0o755)
     return bindir
 
@@ -92,7 +90,7 @@ def test_delete_keeps_dirty_standalone_checkout(tmp_path: Path) -> None:
     standalone = roots / "standalone-dirty"
     _init(standalone)
     _git(standalone, "checkout", "-b", "pr-standalone")
-    # _init sets showUntrackedFiles=all, which hides this. Large repos set no:
+    # _init sets showUntrackedFiles=all, which would show this. Large repos set no:
     # a bare `status --porcelain` is then empty and --delete would remove it.
     _git(standalone, "config", "status.showUntrackedFiles", "no")
     (standalone / "keep-me").write_text("do not delete\n")
@@ -120,3 +118,118 @@ def test_delete_removes_clean_merged_checkout(tmp_path: Path) -> None:
     res = _run(roots, _fake_gh(tmp_path))
     if res.returncode != 0 or linked.exists() or "Deleted: pr-clean" not in res.stdout:
         raise AssertionError("clean merged checkout should be removed")
+
+
+def test_delete_keeps_checkout_when_status_fails(tmp_path: Path) -> None:
+    roots = tmp_path / "checkouts"
+    standalone = roots / "corrupt-status"
+    _init(standalone)
+    _git(standalone, "checkout", "-b", "pr-corrupt")
+    head_oid = _git(standalone, "rev-parse", "HEAD")
+    # Corrupt the index so `git status` fails while branch/remote lookups still work.
+    (standalone / ".git" / "index").write_bytes(b"corrupt")
+
+    res = _run(roots, _fake_gh(tmp_path, head_oid))
+    if res.returncode != 0 or not standalone.is_dir():
+        raise AssertionError("checkout with unreadable status was removed")
+    if (
+        "Deleted: corrupt-status" in res.stdout
+        or "cannot read status" not in res.stdout
+    ):
+        raise AssertionError("checkout with unreadable status was removed")
+
+
+def test_delete_keeps_standalone_with_commits_ahead_of_pr_head(tmp_path: Path) -> None:
+    roots = tmp_path / "checkouts"
+    standalone = roots / "standalone-ahead"
+    _init(standalone)
+    _git(standalone, "checkout", "-b", "pr-ahead")
+    pr_head_oid = _git(standalone, "rev-parse", "HEAD")
+    (standalone / "README").write_text("base\nlocal commit\n")
+    _git(standalone, "add", "README")
+    _git(standalone, "commit", "-m", "local work after PR head")
+
+    res = _run(roots, _fake_gh(tmp_path, pr_head_oid))
+    if res.returncode != 0 or not standalone.is_dir():
+        raise AssertionError("standalone checkout ahead of PR head was removed")
+    if (
+        "Deleted: standalone-ahead" in res.stdout
+        or "ahead of PR head" not in res.stdout
+    ):
+        raise AssertionError("standalone checkout ahead of PR head was removed")
+
+
+def test_delete_keeps_standalone_with_stash(tmp_path: Path) -> None:
+    roots = tmp_path / "checkouts"
+    standalone = roots / "standalone-stashed"
+    _init(standalone)
+    _git(standalone, "checkout", "-b", "pr-stashed")
+    head_oid = _git(standalone, "rev-parse", "HEAD")
+    (standalone / "README").write_text("base\nstashed edit\n")
+    _git(standalone, "stash", "push", "-m", "wip")
+
+    res = _run(roots, _fake_gh(tmp_path, head_oid))
+    if res.returncode != 0 or not standalone.is_dir():
+        raise AssertionError("standalone checkout with stashed changes was removed")
+    if (
+        "Deleted: standalone-stashed" in res.stdout
+        or "stashed changes" not in res.stdout
+    ):
+        raise AssertionError("standalone checkout with stashed changes was removed")
+
+
+def test_delete_keeps_standalone_when_rev_list_fails(tmp_path: Path) -> None:
+    roots = tmp_path / "checkouts"
+    standalone = roots / "standalone-bad-oid"
+    _init(standalone)
+    _git(standalone, "checkout", "-b", "pr-bad-oid")
+
+    res = _run(roots, _fake_gh(tmp_path, "deadbeef" * 5))
+    if res.returncode != 0 or not standalone.is_dir():
+        raise AssertionError("standalone checkout kept when rev-list fails")
+    if (
+        "Deleted: standalone-bad-oid" in res.stdout
+        or "cannot verify commits against PR head" not in res.stdout
+    ):
+        raise AssertionError("standalone checkout kept when rev-list fails")
+
+
+def test_delete_keeps_standalone_when_head_oid_missing(tmp_path: Path) -> None:
+    roots = tmp_path / "checkouts"
+    standalone = roots / "standalone-no-oid"
+    _init(standalone)
+    _git(standalone, "checkout", "-b", "pr-no-oid")
+
+    res = _run(roots, _fake_gh(tmp_path, ""))
+    if res.returncode != 0 or not standalone.is_dir():
+        raise AssertionError("standalone checkout kept when headRefOid is missing")
+    if (
+        "Deleted: standalone-no-oid" in res.stdout
+        or "missing PR headRefOid" not in res.stdout
+    ):
+        raise AssertionError("standalone checkout kept when headRefOid is missing")
+
+
+def test_delete_removes_squash_merged_standalone_with_pruned_remote(
+    tmp_path: Path,
+) -> None:
+    roots = tmp_path / "checkouts"
+    standalone = roots / "standalone-squash"
+    _init(standalone)
+    _git(standalone, "checkout", "-b", "pr-squash-merged")
+    (standalone / "README").write_text("base\npr commit\n")
+    _git(standalone, "add", "README")
+    _git(standalone, "commit", "-m", "PR commit")
+    pr_head_oid = _git(standalone, "rev-parse", "HEAD")
+    # No refs/remotes/origin/pr-squash-merged exists (simulating pruned remote branch
+    # after a squash merge). HEAD matches PR headRefOid so it is safe to delete.
+
+    res = _run(roots, _fake_gh(tmp_path, pr_head_oid))
+    if (
+        res.returncode != 0
+        or standalone.exists()
+        or "Deleted: standalone-squash" not in res.stdout
+    ):
+        raise AssertionError(
+            "squash-merged standalone checkout with pruned remote should be removed"
+        )
