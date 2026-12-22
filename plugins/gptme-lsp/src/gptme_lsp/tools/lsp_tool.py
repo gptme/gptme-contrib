@@ -23,6 +23,7 @@ rust-analyzer (Rust), and any other LSP-compliant server.
 """
 
 import logging
+import shlex
 import shutil
 import subprocess
 from collections.abc import Generator
@@ -462,6 +463,27 @@ def _get_lsp_callees(
     return target, callees
 
 
+def _split_target(action: str, target: str) -> list[str]:
+    """Split a native tool call's ``target`` into arguments, keeping paths whole."""
+    target = target.strip()
+    if not target:
+        return []
+    action = action.lower()
+    if action in ("format", "hints"):
+        lexer = shlex.shlex(target, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        lexer.escape = ""  # keep backslashes in Windows paths
+        try:
+            return list(lexer)
+        except ValueError:  # unbalanced quote, e.g. an apostrophe in a name
+            return target.split()
+    parts = target.rsplit(maxsplit=1) if action == "rename" else [target]
+    return [
+        p[1:-1] if len(p) > 1 and p[0] == p[-1] and p[0] in "\"'" else p for p in parts
+    ]
+
+
 def execute(
     code: str | None,
     args: list[str] | None,
@@ -481,7 +503,10 @@ def execute(
     """
     if not args and kwargs and kwargs.get("action"):
         # Native tool calls pass the declared parameters as kwargs, not args.
-        args = [kwargs["action"], *(kwargs.get("target") or "").split()]
+        args = [
+            kwargs["action"],
+            *_split_target(kwargs["action"], kwargs.get("target") or ""),
+        ]
     if args is None or not args:
         return Message(
             "system",

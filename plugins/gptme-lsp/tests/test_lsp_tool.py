@@ -19,7 +19,7 @@ if _plugin_src not in sys.path:
 from gptme_lsp.hooks import register  # noqa: E402
 from gptme_lsp.lsp_client import TextEdit, WorkspaceEdit  # noqa: E402
 from gptme_lsp.tools import tool  # noqa: E402
-from gptme_lsp.tools.lsp_tool import _get_workspace, execute  # noqa: E402
+from gptme_lsp.tools.lsp_tool import _get_workspace, _split_target, execute  # noqa: E402
 
 
 def test_tool_spec():
@@ -358,3 +358,45 @@ def test_execute_native_kwargs():
     native = execute(None, None, {"action": "status"})
     markdown = execute(None, ["status"], None)
     assert native.content == markdown.content
+
+
+@pytest.mark.parametrize("target", ["my dir/notes.txt", '"my dir/notes.txt"'])
+def test_execute_native_target_with_spaces(tmp_path, target):
+    """A path containing spaces stays one argument, quoted or not."""
+    (tmp_path / "my dir").mkdir()
+    (tmp_path / "my dir" / "notes.txt").write_text("x")
+
+    with patch("gptme_lsp.tools.lsp_tool._get_workspace", return_value=tmp_path):
+        result = execute(None, None, {"action": "diagnostics", "target": target})
+
+    assert result.content.startswith("Unsupported file type: .txt")
+
+
+@pytest.mark.parametrize(
+    "target", ["my dir/a.py:1:5 new_name", '"my dir/a.py:1:5" new_name']
+)
+def test_execute_native_rename_path_with_spaces(tmp_path, target):
+    """rename still separates the new name from a position containing spaces."""
+    (tmp_path / "my dir").mkdir()
+    file = tmp_path / "my dir" / "a.py"
+    file.write_text("x = 1\n")
+
+    with (
+        patch("gptme_lsp.tools.lsp_tool._get_workspace", return_value=tmp_path),
+        patch("gptme_lsp.tools.lsp_tool._get_lsp_rename", return_value=None) as rename,
+    ):
+        execute(None, None, {"action": "rename", "target": target})
+
+    rename.assert_called_once_with(file, 1, 5, "new_name", tmp_path)
+
+
+@pytest.mark.parametrize(
+    "action,target,expected",
+    [
+        ("format", '"my dir/a.py" 2 tabs', ["my dir/a.py", "2", "tabs"]),
+        ("hints", r"src\a.py 1:9", [r"src\a.py", "1:9"]),
+        ("hints", "it's.py 1:9", ["it's.py", "1:9"]),
+    ],
+)
+def test_split_target_multiple_arguments(action, target, expected):
+    assert _split_target(action, target) == expected
