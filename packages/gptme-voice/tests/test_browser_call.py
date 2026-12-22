@@ -205,6 +205,78 @@ def test_browser_audio_keeps_flowing_while_a_typed_message_waits(
     assert [(t.role, t.text) for t in seen["transcript"]] == [("user", "stop")]
 
 
+def _typed_frames(texts: list[str]) -> list[dict[str, object]]:
+    frames: list[dict[str, object]] = [
+        {"type": "websocket.receive", "text": json.dumps({"type": "text", "text": t})}
+        for t in texts
+    ]
+    frames.append({"type": "websocket.disconnect"})
+    return frames
+
+
+def test_browser_typed_messages_queue_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller sending typed frames faster than they are delivered cannot pile
+    up waiting tasks: past the cap, extra messages are dropped."""
+    monkeypatch.setattr("gptme_voice.realtime.server._MAX_PENDING_TYPED_MESSAGES", 3)
+    server = VoiceServer(enable_browser_transport=True)
+    sent: list[str] = []
+
+    class _StuckTypedClient(_FakeRealtimeClient):
+        async def send_typed_message(
+            self, text: str, before_reply=None, on_delivered=None
+        ) -> bool:
+            sent.append(text)
+            await asyncio.sleep(0.05)
+            return await super().send_typed_message(text, before_reply, on_delivered)
+
+    websocket = _DummyBrowserWebSocket(_typed_frames([f"m{i}" for i in range(10)]))
+    seen = _run_browser_call(monkeypatch, server, websocket, _StuckTypedClient())
+
+    assert sent == ["m0", "m1", "m2"]
+    assert [t.text for t in seen["transcript"]] == ["m0", "m1", "m2"]
+
+
+def test_browser_typed_message_is_capped_before_it_is_queued(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The waiting task holds the capped text, not the whole oversized frame."""
+    server = VoiceServer(enable_browser_transport=True)
+    queued: list[dict] = []
+
+    async def _spy(server_, lock, *args) -> None:
+        queued.append(args[-2])  # the ``data`` argument
+
+    monkeypatch.setattr("gptme_voice.realtime.browser_call._typed_in_order", _spy)
+    huge = "x" * 5_000_000
+    websocket = _DummyBrowserWebSocket(
+        [
+            {
+                "type": "websocket.receive",
+                "text": json.dumps({"type": "text", "text": huge, "pad": huge}),
+            },
+            {"type": "websocket.disconnect"},
+        ]
+    )
+    _run_browser_call(monkeypatch, server, websocket, _FakeRealtimeClient())
+
+    assert queued == [{"text": "x" * 8000}]
+
+
+def test_voice_server_run_bounds_websocket_frame_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """uvicorn's default 16 MiB frame limit lets one caller hold the gateway's memory."""
+    captured: dict = {}
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server.uvicorn.run",
+        lambda app, **kwargs: captured.update(kwargs),
+    )
+    VoiceServer().run()
+    assert captured["ws_max_size"] == 1024 * 1024
+
+
 def test_probe_call_leaves_no_call_record(monkeypatch: pytest.MonkeyPatch) -> None:
     """?probe=1 calls skip all post-call bookkeeping."""
     server = VoiceServer(enable_browser_transport=True)
