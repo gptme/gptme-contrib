@@ -122,6 +122,35 @@ def main() -> None:
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     help="JSON array of package directories selected by CI (requires --codesize).",
 )
+@click.option(
+    "--stylesheet",
+    "stylesheets",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help=(
+        "Host stylesheet linked after the built-in one on every page, e.g. to "
+        "override the colour tokens (repeatable)."
+    ),
+)
+@click.option(
+    "--header-file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Trusted HTML partial placed at the top of every page (e.g. the host's nav).",
+)
+@click.option(
+    "--page",
+    "pages",
+    multiple=True,
+    help=(
+        "Glob (relative to the workspace) of hand-made pages to publish and list on "
+        "the overview, in addition to [dashboard] pages (repeatable)."
+    ),
+)
+@click.option(
+    "--theme-key",
+    default="",
+    help="localStorage key for the light/dark choice, to share it with the host page.",
+)
 def generate(
     workspace: str,
     output: str | None,
@@ -136,11 +165,20 @@ def generate(
     dependent_repos: tuple[Path, ...],
     dependent_counts: Path | None,
     ci_packages: Path | None,
+    stylesheets: tuple[Path, ...],
+    header_file: Path | None,
+    pages: tuple[str, ...],
+    theme_key: str,
 ) -> None:
     """Generate a static dashboard and JSON data dump for a gptme workspace."""
     from gptme_dashboard.generate import generate as do_generate
     from gptme_dashboard.generate import generate_json
     from gptme_dashboard.task_stores import TaskStoreConfigError
+
+    from gptme_dashboard.embed import _THEME_KEY_RE
+
+    if theme_key and not _THEME_KEY_RE.match(theme_key):
+        raise click.BadParameter(f"must match {_THEME_KEY_RE.pattern}", param_hint="--theme-key")
 
     ws = Path(workspace)
     tmpl = Path(templates) if templates is not None else None
@@ -189,6 +227,7 @@ def generate(
                     omit_terminal_tasks=omit_terminal,
                     codesize=codesize_data,
                     task_stores_from_env=task_stores_from_env,
+                    pages=pages,
                 )
             )
             return
@@ -204,6 +243,10 @@ def generate(
             omit_terminal_tasks=omit_terminal,
             codesize=codesize_data,
             task_stores_from_env=task_stores_from_env,
+            stylesheets=stylesheets,
+            header_html=header_file.read_text(encoding="utf-8") if header_file else "",
+            theme_key=theme_key,
+            pages=pages,
         )
         json_str = generate_json(ws, out, _data=data)
     except TaskStoreConfigError as exc:

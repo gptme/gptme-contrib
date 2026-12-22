@@ -131,7 +131,11 @@ def parse_section_headers(lines: list[str]) -> dict:
                                 break
                             reset_m = re.search(r"Resets\s+(.+)", lines[k])
                             if reset_m:
-                                reset_str = reset_m.group(1).strip()
+                                # CC >= 2.1.353 annotates the line:
+                                # "Resets Dec 22, 4pm (UTC) · day 6 of 7".
+                                # Keep only the time, or parse_reset_time
+                                # fails and _pacing disappears.
+                                reset_str = reset_m.group(1).split("·")[0].strip()
                                 break
                         result[key] = {
                             "utilization": pct,

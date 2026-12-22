@@ -203,12 +203,22 @@ def save_to_cache(
     response=None,
     thread_context: list[dict] | None = None,
     context_backfilled: bool = False,
+    tweet: dict | None = None,
 ) -> None:
-    """Save results and context; ``context_backfilled``: fetched after the response."""
+    """Save results and context; ``context_backfilled``: fetched after the response.
+
+    ``tweet`` is the evaluated tweet's own record. A standalone post has no
+    ``thread_context``, so without it the cache holds no text or author at all.
+    """
     cache_path = get_cache_path(tweet_id)
     cache_data = {
         "tweet_id": tweet_id,
         "processed_at": datetime.now().isoformat(),
+        "tweet": (
+            {k: tweet.get(k) for k in ("id", "text", "author", "created_at")}
+            if tweet
+            else None
+        ),
         "evaluation": asdict(eval_result) if eval_result else None,
         "response": asdict(response) if response else None,
         "thread_context": thread_context,
@@ -2543,6 +2553,7 @@ def process_timeline_tweets(
                                 response,
                                 cached_thread_context,
                                 context_backfilled=True,
+                                tweet=tweet_data,
                             )
                         else:
                             console.print(
@@ -2569,6 +2580,7 @@ def process_timeline_tweets(
                     eval_result,
                     response,
                     tweet_data.get("thread_context"),
+                    tweet=tweet_data,
                 )
 
                 # Show evaluation result
@@ -2605,11 +2617,11 @@ def process_timeline_tweets(
                     },
                 )
 
-                # Only replies that are posted or approved suppress a draft: a
-                # new/review draft can still expire, be rejected or fail to post,
-                # which would leave this half of the message unanswered.
+                # Only published replies suppress durable work for another half
+                # of a message. Even approved drafts can expire, be rejected or
+                # fail to post; posting-time deduplication handles queued copies.
                 if draft.in_reply_to is not None and _find_replies_covering_message(
-                    str(draft.in_reply_to), ("posted", "approved")
+                    str(draft.in_reply_to), ("posted",)
                 ):
                     console.print(
                         f"[yellow]Skipping reply to {draft.in_reply_to}: an existing "

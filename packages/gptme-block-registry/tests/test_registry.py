@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from gptme_block_registry import BlockRegistry, write_block
+import pytest
+from gptme_block_registry import BlockCheck, BlockRegistry, write_block
 
 UTC = timezone.utc
 NOW = datetime(2026, 9, 18, 12, 0, tzinfo=UTC)
@@ -116,3 +119,36 @@ def test_verdict_as_dict_shape(tmp_path: Path) -> None:
     assert payload["reason"] == "crash_loop"
     assert "until" in payload and "file" in payload
     assert "reason" not in registry.check([], now=NOW).as_dict()
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs POSIX permissions that root ignores",
+)
+def test_unsearchable_state_dir_fails_open_with_warning(tmp_path: Path) -> None:
+    registry = BlockRegistry(tmp_path)
+    check = registry.backend_check("gptme")
+    write_block(check.path, FUTURE)
+    os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+    try:
+        verdict = registry.check([check], now=NOW)
+    finally:
+        os.chmod(tmp_path, stat.S_IRWXU)
+    assert verdict.blocked is False
+    assert len(verdict.warnings) == 1
+    assert verdict.warnings[0].startswith("backend_blocked: unreadable (")
+    assert "fail-open" in verdict.warnings[0]
+
+
+def test_non_file_paths_are_clear_without_warning(tmp_path: Path) -> None:
+    (tmp_path / "a-dir").mkdir()
+    (tmp_path / "a-file").write_text("x")
+    registry = BlockRegistry(tmp_path)
+    checks = [
+        BlockCheck("backend_blocked", tmp_path / "a-dir"),
+        BlockCheck("backend_blocked", tmp_path / "a-file" / "child"),
+        BlockCheck("backend_blocked", tmp_path / "nul\0byte"),
+    ]
+    verdict = registry.check(checks, now=NOW)
+    assert verdict.blocked is False
+    assert verdict.warnings == []

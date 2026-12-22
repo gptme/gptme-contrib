@@ -15,7 +15,7 @@ import json
 import math
 import re
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -142,6 +142,19 @@ _SINCE_UNIT_DAYS: dict[str, float] = {
 }  # fmt: skip
 
 _SINCE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([a-z]*)")
+# ISO calendar date, as advertised by the ``regrade --since`` help text.
+_SINCE_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _parse_since_date(since: str | None) -> date | None:
+    """Return the calendar date of an ISO-date ``--since``, or ``None`` for other forms."""
+    s = (since or "").strip()
+    if not _SINCE_DATE_RE.fullmatch(s):
+        return None
+    try:
+        return date.fromisoformat(s)
+    except ValueError as e:
+        raise click.BadParameter(f"invalid date {since!r}: {e}", param_hint="'--since'") from e
 
 
 def _parse_since(since: str | None) -> float | None:
@@ -149,8 +162,9 @@ def _parse_since(since: str | None) -> float | None:
 
     Accepts compact forms (``90s``, ``30m``, ``2h``, ``7d``, ``2w``), a bare
     number (interpreted as days for backward compatibility — ``30`` == ``30d``),
-    natural phrases (``"2 hours ago"``, ``"30 minutes"``, ``"1 week ago"``), and
-    ``all`` (no filter). Sub-day windows are returned as fractions of a day, so
+    natural phrases (``"2 hours ago"``, ``"30 minutes"``, ``"1 week ago"``),
+    ISO calendar dates (``2026-08-24``, starting at local midnight), and ``all`` (no
+    filter). Sub-day windows are returned as fractions of a day, so
     timestamp filters (``query``, ``runs``) get hour/minute precision rather than
     rounding up to a whole day. The unit ``m`` means *minutes*.
     """
@@ -159,6 +173,18 @@ def _parse_since(since: str | None) -> float | None:
     s = since.strip().lower()
     if s == "all":
         return None
+
+    day = _parse_since_date(s)
+    if day is not None:
+        try:
+            # Local midnight, with the offset in force on that date (DST may differ).
+            start = datetime(day.year, day.month, day.day).astimezone(timezone.utc)
+        except (OverflowError, ValueError) as e:
+            raise click.BadParameter(f"date out of range: {since!r}", param_hint="'--since'") from e
+        now = datetime.now(timezone.utc)
+        if start > now:
+            raise click.BadParameter("date must not be in the future", param_hint="'--since'")
+        return (now - start).total_seconds() / 86400
 
     match = _SINCE_RE.fullmatch(s)
     if not match and s.endswith("ago"):
@@ -173,7 +199,7 @@ def _parse_since(since: str | None) -> float | None:
         if unit in _SINCE_UNIT_DAYS:
             return value * _SINCE_UNIT_DAYS[unit]
     raise click.BadParameter(
-        f"invalid value {since!r} (expected e.g. 90s, 30m, 2h, 7d, 2w, '2 hours ago', or 'all')",
+        f"invalid value {since!r} (expected e.g. 90s, 30m, 2h, 7d, 2w, '2 hours ago', YYYY-MM-DD, or 'all')",
         param_hint="'--since'",
     )
 
@@ -302,10 +328,22 @@ def discover(
     Use --unsynced to list only sessions pending import.
     """
     roots = _parse_roots(root_specs)
-    since_days = _parse_since(since) or 7
+    parsed_since = _parse_since(since)
     today = date.today()
-    # Discovery scans whole-day session dirs; round sub-day windows up to a day.
-    start = today - timedelta(days=math.ceil(since_days))
+    since_all = (since or "").strip().lower() == "all"
+    since_date = _parse_since_date(since)
+    if since_all:
+        # Discoverers compare dates against [start, end], so an unbounded start is cheap.
+        start = date.min
+        window = "across all time"
+    elif since_date is not None:
+        start = since_date
+        window = f"from {start} to {today}"
+    else:
+        since_days = parsed_since if parsed_since is not None else 7
+        # Discovery scans whole-day session dirs; round sub-day windows up to a day.
+        start = today - timedelta(days=math.ceil(since_days))
+        window = f"in the last {_fmt_since(since_days)}"
 
     discovered: list[dict[str, Any]] = []
     for name, date_key in _DISCOVER_DATE_KEYS:
@@ -393,11 +431,9 @@ def discover(
     else:
         if not discovered:
             if unsynced and total_discovered > 0:
-                click.echo(
-                    f"All {total_discovered} session(s) in the last {_fmt_since(since_days)} are already synced."
-                )
+                click.echo(f"All {total_discovered} session(s) {window} are already synced.")
             else:
-                click.echo(f"No sessions found in the last {_fmt_since(since_days)}.")
+                click.echo(f"No sessions found {window}.")
             return
         harness_width = max(len(e["harness"]) for e in discovered)
         for entry in discovered:
@@ -436,7 +472,8 @@ def discover(
             unsynced_count = sum(1 for e in discovered if not e["synced"])
             synced_count = len(discovered) - unsynced_count
             footer = f", {synced_count} synced, {unsynced_count} pending"
-        click.echo(f"\n{len(discovered)} session(s) found ({start} to {today})" + footer)
+        span = "all time" if since_all else f"{start} to {today}"
+        click.echo(f"\n{len(discovered)} session(s) found ({span})" + footer)
 
 
 @cli.command()

@@ -53,7 +53,13 @@ class FactBus:
         session_id: str | None = None,
         ttl_minutes: int = DEFAULT_TTL_MINUTES,
     ) -> Fact:
-        """Publish or overwrite a fact. Upserts on fact_key conflict."""
+        """Publish or overwrite a fact. Upserts on fact_key conflict.
+
+        Raises ValueError if ttl_minutes is not positive, since the fact would
+        already be expired and query() could never return it.
+        """
+        if ttl_minutes <= 0:
+            raise ValueError(f"ttl_minutes must be positive, got {ttl_minutes}")
         now = time.time()
         expires_at = now + ttl_minutes * 60
         self.db.conn.execute(

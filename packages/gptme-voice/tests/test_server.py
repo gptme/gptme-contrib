@@ -4790,3 +4790,14 @@ def test_standup_guidance_defers_live_feedback() -> None:
     from gptme_voice.realtime.server import _build_standup_instructions_guidance
 
     assert LIVE_FEEDBACK_DEFERRAL in _build_standup_instructions_guidance()
+
+
+def test_standup_guidance_with_post_call_hook_hands_off_to_post_call() -> None:
+    """With a post-call hook the caller is never asked to re-file a request."""
+    from gptme_voice.realtime.planned_calls import LIVE_FEEDBACK_POST_CALL
+    from gptme_voice.realtime.server import _build_standup_instructions_guidance
+
+    guidance = _build_standup_instructions_guidance(post_call_configured=True)
+    assert LIVE_FEEDBACK_POST_CALL in guidance
+    assert "usual follow-up channel" not in guidance
+    assert "post-call session will follow up" in guidance

@@ -250,21 +250,29 @@ class GitWatcher:
                         continue
                     for entry in entries:
                         sub = Path(entry.path)
-                        if entry.is_dir() and sub not in dirs:
-                            try:
-                                dirs[sub] = sub.stat().st_mtime_ns
-                            except OSError:
+                        try:
+                            # is_dir() raises on a symlink loop, as stat() does
+                            if not entry.is_dir() or sub in dirs:
                                 continue
-                            changed.append(sub)
-                            stack.append(sub)
+                            dirs[sub] = sub.stat().st_mtime_ns
+                        except OSError:
+                            continue
+                        changed.append(sub)
+                        stack.append(sub)
         logs: list[Path] = []
         for d in changed:
             log_dir = logs_root / d.relative_to(refs_root)
             try:
-                logs += [Path(e.path) for e in os.scandir(log_dir) if e.is_file()]
+                entries = list(os.scandir(log_dir))
             except OSError as error:
                 self._read_error(error, log_dir)
                 continue
+            for entry in entries:
+                try:
+                    if entry.is_file():
+                        logs.append(Path(entry.path))
+                except OSError as error:  # one bad entry must not hide its siblings
+                    self._read_error(error, Path(entry.path))
         return logs
 
     def _recent_remote_tail(self, log: Path, since: float) -> bool:

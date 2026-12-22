@@ -1007,3 +1007,44 @@ def test_startup_rate_limit_with_zero_retry_after_does_not_spin(
     assert cap.err.count("rate limited; waiting 1s") == 3
     assert clock.now == 1003.0
     assert cap.out.startswith("WATCH o/r#1 open")
+
+
+def test_rate_limit_wait_retry_after_http_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # FakeClock starts at 1000.0 (1970-01-01 00:16:40 GMT); 00:17:20 GMT is 40s later.
+    monkeypatch.setattr(pr_watch, "time", FakeClock())
+    err = http_error(429, {"Retry-After": "Thu, 01 Jan 1970 00:17:20 GMT"})
+    assert pr_watch.rate_limit_wait(err) == 40.0
+
+
+def test_rate_limit_wait_retry_after_past_http_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pr_watch, "time", FakeClock())
+    err = http_error(429, {"Retry-After": "Thu, 01 Jan 1970 00:16:00 GMT"})
+    assert pr_watch.rate_limit_wait(err) == 0.0
+
+
+def test_rate_limit_wait_retry_after_invalid_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pr_watch, "time", FakeClock())
+    err_with_reset = http_error(
+        403,
+        {
+            "Retry-After": "not-a-date",
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": "1030",
+        },
+    )
+    assert pr_watch.rate_limit_wait(err_with_reset) == 31.0
+
+    err_429 = http_error(429, {"Retry-After": "not-a-date"})
+    assert pr_watch.rate_limit_wait(err_429) == 60.0
+
+    err_bad_reset = http_error(
+        429,
+        {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "not-a-timestamp"},
+    )
+    assert pr_watch.rate_limit_wait(err_bad_reset) == 60.0

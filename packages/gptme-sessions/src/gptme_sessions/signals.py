@@ -24,7 +24,7 @@ import math
 import os
 import re
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -95,11 +95,34 @@ from .shell_parse import has_pr_create_command as _has_pr_create_command
 from .shell_parse import _shell_reads_stdin as _shell_reads_stdin
 from .shell_parse import bash_heredoc_write_paths as _shell_parse_heredoc_write_paths
 
-# Regex for git commit lines in shell output (works for both harnesses)
+# Regex for git commit lines in shell output (works for both harnesses).
+# The branch label accepts any run of characters git permits in a ref name:
+# `.`, `@`, `+` and `/` are allowed, while the characters `git check-ref-format`
+# rejects (space, `~`, `^`, `:`, `?`, `*`, `[`, `\`) are excluded so that log
+# lines like `[12:00:01 deadbeef] done` are not mistaken for commits. The
+# literal `detached HEAD` label is matched too (it has a space in it).
 _COMMIT_RE = re.compile(
-    r"\[(?:master|main|[a-zA-Z0-9_/-]+)(?: \(root-commit\))?\s+"
-    r"([0-9a-f]{7,12})\]\s+(.+?)(?:\n|$)"
+    r"\[(?:[^\]\s:~^?*\[\\]+|detached HEAD)(?: \(root-commit\))?\s+([0-9a-f]{7,12})\]"
+    r"\s+(.+?)(?:\n|$)"
 )
+
+# A rebase prints "[detached HEAD <sha>] subject" for each commit it rewrites.
+_REBASE_OUTPUT_RE = re.compile(r"Successfully rebased and updated |\bRebasing \(\d+/\d+\)")
+
+
+def _iter_commit_matches(output: str, limit: int | None = None) -> Iterator[re.Match[str]]:
+    """Yield commit lines in the first ``limit`` characters of ``output``.
+
+    Detached-HEAD lines are skipped when the output comes from a rebase: they
+    are rewrites of existing commits, not new work. The rebase markers are
+    searched in the whole output because git prints them after the window.
+    """
+    rebased = _REBASE_OUTPUT_RE.search(output) is not None
+    for match in _COMMIT_RE.finditer(output, 0, len(output) if limit is None else limit):
+        if rebased and match.group(0).startswith("[detached HEAD"):
+            continue
+        yield match
+
 
 # Commands that create commits. Used to gate the formatting-independent commit
 # fallback below: when a commit command's output was truncated (e.g. piped
@@ -1012,7 +1035,7 @@ def extract_signals(msgs: list[dict]) -> dict:
             _stated: list[str] = []
             if _call_id in commit_cmd_calls:
                 _stated = _stated_commit_subjects(commit_cmd_calls[_call_id])
-            _matches = _COMMIT_RE.finditer(content if _stated else content[:500])
+            _matches = _iter_commit_matches(content, None if _stated else 500)
             for commit_match in _matches:
                 commit_hash = commit_match.group(1)
                 commit_msg = commit_match.group(2).strip()
@@ -1629,7 +1652,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                     # Using a session-level set prevents double-counting when the same
                     # hash appears in two separate Bash tool results.
                     _direct_commit_matched = False
-                    for commit_match in _COMMIT_RE.finditer(result_str):
+                    for commit_match in _iter_commit_matches(result_str):
                         _direct_commit_matched = True
                         commit_hash = commit_match.group(1)
                         if commit_hash in _all_direct_commit_hashes:
@@ -1742,7 +1765,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                         bg_path = bg_match.group(1)
                         try:
                             bg_content = Path(bg_path).read_text(errors="replace")
-                            for commit_match in _COMMIT_RE.finditer(bg_content):
+                            for commit_match in _iter_commit_matches(bg_content):
                                 commit_hash = commit_match.group(1)
                                 if commit_hash in _all_direct_commit_hashes:
                                     continue  # already captured from a direct result
@@ -2703,7 +2726,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                 # (full file dumps), so scan a wider window than the legacy
                 # 500-char head.
                 if tool_name in ("exec_command", "write_stdin", "wait"):
-                    for commit_match in _COMMIT_RE.finditer(scan_output[:8000]):
+                    for commit_match in _iter_commit_matches(scan_output, 8000):
                         commit_hash = commit_match.group(1)
                         commit_msg = commit_match.group(2).strip()
                         commit_value = f"{commit_msg} ({commit_hash})"
@@ -2752,7 +2775,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                                 ):
                                     pr_create_sessions[str(result["session_id"])] = result["output"]
 
-                    for commit_match in _COMMIT_RE.finditer(scan_output):
+                    for commit_match in _iter_commit_matches(scan_output):
                         commit_hash = commit_match.group(1)
                         commit_msg = commit_match.group(2).strip()
                         commit_value = f"{commit_msg} ({commit_hash})"
@@ -2939,8 +2962,9 @@ def extract_signals_copilot(msgs: list[dict]) -> dict:
                     # the "[branch sha] msg" line past the 500-byte window). Keep the
                     # 500-byte window for non-commit commands to avoid false positives
                     # from git log --stat or similar output embedded in file reads.
-                    scan_content = content if call_id in commit_cmd_call_ids else content[:500]
-                    for commit_match in _COMMIT_RE.finditer(scan_content):
+                    for commit_match in _iter_commit_matches(
+                        content, None if call_id in commit_cmd_call_ids else 500
+                    ):
                         commit_hash = commit_match.group(1)
                         commit_msg = commit_match.group(2).strip()
                         commit_value = f"{commit_msg} ({commit_hash})"
@@ -3438,7 +3462,7 @@ def extract_signals_pi(msgs: list[dict]) -> dict:
             if not isinstance(command, str) or not has_git_commit_command(command):
                 continue
             output = pi_content_text(message.get("content"))
-            for commit_match in _COMMIT_RE.finditer(output[:8000]):
+            for commit_match in _iter_commit_matches(output, 8000):
                 commit_hash = commit_match.group(1)
                 commit_msg = commit_match.group(2).strip()
                 commit_value = f"{commit_msg} ({commit_hash})"
@@ -3634,7 +3658,7 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
                 output_text, "run_terminal_command", prs_submitted, pr_urls, detail_by_value
             )
         if _COMMIT_CMD_RE.search(command):
-            for commit_match in _COMMIT_RE.finditer(output_text):
+            for commit_match in _iter_commit_matches(output_text):
                 commit_value = f"{commit_match.group(2).strip()} ({commit_match.group(1)})"
                 if commit_value not in git_commits:
                     git_commits.append(commit_value)
@@ -3976,9 +4000,10 @@ def extract_from_path(jsonl_path: Path) -> dict:
         usage = extract_usage_grok(msgs)
     elif fmt == "agy":
         from .agy import combine_agy_usage
+        from .agy_signals import add_agy_commits_and_prs
 
         signals = extract_signals_agy(msgs)
-        signals["deliverable_details"] = _ordered_deliverable_details(signals["deliverables"], {})
+        add_agy_commits_and_prs(signals, msgs)
         parent_usage = extract_usage_agy(parent_msgs)
         usage = combine_agy_usage(parent_usage, [extract_usage_agy(part) for part in subagent_msgs])
     else:

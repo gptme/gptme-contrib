@@ -79,10 +79,10 @@ from .openai_client import (
     _load_project_instructions,
 )
 from .planned_calls import (
-    LIVE_FEEDBACK_DEFERRAL,
     DeferOnce,
     fulfill_planned_call,
     fulfillment_tool_schema,
+    live_feedback_guidance,
     load_pending_planned_calls,
     planned_call_guidance,
     unasked_skip_question,
@@ -527,7 +527,7 @@ def _build_callback_greeting_instructions(
     )
 
 
-def _build_standup_instructions_guidance() -> str:
+def _build_standup_instructions_guidance(*, post_call_configured: bool = False) -> str:
     """Return a guidance block prepended to the main instructions for standup calls.
 
     Unlike ``_build_standup_call_instructions`` (which only controls the model's
@@ -560,7 +560,7 @@ def _build_standup_instructions_guidance() -> str:
         "changed since generation. Frame pending items as 'as of ~30 minutes ago' "
         "rather than definitely pending. Do NOT volunteer stale queue state that "
         "is not mentioned in the brief.\n"
-        f"- {LIVE_FEEDBACK_DEFERRAL}\n"
+        f"- {live_feedback_guidance(post_call_configured=post_call_configured)}\n"
     )
 
 
@@ -1787,6 +1787,13 @@ class VoiceServer:
         self._pending_archive_records.pop(caller_id, None)
         return call_group_id
 
+    def _post_call_configured(self) -> bool:
+        """Whether hangup dispatches a post-call command (same test as the dispatcher)."""
+        try:
+            return bool(shlex.split(self.post_call_command or ""))
+        except ValueError:
+            return False
+
     def _build_post_call_unit_name(
         self, caller_id: str, record_paths: list[Path]
     ) -> str | None:
@@ -1970,7 +1977,9 @@ class VoiceServer:
         if standup_brief:
             return SessionBootstrap(
                 instructions=(
-                    _build_standup_instructions_guidance()
+                    _build_standup_instructions_guidance(
+                        post_call_configured=self._post_call_configured()
+                    )
                     + "\n\n"
                     + standup_brief
                     + "\n\n"
@@ -3051,10 +3060,30 @@ class VoiceServer:
                         return _on_speech_started
 
                     pending_plans: list[dict] = []
+                    fulfill_attempts: set[str] = set()
 
                     def _owed_skip_question() -> str | None:
                         return unasked_skip_question(
-                            self.workspace or "", pending_plans, transcript
+                            self.workspace or "",
+                            pending_plans,
+                            transcript,
+                            attempted=fulfill_attempts,
+                        )
+
+                    def _fulfill(arguments: dict) -> dict:
+                        plan_id = arguments.get("plan_id", "")
+                        fulfill_attempts.add(plan_id)
+                        return fulfill_planned_call(
+                            self.workspace or "",
+                            offered_plans=pending_plans,
+                            caller=granted_from or "",
+                            call_sid=call_sid,
+                            transcript=transcript,
+                            plan_id=plan_id,
+                            caller_confirmation=arguments.get(
+                                "caller_confirmation", ""
+                            ),
+                            summary=arguments.get("summary", ""),
                         )
 
                     on_audio = _make_on_audio(stream_sid)
@@ -3226,6 +3255,7 @@ class VoiceServer:
                                 planned_call_guidance(
                                     pending_plans,
                                     defer_live_feedback=not bool(callback_brief),
+                                    post_call_configured=self._post_call_configured(),
                                 )
                                 + "\n\n"
                                 + instructions
@@ -3281,22 +3311,7 @@ class VoiceServer:
                         on_hangup=_twilio_hangup,
                         on_handoff=self._make_handoff_callback([caller_id], transcript),
                         transcript_provider=lambda: transcript,
-                        on_fulfill_planned_call=(
-                            lambda arguments: fulfill_planned_call(
-                                self.workspace or "",
-                                offered_plans=pending_plans,
-                                caller=granted_from or "",
-                                call_sid=call_sid,
-                                transcript=transcript,
-                                plan_id=arguments.get("plan_id", ""),
-                                caller_confirmation=arguments.get(
-                                    "caller_confirmation", ""
-                                ),
-                                summary=arguments.get("summary", ""),
-                            )
-                        )
-                        if pending_plans
-                        else None,
+                        on_fulfill_planned_call=_fulfill if pending_plans else None,
                         pending_hangup_question=(
                             _owed_skip_question if pending_plans else None
                         ),

@@ -58,16 +58,14 @@ def test_get_valid_files_refuses_symlinks_that_leave_the_tree(tmp_path, git):
     (repo / "docs").mkdir(parents=True)
     note = repo / "docs" / "note.md"
     note.write_text("hello\n")
-    linked_only = repo / "docs" / "target.txt"
-    linked_only.write_text("reached through a link\n")
     (repo / "escape.md").symlink_to(secret)
     (repo / "sibling.md").symlink_to(sibling / "plan.md")
-    (repo / "alias.md").symlink_to(linked_only)
+    (repo / "alias.md").symlink_to(note)
     if git:
         subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
 
     indexer = Indexer.__new__(Indexer)
-    expected = {note.resolve(), linked_only.resolve()}
+    expected = {note.resolve()}
     assert indexer._get_valid_files(repo, "**/*.md") == expected
 
     # A root that is itself a link is what the caller asked for.
@@ -89,3 +87,41 @@ def test_get_valid_files_falls_back_to_glob_without_a_git_executable(tmp_path, m
 
     indexer = Indexer.__new__(Indexer)
     assert indexer._get_valid_files(tmp_path, "**/*.md") == {(tmp_path / "note.md").resolve()}
+
+
+@pytest.mark.parametrize("git", [True, False])
+def test_get_valid_files_follows_links_only_to_selected_files(tmp_path, git):
+    """Chunks are stored under the target, so an alias must not select a file alone."""
+    if git and shutil.which("git") is None:
+        pytest.skip("git not installed")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    payload = repo / "payload.txt"
+    payload.write_text("does not match the pattern\n")
+    ignored = repo / "secret.md"
+    ignored.write_text("ignored\n")
+    (repo / ".gitignore").write_text("secret.md\n")
+    (repo / "a.md").symlink_to(payload)
+    (repo / "b.md").symlink_to(payload)
+    (repo / "c.md").symlink_to(ignored)
+    if git:
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+    indexer = Indexer.__new__(Indexer)
+
+    assert indexer._get_valid_files(repo, "**/*.md") == set()
+
+
+@pytest.mark.parametrize("target_dir, gitignore", [("private", "private/\n"), ("real", "")])
+def test_get_valid_files_checks_targets_behind_linked_directories(tmp_path, target_dir, gitignore):
+    """An explicit pattern segment walks a directory link; its files are not links."""
+    repo = tmp_path / "repo"
+    (repo / "docs").mkdir(parents=True)
+    (repo / target_dir).mkdir()
+    (repo / target_dir / "x.md").write_text("reached through a linked directory\n")
+    (repo / ".gitignore").write_text(gitignore)
+    (repo / "docs" / "linkdir").symlink_to(repo / target_dir, target_is_directory=True)
+
+    indexer = Indexer.__new__(Indexer)
+
+    assert indexer._get_valid_files(repo, "docs/linkdir/*.md") == set()

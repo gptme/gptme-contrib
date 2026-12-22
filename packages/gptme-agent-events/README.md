@@ -186,7 +186,8 @@ host:
   commands, paths or output;
 - the latest commit, push or PR **only if its repository is public on
   GitHub** (checked via the GitHub API; unknown counts as private). Negative
-  lookups are cached, but positive visibility is rechecked for new milestones
+  lookups are cached (failed ones, such as a rate limit or a network error, for
+  a minute only), but positive visibility is rechecked for new milestones
   and before writing retained milestone details. A revoked or failed lookup
   clears the retained details within one heartbeat interval, even when the
   agent is idle and its row has stopped changing. The retained milestone is

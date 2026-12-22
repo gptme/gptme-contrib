@@ -1,17 +1,50 @@
 """Tests for the file watcher functionality."""
 
 import logging
+import os
+import subprocess
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from watchdog.events import FileCreatedEvent, FileModifiedEvent, FileMovedEvent
+from watchdog.events import FileCreatedEvent, FileDeletedEvent, FileModifiedEvent, FileMovedEvent
 
 from gptme_rag.indexing.watcher import FileWatcher
 from gptme_rag.indexing.watcher import IndexEventHandler
 
 logger = logging.getLogger(__name__)
+
+
+@pytest.fixture(autouse=True)
+def isolated_git_config(monkeypatch):
+    """Use only fixture-local ignore rules, not user/system or XDG exclusions."""
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.excludesFile")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", os.devnull)
+
+
+def _skip_watcher_sleeps(monkeypatch, calls: list[float] | None = None) -> None:
+    """Skip (and optionally record) watcher sleeps made by the test's own thread.
+
+    ``watcher.time`` is the global ``time`` module, so patching its ``sleep``
+    reaches every thread. Other threads, such as timers left by earlier tests,
+    keep the real sleep; otherwise they busy-loop and land in ``calls``.
+    """
+    real_sleep = time.sleep
+    caller = threading.current_thread()
+
+    def sleep(seconds: float) -> None:
+        if threading.current_thread() is not caller:
+            real_sleep(seconds)
+        elif calls is not None:
+            calls.append(seconds)
+
+    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", sleep)
 
 
 class _RecordingCache:
@@ -337,6 +370,90 @@ def test_file_watcher_start_prunes_files_deleted_while_stopped(tmp_path, indexer
     assert str(gone.resolve()) not in sources
 
 
+def test_file_watcher_start_prunes_files_ignored_while_stopped(tmp_path, indexer):
+    """A file gitignored while no watcher ran is dropped when it starts again."""
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    subprocess.run(["git", "init", "-q", str(watched)], check=True)
+    secret = watched / "secret.md"
+    kept = watched / "kept.md"
+    secret.write_text("sensitive content")
+    kept.write_text("ordinary content")
+    indexer.index_directory(watched, "**/*.*")
+    (watched / ".gitignore").write_text("secret.md\n")
+
+    with FileWatcher(indexer, [str(watched)], update_delay=0):
+        sources = _indexed_sources(indexer)
+
+    assert str(kept.resolve()) in sources
+    assert str(secret.resolve()) not in sources
+
+
+@pytest.mark.parametrize("exclusion", ["gitignore", "pattern"])
+def test_file_watcher_start_checks_eligibility_once_per_source(
+    tmp_path, indexer, monkeypatch, exclusion
+):
+    """Restart checks each multi-chunk file once, including newly excluded files."""
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    subprocess.run(["git", "init", "-q", str(watched)], check=True)
+    kept = watched / "kept.md"
+    excluded = watched / "excluded.txt"
+    for path in (kept, excluded):
+        path.write_text(" ".join(f"{path.stem} chunk content {i}" for i in range(100)))
+    indexer.index_directory(watched, "**/*.*")
+    for path in (kept, excluded):
+        assert len(indexer.collection.get(where={"source": str(path.resolve())})["ids"]) > 1
+
+    options = {}
+    if exclusion == "gitignore":
+        (watched / ".gitignore").write_text("excluded.txt\n")
+    else:
+        options["pattern"] = "*.md"
+    watcher = FileWatcher(indexer, [str(watched)], update_delay=0, **options)
+    checks = []
+    should_process = watcher.event_handler._should_process
+
+    def record_check(path):
+        checks.append(path)
+        return should_process(path)
+
+    monkeypatch.setattr(watcher.event_handler, "_should_process", record_check)
+    with watcher:
+        sources = _indexed_sources(indexer)
+
+    assert str(kept.resolve()) in sources
+    assert str(excluded.resolve()) not in sources
+    assert sorted(checks) == sorted([str(kept.resolve()), str(excluded.resolve())])
+
+
+@pytest.mark.parametrize("exclusion", ["gitignore", "pattern"])
+def test_file_watcher_start_prunes_files_replaced_by_unselected_links(tmp_path, indexer, exclusion):
+    """An eligible alias must not keep old chunks after linking to an excluded target."""
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    subprocess.run(["git", "init", "-q", str(watched)], check=True)
+    alias = watched / "alias.md"
+    kept = watched / "kept.md"
+    alias.write_text("old alias content")
+    kept.write_text("keep this ordinary content")
+    indexer.index_directory(watched, "*.md")
+    indexed_alias = str(alias.resolve())
+    assert indexed_alias in _indexed_sources(indexer)
+
+    target = watched / ("payload.md" if exclusion == "gitignore" else "payload.txt")
+    target.write_text("unselected target content")
+    if exclusion == "gitignore":
+        (watched / ".gitignore").write_text("payload.md\n")
+    alias.unlink()
+    alias.symlink_to(target)
+
+    with FileWatcher(indexer, [str(watched)], pattern="*.md", update_delay=0):
+        sources = _indexed_sources(indexer)
+
+    assert sources == {str(kept.resolve())}
+
+
 def test_file_watcher_start_prunes_deleted_symlink_targets(tmp_path, indexer):
     """An index built before out-of-tree links were refused can hold their targets."""
     outside = tmp_path / "outside"
@@ -556,7 +673,7 @@ def test_watcher_move_retries_a_failed_reindex_without_dropping_chunks(tmp_path,
     the index call (``max_attempts``), so one failed embed neither loses the
     previous chunks nor skips the new content.
     """
-    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    _skip_watcher_sleeps(monkeypatch)
     src = tmp_path / "note.md.tmp"
     dest = tmp_path / "note.md"
     src.write_text("hello")
@@ -578,7 +695,7 @@ def test_watcher_move_drops_dest_chunks_when_content_unreadable(tmp_path, monkey
     that no longer exists there. It runs only after the read retries are
     exhausted; the pre-fix code deleted before even trying to read.
     """
-    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    _skip_watcher_sleeps(monkeypatch)
     src = tmp_path / "note.md.tmp"
     dest = tmp_path / "note.md"
     src.write_text("hello")
@@ -594,7 +711,7 @@ def test_watcher_move_drops_dest_chunks_when_content_unreadable(tmp_path, monkey
 def test_watcher_move_keeps_dest_chunks_on_transient_read_error(tmp_path, monkeypatch):
     """A transient read error (e.g. PermissionError) on a file that still exists
     on disk must keep the destination's old chunks instead of dropping them."""
-    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", lambda *_: None)
+    _skip_watcher_sleeps(monkeypatch)
     src = tmp_path / "note.md.tmp"
     dest = tmp_path / "note.md"
     src.write_text("hello")
@@ -623,7 +740,7 @@ def test_watcher_move_drops_dest_chunks_without_retry_on_unicode_decode_error(
     """Replacing a destination with non-UTF-8 bytes drops old chunks immediately
     without retrying the read loop."""
     sleep_calls: list[float] = []
-    monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", sleep_calls.append)
+    _skip_watcher_sleeps(monkeypatch, sleep_calls)
     src = tmp_path / "note.md.tmp"
     dest = tmp_path / "note.md"
     src.write_text("hello")
@@ -690,3 +807,704 @@ def test_file_watcher_start_prunes_files_replaced_by_escaping_links(tmp_path, in
 
     assert indexed not in sources
     assert secret not in sources
+
+
+def test_watcher_does_not_process_gitignored_file_in_git_repo(tmp_path):
+    """Gitignored files in a git repo must be skipped by IndexEventHandler."""
+    import subprocess
+    from gptme_rag.indexing.watcher import IndexEventHandler
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    (root / ".gitignore").write_text("secret.md\nbuild/\n")
+    secret = root / "secret.md"
+    secret.write_text("secret-token\n")
+    build_file = root / "build" / "out.md"
+    build_file.parent.mkdir()
+    build_file.write_text("generated\n")
+    ok = root / "ok.md"
+    ok.write_text("ok\n")
+
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.*")
+    assert handler._should_process(str(secret)) is False
+    assert handler._should_process(str(build_file)) is False
+    assert handler._should_process(str(ok)) is True
+    assert handler._should_skip_file(secret, set()) is True
+    assert handler._should_skip_file(ok, set()) is False
+
+
+def test_watcher_processes_tracked_file_even_if_matching_gitignore(tmp_path):
+    """Tracked files are included by git ls-files --cached, so watcher should process them."""
+    import subprocess
+    from gptme_rag.indexing.watcher import IndexEventHandler
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    tracked = root / "tracked.md"
+    tracked.write_text("tracked content\n")
+    subprocess.run(["git", "add", "tracked.md"], cwd=root, check=True)
+    (root / ".gitignore").write_text("tracked.md\n")
+
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.*")
+    assert handler._should_process(str(tracked)) is True
+
+
+def test_watcher_does_not_process_gitignored_file_in_non_git_dir(tmp_path, monkeypatch):
+    """Non-git directories fall back to .gitignore rules just like index_directory."""
+    from gptme_rag.indexing.watcher import IndexEventHandler
+
+    # Keep git from discovering an enclosing repo, so the fallback is exercised.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+
+    root = tmp_path / "plain"
+    root.mkdir()
+    (root / ".gitignore").write_text("secret.md\nignored_dir/\n")
+    secret = root / "secret.md"
+    secret.write_text("secret\n")
+    nested = root / "ignored_dir" / "note.md"
+    nested.parent.mkdir()
+    nested.write_text("nested\n")
+    ok = root / "ok.md"
+    ok.write_text("ok\n")
+
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.*")
+    assert handler._should_process(str(secret)) is False
+    assert handler._should_process(str(nested)) is False
+    assert handler._should_process(str(ok)) is True
+
+
+@pytest.mark.parametrize("roots", ["link", None], ids=["root-via-link", "no-roots"])
+def test_watcher_gitignore_honored_for_symlinked_root_outside_git(tmp_path, monkeypatch, roots):
+    """A non-git root reached through a symlink still applies its .gitignore (#3583).
+
+    Watchdog reports events under the scheduled (link) path, while the
+    fallback loads rules from the resolved root; the candidate must be
+    resolved the same way or every file reads as "not ignored".
+    """
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / ".gitignore").write_text("secret.md\nignored_dir/\n")
+    (real / "secret.md").write_text("secret\n")
+    (real / "ignored_dir").mkdir()
+    (real / "ignored_dir" / "note.md").write_text("nested\n")
+    (real / "ok.md").write_text("ok\n")
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+
+    handler = IndexEventHandler(
+        indexer=object(), pattern="**/*.*", roots=None if roots is None else [link]
+    )
+    assert handler._should_process(str(link / "secret.md")) is False
+    assert handler._should_process(str(link / "ignored_dir" / "note.md")) is False
+    assert handler._should_process(str(link / "ok.md")) is True
+
+
+def _git_repo_ignoring(tmp_path, ignored_name):
+    import subprocess
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (root / ".gitignore").write_text(f"{ignored_name}\n")
+    return root
+
+
+def test_watcher_move_removes_source_chunks_when_source_became_gitignored(tmp_path):
+    """Renaming a file that was indexed before it was gitignored still drops its chunks.
+
+    Reproduces the review finding on #3462: ``notes.md`` indexed, then added to
+    ``.gitignore``, then renamed to ``public.md``. The source cleanup must not
+    consult gitignore, or the old source's chunks outlive the rename. The
+    destination indexes successfully here: a failed one keeps the source (#3464).
+    """
+    root = _git_repo_ignoring(tmp_path, "notes.md")
+    src = root / "notes.md"
+    dest = root / "public.md"
+    src.write_text("hello")
+    dest.write_text("hello")
+    indexer = _FlakyReindexIndexer(tmp_path / "index", failures=0)
+    event = FileMovedEvent(str(src), str(dest))
+
+    IndexEventHandler(indexer, pattern="**/*.md")._process_move(event)
+
+    assert {"source": str(src.resolve())} in indexer.deleted
+
+
+def test_watcher_delete_queues_cleanup_when_file_became_gitignored(tmp_path):
+    """Deleting a file indexed before it was gitignored still queues chunk removal."""
+    root = _git_repo_ignoring(tmp_path, "notes.md")
+    gone = root / "notes.md"
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md")
+    queued = []
+    handler._queue_deletion = queued.append  # type: ignore[method-assign]
+
+    handler.on_deleted(FileDeletedEvent(str(gone)))
+
+    assert queued == [gone]
+
+
+def test_watcher_modify_queues_cleanup_when_file_became_gitignored(tmp_path):
+    """Editing a file indexed before it was gitignored drops its stale chunks.
+
+    Review finding on #3462: ``notes.md`` indexed, added to ``.gitignore``, then
+    edited. ``on_modified`` used to drop the event, leaving outdated content
+    searchable (``_prune_missing_sources`` ignores files that still exist).
+    """
+    root = _git_repo_ignoring(tmp_path, "notes.md")
+    note = root / "notes.md"
+    note.write_text("edited")
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md")
+    deletions, updates = [], []
+    handler._queue_deletion = deletions.append  # type: ignore[method-assign]
+    handler._queue_update = updates.append  # type: ignore[method-assign]
+
+    handler.on_modified(FileModifiedEvent(str(note)))
+
+    assert deletions == [note]
+    assert updates == []
+
+
+def test_watcher_modify_still_queues_update_for_unignored_file(tmp_path):
+    root = _git_repo_ignoring(tmp_path, "notes.md")
+    ok = root / "ok.md"
+    ok.write_text("edited")
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md")
+    deletions, updates = [], []
+    handler._queue_deletion = deletions.append  # type: ignore[method-assign]
+    handler._queue_update = updates.append  # type: ignore[method-assign]
+
+    handler.on_modified(FileModifiedEvent(str(ok)))
+
+    assert updates == [ok]
+    assert deletions == []
+
+
+def test_watcher_move_drops_dest_chunks_when_dest_became_gitignored(tmp_path):
+    """An atomic save (``notes.md.tmp`` -> ``notes.md``) over a now-ignored file
+    must remove the destination's old chunks instead of silently skipping it."""
+    root = _git_repo_ignoring(tmp_path, "notes.md")
+    src = root / "notes.md.tmp"
+    dest = root / "notes.md"
+    src.write_text("new")
+    dest.write_text("new")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+
+    IndexEventHandler(indexer, pattern="**/*.md")._process_move(FileMovedEvent(str(src), str(dest)))
+
+    assert {"source": str(dest.resolve())} in indexer.deleted
+
+
+def test_git_check_ignore_timeout_falls_back_to_gitignore_parsing(tmp_path, monkeypatch):
+    """A hung ``git check-ignore`` must not stall the watcher; .gitignore parsing takes over."""
+    import subprocess
+
+    from gptme_rag.indexing import watcher as watcher_mod
+
+    root = tmp_path / "plain"
+    root.mkdir()
+    (root / ".gitignore").write_text("secret.md\n")
+    secret = root / "secret.md"
+    secret.write_text("x")
+    seen = {}
+
+    def _hang(*args, **kwargs):
+        seen["timeout"] = kwargs.get("timeout")
+        raise subprocess.TimeoutExpired(cmd="git", timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(watcher_mod.subprocess, "run", _hang)
+
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md")
+    assert handler._is_gitignored(secret) is True
+    assert seen["timeout"] is not None
+
+
+def test_watcher_gitignore_uses_watched_root_repo_not_nested_repo(tmp_path):
+    """An ignored directory holding a nested clone stays ignored.
+
+    Review finding on #3462: ``git -C <file's parent> check-ignore`` finds the
+    nested repo first, so the outer ``external/`` rule was never consulted.
+    """
+    import subprocess
+
+    root = _git_repo_ignoring(tmp_path, "external/")
+    nested = root / "external" / "lib"
+    nested.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(nested)], check=True)
+    readme = nested / "README.md"
+    readme.write_text("vendored")
+    ok = root / "ok.md"
+    ok.write_text("ok")
+
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md", roots=[root])
+
+    assert handler._should_process(str(readme)) is False
+    assert handler._should_skip_file(readme, set()) is True
+    assert handler._should_process(str(ok)) is True
+
+
+def test_watcher_ignored_symlink_replace_keeps_target_chunks(tmp_path):
+    """Replacing a gitignored link must not delete its tracked target's chunks.
+
+    Review finding on #3462: ``ln -sf`` over ignored ``latest.md`` (-> ``docs/note.md``)
+    used to delete the chunks of ``docs/note.md``.
+    """
+    root = _git_repo_ignoring(tmp_path, "latest.md")
+    note = root / "docs" / "note.md"
+    note.parent.mkdir()
+    note.write_text("note")
+    tmp_link = root / "latest.md.tmp"
+    tmp_link.symlink_to(note)
+    link = root / "latest.md"
+    link.symlink_to(note)
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+
+    handler._process_move(FileMovedEvent(str(tmp_link), str(link)))
+
+    assert {"source": str(note.resolve())} not in indexer.deleted
+    # The link's own path may hold chunks from when it was a regular file.
+    assert {"source": str(link.parent.resolve() / "latest.md")} in indexer.deleted
+
+
+def test_watcher_modify_of_ignored_symlink_keeps_target_chunks(tmp_path):
+    root = _git_repo_ignoring(tmp_path, "latest.md")
+    note = root / "note.md"
+    note.write_text("note")
+    link = root / "latest.md"
+    link.symlink_to(note)
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md", roots=[root])
+    deletions, updates = [], []
+    handler._queue_deletion = deletions.append  # type: ignore[method-assign]
+    handler._queue_update = updates.append  # type: ignore[method-assign]
+
+    handler.on_modified(FileModifiedEvent(str(link)))
+
+    assert deletions == []
+    assert updates == []
+
+
+@pytest.mark.parametrize("event_type", [FileCreatedEvent, FileModifiedEvent])
+@pytest.mark.parametrize("tracked", [False, True])
+def test_queued_update_rechecks_gitignore_before_reading(
+    tmp_path, monkeypatch, event_type, tracked
+):
+    """A .gitignore edit during debounce takes effect without another note event."""
+    import subprocess
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    note = root / "notes.md"
+    note.write_text("newly private content")
+    if tracked:
+        subprocess.run(["git", "add", "notes.md"], cwd=root, check=True)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted = []
+    indexer.delete_documents = deleted.append
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    if event_type is FileCreatedEvent:
+        handler.on_created(event_type(str(note)))
+    else:
+        handler.on_modified(event_type(str(note)))
+    pending = handler._timers[note]
+    (root / ".gitignore").write_text("notes.md\n")
+    handler.on_modified(FileModifiedEvent(str(root / ".gitignore")))
+    reads = []
+    read_text = Path.read_text
+
+    def record_read(path, *args, **kwargs):
+        if path == note:
+            reads.append(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", record_read)
+    pending.function()
+
+    assert note not in handler._timers
+    assert indexer.indexed == ([note] if tracked else [])
+    assert reads == ([note] if tracked else [])
+    assert deleted == ([] if tracked else [{"source": str(note)}])
+
+
+@pytest.mark.parametrize("outside_root", [False, True])
+def test_queued_update_ignored_link_preserves_target(tmp_path, monkeypatch, outside_root):
+    """Callback cleanup removes only the former source if it became an ignored link."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    note = root / "notes.md"
+    note.write_text("old regular content")
+    target = (tmp_path if outside_root else root) / "target.md"
+    target.write_text("keep target")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted = []
+    indexer.delete_documents = deleted.append
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    handler.on_modified(FileModifiedEvent(str(note)))
+    pending = handler._timers[note]
+    (root / ".gitignore").write_text("notes.md\n")
+    note.unlink()
+    note.symlink_to(target)
+    pending.function()
+
+    assert indexer.indexed == []
+    assert deleted == [{"source": str(note)}]
+
+
+@pytest.mark.parametrize("event_type", [FileCreatedEvent, FileModifiedEvent])
+def test_alias_to_unselected_target_is_not_queued(tmp_path, monkeypatch, event_type):
+    """Chunks are stored under the target, so an alias must not select it alone."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    target = root / "payload.txt"
+    target.write_text("private payload")
+    alias = root / "alias.md"
+    alias.symlink_to(target)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted = []
+    indexer.delete_documents = deleted.append
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    if event_type is FileCreatedEvent:
+        handler.on_created(event_type(str(alias)))
+    else:
+        handler.on_modified(event_type(str(alias)))
+
+    assert handler._timers == {}
+    assert indexer.indexed == []
+    assert {"source": str(target)} not in deleted
+
+
+def test_ignored_atomic_save_supersedes_destination_update(tmp_path, monkeypatch):
+    """An already-fired debounce callback cannot reindex an ignored replacement."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    note = root / "notes.md"
+    note.write_text("old")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    handler.on_modified(FileModifiedEvent(str(note)))
+    pending = handler._timers[note]
+    (root / ".gitignore").write_text("notes.md\n")
+    replacement = root / "notes.md.tmp"
+    replacement.write_text("ignored replacement")
+    replacement.replace(note)
+
+    handler.on_moved(FileMovedEvent(str(replacement), str(note)))
+    # Model a callback that already started and was waiting for the move lock.
+    pending.function()
+
+    assert note not in handler._timers
+    assert indexer.indexed == []
+
+
+@pytest.mark.parametrize("outside_root", [False, True])
+def test_ignored_symlink_modification_drops_former_regular_source(tmp_path, outside_root):
+    """Clean the link's former source, never its unchanged target's chunks."""
+    root = _git_repo_ignoring(tmp_path, "")
+    link = root / "latest.md"
+    link.write_text("formerly indexed regular file")
+    former_source = str(link.resolve())
+    target = (tmp_path if outside_root else root) / "note.md"
+    target.write_text("keep target")
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    (root / ".gitignore").write_text("latest.md\n")
+    link.unlink()
+    link.symlink_to(target)
+
+    handler.on_modified(FileModifiedEvent(str(link)))
+
+    assert indexer.deleted == [{"source": former_source}]
+    assert {"source": str(target.resolve())} not in indexer.deleted
+
+
+@pytest.mark.parametrize("event_kind", ["modify", "move"])
+@pytest.mark.parametrize("explicit_roots", [False, True])
+def test_ignored_symlink_replacement_supersedes_former_source_timer(
+    tmp_path, monkeypatch, event_kind, explicit_roots
+):
+    """A regular-file timer must not follow its replacement into an ignored target."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    link = root / "latest.md"
+    link.write_text("old regular content")
+    target = root / "secret.md"
+    target.write_text("ignored target content")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    handler = IndexEventHandler(
+        indexer, pattern="**/*.md", roots=[root] if explicit_roots else None
+    )
+    handler.on_modified(FileModifiedEvent(str(link)))
+    pending = handler._timers[link]
+    (root / ".gitignore").write_text("latest.md\nsecret.md\n")
+    replacement = root / "latest.md.tmp"
+    replacement.symlink_to(target)
+    replacement.replace(link)
+
+    if event_kind == "modify":
+        handler.on_modified(FileModifiedEvent(str(link)))
+    else:
+        handler.on_moved(FileMovedEvent(str(replacement), str(link)))
+    pending.function()
+
+    assert link not in handler._timers
+    assert indexer.indexed == []
+
+
+@pytest.mark.parametrize("event_kind", ["modify", "move"])
+def test_ignored_symlink_cleanup_without_explicit_roots(tmp_path, event_kind):
+    root = _git_repo_ignoring(tmp_path, "latest.md\n")
+    target = root / "note.md"
+    target.write_text("target unchanged")
+    link = root / "latest.md"
+    link.symlink_to(target)
+    indexer = _FailingReindexIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md")
+
+    if event_kind == "modify":
+        handler.on_modified(FileModifiedEvent(str(link)))
+    else:
+        handler.on_moved(FileMovedEvent(str(root / "latest.md.tmp"), str(link)))
+
+    assert indexer.deleted == [{"source": str(link.absolute())}]
+
+
+def test_watcher_move_does_not_index_ignored_target_through_renamed_link(tmp_path):
+    """Review finding on #3462: renaming an unignored link onto an eligible name
+    must not index its gitignored target."""
+    root = _git_repo_ignoring(tmp_path, "secret.txt")
+    secret = root / "secret.txt"
+    secret.write_text("private")
+    alias = root / "alias.md"
+    alias.symlink_to(secret)
+    public = root / "public.md"
+    alias.rename(public)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+
+    handler._process_move(FileMovedEvent(str(alias), str(public)))
+
+    assert indexer.indexed == []
+
+
+def test_queued_alias_ignore_keeps_independently_selected_target_update(tmp_path, monkeypatch):
+    """Review finding on #3462: an ignored alias event must not discard the
+    pending update of a target the pattern selects on its own."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    note = root / "note.md"
+    note.write_text("fresh")
+    alias = root / "alias.md"
+    alias.symlink_to(note)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    handler.on_modified(FileModifiedEvent(str(note)))
+    handler.on_modified(FileModifiedEvent(str(alias)))  # replaces the shared timer
+    pending = handler._timers[note]
+    (root / ".gitignore").write_text("alias.md\n")
+    pending.function()
+
+    assert indexer.indexed == [note]
+
+
+def test_queued_deletion_updates_file_that_is_no_longer_ignored(tmp_path, monkeypatch):
+    """Review finding on #3462: an ignored modification queues a deletion; if the
+    ignore rule is removed before it fires, the file is re-indexed, not dropped."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "notes.md")
+    note = root / "notes.md"
+    note.write_text("edited")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted = []
+    indexer.delete_documents = deleted.append
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    handler.on_modified(FileModifiedEvent(str(note)))
+    pending = handler._timers[note]
+    (root / ".gitignore").write_text("")
+    pending.function()
+
+    assert indexer.indexed == [note]
+    assert deleted == []
+
+
+def test_queued_update_does_not_follow_replacement_link_to_ignored_target(tmp_path, monkeypatch):
+    """Review finding on #3462: a regular file replaced by a link to an ignored
+    target during debounce must not ingest that target."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "secret.txt")
+    note = root / "notes.md"
+    note.write_text("regular")
+    secret = root / "secret.txt"
+    secret.write_text("private")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    handler.on_modified(FileModifiedEvent(str(note)))
+    pending = handler._timers[note]
+    note.unlink()
+    note.symlink_to(secret)
+    pending.function()
+
+    assert indexer.indexed == []
+
+
+@pytest.mark.parametrize("event_kind", ["move", "queued"])
+def test_file_replaced_by_link_to_unselected_target_drops_former_source(
+    tmp_path, monkeypatch, event_kind
+):
+    """The old regular file's chunks go; the unselected target is not read."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    note = root / "notes.md"
+    note.write_text("old regular content")
+    payload = root / "payload.txt"
+    payload.write_text("unselected")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted = []
+    indexer.delete_documents = deleted.append
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    handler.on_modified(FileModifiedEvent(str(note)))
+    pending = handler._timers[note]
+    replacement = root / "notes.md.tmp"
+    replacement.symlink_to(payload)
+    replacement.replace(note)
+
+    if event_kind == "move":
+        handler.on_moved(FileMovedEvent(str(replacement), str(note)))
+    pending.function()
+
+    assert indexer.indexed == []
+    assert {"source": str(note)} in deleted
+    assert {"source": str(payload)} not in deleted
+
+
+@pytest.mark.parametrize("nested_first", [False, True])
+def test_overlapping_roots_index_a_file_any_root_selects(tmp_path, nested_first):
+    """A nested repo watched on its own is not hidden by the outer repo's rules."""
+    import subprocess
+
+    root = _git_repo_ignoring(tmp_path, "external/")
+    nested = root / "external" / "lib"
+    nested.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(nested)], check=True)
+    readme = nested / "README.md"
+    readme.write_text("vendored")
+    roots = [nested, root] if nested_first else [root, nested]
+
+    handler = IndexEventHandler(indexer=object(), pattern="**/*.md", roots=roots)
+
+    assert handler._should_process(str(readme)) is True
+
+
+def test_file_behind_linked_directory_is_judged_by_its_real_name(tmp_path, monkeypatch):
+    """The watcher matches the initial scan for paths through a directory link."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "")
+    (root / "real").mkdir()
+    (root / "real" / "x.md").write_text("reached through a linked directory")
+    (root / "linkdir").symlink_to(root / "real", target_is_directory=True)
+    handler = IndexEventHandler(
+        _RecordingIndexer(tmp_path / "index"), pattern="linkdir/*.md", roots=[root]
+    )
+
+    handler.on_created(FileCreatedEvent(str(root / "linkdir" / "x.md")))
+
+    assert handler._timers == {}
+
+
+@pytest.mark.parametrize("pattern", ["linkdir/*.md", "**/*.md"])
+def test_linked_directory_event_does_not_drop_the_targets_chunks(tmp_path, monkeypatch, pattern):
+    """An event under a linked directory must not delete the target file's own chunks."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "private/\n" if pattern == "**/*.md" else "")
+    (root / "private").mkdir()
+    (root / "private" / "x.md").write_text("indexed by another run")
+    (root / "linkdir").symlink_to(root / "private", target_is_directory=True)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted: list[dict] = []
+    indexer.delete_documents = deleted.append  # type: ignore[method-assign]
+    handler = IndexEventHandler(indexer, pattern=pattern, roots=[root])
+
+    handler.on_created(FileCreatedEvent(str(root / "linkdir" / "x.md")))
+    handler.on_modified(FileModifiedEvent(str(root / "linkdir" / "x.md")))
+    for timer in list(handler._timers.values()):  # fire what the events queued
+        timer.function(*timer.args, **timer.kwargs)
+
+    assert deleted == []
+
+
+def test_replaced_source_is_dropped_without_roots(tmp_path):
+    """With roots=None a symlink above the tree (like /tmp, /var) must not disable the drop."""
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    (tmp_path / "alias").symlink_to(outer, target_is_directory=True)
+    (outer / "ignored.md").write_text("now a link")
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted: list[dict] = []
+    indexer.delete_documents = deleted.append  # type: ignore[method-assign]
+    handler = IndexEventHandler(indexer, pattern="*.md")
+
+    handler._drop_replaced_source(tmp_path / "alias" / "ignored.md")
+
+    assert deleted == [{"source": str(outer / "ignored.md")}]
+
+
+def test_directory_link_back_to_the_root_does_not_drop_the_targets_chunks(tmp_path, monkeypatch):
+    """root/linkdir -> root: an event on root/linkdir/x.md must keep root/x.md's chunks."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "x.md").write_text("indexed independently")
+    (root / "linkdir").symlink_to(root, target_is_directory=True)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted: list[dict] = []
+    indexer.delete_documents = deleted.append  # type: ignore[method-assign]
+    handler = IndexEventHandler(indexer, pattern="linkdir/*.md", roots=[root])
+
+    handler._drop_replaced_source(root / "linkdir" / "x.md")
+
+    assert deleted == []
+
+
+def test_move_onto_linked_directory_does_not_drop_the_targets_chunks(tmp_path, monkeypatch):
+    """An atomic save to linkdir/x.md (private/ ignored) must keep private/x.md's chunks."""
+    from threading import Timer
+
+    monkeypatch.setattr(Timer, "start", lambda self: None)
+    root = _git_repo_ignoring(tmp_path, "private/\n")
+    (root / "private").mkdir()
+    (root / "private" / "x.md").write_text("indexed by another run")
+    (root / "linkdir").symlink_to(root / "private", target_is_directory=True)
+    indexer = _RecordingIndexer(tmp_path / "index")
+    deleted: list[dict] = []
+    indexer.delete_documents = deleted.append  # type: ignore[method-assign]
+    handler = IndexEventHandler(indexer, pattern="**/*.md", roots=[root])
+    tmp_file = root / "linkdir" / ".x.md.tmp"
+
+    handler._process_move(FileMovedEvent(str(tmp_file), str(root / "linkdir" / "x.md")))
+
+    assert {"source": str(root / "private" / "x.md")} not in deleted

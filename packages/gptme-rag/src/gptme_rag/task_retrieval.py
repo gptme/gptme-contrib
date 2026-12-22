@@ -150,6 +150,9 @@ def load_task_documents(
         except OSError:
             logger.debug("task_retrieval: skipping unreadable file %s", path)
             continue
+        # A UTF-8 BOM from a Windows editor would defeat the ``^---`` anchor and
+        # the leading-heading title rule, making a closed task read as unknown.
+        text = text.removeprefix("\ufeff")
 
         fm = _parse_frontmatter(text)
         state_raw = fm.get("state", "").strip().strip('"').strip("'")

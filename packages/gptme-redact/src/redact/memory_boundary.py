@@ -84,7 +84,7 @@ _CREDENTIAL_SHAPE = re.compile(
     r"|gh[pousr]_[A-Za-z0-9]{20,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
     r"|AKIA[0-9A-Z]{16}"
-    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|xox[abeprs]-[A-Za-z0-9-]{10,}"
     r")"
 )
 # Report fields may embed assignments in prose or paths rather than at a line
@@ -337,7 +337,10 @@ def _classify(
             0.99,
             "content matches credential-like pattern (variable name + value shape)",
         )
-    if _CREDENTIAL_FILENAME.search(stem):
+    # Invisible characters split a filename keyword (``pass\u200bword.md``),
+    # so check the stem with them removed too, as for content and metadata.
+    visible_stem = "".join(c for c in stem if c not in _DEFAULT_IGNORABLE_CHARS)
+    if _CREDENTIAL_FILENAME.search(stem) or _CREDENTIAL_FILENAME.search(visible_stem):
         return (
             "ambiguous_leakage",
             0.85,
@@ -459,10 +462,18 @@ def classify_file(
     text, inspectable = _read_text(file_path)
     frontmatter = _frontmatter_scalars(text)
     classification, confidence, rationale = _classify(text, rel, frontmatter)
-    if not inspectable and _MIGRATION[classification][1]:
+    cache_dir = bool({p.lower() for p in rel.parts[:-1]} & _CACHE_DIRNAME)
+    if not inspectable and (
+        _MIGRATION[classification][1]
+        or confidence < CONFIDENCE_FLOOR
+        or (classification == "cache" and not cache_dir)
+    ):
         # The credential check could not read this content, so no signal below it
-        # may migrate the file. The classes this skips never migrate anyway:
-        # ``cache`` is dropped and ``ambiguous_leakage`` is already refused.
+        # may migrate or drop the file. That covers a content-derived ``cache``
+        # verdict (a lossy ttl marker must not hide the file from the operator)
+        # and the low-confidence fallback, which should say it was not
+        # inspected. A directory-derived cache is still dropped, and a confident
+        # leakage verdict keeps its own rationale.
         classification, confidence, rationale = (
             "ambiguous_leakage",
             0.0,

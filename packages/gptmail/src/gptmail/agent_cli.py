@@ -69,6 +69,7 @@ from gptmail.transport.agent import (
     Deliver,
     local_delivery_time,
     meta_of,
+    sanitize_single_line,
     split_frontmatter,
     stamp_frontmatter_flags,
     write_inbox_metadata,
@@ -215,7 +216,7 @@ def _selected_mailboxes(mailbox: str, all_mailboxes: bool) -> list[str]:
 
 
 def _format_mailbox_prefix(mailbox: str, *, show: bool) -> str:
-    return f"[{mailbox}] " if show else ""
+    return f"[{sanitize_single_line(mailbox)}] " if show else ""
 
 
 def _within(base: Path, *parts: str) -> Path | None:
@@ -1284,6 +1285,8 @@ def send(
     deliver = _ssh_deliver(agents, mailbox=session_mailbox_name(session) if session else mailbox)
     transport = _transport(deliver=deliver, mailbox=mailbox)
     recipient = to
+    # As the transport stores it, so the dedup below compares like with like.
+    subject = sanitize_single_line(subject)
     lock_key = f"{recipient}/{session}" if session else recipient  # plain key unchanged
     with _send_lock(transport, f"send:{lock_key}|{subject}"):
         duplicate = (
@@ -1372,6 +1375,7 @@ def broadcast(subject: str, content: str | None, mailbox: str, no_reply: bool) -
         click.echo("No other agents in registry.", err=True)
         return
     failures = []
+    subject = sanitize_single_line(subject)
     for name in recipients:
         message_id = transport.send(name, subject, body, reply_expected=not no_reply)
         _track_sent(transport, message_id, reply_to=None)
@@ -1519,9 +1523,9 @@ def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool) -> 
             is_read = bool(meta.get("read"))
             if unread_only and is_read:
                 continue
-            ts = meta.get("timestamp", "unknown")
-            sender = str(meta.get("from", "unknown"))
-            subject = str(meta.get("subject", "(no subject)"))
+            ts = sanitize_single_line(meta.get("timestamp", "unknown"))
+            sender = sanitize_single_line(meta.get("from", "unknown"))
+            subject = sanitize_single_line(meta.get("subject", "(no subject)"))
             marker = " " if is_read else "*"
             prefix = _format_mailbox_prefix(mailbox_name, show=show_prefix)
             click.echo(f"  {marker} {prefix}[{ts}] {sender}: {subject}  ({message_id})")
@@ -1631,7 +1635,7 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
             click.echo(f"Error: cannot determine sender of {message_id}", err=True)
             sys.exit(1)
         recipient = _resolve_alias(agents, recipient)
-        subject = str(original.get("subject", ""))
+        subject = sanitize_single_line(original.get("subject", ""))
         if not subject.lower().startswith("re:"):
             subject = f"Re: {subject}"
         # The inbox filename is local; receive-only peers retain the sender's
@@ -1725,11 +1729,11 @@ def pending(
         )
         for row in rows:
             prefix = _format_mailbox_prefix(str(row.get("mailbox", "default")), show=show_prefix)
-            timestamp = str(row.get("timestamp", "unknown"))
-            subject = str(row.get("subject", ""))
-            agent_name = str(row.get("agent", "unknown"))
-            file_name = str(row.get("file", ""))
-            workspace = str(row.get("workspace", ""))
+            timestamp = sanitize_single_line(row.get("timestamp", "unknown"))
+            subject = sanitize_single_line(row.get("subject", ""))
+            agent_name = sanitize_single_line(row.get("agent", "unknown"))
+            file_name = sanitize_single_line(row.get("file", ""))
+            workspace = sanitize_single_line(row.get("workspace", ""))
             click.echo(
                 f"  {agent_name} {prefix}[{timestamp}] {subject}  ({file_name} @ {workspace})"
             )
@@ -1753,7 +1757,9 @@ def pending(
         click.echo(f"{len(msgs)} message(s) awaiting reply:")
         for m in msgs:
             prefix = _format_mailbox_prefix(str(m.get("mailbox", "default")), show=show_prefix)
-            click.echo(f"  {prefix}{m['file']}  from {m.get('from')}: {m.get('subject', '')}")
+            sender = sanitize_single_line(m.get("from"))
+            subject = sanitize_single_line(m.get("subject", ""))
+            click.echo(f"  {prefix}{m['file']}  from {sender}: {subject}")
     else:
         click.echo("No messages awaiting reply.")
     if stale:
@@ -1859,7 +1865,7 @@ def _fetch_from_agent(
         if dest is None:
             if filename:
                 click.echo(
-                    f"Warning: refusing unsafe filename from {agent_name}: {filename}",
+                    f"Warning: refusing unsafe filename from {agent_name}: {sanitize_single_line(filename)}",
                     err=True,
                 )
             continue
@@ -2046,14 +2052,14 @@ def pull(
                 if dest is None:
                     if filename:
                         click.echo(
-                            f"Warning: refusing unsafe filename from {agent_name}: {filename}",
+                            f"Warning: refusing unsafe filename from {agent_name}: {sanitize_single_line(filename)}",
                             err=True,
                         )
                     continue
                 if not dest.exists():
                     new_files.append(dest)
                     if not json_output:
-                        subject = str(row.get("subject", "(no subject)"))
+                        subject = sanitize_single_line(row.get("subject", "(no subject)"))
                         click.echo(
                             f"[dry-run] candidate from {agent_name}: {subject}  ({filename})"
                         )
@@ -2089,15 +2095,16 @@ def pull(
             click.echo(f"{n} new message(s) fetched into inbox:")
             for f in new_files:
                 meta = meta_of(f) or {}
-                sender = str(meta.get("from", "unknown"))
-                subject = str(meta.get("subject", "(no subject)"))
-                ts = str(meta.get("timestamp", ""))
+                sender = sanitize_single_line(meta.get("from", "unknown"))
+                subject = sanitize_single_line(meta.get("subject", "(no subject)"))
+                ts = sanitize_single_line(meta.get("timestamp", ""))
                 ts_part = f" [{ts}]" if ts else ""
                 click.echo(f"  {sender}{ts_part}: {subject}  ({f.name})")
 
     if notify_cmd and n > 0 and not dry_run:
         subjects = "; ".join(
-            str((meta_of(f) or {}).get("subject", "(no subject)")) for f in new_files
+            sanitize_single_line((meta_of(f) or {}).get("subject", "(no subject)"))
+            for f in new_files
         )
         env = os.environ.copy()
         env["NEW_COUNT"] = str(n)
@@ -2372,7 +2379,8 @@ def watch(
                 or not _addressed_to(meta, recipient)
             ):
                 continue
-            click.echo(f"NEW message from {sender}: {meta.get('subject', '')} ({path.name})")
+            subject = sanitize_single_line(meta.get("subject", ""))
+            click.echo(f"NEW message from {sender}: {subject} ({path.name})")
             if once:
                 return True
         return False
@@ -2412,6 +2420,8 @@ def watch(
                 if not row.get("file"):
                     continue
                 key = _thread_key(row["file"])
+                if sanitize_single_line(key) != key:
+                    continue  # Printed below as a reply ID; a real one is a plain filename.
                 parents.setdefault(key, _parent_keys(row))
                 candidates.append((key, row, agent_name, False))
         for key, meta, sender, is_local in candidates:
@@ -2454,7 +2464,8 @@ def watch(
             reported.add(report_key)
             now_str = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
             filename = f"{key}.md"
-            subject = str(meta.get("subject", "(no subject)"))
+            sender = sanitize_single_line(sender)
+            subject = sanitize_single_line(meta.get("subject", "(no subject)"))
             click.echo(f"{now_str} reply from {sender}: {subject} ({filename})", err=True)
             click.echo(filename)
             if once:
@@ -2519,8 +2530,8 @@ def watch(
                 new_count = len(current)
                 for row in new_rows:
                     _budget(60)
-                    subject = str(row.get("subject", "(no subject)"))
-                    filename = str(row.get("file", ""))
+                    subject = sanitize_single_line(row.get("subject", "(no subject)"))
+                    filename = sanitize_single_line(row.get("file", ""))
                     click.echo(
                         f"{now_str} NEW reply from {agent_name} "
                         f"({old_count} -> {new_count}): {subject} ({filename})"

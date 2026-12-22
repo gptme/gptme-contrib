@@ -305,6 +305,85 @@ def test_gptme_trajectory_id_wins_over_resume_prompt(
     assert row.source == "open-trajectory"
 
 
+def _conversation(root: Path, name: str, mtime: float) -> Path:
+    conv = root / name / "conversation.jsonl"
+    conv.parent.mkdir(parents=True)
+    conv.write_text("{}\n")
+    os.utime(conv, (mtime, mtime))
+    return conv
+
+
+def test_gptme_finds_its_conversation_through_the_held_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A run with its own GPTME_LOGS_HOME holds <logs>/<name>/.lock but has no
+    # conversation.jsonl open between appends, so the default-root fd scan misses it.
+    other = _conversation(tmp_path / "other-logs", "2026-12-20-other", NOW - 5)
+    conv = _conversation(tmp_path / "run-logs", "run-default-x", NOW - 30)
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: None)
+    monkeypatch.setattr(act, "_locked_gptme_conversations", lambda pid: [other, conv])
+    procs = [_p(30, 1, "python3", "/b/gptme", "--non-interactive", "--name", "run-default-x")]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert (row.session_id, row.source) == ("run-default-x", "conversation-lock")
+    assert row.last_write == act._iso(NOW - 30)
+
+
+@pytest.mark.parametrize(
+    ("name_flags", "locked_names", "session_id"),
+    [
+        # `--name` whose own log dir is not locked: never borrow another one's mtime.
+        (("--name", "run-default-x"), ["2026-12-20-other"], "run-default-x"),
+        # No `--name` and several locks: fd order must not pick the conversation.
+        ((), ["2026-12-20-one", "2026-12-20-two"], None),
+    ],
+)
+def test_gptme_does_not_claim_an_unrelated_locked_conversation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name_flags: tuple[str, ...],
+    locked_names: list[str],
+    session_id: str | None,
+) -> None:
+    locked = [_conversation(tmp_path, name, NOW - 5) for name in locked_names]
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: None)
+    monkeypatch.setattr(act, "_locked_gptme_conversations", lambda pid: locked)
+    procs = [_p(30, 1, "python3", "/b/gptme", "--non-interactive", *name_flags)]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert (row.session_id, row.last_write) == (session_id, None)
+    assert row.source != "conversation-lock"
+
+
+def test_gptme_server_lists_recently_written_chats_as_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fresh = _conversation(tmp_path, "chat-fresh", NOW - 10)
+    idle = _conversation(tmp_path, "chat-idle", NOW - 3600)  # loaded, lock held, not active
+    monkeypatch.setattr(act, "_locked_gptme_conversations", lambda pid: [fresh, idle])
+    procs = [
+        _p(641, 1, "python3", "/b/gptme-server", "serve", "--model", "openai/gpt-x"),
+        _p(642, 1, "python3", "/b/gptme-server", "--help"),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [(s.pid, s.session_id, s.name, s.model) for s in report.sessions] == [
+        (641, "chat-fresh", "gptme-server", "openai/gpt-x")
+    ]
+    assert report.sessions[0].source == "gptme-server"
+    assert act.find_active_sessions(harnesses=("codex",), procs=procs, now=NOW).sessions == []
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs Linux /proc")
+def test_locked_gptme_conversations_reads_lock_fds(tmp_path: Path) -> None:
+    conv = _conversation(tmp_path, "chat-a", NOW)
+    lock = conv.parent / ".lock"
+    lock.write_text("")
+    (tmp_path / "no-conv").mkdir()
+    stray = tmp_path / "no-conv" / ".lock"
+    stray.write_text("")
+    with open(lock) as held, open(stray) as held_stray:
+        assert held and held_stray
+        assert act._locked_gptme_conversations(os.getpid()) == [conv]
+
+
 def test_cli_waiting_pattern_colon_stays_one_regex(monkeypatch: pytest.MonkeyPatch) -> None:
     # `--waiting-pattern '(?:wait|queue)-slot'` is a real CLI value; splitting on
     # `os.pathsep` (`:`) yields `'(?'`, which `re.compile` rejects.
@@ -447,6 +526,160 @@ def test_waiting_excludes_scanner_pid() -> None:
     ]
     report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
     assert [w["pid"] for w in report.waiting] == [70]
+
+
+def test_waiting_counts_queued_parent_of_scanner() -> None:
+    # A queued dispatcher that invokes the scanner is a genuine waiter; only the
+    # scanner itself is excluded. A peer waiter still appears.
+    scanner = os.getpid()
+    procs = [
+        _p(70, 1, "python3", "pm-admit-after-slot.py", "--wait-for-slot"),
+        _p(71, 1, "python3", "pm-admit-after-slot.py", "--wait-for-slot"),
+        _p(scanner, 70, "gptme-sessions", "active", "--waiting-pattern", "--wait-for-slot"),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
+    assert [w["pid"] for w in report.waiting] == [70, 71]
+
+
+@pytest.mark.parametrize(
+    "dispatcher",
+    [
+        ("python3", "dispatch.py", "--non-interactive", "--wait-for-slot"),
+        ("python3", "/srv/active-queue/dispatch.py", "--wait-for-slot"),
+        ("python3", "dispatch.py", "active", "--wait-for-slot"),
+        ("python3", "dispatch.py", "--waiting-pattern", "--wait-for-slot"),
+    ],
+)
+@pytest.mark.parametrize(
+    "scanner_prefix", [("gptme-sessions",), ("python3", "/usr/bin/gptme-sessions")]
+)
+@pytest.mark.parametrize("cli_args", [("active",), ("active", "--json")])
+def test_cli_env_waiting_counts_queued_ancestor(
+    monkeypatch: pytest.MonkeyPatch,
+    dispatcher: tuple[str, ...],
+    scanner_prefix: tuple[str, ...],
+    cli_args: tuple[str, ...],
+) -> None:
+    scanner = os.getpid()
+    procs = [
+        _p(70, 1, *dispatcher),
+        _p(71, 1, "python3", "peer.py", "--wait-for-slot"),
+        _p(72, 70, "sh", "-c", " ".join(("gptme-sessions", *cli_args))),
+        _p(73, 72, "timeout", "30", "uv", "run", "gptme-sessions", *cli_args),
+        _p(scanner, 73, *scanner_prefix, *cli_args),
+    ]
+    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
+    # Match the wrappers too, so counting the parent cannot hide wrapper leaks.
+    monkeypatch.setenv(
+        "GPTME_SESSIONS_WAITING_PATTERNS", os.pathsep.join(("--wait-for-slot", "active"))
+    )
+    out = CliRunner().invoke(cli, cli_args)
+    assert out.exit_code == 0, out.output
+    if "--json" in cli_args:
+        assert [w["pid"] for w in json.loads(out.output)["waiting"]] == [70, 71]
+    else:
+        assert out.output == "sessions: 0\nwaiting: 2\n"
+
+
+def test_incomplete_shell_dash_c_ancestor_does_not_abort_scan() -> None:
+    scanner = os.getpid()
+    procs = [
+        _p(72, 1, "bash", "-c"),
+        _p(scanner, 72, "gptme-sessions", "active"),
+    ]
+    assert act.find_active_sessions(procs=procs, now=NOW).waiting == []
+
+
+def test_waiting_excludes_wrapper_only_ancestors_of_scanner() -> None:
+    # `sh -c`/`uv run`/`timeout` wrappers carry the scanner's own arguments in
+    # their command line but are not queued dispatchers; the real queued parent
+    # above them still counts.
+    scanner = os.getpid()
+    invocation = "gptme-sessions active --waiting-pattern --wait-for-slot"
+    procs = [
+        _p(70, 1, "python3", "pm-admit-after-slot.py", "--wait-for-slot"),
+        _p(72, 70, "sh", "-c", invocation),
+        _p(
+            73,
+            72,
+            "timeout",
+            "30",
+            "uv",
+            "run",
+            "gptme-sessions",
+            "active",
+            "--waiting-pattern",
+            "--wait-for-slot",
+        ),
+        _p(
+            scanner,
+            73,
+            "python3",
+            "/usr/bin/gptme-sessions",
+            "active",
+            "--waiting-pattern",
+            "--wait-for-slot",
+        ),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
+    assert [w["pid"] for w in report.waiting] == [70]
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        "gptme-sessions active --json",
+        "gptme-sessions active --waiting-pattern --wait-for-slot",
+    ],
+)
+def test_waiting_counts_dispatcher_embedding_scanner_command_in_one_argument(
+    probe: str,
+) -> None:
+    # The scanner command appears as ONE argv token of the queued dispatcher (not
+    # as the tail of a wrapper): the dispatcher is a waiter, not a wrapper.
+    scanner = os.getpid()
+    procs = [
+        _p(70, 1, "python3", "dispatch.py", "--wait-for-slot", "--probe-command", probe),
+        _p(scanner, 70, *probe.split()),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
+    assert [w["pid"] for w in report.waiting] == [70]
+
+
+def test_waiting_wrapper_only_ancestors_do_not_create_waiters() -> None:
+    scanner = os.getpid()
+    procs = [
+        _p(72, 1, "sh", "-c", "gptme-sessions active --waiting-pattern --wait-for-slot"),
+        _p(
+            scanner,
+            72,
+            "python3",
+            "/usr/bin/gptme-sessions",
+            "active",
+            "--waiting-pattern",
+            "--wait-for-slot",
+        ),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
+    assert report.waiting == []
+
+
+@pytest.mark.parametrize(
+    "shell_argv,wrapper",
+    [
+        (("bash", "-c", "gptme-sessions active"), True),
+        (("bash", "-lc", "gptme-sessions active"), True),
+        (("bash", "-o", "pipefail", "-c", "gptme-sessions active"), True),
+        (("bash", "-eo", "pipefail", "-c", "gptme-sessions active"), True),
+        (("bash", "/srv/dispatch.sh", "--wait-for-slot", "-c"), False),
+        (("bash", "dispatch.sh", "-c", "x"), False),
+        (("bash", "-e", "dispatch.sh", "-c", "x"), False),
+    ],
+)
+def test_shell_is_launch_wrapper_only_for_its_own_dash_c(
+    shell_argv: tuple[str, ...], wrapper: bool
+) -> None:
+    assert act._is_launch_wrapper(_p(72, 1, *shell_argv)) is wrapper
 
 
 def test_cli_process_table_error_is_nonzero(monkeypatch: pytest.MonkeyPatch) -> None:

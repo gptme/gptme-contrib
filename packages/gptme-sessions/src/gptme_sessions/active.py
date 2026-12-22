@@ -333,6 +333,67 @@ def _mtime(path: Path | None) -> float | None:
 # -- per-harness session mapping ---------------------------------------------
 
 
+def _locked_gptme_conversations(pid: int) -> list[Path]:
+    """``conversation.jsonl`` of each gptme log dir whose ``.lock`` *pid* holds open.
+
+    gptme keeps ``<logdir>/.lock`` open while a conversation is loaded, but opens
+    ``conversation.jsonl`` only to append, and the log root follows the process's
+    own ``GPTME_LOGS_HOME``. The lock finds the conversation in both cases.
+    """
+    out: list[Path] = []
+    try:
+        fds = list(Path(f"/proc/{pid}/fd").iterdir())
+    except OSError:
+        return out
+    for fd in fds:
+        try:
+            target = Path(os.readlink(fd))
+        except OSError:
+            continue
+        conv = target.parent / "conversation.jsonl"
+        if target.name == ".lock" and conv not in out and conv.is_file():
+            out.append(conv)
+    return out
+
+
+def _is_gptme_server(argv: list[str]) -> bool:
+    """``gptme-server serve``: one process hosting many chats, not itself a session."""
+    if not argv:
+        return False
+    token = _harness_token_index(argv)
+    return os.path.basename(argv[token]) == "gptme-server" and argv[token + 1 : token + 2] == [
+        "serve"
+    ]
+
+
+def _gptme_server_chats(proc: Proc, window: float, now: float) -> list[ActiveSession]:
+    """One row per chat a ``gptme-server`` wrote within *window* seconds.
+
+    The server holds a lock for every loaded chat, including ones idle for hours,
+    so the lock alone is not activity; the conversation's last write is.
+    """
+    rows: list[ActiveSession] = []
+    model = _flag_value(proc.argv, ("--model", "-m"))
+    for conv in _locked_gptme_conversations(proc.pid):
+        mt = _mtime(conv)
+        if mt is None or now - mt > window:
+            continue
+        rows.append(
+            ActiveSession(
+                harness="gptme",
+                pid=proc.pid,
+                session_id=conv.parent.name,
+                model=model,
+                started=_iso(proc.start),
+                last_write=_iso(mt),
+                cwd=_cwd_of(proc.pid),
+                name="gptme-server",
+                source="gptme-server",
+            )
+        )
+    return rows
+
+
 def _cc_registry(pid: int) -> dict[str, Any]:
     home = _get_claude_home() or Path.home() / ".claude"
     try:
@@ -439,6 +500,18 @@ def _describe(
         traj = _open_trajectory(lookup_pid, [_get_gptme_logs_dir()])
         if traj is not None:
             row.source = "open-trajectory"
+        else:
+            locked = _locked_gptme_conversations(lookup_pid)
+            # Only claim a conversation that is unambiguously this run's: the one
+            # ``--name`` points at, else the sole lock. Another one's last write
+            # would make an idle run look active.
+            if sid:
+                traj = next((c for c in locked if c.parent.name == sid), None)
+            elif len(locked) == 1:
+                traj = locked[0]
+            if traj is not None:
+                row.source = "conversation-lock"
+        if traj is not None:
             sid = sid or traj.parent.name
     row.session_id, row.model = sid, model
     row.last_write = _iso(_mtime(traj))
@@ -615,6 +688,57 @@ class ActiveReport:
         }
 
 
+_WRAPPER_COMMANDS = frozenset({"uv", "uvx", "timeout", "env", "nice", "nohup", "setsid"})
+_SHELLS = frozenset({"sh", "bash", "dash", "zsh"})
+_SHELL_INLINE_SCRIPT = re.compile(r"-[a-zA-Z]*c[a-zA-Z]*")
+
+
+def _is_launch_wrapper(proc: Proc) -> bool:
+    """True for a process that only launches the scanner: ``uv run``, ``timeout``,
+    ``env``, or an inline-script shell (``sh -c "gptme-sessions active ..."``).
+
+    Decided by process name alone, never by parsing arguments. Argument text can't
+    tell a wrapper from a dispatcher that passes the scanner command as an
+    argument. Known limit: a queued dispatcher that is itself an inline
+    ``bash -c`` script is treated as a wrapper.
+    """
+    if not proc.argv:
+        return False
+    name = os.path.basename(proc.argv[0])
+    if name in _WRAPPER_COMMANDS:
+        return True
+    if name not in _SHELLS:
+        return False
+    # `-c` only counts among the shell's own options, before the script operand.
+    options = iter(proc.argv[1:])
+    for arg in options:
+        if not arg.startswith(("-", "+")) or arg == "--":
+            return False
+        if _SHELL_INLINE_SCRIPT.fullmatch(arg):
+            return True
+        if re.fullmatch(r"[-+][a-zA-Z]*[oO]", arg):
+            next(options, None)  # `-o NAME` / `-O NAME` take a separate value
+    return False
+
+
+def _scanner_pids(by_pid: dict[int, Proc], scanner_pid: int) -> set[int]:
+    """PIDs the waiting scan must not report: the scanner and its launch wrappers.
+
+    Any other ancestor is a real process that merely launched the scan (e.g. a
+    queued dispatcher measuring its own queue) and still counts as waiting.
+    """
+    excluded = {scanner_pid}
+    scanner = by_pid.get(scanner_pid)
+    cur = scanner.ppid if scanner is not None else None
+    while cur is not None and cur not in excluded:
+        proc = by_pid.get(cur)
+        if proc is None or not _is_launch_wrapper(proc):
+            break
+        excluded.add(cur)
+        cur = proc.ppid
+    return excluded
+
+
 def find_active_sessions(
     harnesses: tuple[str, ...] | None = None,
     window: float = DEFAULT_ACTIVE_WINDOW,
@@ -750,14 +874,7 @@ def find_active_sessions(
             elif ch == "codex":
                 row.subagents.extend(_active_codex_subagents(child_traj, window, now))
 
-    scanner_pids: set[int] = set()
-    cur_pid: int | None = os.getpid()
-    seen_scan: set[int] = set()
-    while cur_pid is not None and cur_pid not in seen_scan:
-        seen_scan.add(cur_pid)
-        scanner_pids.add(cur_pid)
-        proc = by_pid.get(cur_pid)
-        cur_pid = proc.ppid if proc is not None else None
+    scanner_pids = _scanner_pids(by_pid, os.getpid())
 
     waiting = []
     if waiting_patterns:
@@ -774,5 +891,10 @@ def find_active_sessions(
             if any(r.search(cmd) for r in regexes):
                 waiting.append({"pid": p.pid, "started": _iso(p.start), "cmd": cmd[:200]})
 
-    ordered = sorted((r for r, _ in rows.values()), key=lambda r: (r.started or "", r.pid))
+    sessions = [r for r, _ in rows.values()]
+    if not harnesses or "gptme" in harnesses:
+        for p in procs:
+            if _is_gptme_server(p.argv):
+                sessions.extend(_gptme_server_chats(p, window, now))
+    ordered = sorted(sessions, key=lambda r: (r.started or "", r.pid, r.session_id or ""))
     return ActiveReport(ordered, waiting)

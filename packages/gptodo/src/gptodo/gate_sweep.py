@@ -382,7 +382,10 @@ def _evaluate(
                 (prior or {}).get("detail", "")
             ).endswith(_UNGATED_NOTE)
         if cap is not None and prior_ungated and eligible is not None and last is not None:
-            eligible = min(eligible, last + cap)
+            try:
+                eligible = min(eligible, last + cap)
+            except OverflowError:
+                pass
         if not force and eligible is not None and now < eligible:
             return receipt(
                 "skipped", source, f"probe not eligible until {_iso(eligible)}", eligible

@@ -235,6 +235,22 @@ def test_parse_frontmatter_with_file(tmp_path: Path):
     assert "My Title" in body
 
 
+def test_parse_frontmatter_impossible_date(tmp_path: Path):
+    """An impossible date must not raise, nor drop the other keys."""
+    f = tmp_path / "test.md"
+    f.write_text("---\nstatus: deprecated\nupdated: 2026-02-30\n---\n# Body\n")
+    fm, body = parse_frontmatter(f)
+    assert fm == {"status": "deprecated", "updated": "2026-02-30"}
+    assert body == "# Body"
+
+
+def test_parse_frontmatter_unrecoverable_value_error(tmp_path: Path):
+    """A ValueError that is not about dates still yields empty frontmatter."""
+    f = tmp_path / "test.md"
+    f.write_text("---\ncount: !!int abc\n---\n# Body\n")
+    assert parse_frontmatter(f) == ({}, "# Body")
+
+
 def test_parse_frontmatter_no_frontmatter(tmp_path: Path):
     """Test file without frontmatter."""
     f = tmp_path / "test.md"
@@ -355,6 +371,21 @@ def test_scan_lessons_with_source(workspace: Path):
 
     lessons_no_source = scan_lessons(workspace)
     assert all("source" not in lesson for lesson in lessons_no_source)
+
+
+def test_scan_skips_dangling_symlinks(tmp_path: Path, caplog):
+    """Lessons/skills symlinked into an uninitialised submodule must not crash."""
+    (tmp_path / "lessons" / "tools").mkdir(parents=True)
+    (tmp_path / "lessons" / "tools" / "gone.md").symlink_to(tmp_path / "missing" / "gone.md")
+    (tmp_path / "lessons" / "tools" / "ok.md").write_text("# OK\n\nBody.\n")
+    (tmp_path / "skills" / "gone").mkdir(parents=True)
+    (tmp_path / "skills" / "gone" / "SKILL.md").symlink_to(tmp_path / "missing" / "SKILL.md")
+    with caplog.at_level("WARNING", logger="gptme_dashboard.generate"):
+        assert [lesson["title"] for lesson in scan_lessons(tmp_path)] == ["OK"]
+        assert scan_skills(tmp_path) == []
+    # Say why the section is short instead of dropping the entries silently.
+    assert "skipped 1 unreadable lesson file(s)" in caplog.text
+    assert "skipped 1 unreadable SKILL.md file(s)" in caplog.text
 
 
 def test_scan_lessons_empty(tmp_path: Path):
@@ -3453,7 +3484,7 @@ def test_generate_dashboard_readme_section_label(workspace: Path, tmp_path: Path
 
     # Section must exist and contain README.md in a <details>
     assert "README.md" in html, "README.md label missing from rendered output"
-    assert "<details>" in html, "README.md should be in a collapsible <details>"
+    assert "<details" in html, "README.md should be in a collapsible <details>"
     # Nav link must reference #about and show "Core Files" label
     about_nav_idx = html.index('href="#about"')
     nav_snippet = html[about_nav_idx : about_nav_idx + 60]
@@ -3480,10 +3511,11 @@ def test_generate_dashboard_section_order_matches_nav(workspace: Path, tmp_path:
 
     html = (output / "index.html").read_text()
 
-    # Static sections must appear in sidebar nav order:
-    # tasks → sessions → journals → summaries → about → packages → plugins → guidance
+    # Static sections must appear in nav order: workspace content first
+    # (tasks → sessions → journals → summaries → about → guidance), then the
+    # infrastructure (packages → plugins → community → codesize).
     # (tasks/sessions may be absent but the rest are always present)
-    expected_order = ["journals", "summaries", "about", "packages", "plugins", "guidance"]
+    expected_order = ["journals", "summaries", "about", "guidance", "packages", "plugins"]
     positions = []
     for section_id in expected_order:
         marker = f'<section id="{section_id}"'
@@ -3512,11 +3544,11 @@ def test_generate_dashboard_content_nav_group_hidden_when_no_content(
 
     html = (output / "index.html").read_text()
 
-    # The "Content" nav group heading must not appear
-    assert (
-        "Content</h3>" not in html
-    ), "Content nav group should be hidden on a sparse workspace with no content data"
-    # The Workspace group is always present (packages/plugins/guidance are unconditional)
+    # The Content group holds only the always-present Lessons & Skills link
+    for anchor in ("#tasks", "#sessions", "#journals", "#summaries", "#about"):
+        assert f'href="{anchor}"' not in html, f"{anchor} linked on a sparse workspace"
+    assert 'href="#guidance"' in html
+    # The Workspace group is always present (packages/plugins are unconditional)
     assert "Workspace</h3>" in html
 
 
@@ -4604,18 +4636,19 @@ def test_narrow_viewport_containment_css_present(workspace: Path, tmp_path: Path
     output = tmp_path / "site"
     generate(workspace, output)
 
-    for page in ("index.html", "lessons/workflow/test-lesson.html"):
+    css = (output / "assets" / "dashboard.css").read_text()
+    assert "@media (max-width: 700px)" in css, "missing narrow-viewport block"
+    narrow = css.split("@media (max-width: 700px)", 1)[1][:800]
+    assert "display: block" in narrow, "table not made a scroll container"
+    assert "overflow-x: auto" in narrow, "table missing horizontal scroll"
+    # It must be the LAST media block in the stylesheet, otherwise a later
+    # rule can override the containment.
+    assert css.rindex("@media (") == css.rindex("@media (max-width: 700px)")
+    for page, prefix in (("index.html", ""), ("lessons/workflow/test-lesson.html", "../../")):
         html = (output / page).read_text()
-        assert "@media (max-width: 700px)" in html, f"{page}: missing narrow-viewport block"
-        narrow = html.split("@media (max-width: 700px)", 1)[1][:600]
-        assert "display: block" in narrow, f"{page}: table not made a scroll container"
-        assert "overflow-x: auto" in narrow, f"{page}: table missing horizontal scroll"
-        # It must be the LAST media block in the stylesheet, otherwise a
-        # per-page rule emitted by `extra_style` can override the containment.
-        style = html.split("</style>", 1)[0]
-        assert style.rindex("@media (") == style.rindex(
-            "@media (max-width: 700px)"
-        ), f"{page}: containment block must come last in the stylesheet"
+        assert f'<link rel="stylesheet" href="{prefix}assets/dashboard.css">' in html, page
+        # Bundled pages carry no page-level CSS that could come after the shared sheet.
+        assert "@media" not in html.split("</head>", 1)[0], f"{page}: page-level media query"
 
 
 def test_no_horizontal_overflow_at_390px(workspace: Path, tmp_path: Path):

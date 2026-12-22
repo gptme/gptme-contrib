@@ -970,3 +970,36 @@ def test_force_ignores_the_ungated_interval_too(tmp_path: Path) -> None:
     assert marker.read_text().count("x") == 2
     # The forced probe recomputed the throttle from the new ``now``.
     assert r.next_eligible == (later + timedelta(hours=1)).isoformat()
+
+
+def test_near_max_receipt_timestamp_does_not_abort_sweep(tmp_path: Path) -> None:
+    """A near-max ``last_checked`` in an ungated receipt must not overflow ``last + cap``."""
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a-corrupt", gate={"kind": "event", "deadline": FUTURE}, probe="exit 1")
+    _write(tasks, "b-valid", gate={"kind": "event", "deadline": FUTURE}, probe="exit 1")
+    store = receipts_path(tasks)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text(
+        json.dumps(
+            {
+                "a-corrupt": {
+                    "last_checked": "9999-12-31T23:59:00+00:00",
+                    "next_eligible": "9999-12-31T23:59:59+00:00",
+                    "ungated": True,
+                    "source": "probe",
+                    "result": "waiting",
+                }
+            }
+        )
+    )
+
+    results = sweep(tasks, now=NOW)
+    by_task = {r.task: r for r in results}
+    assert set(by_task) == {"a-corrupt", "b-valid"}
+    assert by_task["a-corrupt"].result == "skipped"
+    assert by_task["b-valid"].result == "waiting"
+
+    saved = load_receipts(store)
+    assert set(saved) == {"a-corrupt", "b-valid"}
+    assert saved["a-corrupt"]["result"] == "waiting"
+    assert saved["b-valid"]["result"] == "waiting"

@@ -1,9 +1,16 @@
 """Tests for CAS-based work (task) claiming."""
 
+import contextlib
+import os
+import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from gptme_coordination.cli import main
 from gptme_coordination.db import CoordinationDB
+from gptme_coordination.remote import EXIT_ERROR
 from gptme_coordination.work import WorkClaimManager
 
 
@@ -544,3 +551,204 @@ def test_cli_work_claim_rejects_non_positive_ttl(tmp_path, capsys, ttl: str) -> 
     captured = capsys.readouterr()
     assert "claimed" not in captured.out
     assert "must be a positive number of minutes" in captured.err
+
+
+@pytest.mark.parametrize("failure", ["corrupt-db", "huge-ttl"])
+def test_cli_work_claim_error_is_not_denied(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], failure: str
+) -> None:
+    """A failed claim attempt must not exit 1, which callers read as DENIED."""
+    db_path = tmp_path / "coord.db"
+    argv = ["--db", str(db_path), "work-claim", "alice", "task"]
+    if failure == "corrupt-db":
+        db_path.write_text("not a database\n" * 100)
+    else:
+        argv += ["--ttl", "99999999999"]
+
+    assert main(argv) == EXIT_ERROR
+    assert capsys.readouterr().err.startswith("ERROR — work-claim task failed: ")
+
+
+def test_cli_work_claim_db_close_failure_is_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once the claim is committed, a later failure must not report it as failed."""
+
+    def fail(*args: object) -> None:
+        raise OSError
+
+    db = str(tmp_path / "coord.db")
+    with monkeypatch.context() as patch:
+        patch.setattr(CoordinationDB, "__exit__", fail)
+        assert main(["--db", db, "work-claim", "alice", "task"]) == 0
+
+    with CoordinationDB(db) as cdb:
+        held = WorkClaimManager(cdb).get("task")
+    assert held is not None and held.claimer == "alice"
+
+
+def test_cli_work_claim_closed_pipe_is_success(tmp_path: Path) -> None:
+    """A real process: the flush at interpreter exit must not fail either."""
+    db = str(tmp_path / "coord.db")
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    argv = ["--db", db, "work-claim", "alice", "task"]
+    code = "import sys; from gptme_coordination.cli import main; sys.exit(main())"
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code, *argv],
+            stdout=write_fd,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=60,
+        )
+    finally:
+        os.close(write_fd)
+
+    assert (proc.returncode, proc.stderr) == (0, b"")
+    with CoordinationDB(db) as cdb:
+        held = WorkClaimManager(cdb).get("task")
+    assert held is not None and held.claimer == "alice"
+
+
+@pytest.mark.parametrize(
+    ("setup", "task"),
+    [
+        ("", "tâche"),  # strict ASCII stdout: UnicodeEncodeError
+        ("sys.stdout.close(); ", "task"),  # ValueError: I/O on closed file
+    ],
+    ids=["unencodable", "closed"],
+)
+def test_cli_work_claim_unwritable_stdout_is_success(
+    tmp_path: Path, setup: str, task: str
+) -> None:
+    db = str(tmp_path / "coord.db")
+    env = {**os.environ, "PYTHONIOENCODING": "ascii", "PYTHONUTF8": "0"}
+    code = (
+        f"import sys; from gptme_coordination.cli import main; {setup}sys.exit(main())"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, "--db", db, "work-claim", "alice", task],
+        capture_output=True,
+        env=env,
+        timeout=60,
+    )
+
+    assert (proc.returncode, proc.stderr) == (0, b"")
+    if task == "tâche":
+        assert proc.stdout.startswith(b"claimed t\\xe2che (expires ")
+    with CoordinationDB(db) as cdb:
+        held = WorkClaimManager(cdb).get(task)
+    assert held is not None and held.claimer == "alice"
+
+
+def test_cli_work_claim_broken_stdout_keeps_the_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """main() is callable in-process: it must not repoint the caller's fd."""
+    db = str(tmp_path / "coord.db")
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    stdout = open(write_fd, "w")  # owns write_fd, like an ordinary stream
+    try:
+        monkeypatch.setattr(sys, "stdout", stdout)
+        assert main(["--db", db, "work-claim", "alice", "task"]) == 0
+        assert not stdout.closed
+        assert stat.S_ISFIFO(os.fstat(write_fd).st_mode)
+    finally:
+        # The unwritten line is still buffered, so close() reports the pipe again.
+        with contextlib.suppress(BrokenPipeError):
+            stdout.close()
+
+
+def test_cli_work_claim_error_with_unwritable_stderr_exits_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unwritable stderr must not turn a claim error into an uncaught exit 1."""
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    broken_stderr = open(write_fd, "w", buffering=1)
+    try:
+        monkeypatch.setattr(sys, "stderr", broken_stderr)
+        assert (
+            main(["--db", str(tmp_path), "work-claim", "alice", "task"]) == EXIT_ERROR
+        )
+        assert not broken_stderr.closed
+    finally:
+        with contextlib.suppress(BrokenPipeError):
+            broken_stderr.close()
+
+    closed_stderr = open(os.devnull, "w")
+    closed_stderr.close()
+    monkeypatch.setattr(sys, "stderr", closed_stderr)
+    assert main(["--db", str(tmp_path), "work-claim", "alice", "task"]) == EXIT_ERROR
+
+
+def test_cli_work_claim_error_closed_stderr_pipe_exits_2(tmp_path: Path) -> None:
+    """A real process: flushing a broken stderr pipe at exit must not turn rc into 120."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    argv = ["--db", str(tmp_path), "work-claim", "alice", "task"]
+    code = "import sys; from gptme_coordination.cli import main; sys.exit(main())"
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code, *argv],
+            stdout=subprocess.PIPE,
+            stderr=write_fd,
+            env=env,
+            timeout=60,
+        )
+    finally:
+        os.close(write_fd)
+
+    assert (proc.returncode, proc.stdout) == (EXIT_ERROR, b"")
+
+
+def test_cli_work_claim_denied_with_unwritable_stderr_exits_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unwritable stderr must not turn a DENIED exit 1 into an uncaught exception."""
+    db = str(tmp_path / "coord.db")
+    assert main(["--db", db, "work-claim", "alice", "task"]) == 0
+
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    broken_stderr = open(write_fd, "w", buffering=1)
+    try:
+        monkeypatch.setattr(sys, "stderr", broken_stderr)
+        assert main(["--db", db, "work-claim", "bob", "task"]) == 1
+        assert not broken_stderr.closed
+    finally:
+        with contextlib.suppress(BrokenPipeError):
+            broken_stderr.close()
+
+    closed_stderr = open(os.devnull, "w")
+    closed_stderr.close()
+    monkeypatch.setattr(sys, "stderr", closed_stderr)
+    assert main(["--db", db, "work-claim", "bob", "task"]) == 1
+
+
+def test_cli_work_claim_denied_closed_stderr_pipe_exits_1(tmp_path: Path) -> None:
+    """A real process: flushing a broken stderr pipe on DENIED must not turn rc into 120."""
+    db = str(tmp_path / "coord.db")
+    assert main(["--db", db, "work-claim", "alice", "task"]) == 0
+
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    argv = ["--db", db, "work-claim", "bob", "task"]
+    code = "import sys; from gptme_coordination.cli import main; sys.exit(main())"
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code, *argv],
+            stdout=subprocess.PIPE,
+            stderr=write_fd,
+            env=env,
+            timeout=60,
+        )
+    finally:
+        os.close(write_fd)
+
+    assert (proc.returncode, proc.stdout) == (1, b"")

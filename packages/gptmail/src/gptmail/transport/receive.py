@@ -21,8 +21,9 @@ Security properties enforced here (the receiver is the trust boundary):
   frontmatter; ``SSH_ORIGINAL_COMMAND`` is only *compared*, never executed.
   Only a receive invocation is accepted, so ``ssh recipient 'ls'`` fails loudly
   instead of feeding ``ls`` to the receiver as an empty message.
-- **Validated frontmatter.** ``from``, ``to`` and ``subject`` must be present and
-  the sender must be a plain token (no separators), so it cannot shape a path.
+- **Validated frontmatter.** ``from``, ``to`` and ``subject`` must be present,
+  the sender must be a plain token (no separators), so it cannot shape a path,
+  and the subject must be a single line without control characters.
 - **Per-key sender binding.** ``expected_sender`` (from a forced command such as
   ``command="gptmail agent receive --expect-sender alice"``, or
   ``GPTMAIL_SENDER`` when ``PermitUserEnvironment`` is enabled) must match the
@@ -83,6 +84,9 @@ _RECEIVE_PREFIXES = (
 
 #: A sender name becomes part of a filename, so keep it a plain token.
 _SENDER_TOKEN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+
+#: Line breaks and other control characters. A tab is harmless and stays allowed.
+_HEADER_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]")
 
 #: Same rule as ``AgentTransport`` uses for mailbox names.
 _MAILBOX_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
@@ -225,6 +229,11 @@ def validate_message(
         raise ReceiveError("refused: message has no 'to' field")
     if not subject:
         raise ReceiveError("refused: message has no 'subject' field")
+    # Check the value readers will parse; only a block scalar's final newline is
+    # tolerated. ``subject`` above lost any line separators at its ends.
+    if _HEADER_CONTROL.search(meta["subject"].removesuffix("\n")):
+        # Listings print one line per message and scripts parse them.
+        raise ReceiveError("refused: 'subject' contains a line break or control character")
     if not body.strip():
         raise ReceiveError("refused: message has an empty body")
 

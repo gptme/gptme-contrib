@@ -6,50 +6,68 @@ from collections.abc import Iterable
 from pathlib import Path
 
 
-def _is_git_worktree(directory: Path) -> bool:
-    """True when ``directory`` is inside a git work tree.
+def _may_be_in_git_worktree(directory: Path) -> bool:
+    """False only when no git work tree can contain ``directory``.
+
+    A stat-only pre-check, so a non-git tree costs no subprocess: without a
+    ``.git`` entry (a directory, or the file a linked worktree or submodule
+    uses) in ``directory`` or any ancestor, git has nothing to discover.
+    ``GIT_DIR``/``GIT_WORK_TREE`` point git elsewhere, so then git decides.
+    The physical path is walked because git sees the resolved working
+    directory, not the symlink the caller passed.
+    """
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
+        return True
+    current = Path(os.path.realpath(directory))
+    for candidate in (current, *current.parents):
+        if os.path.lexists(candidate / ".git"):
+            return True
+    return False
+
+
+def _git_worktree_prefix(directory: Path) -> str | None:
+    """Path of ``directory`` relative to its work-tree top level, or ``None``.
+
+    ``None`` means ``directory`` is not inside a git work tree or git could not
+    answer. The prefix is ``""`` at the top level and ``packages/foo/`` in a
+    subdirectory.
 
     ``directory/.git`` is only a directory at a repository root. A package
     subdirectory has no ``.git``, and a linked worktree or submodule stores
     ``.git`` as a file, so the presence test alone fell back to ``rglob`` and
     indexed gitignored files there (gptme/gptme-contrib#3406). Asking git
-    covers all of those layouts, as the RAG indexer already does.
+    covers all of those layouts, as the RAG indexer already does. One
+    ``rev-parse`` answers both questions, so discovery pays one probe for them
+    instead of two (gptme/gptme-contrib#3486).
     """
+    if not _may_be_in_git_worktree(directory):
+        return None
     try:
+        # Read bytes and ``fsdecode`` the prefix: a non-UTF-8 directory name
+        # below the repo root made the strict text decode raise
+        # ``UnicodeDecodeError``, which no caller catches, so indexing that
+        # directory failed instead of falling back to ``rglob``
+        # (gptme/gptme-contrib#3582). ``_git_source_files`` already does this.
         result = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
+            ["git", "rev-parse", "--is-inside-work-tree", "--show-prefix"],
             cwd=directory,
             capture_output=True,
-            text=True,
             timeout=15,
         )
     except (subprocess.TimeoutExpired, OSError):
         # OSError: git missing, ``directory`` is a file, or it is unreadable.
-        return False
-    return result.returncode == 0 and result.stdout.strip() == "true"
+        return None
+    lines = os.fsdecode(result.stdout).splitlines()
+    if result.returncode != 0 or not lines or lines[0].strip() != "true":
+        return None
+    return lines[1].strip() if len(lines) > 1 else ""
 
 
-def _is_git_worktree_root(directory: Path) -> bool:
-    """True when ``directory`` is the top level of its git work tree.
-
-    ``--show-prefix`` prints the path relative to the top level, so it is empty
-    at the top level itself and ``packages/foo/`` in a subdirectory.
-    """
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--show-prefix"],
-            cwd=directory,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return False
-    return result.returncode == 0 and result.stdout.strip() == ""
-
-
-def _is_git_ignored(directory: Path) -> bool | None:
+def _is_git_ignored(directory: Path, prefix: str) -> bool | None:
     """Whether the ignore rules match ``directory`` itself.
+
+    ``prefix`` is ``directory``'s work-tree prefix from
+    ``_git_worktree_prefix``.
 
     Returns ``True``/``False`` for a definitive answer and ``None`` when git
     could not answer (error exit, timeout, missing binary). ``check-ignore``
@@ -69,13 +87,15 @@ def _is_git_ignored(directory: Path) -> bool | None:
     normalises to ``pkg/`` for a subdirectory, so the allowlist ``*`` in
     ``pkg/.gitignore`` matched ``pkg`` itself. Querying the absolute path makes
     git resolve it to ``pkg`` (non-empty) and match only the rules that apply
-    to the directory, not the ones inside it.
+    to the directory, not the ones inside it. The path is resolved: through a
+    symlink it lies outside the repository, git exits 128, and discovery fell
+    back to ``rglob`` over ignored files.
     """
-    if _is_git_worktree_root(directory):
+    if prefix == "":
         return False
     try:
         result = subprocess.run(
-            ["git", "check-ignore", "-q", "--no-index", os.path.abspath(directory)],
+            ["git", "check-ignore", "-q", "--no-index", os.path.realpath(directory)],
             cwd=directory,
             capture_output=True,
             timeout=15,
