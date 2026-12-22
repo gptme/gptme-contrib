@@ -1002,8 +1002,16 @@ _PATTERNS: list[Pattern] = [
 
 # Regex matching env var names that look like secrets — catches common naming
 # patterns (KEY, TOKEN, SECRET, etc.) without needing an exhaustive explicit list.
+# PASSPHRASE and MYSQL_PWD are anchored to a name segment so the layer-1
+# collector agrees with the layer-2 glued/camelCase pattern (#3560): without
+# them ``export GPG_PASSPHRASE=…`` / ``MYSQL_PWD=…`` were masked in free text
+# but invisible as env literals, so the two layers disagreed. Anchoring keeps
+# ``PASSPHRASE_FILE`` (a path) out of the set.
 _SECRET_ENV_RE = re.compile(
-    rf"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API|(?:^|_){_PASS_PREFIX}_PASS(?:_|$))",
+    rf"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API"
+    rf"|(?:^|_)PASSPHRASE$"
+    rf"|(?:^|_)MYSQL_PWD$"
+    rf"|(?:^|_){_PASS_PREFIX}_PASS(?:_|$))",
     re.IGNORECASE,
 )
 _MIN_SECRET_LEN = 8  # don't redact trivially-short env values (e.g. "true", "1")
@@ -1095,6 +1103,27 @@ _TYPE_ANNOTATION_VALUE_RE = re.compile(
     r"|map\[[A-Za-z0-9_]+\][A-Za-z0-9_\[\]*]*)"
     r"[.,;:!?)}]*\Z"
 )
+# A value that is a CODE EXPRESSION, never a credential literal. Source excerpts
+# assign credential-named variables from other code: ``const accessToken =
+# response.data.accessToken;``, ``apiKey: process.env.OPENAI_API_KEY``,
+# ``refreshToken = localStorage.getItem('refreshToken')``, ``password =
+# getUserPassword()``. Glued/camelCase names (#3560) made these ordinary
+# assignments match, and every assignment pattern is IGNORECASE, so a quoted
+# source line fail-closed the whole export. A real credential carries no call
+# or index punctuation and no known code receiver's dotted prefix; a dotted
+# path only counts when it ends a statement (``…accessToken;``), which keeps a
+# dotted JWT (base64 segments, not identifiers) CRITICAL. Such hits are
+# downgraded to HIGH like other prose shapes: still masked, not a block.
+_CODE_EXPRESSION_VALUE_RE = re.compile(
+    r"(?:(?i:await|new)\s+)?"
+    r"(?:[A-Za-z_$][\w$.]*\([^\n]*"  # call (closing paren may be cut)
+    r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[[^\n]*"  # subscript on a member path
+    r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+;"  # dotted path ending a statement
+    r"|(?:this|self|window|document|globalThis|process|os|sys|localStorage"
+    r"|sessionStorage|req|res|request|response|config|settings|options|opts"
+    r"|ctx|context|params|props|state|env|environ|headers|client|api)"
+    r"\.[A-Za-z_$][\w$.]*)\Z"  # known code receiver prefix
+)
 
 
 def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
@@ -1107,16 +1136,25 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
     wrapped lowercase snake_case identifier (``key: <code>sleep_score</code>``)
     is prose too, as is a bare status word (``key: confirmed``), the name of
     another secret variable (``Key: OPENROUTER_API_KEY is not set``), or a
-    collection/generic type annotation (``api_keys: list[str]``). Tight
-    ``NAME=value`` stays CRITICAL either way.
+    collection/generic type annotation (``api_keys: list[str]``), or a code
+    expression (``response.data.accessToken;``, ``process.env.OPENAI_API_KEY``,
+    ``getUserPassword()``). Tight ``NAME=value`` stays CRITICAL either way,
+    except for a code expression: source is never a credential literal.
     """
+    value = match.group("value")
+    # A code expression is never a credential literal, whatever the pattern,
+    # separator or quoting: ``localStorage.getItem('refreshToken')`` wraps a
+    # quoted string inside a call, and some secret_assignment patterns capture
+    # the value without ``sep``/``quote`` groups. This is the only shape that
+    # also downgrades tight ``NAME=value`` and a quoted value.
+    if _CODE_EXPRESSION_VALUE_RE.match(value):
+        return min(severity, Severity.HIGH)
     groups = match.re.groupindex
     if "sep" not in groups or "quote" not in groups:
         return severity
+    prose_separator = match.group("sep").lstrip("'\"") != "="
     if match.group("quote") is not None:
         return severity
-    value = match.group("value")
-    prose_separator = match.group("sep").lstrip("'\"") != "="
     if _NON_CREDENTIAL_VALUE_RE.match(value) or (
         prose_separator
         and (
