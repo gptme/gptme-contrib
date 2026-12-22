@@ -38,6 +38,28 @@ def test_select_suppression_prefers_the_dismissal():
     assert select_suppression(FINDING, []) is None
 
 
+def test_select_suppression_prefers_an_exact_fingerprint_over_a_fuzzy_dismissal():
+    """A fuzzy-matched dismissal must not beat an exact resolved entry (#3610)."""
+    exact_resolved = _e("resolved")
+    other = {
+        "file": "counter.py",
+        "line": 4,
+        "body": (
+            "The loop stops one element early and also skips the last item "
+            "in the buffer."
+        ),
+    }
+    fuzzy_dismissed = suppression_entry(other, why="dismissed")
+    assert exact_resolved["fp"] != fuzzy_dismissed["fp"]
+    assert (
+        select_suppression(FINDING, [exact_resolved, fuzzy_dismissed]) is exact_resolved
+    )
+    assert (
+        select_suppression(FINDING, [fuzzy_dismissed, exact_resolved]) is exact_resolved
+    )
+    assert select_suppression(FINDING, [fuzzy_dismissed]) is fuzzy_dismissed
+
+
 def test_diff_guard_anchors_on_the_dismissal_not_the_resolved_entry():
     """The guard must use the entry that actually muted the finding (#3610)."""
     resolved = _e("resolved")  # resolution_dismissals never stamps a head
@@ -59,13 +81,13 @@ def test_diff_guard_anchors_on_the_dismissal_not_the_resolved_entry():
     assert (len(kept), len(muted)) == (1, 0)
 
 
-def test_stamped_re_dismissal_refreshes_the_anchor():
-    """A human re-dismissing at a newer head must not be overridden by the old anchor."""
-    old = {**_e("dismissed"), "head": "aaaaaaa"}
-    new = {**_e("dismissed"), "head": "bbbbbbb"}
-    merged, added = merge_suppressions([old], [new])
-    assert [e["head"] for e in merged] == ["bbbbbbb"]
-    assert added == [merged[0]]
+def test_unordered_different_heads_keep_the_standing_dismissal():
+    """Neither entry has anchor_at and the heads differ: keep the standing one."""
+    standing = {**_e("dismissed"), "head": "aaaaaaa"}
+    replayed = {**_e("dismissed"), "head": "bbbbbbb"}
+    merged, added = merge_suppressions([standing], [replayed])
+    assert merged == [standing]
+    assert added == []
 
 
 def test_same_head_re_dismissal_is_not_re_persisted():
@@ -210,6 +232,23 @@ def test_dismissal_after_resolved_still_mutes():
 def test_resolved_alone_never_mutes():
     kept, muted = filter_suppressed([FINDING], [_e("resolved")])
     assert (len(kept), len(muted)) == (1, 0)
+
+
+def test_dismissal_at_a_then_resolved_at_b_keeps_the_dismissal():
+    """A later resolve must not downgrade a standing dismissal, even at a new head."""
+    dismissed = {
+        **_e("dismissed"),
+        "head": "aaaaaaa",
+        "anchor_at": "2026-12-20T10:00:00Z",
+    }
+    resolved = {
+        **_e("resolved"),
+        "head": "bbbbbbb",
+        "anchor_at": "2026-12-22T01:40:00Z",
+    }
+    merged, added = merge_suppressions([dismissed], [resolved])
+    assert merged == [dismissed]
+    assert added == []
 
 
 def test_ledger_upgrades_resolved_entry_to_dismissal():

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 
-from gptme_review.core import matches_entry
+from gptme_review.core import finding_fingerprint, matches_entry
 
 
 def merge_suppressions(
@@ -104,17 +104,20 @@ def _supersedes_standing(
     posted) is the right order: a re-raised finding is a new thread with a newer
     anchor, while a late rejection reply on an old thread keeps the old anchor
     and must not outrank the newer thread's dismissal. A new entry without a
-    timestamp is unordered: it only replaces another unordered standing entry.
-    A standing entry without one is kept, which is the base behavior for a
-    known fingerprint and never revives a human's later dismissal.
+    timestamp is unordered: it never replaces a standing dismissal. When neither
+    side has ``anchor_at`` and the heads differ, the standing (older) entry is
+    kept. A standing entry without a timestamp is likewise kept. Replacing
+    either with a replayed different-head entry would move the diff guard onto
+    lines that may already have been rewritten.
     """
-    standing_at = [
-        str(e.get("anchor_at") or "") for e in existing if e.get("why") != "resolved"
-    ]
+    standing = [e for e in existing if e.get("why") != "resolved"]
+    if not standing:
+        return True
+    standing_at = [str(e.get("anchor_at") or "") for e in standing]
     old_at = max(standing_at, default="")
     new_at = str(entry.get("anchor_at") or "")
     if not new_at:
-        return not old_at
+        return False
     if not old_at:
         # A standing dismissal persisted before anchor_at existed is unordered,
         # not old. Keep it (the base behavior for a known fingerprint): replacing
@@ -134,19 +137,32 @@ def select_suppression(
     earlier ``why="resolved"`` entry for the same finding (#3573). Among several
     non-resolved entries the last one wins, so the diff guard anchors on the
     dismissal a human made most recently rather than an older, superseded one.
+    Exact-fingerprint matches outrank fuzzy ``_same_defect`` matches: a
+    dismissal of a different fingerprint must not beat an exact ``resolved``
+    entry.
 
     Both the muting decision (``filter_suppressed``) and the diff guard
     (``guarded_filter_suppressed``) must select through this helper: if they
     disagree, the guard checks an anchor the suppression never used.
     """
-    chosen: Mapping[str, object] | None = None
-    fallback: Mapping[str, object] | None = None
+    exact_chosen: Mapping[str, object] | None = None
+    exact_fallback: Mapping[str, object] | None = None
+    fuzzy_chosen: Mapping[str, object] | None = None
+    fuzzy_fallback: Mapping[str, object] | None = None
+    fp = finding_fingerprint(finding)
     for entry in suppressed:
         if not matches_entry(finding, entry):
             continue
+        exact = entry.get("fp") == fp
         if entry.get("why") == "resolved":
-            if fallback is None:
-                fallback = entry
+            if exact:
+                if exact_fallback is None:
+                    exact_fallback = entry
+            elif fuzzy_fallback is None:
+                fuzzy_fallback = entry
             continue
-        chosen = entry
-    return chosen if chosen is not None else fallback
+        if exact:
+            exact_chosen = entry
+        else:
+            fuzzy_chosen = entry
+    return exact_chosen or exact_fallback or fuzzy_chosen or fuzzy_fallback

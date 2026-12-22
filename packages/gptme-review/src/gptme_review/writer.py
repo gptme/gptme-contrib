@@ -1519,6 +1519,11 @@ def _classify_review_comments(
     ride on that: a quote-reply ("> <our finding>\\n\\nNot a bug") must not be
     misread as another finding of ours, and a second root-level finding must not
     be miscounted as a reply to the first.
+
+    A root counts as a finding only when its author is the reviewer login. The
+    fp marker is public: anyone can post a fake root and a dismissal-phrase
+    reply, and without this check `rejected_findings` would stamp that root as
+    a newer anchor and move the diff guard (#3610).
     """
     ours: dict[int, dict] = {}
     replies: dict[int, list[str]] = {}
@@ -1531,7 +1536,11 @@ def _classify_review_comments(
             continue
         entry = _thread_entry(body)
         cid = c.get("id")
-        if entry is not None and isinstance(cid, int):
+        if (
+            entry is not None
+            and isinstance(cid, int)
+            and _is_reviewer_comment(c, _io.REVIEWER_IDENTITY)
+        ):
             ours[cid] = entry
     return ours, replies
 
@@ -1572,16 +1581,22 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
 
 
 def _comment_posting_times(comments: Sequence[Mapping[str, object]]) -> dict[int, str]:
-    """``{root comment id: created_at}`` for our finding comments (#3610).
+    """``{root comment id: created_at}`` for the reviewer's finding comments.
 
     Used to order dismissal entries: a replayed thread from an older anchor
-    must not overwrite the ledger's dismissal from a newer one.
+    must not overwrite the ledger's dismissal from a newer one. Third-party
+    roots carrying the fp marker are ignored — they must not become anchors.
     """
     times: dict[int, str] = {}
     for c in comments:
         cid = c.get("id")
         created = str(c.get("created_at") or "")
-        if isinstance(cid, int) and created and _thread_entry(str(c.get("body") or "")):
+        if (
+            isinstance(cid, int)
+            and created
+            and _thread_entry(str(c.get("body") or ""))
+            and _is_reviewer_comment(c, _io.REVIEWER_IDENTITY)
+        ):
             times[cid] = created
     return times
 
@@ -1648,10 +1663,12 @@ def guarded_filter_suppressed(
 
     The PR diff must never be the guard's input: it always contains the lines a
     finding was written against, so it would re-enable every suppression. Each
-    muted finding is instead re-checked against the incremental diff from every
-    commit one of its dismissals was anchored to (``entry["head"]``) up to
-    ``head_sha``. Unstamped entries, and entries whose diff cannot be decided,
-    keep suppressing — the library's own default.
+    muted finding is instead re-checked against the incremental diff from the
+    commit its *selected* dismissal was anchored to (``select_suppression``'s
+    ``entry["head"]``) up to ``head_sha``. Checking an older matching dismissal
+    would revive a finding a human has already re-dismissed against later code.
+    Unstamped entries, and entries whose diff cannot be decided, keep
+    suppressing — the library's own default.
 
     Diffs are fetched only for heads that actually muted something, once each.
     """
