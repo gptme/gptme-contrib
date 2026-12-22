@@ -1128,7 +1128,7 @@ def _code_expression_re(*, bare_call: bool) -> re.Pattern[str]:
     # padded or not), so a bare call only counts with EMPTY arguments
     # (``getUserPassword()``), and only after a spaced or ``:`` separator.
     call = (
-        rf"(?:{_MEMBER_CALL}{_CALL_ARGS}|[A-Za-z_$][\w$]*\(\s*\)[;,]?\Z)"
+        rf"(?:{_MEMBER_CALL}{_CALL_ARGS}|[A-Za-z_$][\w$]*\(\)[;,]?\Z)"
         if bare_call
         else rf"{_MEMBER_CALL}{_CALL_ARGS}"
     )
@@ -1182,6 +1182,14 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
     # Check this before the code-expression shape test, which would otherwise
     # read the quoted value's parens as a call and downgrade it to HIGH.
     if "quote" in groups and match.group("quote") is not None:
+        return severity
+    # Patterns without a ``quote`` group (escaped JSON strings, YAML block
+    # scalars) still carry the value's quotes in the separator or just after the
+    # value: that is a literal too. A value cut at its own quote delimiter
+    # leaves the quote unconsumed.
+    if "sep" in groups and match.group("sep").rstrip().endswith(('"', "'")):
+        return severity
+    if any(c in "\"'" for c in match.string[match.end("value") : match.end()]):
         return severity
     # A code expression is never a credential literal, whatever the pattern,
     # separator or quoting: ``localStorage.getItem('refreshToken')`` wraps a

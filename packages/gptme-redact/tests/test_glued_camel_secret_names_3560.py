@@ -120,6 +120,9 @@ def test_glued_env_names_reach_the_env_layer():
         # Padding does not make a call: a bare call needs empty arguments.
         "DB_PASSWORD = Zq8xK2mP(v)",
         "PASSWORD = foo(bar);",
+        # Escaped JSON has no ``quote`` group but is still a quoted literal.
+        r"{\"PASSWORD\": \"Zq8xK2mP(v)\"}",
+        r"{\"PASSWORD\": \"response.data.accessToken\"}",
         # Suffixed MYSQL_PWD agrees with the env layer (in-band review P2).
         f"FOO_MYSQL_PWD={SECRET}",
         f"export FOO_MYSQL_PWD={SECRET}",
