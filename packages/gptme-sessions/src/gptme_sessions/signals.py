@@ -87,6 +87,7 @@ from .shell_parse import (
     _strip_heredoc_bodies,
     command_repo_dir,
     has_git_commit_command,
+    heredoc_write_offset,
     shell_cwd_at,
 )
 from .shell_parse import _gh_api_parse as _gh_api_parse
@@ -94,7 +95,9 @@ from .shell_parse import _COMMIT_CMD_RE as _COMMIT_CMD_RE
 from .shell_parse import _PUSH_CMD_RE as _GIT_PUSH_CMD_RE
 from .shell_parse import has_pr_create_command as _has_pr_create_command
 from .shell_parse import _shell_reads_stdin as _shell_reads_stdin
+from .journal_paths import is_journal_path as _is_journal_path
 from .shell_parse import bash_heredoc_write_paths as _shell_parse_heredoc_write_paths
+from .shell_parse import non_scratch_heredoc_write_paths as _bash_heredoc_write_paths
 
 # Regex for git commit lines in shell output (works for both harnesses)
 _COMMIT_RE = re.compile(
@@ -158,58 +161,6 @@ _MUTATION_FAILED_RE = re.compile(
 # plain redirects of command output (`cmd > log`) are not credited.
 # Path extraction (tree-sitter-bash when available, regex otherwise) lives in
 # shell_parse.py; this wrapper only adds the file_writes scratch policy.
-
-
-def _is_journal_path(path: str) -> bool:
-    """A journal file, whether the harness spelled it absolute or relative.
-
-    Backslashes are normalized first: a Windows harness records
-    ``C:\\work\\journal\\a.md``, and the Pi extractor already normalized before
-    calling here.
-    """
-    normalized = path.replace("\\", "/")
-    return "/journal/" in normalized or normalized.startswith("journal/")
-
-
-def _bash_heredoc_write_paths(cmd: str) -> list[str]:
-    """Return non-scratch file paths written via heredoc in a Bash command.
-
-    Excludes /dev/* and /tmp scratch (except /tmp/worktrees/, where real
-    feature work happens). Journal paths are returned too; callers route them.
-    """
-    found = [
-        path
-        for path in _shell_parse_heredoc_write_paths(cmd)
-        if not path.startswith("/dev/")
-        and not path.startswith("/proc/")
-        and not (path.startswith("/tmp/") and not path.startswith("/tmp/worktrees/"))
-    ]
-    # Deterministic order independent of the extractor (tree-sitter vs regex):
-    # order by first appearance in the command.
-    return sorted(found, key=cmd.find)
-
-
-def _heredoc_write_offset(cmd: str, path: str) -> int:
-    """Offset of the redirect that writes *path* in a heredoc command, or -1.
-
-    The first verbatim occurrence of a path is not necessarily the redirect:
-    ``echo journal/a.md > /dev/null; cd sub && cat > journal/a.md <<EOF``
-    mentions it in an earlier statement that also redirects. Only an occurrence
-    that is the redirect's *target* (immediately after ``>``/``>>``, or a
-    ``tee`` argument) is the write, so a ``cd`` between the earlier mention and
-    the write still applies.
-    """
-    start = 0
-    while True:
-        i = cmd.find(path, start)
-        if i < 0:
-            return -1
-        prefix = cmd[:i]
-        stmt_start = max(prefix.rfind(c) for c in ";&|\n") + 1
-        stmt = prefix[stmt_start:]
-        if re.search(r">\s*[\"']?$", prefix) or re.match(r"\s*tee\b", stmt):
-            return i
-        start = i + len(path)
 
 
 def _is_push_ref_update(dst: str) -> bool:
@@ -1572,7 +1523,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                             # is data, not a directory change.
                             unbody = _strip_heredoc_bodies(cmd)
                             write_cwd = shell_cwd_at(
-                                unbody, command_cwd, _heredoc_write_offset(unbody, jpath)
+                                unbody, command_cwd, heredoc_write_offset(unbody, jpath)
                             )
                             # Resolve common shell date expansions using
                             # trajectory timestamps (more reliable than wall clock).

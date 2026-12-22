@@ -8,6 +8,12 @@ Public API
 bash_heredoc_write_paths(cmd) -> list[str]
     Paths written via heredoc in a Bash command (cat/tee with <<).
 
+non_scratch_heredoc_write_paths(cmd) -> list[str]
+    bash_heredoc_write_paths minus device/proc and /tmp scratch (but /tmp/worktrees/).
+
+heredoc_write_offset(cmd, path) -> int
+    Offset of the redirect that writes ``path``, or -1.
+
 shell_cwd_at(cmd, cwd, end=None) -> str | None
     Directory the shell is in at offset ``end`` of cmd, after applying its cds.
 
@@ -357,6 +363,47 @@ def _filter_paths(raw: list[str]) -> list[str]:
         if path not in out:
             out.append(path)
     return out
+
+
+def non_scratch_heredoc_write_paths(cmd: str) -> list[str]:
+    """Return non-scratch file paths written via heredoc in a Bash command.
+
+    Excludes /dev/* and /tmp scratch (except /tmp/worktrees/, where real
+    feature work happens). Journal paths are returned too; callers route them.
+    """
+    found = [
+        path
+        for path in bash_heredoc_write_paths(cmd)
+        if not path.startswith("/dev/")
+        and not path.startswith("/proc/")
+        and not (path.startswith("/tmp/") and not path.startswith("/tmp/worktrees/"))
+    ]
+    # Deterministic order independent of the extractor (tree-sitter vs regex):
+    # order by first appearance in the command.
+    return sorted(found, key=cmd.find)
+
+
+def heredoc_write_offset(cmd: str, path: str) -> int:
+    """Offset of the redirect that writes *path* in a heredoc command, or -1.
+
+    The first verbatim occurrence of a path is not necessarily the redirect:
+    ``echo journal/a.md > /dev/null; cd sub && cat > journal/a.md <<EOF``
+    mentions it in an earlier statement that also redirects. Only an occurrence
+    that is the redirect's *target* (immediately after ``>``/``>>``, or a
+    ``tee`` argument) is the write, so a ``cd`` between the earlier mention and
+    the write still applies.
+    """
+    start = 0
+    while True:
+        i = cmd.find(path, start)
+        if i < 0:
+            return -1
+        prefix = cmd[:i]
+        stmt_start = max(prefix.rfind(c) for c in ";&|\n") + 1
+        stmt = prefix[stmt_start:]
+        if re.search(r">\s*[\"']?$", prefix) or re.match(r"\s*tee\b", stmt):
+            return i
+        start = i + len(path)
 
 
 def bash_heredoc_write_paths(cmd: str) -> list[str]:
