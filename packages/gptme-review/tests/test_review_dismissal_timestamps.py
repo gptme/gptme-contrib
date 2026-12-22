@@ -44,6 +44,7 @@ def test_rejected_finding_records_when_the_dismissal_was_said(alice_io):
             "id": 11,
             "in_reply_to_id": 10,
             "user": {"login": "erik"},
+            "author_association": "OWNER",
             "created_at": "2026-12-20T10:00:00Z",
             "body": "Dismissed: accepted tradeoff.",
         },
@@ -72,6 +73,7 @@ def test_fake_root_by_another_login_does_not_move_the_anchor(alice_io):
             "id": 11,
             "in_reply_to_id": 10,
             "user": {"login": "erik"},
+            "author_association": "OWNER",
             "created_at": "2026-12-20T10:00:00Z",
             "body": "Dismissed: accepted tradeoff.",
         },
@@ -94,3 +96,48 @@ def test_fake_root_by_another_login_does_not_move_the_anchor(alice_io):
     assert entries[0]["anchor_at"] == "2026-12-20T09:55:00Z"
     ours, _ = w._classify_review_comments(comments)
     assert set(ours) == {10}
+
+
+def _rejecting_reply(cid, parent, login, association):
+    return {
+        "id": cid,
+        "in_reply_to_id": parent,
+        "user": {"login": login},
+        "author_association": association,
+        "created_at": "2026-12-20T10:00:00Z",
+        "body": "Not a bug, rejected.",
+    }
+
+
+@pytest.mark.parametrize("association", ["NONE", "CONTRIBUTOR", "FIRST_TIMER", ""])
+def test_rejecting_reply_without_write_access_dismisses_nothing(alice_io, association):
+    """A commenter without write access, e.g. a contributor PR's author, cannot
+    dismiss a reviewer finding by replying under it (#3610 follow-up)."""
+    w = writer.bind_io(alice_io)
+    comments = [
+        _finding_comment(10, "aaa111"),
+        _rejecting_reply(11, 10, "drive-by", association),
+    ]
+    assert w.dismissed_findings("o/r", 7, threads=[], comments=comments) == []
+
+
+@pytest.mark.parametrize(
+    ("login", "association"),
+    [
+        ("erik", "OWNER"),
+        ("maintainer", "MEMBER"),
+        ("collab", "COLLABORATOR"),
+        ("alice-agent", "NONE"),  # the reviewer login itself
+    ],
+)
+def test_rejecting_reply_from_reviewer_or_write_access_dismisses(
+    alice_io, login, association
+):
+    w = writer.bind_io(alice_io)
+    comments = [
+        _finding_comment(10, "aaa111"),
+        _rejecting_reply(11, 10, login, association),
+    ]
+    entries = w.dismissed_findings("o/r", 7, threads=[], comments=comments)
+    assert [e["fp"] for e in entries] == ["aaa111"]
+    assert entries[0]["why"] == "dismissed"
