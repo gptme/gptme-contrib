@@ -213,6 +213,22 @@ def test_subject_matched_stale_line_from_failed_commit_is_ignored(tmp_path: Path
     assert result["git_commits"] == []
 
 
+def test_unknown_exit_with_clean_tree_text_does_not_credit_stale_line(
+    tmp_path: Path,
+) -> None:
+    # Same command and output as the failed-commit stale-line case, but the
+    # runner log has no "Command exited with code" line (agy_command_results
+    # → exit_code None). Unknown is not a proven success, so the clean-tree
+    # phrase still drops the stale line (gptme/gptme-contrib#3631 P2).
+    result = _extract(
+        tmp_path,
+        "cat notes/last-run.txt && git commit -m 'fix: y'",
+        "[main abc1234] fix: y\r\nnothing to commit, working tree clean",
+        code=None,
+    )
+    assert result["git_commits"] == []
+
+
 @pytest.mark.parametrize(
     "command",
     [

@@ -162,9 +162,10 @@ def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
         # A failed commit proves nothing, even when an earlier step printed an
         # old line with the stated subject. "nothing to commit" is also what
         # `git status` prints after a successful commit, so that phrase only
-        # counts as a failure on a nonzero exit; abort text always counts.
+        # counts as a failure when the exit is not a known 0. Unknown exit
+        # (no code in the log) is not success. Abort text always counts.
         if _COMMIT_FAILED_RE.search(output) and (
-            exit_code not in (0, None) or _COMMIT_ABORTED_RE.search(output)
+            exit_code != 0 or _COMMIT_ABORTED_RE.search(output)
         ):
             continue
         # A nonzero exit means some step failed. When the other steps are only
