@@ -109,6 +109,27 @@ V = "Zq8xK2mP9vLw4RtY7nBc"
             "app --password `echo Zq8xK2mP9vLw4RtY7nBc`",
             "app --password [REDACTED:cli_flag_secret]",
         ),
+        # All-letter passphrase inside a substitution: the digit requirement
+        # on the mixed-run arm used to leave this HIGH, while the same
+        # literal as a direct value stayed CRITICAL.
+        (
+            'app --password "$(echo correcthorsebatterystaple)"',
+            'app --password "[REDACTED:cli_flag_secret]"',
+        ),
+        (
+            "app --password $(echo correcthorsebatterystaple)",
+            "app --password [REDACTED:cli_flag_secret]",
+        ),
+        # Tokenizer exclusion is the whole segment (``sep-token``), not a
+        # prefix of a later word: ``--separator-token`` is a credential flag.
+        (
+            "train.py --separator-token abcDEF123",
+            "train.py --separator-token [REDACTED:cli_flag_secret]",
+        ),
+        (
+            "train.py --boson-token abcDEF123",
+            "train.py --boson-token [REDACTED:cli_flag_secret]",
+        ),
     ],
 )
 def test_cli_flag_secret_is_masked_and_blocks(text: str, expected: str) -> None:
@@ -187,19 +208,25 @@ def test_equals_form_keeps_assignment_category() -> None:
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("text", "secret"),
     [
-        "curl '" * 40000,
-        'curl "' * 40000,
-        "curl " * 40000,
+        ("curl '" * 40000, None),
+        ('curl "' * 40000, None),
+        ("curl " * 40000, None),
         # Many command names followed by a flag, so the quote-aware gap in
-        # _same_command(_CURL) is actually driven by the repetition.
-        ("curl -s 'x' " * 20000) + "-u admin:SuperSecretPw1",
-        "sshpass -f " * 30000,
-        "--token " + "a'b'" * 50000 + "`",
+        # _same_command(_CURL) is actually driven by the repetition. The
+        # secret must still be matched: a regex that fails open would be
+        # trivially fast and used to pass this test.
+        (("curl -s 'x' " * 20000) + "-u admin:SuperSecretPw1", "SuperSecretPw1"),
+        ("sshpass -f " * 30000, None),
+        ("--token " + "a'b'" * 50000 + "`", None),
     ],
 )
-def test_many_command_names_stay_linear(text: str) -> None:
+def test_many_command_names_stay_linear(text: str, secret: str | None) -> None:
     start = time.monotonic()
-    redact(text)
+    result = redact(text)
     assert time.monotonic() - start < 5
+    if secret is not None:
+        assert secret not in result.redacted
+        assert result.blocked
+        assert "[REDACTED:cli_flag_secret]" in result.redacted

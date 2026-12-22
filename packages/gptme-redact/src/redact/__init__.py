@@ -441,7 +441,14 @@ _SHELL_VAR_REF_RE = re.compile(
     r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})\Z"
 )
 _COMMAND_SUBST_RE = re.compile(r"\$\((?P<a>[^()`]*)\)|`(?P<b>[^`]*)`")
-_LITERAL_IN_SUBST_RE = re.compile(r"(?=[^\s'\"]*[A-Za-z])(?=[^\s'\"]*\d)[^\s'\"/]{12,}")
+# A substitution body holds a literal when it contains a credential-shaped
+# token: a 12+ char mixed letter+digit run, or a 13+ all-letter run. The
+# all-letter arm matches the direct-value prose cap (``[a-z]{1,12}``), so
+# ``$(echo correcthorsebatterystaple)`` blocks the same way the bare
+# passphrase does. Command names and ``$(gh auth token)`` stay below both.
+_LITERAL_IN_SUBST_RE = re.compile(
+    r"(?:(?=[^\s'\"]*[A-Za-z])(?=[^\s'\"]*\d)[^\s'\"/]{12,}|[A-Za-z]{13,})"
+)
 # Prose and ``--help`` metavars after a long flag: ``--password PASSWORD``,
 # ``the --password argument``. Metavars carry no digits and prose words are
 # short: an unbounded match also swallowed credential shapes such as a base32
