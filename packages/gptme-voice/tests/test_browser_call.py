@@ -1,6 +1,7 @@
 """Tests for browser (webui) calls: conversation binding, typed messages, probes."""
 
 import asyncio
+import base64
 import json
 from pathlib import Path
 
@@ -274,9 +275,25 @@ def test_voice_server_run_bounds_websocket_frame_size(
         lambda app, **kwargs: captured.update(kwargs),
     )
     VoiceServer().run()
-    assert captured["ws_max_size"] == 1024 * 1024
+    assert captured["ws_max_size"] == 6 * 1024 * 1024
     # ?ticket= / ?resume= credentials in the websocket URL stay out of access logs
     assert captured["access_log"] is False
+
+
+def test_ws_frame_limit_admits_a_max_size_vision_frame() -> None:
+    """/local vision_look_result carries a base64 image of up to _MAX_IMAGE_BYTES."""
+    from gptme_voice.realtime.server import _WS_MAX_FRAME_BYTES
+    from gptme_voice.vision import _MAX_IMAGE_BYTES
+
+    frame = json.dumps(
+        {
+            "type": "vision_look_result",
+            "request_id": "r" * 16,
+            "media_type": "image/jpeg",
+            "image": base64.b64encode(b"\0" * _MAX_IMAGE_BYTES).decode(),
+        }
+    )
+    assert len(frame.encode()) <= _WS_MAX_FRAME_BYTES
 
 
 def test_probe_call_leaves_no_call_record(monkeypatch: pytest.MonkeyPatch) -> None:

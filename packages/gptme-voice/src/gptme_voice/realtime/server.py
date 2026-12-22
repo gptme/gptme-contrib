@@ -110,8 +110,10 @@ _MAX_TYPED_MESSAGE_CHARS = 8000
 # an unbounded queue lets one caller pile up memory in the shared gateway.
 _MAX_PENDING_TYPED_MESSAGES = 8
 # Largest websocket frame accepted. uvicorn's default is 16 MiB per frame, far
-# beyond any audio chunk, typed message or JSON control frame.
-_WS_MAX_FRAME_BYTES = 1024 * 1024
+# beyond any audio chunk, typed message or JSON control frame. The biggest
+# legitimate frame is a /local vision_look_result: an image up to 4 MiB
+# (vision._MAX_IMAGE_BYTES) base64-encoded is ~5.4 MiB, so allow 6 MiB.
+_WS_MAX_FRAME_BYTES = 6 * 1024 * 1024
 
 # Header gptme-server's tunnel sets when this process is its voice sidecar.
 _BROWSER_SECRET_HEADER = "x-gptme-voice-secret"
