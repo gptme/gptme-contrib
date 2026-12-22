@@ -308,15 +308,60 @@ def test_reappearing_transcript_wins_over_the_archived_row(env: dict) -> None:
     assert _rows(index, "SELECT count(*) FROM sessions WHERE archived_at IS NOT NULL") == [(0,)]
 
 
-def test_cli_index_archive_option(env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_transcript_moved_back_is_no_longer_archived(env: dict, tmp_path: Path) -> None:
+    """Same inode, size and mtime: unchanged for the index, but live again."""
+    index, victim = env["index"], env["paths"][0]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    victim.rename(tmp_path / "aside")
+    assert build_index(index, paths=env["paths"][1:], archives=[env["bundles"]]).archived == 1
+
+    (tmp_path / "aside").rename(victim)
+    assert build_index(index, paths=env["paths"], archives=[env["bundles"]]).unchanged == 2
+
+    assert _rows(index, "SELECT count(*) FROM sessions WHERE archived_at IS NOT NULL") == [(0,)]
+
+
+def test_reparse_keeps_the_claude_code_project(tmp_path: Path) -> None:
+    """The cwd is read from the file; without it only a lossy guess is left."""
+    path = tmp_path / "-tmp-my-project" / "0b7c1c52-0000-4000-8000-000000000001.jsonl"
+    path.parent.mkdir()
+    row = {
+        "type": "user",
+        "cwd": "/tmp/my-project",
+        "sessionId": path.stem,
+        "timestamp": "2026-03-01T10:00:00Z",
+        "message": {"role": "user", "content": "find the zebra"},
+    }
+    path.write_text(json.dumps(row) + "\n")
+    old = time.time() - 30 * DAY
+    os.utime(path, (old, old))
+    index, bundles = tmp_path / "index.db", tmp_path / "bundles"
+    archive.seal([path], bundles, older_than_days=7)
+    build_index(index, paths=[path])
+    assert _rows(index, "SELECT project FROM sessions") == [("/tmp/my-project",)]
+    path.unlink()
+
+    stats = build_index(index, rebuild=True, paths=[], archives=[bundles])
+
+    assert (stats.archived, stats.reparsed) == (1, 1)
+    assert _rows(index, "SELECT project FROM sessions") == [("/tmp/my-project",)]
+
+
+def test_cli_index_archive_option(
+    env: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Only the --root gptme logs: every other harness default would scan the host.
     monkeypatch.setattr(session_index, "_DISCOVERERS", {})
     runner = CliRunner()
+    run_env = {
+        "GPTME_SESSIONS_INDEX": str(env["index"]),
+        "GPTME_SESSIONS_DIR": str(tmp_path / "ledger"),
+    }
     args = ["index", "--archive", str(env["bundles"]), "--root", f"gptme={env['logs']}", "--json"]
-    result = runner.invoke(cli, args, env={"GPTME_SESSIONS_INDEX": str(env["index"])})
+    result = runner.invoke(cli, args, env=run_env)
     assert result.exit_code == 0, result.output
     env["paths"][0].unlink()
-    result = runner.invoke(cli, args, env={"GPTME_SESSIONS_INDEX": str(env["index"])})
+    result = runner.invoke(cli, args, env=run_env)
     assert result.exit_code == 0, result.output
     assert json.loads(result.output.splitlines()[-1])["archived"] == 1
 

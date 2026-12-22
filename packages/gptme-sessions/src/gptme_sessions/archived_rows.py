@@ -168,6 +168,13 @@ def archive_gone(
     they may be the last readable copy.
     """
     kept = Kept()
+    # A transcript moved back with its inode and mtime intact counts as
+    # unchanged, so no re-read would clear the mark.
+    marked = conn.execute("SELECT path FROM sessions WHERE archived_at IS NOT NULL").fetchall()
+    conn.executemany(
+        "UPDATE sessions SET archived_at = NULL WHERE path = ?",
+        [row for row in marked if os.path.lexists(row[0])],
+    )
     if not gone:
         return kept
     indexed = dict(conn.execute("SELECT path, archived_at FROM sessions"))
@@ -246,6 +253,9 @@ def _live_context(conn: sqlite3.Connection, path: str) -> _Context:
 
     The session directory (gptme's model) and the working directory (the repo
     of a bare ``gh`` command) are usually gone by the time a bundle is re-read.
+    The project of a Claude Code session is worse than missing: without the
+    file it falls back to a lossy decoding of the directory name. So the
+    carried project and name win over the re-read ones.
     """
     key, *fields = conn.execute(
         "SELECT key, model, project, session_name FROM sessions WHERE path = ?", (path,)
@@ -263,8 +273,8 @@ def _live_context(conn: sqlite3.Connection, path: str) -> _Context:
 def _restore_context(conn: sqlite3.Connection, path: str, context: _Context) -> None:
     fields, refs = context
     conn.execute(
-        "UPDATE sessions SET model = COALESCE(model, ?), project = COALESCE(project, ?),"
-        " session_name = COALESCE(session_name, ?) WHERE path = ?",
+        "UPDATE sessions SET model = COALESCE(model, ?), project = COALESCE(?, project),"
+        " session_name = COALESCE(?, session_name) WHERE path = ?",
         (*fields, path),
     )
     for rowid, *ref in conn.execute(
