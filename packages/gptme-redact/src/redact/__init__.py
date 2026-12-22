@@ -347,12 +347,15 @@ _CLI_VALUE = (
 _CLI_FRAGMENT = (
     r"(?:'[^'\r\n]*+'|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\"" r"|" + _CLI_UNQUOTED + r"++)"
 )
-_CLI_WORD = (
-    r"(?P<value>(?!\$\()(?=[^\s\-])(?:'[^'\r\n]*+'|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\""
+# A word of two or more fragments, including a leading substitution so
+# ``$(cmd)'LiteralSuffix9'`` is masked whole instead of leaking the quoted tail.
+_CLI_PIECE = (
+    r"(?:\$\([^()\r\n]*\)|`[^`\r\n]*`|'[^'\r\n]*+'"
+    r"|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\""
     r"|" + _CLI_UNQUOTED + r"++)"
-    r"(?:'[^'\r\n]*+'|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\""
-    r"|" + _CLI_UNQUOTED + r"++)++)"
-    r"(?=[\s;|&<>()]|\Z)"
+)
+_CLI_WORD = (
+    r"(?P<value>(?=[^\s\-])" + _CLI_PIECE + _CLI_PIECE + r"++)" r"(?=[\s;|&<>()]|\Z)"
 )
 
 
@@ -423,9 +426,11 @@ def _cli_flag_pattern(head: str, value: str, flags: int = 0) -> Pattern:
 _CURL_USER_FLAG = (
     r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
     r"(?P<quote>['\"])?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
-    r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+|(?!//)"
-    + _CLI_FRAGMENT
-    + r"++))"
+    # Quoted user:pass stops at the closing quote unless more fragments
+    # follow (``"admin:FirstHalf9"'SecondHalf7'``); those join into value.
+    r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
+    r"(?:(?P=quote)" + _CLI_FRAGMENT + r"++)?"
+    r"|(?!//)" + _CLI_FRAGMENT + r"++))"
 )
 
 
@@ -1394,7 +1399,7 @@ def _mask_preview(
     """
     if severity >= Severity.CRITICAL:
         return "****"
-    if category in ("private_key", "secret_assignment"):
+    if category in ("private_key", "secret_assignment", "cli_flag_secret"):
         return "****"
     if category.startswith("trufflehog:"):
         return "****"

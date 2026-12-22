@@ -145,6 +145,16 @@ V = "Zq8xK2mP9vLw4RtY7nBc"
             "curl -u a:FirstPassword9 --next -u b:SecondPassword8 https://x",
             "curl -u a:[REDACTED:cli_flag_secret] --next -u b:[REDACTED:cli_flag_secret] https://x",
         ),
+        # Substitution plus a quoted suffix is one shell word.
+        (
+            "app --password $(gh auth token)'LiteralSuffix9'",
+            "app --password [REDACTED:cli_flag_secret]",
+        ),
+        # Quoted curl user:pass plus an adjacent fragment.
+        (
+            """curl -u "admin:FirstHalf9"'SecondHalf7' https://x""",
+            'curl -u "admin:[REDACTED:cli_flag_secret] https://x',
+        ),
     ],
 )
 def test_cli_flag_secret_is_masked_and_blocks(text: str, expected: str) -> None:
@@ -220,6 +230,15 @@ def test_equals_form_keeps_assignment_category() -> None:
     assert (
         redact(f"--password={V}").redacted == "--password=[REDACTED:secret_assignment]"
     )
+
+
+def test_high_cli_flag_preview_is_fully_masked() -> None:
+    result = redact("app --password abracadabra")
+    assert not result.blocked
+    assert result.findings
+    assert {f.category for f in result.findings} == {"cli_flag_secret"}
+    assert all(f.preview == "****" for f in result.findings)
+    assert "abra" not in str(result.to_dict())
 
 
 @pytest.mark.parametrize(
