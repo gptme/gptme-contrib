@@ -116,6 +116,24 @@ def test_replayed_newer_dismissal_replaces_the_older_one():
     assert added == [newer]
 
 
+def test_replayed_older_dismissal_keeps_a_legacy_standing_entry():
+    """An unordered standing dismissal is kept, not replaced (#3610 P2).
+
+    Every ledger persisted before anchor_at existed is unordered. Replacing it
+    with a replayed older anchor moves the diff guard onto lines that were
+    already rewritten and revives a dismissal a human made later.
+    """
+    legacy = {**_e("dismissed"), "head": "bbbbbbb"}
+    older = {
+        **_e("dismissed"),
+        "head": "aaaaaaa",
+        "anchor_at": "2026-12-20T10:00:00Z",
+    }
+    merged, added = merge_suppressions([legacy], [older])
+    assert merged == [legacy]
+    assert added == []
+
+
 def test_same_head_replay_learns_the_anchor_for_a_legacy_entry():
     """A ledger entry without anchor_at gains it on the next sweep (#3610).
 

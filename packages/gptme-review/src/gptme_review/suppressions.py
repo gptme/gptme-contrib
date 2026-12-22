@@ -103,10 +103,10 @@ def _supersedes_standing(
     the ledger already holds. ``anchor_at`` (when the dismissed *finding* was
     posted) is the right order: a re-raised finding is a new thread with a newer
     anchor, while a late rejection reply on an old thread keeps the old anchor
-    and must not outrank the newer thread's dismissal. Entries without a
-    timestamp (legacy markers, hand-built tests) are treated as unordered and
-    keep the previous replace-on-different-head behavior unless the standing
-    entry is timestamped.
+    and must not outrank the newer thread's dismissal. A new entry without a
+    timestamp is unordered: it only replaces another unordered standing entry.
+    A standing entry without one is kept, which is the base behavior for a
+    known fingerprint and never revives a human's later dismissal.
     """
     standing_at = [
         str(e.get("anchor_at") or "") for e in existing if e.get("why") != "resolved"
@@ -115,7 +115,13 @@ def _supersedes_standing(
     new_at = str(entry.get("anchor_at") or "")
     if not new_at:
         return not old_at
-    return not old_at or new_at > old_at
+    if not old_at:
+        # A standing dismissal persisted before anchor_at existed is unordered,
+        # not old. Keep it (the base behavior for a known fingerprint): replacing
+        # it with a replayed older anchor would move the diff guard onto lines
+        # that were already rewritten, reviving a dismissal a human made later.
+        return False
+    return new_at > old_at
 
 
 def select_suppression(
