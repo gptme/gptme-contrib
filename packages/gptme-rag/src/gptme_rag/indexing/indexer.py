@@ -2318,7 +2318,7 @@ class Indexer:
         # If it's a file, just validate it
         if path.is_file():
             if not _utf8_representable_paths([path]):
-                return valid_files
+                raise ValueError(f"Cannot index file with a non-UTF-8 name: {str(path)!r}")
             valid_files.add(path)
             return valid_files
 

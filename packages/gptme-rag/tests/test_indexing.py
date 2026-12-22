@@ -1837,3 +1837,18 @@ def test_index_directory_skips_non_utf8_filename(indexer, tmp_path):
 
     sources = {m["source"] for m in indexer.collection.get(include=["metadatas"])["metadatas"]}
     assert str(d / "good.txt") in sources
+
+
+def test_index_file_rejects_non_utf8_filename(indexer, tmp_path):
+    """A file the caller named explicitly fails loudly instead of indexing nothing."""
+    import os
+
+    bad = os.path.join(os.fsencode(tmp_path), b"caf\xe9.txt")
+    try:
+        with open(bad, "wb") as f:
+            f.write(b"latin one name")
+    except OSError as e:  # e.g. APFS rejects non-UTF-8 names (EILSEQ)
+        pytest.skip(f"filesystem rejects non-UTF-8 names: {e}")
+
+    with pytest.raises(ValueError, match="non-UTF-8 name"):
+        indexer.index_file(Path(os.fsdecode(bad)))
