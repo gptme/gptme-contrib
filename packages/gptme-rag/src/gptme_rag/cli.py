@@ -597,13 +597,17 @@ def search(
             if output_json:
                 print(json.dumps({"error": f"Invalid weights JSON: {e}", "query": query}))
             else:
-                console.print(f"❌ Invalid weights JSON: {escape(str(e))}", style="red", emoji=False)
+                console.print(
+                    f"❌ Invalid weights JSON: {escape(str(e))}", style="red", emoji=False
+                )
             return
         except Exception as e:
             if output_json:
                 print(json.dumps({"error": f"Error parsing weights: {e}", "query": query}))
             else:
-                console.print(f"❌ Error parsing weights: {escape(str(e))}", style="red", emoji=False)
+                console.print(
+                    f"❌ Error parsing weights: {escape(str(e))}", style="red", emoji=False
+                )
             return
 
     # Capture in both modes: stdout is redirected to /dev/null during init/search
