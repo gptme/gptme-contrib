@@ -212,7 +212,10 @@ def test_quoting_reply_does_not_become_the_no_new_commit_cutoff():
         "pr_number": 3334,
         "raw_comments": [
             _make_greptile_comment(4, reviewed_at=_iso_ago(minutes=900)),
-            _make_trigger_comment("test-user", _iso_ago(minutes=700)),
+            # Explicit marker: the trigger was posted for an older head.
+            _make_trigger_comment(
+                "test-user", _iso_ago(minutes=700), head_sha="OLDSHA"
+            ),
             _make_mention_comment(
                 "test-user",
                 _iso_ago(minutes=690),
@@ -221,7 +224,10 @@ def test_quoting_reply_does_not_become_the_no_new_commit_cutoff():
         ],
         # Commit lands after the real trigger but before the quoting reply.
         "raw_commits": [_make_commit(_iso_ago(minutes=695))],
-        "raw_pr": {"created_at": _iso_ago(minutes=1000)},
+        "raw_pr": {
+            "created_at": _iso_ago(minutes=1000),
+            "head": {"sha": "NEWSHA"},
+        },
         "bot_reaction_count": 0,
     }
     assert _run_helper("status", fixture).stdout.strip() == "needs-re-review"
