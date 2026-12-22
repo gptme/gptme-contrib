@@ -43,6 +43,12 @@
 
 set -euo pipefail
 
+# Anchored trigger-comment matcher: a real trigger body starts with the command,
+# so a reply that merely quotes it must not count as a trigger. Keep every
+# consumer (per-cycle cap, no-new-commit guard, marker scan, minimize sweep) on
+# this one regex so they cannot disagree about which comment was our last trigger.
+_TRIGGER_BODY_RE='^@greptileai review( comment)?(\s|$)'
+
 REPO="${2:-}"
 PR_NUMBER="${3:-}"
 TRIGGER_GRACE_SECONDS="${TRIGGER_GRACE_SECONDS:-900}"
@@ -135,7 +141,7 @@ _no_new_commit_since_our_last_trigger() {
         cycle_filter="| select(.created_at > \"$review_cutoff\")"
     fi
     last_trigger=$(_issue_comments_json \
-        | jq -c "[.[][] | select(.user.login == \"$GITHUB_AUTHOR\" and (.body | test(\"@greptileai review\"))) $cycle_filter] | sort_by(.created_at) | last // {}" 2>/dev/null) || last_trigger="{}"
+        | jq -c --arg re "$_TRIGGER_BODY_RE" "[.[][] | select(.user.login == \"$GITHUB_AUTHOR\" and (.body | test(\$re))) $cycle_filter] | sort_by(.created_at) | last // {}" 2>/dev/null) || last_trigger="{}"
     last_trigger_date=$(printf '%s' "$last_trigger" | jq -r '.created_at // ""' 2>/dev/null) || last_trigger_date=""
     [ -z "$last_trigger_date" ] && return 1   # no in-cycle trigger → allow (nothing to gate against)
     head_sha=$(_current_head_sha) || return 1 # can't read head → allow (fail-open)
@@ -462,7 +468,7 @@ _total_trigger_count() {
     # known-unanswered.
     local triggers count=0 id created_at age
     triggers=$(_issue_comments_json \
-        | jq -c '[.[][] | select(.user.login == "'"${GITHUB_AUTHOR}"'" and (.body | test("^@greptileai review( comment)?(\\s|$)"))) | {id, created_at}]' 2>/dev/null) || triggers='[]'
+        | jq -c --arg re "$_TRIGGER_BODY_RE" '[.[][] | select(.user.login == "'"${GITHUB_AUTHOR}"'" and (.body | test($re))) | {id, created_at}]' 2>/dev/null) || triggers='[]'
     while IFS=$'\t' read -r id created_at; do
         [ -z "$id" ] && continue
         age=$(_age_seconds "$created_at" 2>/dev/null) || age=0
@@ -482,7 +488,7 @@ _any_trigger_count() {
     # manual trigger must suppress our fallback too.
     local count
     count=$(_issue_comments_json \
-        | jq -r '[.[][] | select(.body | test("^@greptileai review( comment)?(\\s|$)"))] | length' 2>/dev/null) || count=0
+        | jq -r --arg re "$_TRIGGER_BODY_RE" '[.[][] | select(.body | test($re))] | length' 2>/dev/null) || count=0
     printf '%s\n' "${count:-0}"
 }
 
@@ -528,7 +534,7 @@ _marker_sha_from_body() {
 # --- Helper: our most recent @greptileai trigger comment (JSON object or {}) ---
 _our_last_trigger_json() {
     trap - EXIT
-    _issue_comments_json | jq "[.[][] | select(.user.login == \"$GITHUB_AUTHOR\" and (.body | test(\"@greptileai review\")))] | sort_by(.created_at) | last // {}" 2>/dev/null || echo "{}"
+    _issue_comments_json | jq --arg re "$_TRIGGER_BODY_RE" "[.[][] | select(.user.login == \"$GITHUB_AUTHOR\" and (.body | test(\$re)))] | sort_by(.created_at) | last // {}" 2>/dev/null || echo "{}"
 }
 
 # --- Helper: collapse our superseded trigger comments ---
@@ -552,9 +558,9 @@ _minimize_superseded_triggers() {
         gh api graphql \
             -f query='mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { minimizedComment { isMinimized } } }' \
             -f id="$node_id" --silent >/dev/null 2>&1 || true
-    done < <(_issue_comments_json | jq -r '
+    done < <(_issue_comments_json | jq -r --arg re "$_TRIGGER_BODY_RE" '
         .[][] | select(.user.login == "'"${GITHUB_AUTHOR}"'"
-            and ((.body // "") | test("^@greptileai review( comment)?(\\s|$)"))
+            and ((.body // "") | test($re))
             and ((.body // "") | test("greptile-helper head-sha: "))
             and (.node_id // "") != "")
         | .node_id' 2>/dev/null)
@@ -753,8 +759,8 @@ _our_trigger_status() {
     # The loose match counted our own replies (which quote the command) and other
     # mentions, so three of those could exhaust MAX_RE_TRIGGERS without a single
     # real trigger. _total_trigger_count already uses this anchored form.
-    comment_info=$(_issue_comments_json | jq '
-          [.[][] | select(.user.login == "'"${GITHUB_AUTHOR}"'" and (.body | test("^@greptileai review( comment)?(\\s|$)")))]
+    comment_info=$(_issue_comments_json | jq --arg re "$_TRIGGER_BODY_RE" '
+          [.[][] | select(.user.login == "'"${GITHUB_AUTHOR}"'" and (.body | test($re)))]
           | sort_by(.created_at)
           | {
               last: last,

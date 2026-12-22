@@ -199,3 +199,29 @@ def test_replies_quoting_the_command_do_not_exhaust_the_cap():
     # this actionable rather than backoff.
     assert _run_helper("status", fixture).stdout.strip() == "needs-re-review"
     assert _run_helper("check", fixture).returncode == 0
+
+
+def test_quoting_reply_does_not_become_the_no_new_commit_cutoff():
+    """The no-new-commit guard must use the same trigger filter as the cap.
+
+    A quoting reply posted after our real trigger used to be picked as the
+    "last trigger" by the loose filter, hiding a commit that landed between
+    them and reporting already-reviewed for a head that was never reviewed.
+    """
+    fixture = {
+        "pr_number": 3334,
+        "raw_comments": [
+            _make_greptile_comment(4, reviewed_at=_iso_ago(minutes=900)),
+            _make_trigger_comment("test-user", _iso_ago(minutes=700)),
+            _make_mention_comment(
+                "test-user",
+                _iso_ago(minutes=690),
+                "I already ran @greptileai review here, no need to repeat it.",
+            ),
+        ],
+        # Commit lands after the real trigger but before the quoting reply.
+        "raw_commits": [_make_commit(_iso_ago(minutes=695))],
+        "raw_pr": {"created_at": _iso_ago(minutes=1000)},
+        "bot_reaction_count": 0,
+    }
+    assert _run_helper("status", fixture).stdout.strip() == "needs-re-review"
