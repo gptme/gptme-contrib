@@ -234,6 +234,35 @@ def test_iter_source_files_self_ignoring_dir_keeping_its_gitignore(tmp_path):
     assert [p.name for p in core._iter_source_files(env)] == ["mod.py"]
 
 
+def test_iter_source_files_self_ignoring_dir_with_force_added_file(tmp_path):
+    # `git add -f env/lib/a.py` makes ls-files list one file in a self-ignoring
+    # directory. It must keep the rglob fallback an ignored directory gets, or
+    # b.py disappears from discovery until the file is force-added too
+    # (gptme/gptme-contrib#3616 review).
+    repo = _repo(tmp_path / "repo")
+    env = repo / "env"
+    (env / "lib").mkdir(parents=True)
+    (env / ".gitignore").write_text("*\n")
+    (env / "lib" / "a.py").write_text("def a():\n    pass\n")
+    (env / "lib" / "b.py").write_text("def b():\n    pass\n")
+    _git(repo, "add", "-f", "env/.gitignore", "env/lib/a.py")
+    assert [p.name for p in core._iter_source_files(env)] == ["a.py", "b.py"]
+
+
+def test_iter_source_files_allowlist_with_absent_negated_file(tmp_path):
+    # `*` plus `!keep.py` is an allowlist, not a self-ignoring directory. It
+    # stays one whether or not keep.py exists yet, so the ignored file must
+    # never be indexed just because the negated one is absent
+    # (gptme/gptme-contrib#3616 review).
+    repo = _repo(tmp_path / "repo")
+    pkg = repo / "pkg"
+    pkg.mkdir()
+    (pkg / ".gitignore").write_text("*\n!.gitignore\n!keep.py\n")
+    (pkg / "ignored.py").write_text("def ignored():\n    pass\n")
+    _git(repo, "add", "-f", "pkg/.gitignore")
+    assert core._iter_source_files(pkg) == []
+
+
 def test_iter_source_files_parent_ignored_sources_stay_unindexed(tmp_path):
     # A parent rule that ignores a directory's sources (`gen/*.py`) is not the
     # directory ignoring itself. The empty git listing stays authoritative, and

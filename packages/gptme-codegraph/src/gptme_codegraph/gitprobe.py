@@ -105,6 +105,31 @@ def _is_git_ignored(directory: Path, prefix: str) -> bool | None:
     return None
 
 
+def _local_gitignore_reincludes(base: str) -> bool:
+    """True if ``base/.gitignore`` re-includes a path with a ``!`` negation.
+
+    A ``*`` rule plus a negation is an allowlist, not a directory that ignores
+    its contents: the negated path is unignored whether or not it exists yet.
+    Judging from the children that happen to be present would index the ignored
+    ones until the negated file is created. ``!.gitignore`` only keeps the
+    ignore file itself visible and says nothing about sources, so it does not
+    count. Read failures answer ``False`` (not an allowlist).
+    """
+    try:
+        text = (Path(base) / ".gitignore").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("\\!"):
+            continue
+        if line.startswith("!"):
+            if line in ("!.gitignore", "!/.gitignore"):
+                continue
+            return True
+    return False
+
+
 def _contents_ignored(directory: Path, prefix: str) -> bool:
     """Whether ``directory`` ignores its own contents.
 
@@ -127,13 +152,17 @@ def _contents_ignored(directory: Path, prefix: str) -> bool:
     and a ``*`` rule that re-includes it (``!.gitignore``) says nothing about
     the contents. Counting it made ``*`` and ``*`` plus ``!.gitignore`` behave
     differently for the same directory.
+
+    A negation other than ``!.gitignore`` makes the directory an allowlist, so
+    the answer is no even when every child present is ignored: the negated path
+    is unignored whether or not it exists yet.
     """
     base = os.path.realpath(directory)
     try:
         names = [n for n in os.listdir(base) if n != ".gitignore"]
     except OSError:
         return False
-    if not names:
+    if not names or _local_gitignore_reincludes(base):
         return False
     try:
         result = subprocess.run(
