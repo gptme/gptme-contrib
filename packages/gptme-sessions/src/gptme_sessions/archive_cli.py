@@ -1,4 +1,4 @@
-"""``seal``: pack finished transcripts into immutable bundles (deletes nothing)."""
+"""``seal`` packs finished transcripts into immutable bundles; ``prune`` frees the raw files."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import click
 
-from . import archive, session_index
+from . import archive, prune, session_index
 from .discovery import ROOT_ENV_HELP, parse_root_specs
 
 
@@ -87,3 +87,48 @@ def seal_command(
     )
     for bundle in result.bundles:
         click.echo(f"  {bundle}")
+
+
+@click.command("prune")
+@click.option(
+    "--local-bundle",
+    "bundles",
+    multiple=True,
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Sealed bundle on this host that replaces its raw transcripts; repeatable",
+)
+@click.option(
+    "--link-dir",
+    "link_dirs",
+    multiple=True,
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help="Also remove hard links to the same transcripts under this directory; repeatable. "
+    "A transcript with a hard link that is not found stays, since removing it frees nothing",
+)
+@click.option("--apply", is_flag=True, help="Remove the files; the default only counts")
+@click.option("--json", "as_json", is_flag=True, help="Output statistics as JSON")
+def prune_command(
+    bundles: tuple[Path, ...], link_dirs: tuple[Path, ...], apply: bool, as_json: bool
+) -> None:
+    """Remove raw transcripts that a verified local bundle replaces.
+
+    Every member of every bundle is re-read against its sha256 first; one
+    mismatch removes nothing. Sessions stay in the index, so search, read and
+    sql keep working. Dry run unless --apply is given.
+    """
+    try:
+        result = prune.prune_local_bundles(bundles, link_dirs=link_dirs, apply=apply)
+    except (archive.ArchiveError, session_index.SessionIndexError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(json.dumps(dataclasses.asdict(result)))
+        return
+    verb, freed = ("removed", "freed") if apply else ("would remove", "would free")
+    click.echo(
+        f"{verb} {result.files} files of {result.sessions} sessions, {freed} "
+        f"{result.freed_bytes / 2**20:.1f} MiB on disk; {result.already_gone} already gone, "
+        f"{len(result.kept)} kept"
+    )
+    for path, why in sorted(result.kept.items()):
+        click.echo(f"  kept {path}: {why}")
