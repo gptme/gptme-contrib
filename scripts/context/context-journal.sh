@@ -73,8 +73,12 @@ JOURNALS_BY_MTIME=$(
 )
 
 # Header
-YESTERDAY=$(python3 -c "from datetime import date, timedelta; print((date.today() - timedelta(days=1)).isoformat())")
-if [ "$(date +%Y-%m-%d)" = "$DATE" ]; then
+# "Today" is the UTC date: runners reserve the session journal under
+# journal/$(date -u +%Y-%m-%d)/, so a local-time "today" disagrees with the
+# reserved path for hours every day outside UTC.
+TODAY=$(date -u +%Y-%m-%d)
+YESTERDAY=$(python3 -c "from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat())")
+if [ "$TODAY" = "$DATE" ]; then
     HEADER="Today's Journal Entry"
 elif [ "$YESTERDAY" = "$DATE" ]; then
     HEADER="Yesterday's Journal Entry"
@@ -95,9 +99,9 @@ else
 fi
 echo
 
-if [ "$(date +%Y-%m-%d)" != "$DATE" ]; then
-    echo "**IMPORTANT**: This journal is from $DATE (not today: $(date +%Y-%m-%d))."
-    echo "Create a NEW journal entry for today at: \`journal/$(date +%Y-%m-%d)/<description>.md\`"
+if [ "$TODAY" != "$DATE" ]; then
+    echo "**IMPORTANT**: This journal is from $DATE (not today: $TODAY)."
+    echo "Create a NEW journal entry for today at: \`journal/$TODAY/<description>.md\`"
     echo
 fi
 
