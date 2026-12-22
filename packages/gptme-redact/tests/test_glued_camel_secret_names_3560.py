@@ -100,6 +100,12 @@ def test_glued_env_names_reach_the_env_layer():
     "text",
     [
         "PASSWORD = Zq8xK2mP(v)Lw4RtY7nBc",
+        # An explicitly quoted value is a literal, not a code expression: the
+        # parens are password characters (P1 on the #3627 in-band review).
+        'PASSWORD="Zq8xK2mP(v)"',
+        "PASSWORD='Zq8xK2mP(v)'",
+        '"PASSWORD": "Zq8xK2mP(v)"',
+        'apiKey: "Zq8xK2mP(v)"',
         "PASSWORD = a[b]c{d}",
         "PASSWORD = abc('def",
         "apiKey: Zq8xK2mP(v)Lw4RtY7nBc",

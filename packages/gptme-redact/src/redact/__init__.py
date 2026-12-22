@@ -1154,19 +1154,24 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
     except for a code expression: source is never a credential literal.
     """
     value = match.group("value")
+    groups = match.re.groupindex
+    # An explicitly quoted value is a string literal, never source code: the
+    # quotes are the strongest signal, and ``(``/``[`` are valid password
+    # characters (``PASSWORD="Zq8xK2mP(v)"`` is a credential, not a call).
+    # Check this before the code-expression shape test, which would otherwise
+    # read the quoted value's parens as a call and downgrade it to HIGH.
+    if "quote" in groups and match.group("quote") is not None:
+        return severity
     # A code expression is never a credential literal, whatever the pattern,
     # separator or quoting: ``localStorage.getItem('refreshToken')`` wraps a
     # quoted string inside a call, and some secret_assignment patterns capture
     # the value without ``sep``/``quote`` groups. This is the only shape that
-    # also downgrades tight ``NAME=value`` and a quoted value.
+    # also downgrades tight ``NAME=value``.
     if _CODE_EXPRESSION_VALUE_RE.match(value):
         return min(severity, Severity.HIGH)
-    groups = match.re.groupindex
     if "sep" not in groups or "quote" not in groups:
         return severity
     prose_separator = match.group("sep").lstrip("'\"") != "="
-    if match.group("quote") is not None:
-        return severity
     if _NON_CREDENTIAL_VALUE_RE.match(value) or (
         prose_separator
         and (
