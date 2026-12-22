@@ -2228,14 +2228,19 @@ def _pm_owned_mention_ids() -> set[str]:
     """Mention ids that the PM mention ledger routed to a session.
 
     The ledger path comes from ``TWITTER_PM_MENTIONS_LEDGER``. Unset, missing or
-    unreadable means no ids are owned, so this pipeline behaves as before.
+    means no ids are owned, so this pipeline behaves as before. A ledger that is
+    set but unreadable is logged: the PM detector writes it from another process.
     """
     path = os.environ.get("TWITTER_PM_MENTIONS_LEDGER")
     if not path:
         return set()
     try:
         items = json.loads(Path(path).read_text()).get("items", {})
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError) as e:
+        logger.warning(
+            "PM mention ledger unreadable; treating no mentions as PM-owned",
+            extra={"path": path, "error": str(e)},
+        )
         return set()
     if not isinstance(items, dict):
         return set()
@@ -2404,9 +2409,9 @@ def process_timeline_tweets(
 
     # Mentions the PM mention detector handed to a full session are answered
     # there. Replying from this pipeline first would block that session's reply
-    # (duplicate guard) and cost the quality the cut-over is for.
-    if from_mentions:
-        _replied_tweet_ids |= _pm_owned_mention_ids()
+    # (duplicate guard) and cost the quality the cut-over is for. Applied for every
+    # source: a followed user's "@handle ..." tweet also reaches the home timeline.
+    _replied_tweet_ids |= _pm_owned_mention_ids()
 
     console.print(f"\n[bold]Processing tweets from {source}[/bold]")
     console.print(f"[blue]Existing drafts: {existing_drafts}")

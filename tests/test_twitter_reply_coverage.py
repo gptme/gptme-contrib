@@ -482,18 +482,29 @@ class _Evaluated(BaseException):
     """Raised by the process_tweet stub; BaseException escapes the loop's handlers."""
 
 
-def _run_one_mention(workflow_module: Any, tweet_id: str, called: list[str]) -> None:
+def _run_one_mention(
+    workflow_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tweet_id: str,
+    called: list[str],
+    *,
+    from_mentions: bool = True,
+) -> None:
     def must_not_evaluate(*a: Any, **k: Any) -> Any:
         called.append(tweet_id)
         raise _Evaluated()
 
-    workflow_module.cached_get_me = lambda *a, **k: SimpleNamespace(
-        data=SimpleNamespace(id="999")
+    monkeypatch.setattr(
+        workflow_module,
+        "cached_get_me",
+        lambda *a, **k: SimpleNamespace(data=SimpleNamespace(id="999")),
     )
-    workflow_module.should_evaluate_tweet = lambda *a, **k: (True, "")
-    workflow_module.is_reply_restricted = lambda *a, **k: False
-    workflow_module.is_tweet_cached = lambda *a, **k: False
-    workflow_module.process_tweet = must_not_evaluate
+    monkeypatch.setattr(
+        workflow_module, "should_evaluate_tweet", lambda *a, **k: (True, "")
+    )
+    monkeypatch.setattr(workflow_module, "is_reply_restricted", lambda *a, **k: False)
+    monkeypatch.setattr(workflow_module, "is_tweet_cached", lambda *a, **k: False)
+    monkeypatch.setattr(workflow_module, "process_tweet", must_not_evaluate)
     tweet = SimpleNamespace(
         id=tweet_id,
         author_id="7",
@@ -508,15 +519,16 @@ def _run_one_mention(workflow_module: Any, tweet_id: str, called: list[str]) -> 
     workflow_module.process_timeline_tweets(
         [tweet],
         [user],
-        source="mentions",
+        source="mentions" if from_mentions else "timeline",
         client=object(),
         times=1,
         dry_run=True,
         max_drafts=10,
-        from_mentions=True,
+        from_mentions=from_mentions,
     )
 
 
+@pytest.mark.parametrize("from_mentions", [True, False])
 @pytest.mark.parametrize(
     "status, env_set, evaluated",
     [
@@ -532,7 +544,10 @@ def test_mentions_owned_by_pm_session_are_skipped(
     status: str,
     env_set: bool,
     evaluated: bool,
+    from_mentions: bool,
 ) -> None:
+    # from_mentions=False is the auto()/monitor timeline pass: a followed trusted
+    # user's "@handle ..." tweet reaches it too, so ownership must hold there.
     _set_status_dirs(workflow_module, tmp_path)
     ledger = tmp_path / "ledger.json"
     ledger.write_text(json.dumps({"items": {"555": {"status": status}}}))
@@ -542,18 +557,28 @@ def test_mentions_owned_by_pm_session_are_skipped(
         monkeypatch.delenv("TWITTER_PM_MENTIONS_LEDGER", raising=False)
     called: list[str] = []
     try:
-        _run_one_mention(workflow_module, "555", called)
+        _run_one_mention(
+            workflow_module, monkeypatch, "555", called, from_mentions=from_mentions
+        )
     except _Evaluated:
         pass
     assert bool(called) is evaluated
 
 
 def test_pm_owned_ids_tolerate_bad_ledger(
-    workflow_module: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     bad = tmp_path / "bad.json"
     bad.write_text("not json")
     monkeypatch.setenv("TWITTER_PM_MENTIONS_LEDGER", str(bad))
+    warned: list[str] = []
+    monkeypatch.setattr(
+        workflow_module.logger, "warning", lambda msg, *a, **k: warned.append(msg)
+    )
     assert workflow_module._pm_owned_mention_ids() == set()
+    assert warned and "unreadable" in warned[0]
     monkeypatch.setenv("TWITTER_PM_MENTIONS_LEDGER", str(tmp_path / "missing.json"))
     assert workflow_module._pm_owned_mention_ids() == set()
