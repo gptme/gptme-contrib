@@ -251,17 +251,20 @@ class _SubagentProcess:
         return stdout, stderr
 
 
-def _resolve_subagent_executable(path: str) -> str:
-    """Resolve a bare command name against the server's own ``PATH``.
+def _resolve_subagent_executable(path: str, env: Mapping[str, str]) -> str:
+    """Return a command name the subagent can resolve with *env*'s ``PATH``.
 
     ``_subagent_env()`` removes the server venv's ``bin`` from the child's
-    ``PATH``, and ``Popen``/``timeout`` resolve the subagent command through
-    that same ``PATH``. A bare ``gptme`` that only exists in the venv would
-    therefore stop resolving, which breaks a single-venv deployment (gptme and
-    the voice server installed together). Resolve it first, while the server's
-    ``PATH`` is still intact.
+    ``PATH``, and both ``Popen`` and the ``timeout`` wrapper resolve the
+    subagent command through it. Leave the command alone while the child can
+    still find it, and fall back to the server's ``PATH`` only when it cannot:
+    that is the single-venv deployment (gptme and the voice server installed
+    together) where the stripped ``PATH`` would otherwise fail with exit 127.
     """
     if os.sep in path or (os.altsep is not None and os.altsep in path):
+        return path
+    child_path = env.get("PATH")
+    if child_path is not None and shutil.which(path, path=child_path):
         return path
     return shutil.which(path) or path
 
@@ -1022,8 +1025,9 @@ class GptmeToolBridge:
             else _SMART_MODE_SUBPROCESS_TIMEOUT_SECONDS
         )
 
-        # Resolve before the spawn env strips the server venv from PATH.
-        gptme_executable = _resolve_subagent_executable(self.gptme_path)
+        # Resolve against the spawn env, which has the server venv's bin removed.
+        subagent_env = _subagent_env()
+        gptme_executable = _resolve_subagent_executable(self.gptme_path, subagent_env)
         if _TIMEOUT_BINARY_AVAILABLE:
             cmd = [
                 "timeout",
@@ -1098,7 +1102,7 @@ class GptmeToolBridge:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workspace,
-                    env=_subagent_env(),
+                    env=subagent_env,
                     start_new_session=True,
                 )
             )

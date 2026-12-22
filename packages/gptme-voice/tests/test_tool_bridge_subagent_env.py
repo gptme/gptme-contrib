@@ -26,6 +26,7 @@ def _dispatch(monkeypatch, tmp_path) -> tuple[tuple[str, ...], dict[str, str]]:
             # Stop at the spawn boundary: the argv/env handed to Popen is the contract.
             raise FileNotFoundError("test stops before exec")
 
+        monkeypatch.delenv("GPTME_VOICE_SUBAGENT_PATH", raising=False)
         monkeypatch.setattr(tool_bridge, "_spawn_subagent", fake_spawn)
         bridge = GptmeToolBridge(workspace=str(tmp_path))
         await bridge._execute("Look up a release", mode="fast")
