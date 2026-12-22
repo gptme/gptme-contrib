@@ -113,6 +113,18 @@ def test_parse_json_steps_over_a_lone_brace_in_prose(prose: str):
 
 
 @pytest.mark.parametrize(
+    "prose",
+    [
+        "If nothing fits I'd return {} but here:",
+        'e.g. {"choice": "new"}',
+    ],
+)
+def test_parse_json_prefers_the_decision_over_objects_in_prose(prose: str):
+    reply = f'{prose} {{"choice": "S1", "confidence": 0.9}}'
+    assert llm.parse_json(reply) == {"choice": "S1", "confidence": 0.9}
+
+
+@pytest.mark.parametrize(
     "reply",
     [
         '{"choice": "S1" "meta": {"confidence": 0.9}}',  # missing comma

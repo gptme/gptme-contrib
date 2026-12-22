@@ -117,15 +117,19 @@ def _closing_brace_end(text: str, start: int) -> int | None:
 
 
 def parse_json(text: str) -> dict:
-    """The first JSON object in a model reply (tolerates code fences)."""
+    """The decision object in a model reply (tolerates code fences).
+
+    Prose may hold other objects (``{}``, an echoed example), so the first one
+    with the most of ``choice`` and ``confidence`` wins."""
     decoder = json.JSONDecoder()
+    found: list[dict] = []
     start = 0
     while True:
         start = text.find("{", start)
         if start == -1:
             break
         try:
-            obj, _ = decoder.raw_decode(text, start)
+            obj, end = decoder.raw_decode(text, start)
         except json.JSONDecodeError:
             # Skip the whole broken span, so an object nested inside it is
             # not returned in its place.
@@ -136,6 +140,8 @@ def parse_json(text: str) -> dict:
                 end = len(text) if _OBJECT_OPENING.match(text, start) else start + 1
             start = end
             continue
-        data: dict = obj
-        return data
-    raise ValueError("no JSON object in reply")
+        found.append(obj)
+        start = end
+    if not found:
+        raise ValueError("no JSON object in reply")
+    return max(found, key=lambda o: ("choice" in o) + ("confidence" in o))
