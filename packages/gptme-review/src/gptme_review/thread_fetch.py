@@ -17,7 +17,7 @@ Threads = list[dict]
 
 
 class ThreadListUnreadable(RuntimeError):
-    """No attempt could read the first page of the review-thread list."""
+    """No attempt read the complete review-thread list (never treated as empty)."""
 
 
 def fetch_thread_list(
@@ -31,7 +31,7 @@ def fetch_thread_list(
     """Return `(threads, declared_total)` for the first readable attempt.
 
     `fetch_once` returns `(threads, declared_total, readable)`. An unreadable
-    first page is retried, then raises `ThreadListUnreadable` — never an empty
+    attempt is retried, then raises `ThreadListUnreadable` — never an empty
     list. A later unreadable attempt falls back to the last readable result
     instead of discarding it: right after publish, lag and retries coincide, so
     one failed retry must not refuse a run that already has a usable list.

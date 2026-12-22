@@ -1989,9 +1989,10 @@ def fetch_review_threads(
     GitHub-declared thread count after the call.  Useful for callers that need to
     distinguish "thread genuinely absent" from "GitHub eventual-consistency lag".
 
-    Raises `ReviewError` when no attempt could read the first page — an
-    unreadable list is never treated as empty. If an earlier attempt was
-    readable, its result is returned instead.
+    Raises `ReviewError` when no attempt read the complete list — any page
+    failed, a cursor was missing, the page cap was hit, or GraphQL returned
+    `errors`. An unreadable or truncated list is never treated as empty. If an
+    earlier attempt was readable, its result is returned instead.
     """
     owner, _, name = repo.partition("/")
 
