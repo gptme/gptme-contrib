@@ -448,6 +448,18 @@ def cmd_remote_claim(args: argparse.Namespace) -> int:
     return exit_code(response)
 
 
+def _positive_minutes(value: str) -> int:
+    try:
+        minutes = int(value)
+    except ValueError:
+        minutes = 0
+    if minutes <= 0:
+        raise argparse.ArgumentTypeError(
+            f"must be a positive number of minutes, got {value!r}"
+        )
+    return minutes
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gptme-coordination",
@@ -465,7 +477,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("work-claim", help="Claim a task")
     p.add_argument("agent_id")
     p.add_argument("task_id")
-    p.add_argument("--ttl", type=int, default=60, help="TTL in minutes (default: 60)")
+    p.add_argument(
+        "--ttl",
+        type=_positive_minutes,
+        default=60,
+        help="TTL in minutes (default: 60)",
+    )
 
     # work-complete
     p = sub.add_parser("work-complete", help="Mark task complete")

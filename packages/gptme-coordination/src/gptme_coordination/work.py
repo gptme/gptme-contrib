@@ -261,6 +261,9 @@ class WorkClaimManager:
 
         Returns the WorkClaim if successful, None if another agent holds it
         or the task doesn't exist / is already completed without a reopen check.
+        ``ttl_minutes`` defaults to ``default_ttl_minutes``; zero or negative
+        values raise ``ValueError``.
+
         When ``dry_run`` is true, validates the claim path and returns the
         predicted claim without persisting it.
         Uses CAS to ensure exactly one winner under concurrent access.
@@ -268,7 +271,9 @@ class WorkClaimManager:
         caller owns the final commit/rollback for the surrounding batch.
         """
         self.last_denial = None
-        ttl = ttl_minutes or self.default_ttl_minutes
+        ttl = self.default_ttl_minutes if ttl_minutes is None else ttl_minutes
+        if ttl <= 0:
+            raise ValueError(f"ttl_minutes must be positive, got {ttl}")
         conn = self.db.conn
 
         nested = conn.in_transaction
