@@ -156,6 +156,12 @@ def _contents_ignored(directory: Path, prefix: str) -> bool:
     A negation other than ``!.gitignore`` makes the directory an allowlist, so
     the answer is no even when every child present is ignored: the negated path
     is unignored whether or not it exists yet.
+
+    The children present are not evidence on their own. A local ``*.py`` rule
+    ignores every child in a directory holding one ``generated.py``, yet it
+    excludes Python files only and an unignored sibling would flip the answer.
+    Two probe names that do not exist are checked alongside the children, so the
+    answer describes the directory's rules rather than its current contents.
     """
     base = os.path.realpath(directory)
     try:
@@ -164,6 +170,9 @@ def _contents_ignored(directory: Path, prefix: str) -> bool:
         return False
     if not names or _local_gitignore_reincludes(base):
         return False
+    names += [
+        p for p in ("__codegraph_probe__", "__codegraph_probe__.py") if p not in names
+    ]
     try:
         result = subprocess.run(
             ["git", "check-ignore", "-v", "-z", "--stdin", "--no-index"],

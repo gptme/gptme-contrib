@@ -263,6 +263,21 @@ def test_iter_source_files_allowlist_with_absent_negated_file(tmp_path):
     assert core._iter_source_files(pkg) == []
 
 
+def test_iter_source_files_local_source_rule_not_self_ignoring(tmp_path):
+    # A local `*.py` rule ignores every child present today, but it excludes
+    # Python files only: the directory does not ignore its contents. The empty
+    # git listing stays authoritative, and discovery must not flip when an
+    # unignored sibling appears (gptme/gptme-contrib#3616 review).
+    repo = _repo(tmp_path / "repo")
+    pkg = repo / "pkg"
+    pkg.mkdir()
+    (pkg / ".gitignore").write_text("*.py\n")
+    (pkg / "generated.py").write_text("def f():\n    pass\n")
+    assert core._iter_source_files(pkg) == []
+    (pkg / "README.md").write_text("# notes\n")
+    assert core._iter_source_files(pkg) == []
+
+
 def test_iter_source_files_parent_ignored_sources_stay_unindexed(tmp_path):
     # A parent rule that ignores a directory's sources (`gen/*.py`) is not the
     # directory ignoring itself. The empty git listing stays authoritative, and
