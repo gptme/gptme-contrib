@@ -49,8 +49,10 @@ if [[ -z "${CC_PROJECT_DIR:-}" ]]; then
     elif [[ -d "$_cc_root" ]]; then
         # One find for all projects: an installation can hold thousands of them
         # (one per scratch workspace), so a process per project takes minutes.
-        CC_PROJECT_DIR="$(find "$_cc_root" -mindepth 2 -maxdepth 2 -name '*.jsonl' \
-            -printf '%h\n' 2>/dev/null | sort | uniq -c | sort -rn \
+        # `|| true`: find exits 1 if a project vanishes mid-walk, which must not
+        # abort a caller running with set -e and pipefail.
+        CC_PROJECT_DIR="$({ find "$_cc_root" -mindepth 2 -maxdepth 2 -name '*.jsonl' \
+            -printf '%h\n' 2>/dev/null || true; } | sort | uniq -c | sort -rn \
             | sed -n '1s/^ *[0-9]* //p')"
     fi
     CC_PROJECT_DIR="${CC_PROJECT_DIR:-$HOME/.claude/projects/none}"

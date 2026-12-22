@@ -74,3 +74,18 @@ def test_process_count_does_not_grow_with_projects(tmp_path: Path) -> None:
     _build_table(home, path=f"{shims}:{os.environ['PATH']}")
 
     assert len(calls.read_text().splitlines()) <= 3
+
+
+def test_failing_find_does_not_abort_the_caller(tmp_path: Path) -> None:
+    """A scratch project deleted mid-walk makes find exit 1 after good output."""
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    shim = shims / "find"
+    shim.write_text('#!/bin/sh\nPATH="${PATH#*:}" find "$@"\nexit 1\n')
+    shim.chmod(0o755)
+    home = tmp_path / "home"
+    project = _project(home, "-a", 1)
+
+    primary, *_ = _build_table(home, path=f"{shims}:{os.environ['PATH']}")
+
+    assert primary == str(project)
