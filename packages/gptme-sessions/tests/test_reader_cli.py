@@ -51,6 +51,7 @@ def _reader_cli_modules() -> set[str]:
                 "archive",
                 "archive_cli",
                 "archived_rows",
+                "prune",
             }
     raise AssertionError("TRANSCRIPT_LAYER not found")
 
@@ -230,6 +231,7 @@ def test_record_command_table_matches_full_cli() -> None:
         "schema",
         "refs",
         "seal",
+        "prune",
     }
     reader_cli.cli._ensure_records()
     actual_record_commands = set(reader_cli.cli.commands) - reader_only

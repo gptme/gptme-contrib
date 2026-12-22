@@ -366,8 +366,7 @@ gptme-sessions seal --out ~/archive/sessions --older-than 14
 (new bundle past `--max-bundle-mb` uncompressed). Each bundle gets a read-only
 `<bundle>.manifest.json` listing every member's original path, size, sha256, mtime and inode.
 Transcripts already listed in a manifest under `--out` are skipped, and a file that changes while it
-is read is left out. Sealing deletes nothing: the raw transcripts stay where they are. Pruning them
-is a separate, later step (gptme/gptme-contrib#3690).
+is read is left out. Sealing deletes nothing: the raw transcripts stay where they are.
 
 ### Archived sessions
 
@@ -390,6 +389,24 @@ carried session is then re-read from its bundle (sha256 verified) so a parser ch
 session whose bundle no longer verifies keeps its carried rows. Values that came from beside the
 transcript (the model in a gptme session directory, the repo of a bare `gh` command) are kept when
 the re-read cannot find them any more.
+
+### Replacing raw transcripts with their bundle
+
+```bash
+gptme-sessions prune --local-bundle ~/archive/sessions/sessions-X.tar.xz            # dry run
+gptme-sessions prune --local-bundle ~/archive/sessions/sessions-X.tar.xz --apply
+```
+
+`prune --local-bundle` (repeatable) first re-reads every member of the given bundles against its
+manifest sha256; one mismatch removes nothing. A raw transcript is then removed only if it still is
+the sealed file (size, mtime, inode and sha256) and the index holds that same version, so run
+`index` first. Its session is marked archived and stays searchable. The bundle becomes the only copy
+of the bytes on this host.
+
+All hard links go together. When a transcript has a link outside the bundle, name its directory with
+`--link-dir`; if a link is still not found, the transcript stays. The reported bytes are the
+allocated blocks, counted once per inode. Keep passing `--archive` to `index` so a later parser
+change can re-read the pruned sessions.
 
 ### Scoped index API for tool integrations
 
