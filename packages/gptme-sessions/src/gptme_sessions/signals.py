@@ -193,10 +193,11 @@ def _heredoc_write_offset(cmd: str, path: str) -> int:
     """Offset of the redirect that writes *path* in a heredoc command, or -1.
 
     The first verbatim occurrence of a path is not necessarily the redirect:
-    ``echo journal/a.md; cd sub; cat > journal/a.md <<EOF`` mentions it in an
-    earlier statement. Only an occurrence whose statement carries a ``>``
-    redirect (or starts with ``tee``) is the write, so a ``cd`` between the
-    earlier mention and the write still applies.
+    ``echo journal/a.md > /dev/null; cd sub && cat > journal/a.md <<EOF``
+    mentions it in an earlier statement that also redirects. Only an occurrence
+    that is the redirect's *target* (immediately after ``>``/``>>``, or a
+    ``tee`` argument) is the write, so a ``cd`` between the earlier mention and
+    the write still applies.
     """
     start = 0
     while True:
@@ -206,7 +207,7 @@ def _heredoc_write_offset(cmd: str, path: str) -> int:
         prefix = cmd[:i]
         stmt_start = max(prefix.rfind(c) for c in ";&|\n") + 1
         stmt = prefix[stmt_start:]
-        if ">" in stmt or re.match(r"\s*tee\b", stmt):
+        if re.search(r">\s*[\"']?$", prefix) or re.match(r"\s*tee\b", stmt):
             return i
         start = i + len(path)
 

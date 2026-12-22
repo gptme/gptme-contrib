@@ -189,10 +189,18 @@ def test_extract_signals_cc_bash_heredoc_relative_journal_after_cd(
     assert sigs["file_writes"] == []
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "echo journal/2026-03-18/session.md;",
+        # The earlier statement redirects too, but to /dev/null: not the write.
+        "echo journal/2026-03-18/session.md > /dev/null;",
+    ],
+)
 def test_extract_signals_cc_bash_heredoc_earlier_path_mention_keeps_the_cd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str
 ):
-    """An earlier non-redirect mention of the path must not swallow the ``cd``.
+    """An earlier mention of the path must not swallow the ``cd``.
 
     ``echo journal/x; cd sub; cat > journal/x <<EOF``: the write lands in
     ``sub/``, so the offset used to resolve the path must be the redirect's, not
@@ -224,7 +232,7 @@ def test_extract_signals_cc_bash_heredoc_earlier_path_mention_keeps_the_cd(
                         "name": "Bash",
                         "input": {
                             "command": (
-                                f"echo journal/2026-03-18/session.md; cd {sub} &&"
+                                f"{prefix} cd {sub} &&"
                                 " cat > journal/2026-03-18/session.md << 'EOF'\n## Entry\nEOF"
                             )
                         },
