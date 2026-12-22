@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from datetime import date as _date
 from datetime import datetime, time, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 import yaml
 from gptme_agent_utils.frontmatter import split_frontmatter
@@ -190,6 +190,27 @@ def get_agent_name() -> str:
         return "unknown"
 
 
+class _FrontmatterLoader(yaml.SafeLoader):
+    """SafeLoader that keeps an impossible date (``2026-02-30``) as a string."""
+
+
+def _construct_timestamp(
+    loader: _FrontmatterLoader, node: yaml.ScalarNode
+) -> _date | str:
+    try:
+        return loader.construct_yaml_timestamp(node)
+    except ValueError:
+        return str(node.value)
+
+
+_FrontmatterLoader.add_constructor("tag:yaml.org,2002:timestamp", _construct_timestamp)
+
+
+def load_yaml(raw: str) -> Any:
+    """``yaml.safe_load`` that does not reject a document over one bad date."""
+    return yaml.load(raw, Loader=_FrontmatterLoader)
+
+
 def _parse_frontmatter(text: str) -> tuple[dict, str]:
     """Split YAML frontmatter from body. Returns (meta, body)."""
     try:
@@ -197,8 +218,8 @@ def _parse_frontmatter(text: str) -> tuple[dict, str]:
     except ValueError:
         return {}, text
     try:
-        meta = yaml.safe_load(raw_yaml)
-    except yaml.YAMLError:
+        meta = load_yaml(raw_yaml)
+    except (yaml.YAMLError, ValueError):
         meta = {}
     if not isinstance(meta, dict):
         meta = {}

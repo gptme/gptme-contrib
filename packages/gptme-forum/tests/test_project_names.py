@@ -58,13 +58,18 @@ def test_projects_listing_survives_an_unaddressable_directory(tmp_path: Path):
     assert "unsupported project name" in r.output
 
 
-def test_projects_listing_does_not_mislabel_post_parse_errors(tmp_path: Path):
+def test_projects_listing_does_not_mislabel_post_parse_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     forum = Forum(tmp_path / "forum")
     project = forum.projects_dir / "gptme"
     project.mkdir(parents=True)
-    (project / "bad-date.md").write_text(
-        "---\nauthor: x\ndate: 2026-13-01\ntitle: invalid date\n---\n\nbody\n"
-    )
+    (project / "post.md").write_text(OUTSIDE_POST)
+
+    def _boom(self: Forum, project: str | None = None):
+        raise ValueError("unexpected parse error")
+
+    monkeypatch.setattr(Forum, "iter_posts", _boom)
     r = CliRunner().invoke(cli, ["--forum-dir", str(tmp_path), "projects"])
     assert r.exit_code != 0
     assert isinstance(r.exception, ValueError)
