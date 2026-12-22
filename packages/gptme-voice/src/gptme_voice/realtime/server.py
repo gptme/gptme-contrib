@@ -946,6 +946,11 @@ class VoiceServer:
             or self.resume_window_seconds
         )
         self.post_call_command = _get_config_env("GPTME_VOICE_POST_CALL_COMMAND")
+        # Set when something outside this server (e.g. a monitor that reads the
+        # call archive) owns post-call follow-up, so the live prompt may promise it.
+        self.post_call_external = (
+            _get_config_env("GPTME_VOICE_POST_CALL_EXTERNAL") or ""
+        ).lower() in ("1", "true", "yes")
         self.gptme_server_url = _get_config_env("GPTME_VOICE_GPTME_SERVER_URL") or ""
         self.gptme_server_key = _get_config_env("GPTME_VOICE_GPTME_SERVER_KEY") or ""
         # Set by gptme-server when it runs this process as its voice sidecar:
@@ -1788,7 +1793,12 @@ class VoiceServer:
         return call_group_id
 
     def _post_call_configured(self) -> bool:
-        """Whether hangup dispatches a post-call command (same test as the dispatcher)."""
+        """Whether post-call follow-up runs: an external owner, or a dispatchable command.
+
+        The command test matches the dispatcher's own emptiness check.
+        """
+        if self.post_call_external:
+            return True
         try:
             return bool(shlex.split(self.post_call_command or ""))
         except ValueError:
