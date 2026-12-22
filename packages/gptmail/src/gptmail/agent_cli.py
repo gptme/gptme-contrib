@@ -1516,6 +1516,10 @@ def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool, lim
     ``  {marker} [{ts}] {sender}: {subject}  ({file})`` matches agent-msg.py so
     the planned thin shim is a faithful drop-in. ``--limit`` keeps the newest
     N matches (by timestamp) in listing order and reports how many it hid.
+
+    The "``... and N older``" footer goes to stderr, never stdout: it shares the
+    two-space indent of the message rows, so on stdout a line-oriented consumer
+    would read it as a malformed extra row. stdout stays exactly the rows.
     """
     mailboxes = _selected_mailboxes(mailbox, all_mailboxes)
     unread_only = folder == "inbox" and not show_all
@@ -1552,7 +1556,8 @@ def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool, lim
     for i in keep:
         click.echo(lines[i][1])
     if hidden > 0:
-        click.echo(f"  ... and {hidden} older (pass --limit 0 for all)")
+        # stderr: a row-shaped footer on stdout would parse as a message line.
+        click.echo(f"  ... and {hidden} older (pass --limit 0 for all)", err=True)
 
 
 @agent.command()

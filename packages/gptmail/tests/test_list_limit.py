@@ -5,6 +5,7 @@ A 16k-message inbox made bare ``gptmail list`` print ~527k tokens
 in their usual order and say how many they hid.
 """
 
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -40,8 +41,10 @@ def test_email_list_defaults_to_newest_20(fake_email: None) -> None:
     assert result.exit_code == 0, result.output
     assert "<m04@x>" not in result.output
     assert "<m05@x>" in result.output and "<m24@x>" in result.output
-    assert result.output.index("<m05@x>") < result.output.index("<m24@x>")
-    assert "... and 5 older (pass --limit 0 for all)" in result.output
+    assert result.stdout.index("<m05@x>") < result.stdout.index("<m24@x>")
+    assert "... and 5 older (pass --limit 0 for all)" in result.stderr
+    # The table on stdout stays rows: header, rule, then one line per message.
+    assert "older" not in result.stdout
 
 
 def test_email_list_limit_zero_shows_all(fake_email: None) -> None:
@@ -65,8 +68,29 @@ def test_agent_list_limit_keeps_newest(workspace: Path) -> None:
     result = CliRunner().invoke(agent, ["list", "--limit", "2"])
     assert result.exit_code == 0, result.output
     assert names[0] not in result.output
-    assert result.output.index(names[1]) < result.output.index(names[2])
-    assert "... and 1 older (pass --limit 0 for all)" in result.output
+    assert result.stdout.index(names[1]) < result.stdout.index(names[2])
+    assert "... and 1 older (pass --limit 0 for all)" in result.stderr
+
+
+# The row shape ``agent list`` documents as its agent-msg.py drop-in contract.
+ROW_RE = re.compile(r"^  [ *] \[[^]]*\] [^:]*: .*  \(.*\)$")
+
+
+def test_agent_list_stdout_is_rows_only_over_the_limit(workspace: Path) -> None:
+    """A line-oriented consumer must see only rows, even when output is cut.
+
+    The footer shares the two-space indent of the message rows. On stdout a
+    consumer parsing every line would read it as one more (malformed) row, and
+    the 20-default makes every over-limit caller hit it (#3648 review).
+    """
+    for m in range(25):
+        _seed(workspace, m)
+    result = CliRunner().invoke(agent, ["list"])
+    assert result.exit_code == 0, result.output
+    rows = result.stdout.splitlines()
+    assert len(rows) == 20, rows
+    assert all(ROW_RE.match(row) for row in rows), rows
+    assert "and 5 older" in result.stderr
 
 
 def test_agent_list_under_limit_has_no_footer(workspace: Path) -> None:

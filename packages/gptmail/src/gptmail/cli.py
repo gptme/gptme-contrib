@@ -327,7 +327,8 @@ def list_cmd(folder: str, limit: int) -> None:
         subject = subject or "(no subject)"
         click.echo(f"{date_str:<20} | {subject[:40]:<40} | {msg_id}")
     if hidden > 0:
-        click.echo(f"... and {hidden} older (pass --limit 0 for all)")
+        # stderr: the footer is not a table row and must not read as one.
+        click.echo(f"... and {hidden} older (pass --limit 0 for all)", err=True)
 
 
 @cli.command()
