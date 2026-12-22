@@ -140,7 +140,8 @@ _PLURAL_SECRET_NAME = (
     rf"{_NAME_START}(?:"
     r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_(?:SECRETS|PASSWORDS|PASSWDS|CREDENTIALS)"
     r"|PASSWORDS|PASSWDS"
-    rf"|(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)){_NAME_END}"
+    rf"|(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS))"
+    rf"{_SECRET_NAME_SUFFIX}{_NAME_END}"
 )
 _QUOTED_ITEM = r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:\\[^\r\n]|[^'\\\r\n])*')"
 # A string cut off by tool output: no closing quote before the line or text ends.
@@ -958,8 +959,8 @@ _PATTERNS: list[Pattern] = [
     Pattern(
         re.compile(
             r"(?P<key>"
-            rf"['\"](?!keys?['\"]){_SECRET_NAME_BODY}['\"]"
-            rf"|:(?!keys?\b){_SECRET_NAME_BODY}{_NAME_END})"
+            rf"['\"](?!keys?['\"]){_SECRET_NAME_BODY}{_SECRET_NAME_SUFFIX}['\"]"
+            rf"|:(?!keys?\b){_SECRET_NAME_BODY}{_SECRET_NAME_SUFFIX}{_NAME_END})"
             # Like the JSON ``"key":`` separator, ``=>`` may be wrapped onto
             # its own line or have the value wrapped below it: PHP and Ruby
             # formatters (Pint, php-cs-fixer, RuboCop) break long entries as
