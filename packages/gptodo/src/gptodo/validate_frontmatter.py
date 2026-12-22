@@ -97,7 +97,8 @@ def validate_unique_frontmatter_keys(raw_yaml: str) -> list[str]:
         yaml.load(raw_yaml, Loader=_UniqueKeyLoader)
     except ConstructorError as exc:
         return [f"Duplicate frontmatter key: {exc.problem}"]
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError):
+        # ValueError: PyYAML raises it for impossible dates (e.g. 2026-02-30).
         # Other parse errors are surfaced elsewhere; don't double-report.
         return []
     return []

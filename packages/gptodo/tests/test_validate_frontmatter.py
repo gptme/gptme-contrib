@@ -408,3 +408,9 @@ def test_pool_invalid_value_rejected(tmp_path):
     )
     errors = validate_schema(p)
     assert any("pool" in e for e in errors)
+
+
+def test_impossible_date_reported_by_schema(tmp_path):
+    p = _write_task(tmp_path, "---\nstate: backlog\ncreated: 2026-02-30\n---\n# task\n")
+    errors = validate_schema(p)
+    assert any("Failed to parse frontmatter" in e for e in errors)
