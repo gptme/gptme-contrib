@@ -100,10 +100,24 @@ def test_parse_json_ignores_prose_with_braces():
 
 
 @pytest.mark.parametrize(
+    "prose",
+    [
+        "Note: use { carefully.",
+        'Note: use { with a 5" pipe.',
+        "An example: {",
+    ],
+)
+def test_parse_json_steps_over_a_lone_brace_in_prose(prose: str):
+    reply = f'{prose} {{"choice": "S1", "confidence": 0.9}}'
+    assert llm.parse_json(reply) == {"choice": "S1", "confidence": 0.9}
+
+
+@pytest.mark.parametrize(
     "reply",
     [
         '{"choice": "S1" "meta": {"confidence": 0.9}}',  # missing comma
         '{"choice": "S1", "meta": {"confidence": 0.9}',  # truncated
+        '{choice: "S1", "meta": {"confidence": 0.9}',  # truncated, bare key
         '{choice: "}", "meta": {"confidence": 0.9}}',  # brace inside a string
         '{"choice": "S1, "meta": {"confidence": 0.9}}',  # unbalanced quote
         '{"choice": "S1", "reason": "use } here", "meta": {"confidence": 0.9}, "note": "cut',  # truncated inside string after brace in string

@@ -16,6 +16,8 @@ from . import config
 API_URL = "https://api.anthropic.com/v1/messages"
 _STRING_OR_BRACE = re.compile(r'"(?:\\.|[^"\\])*"|[{}"]')
 _BRACE = re.compile(r"[{}]")
+# "{" followed by a key or "}": the start of an object, not a brace in prose
+_OBJECT_OPENING = re.compile(r"""\{\s*(?:["'}]|\w+\s*:)""")
 
 
 @dataclass
@@ -90,18 +92,18 @@ def complete(
     return Completion(text=text.strip(), seconds=time.monotonic() - t0)
 
 
-def _raw_closing_brace_end(text: str, start: int) -> int:
+def _raw_closing_brace_end(text: str, start: int) -> int | None:
     depth = 0
     for m in _BRACE.finditer(text, start):
         depth += 1 if m.group() == "{" else -1
         if depth == 0:
             rest = text[m.end() :].lstrip()
             return m.end() if not rest or rest.startswith("{") else len(text)
-    return len(text)
+    return None
 
 
-def _closing_brace_end(text: str, start: int) -> int:
-    """Index after the brace closing ``text[start]``, or the end of ``text``."""
+def _closing_brace_end(text: str, start: int) -> int | None:
+    """Index after the brace closing ``text[start]``, or None if it never closes."""
     depth = 0
     for m in _STRING_OR_BRACE.finditer(text, start):
         tok = m.group()
@@ -111,7 +113,7 @@ def _closing_brace_end(text: str, start: int) -> int:
         depth += {"{": 1, "}": -1}.get(tok, 0)
         if depth == 0:
             return m.end()
-    return len(text)
+    return None
 
 
 def parse_json(text: str) -> dict:
@@ -127,7 +129,12 @@ def parse_json(text: str) -> dict:
         except json.JSONDecodeError:
             # Skip the whole broken span, so an object nested inside it is
             # not returned in its place.
-            start = _closing_brace_end(text, start)
+            end = _closing_brace_end(text, start)
+            if end is None:
+                # A lone brace in prose is stepped over; a truncated object
+                # takes the rest of the reply with it.
+                end = len(text) if _OBJECT_OPENING.match(text, start) else start + 1
+            start = end
             continue
         data: dict = obj
         return data
