@@ -82,13 +82,12 @@ echo "# Dynamic Context"
 echo ""
 
 if [ -n "$CONTEXT_CMD" ]; then
-    # Handle both absolute paths and paths relative to workspace
-    case "$CONTEXT_CMD" in
-        /*) CMD="$CONTEXT_CMD" ;;
-        *)  CMD="$WORKSPACE/$CONTEXT_CMD" ;;
-    esac
-    # shellcheck disable=SC2086
-    $CMD "$WORKSPACE" 2>/dev/null || echo "(context generation failed)"
+    # Same semantics as gptme: a shell command run from the workspace, so
+    # relative paths, arguments and a workspace path with spaces all work.
+    # The workspace is also passed as $1 for scripts that read it.
+    # shellcheck disable=SC2016
+    (cd "$WORKSPACE" && bash -c "$CONTEXT_CMD"' "$@"' context_cmd "$WORKSPACE") 2>/dev/null ||
+        echo "(context generation failed)"
 else
     echo "(no context_cmd configured in gptme.toml)"
 fi
