@@ -82,6 +82,26 @@ _SETUP_PROGRAMS = frozenset({"cd", "export", "set", "true", ":", "sleep"})
 _FILTER_PROGRAMS = frozenset({"tail", "head", "wc"})
 
 
+def _gh_verb(words: list[str]) -> list[str]:
+    """First two non-flag words after ``gh``, skipping ``-R/--repo`` and its value.
+
+    ``-R/--repo`` is a persistent flag on the ``pr`` and ``issue`` groups, so
+    ``gh pr -R o/r view 7`` is a valid reader and must not hide behind the flag.
+    """
+    out: list[str] = []
+    skip = False
+    for w in words[1:]:
+        if skip:
+            skip = False
+        elif w in ("-R", "--repo"):
+            skip = True
+        elif not w.startswith("-"):
+            out.append(w)
+            if len(out) == 2:
+                break
+    return out
+
+
 def is_single_creating_post(cmd: str) -> bool:
     """Whether ``cmd`` creates exactly one comment/review and reads nothing else.
 
@@ -127,7 +147,7 @@ def is_single_creating_post(cmd: str) -> bool:
             if program not in _SETUP_PROGRAMS:
                 return False
             continue
-        verb = words[1:3]
+        verb = _gh_verb(words)
         if verb in (["pr", "comment"], ["issue", "comment"]):
             if "--edit-last" in words:
                 return False

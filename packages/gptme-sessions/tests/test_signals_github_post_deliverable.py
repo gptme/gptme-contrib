@@ -172,6 +172,15 @@ LISTING = json.dumps([{"html_url": COMMENT_URL}, {"html_url": REVIEW_URL}])
             "HTTP 403\n" + REVIEW_URL + "\n",
         ),
         ("gh pr comment 7 -b x; gh pr view 7 --comments", "HTTP 403\n" + REVIEW_URL + "\n"),
+        # -R/--repo is persistent on pr/issue, so it can sit between group and verb
+        (
+            "gh pr comment 7 -b x; gh pr -R o/r view 7 --comments",
+            "HTTP 403\n" + REVIEW_URL + "\n",
+        ),
+        (
+            "gh issue comment 7 -b x; gh issue --repo o/r list --json url",
+            "HTTP 403\n" + REVIEW_URL + "\n",
+        ),
         # a review created without `event` stays PENDING: nothing is published
         (
             "gh api repos/o/r/pulls/7/reviews -f body=x",
