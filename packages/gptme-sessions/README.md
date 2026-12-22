@@ -368,8 +368,9 @@ than a silent drop.
 
 `index --rebuild` and an index version change would normally discard the index, which holds the
 only copy of an archived session's rows. They park the old index, carry every archived session
-across (columns the two versions share), and only then remove it. An archived session is never
-re-read, so a parser change does not reach it.
+across (columns the two versions share), and only then remove it. When `--archive` is given, each
+carried session is then re-read from its bundle (sha256 verified) so a parser change reaches it; a
+session whose bundle no longer verifies keeps its carried rows.
 
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
   is 0600 and is refused inside a git work tree, because it holds full transcript text.

@@ -126,7 +126,8 @@ def index_command(
     click.echo(
         f"{stats.discovered} sessions: {stats.indexed} indexed, {stats.unchanged} unchanged, "
         f"{stats.failed} unreadable, {stats.removed} removed, "
-        f"{stats.archived} newly archived ({stats.seconds:.1f}s)"
+        f"{stats.archived} newly archived, {stats.reparsed} re-read from bundles "
+        f"({stats.seconds:.1f}s)"
     )
     click.echo(f"Index: {session_index.default_index_path()}")
 

@@ -198,3 +198,46 @@ def test_cli_index_archive_option(env: dict, monkeypatch: pytest.MonkeyPatch) ->
     result = runner.invoke(cli, args, env={"GPTME_SESSIONS_INDEX": str(env["index"])})
     assert result.exit_code == 0, result.output
     assert json.loads(result.output.splitlines()[-1])["archived"] == 1
+
+
+def test_version_bump_with_archives_reparses_from_the_bundle(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    before = _rows(index, "SELECT path, session_name, project FROM sessions ORDER BY path")
+
+    real = session_index.render_turn
+    monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
+    monkeypatch.setattr(session_index, "render_turn", lambda msg: "v2 " + real(msg))
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert (stats.reparsed, stats.archived, stats.removed) == (1, 0, 0)
+    assert _citations(index, "v2 find the zebra")  # re-rendered by the current parser
+    assert _rows(index, "SELECT path, session_name, project FROM sessions ORDER BY path") == before
+    assert _rows(index, "SELECT count(*) FROM sessions WHERE archived_at IS NOT NULL") == [(1,)]
+    with closing(session_index.open_reader(index)) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM turns_fts WHERE turns_fts MATCH 'zebra'"
+        ).fetchone() == (1,)
+
+
+def test_version_bump_keeps_carried_rows_when_the_bundle_is_damaged(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    before = _citations(index, "zebra")
+    for bundle in env["bundles"].glob(f"*{archive.BUNDLE_SUFFIX}"):
+        bundle.chmod(0o644)
+        bundle.write_bytes(b"damaged")
+
+    monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert stats.reparsed == 0
+    assert _citations(index, "zebra") == before

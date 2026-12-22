@@ -154,6 +154,30 @@ def verify_members(bundle: Path, expected: Mapping[str, str]) -> set[str]:
     return ok
 
 
+def iter_verified(bundle: Path, expected: Mapping[str, str]) -> Iterator[tuple[str, bytes]]:
+    """``(arcname, bytes)`` for each requested member whose sha256 verifies.
+
+    One sequential pass over the bundle. A damaged bundle ends the iteration
+    after the members that were fine.
+    """
+    seen = 0
+    try:
+        with tarfile.open(bundle, "r:xz") as tar:
+            for info in tar:
+                want = expected.get(info.name)
+                handle = tar.extractfile(info) if want is not None else None
+                if handle is None:
+                    continue
+                data = handle.read()
+                if hashlib.sha256(data).hexdigest() == want:
+                    yield info.name, data
+                seen += 1
+                if seen == len(expected):
+                    break
+    except (OSError, tarfile.TarError, EOFError):
+        return
+
+
 def read_member(bundle: Path, arcname: str) -> bytes:
     """Bytes of one sealed transcript."""
     try:
