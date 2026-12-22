@@ -453,6 +453,7 @@ def classify_file(
                 "layer": "unknown",
                 "name": _safe_metadata(rel.stem),
                 "supersedes": None,
+                "inspected": False,
             },
             migration_preview={
                 "action": "refuse",
@@ -551,6 +552,7 @@ def _unreadable_dir_verdict(dir_path: Path, *, base: Path) -> Verdict:
             "layer": "unknown",
             "name": _safe_metadata(rel.name or base.name),
             "supersedes": None,
+            "inspected": False,
         },
         migration_preview={
             "action": "refuse",
@@ -578,6 +580,7 @@ def _unreadable_file_verdict(file_path: Path, *, base: Path) -> Verdict:
             "layer": "unknown",
             "name": _safe_metadata(rel.stem or rel.name),
             "supersedes": None,
+            "inspected": False,
         },
         migration_preview={
             "action": "refuse",
@@ -672,6 +675,11 @@ def _mark_conflicts(result: AuditResult) -> None:
     """Detect same-name entries across layers; record resolution by nearest root."""
     by_name: dict[str, list[Verdict]] = {}
     for verdict in result.verdicts:
+        # A refusal that inspected nothing (unreadable directory/file, symlink)
+        # names a filesystem entry, not a memory entry: it cannot substantiate a
+        # cross-layer name collision.
+        if verdict.provenance.get("inspected") is False:
+            continue
         by_name.setdefault(verdict.provenance["name"], []).append(verdict)
 
     for name, verdicts in by_name.items():

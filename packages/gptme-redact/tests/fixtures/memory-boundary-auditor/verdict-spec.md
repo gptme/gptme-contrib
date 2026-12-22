@@ -64,6 +64,10 @@ the spec it must satisfy.
         "supersedes": {
           "type": ["string", "null"],
           "description": "Name of an entry this one supersedes, if any."
+        },
+        "inspected": {
+          "type": "boolean",
+          "description": "False for a fail-closed refusal whose entry could not be inspected (unreadable directory or file, symlink). Its name is a filesystem entry, not a memory entry, so it never counts as a cross-layer name collision."
         }
       }
     },

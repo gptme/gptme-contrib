@@ -853,3 +853,96 @@ def test_unreadable_audit_root_is_named(tmp_path: Path):
         assert not any(item["path"] == "." for item in preview.requires_operator)
     finally:
         root.chmod(0o755)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable directories",
+)
+def test_unreadable_directory_does_not_fabricate_a_name_collision(tmp_path: Path):
+    """An uninspected refusal names a path entry, not a memory entry.
+
+    ``_mark_conflicts`` grouped the refusal's bare basename with a durable
+    entry of the same name in another layer, reporting layered-root shadowing
+    that does not exist and warning the real entry that it lost.
+    """
+    ws = tmp_path / "workspace"
+    locked = ws / "locked"
+    locked.mkdir(parents=True)
+    (locked / "leak.md").write_text("password: hunter2hunter2xx\n", encoding="utf-8")
+    durable = ws / "project" / "locked.md"
+    durable.parent.mkdir()
+    durable.write_text(
+        "---\nstatus: durable\nname: locked\n---\nSafe note.\n", encoding="utf-8"
+    )
+
+    locked.chmod(0o000)
+    try:
+        result = audit_workspace(tmp_path)
+        assert result.conflicts == []
+        verdict = _verdict_by_suffix(result, "workspace/project/locked.md")
+        assert not any(
+            "name collision" in warning
+            for warning in verdict.migration_preview["warnings"]
+        )
+        assert verdict.migration_preview["action"] == "migrate_verbatim"
+
+        preview = preview_migration(tmp_path)
+        assert preview.conflicts == []
+        # The refusal itself still blocks the migration.
+        assert preview.safe_to_proceed is False
+    finally:
+        locked.chmod(0o755)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="POSIX non-root permissions required to test unreadable files",
+)
+def test_unreadable_file_does_not_fabricate_a_name_collision(tmp_path: Path):
+    """An unreadable file's stem is not a memory name it can shadow with."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    locked = ws / "locked.md"
+    locked.write_text("password: hunter2hunter2xx\n", encoding="utf-8")
+    durable = ws / "project" / "locked.md"
+    durable.parent.mkdir()
+    durable.write_text(
+        "---\nstatus: durable\nname: locked\n---\nSafe note.\n", encoding="utf-8"
+    )
+
+    locked.chmod(0o000)
+    try:
+        result = audit_workspace(tmp_path)
+        assert result.conflicts == []
+        verdict = _verdict_by_suffix(result, "workspace/project/locked.md")
+        assert not any(
+            "name collision" in warning
+            for warning in verdict.migration_preview["warnings"]
+        )
+        assert preview_migration(tmp_path).safe_to_proceed is False
+    finally:
+        locked.chmod(0o644)
+
+
+def test_symlink_refusal_does_not_fabricate_a_name_collision(tmp_path: Path):
+    """A symlink refusal is not a memory entry that can collide by name."""
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "note.md").write_text("ok\n", encoding="utf-8")
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "locked").symlink_to(target, target_is_directory=True)
+    durable = ws / "project" / "locked.md"
+    durable.parent.mkdir()
+    durable.write_text(
+        "---\nstatus: durable\nname: locked\n---\nSafe note.\n", encoding="utf-8"
+    )
+
+    result = audit_workspace(tmp_path)
+    assert result.conflicts == []
+    verdict = _verdict_by_suffix(result, "workspace/project/locked.md")
+    assert not any(
+        "name collision" in warning for warning in verdict.migration_preview["warnings"]
+    )
+    assert preview_migration(tmp_path).safe_to_proceed is False
