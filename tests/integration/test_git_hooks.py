@@ -779,6 +779,25 @@ class TestUpstreamOnFork:
         )
         assert result.returncode == 0
 
+    def test_allows_every_push_url_of_tracked_remote(self, hook_env):
+        # git runs pre-push once per push URL; a mirror URL must not be refused.
+        self._track_fork(hook_env, "feat-x")
+        mirror = "git@gitlab.com:fork/mirror.git"
+        for url in (self.FORK_URL, mirror):
+            subprocess.run(
+                ["git", "remote", "set-url", "--add", "--push", "fork", url],
+                cwd=hook_env,
+                check=True,
+                capture_output=True,
+                env=_clean_git_env(),
+            )
+        stdin = "refs/heads/feat-x abc123 refs/heads/feat-x 0000"
+        for url in (self.FORK_URL, mirror):
+            result = self._run(hook_env, "fork", url, stdin)
+            assert result.returncode == 0, result.stdout + result.stderr
+        result = self._run(hook_env, "origin", self.ORIGIN_URL, stdin)
+        assert result.returncode == 1, result.stdout
+
     def test_error_does_not_echo_credentialed_urls(self, hook_env):
         self._track_fork(hook_env, "feat-x")
         token = "ghp_notarealtoken_leakcheck_1234567890"
