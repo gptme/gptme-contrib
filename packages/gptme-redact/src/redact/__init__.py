@@ -121,7 +121,7 @@ _GLUED_SECRET_NAME = (
 _SECRET_NAME_BODY = (
     r"(?:(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)"
     r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL"
-    r"|SECRETS|PASSWORDS|PASSWDS|CREDENTIALS"
+    r"|SECRETS|PASSWORDS|PASSWDS|CREDENTIALS|MYSQL_PWD"
     rf"|{_GLUED_SECRET_NAME}"
     rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
     rf"|{_PASS_PREFIX}_PASS)"
@@ -1127,10 +1127,14 @@ _CODE_EXPRESSION_VALUE_RE = re.compile(
     r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[[^\[\]\n]*\][;,]?\Z"
     r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[['\"][^\n]*"
     r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+;\Z"
+    # A known code receiver needs a multi-segment tail (``process.env.OPENAI_API_KEY``,
+    # ``response.data.accessToken``). A two-word dotted value such as
+    # ``APIKEY=client.secret`` is a credential, not a member path.
     r"|(?:this|self|window|document|globalThis|process|os|sys|localStorage"
     r"|sessionStorage|req|res|request|response|config|settings|options|opts"
     r"|ctx|context|params|props|state|env|environ|headers|client|api)"
-    r"\.[A-Za-z_$][\w$.]*)\Z"  # known code receiver prefix
+    r"\.[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)"
+    r"(?:\.[A-Za-z_$][\w$]*)*)\Z"
 )
 
 

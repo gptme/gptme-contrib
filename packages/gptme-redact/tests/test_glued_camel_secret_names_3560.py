@@ -55,7 +55,6 @@ def test_non_credential_names_stay_unflagged(text: str):
     # ``blocked`` False, so asserting only ``not r.blocked`` could not tell the
     # two apart. Other layers (e.g. the home-path rule on OLDPWD) may still fire.
     assert not [f for f in r.findings if f.category == "secret_assignment"], r.findings
-    assert not r.blocked
 
 
 # Ordinary source excerpts assign credential-named variables from other code.
@@ -104,6 +103,12 @@ def test_glued_env_names_reach_the_env_layer():
         "PASSWORD = a[b]c{d}",
         "PASSWORD = abc('def",
         "apiKey: Zq8xK2mP(v)Lw4RtY7nBc",
+        # Tight env assignment stays CRITICAL: a two-word dotted value is not a
+        # member path (in-band review P2).
+        "APIKEY=client.secret",
+        # Suffixed MYSQL_PWD agrees with the env layer (in-band review P2).
+        f"FOO_MYSQL_PWD={SECRET}",
+        f"export FOO_MYSQL_PWD={SECRET}",
     ],
 )
 def test_credentials_with_brackets_still_block(text: str):
