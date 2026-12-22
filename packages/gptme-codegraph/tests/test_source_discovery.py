@@ -220,6 +220,20 @@ def test_iter_source_files_self_ignoring_directory_matches_its_children(tmp_path
     assert core._iter_source_files(repo) == []
 
 
+def test_iter_source_files_self_ignoring_dir_keeping_its_gitignore(tmp_path):
+    # `*` plus `!.gitignore` keeps the .gitignore tracked and is the same
+    # self-ignoring directory as a bare `*`; the re-included file is not a
+    # source and must not change the answer (gptme/gptme-contrib#3616 review).
+    repo = _repo(tmp_path / "repo")
+    env = repo / "env"
+    (env / "lib").mkdir(parents=True)
+    (env / ".gitignore").write_text("*\n!.gitignore\n")
+    (env / "lib" / "mod.py").write_text("def f():\n    pass\n")
+    _git(repo, "add", "-f", "env/.gitignore")
+    assert [p.name for p in core._iter_source_files(env / "lib")] == ["mod.py"]
+    assert [p.name for p in core._iter_source_files(env)] == ["mod.py"]
+
+
 def test_iter_source_files_parent_ignored_sources_stay_unindexed(tmp_path):
     # A parent rule that ignores a directory's sources (`gen/*.py`) is not the
     # directory ignoring itself. The empty git listing stays authoritative, and

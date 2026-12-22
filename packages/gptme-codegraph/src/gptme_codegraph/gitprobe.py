@@ -122,10 +122,15 @@ def _contents_ignored(directory: Path, prefix: str) -> bool:
     work-tree top level) names. An allowlist ``.gitignore`` (``*`` plus
     negations) keeps some children unignored and is unaffected. Any probe
     failure answers ``False``.
+
+    The directory's own ``.gitignore`` is not a child here: it is not a source,
+    and a ``*`` rule that re-includes it (``!.gitignore``) says nothing about
+    the contents. Counting it made ``*`` and ``*`` plus ``!.gitignore`` behave
+    differently for the same directory.
     """
     base = os.path.realpath(directory)
     try:
-        names = os.listdir(base)
+        names = [n for n in os.listdir(base) if n != ".gitignore"]
     except OSError:
         return False
     if not names:
@@ -150,6 +155,10 @@ def _contents_ignored(directory: Path, prefix: str) -> bool:
     expected = os.fsencode(prefix + ".gitignore")
     fields = [f for f in result.stdout.split(b"\0") if f]
     if len(fields) != 4 * len(names):  # not every child matched
+        return False
+    # ``--no-index`` also reports a negated pattern (``!keep.py``) as a match,
+    # and that says the opposite of ignored.
+    if any(pattern.startswith(b"!") for pattern in fields[2::4]):
         return False
     return all(source == expected for source in fields[0::4])
 
