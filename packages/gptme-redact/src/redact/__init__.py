@@ -1148,7 +1148,7 @@ def _code_expression_re(*, bare_call: bool) -> re.Pattern[str]:
         r"|sessionStorage|req|res|request|response|config|settings|options|opts"
         r"|ctx|context|params|props|state|env|environ|headers|client|api)"
         r"\.[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)"
-        r"(?:\.[A-Za-z_$][\w$]*)*)\Z"
+        r"(?:\.[A-Za-z_$][\w$]*)*[;,]?)\Z"
     )
 
 

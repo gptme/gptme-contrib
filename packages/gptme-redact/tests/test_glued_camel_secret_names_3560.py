@@ -68,6 +68,8 @@ def test_non_credential_names_stay_unflagged(text: str):
         "const accessToken=response.data.accessToken;",
         "const clientSecret = config.clientSecret;",
         "apiKey: process.env.OPENAI_API_KEY",
+        "apiKey: process.env.OPENAI_API_KEY,",
+        "  apiKey: process.env.OPENAI_API_KEY,",
         "refreshToken = localStorage.getItem('refreshToken')",
         'PASSWORD = os.environ["PASSWORD"]',
         "password = getUserPassword()",
