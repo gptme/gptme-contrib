@@ -1039,10 +1039,13 @@ A trusted Twitter user has mentioned @{twitter_handle} with what looks like a ta
 Tweet details: {detail}
 
 **How to handle:**
-1. Read the mention carefully — what is the user asking for?
-2. Determine if this is actionable (code change, research, answer, etc.)
-3. If actionable: do the work, then reply to the tweet with results
-4. If not actionable: reply explaining why or asking for clarification
+1. Read the thread before you write anything. One page is enough: it costs up to 11 of the shared ~150 daily X reads, and the env helper supplies the tokens and the read meter.
+   `cd {workspace} && source scripts/runs/twitter/read-budget-env.sh && uv run python3 gptme-contrib/scripts/twitter/twitter.py thread TWEET_ID --limit 10 --max-pages 1`
+   Find what the mention replies to or quotes. If a post has an image, video or link, open it before you reply about it.
+2. Work out what the user is asking for: code change, research, an answer, or just banter.
+3. If actionable: do the work, then reply with the result. Check every number you cite against real data, and say which numbers you have not checked.
+4. Match the thread's register: short and plain for banter, concrete for technical questions. Don't open with a filler acknowledgement ("Fair.", "Great question").
+5. If it isn't actionable, reply to explain why or to ask for what you need. Not replying is also fine.
 
 To post the tweet reply:
 ```bash
