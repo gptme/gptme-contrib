@@ -40,16 +40,32 @@ def _only_quiet_steps_around_commit(command: str) -> bool:
     return all(has_git_commit_command(s) or _QUIET_STEP_RE.match(s) for s in _steps(command))
 
 
-# -q / --quiet, alone or bundled ("-qm"), outside quoted text.
-_QUIET_FLAG_RE = re.compile(r"(?<!\S)(?:--quiet|-[A-Za-z]*q[A-Za-z]*)(?!\S)")
+# Short git flags that take the rest of the token as their value ("-mquiet").
+_SHORT_VALUE_FLAGS = frozenset("mFCctS")
+
+
+def _asks_quiet(step: str) -> bool:
+    """True when a short-flag cluster asks for quiet ("-q", "-qm", "-aq").
+
+    "q" counts only before a value-taking flag: "-mquiet" passes "quiet" as the
+    message and "-mq" passes "q", so neither is a quiet commit.
+    """
+    for token in _mask_quoted(step).split():
+        if token == "--quiet":
+            return True
+        if not token.startswith("-") or token.startswith("--"):
+            continue
+        for char in token[1:]:
+            if char == "q":
+                return True
+            if char in _SHORT_VALUE_FLAGS:
+                break
+    return False
 
 
 def _has_quiet_commit(command: str) -> bool:
     """A quiet commit prints no "[branch sha]" line, so any such line is another step's."""
-    return any(
-        has_git_commit_command(s) and _QUIET_FLAG_RE.search(_mask_quoted(s))
-        for s in _steps(command)
-    )
+    return any(has_git_commit_command(s) and _asks_quiet(s) for s in _steps(command))
 
 
 def _prints_after_commit(command: str) -> bool:
@@ -111,9 +127,15 @@ def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
             _record_created_prs(output, "run_command", prs_submitted, pr_urls, detail_by_value)
         if not has_git_commit_command(command):
             continue
-        # A failed command or a failed commit proves nothing, even when an
-        # earlier step printed an old line with the stated subject.
-        if exit_code not in (0, None) or _COMMIT_FAILED_RE.search(output):
+        # A failed commit proves nothing, even when an earlier step printed an
+        # old line with the stated subject.
+        if _COMMIT_FAILED_RE.search(output):
+            continue
+        # A nonzero exit means some step failed. When the other steps are only
+        # git/cd setup (a push that failed, say), they print no "[branch sha]"
+        # line, so a matching line is still git's own and the commit stands.
+        # Any other step may have printed it, so skip rather than guess.
+        if exit_code not in (0, None) and not _only_quiet_steps_around_commit(command):
             continue
         # Earlier parts of a compound command can print old "[branch sha] subject"
         # lines. Prefer lines whose subject this command asked to commit.

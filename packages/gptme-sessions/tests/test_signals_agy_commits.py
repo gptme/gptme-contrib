@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from gptme_sessions.agy import agy_command_results
+from gptme_sessions.agy_signals import _has_quiet_commit
 from gptme_sessions.signals import extract_from_path
 
 PR_URL = "https://github.com/gptme/gptme-contrib/pull/3430"
@@ -260,6 +261,38 @@ def test_repeated_stated_subject_ignores_stale_line_before_both(tmp_path: Path) 
         "[main aaaa] chore: bump\r\n[main 1111111] chore: bump\r\n[main 2222222] chore: bump",
     )
     assert result["git_commits"] == ["chore: bump (1111111)", "chore: bump (2222222)"]
+
+
+def test_failed_push_does_not_erase_the_commit(tmp_path: Path) -> None:
+    # The commit landed; the push after it failed. Quiet git steps print no
+    # "[branch sha]" line, so git's own line still proves the commit.
+    result = _extract(
+        tmp_path,
+        "git commit -m 'fix: y' && git push",
+        "[main abc1234] fix: y\r\nerror: failed to push some refs to 'origin'",
+        code=1,
+    )
+    assert result["git_commits"] == ["fix: y (abc1234)"]
+
+
+def test_failed_step_that_may_print_before_commit_is_not_credited(tmp_path: Path) -> None:
+    # exit 1 with a printing step in the compound: the line may be cat's, and
+    # the commit may never have run.
+    result = _extract(
+        tmp_path,
+        "cat notes/last-run.txt && git commit -m 'fix: y'",
+        "[main 1111111] fix: y",
+        code=1,
+    )
+    assert result["git_commits"] == []
+
+
+def test_attached_short_argument_is_not_a_quiet_flag() -> None:
+    # "-mquiet" passes "quiet" as the message; only a cluster char is a flag.
+    assert not _has_quiet_commit("git commit -mquiet")
+    assert not _has_quiet_commit("git commit -mq")
+    assert _has_quiet_commit("git commit -qm 'fix: y'")
+    assert _has_quiet_commit("git commit --quiet -m 'fix: y'")
 
 
 @pytest.mark.parametrize(
