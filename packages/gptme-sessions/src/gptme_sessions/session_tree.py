@@ -900,11 +900,13 @@ def _make_subagent_node(
 
     child_records = parse_trajectory(child_path)
     visited.add(str(child_path.resolve()))
-    spawn_depth = (
-        depth_override
-        if depth_override is not None
-        else int(meta.get("spawnDepth", parent_depth + 1) or parent_depth + 1)
-    )
+    if depth_override is not None:
+        spawn_depth = depth_override
+    else:
+        try:
+            spawn_depth = int(meta.get("spawnDepth") or parent_depth + 1)
+        except (TypeError, ValueError):
+            spawn_depth = parent_depth + 1
     return SubagentNode(
         session_id=str(meta.get("session_id") or child_path.stem),
         agent_type=meta.get("agentType"),

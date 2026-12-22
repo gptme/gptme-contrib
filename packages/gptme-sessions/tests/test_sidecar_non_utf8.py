@@ -7,7 +7,7 @@ from pathlib import Path
 
 from gptme_sessions.judge import write_alignment_grade
 from gptme_sessions.record import SessionRecord
-from gptme_sessions.session_tree import _collect_local_subagents
+from gptme_sessions.session_tree import _collect_local_subagents, read_session_tree
 from gptme_sessions.spans import extract_spans_from_cc_jsonl
 from gptme_sessions.store import SessionStore
 
@@ -172,3 +172,25 @@ def test_write_alignment_grade_skips_non_dict_trajectory_ref(tmp_path: Path) -> 
     loaded = store.load_all()
     assert len(loaded) == 1
     assert loaded[0].llm_judge_score == 0.9
+
+
+def test_read_session_tree_tolerates_invalid_spawn_depth(tmp_path: Path) -> None:
+    """Non-numeric spawnDepth on a tool-linked sidecar should fall back, not crash."""
+    parent_jsonl = tmp_path / "session-5.jsonl"
+    tool_use_entry = {
+        "type": "assistant",
+        "message": {"content": [{"type": "tool_use", "id": "tu-1", "name": "Agent", "input": {}}]},
+    }
+    parent_jsonl.write_text(json.dumps(tool_use_entry) + "\n", encoding="utf-8")
+
+    sub_dir = tmp_path / "session-5" / "subagents"
+    sub_dir.mkdir(parents=True)
+
+    (sub_dir / "agent-1.jsonl").write_text("", encoding="utf-8")
+    (sub_dir / "agent-1.meta.json").write_text(
+        json.dumps({"toolUseId": "tu-1", "spawnDepth": "two"}), encoding="utf-8"
+    )
+
+    tree = read_session_tree(parent_jsonl)
+
+    assert [child.spawn_depth for child in tree.subagents] == [1]
