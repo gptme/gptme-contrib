@@ -934,9 +934,17 @@ def publish_review(
         isinstance(entry, dict) and entry.get("non_blocking") is True
         for entry in advisories
     ):
+        try:
+            threads = _io.fetch_review_threads(repo, number)
+        except ReviewError as exc:
+            # Unreadable thread state would make the demotion aliases wrong;
+            # refuse the run like the marker read below, keeping the bool
+            # contract so direct hosts skip cleanly instead of crashing.
+            print_error(f"error: {exc}; not publishing this run")
+            return False
         aliases = demoted_thread_identities(
             final_state,
-            _io.fetch_review_threads(repo, number),
+            threads,
             reviewer_login=_io.REVIEWER_IDENTITY.login,
             marker_namespace=_io.MARKER_NAMESPACE,
         )
