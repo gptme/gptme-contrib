@@ -136,6 +136,7 @@ from gptme_review.sweep_outcome import (  # noqa: F401
     print_error,
     single_line,
 )
+from gptme_review.thread_fetch import ThreadListUnreadable, fetch_thread_list
 
 #: Imported for ``review_main``, which reaches them only through ``_io``: a peer
 #: bound with :func:`default_io` falls back to these module globals.
@@ -1981,8 +1982,8 @@ def fetch_review_threads(
     distinguish "thread genuinely absent" from "GitHub eventual-consistency lag".
 
     Raises `ReviewError` when no attempt could read the first page — an
-    unreadable list must never be treated as empty. If an earlier attempt was
-    readable, its result is returned instead of raising.
+    unreadable list is never treated as empty. If an earlier attempt was
+    readable, its result is returned instead.
     """
     owner, _, name = repo.partition("/")
 
@@ -2067,62 +2068,19 @@ def fetch_review_threads(
                     threads.append(_thread_node_to_dict(node))
         return threads, declared_total, readable
 
-    threads: list[dict] = []
-    declared_total: int | None = None
-    readable = False
-    # The last attempt whose first page WAS readable. A later attempt can be
-    # unreadable (transient 502) while an earlier one returned a usable list —
-    # typically right after publish, when lag and retries coincide. Keep it so
-    # one bad attempt does not discard a readable list and refuse the run.
-    last_readable: tuple[list[dict], int | None] | None = None
-    for attempt in range(_max_retries):
-        threads, declared_total, readable = _fetch_once()
-        if not readable:
-            # The first page could not be read: that is "unknown", not "no
-            # threads". Retry, then fail closed below (gptme-contrib#3575).
-            if attempt < _max_retries - 1:
-                print(
-                    f"WARNING: fetch_review_threads({repo}#{number}): the review "
-                    f"thread list could not be read. Retrying in "
-                    f"{_retry_delay:.0f}s (attempt {attempt + 1}/{_max_retries}).",
-                    file=sys.stderr,
-                )
-                time.sleep(_retry_delay)
-            continue
-        last_readable = (threads, declared_total)
-        if declared_total is None or declared_total <= len(threads):
-            break
-        if attempt < _max_retries - 1:
-            print(
-                f"WARNING: fetch_review_threads({repo}#{number}): fetched "
-                f"{len(threads)}/{declared_total} threads — GitHub eventual-consistency "
-                f"lag (both first: and last: queries missed a recently-published "
-                f"thread). Retrying in {_retry_delay:.0f}s (attempt {attempt + 1}/"
-                f"{_max_retries}).",
-                file=sys.stderr,
-            )
-            time.sleep(_retry_delay)
-
-    # An unreadable list is not an empty one: returning [] here would make
-    # reconciliation re-post findings that already have live threads, lose
-    # dismissal memory for the run, and leave superseded threads open. Same
-    # contract as `_find_all_marker_comments`.
-    if not readable:
-        if last_readable is None:
-            raise ReviewError(
-                f"cannot read review threads for {repo}#{number} after "
-                f"{_max_retries} attempt(s); refusing to treat an unreadable thread "
-                "list as empty"
-            )
-        # An earlier attempt read the list fine; only the final retry failed.
-        # Use that readable result rather than refusing the whole run.
-        threads, declared_total = last_readable
-        print(
-            f"WARNING: fetch_review_threads({repo}#{number}): the last attempt "
-            f"could not read the review thread list; using the earlier readable "
-            f"result ({len(threads)} thread(s)).",
-            file=sys.stderr,
+    # An unreadable list is not an empty one: returning [] would re-post
+    # findings that already have live threads, lose dismissal memory and leave
+    # superseded threads open. Same contract as `_find_all_marker_comments`.
+    try:
+        threads, declared_total = fetch_thread_list(
+            _fetch_once,
+            label=f"fetch_review_threads({repo}#{number})",
+            subject=f"{repo}#{number}",
+            max_retries=_max_retries,
+            retry_delay=_retry_delay,
         )
+    except ThreadListUnreadable as exc:
+        raise ReviewError(str(exc)) from exc
 
     # Warn if the retries still didn't recover all threads — both first: and
     # last: queries can miss a freshly-published thread during GitHub's
