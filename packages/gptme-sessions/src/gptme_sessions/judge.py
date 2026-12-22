@@ -1222,10 +1222,17 @@ def write_alignment_grade(
                 try:
                     traj_ref = json.loads(traj_ref_path.read_text(encoding="utf-8"))
                     if isinstance(traj_ref, dict):
-                        if not record.trajectory_path and traj_ref.get("trajectory_path"):
-                            record.trajectory_path = traj_ref["trajectory_path"]
+                        # Both fields are str on the record; a sidecar holding
+                        # another type (list, int) must not be persisted as-is.
+                        ref_path = traj_ref.get("trajectory_path")
+                        if not record.trajectory_path and ref_path and isinstance(ref_path, str):
+                            record.trajectory_path = ref_path
                         backend = traj_ref.get("backend")
-                        if backend and (not record.harness or record.harness == "unknown"):
+                        if (
+                            backend
+                            and isinstance(backend, str)
+                            and (not record.harness or record.harness == "unknown")
+                        ):
                             record.harness = backend
                 except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                     pass
