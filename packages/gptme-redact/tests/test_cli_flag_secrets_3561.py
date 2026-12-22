@@ -89,6 +89,26 @@ V = "Zq8xK2mP9vLw4RtY7nBc"
             f"tool --client-secret {V} --api-key {V}",
             "tool --client-secret [REDACTED:cli_flag_secret] --api-key [REDACTED:cli_flag_secret]",
         ),
+        # Credential shapes that the prose check used to swallow: a digit-free
+        # bounded metavar/lowercase word is prose, anything else is a secret.
+        (
+            "app --token J5K8Q2W9R4T7Y1U3X6",
+            "app --token [REDACTED:cli_flag_secret]",
+        ),
+        (
+            "app --password correcthorsebatterystaple",
+            "app --password [REDACTED:cli_flag_secret]",
+        ),
+        # An unquoted command substitution is a value: a literal in its body
+        # must be masked and block, not be skipped entirely.
+        (
+            "app --password $(echo Zq8xK2mP9vLw4RtY7nBc)",
+            "app --password [REDACTED:cli_flag_secret]",
+        ),
+        (
+            "app --password `echo Zq8xK2mP9vLw4RtY7nBc`",
+            "app --password [REDACTED:cli_flag_secret]",
+        ),
     ],
 )
 def test_cli_flag_secret_is_masked_and_blocks(text: str, expected: str) -> None:
@@ -118,7 +138,13 @@ def test_cli_flag_secret_is_masked_and_blocks(text: str, expected: str) -> None:
         "sshpass -f pw.txt ssh -p 2222 host",
         "docker buildx build --secret id=npmrc,src=.npmrc .",  # a reference
         "docker service create --secret my_db_password_ref img",
-        "gh auth login --token $(gh auth token)",
+        # Tokenizer knobs, not credentials: masking these blocked benign
+        # training commands.
+        'train.py --pad-token "<pad>"',
+        'train.py --eos_token "</s>"',
+        'train.py --bos-token "<s>"',
+        'train.py --unk_token "<unk>"',
+        'train.py --sep-token "<sep>"',
     ],
 )
 def test_non_secret_flags_are_untouched(text: str) -> None:
@@ -133,6 +159,8 @@ def test_non_secret_flags_are_untouched(text: str) -> None:
         'gh auth login --token "$GH_TOKEN"',
         "app --password ${DB_PASSWORD}",
         'gh auth login --token "$(gh auth token)"',
+        # The unquoted form is now masked too (it used to leak untouched).
+        "gh auth login --token $(gh auth token)",
         "use the --password flag",
         "the --password argument is required",
         "  --password PASSWORD   Database password",

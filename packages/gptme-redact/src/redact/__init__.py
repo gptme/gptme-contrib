@@ -328,12 +328,15 @@ _ESCAPED_JSON_ASSIGNMENT_PATTERNS = [
 # ``curl -u user:pass``. The assignment patterns only accept ``=``/``:`` as a
 # separator, and command lines are common transcript content.
 # The value is one shell word, quoted or not. An unquoted value may not start
-# with ``-`` so ``--token --verbose`` does not mask the next flag, nor with
-# ``$(`` (an unquoted command substitution holds no literal).
+# with ``-`` so ``--token --verbose`` does not mask the next flag. An unquoted
+# command substitution (``--password $(cat pw)``, ``--password `cat pw```) is a
+# value too: masking it whole lets the severity check look inside the body, and
+# skipping it entirely leaked a literal (``$(echo Zq8x...)``).
 _CLI_VALUE = (
     r"(?P<quote>['\"])?"
     r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
-    r"|(?!\$\()[^\s'\"`;|&<>()\-][^\s'\"`;|&<>()]*))"
+    r"|(?:(?:\$\([^()\r\n]*\)|`[^`\r\n]*`)[^\s'\"`;|&<>()]*"
+    r"|(?!\$\()[^\s'\"`;|&<>()\-][^\s'\"`;|&<>()]*)))"
     r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)))"
 )
 # Shell joins adjacent fragments into one word (``"$PREFIX"'tail'``,
@@ -376,10 +379,15 @@ _MYSQL = r"(?<![\w-])(?:mysql|mysqldump|mysqladmin|mariadb)(?![\w-])"
 # Docker/BuildKit (``--secret id=npmrc,src=.npmrc``), so ``secret`` needs a
 # prefix. A space separator is prose-like, so short or placeholder values
 # are downgraded to HIGH as for ``key: value``.
+# ``token`` is also a tokenizer knob (``--pad-token``, ``--eos_token``,
+# ``--bos-token``, ``--unk-token``, ``--sep-token``, ``--cls-token``,
+# ``--mask-token``), so those segments are not a secret prefix.
 _LONG_FLAG = (
     r"(?<![\w-])--(?!no[-_])"
-    r"(?:(?:[a-z0-9]+[-_])*(?:password|passwd|token|api[-_]?key|secret[-_]key"
-    r"|secret[-_]access[-_]key)|(?:[a-z0-9]+[-_])+secret)"
+    r"(?:(?:[a-z0-9]+[-_])*(?:password|passwd|api[-_]?key|secret[-_]key"
+    r"|secret[-_]access[-_]key)"
+    r"|(?:[a-z0-9]+[-_])+secret"
+    r"|(?:(?!(?:pad|eos|bos|unk|sep|cls|mask)[-_])[a-z0-9]+[-_])*token)"
     r"(?![\w-])(?P<sep>[ \t]+)"
 )
 # Short flags are ambiguous (``-p 8080``), so only for commands where they
@@ -430,11 +438,14 @@ _CLI_FLAG_PATTERNS = [
 _SHELL_VAR_REF_RE = re.compile(
     r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})\Z"
 )
-_COMMAND_SUBST_RE = re.compile(r"\$\((?P<a>[^()`]*)\)\Z|`(?P<b>[^`]*)`\Z")
+_COMMAND_SUBST_RE = re.compile(r"\$\((?P<a>[^()`]*)\)|`(?P<b>[^`]*)`")
 _LITERAL_IN_SUBST_RE = re.compile(r"(?=[^\s'\"]*[A-Za-z])(?=[^\s'\"]*\d)[^\s'\"/]{12,}")
 # Prose and ``--help`` metavars after a long flag: ``--password PASSWORD``,
-# ``the --password argument``.
-_CLI_PROSE_VALUE_RE = re.compile(r"[A-Z][A-Z0-9_]*|[a-z]+[.,;:!?)]*")
+# ``the --password argument``. Metavars carry no digits and prose words are
+# short: an unbounded match also swallowed credential shapes such as a base32
+# ``J5K8Q2W9R4T7Y1U3X6`` or a lowercase passphrase, downgrading them to HIGH so
+# they did not block.
+_CLI_PROSE_VALUE_RE = re.compile(r"[A-Z][A-Z_]{0,19}|[a-z]{1,12}[.,;:!?)]*")
 
 # --- Layer 2 deny-list -------------------------------------------------------
 # Ordering matters: specific high-severity patterns run before generic
