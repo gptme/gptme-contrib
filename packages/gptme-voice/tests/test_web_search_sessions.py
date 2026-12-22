@@ -306,3 +306,27 @@ def test_stale_eviction_keeps_a_replacement_web_search_flag(
         assert server._prewarm_web_search["+15551212"] is False
 
     asyncio.run(exercise())
+
+
+def test_failed_prewarm_does_not_drop_a_replacement_web_search_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A failed older prewarm must leave the replacement's flag in place."""
+    _hermetic_web_search_config(monkeypatch, enabled=True)
+    _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
+
+    async def exercise() -> None:
+        server = VoiceServer(workspace=str(tmp_path))
+        server._prewarm_web_search["+15551212"] = False
+        replacement = object()
+        server._prewarm_tasks["+15551212"] = replacement  # type: ignore[assignment]
+        monkeypatch.setattr(
+            server,
+            "_build_session_bootstrap",
+            AsyncMock(side_effect=RuntimeError("connect failed")),
+        )
+        await server._prewarm_for_inbound("+15551212")
+        assert server._prewarm_web_search["+15551212"] is False
+        assert server._prewarm_tasks["+15551212"] is replacement
+
+    asyncio.run(exercise())

@@ -257,7 +257,7 @@ async def run_web_search(
                 logger.warning("web_search backend %s raised", backend, exc_info=exc)
                 status, detail = "error", f"{type(exc).__name__}: {exc}"[:200]
             else:
-                if text and not _is_error(text):
+                if text and text.strip() and not _is_error(text):
                     elapsed = round(time.monotonic() - started, 2)
                     logger.info(
                         "web_search() backend=%s status=ok elapsed_s=%s chars=%d",

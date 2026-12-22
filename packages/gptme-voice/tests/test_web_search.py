@@ -45,6 +45,18 @@ async def test_first_backend_answer_is_returned_with_its_name() -> None:
 
 
 @pytest.mark.asyncio
+async def test_whitespace_only_result_falls_through_to_the_next_backend() -> None:
+    def search(query: str, backend: str) -> str:
+        if backend == "perplexity":
+            return " \n"
+        return "snippets"
+
+    result = await run_web_search(QUERY, search=search)
+    assert result["backend"] == "duckduckgo"
+    assert result["results"] == "snippets"
+
+
+@pytest.mark.asyncio
 async def test_error_text_falls_through_to_the_next_backend() -> None:
     def search(query: str, backend: str) -> str:
         if backend == "perplexity":

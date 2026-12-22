@@ -2141,7 +2141,8 @@ class VoiceServer:
             # prior_leg timings for a later fresh call that is not a resume.
             if not stored:
                 self._drop_prior_subagent_status(from_number)
-                self._prewarm_web_search.pop(from_number, None)
+                if self._prewarm_tasks.get(from_number) is asyncio.current_task():
+                    self._prewarm_web_search.pop(from_number, None)
 
     def _register_prewarm_task(self, from_number: str) -> None:
         """Start a pre-warm task for from_number and track it for claiming."""
