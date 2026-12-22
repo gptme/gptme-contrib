@@ -31,7 +31,8 @@ list_dir() {
     elif command -v tree > /dev/null 2>&1; then
         LANG=C tree -a --dirsfirst --noreport ${depth:+-L "$depth"} "$dir" || true
     else
-        find "$dir" ${depth:+-maxdepth "$depth"} | LC_ALL=C sort || true
+        # -H follows a symlinked starting point, as `tree` and the -d guard do.
+        find -H "$dir" ${depth:+-maxdepth "$depth"} | LC_ALL=C sort || true
     fi
 }
 

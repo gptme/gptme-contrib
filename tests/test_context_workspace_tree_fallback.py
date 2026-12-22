@@ -67,6 +67,18 @@ def test_without_tree_lists_the_workspace(tmp_path: Path) -> None:
     assert "./knowledge/a/b/c" not in out
 
 
+def test_without_tree_follows_symlinked_top_level_dir(tmp_path: Path) -> None:
+    ws = _workspace(tmp_path)
+    shared = tmp_path / "shared-people"
+    shared.mkdir()
+    (shared / "alice.md").write_text("x\n")
+    (ws / "people").symlink_to(shared)
+    result = _run(ws, _path_without_tree(tmp_path))
+
+    assert result.returncode == 0, result.stderr
+    assert "./people/alice.md" in result.stdout
+
+
 @pytest.mark.skipif(shutil.which("tree") is None, reason="tree not installed")
 def test_with_tree_reports_missing_dirs_once(tmp_path: Path) -> None:
     ws = _workspace(tmp_path)
