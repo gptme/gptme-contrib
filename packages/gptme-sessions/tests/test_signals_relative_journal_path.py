@@ -137,6 +137,58 @@ def test_extract_signals_cc_bash_heredoc_relative_journal_resolved_against_sessi
     assert sigs["file_writes"] == []
 
 
+def test_extract_signals_cc_bash_heredoc_relative_journal_after_cd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A ``cd worktree && cat >> journal/...`` heredoc resolves against the cd target.
+
+    The redirect runs after the ``cd``, so the file lives in the worktree, not in
+    the session's starting directory. Resolving against the session cwd dropped
+    the write entirely (the isfile guard failed and the path was not a
+    file_write either), so the journal entry vanished from ``journal_paths``.
+    """
+    worktree = tmp_path / "worktree"
+    journal_file = worktree / "journal" / "2026-03-18" / "session.md"
+    journal_file.parent.mkdir(parents=True)
+    journal_file.write_text("entry")
+    start = tmp_path / "start"
+    start.mkdir()
+    analyzer_cwd = tmp_path / "analyzer"
+    analyzer_cwd.mkdir()
+    monkeypatch.chdir(analyzer_cwd)
+
+    msgs = [
+        {
+            "type": "user",
+            "timestamp": "2026-03-18T09:59:00.000Z",
+            "cwd": str(start),
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-03-18T10:00:00.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "Bash",
+                        "input": {
+                            "command": (
+                                f"cd {worktree} && cat >> journal/2026-03-18/session.md"
+                                " << 'EOF'\n## Entry\nEOF"
+                            )
+                        },
+                    }
+                ],
+            },
+        },
+    ]
+    sigs = extract_signals_cc(msgs)
+    assert sigs["journal_paths"] == ["journal/2026-03-18/session.md"]
+    assert sigs["file_writes"] == []
+
+
 def test_extract_signals_cc_bash_heredoc_home_journal_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

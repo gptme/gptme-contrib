@@ -87,6 +87,7 @@ from .shell_parse import (
     _strip_heredoc_bodies,
     command_repo_dir,
     has_git_commit_command,
+    shell_cwd_at,
 )
 from .shell_parse import _gh_api_parse as _gh_api_parse
 from .shell_parse import _COMMIT_CMD_RE as _COMMIT_CMD_RE
@@ -1538,6 +1539,14 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                         for jpath in _shell_parse_heredoc_write_paths(cmd):
                             if not _is_journal_path(jpath):
                                 continue
+                            # The redirect runs at its own point in the command, so
+                            # resolve against the shell's directory *there*: a
+                            # `cd work && cat >> journal/...` moves it, and the
+                            # session cwd is only the starting point. Offsets come
+                            # from the path's first occurrence in the command text
+                            # (the redirect precedes any heredoc body); a path not
+                            # found verbatim leaves the session cwd in place.
+                            write_cwd = shell_cwd_at(cmd, command_cwd, cmd.find(jpath))
                             # Resolve common shell date expansions using
                             # trajectory timestamps (more reliable than wall clock).
                             # Handle both $(date ...) and \$(date ...) (escaped in heredocs).
@@ -1559,8 +1568,8 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                             # every other extractor does (an env-var template is the
                             # exception: it is recorded as the glob match, as before).
                             resolved = os.path.expanduser(jpath)
-                            if not os.path.isabs(resolved) and command_cwd:
-                                resolved = os.path.join(command_cwd, resolved)
+                            if not os.path.isabs(resolved) and write_cwd:
+                                resolved = os.path.join(write_cwd, resolved)
                             # If unresolved ${VAR} remains, glob for a match.
                             # Sort by proximity to session end time (not recency)
                             # to avoid picking a different session's journal.

@@ -8,6 +8,9 @@ Public API
 bash_heredoc_write_paths(cmd) -> list[str]
     Paths written via heredoc in a Bash command (cat/tee with <<).
 
+shell_cwd_at(cmd, cwd, end=None) -> str | None
+    Directory the shell is in at offset ``end`` of cmd, after applying its cds.
+
 has_git_commit_command(cmd) -> bool
     True when cmd contains a git commit or git-safe-commit invocation.
 
@@ -443,6 +446,30 @@ def _subshell_spans(cmd: str) -> list[tuple[int, int]]:
     return spans
 
 
+def shell_cwd_at(cmd: str, cwd: str | None, end: int | None = None) -> str | None:
+    """Working directory of the shell at offset ``end`` (default: end of cmd).
+
+    Starts at ``cwd`` and applies each top-level ``cd <dir>`` that executes
+    before ``end``, so relative steps resolve as the shell would. A ``cd``
+    inside a subshell that has already closed before ``end``, ``(cd x && make)``
+    or ``$(cd x; pwd)``, does not move the parent shell.
+    """
+    end = len(cmd) if end is None else end
+    closed = [(a, b) for a, b in _subshell_spans(cmd) if b < end]
+    steps = [
+        _first_group(m)
+        for m in _CD_RE.finditer(cmd, 0, end)
+        if not any(a < m.end() <= b for a, b in closed)
+    ]
+    here = cwd
+    for step in steps:
+        step = os.path.expanduser(step)
+        here = (
+            step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
+        )
+    return here
+
+
 def command_repo_dir(cmd: str, cwd: str | None = None) -> str | None:
     """Directory a command's ``git commit``/``git push`` runs in.
 
@@ -456,26 +483,11 @@ def command_repo_dir(cmd: str, cwd: str | None = None) -> str | None:
     line_start = cmd.rfind("\n", 0, git.start()) + 1 if git else 0
     stmt_start = max(cmd.rfind(c, line_start, end) for c in ";&|") + 1
     explicit = _GIT_C_RE.search(cmd, max(stmt_start, line_start), end)
-    git_start = git.start() if git else end
-    # A `cd` inside a subshell that closed before the git call, `(cd x && make)`
-    # or `$(cd x; pwd)`, does not move the parent shell.
-    closed = [(a, b) for a, b in _subshell_spans(cmd) if b < git_start]
-    steps = [
-        _first_group(m)
-        for m in _CD_RE.finditer(cmd, 0, git_start)
-        if not any(a < m.end() <= b for a, b in closed)
-    ]
-    if explicit:
-        steps.append(_first_group(explicit))
-    if not steps:
-        return cwd
-    here = cwd
-    for step in steps:
-        step = os.path.expanduser(step)
-        here = (
-            step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
-        )
-    return here
+    here = shell_cwd_at(cmd, cwd, git.start() if git else end)
+    if not explicit:
+        return here
+    step = os.path.expanduser(_first_group(explicit))
+    return step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
 
 
 # ---------------------------------------------------------------------------
