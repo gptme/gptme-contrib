@@ -7,8 +7,11 @@
 #
 # Checks each worktree's branch against GitHub PRs to determine if the
 # associated PR has been merged or closed. Only deletes worktrees where
-# the PR is definitively merged/closed and git status --porcelain is empty.
-# Uncommitted or untracked files, and a status that cannot be read, are kept.
+# the PR is definitively merged/closed and
+# `git status --porcelain --untracked-files=normal` is empty.
+# --untracked-files=normal overrides status.showUntrackedFiles=no, which
+# otherwise hides untracked files. Uncommitted or untracked files, and a
+# status that cannot be read, are kept.
 #
 # Environment variables:
 #   WORKTREE_DIR    Directory containing worktrees (default: /tmp/worktrees)
@@ -106,7 +109,7 @@ for dir in "$WORKTREE_DIR"/*/; do
     if [[ "$pr_state" == "MERGED" || "$pr_state" == "CLOSED" ]]; then
         # Those files live only in this directory. worktree remove --force
         # and the rm -rf fallback below both destroy them.
-        if ! dirty=$(git -C "$dir" status --porcelain 2>/dev/null); then
+        if ! dirty=$(git -C "$dir" status --porcelain --untracked-files=normal 2>/dev/null); then
             KEEP+=("$name")
             echo "  KEEP:   $name (PR #$pr_number $pr_state, cannot read status)"
         elif [[ -n "$dirty" ]]; then
@@ -125,7 +128,7 @@ done
 echo ""
 echo "=== Summary ==="
 echo "Safe to delete: ${#SAFE_TO_DELETE[@]}"
-echo "Keep (open PRs): ${#KEEP[@]}"
+echo "Keep: ${#KEEP[@]}"
 echo "Unknown: ${#UNKNOWN[@]}"
 
 if [[ ${#UNKNOWN[@]} -gt 0 ]]; then

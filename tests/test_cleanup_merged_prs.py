@@ -3,6 +3,9 @@
 A merged or closed PR is not enough. Uncommitted edits and untracked files
 exist only in that directory, and both ``git worktree remove --force`` and the
 ``rm -rf`` fallback drop them. A clean tree is still removed.
+
+``status.showUntrackedFiles=no`` hides untracked files from a bare
+``git status --porcelain``. The script passes ``--untracked-files=normal``.
 """
 
 from __future__ import annotations
@@ -89,6 +92,9 @@ def test_delete_keeps_dirty_standalone_checkout(tmp_path: Path) -> None:
     standalone = roots / "standalone-dirty"
     _init(standalone)
     _git(standalone, "checkout", "-b", "pr-standalone")
+    # _init sets showUntrackedFiles=all, which hides this. Large repos set no:
+    # a bare `status --porcelain` is then empty and --delete would remove it.
+    _git(standalone, "config", "status.showUntrackedFiles", "no")
     (standalone / "keep-me").write_text("do not delete\n")
 
     res = _run(roots, _fake_gh(tmp_path))
