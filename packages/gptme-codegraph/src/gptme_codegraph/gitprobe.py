@@ -109,6 +109,102 @@ def _is_git_ignored(directory: Path, prefix: str) -> bool | None:
     return None
 
 
+def _local_gitignore_reincludes(base: str) -> bool:
+    """True if ``base/.gitignore`` re-includes a path with a ``!`` negation.
+
+    A ``*`` rule plus a negation is an allowlist, not a directory that ignores
+    its contents: the negated path is unignored whether or not it exists yet.
+    Judging from the children that happen to be present would index the ignored
+    ones until the negated file is created. ``!.gitignore`` only keeps the
+    ignore file itself visible and says nothing about sources, so it does not
+    count. Read failures answer ``False`` (not an allowlist).
+    """
+    try:
+        text = (Path(base) / ".gitignore").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("\\!"):
+            continue
+        if line.startswith("!"):
+            if line in ("!.gitignore", "!/.gitignore"):
+                continue
+            return True
+    return False
+
+
+def _contents_ignored(directory: Path, prefix: str) -> bool:
+    """Whether ``directory`` ignores its own contents.
+
+    A self-ignoring directory (a ``.gitignore`` containing ``*``, as ``.venv``,
+    ``.pytest_cache`` and ``.ruff_cache`` ship) is not reported ignored by
+    ``_is_git_ignored``: its rules apply to the contents, not the directory.
+    Its children are, so discovery should treat it like an ignored directory.
+
+    "Every child happens to be ignored" is not enough. A parent rule such as
+    ``gen/*.py`` ignores a ``gen/`` directory's sources without the directory
+    ignoring itself, and there the empty git listing must stay authoritative;
+    otherwise indexing would flip with unrelated non-source siblings. So the
+    answer is yes only when the rule that decides every child lives in
+    ``directory/.gitignore``, which ``prefix`` (``directory`` relative to the
+    work-tree top level) names. An allowlist ``.gitignore`` (``*`` plus
+    negations) keeps some children unignored and is unaffected. Any probe
+    failure answers ``False``.
+
+    The directory's own ``.gitignore`` is not a child here: it is not a source,
+    and a ``*`` rule that re-includes it (``!.gitignore``) says nothing about
+    the contents. Counting it made ``*`` and ``*`` plus ``!.gitignore`` behave
+    differently for the same directory.
+
+    A negation other than ``!.gitignore`` makes the directory an allowlist, so
+    the answer is no even when every child present is ignored: the negated path
+    is unignored whether or not it exists yet.
+
+    The children present are not evidence on their own. A local ``*.py`` rule
+    ignores every child in a directory holding one ``generated.py``, yet it
+    excludes Python files only and an unignored sibling would flip the answer.
+    Two probe names that do not exist are checked alongside the children, so the
+    answer describes the directory's rules rather than its current contents.
+    """
+    base = os.path.realpath(directory)
+    try:
+        names = [n for n in os.listdir(base) if n != ".gitignore"]
+    except OSError:
+        return False
+    if not names or _local_gitignore_reincludes(base):
+        return False
+    names += [
+        p for p in ("__codegraph_probe__", "__codegraph_probe__.py") if p not in names
+    ]
+    try:
+        result = subprocess.run(
+            ["git", "check-ignore", "-v", "-z", "--stdin", "--no-index"],
+            cwd=base,
+            input=b"".join(os.fsencode(os.path.join(base, n)) + b"\0" for n in names),
+            capture_output=True,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    if result.returncode != 0:
+        return False
+    # -v -z emits four NUL-terminated fields per match: source, line, pattern,
+    # pathname. The source is relative to the work-tree top level, so a rule
+    # from the directory's own .gitignore is ``<prefix>.gitignore``.
+    # ``check-ignore`` reports only the rule that decides each path, so this is
+    # the winning rule even when a parent also matches.
+    expected = os.fsencode(prefix + ".gitignore")
+    fields = [f for f in result.stdout.split(b"\0") if f]
+    if len(fields) != 4 * len(names):  # not every child matched
+        return False
+    # ``--no-index`` also reports a negated pattern (``!keep.py``) as a match,
+    # and that says the opposite of ignored.
+    if any(pattern.startswith(b"!") for pattern in fields[2::4]):
+        return False
+    return all(source == expected for source in fields[0::4])
+
+
 def _git_source_files(directory: Path, extensions: Iterable[str]) -> set[str] | None:
     """Source files git knows under ``directory``, or ``None`` on probe failure.
 
