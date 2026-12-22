@@ -7,7 +7,8 @@
 #
 # Checks each worktree's branch against GitHub PRs to determine if the
 # associated PR has been merged or closed. Only deletes worktrees where
-# the PR is definitively merged/closed.
+# the PR is definitively merged/closed and git status --porcelain is empty.
+# Uncommitted or untracked files, and a status that cannot be read, are kept.
 #
 # Environment variables:
 #   WORKTREE_DIR    Directory containing worktrees (default: /tmp/worktrees)
@@ -103,8 +104,18 @@ for dir in "$WORKTREE_DIR"/*/; do
     dir_size=$(du -sh "$dir" 2>/dev/null | awk '{print $1}')
 
     if [[ "$pr_state" == "MERGED" || "$pr_state" == "CLOSED" ]]; then
-        SAFE_TO_DELETE+=("$name")
-        echo "✓ DELETE: $name (PR #$pr_number $pr_state, $dir_size)"
+        # Those files live only in this directory. worktree remove --force
+        # and the rm -rf fallback below both destroy them.
+        if ! dirty=$(git -C "$dir" status --porcelain 2>/dev/null); then
+            KEEP+=("$name")
+            echo "  KEEP:   $name (PR #$pr_number $pr_state, cannot read status)"
+        elif [[ -n "$dirty" ]]; then
+            KEEP+=("$name")
+            echo "  KEEP:   $name (PR #$pr_number $pr_state, uncommitted changes)"
+        else
+            SAFE_TO_DELETE+=("$name")
+            echo "✓ DELETE: $name (PR #$pr_number $pr_state, $dir_size)"
+        fi
     else
         KEEP+=("$name")
         echo "  KEEP:   $name (PR #$pr_number $pr_state)"
