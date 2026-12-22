@@ -47,6 +47,38 @@ def _flatten(parsed: list) -> list[object]:
     return list(parsed)
 
 
+_REVIEW_TIMES_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!,$endCursor:String){"
+    "repository(owner:$owner,name:$name){pullRequest(number:$number){"
+    "reviews(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} "
+    "nodes{databaseId updatedAt}}}}}"
+)
+
+
+def _review_update_times(
+    gh_json: GhJson, repo: str, number: int
+) -> dict[object, object] | None:
+    """Review id to last edit time, which only GraphQL reports.
+
+    REST gives ``submitted_at``, which an edit does not move. Ordering duplicates
+    by it would retire a finished verdict in favour of a newer unfinished one.
+    """
+    owner, _, name = repo.partition("/")
+    pages = gh_json(
+        ["api", "graphql", "--paginate", "--slurp"]
+        + ["-f", f"query={_REVIEW_TIMES_QUERY}", "-f", f"owner={owner}"]
+        + ["-f", f"name={name}", "-F", f"number={number}"]
+    )
+    try:
+        return {
+            node["databaseId"]: node["updatedAt"]
+            for page in pages  # type: ignore[attr-defined]
+            for node in page["data"]["repository"]["pullRequest"]["reviews"]["nodes"]
+        }
+    except (KeyError, TypeError):
+        return None
+
+
 def read_candidates(
     gh_json: GhJson, run: Run, repo: str, number: int
 ) -> list[object] | None:
@@ -65,12 +97,12 @@ def read_candidates(
     )
     if not isinstance(reviews, list):
         return None
+    found = [r for r in _flatten(reviews) if isinstance(r, dict)]
+    updated = _review_update_times(gh_json, repo, number) if found else {}
+    if updated is None or any(r.get("id") not in updated for r in found):
+        return None
     return [
-        # REST reviews have no ``updated_at``; the submission time orders
-        # duplicates, which is all the callers use it for.
-        {**r, STORE_KEY: REVIEW_STORE, "updated_at": r.get("submitted_at")}
-        for r in _flatten(reviews)
-        if isinstance(r, dict)
+        {**r, STORE_KEY: REVIEW_STORE, "updated_at": updated[r["id"]]} for r in found
     ]
 
 

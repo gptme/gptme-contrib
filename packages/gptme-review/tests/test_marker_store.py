@@ -23,7 +23,14 @@ class _Fork:
         self.has_issues = has_issues
         self.comment_error = comment_error
         self.reviews: list[dict] = []
+        self.updated: dict[int, str] = {}
+        self.clock = 0
+        self.graphql_ok = True
         self.writes: list[tuple[str, str]] = []
+
+    def _touch(self, review_id):
+        self.clock += 1
+        self.updated[review_id] = f"2026-02-01T00:00:{self.clock:02}Z"
 
     def add_review(self, body, login="alice-agent"):
         n = len(self.reviews) + 1
@@ -36,10 +43,16 @@ class _Fork:
                 "user": {"login": login},
             }
         )
+        self._touch(n)
         return n
 
     def gh_json(self, args, timeout=60):
         path = args[1]
+        if path == "graphql":
+            nodes = [{"databaseId": i, "updatedAt": t} for i, t in self.updated.items()]
+            pr = {"reviews": {"nodes": nodes}}
+            page = {"data": {"repository": {"pullRequest": pr}}}
+            return [page] if self.graphql_ok else None
         if path == "repos/o/r":
             return {"has_issues": self.has_issues}
         if path == REVIEWS:
@@ -64,6 +77,7 @@ class _Fork:
             )
         assert method == "PUT", (method, path)
         review = self.reviews[int(path.rsplit("/", 1)[1]) - 1]
+        self._touch(review["id"])
         review["body"] = fields["body"]
         return subprocess.CompletedProcess(cmd, 0, "https://x/1\n", "")
 
@@ -132,6 +146,29 @@ def test_duplicate_review_markers_are_retired_not_deleted(tmp_path):
     assert fork.writes == [("PUT", f"{REVIEWS}/1")]
     assert fork.reviews[0]["body"] == marker_store.RETIRED_REVIEW_BODY
     assert [c["id"] for c in w._find_all_marker_comments("o/r", 7)] == [4]
+
+
+def test_the_last_edited_duplicate_is_kept_not_the_last_created(tmp_path):
+    """Two hosts race: the first one's finished verdict must survive cleanup."""
+    fork = _Fork()
+    w = _writer(fork, tmp_path)
+    assert _publish(w, "a") is True
+    first = w.find_marker_comment("o/r", 7)
+    fork.add_review("<!-- alice-ai-review-publishing {} -->")
+    marker_store.update_marker(fork.run, "o/r", 7, first, first["body"])
+
+    kept = w.find_marker_comment("o/r", 7)
+    assert kept["id"] == first["id"]
+    assert w.marker_state(kept["body"])["sha"] == "a" * 12
+    assert fork.reviews[1]["body"] == marker_store.RETIRED_REVIEW_BODY
+
+
+def test_unreadable_edit_times_are_an_error(tmp_path):
+    fork = _Fork()
+    fork.add_review("<!-- alice-ai-review {} -->")
+    fork.graphql_ok = False
+    with pytest.raises(ReviewError, match="cannot read"):
+        _writer(fork, tmp_path).find_marker_comment("o/r", 7)
 
 
 @pytest.mark.parametrize(
