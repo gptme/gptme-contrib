@@ -77,6 +77,45 @@ def test_same_head_re_dismissal_is_not_re_persisted():
     assert added == []
 
 
+def test_replayed_older_dismissal_does_not_replace_a_newer_one():
+    """The ledger must survive a newer thread that is no longer readable (#3610).
+
+    `dismissed_findings` replays every historical rejecting thread on each
+    sweep. With the ledger holding the dismissal at head B, a replayed rejection
+    on the finding's original thread at head A is older and must not overwrite
+    it, or the diff guard checks A again and revives the finding.
+    """
+    newer = {
+        **_e("dismissed"),
+        "head": "bbbbbbb",
+        "dismissed_at": "2026-12-22T01:40:00Z",
+    }
+    older = {
+        **_e("dismissed"),
+        "head": "aaaaaaa",
+        "dismissed_at": "2026-12-20T10:00:00Z",
+    }
+    merged, added = merge_suppressions([newer], [older])
+    assert merged == [newer]
+    assert added == []
+
+
+def test_replayed_newer_dismissal_replaces_the_older_one():
+    older = {
+        **_e("dismissed"),
+        "head": "aaaaaaa",
+        "dismissed_at": "2026-12-20T10:00:00Z",
+    }
+    newer = {
+        **_e("dismissed"),
+        "head": "bbbbbbb",
+        "dismissed_at": "2026-12-22T01:40:00Z",
+    }
+    merged, added = merge_suppressions([older], [newer])
+    assert merged == [newer]
+    assert added == [newer]
+
+
 def test_unstamped_re_dismissal_keeps_the_stamped_anchor():
     stamped = {**_e("dismissed"), "head": "bbbbbbb"}
     merged, added = merge_suppressions([stamped], [_e("dismissed")])

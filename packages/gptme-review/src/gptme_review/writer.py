@@ -1545,11 +1545,13 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
     dismisses on its own, resolved or not. See `filter_suppressed` for why
     "raised once, never again" would hide real unfixed bugs behind a 5/5.
     """
-    ours, replies = _classify_review_comments(comments)
+    ours = _classify_review_comments(comments)[0]
     posted_at = _comment_posting_heads(comments)
+    reply_times = _reply_times_by_root(comments)
     out: list[dict] = []
     for cid, entry in ours.items():
-        if not any(is_rejection(b) for b in replies.get(cid, ())):
+        rejecting = [at for at, body in reply_times.get(cid, ()) if is_rejection(body)]
+        if not rejecting:
             continue
         dismissed = {**entry, "why": "dismissed"}
         # The entry's line anchor is in the coordinates of the commit the
@@ -1558,8 +1560,36 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
         head = posted_at.get(cid)
         if head and "head" not in dismissed:
             dismissed["head"] = head
+        # When the dismissal was *said*, which is not when the finding was
+        # posted: the ledger replays every historical rejecting thread on each
+        # sweep, so `merge_suppressions` needs this to keep a newer dismissal
+        # from being overwritten by an older one (#3610).
+        stamped_at = max(rejecting)
+        if stamped_at:
+            dismissed["dismissed_at"] = stamped_at
         out.append(dismissed)
     return out
+
+
+def _reply_times_by_root(
+    comments: Sequence[Mapping[str, object]],
+) -> dict[int, list[tuple[str, str]]]:
+    """`{root comment id: [(created_at, body), ...]}` for non-machine replies.
+
+    The same `in_reply_to_id` split as `_classify_review_comments`, but keeping
+    the timestamp: a dismissing reply is ordered in the ledger by when it was
+    posted, not by the commit the finding it answers was anchored to (#3610).
+    """
+    replies: dict[int, list[tuple[str, str]]] = {}
+    for c in comments:
+        parent = c.get("in_reply_to_id")
+        if not isinstance(parent, int):
+            continue
+        body = str(c.get("body") or "")
+        if _is_machine_comment(body):
+            continue
+        replies.setdefault(parent, []).append((str(c.get("created_at") or ""), body))
+    return replies
 
 
 def _comment_posting_heads(comments: Sequence[Mapping[str, object]]) -> dict[int, str]:
