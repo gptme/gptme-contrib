@@ -43,7 +43,7 @@ import os
 import re
 import time
 from dataclasses import asdict
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime
 from pathlib import Path
 from typing import (
     Any,
@@ -98,6 +98,7 @@ from twitter.llm import (
     process_tweet,
     verify_draft,
 )
+from twitter.mentions_window import mentions_window
 from twitter.pm_mentions import pm_defers as _pm_defers
 from twitter.reply_coverage import find_replies_covering_message
 from twitter.twitter import (
@@ -2225,41 +2226,6 @@ def should_evaluate_tweet(tweet_text: str, min_length: int = 50) -> Tuple[bool, 
     return True, ""
 
 
-# The mentions endpoint serves the 800 most recent mentions; a start_time far in the
-# past is outside anything it can page back to. Clamp to 30 days so an oversized
-# value cannot produce a start_time the endpoint rejects, which would fail every poll.
-MAX_MENTIONS_AGE_HOURS = 24 * 30
-
-
-def _mentions_window() -> dict[str, datetime]:
-    """``start_time`` for the mentions poll, from TWITTER_MENTIONS_MAX_AGE_HOURS.
-
-    X bills a post again on every UTC day it is returned, so an unbounded poll pays
-    for the same old mentions daily. Unset or 0 keeps the poll unbounded; a
-    non-integer value also falls back to unbounded, but says so, since otherwise
-    the only symptom is the bill. Values above MAX_MENTIONS_AGE_HOURS are clamped
-    to it, with a warning.
-    """
-    raw = os.getenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "0")
-    try:
-        hours = int(raw)
-    except ValueError:
-        console.print(
-            f"[red]Invalid TWITTER_MENTIONS_MAX_AGE_HOURS={raw!r}, "
-            "polling mentions unbounded"
-        )
-        return {}
-    if hours <= 0:
-        return {}
-    if hours > MAX_MENTIONS_AGE_HOURS:
-        console.print(
-            f"[yellow]TWITTER_MENTIONS_MAX_AGE_HOURS={hours} exceeds "
-            f"{MAX_MENTIONS_AGE_HOURS}h, using {MAX_MENTIONS_AGE_HOURS}h"
-        )
-        hours = MAX_MENTIONS_AGE_HOURS
-    return {"start_time": datetime.now(timezone.utc) - timedelta(hours=hours)}
-
-
 def is_reply_restricted(
     tweet,
     from_mentions: bool = False,
@@ -3076,7 +3042,7 @@ def auto(
             mentions = client.get_users_mentions(
                 me.data.id,
                 max_results=max_tweets,
-                **_mentions_window(),
+                **mentions_window(),
                 tweet_fields=[
                     "created_at",
                     "author_id",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -683,25 +684,28 @@ def test_a_misconfigured_mentions_age_is_reported(
     bill: X re-bills every returned mention each UTC day, which is what the bound
     exists to stop.
     """
+    # The mentions window lives in its own module (workflow.py is over the
+    # file-size ratchet); patching it there is what exercises the warning path.
+    mentions_window_module = sys.modules["twitter.mentions_window"]
     printed: list[str] = []
     monkeypatch.setattr(
-        workflow_module,
+        mentions_window_module,
         "console",
         SimpleNamespace(print=lambda msg: printed.append(str(msg))),
     )
 
     monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "48h")
-    assert workflow_module._mentions_window() == {}
+    assert mentions_window_module.mentions_window() == {}
     assert any("Invalid TWITTER_MENTIONS_MAX_AGE_HOURS" in m for m in printed)
 
     printed.clear()
     monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "99999999999")
-    window = workflow_module._mentions_window()
+    window = mentions_window_module.mentions_window()
     assert any("exceeds" in m for m in printed)
     age = datetime.now(timezone.utc) - window["start_time"]
     assert timedelta(hours=24 * 30) <= age < timedelta(hours=24 * 30, minutes=5)
 
     printed.clear()
     monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "0")
-    assert workflow_module._mentions_window() == {}
+    assert mentions_window_module.mentions_window() == {}
     assert printed == []

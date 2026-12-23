@@ -150,6 +150,21 @@ def _load_workflow_module() -> tuple[Any, dict[str, Any]]:
     for name, stub in stubbed_modules.items():
         sys.modules[name] = stub
 
+    # The mentions window is a real module of its own (workflow.py is over the
+    # file-size ratchet), so load it rather than stubbing it: the test that
+    # exercises its warning path must run the shipped code.
+    original_modules["twitter.mentions_window"] = sys.modules.get(
+        "twitter.mentions_window", _MISSING
+    )
+    mentions_spec = importlib.util.spec_from_file_location(
+        "twitter.mentions_window",
+        REPO_ROOT / "scripts" / "twitter" / "mentions_window.py",
+    )
+    assert mentions_spec and mentions_spec.loader
+    mentions_module: Any = importlib.util.module_from_spec(mentions_spec)
+    sys.modules["twitter.mentions_window"] = mentions_module
+    mentions_spec.loader.exec_module(mentions_module)
+
     spec = importlib.util.spec_from_file_location(
         "twitter_workflow_under_test", WORKFLOW_PATH
     )
