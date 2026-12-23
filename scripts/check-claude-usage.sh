@@ -47,7 +47,7 @@ CACHE_TTL="${CLAUDE_USAGE_CACHE_TTL:-600}"
 # `credentials.json` (no dot) never existed, so the fingerprint was always the
 # missing-file sentinel and the cache was ALWAYS judged invalid → every periodic
 # caller did a full ~1-core /usage scrape instead of reusing the 10-min cache.
-CREDS_FILE="${CLAUDE_USAGE_CREDS_FILE:-$HOME/.claude/.credentials.json}"
+CREDS_FILE="${CLAUDE_USAGE_CREDS_FILE:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json}"
 
 _creds_fingerprint() {
     # Emit a cache-busting fingerprint for the current credential slot.
@@ -210,8 +210,13 @@ if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
 fi
 
 # Start CC in a headless tmux session
-# Unset CLAUDECODE (nested protection) and ANTHROPIC_API_KEY (force OAuth)
-tmux new-session -d -s "$SESSION_NAME" -x 120 -y 50 \
+# Unset CLAUDECODE (nested protection) and ANTHROPIC_API_KEY (force OAuth).
+# A session in an already running tmux server gets the server's environment, not
+# ours. Pass CLAUDE_CONFIG_DIR on, or a second account's reading silently
+# reports the default account's numbers.
+account_env=()
+[ -n "${CLAUDE_CONFIG_DIR:-}" ] && account_env=(-e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR")
+tmux new-session -d -s "$SESSION_NAME" -x 120 -y 50 ${account_env[@]+"${account_env[@]}"} \
     "env -u ANTHROPIC_API_KEY -u CLAUDECODE claude 2>&1; sleep 2"
 
 # Wait for CC to initialize
@@ -228,6 +233,20 @@ done
 # prompt before sending commands.
 content=$(tmux capture-pane -t "$SESSION_NAME" -p 2>/dev/null || true)
 if grep -qi "Yes, I trust this folder" <<< "$content"; then
+    # CC 2.1.357 preselects "No, exit", and ignores keys for a moment after the
+    # prompt appears. A bare Enter quits CC, and the rest of this script would
+    # wait on a dead pane. Press Enter only once the cursor is seen on "Yes".
+    for _ in $(seq 1 10); do
+        grep -qiE '❯.*Yes, I trust this folder' <<< "$content" && break
+        tmux send-keys -t "$SESSION_NAME" Down
+        sleep 0.5
+        content=$(tmux capture-pane -t "$SESSION_NAME" -p 2>/dev/null || true)
+    done
+    if ! grep -qiE '❯.*Yes, I trust this folder' <<< "$content"; then
+        echo "Error: Claude Code asks whether to trust $PWD and the prompt could not be answered." >&2
+        echo "Run claude there once and accept, or run this from a trusted folder." >&2
+        exit 1
+    fi
     tmux send-keys -t "$SESSION_NAME" Enter
     # Wait for CC to fully initialize after trust (up to 10s)
     for _ in $(seq 1 10); do
