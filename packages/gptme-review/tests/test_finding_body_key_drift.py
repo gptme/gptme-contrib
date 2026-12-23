@@ -47,3 +47,15 @@ def test_description_finding_with_path_and_severity_is_kept():
     )
     assert parsed is not None
     assert [f["body"] for f in parsed[0]] == ["Missing auth check"]
+
+
+def test_description_finding_with_path_and_finding_only_keys_is_kept():
+    # A real finding that drifted ``file`` to ``path`` and left out
+    # ``severity`` still carries finding-only keys; it must not be dropped.
+    parsed = parse_review(
+        '```json\n{"findings": [{"path": "a.py",'
+        ' "description": "Missing auth check in handler()", "class": "bug",'
+        ' "quote": "def handler():"}]}\n```'
+    )
+    assert parsed is not None
+    assert [f["body"] for f in parsed[0]] == ["Missing auth check in handler()"]

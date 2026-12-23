@@ -1303,12 +1303,14 @@ def _normalize_findings(items: object) -> list[dict]:
         body = item[body_key]
         # ``{path, description}`` is the shape of a ``files[]`` change row. A
         # model that nests one under ``findings`` by mistake must not turn it
-        # into a P2 ``bug`` finding with no file. A real finding that uses
-        # ``description`` still carries ``file``, ``line`` or ``severity``.
+        # into a P2 ``bug`` finding with no file. Only a row with exactly those
+        # two keys is skipped: any other key (``class``, ``quote``, ``severity``
+        # ...) means a real finding that drifted ``file`` to ``path``, and
+        # dropping it could score a defect report as a clean 5/5.
         if (
             body_key == "description"
             and isinstance(item.get("path"), str)
-            and not any(k in item for k in ("file", "line", "severity"))
+            and set(item) <= {"path", "description"}
         ):
             continue
         file_raw = item.get("file")
