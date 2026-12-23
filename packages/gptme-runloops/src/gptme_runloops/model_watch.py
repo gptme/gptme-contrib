@@ -129,10 +129,14 @@ def poll(
     if not catalog:
         # Seeding from this would make every existing model look new next time.
         raise WatchError("the catalog is empty")
+    try:
+        compiled = [re.compile(p) for p in patterns]
+    except re.error as exc:
+        raise WatchError(f"bad --pattern: {exc}") from exc
     listed = {
         model: created
         for model, created in catalog.items()
-        if any(re.fullmatch(p, model) for p in patterns)
+        if any(c.fullmatch(model) for c in compiled)
     }
     seen = _load_seen(state)
     if seen is None:

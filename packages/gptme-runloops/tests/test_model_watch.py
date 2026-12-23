@@ -128,6 +128,7 @@ def test_a_third_party_vendor_does_not_match_the_default(tmp_path: Path) -> None
     assert result.listed == 2  # opus-5.5 and opus-5.6 only
 
 
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
 def test_a_timed_out_command_kills_what_it_spawned(tmp_path: Path, monkeypatch) -> None:
     pidfile = tmp_path / "child.pid"
     script = (
@@ -135,18 +136,32 @@ def test_a_timed_out_command_kills_what_it_spawned(tmp_path: Path, monkeypatch) 
         "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
         f"open({str(pidfile)!r},'w').write(str(p.pid));time.sleep(60)"
     )
-    monkeypatch.setattr(model_watch, "COMMAND_TIMEOUT", 2)
+    # Long enough for the wrapper to start Python and spawn the grandchild.
+    monkeypatch.setattr(model_watch, "COMMAND_TIMEOUT", 6)
     assert model_watch._run([sys.executable, "-c", script]) == -1
     pid = int(pidfile.read_text())
-    deadline = time.time() + 5
-    while time.time() < deadline:
+
+    def alive() -> bool:
         try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
+            # A killed grandchild may linger as a zombie until its new parent reaps it.
+            return (
+                Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] != "Z"
+            )
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+
+    deadline = time.time() + 5
+    while time.time() < deadline and alive():
         time.sleep(0.1)
-    os.kill(pid, 9)
-    pytest.fail("grandchild survived the timeout")
+    if alive():
+        os.kill(pid, 9)
+        pytest.fail("grandchild survived the timeout")
+
+
+def test_a_malformed_pattern_is_a_watch_error_not_a_traceback(tmp_path: Path) -> None:
+    with pytest.raises(WatchError, match="bad --pattern"):
+        do_poll(tmp_path / "seen.json", OLD, patterns=["anthropic/claude-(opus"])
+    assert not (tmp_path / "seen.json").exists()
 
 
 def test_empty_catalog_does_not_seed(tmp_path: Path) -> None:
