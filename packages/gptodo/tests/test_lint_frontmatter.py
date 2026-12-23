@@ -589,3 +589,29 @@ def test_lint_explicit_path_reads_the_named_file_not_the_env_repo(
     (tmp_path / "x.md").write_text("# not a task\n")
     result = CliRunner().invoke(cli, ["lint", "x.md"])
     assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("env_var", ["GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"])
+def test_lint_nested_archive_reads_fields_from_the_holding_repo(
+    tmp_path: Path, monkeypatch, env_var: str
+) -> None:
+    """The tasks tree nests arbitrarily (tasks/archive/<year>/x.md); the holder
+    rebinding must find `tasks` above the archive, not one level up."""
+    other, here = tmp_path / "other", tmp_path / "here"
+    for repo in (other, here):
+        (repo / "tasks" / "archive" / "2025").mkdir(parents=True)
+    # Only `here` registers the extra field the archived task uses.
+    (here / "pyproject.toml").write_text(
+        '[tool.gptodo]\nextra_frontmatter_fields = ["custom_field"]\n'
+    )
+    _write(
+        here / "tasks" / "archive" / "2025",
+        "x",
+        "---\nstate: active\ncreated: 2026-11-13\ncustom_field: v\n---\n# T\n",
+    )
+    monkeypatch.setenv(env_var, str(other / "tasks" if env_var == "GPTODO_TASKS_DIR" else other))
+    monkeypatch.chdir(here)
+
+    result = CliRunner().invoke(cli, ["lint", "--strict", "tasks/archive/2025/x.md"])
+    assert result.exit_code == 0, result.output
+    assert "custom_field" not in result.output

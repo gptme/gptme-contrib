@@ -7537,12 +7537,13 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
                 else:
                     path = tasks_dir / path
             paths.append(path)
-        # Read known fields and sibling ids from the repo that holds the files.
+        # Read known fields and sibling ids from the repo holding the files
+        # (nested tasks/archive/<year>/x.md: nearest "tasks" ancestor).
         holder = paths[0].absolute().parent
-        if holder.name == "archive":
-            holder = holder.parent
-        if holder.name == "tasks":
-            tasks_dir, repo_root = holder, holder.parent
+        for candidate in (holder, *holder.parents):
+            if candidate.name == "tasks":
+                tasks_dir, repo_root = candidate, candidate.parent
+                break
     else:
         paths = sorted(tasks_dir.glob("*.md"))
 
