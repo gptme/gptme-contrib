@@ -6,6 +6,7 @@ Split from :mod:`gptme_dashboard.generate`, which renders the workspace itself.
 from __future__ import annotations
 
 import html
+import json
 import re
 import shutil
 import sys
@@ -82,6 +83,33 @@ def _html_title_and_description(path: Path) -> tuple[str, str]:
     return title or path.stem.replace("-", " ").replace("_", " "), desc
 
 
+def _is_build_dir(directory: Path) -> bool:
+    """Whether *directory* holds a build of this generator.
+
+    ``generate()`` always writes ``assets/dashboard.css``; the CLI also writes a
+    ``data.json`` carrying ``schema_version``. Either marks a build.
+    """
+    if (directory / "assets" / "dashboard.css").is_file():
+        return True
+    try:
+        data = json.loads((directory / "data.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and "schema_version" in data
+
+
+def _inside_earlier_build(workspace: Path, path: Path, cache: dict[Path, bool]) -> bool:
+    """Whether *path* sits below the workspace root in a directory of an earlier build."""
+    for directory in path.relative_to(workspace).parents:
+        if directory == Path("."):
+            break
+        if directory not in cache:
+            cache[directory] = _is_build_dir(workspace / directory)
+        if cache[directory]:
+            return True
+    return False
+
+
 def scan_extra_pages(
     workspace: Path, patterns: object, warn: bool = True, exclude: Iterable[Path] = ()
 ) -> tuple[list[dict], list[str]]:
@@ -91,8 +119,9 @@ def scan_extra_pages(
     hand-made pages keep their relative links to each other and to their assets.
     Matched ``.html`` files are also listed on the overview. A match must be a
     regular file inside the workspace whose top-level name the generator does
-    not write itself, outside the default ``_site`` output and any *exclude* dir
-    (the output of this run: a broad glob must not re-publish the last build).
+    not write itself (compared case-insensitively, for APFS and NTFS), outside
+    the default ``_site`` output, any *exclude* dir (the output of this run) and
+    any earlier build: a broad glob must not re-publish a previous site.
 
     Returns ``(pages, files)``: listing entries and every relative path to copy.
     """
@@ -104,6 +133,7 @@ def scan_extra_pages(
     skip_dirs = [(workspace / "_site").resolve(), *(Path(d).resolve() for d in exclude)]
     files: list[str] = []
     pages: list[dict] = []
+    build_dirs: dict[Path, bool] = {}
     for pattern in patterns:
         if (
             not isinstance(pattern, str)
@@ -126,7 +156,9 @@ def scan_extra_pages(
             rel = path.relative_to(workspace).as_posix()
             if rel in files:
                 continue
-            if rel.split("/", 1)[0] in _GENERATED_NAMES:
+            if _inside_earlier_build(workspace, path, build_dirs):
+                continue
+            if rel.split("/", 1)[0].lower() in _GENERATED_NAMES:
                 if not warn:
                     continue
                 print(
@@ -137,6 +169,8 @@ def scan_extra_pages(
             files.append(rel)
             if path.suffix.lower() in (".html", ".htm"):
                 title, description = _html_title_and_description(path)
+                # Raw workspace-relative path: it is the exported data contract.
+                # The template URL-quotes it when rendering the href.
                 pages.append({"title": title, "description": description, "page_url": rel})
     return pages, files
 

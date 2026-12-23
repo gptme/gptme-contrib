@@ -94,6 +94,54 @@ def test_readme_preview_skips_badge_lines(tmp_path: Path):
     assert scan_readme(tmp_path)["preview"] == "The real description."
 
 
+def test_readme_preview_is_the_first_paragraph(tmp_path: Path):
+    """The preview stops at the first paragraph, not at 300 characters (#3721)."""
+    (tmp_path / "README.md").write_text(
+        "# Agent\n\nShort description\nwrapped.\n\n## Setup\n\n- clone the repo\n- run make\n"
+    )
+    assert scan_readme(tmp_path)["preview"] == "Short description wrapped."
+    # Other excerpts still read past the first paragraph.
+    assert text_excerpt("One.\n\nTwo.") == "One. Two."
+
+
+def test_readme_preview_skips_setext_headings(tmp_path: Path):
+    """`Title` over `=====` is a heading, not the first paragraph (#3729)."""
+    (tmp_path / "README.md").write_text("Project\n=======\n\nA tool that does X.\n\nSetup\n-----\n")
+    assert scan_readme(tmp_path)["preview"] == "A tool that does X."
+    (tmp_path / "README.md").write_text("Project\n---\n\nA tool that does Y.\n")
+    assert scan_readme(tmp_path)["preview"] == "A tool that does Y."
+    assert text_excerpt("Title\n=====\nBody.") == "Body."
+    # A multi-line heading paragraph goes whole.
+    assert (
+        text_excerpt("Fast agent toolkit\nfor your shell.\n---\n\nReal description.")
+        == "Real description."
+    )
+
+
+def test_setext_scan_is_linear_on_a_long_wrapped_paragraph(tmp_path: Path):
+    """The real README caller must handle long non-heading paragraphs (#3729)."""
+    import subprocess
+    import sys
+
+    text = "\n".join("word " * 14 for _ in range(12000)) + "\n\nNext."
+    (tmp_path / "README.md").write_text(text)
+    # Bound a regression in a child so a quadratic scan cannot hang the suite.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; from gptme_dashboard.generate import scan_readme; "
+            "print(scan_readme(Path(__import__('sys').argv[1]))['preview'])",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    assert result.stdout.strip() == text_excerpt("word " * 100, limit=300)
+
+
 def test_core_file_excerpts_are_opt_in(workspace: Path, tmp_path: Path):
     """Core files can be private notes: excerpts only with [dashboard] core_file_excerpts."""
     (workspace / "ABOUT.md").write_text("# About\n\nA secret-ish description of the agent.\n")
