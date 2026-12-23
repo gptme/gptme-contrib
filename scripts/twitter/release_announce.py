@@ -632,6 +632,15 @@ def _add_summary(args: argparse.Namespace, rel: dict, copy: ReleaseCopy) -> bool
     return False
 
 
+def _is_announced(args: argparse.Namespace, record: dict) -> bool:
+    """Whether this run's channels are done. A Discord-only run never sets announced_at."""
+    if record.get("announced_at"):
+        return True
+    return args.skip_x and all(
+        f"discord_{c}_id" in record for c in args.discord_channel
+    )
+
+
 def _is_news(args: argparse.Namespace, key: str, trouble: list[str]) -> bool:
     """Whether trouble with the copy should fail this run.
 
@@ -641,7 +650,7 @@ def _is_news(args: argparse.Namespace, key: str, trouble: list[str]) -> bool:
     """
     state = load_state()
     record = state.get(key, {})
-    if args.dry_run or not record.get("announced_at"):
+    if args.dry_run or not _is_announced(args, record):
         return bool(trouble)
     known = record.get("copy_trouble", [])
     if trouble != known:

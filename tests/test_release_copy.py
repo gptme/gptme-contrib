@@ -156,6 +156,19 @@ def test_insert_summary_goes_above_the_first_heading():
     assert rc.insert_summary("", " - a") == "## Summary\n\n - a\n\n"
 
 
+@pytest.mark.parametrize("fence", ["```", "~~~~"])
+def test_insert_summary_ignores_headings_inside_code(fence):
+    code = f"{fence}sh\n# install\n## Summary\npip install x\n{fence}\n"
+    body = f"Notes\n\n{code}\n## Changes\n"
+    assert not rc.has_summary(body)
+    new = rc.insert_summary(body, " - a")
+    assert new == f"Notes\n\n{code}\n## Summary\n\n - a\n\n## Changes\n"
+    assert rc.has_summary(new)
+    crlf = body.replace("\n", "\r\n")
+    assert rc.insert_summary(crlf, " - a").index("## Summary\n\n") > crlf.index("pip")
+    assert rc.insert_summary(code, " - a") == f"{code}\n## Summary\n\n - a\n\n"
+
+
 def test_publish_summary_edits_the_page_as_it_is_now(monkeypatch):
     page = {"body": "Notes.\n\n# Installation\n"}
     edits: list[str] = []
@@ -339,9 +352,18 @@ def test_a_second_kind_of_trouble_alarms_too(run, monkeypatch):
 
 
 def test_until_the_release_is_announced_trouble_fails_every_run(run):
+    broken = rc.CopyUnavailable("gh api x: HTTP 404")
+    assert [run(broken, 1)[0] for _ in range(2)] == [1, 1]
+    discord = ["--skip-x", "--discord-channel", "1"]
+    assert [run(broken, 1, "", *discord)[0] for _ in range(2)] == [1, 1]
+
+
+def test_a_finished_discord_only_release_alarms_once(run, monkeypatch):
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
     ra.save_state({"a/b#v1.2.3": {"discord_1_id": "5"}})
     broken = rc.CopyUnavailable("gh api x: HTTP 404")
-    assert [run(broken, 1, "", "--skip-x")[0] for _ in range(2)] == [1, 1]
+    discord = ["--skip-x", "--discord-channel", "1"]
+    assert [run(broken, 7, "", *discord)[0] for _ in range(3)] == [1, 0, 0]
 
 
 def test_a_failed_post_fails_the_run(run, monkeypatch):

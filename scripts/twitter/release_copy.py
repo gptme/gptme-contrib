@@ -31,6 +31,11 @@ _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 # Not "### Summary": that is a part of some package's changelog, not of the page.
 _SUMMARY_RE = re.compile(r"^#{1,2} Summary[^\S\n]*\r?$", re.MULTILINE)
 _HEADING_RE = re.compile(r"^#{1,2} \S", re.MULTILINE)
+# A code block, up to the end of the text if it is never closed, as GitHub renders it.
+_FENCE_RE = re.compile(
+    r"^ {0,3}(`{3,}|~{3,})[^`\n]*\n.*?(?:^ {0,3}\1[`~]*[^\S\n]*$|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
 
 
 class CopyUnavailable(Exception):
@@ -119,14 +124,19 @@ def fetch_copy(source: str, repo: str, tag: str) -> ReleaseCopy | None:
         raise CopyUnavailable(f"{name}: {exc}") from exc
 
 
+def _without_code(body: str) -> str:
+    """The body with code blocks blanked out, every other character where it was."""
+    return _FENCE_RE.sub(lambda block: " " * len(block[0]), body)
+
+
 def has_summary(body: str) -> bool:
-    return bool(_SUMMARY_RE.search(body))
+    return bool(_SUMMARY_RE.search(_without_code(body)))
 
 
 def insert_summary(body: str, summary: str) -> str:
     """Put the summary above the first heading, below the notes' opening lines."""
     section = f"## Summary\n\n{summary}\n\n"
-    first = _HEADING_RE.search(body)
+    first = _HEADING_RE.search(_without_code(body))
     if first is None:
         return f"{body.rstrip()}\n\n{section}" if body.strip() else section
     return body[: first.start()] + section + body[first.start() :]
