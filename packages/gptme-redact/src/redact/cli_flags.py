@@ -124,10 +124,11 @@ _SHORT_FLAG = (
 
 _CURL_USER_FLAG = (
     r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
-    r"(?P<quote>['\"])?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
+    r"(?P<quote>['\"]|(?P<jq>\\\"))?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
     # Quoted user:pass stops at the closing quote unless more fragments
     # follow (``"admin:FirstHalf9"'SecondHalf7'``); those join into value.
-    r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
+    r"(?P<value>(?(quote)(?:(?!(?P=quote))(?:(?(jq)\\\\(?:\\\\|\\\"|[^\r\n])|(?!))"
+    r"|\\[^\r\n]|[^\\\r\n]))+"
     r"(?:(?P=quote)" + _CLI_FRAGMENT + r"++)?"
     r"|(?!//)(?:\$\{\{[^{}\r\n]*\}\}|"
     + _SUBST

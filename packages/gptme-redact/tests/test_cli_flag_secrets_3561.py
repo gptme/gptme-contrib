@@ -388,3 +388,11 @@ def test_json_escaped_quote_with_shell_escapes(text: str, expected: str) -> None
     result = redact(text)
     assert result.redacted == expected
     assert result.blocked
+
+
+def test_json_escaped_quoted_curl_user() -> None:
+    result = redact('{"cmd": "curl -u \\"admin:Pass word1\\" https://x"}')
+    assert result.redacted == (
+        '{"cmd": "curl -u \\"admin:[REDACTED:cli_flag_secret]\\" https://x"}'
+    )
+    assert result.blocked
