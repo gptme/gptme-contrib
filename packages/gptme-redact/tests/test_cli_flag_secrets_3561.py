@@ -39,6 +39,8 @@ V = "Zq8xK2mP9vLw4RtY7nBc"
             f"redis-cli -h h -a {V} ping",
             "redis-cli -h h -a [REDACTED:cli_flag_secret] ping",
         ),
+        # Single quotes do not expand, so the value is a literal.
+        ("app --password '$PASSWORD'", "app --password '[REDACTED:cli_flag_secret]'"),
         # A literal inside a GitHub Actions expression is a credential, not a
         # reference to the secret store.
         (

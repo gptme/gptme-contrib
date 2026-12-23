@@ -194,9 +194,11 @@ def caps_at_high(match: re.Match[str]) -> bool:
     ``key: value``.
     """
     value = match.group("value")
+    # Single quotes do not expand: ``'$PASSWORD'`` is the literal ``$PASSWORD``.
+    if match.re.groupindex.get("quote") and match.group("quote") == "'":
+        return False
     # ``curl -u admin:"$TOKEN"`` has no quote group (the quote is inside the
-    # password); a double-quoted word expands, so judge the inside. Single
-    # quotes do not expand and stay a literal.
+    # password); a double-quoted word expands, so judge the inside.
     if len(value) >= 2 and value[0] == value[-1] == '"':
         value = value[1:-1]
     subst = _COMMAND_SUBST_RE.fullmatch(value)
