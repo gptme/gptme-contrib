@@ -1290,15 +1290,26 @@ def _normalize_findings(items: object) -> list[dict]:
         # ``summary``; doing it here too keeps the flat ``findings[]`` path
         # from silently dropping every finding and scoring a clean 5/5
         # (gptme/gptme-contrib#3570).
-        body = next(
+        body_key = next(
             (
-                item[key]
+                key
                 for key in ("body", "message", "description", "summary")
                 if isinstance(item.get(key), str) and item[key].strip()
             ),
             None,
         )
-        if body is None:
+        if body_key is None:
+            continue
+        body = item[body_key]
+        # ``{path, description}`` is the shape of a ``files[]`` change row. A
+        # model that nests one under ``findings`` by mistake must not turn it
+        # into a P2 ``bug`` finding with no file. A real finding that uses
+        # ``description`` still carries ``file``, ``line`` or ``severity``.
+        if (
+            body_key == "description"
+            and isinstance(item.get("path"), str)
+            and not any(k in item for k in ("file", "line", "severity"))
+        ):
             continue
         file_raw = item.get("file")
         file = file_raw if isinstance(file_raw, str) else ""
