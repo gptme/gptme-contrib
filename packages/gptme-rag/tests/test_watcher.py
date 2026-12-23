@@ -54,11 +54,23 @@ def _skip_watcher_sleeps(monkeypatch, calls: list[float] | None = None) -> None:
 
 def test_skip_watcher_sleeps_ignores_subprocess_polling(monkeypatch):
     """A slow child on the test's own thread must not land in the recorded sleeps."""
+    forwarded: list[float] = []
+    original_sleep = time.sleep
+
+    def counting_sleep(seconds: float) -> None:
+        forwarded.append(seconds)
+        original_sleep(seconds)
+
+    # Installed before the helper so the helper's ``real_sleep`` is this counter.
+    monkeypatch.setattr(time, "sleep", counting_sleep)
     calls: list[float] = []
     _skip_watcher_sleeps(monkeypatch, calls)
 
     subprocess.run(["sleep", "0.05"], timeout=5, check=True)
 
+    # The child wait must have polled via time.sleep; otherwise the empty
+    # ``calls`` below would pass without exercising the filter.
+    assert forwarded, "subprocess.run(timeout=...) did not poll with time.sleep"
     assert calls == []
 
 
