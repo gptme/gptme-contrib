@@ -366,6 +366,19 @@ def _sweep_stale_probes(path: Path) -> None:
             shutil.rmtree(stale, ignore_errors=True)
 
 
+def _is_unfinished_rebuild(path: Path) -> bool:
+    """True for the empty or schema-less file a run killed right after parking leaves behind.
+
+    Only called while a ``.carry`` file exists, which holds the only copy of the
+    archived rows, so a file that cannot be read as an index is the new one.
+    """
+    try:
+        version, tables = _probe_index(path)
+    except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
+        return path.is_file() and path.stat().st_size == 0
+    return version is None and "sessions" not in tables
+
+
 def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     return _open_writer_counting(path, rebuild)[0]
 
@@ -383,8 +396,8 @@ def _open_writer_counting(path: Path, rebuild: bool) -> tuple[sqlite3.Connection
     version = None
     _sweep_stale_probes(path)
     carry = path.with_name(path.name + archived_rows.CARRY_SUFFIX)
-    if carry.exists() and not path.exists():
-        carry.rename(path)  # an earlier run stopped between parking and rebuilding
+    if carry.exists() and (not path.exists() or _is_unfinished_rebuild(path)):
+        carry.replace(path)  # an earlier run stopped between parking and rebuilding
     if path.exists():
         try:
             version, tables = _probe_index(path)

@@ -313,6 +313,28 @@ def test_interrupted_rebuild_restores_parked_index(env: dict) -> None:
     assert not carry.exists()
 
 
+@pytest.mark.parametrize("leftover", ["empty", "no_schema"])
+def test_interrupted_rebuild_with_a_fresh_file_restores_parked_index(
+    env: dict, leftover: str
+) -> None:
+    """A kill after the new file was created but before its schema committed leaves it behind."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    carry = index.with_name(index.name + archived_rows.CARRY_SUFFIX)
+    assert archived_rows.park(index, carry)
+    if leftover == "empty":
+        index.touch()
+    else:
+        sqlite3.connect(index).close()
+
+    build_index(index, paths=env["paths"][1:])
+
+    assert _citations(index, "zebra")
+    assert not carry.exists()
+
+
 def test_reappearing_transcript_wins_over_the_archived_row(env: dict) -> None:
     index = env["index"]
     original = env["paths"][0].read_bytes()
