@@ -118,6 +118,16 @@ def test_readme_preview_skips_setext_headings(tmp_path: Path):
     )
 
 
+def test_setext_scan_is_linear_on_a_long_wrapped_paragraph():
+    """A hard-wrapped paragraph with no underline must not backtrack (#3729)."""
+    import time
+
+    text = "\n".join("word " * 14 for _ in range(12)) + "\n\nNext."
+    start = time.monotonic()
+    assert text_excerpt(text, limit=5000).endswith("Next.")
+    assert time.monotonic() - start < 2
+
+
 def test_core_file_excerpts_are_opt_in(workspace: Path, tmp_path: Path):
     """Core files can be private notes: excerpts only with [dashboard] core_file_excerpts."""
     (workspace / "ABOUT.md").write_text("# About\n\nA secret-ish description of the agent.\n")
