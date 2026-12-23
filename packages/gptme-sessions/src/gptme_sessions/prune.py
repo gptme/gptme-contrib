@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -28,6 +29,9 @@ from .archive import ArchiveError, Member, SealedMember
 
 Inode = tuple[int, int]
 RECEIPT_VERSION = 1
+RETIRED_SUFFIX = ".removed"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -377,7 +381,8 @@ def prune_by_receipt(
     An entry counts only if its size and sha256 match the file now. A pruned
     session keeps its rows in the index. With no bundle left they can no longer
     be re-read, so an index version change carries them across as they are. A
-    removed bundle leaves its manifest behind as the record of what it held.
+    removed bundle's manifest is renamed to ``*.manifest.json.removed``: the
+    record of what it held, no longer read as a seal.
     """
     index = _index_file(index)
     listed = read_receipt(receipt)
@@ -430,6 +435,7 @@ def _prune(
             )
             conn.commit()
             _remove(todo, result)
+            _retire_manifests([Path(u.path) for u in todo.units if not u.is_session])
             conn.executemany(
                 "UPDATE sessions SET archived_at = NULL WHERE path = ?",
                 [(p,) for p in sessions if os.path.lexists(p)],
@@ -451,6 +457,24 @@ def _mark_gone(conn: sqlite3.Connection, bundles: Sequence[Path]) -> None:
         known = _fingerprints(conn)
         gone = [p for p in sealed if p in known and not os.path.lexists(p)]
         archived_rows.archive_gone(conn, gone, known, sealed)
+
+
+def _retire_manifests(bundles: Sequence[Path]) -> None:
+    """Set aside the manifest of every bundle that is gone.
+
+    Left in place it would keep vouching for members whose raw transcript still
+    exists: they would never be sealed again, and once deleted they would stay
+    unverified for good. Renamed, it is still the record of what the bundle held,
+    but no manifest scan sees it.
+    """
+    for bundle in bundles:
+        if os.path.lexists(bundle):
+            continue
+        manifest = _bundle_of(bundle)[1]
+        try:
+            os.rename(manifest, manifest.with_name(manifest.name + RETIRED_SUFFIX))
+        except OSError as exc:
+            logger.warning("%s: bundle removed but its manifest stays: %s", manifest, exc.strerror)
 
 
 def _count(result: PruneResult, units: Sequence[_Unit]) -> None:

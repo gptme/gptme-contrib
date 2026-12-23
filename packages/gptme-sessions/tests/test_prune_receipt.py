@@ -119,7 +119,9 @@ def test_a_listed_bundle_goes_and_its_archived_sessions_stay(
     result = prune_by_receipt(receipt, index=index, apply=True)
 
     assert (result.sessions, result.bundles, result.files, result.kept) == (2, 1, 3, {})
-    assert [p.suffix for p in out.iterdir()] == [".json"]
+    assert [
+        p.name.removeprefix(bundle.name[: -len(archive.BUNDLE_SUFFIX)]) for p in out.iterdir()
+    ] == [".manifest.json.removed"]
     build_index(index, paths=[], rebuild=True, archives=[out])
     assert _turns(index) == before
 
@@ -136,6 +138,30 @@ def test_removing_a_bundle_first_archives_what_only_it_vouches_for(
 
     assert not bundle.exists()
     build_index(index, paths=paths[1:], rebuild=True)
+    assert _turns(index) == before
+
+
+def test_a_removed_bundle_no_longer_vouches_for_transcripts_still_on_disk(
+    tmp_path: Path, paths: list[Path], index: Path
+) -> None:
+    """Else they are never sealed again and, once deleted, stay unverified for good."""
+    before = _turns(index)
+    out = tmp_path / "bundles"
+    (bundle,) = archive.seal(paths, out, older_than_days=7).bundles
+    receipt = _receipt(tmp_path, bundle)  # the bundle only; both transcripts stay
+
+    result = prune_by_receipt(receipt, index=index, apply=True)
+
+    assert (result.sessions, result.bundles, result.kept) == (0, 1, {})
+    assert not bundle.exists() and all(p.exists() for p in paths)
+    assert archive.load_sealed([out]) == {}
+    assert archive.sealed_versions(out) == set()
+    sealed_again = archive.seal(paths, out, older_than_days=7)
+    assert (sealed_again.sealed, sealed_again.already_sealed) == (2, 0)
+
+    paths[0].unlink()
+    stats = build_index(index, paths=paths[1:], rebuild=True, archives=[out])
+    assert (stats.archived, stats.unverified) == (1, 0)
     assert _turns(index) == before
 
 

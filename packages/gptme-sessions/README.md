@@ -426,7 +426,9 @@ A listed file is removed only if its size and sha256 match now and it is either 
 index is up to date with or a sealed bundle. Anything else is kept and reported. Hard links follow
 the rules above. Pruned sessions stay searchable. Once neither a raw file nor a bundle is left, a
 later parser change cannot re-read them, so their rows are carried across unchanged. A pruned
-bundle leaves its manifest behind.
+bundle's manifest is renamed to `*.manifest.json.removed`: it stays as the record of what the
+bundle held, but no longer counts as a seal, so transcripts it covered that are still on disk can be
+sealed again.
 
 ### Scoped index API for tool integrations
 
