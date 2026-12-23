@@ -249,7 +249,16 @@ if grep -qi "Yes, I trust this folder" <<< "$content"; then
     # CC 2.1.357 preselects "No, exit", and ignores keys for a moment after the
     # prompt appears. A bare Enter quits CC, and the rest of this script would
     # wait on a dead pane. Press Enter only once the cursor is seen on "Yes".
+    # Down toggles between the two answers, so act only on a pane that has stopped
+    # changing: on a loaded machine the cursor is drawn late, and a second Down
+    # would move it back to "No".
     for _ in $(seq 1 10); do
+        for _ in $(seq 1 5); do
+            previous=$content
+            sleep 0.5
+            content=$(tmux capture-pane -t "$SESSION_NAME" -p 2>/dev/null || true)
+            [ "$content" = "$previous" ] && break
+        done
         grep -qiE '❯.*Yes, I trust this folder' <<< "$content" && break
         tmux send-keys -t "$SESSION_NAME" Down
         sleep 0.5

@@ -324,15 +324,19 @@ TRUST_PANE = """\
 """
 
 
-def _trust_tmux(tmp_path: Path, home: Path, *, ignored_keys: int) -> Path:
+def _trust_tmux(
+    tmp_path: Path, home: Path, *, ignored_keys: int, late: bool = False
+) -> Path:
     """A tmux stub that opens on the CC 2.1.357 trust prompt.
 
     The cursor starts on "No, exit" and the first ``ignored_keys`` presses are
     dropped, as the real prompt does. Enter on "No" ends CC. Calls are logged.
+    With ``late``, a change is drawn only after the next capture.
     """
     log = tmp_path / "tmux-calls.txt"
     state = tmp_path / "trust-state.txt"
     state.write_text(f"no {ignored_keys}")
+    (tmp_path / "drawn.txt").write_text("no")
     (tmp_path / "no.txt").write_text(TRUST_PANE.format(no="❯", yes=" "))
     (tmp_path / "yes.txt").write_text(TRUST_PANE.format(no=" ", yes="❯"))
     (tmp_path / "exited.txt").write_text("Claude Code didn't start\n")
@@ -346,7 +350,12 @@ def _trust_tmux(tmp_path: Path, home: Path, *, ignored_keys: int) -> Path:
             printf '%s\\n' "$*" >> {shlex.quote(str(log))}
             read -r at ignored < "$dir/trust-state.txt"
             case "$1" in
-                capture-pane) cat "$dir/$at.txt" ;;
+                capture-pane)
+                    drawn=$at
+                    {'drawn=$(cat "$dir/drawn.txt")' if late else ""}
+                    cat "$dir/$drawn.txt"
+                    echo "$at" > "$dir/drawn.txt"
+                    ;;
                 send-keys)
                     key="${{@: -1}}"
                     if [ "$ignored" -gt 0 ]; then
@@ -396,6 +405,14 @@ def test_trust_prompt_is_answered_yes_even_when_first_keys_are_ignored(
     result = _run_script(tmp_path, home)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["seven_day"]["utilization"] == 0.09
+
+
+def test_a_cursor_drawn_late_is_not_moved_back_to_no(tmp_path: Path) -> None:
+    home = _fake_home(tmp_path, "")
+    log = _trust_tmux(tmp_path, home, ignored_keys=0, late=True)
+    result = _run_script(tmp_path, home)
+    assert result.returncode == 0, result.stderr
+    assert sum(line.endswith(" Down") for line in log.read_text().splitlines()) == 1
 
 
 def test_unanswerable_trust_prompt_fails_with_the_reason(tmp_path: Path) -> None:
