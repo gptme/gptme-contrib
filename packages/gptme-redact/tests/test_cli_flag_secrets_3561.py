@@ -366,15 +366,17 @@ def test_json_escaped_quoted_value(text: str, expected: str, blocked: bool) -> N
         assert {f.severity for f in result.findings} == {Severity.HIGH}
 
 
-def test_json_escaped_curl_user_stops_at_the_json_strings_end() -> None:
-    # A raw ``"`` ends the JSON string, so an unterminated user cannot run into the
-    # next field for its colon (gptme/gptme-contrib#3710 review).
-    text = '{"cmd": "curl -u \\"admin", "out": "Error: x"}'
+@pytest.mark.parametrize("opener", ['\\"', "'"])
+def test_quoted_curl_user_stops_at_the_json_strings_end(opener: str) -> None:
+    # A raw ``"`` ends the JSON string, so an unterminated quoted user cannot run
+    # into the next field for its colon (gptme/gptme-contrib#3710 review).
+    text = '{"cmd": "curl -u ' + opener + 'admin", "out": "Error: x"}'
     result = redact(text)
     assert result.redacted == text
     assert not result.blocked
     # A user that does close still masks its password.
-    real = redact(f'{{"cmd": "curl -u \\"admin:{V}\\" url"}}')
+    closer = opener
+    real = redact('{"cmd": "curl -u ' + opener + "admin:" + V + closer + ' url"}')
     assert V not in real.redacted
     assert real.blocked
 
