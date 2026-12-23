@@ -120,6 +120,8 @@ def test_parse_json_steps_over_a_lone_brace_in_prose(prose: str, after: str):
         "For {task}, ",
         "Set {x} aside, my answer is, ",
         '{"choice": "S1" "confidence": 0.1}, corrected, ',
+        '{"choice": "S1" "confidence": 0.1}, ',
+        'Use {x}, "answer": ',
     ],
 )
 def test_parse_json_reads_a_decision_after_a_prose_comma(prose: str):
@@ -153,6 +155,7 @@ def test_parse_json_prefers_the_decision_over_objects_in_prose(prose: str):
         '{"reason": "skip }", "alts": [{"choice": "S2", "confidence": 0.4}], "note": "cut',  # nested in a list
         '{"reason": "skip }", "alt": {"choice": "S2", "confidence": 0.4}, "note": "cut',  # nested as a value
         '{"reason": "skip }", "alts": [1, {"choice": "S2", "confidence": 0.4}], "note": "cut',  # later list item
+        '{ // pick\\n"alts": [1, {"choice": "S2", "confidence": 0.4}], "note": "cut',  # comment first, later list item
     ],
 )
 def test_parse_json_never_returns_a_fragment(reply: str):

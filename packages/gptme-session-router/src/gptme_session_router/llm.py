@@ -130,7 +130,7 @@ def parse_json(text: str) -> dict:
     decoder = json.JSONDecoder()
     found: list[dict] = []
     start = 0
-    unsure = broken = opened = False
+    unsure = broken = False
     while True:
         start = text.find("{", start)
         if start == -1:
@@ -138,17 +138,17 @@ def parse_json(text: str) -> dict:
         try:
             obj, end = decoder.raw_decode(text, start)
         except json.JSONDecodeError:
-            broken = True
             # Skip the whole broken span, so an object nested inside it is
             # not returned in its place.
             close = _closing_brace_end(text, start)
             is_object = bool(_OBJECT_OPENING.match(text, start))
-            opened |= is_object
             if not is_object:
                 # A brace in prose is stepped over, even if a later "}" pairs
                 # with it. If that span holds other braces, it may be a broken
                 # object, so only a whole decision is taken after it.
-                unsure |= close is not None and "{" in text[start + 1 : close[0]]
+                holds = close is not None and "{" in text[start + 1 : close[0]]
+                unsure |= holds
+                broken |= close is None or holds
                 start += 1
             elif close is None:
                 # A truncated object takes the rest of the reply with it.
@@ -156,12 +156,13 @@ def parse_json(text: str) -> dict:
             else:
                 start, ambiguous = close
                 unsure |= ambiguous
+                broken |= ambiguous
             continue
         # After an unclear end, only a whole decision is safe from fragments.
         # One written as a JSON value belongs to the broken object around it.
         before = text[:start].rstrip()
-        nested = (broken and _VALUE_POSITION.search(before)) or (
-            opened and _NEXT_VALUE_POSITION.search(before)
+        nested = broken and (
+            _VALUE_POSITION.search(before) or _NEXT_VALUE_POSITION.search(before)
         )
         if not nested and (not unsure or ("choice" in obj and "confidence" in obj)):
             found.append(obj)
