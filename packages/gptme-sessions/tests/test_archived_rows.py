@@ -243,6 +243,25 @@ def test_unreadable_manifest_is_an_error_not_a_silent_drop(env: dict) -> None:
         build_index(env["index"], paths=env["paths"], archives=[env["bundles"]])
 
 
+def test_empty_archive_dir_is_an_error_not_a_silent_drop(env: dict, tmp_path: Path) -> None:
+    """An unmounted mount point exists but is empty: no manifest says the gone
+    transcript was sealed, so it must not be dropped (gptme/gptme-contrib#3706)."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    unmounted = tmp_path / "mnt"
+    unmounted.mkdir()
+    env["paths"][0].unlink()
+
+    with pytest.raises(SessionIndexError, match="no sealed bundles"):
+        build_index(index, paths=env["paths"][1:], archives=[unmounted])
+
+    assert len(_rows(index, "SELECT path FROM files")) == 2
+    with pytest.raises(SessionIndexError, match="no sealed bundles"):  # one empty dir is enough
+        build_index(index, paths=env["paths"][1:], archives=[env["bundles"], unmounted])
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    assert (stats.archived, stats.removed) == (1, 0)
+
+
 def test_rebuild_carries_archived_rows_across(env: dict) -> None:
     index = env["index"]
     build_index(index, paths=env["paths"], archives=[env["bundles"]])

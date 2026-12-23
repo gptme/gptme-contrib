@@ -118,13 +118,19 @@ def load_sealed(dirs: Iterable[Path]) -> dict[str, list[SealedMember]]:
 
     A transcript that grew after it was sealed is sealed again, so a path can
     have several versions. An unreadable manifest raises :class:`ArchiveError`: dropping it silently
-    would make the sessions it covers look unbundled.
+    would make the sessions it covers look unbundled. So does a directory with
+    no manifest at all, which is what an unmounted mount point looks like.
     """
     found: dict[str, list[SealedMember]] = {}
     for out_dir in dirs:
         if not out_dir.is_dir():
             raise ArchiveError(f"{out_dir}: not a directory")
-        for manifest in sorted(out_dir.glob(f"*{MANIFEST_SUFFIX}")):
+        manifests = sorted(out_dir.glob(f"*{MANIFEST_SUFFIX}"))
+        if not manifests:
+            raise ArchiveError(
+                f"{out_dir}: no sealed bundles (unmounted?); seal into it first or leave it out"
+            )
+        for manifest in manifests:
             bundle = manifest.with_name(manifest.name[: -len(MANIFEST_SUFFIX)] + BUNDLE_SUFFIX)
             for member in read_manifest(manifest):
                 found.setdefault(member.path, []).append(SealedMember(bundle, member))
