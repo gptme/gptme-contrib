@@ -392,9 +392,11 @@ change system timers or infer fulfillment from call duration or a hangup.
 
 ### Tool activity sounds
 
-Felt uses the same sounds as gptme's desktop tools. Local and browser
-clients receive an 8 kHz mono PCM16 clip in each `sound_cue` message. Twilio
-gets the same clip encoded as G.711 μ-law.
+The voice wheel bundles its own call mixes of the Felt cues. An older
+gptme installation may play different sounds on desktop without changing
+what callers hear. Local and browser clients receive an 8 kHz mono PCM16
+clip in each `sound_cue` message. Twilio gets the same clip encoded as
+G.711 μ-law.
 
 | Cue | Sound | Event |
 | --- | --- | --- |
@@ -424,7 +426,6 @@ by roachpowder. The phone mix softens the paper rustle and preserves the
 pause between the shutter release and return. The other cues use gptme's
 MIT-licensed synthesis.
 
-The voice wheel includes its own assets and works with older gptme installations.
 To regenerate these WAVs, use the [gptme revision that rendered them](https://github.com/gptme/gptme/tree/29676287d0e82ec65510fed5d9f6f61ae4328bb4).
 Versions before [gptme/gptme#6939](https://github.com/gptme/gptme/pull/6939)
 would overwrite the recordings with synthesized cues. The source cuts and
