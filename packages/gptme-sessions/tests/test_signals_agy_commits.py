@@ -524,3 +524,56 @@ def test_quiet_letter_inside_the_message_is_not_a_quiet_flag(tmp_path: Path) -> 
         tmp_path, "git commit -m 'fix: -q handling'", "[main abc1234] fix: -q handling"
     )
     assert result["git_commits"] == ["fix: -q handling (abc1234)"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git -C /tmp/worktrees/x add -A && git -C /tmp/worktrees/x commit -F /tmp/msg",
+        "GIT_AUTHOR_NAME=Bob git add x && git commit -F /tmp/msg",
+        "git -c core.hooksPath=/dev/null add x && git commit -F /tmp/msg",
+        'git -C "/tmp/work tree" add x && git -C "/tmp/work tree" commit -F /tmp/msg',
+        "git --git-dir=/tmp/x/.git --work-tree=/tmp/x add x && git commit -F /tmp/msg",
+    ],
+    ids=["dash-C", "env-prefix", "dash-c", "quoted-dash-C", "git-dir-work-tree"],
+)
+def test_quiet_step_with_git_global_options_is_credited(tmp_path: Path, command: str) -> None:
+    # gptme-contrib#3718: off-repo worktrees put -C before the subcommand.
+    result = _extract(tmp_path, command, COMMIT_LINE)
+    assert result["git_commits"] == ["perf(usage): cache config (e19eae77a)"]
+
+
+def test_dash_C_git_status_after_commit_is_recorded(tmp_path: Path) -> None:
+    result = _extract(
+        tmp_path,
+        "git -C /tmp/wt commit -F /tmp/msg && git -C /tmp/wt status",
+        "[main abc1234] feat: x\r\nnothing to commit, working tree clean",
+    )
+    assert result["git_commits"] == ["feat: x (abc1234)"]
+
+
+def test_dash_C_non_quiet_step_still_blocks_the_fallback(tmp_path: Path) -> None:
+    # Global options do not make an arbitrary subcommand quiet: "log" can print
+    # an old "[branch sha] subject"-like line, so the no-subject fallback stays off.
+    result = _extract(
+        tmp_path, "git -C /tmp/wt log -1 && git -C /tmp/wt commit -F /tmp/msg", COMMIT_LINE, code=1
+    )
+    assert result["git_commits"] == []
+
+
+def test_quoted_assignments_without_git_fail_fast() -> None:
+    # Overlapping word alternatives made this backtrack exponentially
+    # (about 2 minutes at 30 assignments) before returning no match.
+    import time
+
+    from gptme_sessions.agy_signals import _QUIET_STEP_RE
+
+    for word in ('"{}"', "'{}'"):
+        step = " ".join(f"A{i}={word.format(i)}" for i in range(40)) + " make"
+        start = time.monotonic()
+        assert _QUIET_STEP_RE.match(step) is None
+        assert time.monotonic() - start < 1.0
+    options = "git " + " ".join(f'-c "k{i}=v"' for i in range(40)) + " log"
+    start = time.monotonic()
+    assert _QUIET_STEP_RE.match(options) is None
+    assert time.monotonic() - start < 1.0

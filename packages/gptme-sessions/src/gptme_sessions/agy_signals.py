@@ -28,8 +28,18 @@ _COMPOUND_SPLIT_RE = re.compile(r"&&|\|\||;|\n")
 _COMMIT_ABORTED_RE = re.compile(
     r"COMMIT OUTCOME UNCONFIRMED|pre-commit checks failed|hook failed|Aborting commit"
 )
+# One shell word: a quoted string, or a run of non-space characters that does
+# not start with a quote. The alternatives must not overlap: inside the repeated
+# groups below, an ambiguous word makes a non-matching step backtrack 2^n ways.
+_WORD = r"""(?:"[^"]*"|'[^']*'|[^\s"']\S*)"""
+# "git" in command position, after any "VAR=value" assignments and with git's
+# global options before the subcommand ("git -C /tmp/wt add", gptme-contrib#3718).
+_GIT_INVOCATION = (
+    rf"(?:[A-Za-z_][A-Za-z0-9_]*={_WORD}?\s+)*git"
+    rf"(?:\s+(?:-[Cc]\s+{_WORD}|--(?:git-dir|work-tree)(?:=|\s+){_WORD}|--no-pager))*\s+"
+)
 _QUIET_STEP_RE = re.compile(
-    r"\s*(git\s+(add|stage|status|push)\b|cd\b"
+    rf"\s*(?:{_GIT_INVOCATION}(add|stage|status|push)\b|cd\b"
     # "cat > msg" left after its heredoc body is stripped: writes a file, prints nothing.
     r"|cat\s*>>?\s*\S+\s*$)"
 )
@@ -113,7 +123,7 @@ def _prints_after_commit(command: str) -> bool:
     )
 
 
-_STATUS_STEP_RE = re.compile(r"\s*git\s+status\b")
+_STATUS_STEP_RE = re.compile(rf"\s*{_GIT_INVOCATION}status\b")
 
 
 def _status_after_commit(command: str) -> bool:
