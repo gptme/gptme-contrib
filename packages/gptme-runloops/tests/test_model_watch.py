@@ -209,3 +209,49 @@ def test_cli_runs_a_real_command(tmp_path: Path, monkeypatch) -> None:
 
     catalog.write_text("not json")
     assert CliRunner().invoke(main, args).exit_code == 1
+
+
+def test_a_poll_that_finds_another_running_skips(tmp_path: Path) -> None:
+    from gptme_runloops.utils.lock import RunLoopLock
+
+    state = tmp_path / "seen.json"
+    do_poll(state, OLD)
+    held = RunLoopLock(tmp_path, f"model-watch-{state.name}")
+    assert held.acquire(record=False)
+    try:
+        result, calls = do_poll(state, NEW)
+    finally:
+        held.release()
+    assert result.busy and calls == []
+    result, calls = do_poll(state, NEW)  # the skipped launch is still new
+    assert result.dispatched == ["anthropic/claude-opus-5.6"]
+
+
+def test_a_pattern_matching_nothing_does_not_swallow_a_launch(tmp_path: Path) -> None:
+    state = tmp_path / "seen.json"
+    do_poll(state, OLD)
+    typo = [r"openai/gpt7"]
+    result, _ = do_poll(state, NEW, patterns=typo)
+    assert result.listed == 0
+    result, calls = do_poll(state, NEW, patterns=[r"openai/gpt-\d+"])
+    assert result.dispatched == ["openai/gpt-7"]
+
+
+def test_cli_warns_when_the_pattern_matches_nothing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({"data": [{"id": "anthropic/claude-opus-5.5"}]}))
+    monkeypatch.setattr(model_watch, "CATALOG_URL", catalog.as_uri())
+    args = [
+        "model-watch",
+        "--state",
+        str(tmp_path / "s.json"),
+        "--pattern",
+        "openai/gpt7",
+        "--",
+        "true",
+    ]
+    CliRunner().invoke(main, args)  # first poll seeds
+    again = CliRunner().invoke(main, args)
+    assert again.exit_code == 0 and "matched no catalog ids" in again.output

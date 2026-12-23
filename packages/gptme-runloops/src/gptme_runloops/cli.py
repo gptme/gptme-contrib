@@ -632,7 +632,7 @@ def model_watch_cmd(
     ok_exits: tuple[int, ...],
     dry_run: bool,
     command: tuple[str, ...],
-):
+) -> None:
     """Run COMMAND once for each newly listed model (one poll).
 
     Put COMMAND after `--`. `{id}` and `{summary}` in its arguments are replaced.
@@ -651,9 +651,16 @@ def model_watch_cmd(
         )
     except WatchError as exc:
         raise click.ClickException(str(exc)) from exc
+    if result.busy:
+        click.echo("another poll on this state file is running; skipped")
+        return
     if result.seeded:
         verb = "would record" if dry_run else "recorded"
         click.echo(f"first poll: {verb} {result.listed} matching ids, ran nothing")
+    elif result.listed == 0:
+        click.echo(
+            "warning: --pattern matched no catalog ids; is it mistyped?", err=True
+        )
     for label in ("pending", "dispatched", "failed"):
         for model in getattr(result, label):
             click.echo(f"{label}: {model}")

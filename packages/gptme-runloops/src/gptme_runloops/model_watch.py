@@ -6,6 +6,7 @@ session starts. It must queue the work and return within ``COMMAND_TIMEOUT``: a
 command that runs the session itself is killed, counted as failed and retried.
 
 - State is per consumer: two agents watching the same catalog need two state files.
+- Polls on one state file do not overlap: a poll that finds another running skips.
 - The first poll records what is already listed and runs nothing.
 - An id is recorded only after its command succeeds, so a failed dispatch is retried
   on the next poll. The command can therefore see an id twice and must tolerate it.
@@ -25,6 +26,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from gptme_runloops.utils.lock import RunLoopLock
+
 CATALOG_URL = "https://openrouter.ai/api/v1/models"
 # Anthropic flagship ids, e.g. anthropic/claude-opus-5.6. Patterns match the full
 # catalog id, vendor included, so a third party's ``somevendor/claude-opus-6`` does
@@ -41,6 +44,7 @@ class WatchError(Exception):
 class PollResult:
     listed: int = 0  # catalog ids matching the patterns; 0 may be a pattern typo
     seeded: bool = False
+    busy: bool = False  # another poll holds the state file's lock; nothing was done
     dispatched: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     pending: list[str] = field(default_factory=list)  # dry run only
@@ -114,6 +118,26 @@ def _run(argv: list[str]) -> int:
 def poll(
     state: Path,
     command: Sequence[str],
+    **kwargs,
+) -> PollResult:
+    """Run one poll, or skip if another poll on the same state file is running.
+
+    A poll can outlast a short schedule interval (one command per new id, each up to
+    ``COMMAND_TIMEOUT``); an overlapping poll would dispatch the same id twice and
+    overwrite the other's records. See ``_poll`` for the arguments.
+    """
+    lock = RunLoopLock(state.parent, f"model-watch-{state.name}")
+    if not lock.acquire(record=False):
+        return PollResult(busy=True)
+    try:
+        return _poll(state, command, **kwargs)
+    finally:
+        lock.release()
+
+
+def _poll(
+    state: Path,
+    command: Sequence[str],
     *,
     patterns: Sequence[str] = (DEFAULT_PATTERN,),
     ok_exits: Sequence[int] = (0,),
@@ -149,7 +173,9 @@ def poll(
     result = PollResult(listed=len(listed))
     # Ids that do not match now are recorded too, so a pattern widened later does
     # not replay models listed since the seed.
-    ignored = set(catalog) - set(listed) - seen
+    # Not when nothing matches: that is most likely a mistyped --pattern, and
+    # recording the catalog then would swallow a real launch.
+    ignored = (set(catalog) - set(listed) - seen) if listed else set()
     if ignored and not dry_run:
         seen |= ignored
         _save_seen(state, seen)
