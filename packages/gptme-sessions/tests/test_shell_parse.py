@@ -259,6 +259,10 @@ class TestCommandRepoDir:
             ("git push origin HEAD", "/repo", "/repo"),
             ("echo hi", "/c", "/c"),
             ("cd rel && git commit -m x", None, "rel"),
+            # unknown cd target: a relative -C has no base, an absolute one still does
+            ("cd $WT && git -C sub commit -m x", "/w", None),
+            ('cd "$(mktemp -d)" && git -C sub commit -m x', "/w", None),
+            ("cd $WT && git -C /abs/sub commit -m x", "/w", "/abs/sub"),
         ],
     )
     def test_command_repo_dir(self, cmd, cwd, expected):
