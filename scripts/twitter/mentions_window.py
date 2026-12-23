@@ -41,13 +41,13 @@ def mentions_window() -> dict[str, datetime]:
         hours = int(raw)
     except ValueError:
         console.print(
-            f"[red]Invalid TWITTER_MENTIONS_MAX_AGE_HOURS={escape(raw)!r}, "
+            f"[red]Invalid TWITTER_MENTIONS_MAX_AGE_HOURS={escape(repr(raw))}, "
             "polling mentions unbounded"
         )
         return {}
     if hours < 0:
         console.print(
-            f"[red]Invalid TWITTER_MENTIONS_MAX_AGE_HOURS={escape(raw)!r}, "
+            f"[red]Invalid TWITTER_MENTIONS_MAX_AGE_HOURS={escape(repr(raw))}, "
             "polling mentions unbounded"
         )
         return {}
