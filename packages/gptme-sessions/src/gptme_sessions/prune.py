@@ -315,6 +315,7 @@ def _plan(
     units: list[_Unit],
     known: Known,
     listed: Collection[str],
+    why_listed: str,
     link_dirs: Sequence[Path],
     result: PruneResult,
 ) -> _Plan:
@@ -342,7 +343,7 @@ def _plan(
             if any(p not in going and p in known for p in paths):
                 stay.setdefault(inode, "a hard link belongs to a session that stays")
             elif any(p not in going and p in listed for p in paths):
-                stay.setdefault(inode, "a hard link is listed in the receipt but stays")
+                stay.setdefault(inode, f"a hard link is {why_listed} but stays")
         blocked = {
             u.path: stay[inode]
             for u in units
@@ -384,7 +385,13 @@ def prune_local_bundles(
     index = _index_file(index)
     sealed = _verified_members(bundles)
     return _prune(
-        index, result, sealed, lambda known: _sealed_units(known, sealed, result), link_dirs, apply
+        index,
+        result,
+        sealed,
+        "sealed in a bundle but not indexed (run 'gptme-sessions index' so it can go too)",
+        lambda known: _sealed_units(known, sealed, result),
+        link_dirs,
+        apply,
     )
 
 
@@ -417,6 +424,7 @@ def prune_by_receipt(
         index,
         result,
         listed,
+        "listed in the receipt",
         lambda known: _receipt_units(known, listed, result, cutoff_ns),
         link_dirs,
         apply,
@@ -436,13 +444,14 @@ def _prune(
     index: Path,
     result: PruneResult,
     listed: Collection[str],
+    why_listed: str,
     find_units: Callable[[Known], list[_Unit]],
     link_dirs: Sequence[Path],
     apply: bool,
 ) -> PruneResult:
     def plan() -> _Plan:
         known = _indexed(index)
-        return _plan(find_units(known), known, listed, link_dirs, result)
+        return _plan(find_units(known), known, listed, why_listed, link_dirs, result)
 
     if not apply:
         todo = plan()

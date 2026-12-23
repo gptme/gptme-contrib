@@ -210,6 +210,23 @@ def test_a_link_indexed_as_an_unsealed_session_keeps_both(env: Env) -> None:
     assert env.paths[0].exists() and twin.exists()
 
 
+def test_a_sealed_link_that_is_not_indexed_blocks_by_its_own_reason(env: Env) -> None:
+    twin = env.tmp / "logs" / "twin" / "conversation.jsonl"
+    twin.parent.mkdir()
+    os.link(env.paths[0], twin)
+    bundle = archive.seal([*env.paths, twin.resolve()], env.out, older_than_days=7).bundles[0]
+    env.build()  # indexes the two originals, not the twin
+
+    result = prune_local_bundles(
+        [bundle], index=env.index, link_dirs=[env.tmp / "logs"], apply=True
+    )
+
+    reason = result.kept[str(env.paths[0])]
+    assert "receipt" not in reason
+    assert "gptme-sessions index" in reason
+    assert env.paths[0].exists() and twin.exists()
+
+
 def test_a_file_that_cannot_be_removed_is_not_archived(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
