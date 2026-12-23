@@ -382,6 +382,11 @@ reappears on disk is re-read and is no longer archived. An unreadable manifest i
 than a silent drop, and when the bundle itself cannot be read or verified (an unmounted drive, a
 damaged file) the rows stay and the next run checks again.
 
+An `--archive` directory with no manifest (an unmounted drive, or a `seal --out` directory that has
+sealed nothing yet) cannot vouch for anything. While any indexed session has no transcript on disk
+and no mark, `index --archive` (rebuild included) refuses before touching the index and says so;
+nothing is dropped. Drop `--archive` until the first `seal` has written a bundle.
+
 `index --rebuild` and an index version change would normally discard the index, which holds the
 only copy of an archived session's rows. They park the old index, carry every session
 whose transcript is gone across (columns the two versions share), and only then remove it. When `--archive` is given, each
