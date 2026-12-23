@@ -1511,13 +1511,20 @@ _EXCERPT_DROP_RE = re.compile(
 )
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+# Only paired emphasis markers are markup; underscores inside identifiers such as
+# gptme_hooks_plugin are text (CommonMark: no intraword `_` emphasis).
+_MD_CODE_RE = re.compile(r"`+([^`]+?)`+")
+_MD_STAR_EMPH_RE = re.compile(r"(\*{1,3})(?=\S)(.+?)(?<=\S)\1")
+_MD_UNDERSCORE_EMPH_RE = re.compile(r"(?<!\w)(_{1,3})(?=\S)(.+?)(?<=\S)\1(?!\w)")
 
 
 def markdown_plain(text: str) -> str:
     """Flatten inline markdown to text: images dropped, links to their label."""
     text = _MD_IMAGE_RE.sub("", text)
     text = _MD_LINK_RE.sub(r"\1", text)
-    return re.sub(r"[*_`]{1,3}", "", text).strip()
+    text = _MD_CODE_RE.sub(r"\1", text)
+    text = _MD_STAR_EMPH_RE.sub(r"\2", text)
+    return _MD_UNDERSCORE_EMPH_RE.sub(r"\2", text).strip()
 
 
 def text_excerpt(text: str, limit: int = 220, markdown: bool = True) -> str:

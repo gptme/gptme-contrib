@@ -214,3 +214,17 @@ def test_meta_description_any_attribute_order_and_quotes(workspace: Path, tmp_pa
     )
     data = generate(workspace, tmp_path / "out")
     assert [p["description"] for p in data["extra_pages"]] == ["Weekly summary", "It's ready"]
+
+
+def test_extra_page_url_is_quoted(workspace: Path, tmp_path: Path):
+    """A page name with URL syntax stays a relative link to that file (#3721)."""
+    (workspace / "site" / "javascript:alert(1).html").write_text("<title>x</title>")
+    (workspace / "site" / "notes#1.html").write_text("<title>n</title>")
+    out = tmp_path / "out"
+    data = generate(workspace, out)
+    urls = {p["title"]: p["page_url"] for p in data["extra_pages"]}
+    assert urls["x"] == "site/javascript%3Aalert%281%29.html"
+    assert urls["n"] == "site/notes%231.html"
+    # The copied file keeps its real name; the link resolves to it.
+    assert (out / "site" / "notes#1.html").is_file()
+    assert 'href="site/notes%231.html"' in (out / "index.html").read_text()

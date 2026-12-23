@@ -9,6 +9,7 @@ import html
 import re
 import shutil
 import sys
+import urllib.parse
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -137,7 +138,10 @@ def scan_extra_pages(
             files.append(rel)
             if path.suffix.lower() in (".html", ".htm"):
                 title, description = _html_title_and_description(path)
-                pages.append({"title": title, "description": description, "page_url": rel})
+                # Quoted so a name such as `javascript:x.html` or `notes#1.html`
+                # stays a relative link to that file.
+                page_url = urllib.parse.quote(rel)
+                pages.append({"title": title, "description": description, "page_url": page_url})
     return pages, files
 
 
