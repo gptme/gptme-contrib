@@ -524,10 +524,17 @@ def test_extract_signals_cc_bash_heredoc_unexpanded_journal_path_after_unknown_c
     assert sigs["journal_paths"] == []
 
 
+@pytest.mark.parametrize(
+    "target", ["journal/2026-03-18/session.md", "journal/$(date +%Y-%m-%d)/session.md"]
+)
 def test_extract_signals_cc_bash_heredoc_journal_after_unknown_cd_no_session_cwd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
 ):
-    """``cd $WT`` with no recorded session cwd keeps the relative journal/ path."""
+    """``cd $WT`` with no recorded session cwd keeps the relative journal/ path.
+
+    The ``$(date ...)`` spelling is rewritten before the check, so the redirect's
+    position in the command must be found from the original spelling.
+    """
     monkeypatch.chdir(tmp_path)
     msgs = [
         {
@@ -539,10 +546,7 @@ def test_extract_signals_cc_bash_heredoc_journal_after_unknown_cd_no_session_cwd
                     {
                         "type": "tool_use",
                         "name": "Bash",
-                        "input": {
-                            "command": "cd $WT && cat >> journal/2026-03-18/session.md"
-                            " << 'EOF'\n## Entry\nEOF"
-                        },
+                        "input": {"command": f"cd $WT && cat >> {target} << 'EOF'\n## Entry\nEOF"},
                     }
                 ],
             },
