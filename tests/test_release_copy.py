@@ -161,6 +161,47 @@ def test_fetch_copy_passes_on_other_errors(monkeypatch):
         rc.fetch_copy("o/shared:editorial/releases", "a/b", "v1.2.3")
 
 
+PICTURE = "![The Filters menu (open) [new]](a-b-v1.2.3.png)"
+
+
+def test_fetch_picture_saves_the_file_beside_the_text(monkeypatch, tmp_path):
+    def fake_run(cmd, **kw):
+        assert cmd[2] == f"{FOLDER}/a-b-v1.2.3.png" and not kw["text"]
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"\x89PNG", stderr=b"")
+
+    monkeypatch.setattr(rc.subprocess, "run", fake_run)
+    copy = rc.parse_copy(f"{COPY}\n\n## Picture\n\n{PICTURE}\n")
+    path, alt = rc.fetch_picture("o/shared:editorial/releases", copy.picture, tmp_path)
+    assert path == tmp_path / "a-b-v1.2.3.png" and path.read_bytes() == b"\x89PNG"
+    assert alt == "The Filters menu (open) [new]"
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "a.png",
+        "![](a.png)",
+        "![x](../a.png)",
+        "![x](pictures/a.png)",
+        "![x](..)",
+        "![x](https://example.com/a.png)",
+        f"{PICTURE}\n\nand a sentence",
+    ],
+)
+def test_fetch_picture_takes_one_picture_beside_the_text(section, tmp_path):
+    with pytest.raises(rc.CopyUnavailable, match="must be one line"):
+        rc.fetch_picture("o/shared:editorial/releases", section, tmp_path)
+
+
+def test_fetch_picture_reports_a_missing_file(monkeypatch, tmp_path):
+    def not_found(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, b"", b"gh: Not Found (HTTP 404)")
+
+    monkeypatch.setattr(rc.subprocess, "run", not_found)
+    with pytest.raises(rc.CopyUnavailable, match="404"):
+        rc.fetch_picture("o/shared:editorial/releases", PICTURE, tmp_path)
+
+
 def test_insert_summary_goes_above_the_first_heading():
     body = "Notes for v1.\n\n**New?** See the README.\n\n# Installation\n\nx\n"
     new = rc.insert_summary(body, " - a")
@@ -464,3 +505,70 @@ def test_dry_run_changes_nothing(run, capsys):
     assert (code, posts, pages, _record()) == (0, [], [], {})
     out = capsys.readouterr().out
     assert "hide categories" in out and "summary for the release page" in out
+
+
+# --- the picture ----------------------------------------------------------
+
+
+@pytest.fixture
+def run_picture(run, monkeypatch):
+    """Like ``run``, for a post with a picture; returns (exit code, twitter.py's calls)."""
+    copy = rc.ReleaseCopy(post="Hide categories.", picture=PICTURE)
+
+    def _run(output="", picture=None, *extra):
+        calls = []
+
+        def fake_picture(source, section, target):
+            if isinstance(picture, Exception):
+                raise picture
+            return target / "a.png", "-- a menu"
+
+        def fake_post(args, account=None):
+            calls.append(args)
+            return True, str(len(calls)), output
+
+        monkeypatch.setattr(ra, "fetch_picture", fake_picture)
+        monkeypatch.setattr(ra, "_post", fake_post)
+        return run(copy, 1, "", *extra)[0], calls
+
+    return _run
+
+
+def test_picture_goes_with_the_post_and_only_with_it(run_picture):
+    code, (post, link) = run_picture()
+    assert code == 0 and post[:2] == ["post", "Hide categories."]
+    assert post[2].startswith("--media=") and post[2].endswith("/a.png")
+    assert post[3:] == ["--alt=-- a menu", "--media-optional"]
+    assert link == ["post", "https://example/rel", "--reply-to", "1"]
+    assert _record()["picture"] == "posted"
+
+
+def test_post_goes_out_without_a_picture_that_cannot_be_read(run_picture, capsys):
+    code, calls = run_picture(picture=rc.CopyUnavailable("a.png: HTTP 404"))
+    assert code == 0 and calls[0] == ["post", "Hide categories."]
+    assert _record()["picture"] == "left out: a.png: HTTP 404"
+    assert "without its picture: a.png: HTTP 404" in capsys.readouterr().err
+
+
+def test_a_picture_twitter_py_left_out_is_reported(run_picture, capsys):
+    run_picture("Left out the picture: X answered 403\nTweet ID: 1\n")
+    assert _record()["picture"] == "left out: X answered 403"
+    assert "without its picture: X answered 403" in capsys.readouterr().err
+
+
+def test_picture_never_goes_out_with_other_words(run, run_picture, tmp_path):
+    record = {"text": "The words Discord got", "discord_1_id": "5"}
+    (tmp_path / "state.json").write_text(json.dumps({"a/b#v1.2.3": record}))
+    assert run_picture()[1][0] == ["post", "The words Discord got"]
+    assert "picture" not in _record()
+
+
+def test_dry_run_shows_the_picture(run_picture, capsys):
+    assert run_picture("", None, "--dry-run") == (0, [])
+    assert "/a.png --alt=-- a menu" in capsys.readouterr().out
+
+
+def test_a_failure_with_the_picture_left_out_still_looks_unclear():
+    """The reason must not read as "X refused the post", or a retry could post twice."""
+    out = "Left out the picture: X refused the post with it: 400 Bad Request\n"
+    assert not ra._is_post_never_created(out + "requests.exceptions.ReadTimeout")
