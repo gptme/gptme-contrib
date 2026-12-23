@@ -1314,6 +1314,9 @@ def _normalize_findings(items: object) -> list[dict]:
         ):
             continue
         file_raw = item.get("file")
+        if not isinstance(file_raw, str):
+            # A finding that drifted ``file`` to ``path`` keeps its anchor.
+            file_raw = item.get("path")
         file = file_raw if isinstance(file_raw, str) else ""
         line_raw = item.get("line")
         line = line_raw if isinstance(line_raw, int) and line_raw > 0 else None

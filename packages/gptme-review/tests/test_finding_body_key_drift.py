@@ -59,3 +59,4 @@ def test_description_finding_with_path_and_finding_only_keys_is_kept():
     )
     assert parsed is not None
     assert [f["body"] for f in parsed[0]] == ["Missing auth check in handler()"]
+    assert [f["file"] for f in parsed[0]] == ["a.py"]
