@@ -46,7 +46,7 @@ from urllib.parse import quote
 
 from gptme_agent_utils.shell import gh_json, gh_paginated_list
 
-from gptme_review import lifecycle, peer_hooks
+from gptme_review import lifecycle, marker_store, peer_hooks
 from gptme_review import routing as _routing
 from gptme_review.core import (
     CONSENSUS_MIN_AGREEMENT,
@@ -291,17 +291,11 @@ def _find_all_marker_comments(repo: str, number: int) -> list[dict]:
     spending a review on a PR already reviewed at head, reporting a vanished
     marker mid-publish, or stacking a duplicate one.
     """
-    parsed = _io.gh_json(
-        ["api", f"repos/{repo}/issues/{number}/comments", "--paginate", "--slurp"]
-    )
-    if not isinstance(parsed, list):
+    comments = marker_store.read_candidates(_io.gh_json, _io.run, repo, number)
+    if comments is None:
         raise ReviewError(
             f"cannot read {repo}#{number} comments (GitHub API refused or failed)"
         )
-    if all(isinstance(page, list) for page in parsed):
-        comments: list[object] = [item for page in parsed for item in page]
-    else:
-        comments = list(parsed)
     return [
         c
         for c in comments
@@ -369,6 +363,17 @@ def find_marker_comment(repo: str, number: int, *, cleanup: bool = True) -> dict
         f"warn: {repo}#{number} has {len(all_markers)} marker comments — cleaning duplicates",
         file=sys.stderr,
     )
+    # A review-stored marker's edit time comes from GraphQL, and submission time
+    # would retire a finished verdict in favour of a newer unfinished one. Without
+    # it there is no safe keeper, so refuse rather than guess.
+    if any(
+        c.get(marker_store.STORE_KEY) == marker_store.REVIEW_STORE
+        and not c.get("updated_at")
+        for c in all_markers
+    ):
+        raise ReviewError(
+            f"cannot read {repo}#{number} comments (review edit times unavailable)"
+        )
     all_markers.sort(
         key=lambda c: c.get("updated_at") or c.get("created_at") or "",
         reverse=True,
@@ -376,7 +381,13 @@ def find_marker_comment(repo: str, number: int, *, cleanup: bool = True) -> dict
     keeper: dict = all_markers[0]
     if cleanup:
         for stale in all_markers[1:]:
-            _io._delete_marker_comment(repo, stale["id"])
+            if stale.get(marker_store.STORE_KEY) == marker_store.REVIEW_STORE:
+                # Best effort, like the delete: the keeper is chosen either way.
+                marker_store.update_marker(
+                    _io.run, repo, number, stale, marker_store.RETIRED_REVIEW_BODY
+                )
+            else:
+                _io._delete_marker_comment(repo, stale["id"])
     return keeper
 
 
@@ -729,27 +740,9 @@ def record_unreviewable(
     )
 
     if existing:
-        proc = _io.run(
-            [
-                "gh",
-                "api",
-                "--method",
-                "PATCH",
-                f"repos/{repo}/issues/comments/{existing['id']}",
-                "-f",
-                f"body={body}",
-            ],
-        )
+        proc = marker_store.update_marker(_io.run, repo, number, existing, body)
     else:
-        proc = _io.run(
-            [
-                "gh",
-                "api",
-                f"repos/{repo}/issues/{number}/comments",
-                "-f",
-                f"body={body}",
-            ],
-        )
+        proc, _ = marker_store.create_marker(_io.gh_json, _io.run, repo, number, body)
     if proc.returncode != 0:
         # Non-fatal: the review has already failed, and failing to record WHY
         # only costs a retry next sweep — the pre-existing behaviour.
@@ -1087,44 +1080,21 @@ def publish_review(
                 completed_body = marker_body(summary_body, completed_state)
                 print("note: rebased onto a disposition re-render made mid-review")
 
-        summary_id: int | None = None
         if current is not None:
-            raw_id = current.get("id")
-            summary_id = raw_id if isinstance(raw_id, int) else None
-            if summary_id is None:
+            summary: Mapping[str, object] = current
+            if not isinstance(current.get("id"), int):
                 print(
                     "error: existing review marker has no numeric id", file=sys.stderr
                 )
                 return False
-            provisional = _io.run(
-                [
-                    "gh",
-                    "api",
-                    "--method",
-                    "PATCH",
-                    f"repos/{repo}/issues/comments/{summary_id}",
-                    "-f",
-                    f"body={provisional_body}",
-                ]
+            provisional = marker_store.update_marker(
+                _io.run, repo, number, current, provisional_body
             )
         else:
-            provisional = _io.run(
-                [
-                    "gh",
-                    "api",
-                    f"repos/{repo}/issues/{number}/comments",
-                    "-f",
-                    f"body={provisional_body}",
-                    "--jq",
-                    ".id",
-                ]
+            provisional, summary = marker_store.create_marker(
+                _io.gh_json, _io.run, repo, number, provisional_body
             )
-            if provisional.returncode == 0:
-                try:
-                    summary_id = int(provisional.stdout.strip())
-                except ValueError:
-                    summary_id = None
-        if provisional.returncode != 0 or summary_id is None:
+        if provisional.returncode != 0 or summary.get("id") is None:
             print_error(
                 f"error posting provisional summary: {provisional.stderr[-300:]}"
             )
@@ -1247,18 +1217,8 @@ def publish_review(
             datetime.now(UTC).isoformat().replace("+00:00", "Z")
         )
         completed_body = marker_body(summary_body, completed_state)
-        final = _io.run(
-            [
-                "gh",
-                "api",
-                "--method",
-                "PATCH",
-                f"repos/{repo}/issues/comments/{summary_id}",
-                "-f",
-                f"body={completed_body}",
-                "--jq",
-                ".html_url",
-            ]
+        final = marker_store.update_marker(
+            _io.run, repo, number, summary, completed_body, "--jq", ".html_url"
         )
         if final.returncode != 0:
             print_error(f"error finalizing review summary: {final.stderr[-300:]}")
