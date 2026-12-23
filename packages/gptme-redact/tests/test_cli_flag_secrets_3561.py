@@ -239,6 +239,14 @@ def test_non_secret_flags_are_untouched(text: str) -> None:
         # Regression for the P1: a canonical ECR login fetches the password and
         # names the region; neither is a literal to block on.
         'docker login -u AWS -p "$(aws ecr get-login-password --region us-east-1)" 1234.dkr.ecr.us-east-1.amazonaws.com',
+        # GitHub Actions expressions name a secret store entry, not a literal.
+        "docker login -u x -p ${{ secrets.DOCKER_PASSWORD }}",
+        'gh auth login --token "${{ secrets.GH_TOKEN }}"',
+        "app --password ${{ secrets.DB_PASSWORD }}",
+        # curl -u: a substitution or a double-quoted variable in the password.
+        "curl -u admin:$(pass show api) https://x.example.com",
+        'curl -u admin:"$TOKEN" https://x.example.com',
+        'curl --user admin:"$(pass show api)" https://x.example.com',
         'app --password "$(aws secretsmanager get-secret-value --secret-id db --query SecretString --output text)"',
     ],
 )

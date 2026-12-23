@@ -23,7 +23,7 @@ _CLI_UNQUOTED = r"(?:\\[^\r\n]|[^\s'\"`;|&<>()\\])"
 _CLI_VALUE = (
     r"(?P<quote>['\"])?"
     r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
-    r"|(?:(?:\$\([^()\r\n]*\)|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
+    r"|(?:(?:\$\{\{[^{}\r\n]*\}\}|\$\([^()\r\n]*\)|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
     r"|(?!\$\()(?:\\[^\r\n]|[^\s'\"`;|&<>()\\\-])" + _CLI_UNQUOTED + r"*)))"
     r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)))"
 )
@@ -36,7 +36,7 @@ _CLI_FRAGMENT = (
 # A word of two or more fragments, including a leading substitution so
 # ``$(cmd)'LiteralSuffix9'`` is masked whole instead of leaking the quoted tail.
 _CLI_PIECE = (
-    r"(?:\$\([^()\r\n]*\)|`[^`\r\n]*`|'[^'\r\n]*+'"
+    r"(?:\$\{\{[^{}\r\n]*\}\}|\$\([^()\r\n]*\)|`[^`\r\n]*`|'[^'\r\n]*+'"
     r"|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\""
     r"|" + _CLI_UNQUOTED + r"++)"
 )
@@ -121,7 +121,9 @@ _CURL_USER_FLAG = (
     # follow (``"admin:FirstHalf9"'SecondHalf7'``); those join into value.
     r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
     r"(?:(?P=quote)" + _CLI_FRAGMENT + r"++)?"
-    r"|(?!//)" + _CLI_FRAGMENT + r"++))"
+    r"|(?!//)(?:\$\{\{[^{}\r\n]*\}\}|\$\([^()\r\n]*\)|`[^`\r\n]*`|"
+    + _CLI_FRAGMENT
+    + r")++))"
 )
 
 
@@ -132,6 +134,9 @@ _SHELL_VAR_REF_RE = re.compile(
     r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?]"
     r"|\{(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*])(?::?[-=?+](?P<word>[^{}]*))?\})\Z"
 )
+# A GitHub Actions expression (``${{ secrets.DOCKER_PASSWORD }}``) names a
+# secret store entry the same way a shell variable does.
+_GHA_EXPR_RE = re.compile(r"\$\{\{[^{}]*\}\}")
 _COMMAND_SUBST_RE = re.compile(r"\$\((?P<a>[^()`]*)\)|`(?P<b>[^`]*)`")
 # A substitution body holds a literal when it contains a credential-shaped
 # token: an 8+ char mixed letter+digit run (a direct value blocks at the same
@@ -185,6 +190,11 @@ def caps_at_high(match: re.Match[str]) -> bool:
     ``key: value``.
     """
     value = match.group("value")
+    # ``curl -u admin:"$TOKEN"`` has no quote group (the quote is inside the
+    # password); a double-quoted word expands, so judge the inside. Single
+    # quotes do not expand and stay a literal.
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        value = value[1:-1]
     subst = _COMMAND_SUBST_RE.fullmatch(value)
     var_ref = _SHELL_VAR_REF_RE.match(value)
     # A whole command substitution is masked but never blocks. Judging whether
@@ -194,7 +204,7 @@ def caps_at_high(match: re.Match[str]) -> bool:
     # names and service words, so canonical AWS login commands failed closed.
     # Masking already prevents the leak. A ``${VAR:-default}`` word is a real
     # default literal, so it keeps the shape check.
-    if subst:
+    if subst or _GHA_EXPR_RE.fullmatch(value):
         return True
     if var_ref and not _LITERAL_IN_SUBST_RE.search(var_ref["word"] or ""):
         return True
