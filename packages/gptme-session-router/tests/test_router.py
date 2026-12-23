@@ -78,6 +78,26 @@ def test_labels_map_back_to_session_ids():
             "sid-0",
             True,
         ),  # prose with braces after the object
+        (
+            '{"choice": "S1", "confidence": 0.9} If none fit I\'d return {"choice": "new", "confidence": 1.0}',
+            None,
+            False,
+        ),  # a hypothetical after the answer -> picker
+        (
+            'e.g. {"choice": "new", "confidence": 1.0} for this one: {"choice": "S1", "confidence": 0.9}',
+            "sid-0",
+            False,
+        ),  # an example before the answer -> picker
+        (
+            '{"choice": "S1", "confidence": 0.4} With a repo name: {"choice": "S1", "confidence": 0.95}',
+            "sid-0",
+            False,
+        ),  # same choice, other confidence -> picker
+        (
+            'Draft: {"choice": "S1", "confidence": 0.9} Final: {"choice": "S1", "confidence": 0.9, "reason": "x"}',
+            "sid-0",
+            True,
+        ),  # the same decision twice
     ],
 )
 def test_choice_and_gate(reply, choice, auto):
@@ -148,7 +168,6 @@ def test_parse_json_reads_a_decision_after_a_prose_comma(prose: str):
     [
         "If nothing fits I'd return {} but here:",
         'e.g. {"choice": "new"}',
-        'e.g. {"choice": "new", "confidence": 1.0} for this one:',
     ],
 )
 def test_parse_json_prefers_the_decision_over_objects_in_prose(prose: str):

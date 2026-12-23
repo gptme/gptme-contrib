@@ -133,7 +133,8 @@ def parse_json(text: str) -> dict:
     """The decision object in a model reply (tolerates code fences).
 
     Prose may hold other objects (``{}``, an echoed example), so the one with
-    the most of ``choice`` and ``confidence`` wins, the last one on a tie."""
+    the most of ``choice`` and ``confidence`` wins, the last one on a tie. If
+    whole decisions disagree, its confidence is 0, so nothing is auto-sent."""
     decoder = json.JSONDecoder()
     found: list[dict] = []
     start = 0
@@ -188,4 +189,13 @@ def parse_json(text: str) -> dict:
         start = end
     if not found:
         raise ValueError("no JSON object in reply")
-    return max(found[::-1], key=lambda o: ("choice" in o) + ("confidence" in o))
+    best = max(found[::-1], key=lambda o: ("choice" in o) + ("confidence" in o))
+    if any(
+        (o["choice"], o["confidence"]) != (best["choice"], best["confidence"])
+        for o in found
+        if "choice" in o and "confidence" in o
+    ):
+        # An example or hypothetical reads the same as the answer, before or
+        # after it, so leave the choice to the user.
+        return {**best, "confidence": 0.0}
+    return best
