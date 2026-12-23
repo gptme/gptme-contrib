@@ -899,6 +899,7 @@ def select_candidates(
                 head,
                 allow_non_blocking_findings=True,
                 current_diff_matches=review_carried,
+                now=now,
             )
         ):
             consensus_upgrade = host.is_review_only_blocker(
@@ -913,6 +914,7 @@ def select_candidates(
                 head,
                 allow_non_blocking_findings=True,
                 current_diff_matches=review_carried,
+                now=now,
             )
         )
         if (

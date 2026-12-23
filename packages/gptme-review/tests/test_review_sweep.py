@@ -410,6 +410,33 @@ def test_sweep_selects_degraded_head_after_the_cooldown(
         assert found is not None and found[0].get("consensus_upgrade") is True
 
 
+@pytest.mark.parametrize("upgrade_repo", [True, False])
+@pytest.mark.parametrize(("hours", "selected"), [(23, False), (25, True)])
+def test_degraded_late_retry_reaches_disposed_p2_markers(
+    upgrade_repo: bool, hours: int, selected: bool
+) -> None:
+    """The fallback and non-blocking upgrade calls need the clock too."""
+    extra = _degraded_consensus_marker(
+        _at(timedelta(hours=hours + 5)), _at(timedelta(hours=hours))
+    )
+    extra.update(
+        score=4,
+        findings=[{"fp": "x", "severity": "P2", "non_blocking": True}],
+    )
+    config = SweepConfig(
+        identity=IDENTITY,
+        authors=None,
+        consensus_upgrade_repos=frozenset({"o/r"} if upgrade_repo else ()),
+    )
+    host = FakeHost(
+        [_pr(1, "abc123def456")],
+        {1: [_marker_comment("abc123", extra=extra)]},
+        review_only=True,
+    )
+    found = select_candidates("o/r", config, host, NOW, dry_run=True)
+    assert _numbers(found) == ([1] if selected else [])
+
+
 def test_dry_run_does_not_write_reactions() -> None:
     request = {
         "id": 9,
