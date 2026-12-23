@@ -8,7 +8,7 @@ from pathlib import Path
 
 import click
 
-from . import archive, prune, session_index
+from . import prune, sealed_bundles, session_index
 from .discovery import ROOT_ENV_HELP, parse_root_specs
 
 
@@ -31,7 +31,7 @@ from .discovery import ROOT_ENV_HELP, parse_root_specs
 @click.option(
     "--max-bundle-mb",
     type=click.IntRange(min=1),
-    default=archive.DEFAULT_MAX_BUNDLE_BYTES >> 20,
+    default=sealed_bundles.DEFAULT_MAX_BUNDLE_BYTES >> 20,
     show_default=True,
     help="Start a new bundle past this many uncompressed MiB",
 )
@@ -63,14 +63,14 @@ def seal_command(
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--root") from exc
     try:
-        result = archive.seal(
+        result = sealed_bundles.seal(
             session_index.discover_paths(None, roots),
             out_dir,
             older_than_days=older_than_days,
             max_bundle_bytes=max_bundle_mb << 20,
             dry_run=dry_run,
         )
-    except (archive.ArchiveError, OSError) as exc:
+    except (sealed_bundles.ArchiveError, OSError) as exc:
         # Bundles finished earlier in this run keep their manifests; a rerun resumes.
         raise click.ClickException(str(exc)) from exc
     if as_json:
@@ -119,7 +119,7 @@ def prune_command(
     """
     try:
         result = prune.prune_local_bundles(bundles, link_dirs=link_dirs, apply=apply)
-    except (archive.ArchiveError, session_index.SessionIndexError, OSError) as exc:
+    except (sealed_bundles.ArchiveError, session_index.SessionIndexError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     if as_json:
         click.echo(json.dumps(dataclasses.asdict(result)))

@@ -48,7 +48,7 @@ def _reader_cli_modules() -> set[str]:
                 "index_cli",
                 "active",
                 "active_cli",
-                "archive",
+                "sealed_bundles",
                 "archive_cli",
                 "archived_rows",
                 "prune",

@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from gptme_sessions import archive, archived_rows, session_index
+from gptme_sessions import archived_rows, sealed_bundles, session_index
 from gptme_sessions.cli import cli
 from gptme_sessions.github_refs import RefEvent
 from gptme_sessions.session_index import SessionIndexError, build_index
@@ -45,7 +45,7 @@ def env(tmp_path: Path) -> dict:
     logs = tmp_path / "logs"
     paths = [_gptme(logs, "alpha", "find the zebra"), _gptme(logs, "beta", "find the gnu")]
     bundles = tmp_path / "bundles"
-    archive.seal(paths, bundles, older_than_days=7)
+    sealed_bundles.seal(paths, bundles, older_than_days=7)
     return {"paths": paths, "bundles": bundles, "index": tmp_path / "index.db", "logs": logs}
 
 
@@ -109,7 +109,7 @@ def test_unverifiable_bundle_keeps_the_rows_and_is_checked_again(env: dict, dama
     """The transcript is gone, so one bad read of the bundle must not drop the session."""
     index = env["index"]
     build_index(index, paths=env["paths"])
-    (bundle,) = env["bundles"].glob(f"*{archive.BUNDLE_SUFFIX}")
+    (bundle,) = env["bundles"].glob(f"*{sealed_bundles.BUNDLE_SUFFIX}")
     good = bundle.read_bytes()
     bundle.unlink()
     if damage != "missing":
@@ -176,7 +176,7 @@ def test_transcript_sealed_twice_archives_from_the_matching_version(env: dict) -
         f.write('{"role":"user","content":"later"}\n')
     old = time.time() - 20 * DAY
     os.utime(victim, (old, old))
-    assert archive.seal([victim], env["bundles"], older_than_days=7).sealed == 1
+    assert sealed_bundles.seal([victim], env["bundles"], older_than_days=7).sealed == 1
     victim.unlink()
 
     stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
@@ -201,7 +201,7 @@ def test_agy_session_with_companion_is_archived(tmp_path: Path) -> None:
         f.write_text(json.dumps(row) + "\n")
         os.utime(f, (old, old))
     index, bundles = tmp_path / "index.db", tmp_path / "bundles"
-    archive.seal(files[:1], bundles, older_than_days=7)
+    sealed_bundles.seal(files[:1], bundles, older_than_days=7)
     assert build_index(index, paths=files[:1]).indexed == 1
     for f in files:
         f.unlink()
@@ -236,7 +236,7 @@ def test_reparse_keeps_values_read_from_beside_the_transcript(
 
 
 def test_unreadable_manifest_is_an_error_not_a_silent_drop(env: dict) -> None:
-    (manifest,) = env["bundles"].glob(f"*{archive.MANIFEST_SUFFIX}")
+    (manifest,) = env["bundles"].glob(f"*{sealed_bundles.MANIFEST_SUFFIX}")
     manifest.chmod(0o644)
     manifest.write_text("{")
     with pytest.raises(SessionIndexError, match="unreadable manifest"):
@@ -336,7 +336,7 @@ def test_reparse_keeps_the_claude_code_project(tmp_path: Path) -> None:
     old = time.time() - 30 * DAY
     os.utime(path, (old, old))
     index, bundles = tmp_path / "index.db", tmp_path / "bundles"
-    archive.seal([path], bundles, older_than_days=7)
+    sealed_bundles.seal([path], bundles, older_than_days=7)
     build_index(index, paths=[path])
     assert _rows(index, "SELECT project FROM sessions") == [("/tmp/my-project",)]
     path.unlink()
@@ -398,7 +398,7 @@ def test_version_bump_keeps_carried_rows_when_the_bundle_is_damaged(
     env["paths"][0].unlink()
     build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
     before = _citations(index, "zebra")
-    for bundle in env["bundles"].glob(f"*{archive.BUNDLE_SUFFIX}"):
+    for bundle in env["bundles"].glob(f"*{sealed_bundles.BUNDLE_SUFFIX}"):
         bundle.chmod(0o644)
         bundle.write_bytes(b"damaged")
 

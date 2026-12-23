@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from gptme_sessions import archive
+from gptme_sessions import sealed_bundles
 from gptme_sessions import archive_cli
 
 DAY = 86400
@@ -33,17 +33,17 @@ def test_seal_packs_old_transcripts_and_deletes_nothing(tmp_path: Path) -> None:
     new = _transcript(tmp_path / "logs", "b", b'{"role":"user","x":1}\n', 0)
     out = tmp_path / "bundles"
 
-    result = archive.seal([old, new], out, older_than_days=7)
+    result = sealed_bundles.seal([old, new], out, older_than_days=7)
 
     assert (result.sealed, result.too_recent, len(result.bundles)) == (1, 1, 1)
     assert old.exists() and new.exists()
     bundle = result.bundles[0]
-    (manifest,) = out.glob(f"*{archive.MANIFEST_SUFFIX}")
-    (member,) = archive.read_manifest(manifest)
+    (manifest,) = out.glob(f"*{sealed_bundles.MANIFEST_SUFFIX}")
+    (member,) = sealed_bundles.read_manifest(manifest)
     assert member.path == str(old.resolve())
     assert member.sha256 == hashlib.sha256(old.read_bytes()).hexdigest()
     assert member.ino == old.stat().st_ino
-    assert archive.read_member(bundle, member.arcname) == old.read_bytes()
+    assert sealed_bundles.read_member(bundle, member.arcname) == old.read_bytes()
     data = json.loads(manifest.read_text())
     assert data["bundle"] == bundle.name
     assert data["bundle_sha256"] == hashlib.sha256(bundle.read_bytes()).hexdigest()
@@ -55,25 +55,25 @@ def test_seal_packs_old_transcripts_and_deletes_nothing(tmp_path: Path) -> None:
 def test_seal_skips_already_sealed_transcripts(tmp_path: Path) -> None:
     old = _transcript(tmp_path / "logs", "a", b"x\n", 10)
     out = tmp_path / "bundles"
-    archive.seal([old], out, older_than_days=7)
+    sealed_bundles.seal([old], out, older_than_days=7)
 
-    again = archive.seal([old], out, older_than_days=7)
+    again = sealed_bundles.seal([old], out, older_than_days=7)
 
     assert (again.sealed, again.already_sealed, again.bundles) == (0, 1, [])
-    assert len(list(out.glob(f"*{archive.BUNDLE_SUFFIX}"))) == 1
+    assert len(list(out.glob(f"*{sealed_bundles.BUNDLE_SUFFIX}"))) == 1
 
 
 def test_seal_splits_bundles_at_the_size_cap(tmp_path: Path) -> None:
     paths = [_transcript(tmp_path / "logs", n, b"y" * 600, 10) for n in "abc"]
 
-    result = archive.seal(paths, tmp_path / "out", older_than_days=1, max_bundle_bytes=1000)
+    result = sealed_bundles.seal(paths, tmp_path / "out", older_than_days=1, max_bundle_bytes=1000)
 
     assert result.sealed == 3
     assert len(result.bundles) == 3
     members = [
         m
-        for manifest in (tmp_path / "out").glob(f"*{archive.MANIFEST_SUFFIX}")
-        for m in archive.read_manifest(manifest)
+        for manifest in (tmp_path / "out").glob(f"*{sealed_bundles.MANIFEST_SUFFIX}")
+        for m in sealed_bundles.read_manifest(manifest)
     ]
     assert sorted(m.path for m in members) == sorted(str(p.resolve()) for p in paths)
 
@@ -82,7 +82,7 @@ def test_seal_dry_run_writes_nothing(tmp_path: Path) -> None:
     old = _transcript(tmp_path / "logs", "a", b"x\n", 10)
     out = tmp_path / "out"
 
-    result = archive.seal([old], out, older_than_days=7, dry_run=True)
+    result = sealed_bundles.seal([old], out, older_than_days=7, dry_run=True)
 
     assert (result.sealed, result.bundles) == (1, [])
     assert not out.exists()
@@ -104,8 +104,8 @@ def test_seal_leaves_out_a_file_that_changes_while_read(
             return os.stat_result(fields)
         return st
 
-    monkeypatch.setattr(archive.os, "fstat", growing_fstat)
-    result = archive.seal([old], tmp_path / "out", older_than_days=7)
+    monkeypatch.setattr(sealed_bundles.os, "fstat", growing_fstat)
+    result = sealed_bundles.seal([old], tmp_path / "out", older_than_days=7)
 
     assert (result.sealed, result.changed, result.bundles) == (0, 1, [])
     assert not list((tmp_path / "out").iterdir())
@@ -113,7 +113,7 @@ def test_seal_leaves_out_a_file_that_changes_while_read(
 
 def test_read_member_reads_back_from_a_tar(tmp_path: Path) -> None:
     old = _transcript(tmp_path / "logs", "a", b"hello\n", 10)
-    result = archive.seal([old], tmp_path / "out", older_than_days=7)
+    result = sealed_bundles.seal([old], tmp_path / "out", older_than_days=7)
     with tarfile.open(result.bundles[0], "r:xz") as tar:
         assert [m.name for m in tar.getmembers()] == ["000000-conversation.jsonl"]
 
@@ -144,18 +144,19 @@ def test_seal_cli_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_seal_again_after_a_sealed_transcript_is_appended_to(tmp_path: Path) -> None:
     old = _transcript(tmp_path / "logs", "a", b"turn 1\n", 10)
     out = tmp_path / "out"
-    archive.seal([old], out, older_than_days=7)
+    sealed_bundles.seal([old], out, older_than_days=7)
     old.write_bytes(b"turn 1\nturn 2\n")
     when = time.time() - 9 * DAY
     os.utime(old, (when, when))
 
-    result = archive.seal([old], out, older_than_days=7)
+    result = sealed_bundles.seal([old], out, older_than_days=7)
 
     assert (result.sealed, result.already_sealed, len(result.bundles)) == (1, 0, 1)
     assert (
-        archive.read_member(result.bundles[0], "000000-conversation.jsonl") == b"turn 1\nturn 2\n"
+        sealed_bundles.read_member(result.bundles[0], "000000-conversation.jsonl")
+        == b"turn 1\nturn 2\n"
     )
-    assert archive.seal([old], out, older_than_days=7).already_sealed == 1
+    assert sealed_bundles.seal([old], out, older_than_days=7).already_sealed == 1
 
 
 def test_seal_removes_the_bundle_when_the_manifest_cannot_be_written(
@@ -167,13 +168,13 @@ def test_seal_removes_the_bundle_when_the_manifest_cannot_be_written(
     def full_disk(path: Path, text: str) -> None:
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(archive, "_write_synced", full_disk)
+    monkeypatch.setattr(sealed_bundles, "_write_synced", full_disk)
     with pytest.raises(OSError):
-        archive.seal([old], out, older_than_days=7)
+        sealed_bundles.seal([old], out, older_than_days=7)
 
     assert list(out.iterdir()) == []
     monkeypatch.undo()
-    assert archive.seal([old], out, older_than_days=7).sealed == 1
+    assert sealed_bundles.seal([old], out, older_than_days=7).sealed == 1
 
 
 def _agy_session(root: Path, age_days: float, full_age_days: float) -> tuple[Path, Path]:
@@ -193,14 +194,14 @@ def test_seal_bundles_the_agy_full_companion_with_the_compact_log(tmp_path: Path
     compact, full = _agy_session(tmp_path / "agy", 10, 10)
     out = tmp_path / "out"
 
-    result = archive.seal([compact], out, older_than_days=7)
+    result = sealed_bundles.seal([compact], out, older_than_days=7)
 
     assert result.sealed == 2
-    (manifest,) = out.glob(f"*{archive.MANIFEST_SUFFIX}")
-    sealed = {m.path: m for m in archive.read_manifest(manifest)}
+    (manifest,) = out.glob(f"*{sealed_bundles.MANIFEST_SUFFIX}")
+    sealed = {m.path: m for m in sealed_bundles.read_manifest(manifest)}
     assert set(sealed) == {str(compact.resolve()), str(full.resolve())}
     assert (
-        archive.read_member(result.bundles[0], sealed[str(full.resolve())].arcname)
+        sealed_bundles.read_member(result.bundles[0], sealed[str(full.resolve())].arcname)
         == full.read_bytes()
     )
 
@@ -208,7 +209,7 @@ def test_seal_bundles_the_agy_full_companion_with_the_compact_log(tmp_path: Path
 def test_seal_waits_for_a_recent_agy_companion(tmp_path: Path) -> None:
     compact, _full = _agy_session(tmp_path / "agy", 10, 0)
 
-    result = archive.seal([compact], tmp_path / "out", older_than_days=7)
+    result = sealed_bundles.seal([compact], tmp_path / "out", older_than_days=7)
 
     assert (result.sealed, result.too_recent, result.bundles) == (0, 2, [])
 
@@ -235,15 +236,15 @@ def test_seal_cli_reports_an_unwritable_out_dir_without_a_traceback(tmp_path: Pa
 
 
 def _sealed_sets(out: Path) -> list[set[str]]:
-    manifests = sorted(out.glob(f"*{archive.MANIFEST_SUFFIX}"))
-    return [{m.path for m in archive.read_manifest(p)} for p in manifests]
+    manifests = sorted(out.glob(f"*{sealed_bundles.MANIFEST_SUFFIX}"))
+    return [{m.path for m in sealed_bundles.read_manifest(p)} for p in manifests]
 
 
 def test_seal_never_splits_an_agy_session_over_two_bundles(tmp_path: Path) -> None:
     sessions = [_agy_session(tmp_path / name, 10, 10) for name in ("a", "b")]
     size = sessions[0][0].stat().st_size
 
-    archive.seal(
+    sealed_bundles.seal(
         [c for c, _ in sessions], tmp_path / "out", older_than_days=7, max_bundle_bytes=size
     )
 
@@ -254,15 +255,15 @@ def test_seal_leaves_out_both_agy_files_when_one_is_recent_or_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     recent, _ = _agy_session(tmp_path / "recent", 0, 10)
-    result = archive.seal([recent], tmp_path / "out", older_than_days=7)
+    result = sealed_bundles.seal([recent], tmp_path / "out", older_than_days=7)
     assert (result.sealed, result.too_recent) == (0, 2)
 
     compact, _ = _agy_session(tmp_path / "changing", 10, 10)
-    real = archive._read
+    real = sealed_bundles._read
     monkeypatch.setattr(
-        archive, "_read", lambda p: None if p.name == "transcript.jsonl" else real(p)
+        sealed_bundles, "_read", lambda p: None if p.name == "transcript.jsonl" else real(p)
     )
-    result = archive.seal([compact], tmp_path / "out", older_than_days=7)
+    result = sealed_bundles.seal([compact], tmp_path / "out", older_than_days=7)
     assert (result.sealed, result.changed) == (0, 2)
     assert _sealed_sets(tmp_path / "out") == []
 
@@ -270,12 +271,12 @@ def test_seal_leaves_out_both_agy_files_when_one_is_recent_or_changes(
 def test_seal_reseals_the_pair_when_only_the_companion_changed(tmp_path: Path) -> None:
     compact, full = _agy_session(tmp_path / "agy", 10, 10)
     out = tmp_path / "out"
-    archive.seal([compact], out, older_than_days=7)
+    sealed_bundles.seal([compact], out, older_than_days=7)
     full.write_bytes(full.read_bytes() + b"{}\n")
     when = time.time() - 9 * DAY
     os.utime(full, (when, when))
 
-    assert archive.seal([compact], out, older_than_days=7).sealed == 2
+    assert sealed_bundles.seal([compact], out, older_than_days=7).sealed == 2
     assert len(_sealed_sets(out)) == 2
 
 
@@ -286,7 +287,7 @@ def test_seal_clears_what_a_killed_run_left(tmp_path: Path) -> None:
     (out / ".sessions-20260101T000000000000Z.tar.xz.tmp").write_bytes(b"half")
     (out / ".sessions-20260101T000000000000Z.manifest.json.tmp").write_bytes(b"{")
 
-    assert archive.seal([old], out, older_than_days=7).sealed == 1
+    assert sealed_bundles.seal([old], out, older_than_days=7).sealed == 1
 
     assert not list(out.glob(".*.tmp"))
 
@@ -295,5 +296,8 @@ def test_two_seal_runs_do_not_share_a_directory(tmp_path: Path) -> None:
     old = _transcript(tmp_path / "logs", "a", b"x\n", 10)
     out = tmp_path / "out"
     out.mkdir()
-    with archive._seal_lock(out), pytest.raises(archive.ArchiveError, match="another seal run"):
-        archive.seal([old], out, older_than_days=7)
+    with (
+        sealed_bundles._seal_lock(out),
+        pytest.raises(sealed_bundles.ArchiveError, match="another seal run"),
+    ):
+        sealed_bundles.seal([old], out, older_than_days=7)

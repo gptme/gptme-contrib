@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import session_index
 from .agy import full_companion_path
-from .archive import SealedMember, iter_verified, verify_members
+from .sealed_bundles import SealedMember, iter_verified, verify_members
 
 logger = logging.getLogger(__name__)
 

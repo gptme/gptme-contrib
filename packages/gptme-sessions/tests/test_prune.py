@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from gptme_sessions import archive, prune, session_index
+from gptme_sessions import prune, sealed_bundles, session_index
 from gptme_sessions.cli import cli
 from gptme_sessions.prune import prune_local_bundles
 from gptme_sessions.session_index import SessionIndexError, build_index
@@ -47,7 +47,7 @@ class Env:
         self.index = tmp / "index.db"
 
     def seal(self) -> Path:
-        (bundle,) = archive.seal(self.paths, self.out, older_than_days=7).bundles
+        (bundle,) = sealed_bundles.seal(self.paths, self.out, older_than_days=7).bundles
         return bundle
 
     def build(self, **kwargs: object) -> session_index.BuildStats:
@@ -104,7 +104,7 @@ def test_one_bad_member_removes_nothing(env: Env) -> None:
     good = env.seal()
     env.build()
     extra = _gptme(env.tmp / "logs", "c", "find the yak")
-    (bad,) = archive.seal([extra], env.out, older_than_days=7).bundles
+    (bad,) = sealed_bundles.seal([extra], env.out, older_than_days=7).bundles
     env.paths.append(extra)
     env.build()
     bad.chmod(0o644)
@@ -112,7 +112,7 @@ def test_one_bad_member_removes_nothing(env: Env) -> None:
     data[len(data) // 2] ^= 0xFF
     bad.write_bytes(data)
 
-    with pytest.raises(archive.ArchiveError, match="nothing was removed"):
+    with pytest.raises(sealed_bundles.ArchiveError, match="nothing was removed"):
         prune_local_bundles([good, bad], index=env.index, apply=True)
 
     assert all(p.exists() for p in env.paths)
@@ -267,7 +267,7 @@ def test_agy_companion_goes_with_its_transcript(tmp_path: Path) -> None:
         f.write_text(json.dumps(row) + "\n")
         _age(f)
     index = tmp_path / "index.db"
-    (bundle,) = archive.seal(files[:1], tmp_path / "out", older_than_days=7).bundles
+    (bundle,) = sealed_bundles.seal(files[:1], tmp_path / "out", older_than_days=7).bundles
     build_index(index, paths=files[:1])
 
     result = prune_local_bundles([bundle], index=index, apply=True)
@@ -295,7 +295,7 @@ def test_agy_unit_stays_whole_when_one_file_grows_while_pruning(
         f.write_text(json.dumps(row) + "\n")
         _age(f)
     index = tmp_path / "index.db"
-    (bundle,) = archive.seal(files[:1], tmp_path / "out", older_than_days=7).bundles
+    (bundle,) = sealed_bundles.seal(files[:1], tmp_path / "out", older_than_days=7).bundles
     build_index(index, paths=files[:1])
 
     real_plan = prune._plan
@@ -333,7 +333,7 @@ def _agy_unit(tmp_path: Path) -> tuple[list[Path], Path, Path]:
         f.write_text(json.dumps(row) + "\n")
         _age(f)
     index = tmp_path / "index.db"
-    (bundle,) = archive.seal(files[:1], tmp_path / "out", older_than_days=7).bundles
+    (bundle,) = sealed_bundles.seal(files[:1], tmp_path / "out", older_than_days=7).bundles
     build_index(index, paths=files[:1])
     return files, bundle, index
 
@@ -384,7 +384,7 @@ def test_cli_search_and_read_work_after_prune(env: Env, monkeypatch: pytest.Monk
     before = run("search", "zebra", "--json"), run("read", citation, "--around", "1")
 
     assert "would remove 2 files" in run("prune", "--local-bundle", str(bundle))
-    manifest = str(bundle).replace(archive.BUNDLE_SUFFIX, archive.MANIFEST_SUFFIX)
+    manifest = str(bundle).replace(sealed_bundles.BUNDLE_SUFFIX, sealed_bundles.MANIFEST_SUFFIX)
     assert json.loads(run("prune", "--local-bundle", manifest, "--apply", "--json"))["files"] == 2
 
     assert (run("search", "zebra", "--json"), run("read", citation, "--around", "1")) == before

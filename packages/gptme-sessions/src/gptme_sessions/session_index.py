@@ -34,7 +34,7 @@ from typing import Any, Protocol
 
 from . import archived_rows
 from .agy import native_full_companion
-from .archive import ArchiveError, load_sealed
+from .sealed_bundles import ArchiveError, load_sealed
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
 from .discovery import (
     discover_cc_sessions,

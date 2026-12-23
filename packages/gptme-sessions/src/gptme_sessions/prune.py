@@ -17,8 +17,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import archive, archived_rows, session_index
-from .archive import ArchiveError, Member, SealedMember
+from . import archived_rows, sealed_bundles, session_index
+from .sealed_bundles import ArchiveError, Member, SealedMember
 
 Inode = tuple[int, int]
 
@@ -45,12 +45,12 @@ class _Unit:
 def _bundle_of(path: Path) -> tuple[Path, Path]:
     """``(bundle, manifest)`` for either of the two files."""
     path = path.resolve()
-    for suffix in (archive.MANIFEST_SUFFIX, archive.BUNDLE_SUFFIX):
+    for suffix in (sealed_bundles.MANIFEST_SUFFIX, sealed_bundles.BUNDLE_SUFFIX):
         if path.name.endswith(suffix):
             stem = path.name[: -len(suffix)]
             return (
-                path.with_name(stem + archive.BUNDLE_SUFFIX),
-                path.with_name(stem + archive.MANIFEST_SUFFIX),
+                path.with_name(stem + sealed_bundles.BUNDLE_SUFFIX),
+                path.with_name(stem + sealed_bundles.MANIFEST_SUFFIX),
             )
     raise ArchiveError(f"{path}: not a sealed bundle or its manifest")
 
@@ -59,9 +59,9 @@ def _verified_members(bundles: Iterable[Path]) -> dict[str, list[SealedMember]]:
     """Members of *bundles* by original path; raises unless every one verifies."""
     found: dict[str, list[SealedMember]] = {}
     for bundle, manifest in dict.fromkeys(_bundle_of(b) for b in bundles):
-        members = archive.read_manifest(manifest)
+        members = sealed_bundles.read_manifest(manifest)
         expected = {m.arcname: m.sha256 for m in members}
-        bad = expected.keys() - archive.verify_members(bundle, expected)
+        bad = expected.keys() - sealed_bundles.verify_members(bundle, expected)
         if bad or len(expected) != len(members):
             raise ArchiveError(
                 f"{bundle}: {len(bad)} of {len(members)} members do not match the manifest; "
