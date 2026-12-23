@@ -324,3 +324,31 @@ def test_two_seal_runs_do_not_share_a_directory(tmp_path: Path) -> None:
     out.mkdir()
     with archive._seal_lock(out), pytest.raises(archive.ArchiveError, match="another seal run"):
         archive.seal([old], out, older_than_days=7)
+
+
+def test_seal_temp_files_are_owner_only_in_a_permissive_existing_out_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A world-traversable --out must not expose transcript text while it is being written."""
+    old = _transcript(tmp_path / "logs", "a", b'{"role":"user"}\n', 10)
+    out = tmp_path / "bundles"
+    out.mkdir(mode=0o755)
+    out.chmod(0o755)
+    seen: list[int] = []
+    real_fsync = os.fsync
+
+    def spying_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode):  # skip the directory fsync
+            seen.append(stat.S_IMODE(st.st_mode))
+        real_fsync(fd)
+
+    monkeypatch.setattr(archive.os, "fsync", spying_fsync)
+    old_umask = os.umask(0)  # the worst case: nothing masked off
+    try:
+        archive.seal([old], out, older_than_days=7)
+    finally:
+        os.umask(old_umask)
+
+    assert seen, "no temp file was fsynced"
+    assert all(mode & 0o077 == 0 for mode in seen), [oct(m) for m in seen]

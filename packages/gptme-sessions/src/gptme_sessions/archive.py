@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import IO, Any
 
 from .agy import native_full_companion
 
@@ -219,7 +220,7 @@ def _flush(
     manifest_tmp = out_dir / f".{manifest.name}.tmp"
     published = False
     try:
-        with open(tmp, "xb") as raw, tarfile.open(fileobj=raw, mode="w:xz") as tar:
+        with _open_private(tmp, "xb") as raw, tarfile.open(fileobj=raw, mode="w:xz") as tar:
             for group in batch:
                 read = [_read(path, cutoff_ns) for path in group]
                 good = [r for r in read if isinstance(r, tuple)]
@@ -307,8 +308,23 @@ def _add(
     )
 
 
+def _open_private(path: Path, mode: str, **kwargs: Any) -> IO[Any]:
+    """Create ``path`` exclusively with mode 0600 from the first byte.
+
+    A plain ``open(path, "x")`` uses the umask (usually 0644), so another local
+    user could read a transcript from an existing world-traversable ``--out``
+    directory while the bundle is still being written.
+    """
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        return os.fdopen(fd, mode.replace("x", "w"), **kwargs)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _write_synced(path: Path, text: str) -> None:
-    with open(path, "x", encoding="utf-8") as f:
+    with _open_private(path, "x", encoding="utf-8") as f:
         f.write(text)
         f.flush()
         os.fsync(f.fileno())
