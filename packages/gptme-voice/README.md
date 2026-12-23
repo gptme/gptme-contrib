@@ -424,10 +424,12 @@ by roachpowder. The phone mix softens the paper rustle and preserves the
 pause between the shutter release and return. The other cues use gptme's
 MIT-licensed synthesis.
 
-The gptme checkout contains the offline renderer and the original cuts
-with checksums in `scripts/sound_sources/`. From that checkout, run
-`python3 scripts/generate_sounds.py --voice-dir ../gptme-contrib/packages/gptme-voice/src/gptme_voice/realtime/cues`.
 The voice wheel includes its own assets and works with older gptme installations.
+To regenerate these WAVs, use the [gptme revision that rendered them](https://github.com/gptme/gptme/tree/29676287d0e82ec65510fed5d9f6f61ae4328bb4).
+Versions before [gptme/gptme#6939](https://github.com/gptme/gptme/pull/6939)
+would overwrite the recordings with synthesized cues. The source cuts and
+checksums are in `scripts/sound_sources/`. From that gptme checkout, run
+`python3 scripts/generate_sounds.py --voice-dir ../gptme-contrib/packages/gptme-voice/src/gptme_voice/realtime/cues`.
 
 Cues are best-effort, bounded and do not block
 tool execution, clear speech buffers, close sockets or start replacement lookups.
