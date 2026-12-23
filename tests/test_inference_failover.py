@@ -37,6 +37,24 @@ def test_expired_before_json() -> None:
     assert not prework_auth_failure([], "usage limit", 1)
 
 
+def test_result_repeats_the_refusal_without_a_code() -> None:
+    """What Claude Code 2.1.357 writes when the login can't be refreshed."""
+    text = "Failed to authenticate: OAuth session expired and could not be refreshed"
+    message = {"model": "<synthetic>", "content": [{"type": "text", "text": text}]}
+    refused = json.dumps(
+        dict(type="assistant", error="authentication_failed", message=message)
+    )
+    end = dict(type="result", subtype="success", is_error=True, num_turns=1)
+    result = json.dumps(dict(end, result=text))
+    assert prework_auth_failure([INIT, refused, result], "", 1)
+    # The same words count only as the echo of a refusal, never on their own.
+    assert not prework_auth_failure([INIT, result], "", 1)
+    other = json.dumps(dict(end, result="Something else went wrong"))
+    assert not prework_auth_failure([INIT, refused, other], "", 1)
+    real = json.dumps(dict(type="assistant", message={"model": "claude-opus-5-6"}))
+    assert not prework_auth_failure([INIT, real, refused, result], "", 1)
+
+
 @pytest.mark.parametrize(
     "trace",
     [

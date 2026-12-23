@@ -36,6 +36,7 @@ def prework_auth_failure(lines: Iterable[str], stderr: str, exit_code: int) -> b
     if exit_code != 1:
         return False
     refusal = False
+    refusal_text = None
     finished = False
     initialized = False
     for raw in lines:
@@ -67,8 +68,10 @@ def prework_auth_failure(lines: Iterable[str], stderr: str, exit_code: int) -> b
                 not isinstance(b, dict) or b.get("type") != "text" for b in blocks
             ):
                 return False
+            text = "".join(str(b.get("text") or "") for b in blocks).strip()
         elif kind == "result" and event.get("is_error") is True:
             finished = True
+            text = str(event.get("result") or "").strip()
             usage = event.get("usage", {})
             if (
                 not isinstance(usage, dict)
@@ -83,6 +86,9 @@ def prework_auth_failure(lines: Iterable[str], stderr: str, exit_code: int) -> b
             event.get("error") == "authentication_failed"
             or event.get("api_error_status") == 401
             or _expired_login(str(event.get("result") or ""))
+            # The closing result can repeat the refusal without its error code
+            # (CC 2.1.357: "OAuth session expired and could not be refreshed").
+            or (kind == "result" and refusal and text and text == refusal_text)
         ):
             return False
         if any(marker in raw.lower() for marker in EDGE_BLOCK_MARKERS):
@@ -95,6 +101,7 @@ def prework_auth_failure(lines: Iterable[str], stderr: str, exit_code: int) -> b
         ):
             return False
         refusal = True
+        refusal_text = text
     # A CLI login-lifetime failure can exit before writing any JSON at all.
     return (finished and refusal) or (
         not refusal
