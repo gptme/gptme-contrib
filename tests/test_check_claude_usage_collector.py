@@ -420,7 +420,9 @@ def test_second_account_reaches_claude_and_its_own_credentials(tmp_path: Path) -
     new_session = next(
         line for line in log.read_text().splitlines() if line.startswith("new-session")
     )
-    assert f"-e CLAUDE_CONFIG_DIR={config}" in new_session
+    # `new-session -e` needs tmux 3.2, so the variable goes into the command.
+    assert " -e " not in new_session
+    assert f"CLAUDE_CONFIG_DIR={config} claude" in new_session
     cached = json.loads((tmp_path / "usage-cache.json").read_text())
     assert cached["_cred_fingerprint"].split(":")[0] == str(creds.stat().st_ino)
 

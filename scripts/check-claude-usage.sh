@@ -222,15 +222,15 @@ fi
 # A session in an already running tmux server gets the server's environment, not
 # ours. Pass CLAUDE_CONFIG_DIR on, or unset it when we have none; otherwise the
 # reading silently reports another account's numbers.
-account_env=()
-unset_vars="-u ANTHROPIC_API_KEY -u CLAUDECODE"
+# This goes through `env`, because `tmux new-session -e` needs tmux 3.2.
+claude_env="-u ANTHROPIC_API_KEY -u CLAUDECODE"
 if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
-    account_env=(-e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR")
+    claude_env="$claude_env CLAUDE_CONFIG_DIR=$(printf '%q' "$CLAUDE_CONFIG_DIR")"
 else
-    unset_vars="$unset_vars -u CLAUDE_CONFIG_DIR"
+    claude_env="$claude_env -u CLAUDE_CONFIG_DIR"
 fi
-tmux new-session -d -s "$SESSION_NAME" -x 120 -y 50 ${account_env[@]+"${account_env[@]}"} \
-    "env $unset_vars claude 2>&1; sleep 2"
+tmux new-session -d -s "$SESSION_NAME" -x 120 -y 50 \
+    "env $claude_env claude 2>&1; sleep 2"
 
 # Wait for CC to initialize
 for _ in $(seq 1 "$TIMEOUT"); do
