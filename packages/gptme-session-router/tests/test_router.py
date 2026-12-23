@@ -105,11 +105,25 @@ def test_parse_json_ignores_prose_with_braces():
         "Note: use { carefully.",
         'Note: use { with a 5" pipe.',
         "An example: {",
+        "Note: use { carefully. Between S1 and S2,",
+        "Note: use { carefully. Of the 2 sessions, not 1,",
     ],
 )
 @pytest.mark.parametrize("after", ["", " post }"])
 def test_parse_json_steps_over_a_lone_brace_in_prose(prose: str, after: str):
     reply = f'{prose} {{"choice": "S1", "confidence": 0.9}}{after}'
+    assert llm.parse_json(reply) == {"choice": "S1", "confidence": 0.9}
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "Format is {name: label. My answer:",
+        "Format is {name: label. Between S1 and S2,",
+    ],
+)
+def test_parse_json_steps_over_an_unclosed_bare_key_in_prose(prose: str):
+    reply = f'{prose} {{"choice": "S1", "confidence": 0.9}}'
     assert llm.parse_json(reply) == {"choice": "S1", "confidence": 0.9}
 
 
@@ -156,6 +170,9 @@ def test_parse_json_prefers_the_decision_over_objects_in_prose(prose: str):
         '{"reason": "skip }", "alt": {"choice": "S2", "confidence": 0.4}, "note": "cut',  # nested as a value
         '{"reason": "skip }", "alts": [1, {"choice": "S2", "confidence": 0.4}], "note": "cut',  # later list item
         '{ // pick\\n"alts": [1, {"choice": "S2", "confidence": 0.4}], "note": "cut',  # comment first, later list item
+        '{alts: [1.5, {"choice": "S2", "confidence": 0.4}], "note": "cut',  # bare key, later list item
+        '{alt: {"choice": "S2", "confidence": 0.4}, "note": "cut',  # bare key, nested as a value
+        '{n: 1, alt: {"choice": "S2", "confidence": 0.4}, "note": "cut',  # nested under a later bare key
     ],
 )
 def test_parse_json_never_returns_a_fragment(reply: str):

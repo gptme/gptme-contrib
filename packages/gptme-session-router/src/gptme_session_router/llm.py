@@ -18,9 +18,14 @@ _STRING_OR_BRACE = re.compile(r'"(?:\\.|[^"\\])*"|[{}"]')
 _BRACE = re.compile(r"[{}]")
 # "{" followed by a key or "}": the start of an object, not a brace in prose
 _OBJECT_OPENING = re.compile(r"""\{\s*(?:["'}]|\w+\s*:)""")
-_VALUE_POSITION = re.compile(r'(?:\[|"\s*:)$')
-# A comma after the end of a JSON value; a comma in prose follows other words
-_NEXT_VALUE_POSITION = re.compile(r'(?:["\d}\]]|\b(?:true|false|null))\s*,$')
+# "{" followed by an unquoted key, which prose like "{name: label" also matches
+_BARE_KEY_OPENING = re.compile(r"\{\s*\w+\s*:")
+_VALUE_POSITION = re.compile(r'(?:\[|"\s*:|\{\s*\w+\s*:)$')
+# A comma after the end of a JSON value, and maybe an unquoted key. A number or
+# literal counts only where JSON allows one, so "S1 and S2," is prose.
+_NEXT_VALUE_POSITION = re.compile(
+    r'(?:["}\]]|[:\[,]\s*(?:-?\d[\d.eE+-]*|true|false|null))\s*,(?:\s*\w+\s*:)?$'
+)
 
 
 @dataclass
@@ -149,6 +154,11 @@ def parse_json(text: str) -> dict:
                 holds = close is not None and "{" in text[start + 1 : close[0]]
                 unsure |= holds
                 broken |= close is None or holds
+                start += 1
+            elif close is None and _BARE_KEY_OPENING.match(text, start):
+                # Prose or a truncated object: only a whole decision that is
+                # not written as a JSON value is taken after it.
+                unsure = broken = True
                 start += 1
             elif close is None:
                 # A truncated object takes the rest of the reply with it.
