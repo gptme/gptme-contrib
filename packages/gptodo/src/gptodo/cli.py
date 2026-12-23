@@ -7523,6 +7523,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     # Validate paths directly: load_tasks drops unparseable files, which would
     # silently turn a malformed staged task into a successful pre-commit check.
     paths: list[Path] = []
+    explicit_paths = bool(task_files)
     if task_files:
         for file in task_files:
             path = Path(file)
@@ -7537,13 +7538,6 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
                 else:
                     path = tasks_dir / path
             paths.append(path)
-        # Read known fields and sibling ids from the repo holding the files
-        # (nested tasks/archive/<year>/x.md: nearest "tasks" ancestor).
-        holder = paths[0].absolute().parent
-        for candidate in (holder, *holder.parents):
-            if candidate.name == "tasks":
-                tasks_dir, repo_root = candidate, candidate.parent
-                break
     else:
         paths = sorted(tasks_dir.glob("*.md"))
 
@@ -7554,26 +7548,46 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             console.print("[yellow]No tasks found[/]")
         return
 
-    # Resolved once, not per task: the workspace pyproject is read from disk on
-    # every call, and this loop runs over every task in the repo.
-    known_fields = resolve_known_frontmatter_fields(repo_root)
+    from gptodo.gate_watch import task_exists_lookup  # noqa: PLC0415
 
-    from gptodo.gate_watch import task_exists_lookup
+    # A run may name files from different repos, so the schema and sibling-id
+    # lookup are resolved per holder (nearest "tasks" ancestor, which handles
+    # nested tasks/archive/<year>/x.md). Cached per repo: reading the pyproject
+    # and scanning the task tree are expensive and a normal run has one repo.
+    contexts: dict[tuple[Path, Path], tuple[Set[str], Any]] = {}
 
-    # The same lookup ``gate sweep`` uses for a bare ``waiting_for`` id, with
-    # the tree scanned once for the whole run instead of once per waiting task.
-    task_exists = task_exists_lookup(tasks_dir)
+    def _repo_context(path: Path) -> tuple[Path, Path, Set[str], Any]:
+        """Return (tasks_dir, repo_root, known_fields, task_exists) for path."""
+        t_dir, r_root = tasks_dir, repo_root
+        if explicit_paths:
+            holder = path.absolute().parent
+            for candidate in (holder, *holder.parents):
+                if candidate.name == "tasks":
+                    t_dir, r_root = candidate, candidate.parent
+                    break
+        key = (t_dir, r_root)
+        if key not in contexts:
+            contexts[key] = (
+                resolve_known_frontmatter_fields(r_root),
+                # The same lookup ``gate sweep`` uses for a bare ``waiting_for``
+                # id, with the tree scanned once per repo instead of once per
+                # waiting task.
+                task_exists_lookup(t_dir),
+            )
+        known_fields, task_exists = contexts[key]
+        return t_dir, r_root, known_fields, task_exists
 
     # Collect findings across all tasks
     all_findings: list[dict] = []
     for path in paths:
+        _, path_root, known_fields, task_exists = _repo_context(path)
         # Schema errors — always fatal.
         schema_warnings: list[str] = []
         for error_msg in validate_schema(path, collect_warnings=schema_warnings):
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, path_root),
                     "severity": "error",
                     "field": "-",
                     "message": error_msg,
@@ -7584,7 +7598,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, path_root),
                     "severity": "warning",
                     "field": "-",
                     "message": warning_msg,
@@ -7602,7 +7616,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, path_root),
                     "severity": severity,
                     "field": field,
                     "message": message,

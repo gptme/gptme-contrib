@@ -642,3 +642,41 @@ def test_lint_mixed_paths_keep_bare_names_in_the_configured_repo(
     assert result.exit_code == 1, result.output
     assert "bogus" in result.output
     assert "Cannot read file" not in result.output
+
+
+def test_lint_mixed_repos_resolve_fields_per_holder(tmp_path: Path, monkeypatch) -> None:
+    """Each explicit file uses its own repo's schema and sibling ids.
+
+    Resolving them once from ``paths[0]`` makes the result depend on argument
+    order: the other repo's custom field is reported unknown and its
+    ``waiting_for`` sibling is reported missing. Both orders must pass.
+    """
+    for name in ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    other, here = tmp_path / "other", tmp_path / "here"
+    for repo, field, sibling in (
+        (other, "other_field", "sibling-other"),
+        (here, "here_field", "sibling-here"),
+    ):
+        (repo / "tasks").mkdir(parents=True)
+        (repo / "pyproject.toml").write_text(
+            f'[tool.gptodo]\nextra_frontmatter_fields = ["{field}"]\n'
+        )
+        _write(
+            repo / "tasks",
+            "x",
+            "---\nstate: waiting\ncreated: 2026-11-13\n"
+            f"waiting_for: [{sibling}]\n{field}: v\n---\n# T\n",
+        )
+        _write(
+            repo / "tasks",
+            sibling,
+            "---\nstate: active\ncreated: 2026-11-13\n---\n# T\n",
+        )
+    monkeypatch.setenv("GPTODO_TASKS_DIR", str(other / "tasks"))
+    monkeypatch.chdir(here)
+
+    # `tasks/x.md` is here's file; `x.md` is the configured repo's bare name.
+    for args in (["tasks/x.md", "x.md"], ["x.md", "tasks/x.md"]):
+        result = CliRunner().invoke(cli, ["lint", "--strict", *args])
+        assert result.exit_code == 0, (args, result.output)
