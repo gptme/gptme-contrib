@@ -18,7 +18,9 @@ _STRING_OR_BRACE = re.compile(r'"(?:\\.|[^"\\])*"|[{}"]')
 _BRACE = re.compile(r"[{}]")
 # "{" followed by a key or "}": the start of an object, not a brace in prose
 _OBJECT_OPENING = re.compile(r"""\{\s*(?:["'}]|\w+\s*:)""")
-_VALUE_POSITION = re.compile(r'(?:[\[,]|"\s*:)$')
+_VALUE_POSITION = re.compile(r'(?:\[|"\s*:)$')
+# A comma after the end of a JSON value; a comma in prose follows other words
+_NEXT_VALUE_POSITION = re.compile(r'(?:["\d}\]]|\b(?:true|false|null))\s*,$')
 
 
 @dataclass
@@ -128,7 +130,7 @@ def parse_json(text: str) -> dict:
     decoder = json.JSONDecoder()
     found: list[dict] = []
     start = 0
-    unsure = broken = False
+    unsure = broken = opened = False
     while True:
         start = text.find("{", start)
         if start == -1:
@@ -140,7 +142,9 @@ def parse_json(text: str) -> dict:
             # Skip the whole broken span, so an object nested inside it is
             # not returned in its place.
             close = _closing_brace_end(text, start)
-            if not _OBJECT_OPENING.match(text, start):
+            is_object = bool(_OBJECT_OPENING.match(text, start))
+            opened |= is_object
+            if not is_object:
                 # A brace in prose is stepped over, even if a later "}" pairs
                 # with it. If that span holds other braces, it may be a broken
                 # object, so only a whole decision is taken after it.
@@ -155,7 +159,10 @@ def parse_json(text: str) -> dict:
             continue
         # After an unclear end, only a whole decision is safe from fragments.
         # One written as a JSON value belongs to the broken object around it.
-        nested = broken and _VALUE_POSITION.search(text[:start].rstrip())
+        before = text[:start].rstrip()
+        nested = (broken and _VALUE_POSITION.search(before)) or (
+            opened and _NEXT_VALUE_POSITION.search(before)
+        )
         if not nested and (not unsure or ("choice" in obj and "confidence" in obj)):
             found.append(obj)
         start = end

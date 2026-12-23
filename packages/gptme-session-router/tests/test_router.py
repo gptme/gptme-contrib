@@ -116,6 +116,20 @@ def test_parse_json_steps_over_a_lone_brace_in_prose(prose: str, after: str):
 @pytest.mark.parametrize(
     "prose",
     [
+        "Note: use { carefully. Given that, ",
+        "For {task}, ",
+        "Set {x} aside, my answer is, ",
+        '{"choice": "S1" "confidence": 0.1}, corrected, ',
+    ],
+)
+def test_parse_json_reads_a_decision_after_a_prose_comma(prose: str):
+    reply = prose + '{"choice": "S1", "confidence": 0.9}'
+    assert llm.parse_json(reply) == {"choice": "S1", "confidence": 0.9}
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
         "If nothing fits I'd return {} but here:",
         'e.g. {"choice": "new"}',
         'e.g. {"choice": "new", "confidence": 1.0} for this one:',
