@@ -129,7 +129,9 @@ _CURL_USER_FLAG = (
     # follow (``"admin:FirstHalf9"'SecondHalf7'``); those join into value.
     r"(?P<value>(?(quote)(?:(?!(?P=quote))(?:(?(jq)\\\\(?:\\\\|\\\"|[^\r\n])|(?!))"
     r"|\\[^\r\n]|[^\\\r\n]))+"
-    r"(?:(?P=quote)" + _CLI_FRAGMENT + r"++)?"
+    # A JSON-escaped value is not fragment-joined: the byte after ``\"`` is the
+    # JSON string's own closing quote, not a shell fragment.
+    r"(?(jq)|(?:(?P=quote)" + _CLI_FRAGMENT + r"++)?)"
     r"|(?!//)(?:\$\{\{[^{}\r\n]*\}\}|"
     + _SUBST
     + r"|`[^`\r\n]*`|"

@@ -364,8 +364,9 @@ def test_json_escaped_quote_unterminated_masks_to_end_of_line() -> None:
 
 def test_json_escaped_quotes_stay_linear() -> None:
     start = time.monotonic()
-    redact("--token " + '\\"a ' * 50000)
-    redact('--token \\" ' + "\\\\" * 50000)
+    for text in ("--token " + '\\"a ' * 50000, '--token \\" ' + "\\\\" * 50000):
+        # Masking proves the jq branch matched; a fail-open regex is also fast.
+        assert "[REDACTED:cli_flag_secret]" in redact(text).redacted
     assert time.monotonic() - start < 5
 
 
@@ -396,3 +397,11 @@ def test_json_escaped_quoted_curl_user() -> None:
         '{"cmd": "curl -u \\"admin:[REDACTED:cli_flag_secret]\\" https://x"}'
     )
     assert result.blocked
+
+
+def test_json_escaped_curl_user_does_not_swallow_next_json_field() -> None:
+    result = redact('{"cmd": "curl -u \\"admin:$TOKEN\\"", "out": "ok"}')
+    assert result.redacted == (
+        '{"cmd": "curl -u \\"admin:[REDACTED:cli_flag_secret]\\"", "out": "ok"}'
+    )
+    assert not result.blocked
