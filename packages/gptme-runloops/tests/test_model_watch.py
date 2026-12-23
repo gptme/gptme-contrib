@@ -90,10 +90,31 @@ def test_damaged_state_is_not_a_first_poll(tmp_path: Path, damaged: str) -> None
     assert state.read_text() == damaged
 
 
-def test_catalog_without_matches_does_not_seed(tmp_path: Path) -> None:
+def test_first_member_of_an_unlaunched_family_dispatches(tmp_path: Path) -> None:
+    state = tmp_path / "seen.json"
+    result, _ = do_poll(state, OLD, patterns=[r"gpt-7(\.\d+)?"])
+    assert result.seeded and result.listed == 0
+    result, _ = do_poll(state, NEW, patterns=[r"gpt-7(\.\d+)?"])
+    assert result.dispatched == ["gpt-7"]
+
+
+def test_empty_catalog_does_not_seed(tmp_path: Path) -> None:
     with pytest.raises(WatchError):
-        do_poll(tmp_path / "seen.json", {"gpt-7": 1})
+        do_poll(tmp_path / "seen.json", {})
     assert not (tmp_path / "seen.json").exists()
+
+
+def test_cli_dry_run_does_not_claim_to_have_recorded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({"data": [{"id": "vendor/claude-opus-5.5"}]}))
+    monkeypatch.setattr(model_watch, "CATALOG_URL", catalog.as_uri())
+    args = ["model-watch", "--state", str(tmp_path / "s.json"), "--", "true"]
+    dry = CliRunner().invoke(main, [*args[:-2], "--dry-run", *args[-2:]])
+    assert dry.exit_code == 0 and "would record" in dry.output
+    assert not (tmp_path / "s.json").exists()
+    assert "recorded 1 " in CliRunner().invoke(main, args).output
 
 
 def test_cli_runs_a_real_command(tmp_path: Path, monkeypatch) -> None:

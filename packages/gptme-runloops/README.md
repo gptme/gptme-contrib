@@ -125,8 +125,9 @@ gptme-runloops model-watch --state state/model-watch.json --ok-exit 4 -- \
   --thread {id} --priority 65 --summary {summary}
 ```
 
-COMMAND is your own dispatch entry point. The first poll records what is already listed and runs
-nothing. An id is recorded only once COMMAND exits 0 (or an `--ok-exit` code), so a failed
+COMMAND is your own dispatch entry point. It must queue the work and return within 120 seconds; one
+that runs the session itself is killed and retried. The first poll records what is already listed and
+runs nothing. It prints how many ids matched, so 0 can mean a mistyped `--pattern`. An id is recorded only once COMMAND exits 0 (or an `--ok-exit` code), so a failed
 dispatch is retried and COMMAND must tolerate seeing an id twice. Keep one state file per agent.
 The default pattern matches Anthropic flagship ids such as `claude-opus-5.6`.
 

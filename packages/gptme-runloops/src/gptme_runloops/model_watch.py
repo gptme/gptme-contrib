@@ -1,8 +1,9 @@
 """Watch a public model catalog and run a command once per new official launch.
 
 One poll per invocation; schedule it with cron or a systemd timer. The command is
-the caller's own dispatch entry point (an event-ingest script, ``gptme-runloops
-run``, ...), so this module knows nothing about how a session starts.
+the caller's own dispatch entry point, so this module knows nothing about how a
+session starts. It must queue the work and return within ``COMMAND_TIMEOUT``: a
+command that runs the session itself is killed, counted as failed and retried.
 
 - State is per consumer: two agents watching the same catalog need two state files.
 - The first poll records what is already listed and runs nothing.
@@ -36,6 +37,7 @@ class WatchError(Exception):
 
 @dataclass
 class PollResult:
+    listed: int = 0  # catalog ids matching the patterns; 0 may be a pattern typo
     seeded: bool = False
     dispatched: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
@@ -109,21 +111,22 @@ def poll(
 
     ``{id}`` and ``{summary}`` in any argument are replaced. No shell is involved.
     """
+    catalog = fetch()
+    if not catalog:
+        # Seeding from this would make every existing model look new next time.
+        raise WatchError("the catalog is empty")
     listed = {
         model: created
-        for model, created in fetch().items()
+        for model, created in catalog.items()
         if any(re.fullmatch(p, model) for p in patterns)
     }
-    if not listed:
-        # Seeding from this would make every existing model look new next time.
-        raise WatchError("no catalog entry matches the watch patterns")
     seen = _load_seen(state)
     if seen is None:
         if not dry_run:
             _save_seen(state, set(listed))
-        return PollResult(seeded=True)
+        return PollResult(listed=len(listed), seeded=True)
 
-    result = PollResult()
+    result = PollResult(listed=len(listed))
     for model in sorted(set(listed) - seen):
         if dry_run:
             result.pending.append(model)

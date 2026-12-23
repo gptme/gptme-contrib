@@ -636,6 +636,7 @@ def model_watch_cmd(
     """Run COMMAND once for each newly listed model (one poll).
 
     Put COMMAND after `--`. `{id}` and `{summary}` in its arguments are replaced.
+    COMMAND must queue the work and return within 120 seconds.
     Exit 1 if the poll failed or a command did; failed ids are retried next poll.
     """
     from gptme_runloops.model_watch import DEFAULT_PATTERN, WatchError, poll
@@ -651,7 +652,8 @@ def model_watch_cmd(
     except WatchError as exc:
         raise click.ClickException(str(exc)) from exc
     if result.seeded:
-        click.echo("first poll: recorded the current catalog, nothing dispatched")
+        verb = "would record" if dry_run else "recorded"
+        click.echo(f"first poll: {verb} {result.listed} matching ids, ran nothing")
     for label in ("pending", "dispatched", "failed"):
         for model in getattr(result, label):
             click.echo(f"{label}: {model}")
