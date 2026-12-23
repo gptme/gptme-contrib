@@ -370,7 +370,9 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     return _open_writer_counting(path, rebuild)[0]
 
 
-def _open_writer_counting(path: Path, rebuild: bool) -> tuple[sqlite3.Connection, int]:
+def _open_writer_counting(
+    path: Path, rebuild: bool, sealing: bool = False
+) -> tuple[sqlite3.Connection, int]:
     """Open the index for writing; caller holds the writer lock.
 
     Also returns how many sessions with no transcript were carried into a fresh index.
@@ -407,7 +409,10 @@ def _open_writer_counting(path: Path, rebuild: bool) -> tuple[sqlite3.Connection
                 f"set {INDEX_ENV} to a new path or move this file aside yourself"
             )
         if rebuild or version != INDEX_VERSION:
-            if not archived_rows.park(path, carry):
+            if not archived_rows.park(path, carry, sealing=sealing):
+                # A carry left by an earlier run duplicates this index; importing
+                # it into the fresh one would revive sessions dropped since.
+                archived_rows.drop_stale_carry(path, carry)
                 _remove_db(path)
             version = None
     _create_private(path)
@@ -844,7 +849,7 @@ def build_index(
     except ArchiveError as exc:
         raise SessionIndexError(str(exc)) from exc
     with _writer_lock(path), ExitStack() as stack:
-        conn, carried = _open_writer_counting(path, rebuild)
+        conn, carried = _open_writer_counting(path, rebuild, sealing=bool(archives))
         stack.callback(conn.close)
         found = (
             discover_paths(days, roots) if paths is None else sorted({p.resolve() for p in paths})
@@ -855,7 +860,9 @@ def build_index(
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
         gone = [p for p in known if not os.path.lexists(p)]
-        kept = archived_rows.archive_gone(conn, gone, known, sealed)
+        kept = archived_rows.archive_gone(
+            conn, gone, known, sealed, expect_manifests=bool(archives)
+        )
         for known_path in gone:
             if known_path in kept:
                 continue

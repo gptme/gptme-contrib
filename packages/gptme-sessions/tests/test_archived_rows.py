@@ -123,9 +123,67 @@ def test_unverifiable_bundle_keeps_the_rows_and_is_checked_again(env: dict, dama
         assert (stats.archived, stats.unverified, stats.removed) == (0, 1, 0)
         assert _citations(index, "zebra")
 
+    # A later run that cannot read any bundle, such as a plain cron `index`, keeps them too.
+    plain = build_index(index, rebuild=True, paths=env["paths"][1:])
+    assert (plain.archived, plain.removed) == (0, 0)
+    assert _citations(index, "zebra")
+
     bundle.write_bytes(good)
     stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
     assert (stats.archived, stats.unverified, stats.removed) == (1, 0, 0)
+    (mark,) = _rows(
+        index, "SELECT archived_at FROM sessions WHERE turn_count > 0 AND archived_at IS NOT NULL"
+    )
+    assert not mark[0].startswith(archived_rows.UNVERIFIED)
+
+
+def test_unmounted_archive_drive_drops_nothing(env: dict, tmp_path: Path) -> None:
+    """An --archive directory with no manifest cannot vouch for anything, so it must not condemn rows."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    mount_point = tmp_path / "usb"
+    mount_point.mkdir()
+
+    with pytest.raises(SessionIndexError, match="drive mounted"):
+        build_index(index, paths=env["paths"][1:], archives=[mount_point])
+    with pytest.raises(SessionIndexError, match="drive mounted"):
+        build_index(index, rebuild=True, paths=env["paths"][1:], archives=[mount_point])
+
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    assert (stats.archived, stats.removed) == (1, 0)
+    assert _citations(index, "zebra")
+
+
+def test_rebuild_without_archived_sessions_ignores_a_reader(env: dict) -> None:
+    """Nothing here was archived, so a reader holding the WAL has nothing to protect."""
+    index = env["index"]
+    build_index(index, paths=env["paths"])
+    env["paths"][0].unlink()
+    with closing(sqlite3.connect(index)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM sessions").fetchone()
+        stats = build_index(index, rebuild=True, paths=env["paths"][1:])
+        reader.rollback()
+    assert stats.removed == 0  # rebuilt from the files on disk
+    assert not _citations(index, "zebra")
+
+
+def test_leftover_carry_is_not_reimported_into_a_later_rebuild(env: dict) -> None:
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    carry = index.with_name(index.name + archived_rows.CARRY_SUFFIX)
+    shutil.copy(index, carry)  # a carry a blocked checkpoint left behind
+
+    build_index(index, rebuild=True, paths=env["paths"][1:])  # no archives: the session is dropped
+    assert _citations(index, "zebra")  # carried once from the index being rebuilt
+    with closing(sqlite3.connect(index)) as conn:
+        conn.execute("UPDATE sessions SET archived_at = NULL")
+        conn.commit()
+    build_index(index, rebuild=True, paths=env["paths"][1:])
+    assert not _citations(index, "zebra")
 
 
 def test_rebuild_right_after_the_transcript_is_gone(env: dict) -> None:
@@ -145,10 +203,9 @@ def test_rebuild_still_drops_unsealed_deletions(env: dict) -> None:
     build_index(index, paths=env["paths"])
     env["paths"][0].unlink()
 
-    stats = build_index(index, rebuild=True, paths=env["paths"][1:])
+    build_index(index, rebuild=True, paths=env["paths"][1:])
 
-    assert stats.removed == 1
-    assert not _citations(index, "zebra")
+    assert not _citations(index, "zebra")  # a rebuild without --archive starts from the files
 
 
 def test_rebuild_refuses_while_a_reader_pins_the_wal(env: dict) -> None:
