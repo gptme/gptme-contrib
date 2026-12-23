@@ -51,8 +51,10 @@ if [[ -z "${CC_PROJECT_DIR:-}" ]]; then
         # (one per scratch workspace), so a process per project takes minutes.
         # `|| true`: find exits 1 if a project vanishes mid-walk, which must not
         # abort a caller running with set -e and pipefail.
+        # The directory comes from sed, not `find -printf`: BSD/macOS find has no
+        # -printf, and a failed scan must not silently fall back to "none".
         CC_PROJECT_DIR="$({ find "$_cc_root" -mindepth 2 -maxdepth 2 -name '*.jsonl' \
-            -printf '%h\n' 2>/dev/null || true; } | sort | uniq -c | sort -rn \
+            2>/dev/null || true; } | sed 's#/[^/]*$##' | sort | uniq -c | sort -rn \
             | sed -n '1s/^ *[0-9]* //p')"
     fi
     CC_PROJECT_DIR="${CC_PROJECT_DIR:-$HOME/.claude/projects/none}"

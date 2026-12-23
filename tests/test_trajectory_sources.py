@@ -76,6 +76,38 @@ def test_process_count_does_not_grow_with_projects(tmp_path: Path) -> None:
     assert len(calls.read_text().splitlines()) <= 3
 
 
+def test_non_gnu_find_still_picks_the_primary(tmp_path: Path) -> None:
+    """BSD/macOS find has no -printf; a failed scan must not fall back to none."""
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    shim = shims / "find"
+    shim.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '  case "$arg" in -printf*) echo "find: -printf: unknown primary" >&2; exit 1;; esac\n'
+        "done\n"
+        'PATH="${PATH#*:}" exec find "$@"\n'
+    )
+    shim.chmod(0o755)
+    home = tmp_path / "home"
+    project = _project(home, "-with space", 3)
+
+    primary, *_ = _build_table(home, path=f"{shims}:{os.environ['PATH']}")
+
+    assert primary == str(project)
+
+
+def test_tie_breaks_the_same_as_the_per_project_scan(tmp_path: Path) -> None:
+    """Equal transcript counts: the per-project scan's reverse-lexical pick stands."""
+    _project(tmp_path, "-a", 1)
+    _project(tmp_path, "-b", 1)
+    winner = _project(tmp_path, "-zzz", 1)
+
+    primary, *_ = _build_table(tmp_path)
+
+    assert primary == str(winner)
+
+
 def test_failing_find_does_not_abort_the_caller(tmp_path: Path) -> None:
     """A scratch project deleted mid-walk makes find exit 1 after good output."""
     shims = tmp_path / "shims"
