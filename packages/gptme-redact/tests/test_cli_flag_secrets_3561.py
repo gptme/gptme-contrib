@@ -453,6 +453,8 @@ def test_json_escaped_word_does_not_swallow_next_json_field(
         '{"cmd": "docker login -p \\"pre\\"\\"Zq8xK2mP9vLw4RtY7nBc\\"", "o": "ok"}',
         '{"cmd": "curl -u \\"admin:pre\\"\\"Zq8xK2mP9vLw4RtY7nBc\\"", "o": "ok"}',
         '{"cmd": "curl -u \\"admin:pre\\"\'Zq8xK2mP9vLw4RtY7nBc\'", "o": "ok"}',
+        # A multi-line command: the JSON ``\n`` after the word is not a fragment.
+        '{"cmd": "docker login -p \\"pre\\"\'Zq8xK2mP9vLw4RtY7nBc\'\\ndocker push x", "o": "ok"}',
     ],
 )
 def test_json_escaped_adjacent_fragments_are_masked_whole(text: str) -> None:

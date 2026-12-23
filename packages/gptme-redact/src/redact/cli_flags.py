@@ -69,7 +69,7 @@ _CLI_PIECE_JQ = (
 )
 _CLI_WORD_JQ = (
     r"(?P<value>(?=\\\")" + _CLI_PIECE_JQ + _CLI_PIECE_JQ + r"++)"
-    r"(?=[\"\s;|&<>()]|\Z)"
+    r"(?=[\"\\\s;|&<>()]|\Z)"
 )
 
 
