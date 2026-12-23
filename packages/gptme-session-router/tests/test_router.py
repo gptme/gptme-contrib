@@ -107,8 +107,9 @@ def test_parse_json_ignores_prose_with_braces():
         "An example: {",
     ],
 )
-def test_parse_json_steps_over_a_lone_brace_in_prose(prose: str):
-    reply = f'{prose} {{"choice": "S1", "confidence": 0.9}}'
+@pytest.mark.parametrize("after", ["", " post }"])
+def test_parse_json_steps_over_a_lone_brace_in_prose(prose: str, after: str):
+    reply = f'{prose} {{"choice": "S1", "confidence": 0.9}}{after}'
     assert llm.parse_json(reply) == {"choice": "S1", "confidence": 0.9}
 
 
@@ -117,6 +118,7 @@ def test_parse_json_steps_over_a_lone_brace_in_prose(prose: str):
     [
         "If nothing fits I'd return {} but here:",
         'e.g. {"choice": "new"}',
+        'e.g. {"choice": "new", "confidence": 1.0} for this one:',
     ],
 )
 def test_parse_json_prefers_the_decision_over_objects_in_prose(prose: str):
@@ -130,6 +132,7 @@ def test_parse_json_prefers_the_decision_over_objects_in_prose(prose: str):
         '{"choice": "S1" "meta": {"confidence": 0.9}}',  # missing comma
         '{"choice": "S1", "meta": {"confidence": 0.9}',  # truncated
         '{choice: "S1", "meta": {"confidence": 0.9}',  # truncated, bare key
+        '{ // pick\\n"choice": "S1", "meta": {"confidence": 0.9}}',  # comment first
         '{choice: "}", "meta": {"confidence": 0.9}}',  # brace inside a string
         '{"choice": "S1, "meta": {"confidence": 0.9}}',  # unbalanced quote
         '{"choice": "S1", "reason": "use } here", "meta": {"confidence": 0.9}, "note": "cut',  # truncated inside string after brace in string

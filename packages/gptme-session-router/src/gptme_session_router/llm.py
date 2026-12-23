@@ -122,8 +122,8 @@ def _closing_brace_end(text: str, start: int) -> tuple[int, bool] | None:
 def parse_json(text: str) -> dict:
     """The decision object in a model reply (tolerates code fences).
 
-    Prose may hold other objects (``{}``, an echoed example), so the first one
-    with the most of ``choice`` and ``confidence`` wins."""
+    Prose may hold other objects (``{}``, an echoed example), so the one with
+    the most of ``choice`` and ``confidence`` wins, the last one on a tie."""
     decoder = json.JSONDecoder()
     found: list[dict] = []
     start = 0
@@ -138,10 +138,15 @@ def parse_json(text: str) -> dict:
             # Skip the whole broken span, so an object nested inside it is
             # not returned in its place.
             close = _closing_brace_end(text, start)
-            if close is None:
-                # A lone brace in prose is stepped over; a truncated object
-                # takes the rest of the reply with it.
-                start = len(text) if _OBJECT_OPENING.match(text, start) else start + 1
+            if not _OBJECT_OPENING.match(text, start):
+                # A brace in prose is stepped over, even if a later "}" pairs
+                # with it. If that span holds other braces, it may be a broken
+                # object, so only a whole decision is taken after it.
+                unsure |= close is not None and "{" in text[start + 1 : close[0]]
+                start += 1
+            elif close is None:
+                # A truncated object takes the rest of the reply with it.
+                start = len(text)
             else:
                 start, ambiguous = close
                 unsure |= ambiguous
@@ -152,4 +157,4 @@ def parse_json(text: str) -> dict:
         start = end
     if not found:
         raise ValueError("no JSON object in reply")
-    return max(found, key=lambda o: ("choice" in o) + ("confidence" in o))
+    return max(found[::-1], key=lambda o: ("choice" in o) + ("confidence" in o))
