@@ -20,6 +20,7 @@
 #   Results are cached to /tmp/claude-usage-cache.json (default TTL: 10 min).
 #   The tmux/TUI approach takes ~25s, so caching avoids unnecessary overhead
 #   when called from autonomous loops or monitoring scripts.
+#   With CLAUDE_CONFIG_DIR set to another account, the name gets a suffix.
 #   Set CLAUDE_USAGE_CACHE_TTL=<seconds> to override, or use --no-cache.
 
 set -euo pipefail
@@ -39,7 +40,14 @@ for arg in "$@"; do
     esac
 done
 
-CACHE_FILE="${CLAUDE_USAGE_CACHE_FILE:-/tmp/claude-usage-cache.json}"
+# A second account (CLAUDE_CONFIG_DIR) gets its own cache and lock. Sharing them
+# would make each account throw away the other's reading and scrape every time.
+# The default account keeps the plain names, which other tools read.
+ACCOUNT_SUFFIX=""
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ] && [ "${CLAUDE_CONFIG_DIR%/}" != "$HOME/.claude" ]; then
+    ACCOUNT_SUFFIX="-$(printf '%s' "${CLAUDE_CONFIG_DIR%/}" | cksum | cut -d' ' -f1)"
+fi
+CACHE_FILE="${CLAUDE_USAGE_CACHE_FILE:-/tmp/claude-usage-cache${ACCOUNT_SUFFIX}.json}"
 CACHE_TTL="${CLAUDE_USAGE_CACHE_TTL:-600}"
 
 # Determine credential file for fingerprinting.
@@ -47,7 +55,7 @@ CACHE_TTL="${CLAUDE_USAGE_CACHE_TTL:-600}"
 # `credentials.json` (no dot) never existed, so the fingerprint was always the
 # missing-file sentinel and the cache was ALWAYS judged invalid → every periodic
 # caller did a full ~1-core /usage scrape instead of reusing the 10-min cache.
-CREDS_FILE="${CLAUDE_USAGE_CREDS_FILE:-$HOME/.claude/.credentials.json}"
+CREDS_FILE="${CLAUDE_USAGE_CREDS_FILE:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json}"
 
 _creds_fingerprint() {
     # Emit a cache-busting fingerprint for the current credential slot.
@@ -111,7 +119,7 @@ fi
 # another holds the lock, serve the most recent cache (even if stale) rather
 # than duplicating the work. fd 9 stays held for the rest of the script and is
 # released automatically on exit.
-SCRAPE_LOCK="${CLAUDE_USAGE_SCRAPE_LOCK:-/tmp/claude-usage-scrape.lock}"
+SCRAPE_LOCK="${CLAUDE_USAGE_SCRAPE_LOCK:-/tmp/claude-usage-scrape${ACCOUNT_SUFFIX}.lock}"
 # flock is Linux-only (util-linux) and absent on macOS. Guard is a no-op there;
 # concurrent scrapes on macOS are benign (no multi-service automated setup).
 # --no-cache explicitly requests a fresh scrape so we skip the guard to avoid
@@ -210,9 +218,19 @@ if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
 fi
 
 # Start CC in a headless tmux session
-# Unset CLAUDECODE (nested protection) and ANTHROPIC_API_KEY (force OAuth)
+# Unset CLAUDECODE (nested protection) and ANTHROPIC_API_KEY (force OAuth).
+# A session in an already running tmux server gets the server's environment, not
+# ours. Pass CLAUDE_CONFIG_DIR on, or unset it when we have none; otherwise the
+# reading silently reports another account's numbers.
+# This goes through `env`, because `tmux new-session -e` needs tmux 3.2.
+claude_env="-u ANTHROPIC_API_KEY -u CLAUDECODE"
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+    claude_env="$claude_env CLAUDE_CONFIG_DIR=$(printf '%q' "$CLAUDE_CONFIG_DIR")"
+else
+    claude_env="$claude_env -u CLAUDE_CONFIG_DIR"
+fi
 tmux new-session -d -s "$SESSION_NAME" -x 120 -y 50 \
-    "env -u ANTHROPIC_API_KEY -u CLAUDECODE claude 2>&1; sleep 2"
+    "env $claude_env claude 2>&1; sleep 2"
 
 # Wait for CC to initialize
 for _ in $(seq 1 "$TIMEOUT"); do
@@ -228,6 +246,23 @@ done
 # prompt before sending commands.
 content=$(tmux capture-pane -t "$SESSION_NAME" -p 2>/dev/null || true)
 if grep -qi "Yes, I trust this folder" <<< "$content"; then
+    # CC 2.1.357 preselects "No, exit", and ignores keys for a moment after the
+    # prompt appears. A bare Enter quits CC, and the rest of this script would
+    # wait on a dead pane. Press Enter only once the cursor is seen on "Yes".
+    # End goes to the last answer ("Yes") and stays there, so it can be repeated
+    # however late the cursor is drawn. Up and Down wrap around: a second press
+    # would move an undrawn "Yes" back to "No".
+    for _ in $(seq 1 20); do
+        grep -qiE '❯.*Yes, I trust this folder' <<< "$content" && break
+        tmux send-keys -t "$SESSION_NAME" End
+        sleep 0.5
+        content=$(tmux capture-pane -t "$SESSION_NAME" -p 2>/dev/null || true)
+    done
+    if ! grep -qiE '❯.*Yes, I trust this folder' <<< "$content"; then
+        echo "Error: Claude Code asks whether to trust $PWD and the prompt could not be answered." >&2
+        echo "Run claude there once and accept, or run this from a trusted folder." >&2
+        exit 1
+    fi
     tmux send-keys -t "$SESSION_NAME" Enter
     # Wait for CC to fully initialize after trust (up to 10s)
     for _ in $(seq 1 10); do
