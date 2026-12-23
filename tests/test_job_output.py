@@ -33,7 +33,7 @@ def run(root: Path, data: bytes | None = None) -> subprocess.CompletedProcess[by
     )
 
 
-@pytest.mark.parametrize("data", [PAYLOAD, b""])
+@pytest.mark.parametrize("data", [PAYLOAD, b""], ids=["payload", "empty"])
 def test_save_resume_and_replay(tmp_path: Path, data: bytes) -> None:
     receipt(tmp_path, data)
     target = tmp_path / "result"
@@ -54,7 +54,11 @@ def test_save_resume_and_replay(tmp_path: Path, data: bytes) -> None:
         assert target.stat().st_ino == before.st_ino
 
 
-@pytest.mark.parametrize("bad", [PAYLOAD[:-1], PAYLOAD + b"!", b"?" + PAYLOAD[1:]])
+@pytest.mark.parametrize(
+    "bad",
+    [PAYLOAD[:-1], PAYLOAD + b"!", b"?" + PAYLOAD[1:]],
+    ids=["short", "long", "flipped"],
+)
 def test_bad_stream_leaves_no_file(tmp_path: Path, bad: bytes) -> None:
     receipt(tmp_path)
     result = run(tmp_path, bad)
@@ -81,7 +85,7 @@ def test_unusable_receipt(tmp_path: Path, fields: dict[str, object]) -> None:
     assert list(tmp_path.iterdir()) == [tmp_path / "job.json"]
 
 
-@pytest.mark.parametrize("bad", [b"{", b" " * 65_537])
+@pytest.mark.parametrize("bad", [b"{", b" " * 65_537], ids=["invalid", "oversize"])
 def test_bad_receipt(tmp_path: Path, bad: bytes) -> None:
     (tmp_path / "job.json").write_bytes(bad)
     result = run(tmp_path, PAYLOAD)

@@ -72,50 +72,33 @@ files are skipped. Keep ShellCheck enabled alongside it.
 
 ## Save a background job file
 
-Keep large or binary results out of the conversation. A shell redirect can
-empty a good file before a retried command fails. Run
-`scripts/job-output.py RECEIPT FILE --id ID` to check an existing file.
-Add `--save` to receive stdin in a private temporary file. The script only
-publishes matching bytes and never replaces an existing file.
+A gptme agent can leave a long [write-loss scan](#agent-write-loss-scan)
+running and pick up its JSON report in a later session. Keep the report
+on disk. A shell redirect to the final path can truncate a good copy
+before a failed retry returns.
 
-Use a trusted JSON receipt up to 64 KiB with `id` (string), `status`
-(`succeeded`), `bytes` (integer) and `sha256` (hex). Supply the expected
-job ID and output path independently. The script uses Python 3.10+ and the
-standard library. Saving requires a local filesystem with hard links.
+Have the job runner keep the completed report and a trusted receipt in
+a private directory. The scanner produces the report. The runner writes
+the receipt separately, with the job ID, `"status": "succeeded"`, the
+integer byte count in `bytes` and the hex digest in `sha256`.
 
-For a local example with synthetic data, set `work` to an empty private
-directory outside npm workspaces. With permission to download and run the
-pinned example, start in this checkout using Bash, uv, Node 24.20+ on
-24.x and npm 11.
+From the checkout, set `job` to that directory and `out` to a private
+destination directory. Use the ID the agent recorded when it started
+the job. To save the report and then check it in a later session, run
 
 ```bash
-(
-  set -euo pipefail
-  set -C
-  umask 077
-  tool="$PWD/scripts/job-output.py"
-  cd "$work"
-  npx --workspaces=false --ignore-scripts @primitivesystemsdev/first-worker@0.1.1 --init
-  cd first-export
-  node worker.mjs request november 2026-11
-  node worker.mjs work-next
-  node worker.mjs status november > november.json
-  node worker.mjs csv november | "$tool" november.json report.csv --id november --save
-)
+python3 scripts/job-output.py "$job/receipt.json" "$out/report.json" --id scan-17 --save < "$job/scan.json"
+python3 scripts/job-output.py "$job/receipt.json" "$out/report.json" --id scan-17
 ```
 
-Expect `saved` and 2,377,880 bytes. To check the file in another session,
-start in this checkout with the same absolute `work` path.
+The agent gets a short JSON response with `saved` or `verified` and the
+byte count. A repeat save checks the original without replacing it. If
+the file is missing, retrieve it from the same job. If the bytes differ,
+keep both sources and investigate before retrying.
 
-```bash
-dir="$work/first-export"
-scripts/job-output.py "$dir/november.json" "$dir/report.csv" --id november
-```
-
-Expect `verified`. If the file is missing, retrieve it from the same job
-with the last pipeline and `pipefail` enabled. Keep a conflicting file and
-investigate. A match proves byte equality with the receipt. The producer
-still needs to check that it used the right source data.
+Use Python 3.10+ and a local filesystem with hard links. Receipts can be
+up to 64 KiB. A match verifies the bytes against the receipt. The runner
+is still responsible for using the right inputs.
 
 ## agent-write-loss-scan
 
