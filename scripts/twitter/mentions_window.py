@@ -16,6 +16,7 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from rich.console import Console
+from rich.markup import escape
 
 console = Console()
 
@@ -40,13 +41,13 @@ def mentions_window() -> dict[str, datetime]:
         hours = int(raw)
     except ValueError:
         console.print(
-            f"[red]Invalid TWITTER_MENTIONS_MAX_AGE_HOURS={raw!r}, "
+            f"[red]Invalid TWITTER_MENTIONS_MAX_AGE_HOURS={escape(raw)!r}, "
             "polling mentions unbounded"
         )
         return {}
     if hours < 0:
         console.print(
-            f"[red]Invalid TWITTER_MENTIONS_MAX_AGE_HOURS={raw!r}, "
+            f"[red]Invalid TWITTER_MENTIONS_MAX_AGE_HOURS={escape(raw)!r}, "
             "polling mentions unbounded"
         )
         return {}

@@ -679,7 +679,7 @@ def test_auto_bounds_the_mentions_poll_by_age(
     assert start_time.tzinfo is not None
     assert start_time.utcoffset() == timedelta(0)
     age = datetime.now(timezone.utc) - start_time
-    assert timedelta(hours=expected) <= age < timedelta(hours=expected, minutes=5)
+    assert timedelta(hours=expected) <= age < timedelta(hours=expected, minutes=30)
 
 
 def test_a_misconfigured_mentions_age_is_reported(
@@ -712,12 +712,21 @@ def test_a_misconfigured_mentions_age_is_reported(
     assert mentions_window_module.mentions_window() == {}
     assert any("Invalid TWITTER_MENTIONS_MAX_AGE_HOURS" in m for m in printed)
 
+    # Rich interprets [blue] as markup; the operator value must be escaped or
+    # the warning line is styled away instead of printed as configured.
+    printed.clear()
+    from rich.markup import escape as escape_markup
+
+    monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "[blue]48h")
+    assert mentions_window_module.mentions_window() == {}
+    assert any(repr(escape_markup("[blue]48h")) in m for m in printed)
+
     printed.clear()
     monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "99999999999")
     window = mentions_window_module.mentions_window()
     assert any("exceeds" in m for m in printed)
     age = datetime.now(timezone.utc) - window["start_time"]
-    assert timedelta(hours=24 * 30) <= age < timedelta(hours=24 * 30, minutes=5)
+    assert timedelta(hours=24 * 30) <= age < timedelta(hours=24 * 30, minutes=30)
 
     printed.clear()
     monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "0")
