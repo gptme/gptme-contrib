@@ -620,7 +620,14 @@ def test_trusted_mention_waits_for_pm_classification(
 
 @pytest.mark.parametrize(
     ("hours", "expected"),
-    [("48", 48), ("99999999999", 24 * 30), (None, None), ("0", None), ("x", None)],
+    [
+        ("48", 48),
+        ("99999999999", 24 * 30),
+        (None, None),
+        ("0", None),
+        ("x", None),
+        ("-48", None),
+    ],
 )
 def test_auto_bounds_the_mentions_poll_by_age(
     workflow_module: Any,
