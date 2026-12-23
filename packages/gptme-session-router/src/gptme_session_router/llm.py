@@ -17,15 +17,17 @@ API_URL = "https://api.anthropic.com/v1/messages"
 _STRING_OR_BRACE = re.compile(r'"(?:\\.|[^"\\])*"|[{}"]')
 _BRACE = re.compile(r"[{}]")
 # "{" followed by a key or "}": the start of an object, not a brace in prose
-_OBJECT_OPENING = re.compile(r"""\{\s*(?:["'}]|\w+\s*:)""")
+_OBJECT_OPENING = re.compile(r"""\{\s*(?:["'}]|[\w-]+\s*:)""")
 # "{" followed by an unquoted key, which prose like "{name: label" also matches
-_BARE_KEY_OPENING = re.compile(r"\{\s*\w+\s*:")
-_VALUE_POSITION = re.compile(r'(?:\[|"\s*:|\{\s*\w+\s*:)$')
+_BARE_KEY_OPENING = re.compile(r"\{\s*[\w-]+\s*:")
+_VALUE_POSITION = re.compile(r'(?:\[|"\s*:|\{\s*[\w-]+\s*:)$')
 # A comma after the end of a JSON value, and maybe an unquoted key. A number or
 # literal counts only where JSON allows one, so "S1 and S2," is prose.
 _NEXT_VALUE_POSITION = re.compile(
-    r'(?:["}\]]|[:\[,]\s*(?:-?\d[\d.eE+-]*|true|false|null))\s*,(?:\s*\w+\s*:)?$'
+    r'(?:["}\]]|[:\[,]\s*(?:-?\d[\d.eE+-]*|true|false|null))\s*,(?:\s*[\w-]+\s*:)?$'
 )
+# A later key without double quotes, whatever the value before the comma
+_LATER_KEY_POSITION = re.compile(r",\s*['\w-]+\s*:$")
 
 
 @dataclass
@@ -136,6 +138,7 @@ def parse_json(text: str) -> dict:
     found: list[dict] = []
     start = 0
     unsure = broken = False
+    bare: int | None = None  # first unclosed brace followed by an unquoted key
     while True:
         start = text.find("{", start)
         if start == -1:
@@ -159,6 +162,7 @@ def parse_json(text: str) -> dict:
                 # Prose or a truncated object: only a whole decision that is
                 # not written as a JSON value is taken after it.
                 unsure = broken = True
+                bare = start if bare is None else bare
                 start += 1
             elif close is None:
                 # A truncated object takes the rest of the reply with it.
@@ -171,9 +175,14 @@ def parse_json(text: str) -> dict:
         # After an unclear end, only a whole decision is safe from fragments.
         # One written as a JSON value belongs to the broken object around it.
         before = text[:start].rstrip()
-        nested = broken and (
+        nested = broken and bool(
             _VALUE_POSITION.search(before) or _NEXT_VALUE_POSITION.search(before)
         )
+        if bare is not None:
+            # Values there may be unquoted too, so an open list or a later key
+            # is enough to tell that the object is nested.
+            in_list = before.count("[", bare) > before.count("]", bare)
+            nested |= in_list or bool(_LATER_KEY_POSITION.search(before))
         if not nested and (not unsure or ("choice" in obj and "confidence" in obj)):
             found.append(obj)
         start = end

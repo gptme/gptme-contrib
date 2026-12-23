@@ -173,6 +173,12 @@ def test_parse_json_prefers_the_decision_over_objects_in_prose(prose: str):
         '{alts: [1.5, {"choice": "S2", "confidence": 0.4}], "note": "cut',  # bare key, later list item
         '{alt: {"choice": "S2", "confidence": 0.4}, "note": "cut',  # bare key, nested as a value
         '{n: 1, alt: {"choice": "S2", "confidence": 0.4}, "note": "cut',  # nested under a later bare key
+        '{mode: fast, alt: {"choice": "S2", "confidence": 0.4}, "note": "cut',  # after a bare value
+        '{alts: [fast, {"choice": "S2", "confidence": 0.4}], note: "cut',  # after a bare list item
+        '{n: 1, my-alt: {"choice": "S2", "confidence": 0.4}, "note": "cut',  # under a hyphenated key
+        '{alts: [ // x\n {"choice": "S2", "confidence": 0.4}], "note": "cut',  # after a comment in a list
+        '{n: \'a\', alt: {"choice": "S2", "confidence": 0.4}, note: \'cut',  # after a single-quoted value
+        '{my-alt: {"choice": "S2", "confidence": 0.4}, "note": "cut',  # hyphenated first key
     ],
 )
 def test_parse_json_never_returns_a_fragment(reply: str):
