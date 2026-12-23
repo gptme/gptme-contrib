@@ -20,6 +20,7 @@ State file schema (one record per ``"<repo>#<tag>"`` key):
   ``discord_<channel>_id``  id of the Discord message posted to that channel
   ``announced_at``          ISO timestamp; presence means "do not re-announce"
   ``copy``                  whose words went out: "editor", "default" or "none"
+  ``text``                  the words themselves, once one channel has them
   ``no_post_reason``        why the editor wanted no post (only then)
   ``*_pending_at``          in-flight marker; blocks blind retry until cleared
 
@@ -580,6 +581,20 @@ def _finish_post(state: dict, record: dict, step: str, tweet_id: str | None) -> 
     save_state(state)
 
 
+def _keep_words(
+    state: dict, record: dict, announcement: str, copy: ReleaseCopy | None
+) -> None:
+    """Remember the text that went out, so that every later channel gets the same.
+
+    The editor's file may be unreadable or changed by the time the next one is tried.
+    """
+    if "text" in record or "announced_at" in record:
+        return
+    record["text"] = announcement
+    record["copy"] = "editor" if copy and copy.post else "default"
+    save_state(state)
+
+
 def _load_copy(
     args: argparse.Namespace, tag: str
 ) -> tuple[ReleaseCopy | None, list[str]]:
@@ -702,16 +717,19 @@ def _main(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None = None) 
     if record.get("no_post_reason"):
         print(f"{key}: no post, the editor's decision: {record['no_post_reason']}")
         return 0
+    announcement = record.get("text") or compose_announcement(
+        tag, rel.get("body", ""), args.repo, copy
+    )
     discord_ok = True
     if args.discord_channel and not args.dry_run:
-        announcement = compose_announcement(tag, rel.get("body", ""), args.repo, copy)
-        announcement = announcement.removesuffix("\n\nRelease notes in the reply.")
-        text = f"{announcement}\n\n{rel['url']}"
-        if not _discord_step(args, state, key, record, text):
+        text = announcement.removesuffix("\n\nRelease notes in the reply.")
+        if not _discord_step(args, state, key, record, f"{text}\n\n{rel['url']}"):
             # Discord is an independent channel: a failure here must not
             # suppress the X announcement. Record it so the exit code still
             # reports the failure for the timer, but keep going to the X steps.
             discord_ok = False
+        if any(record.get(f"discord_{c}_id") for c in args.discord_channel):
+            _keep_words(state, record, announcement, copy)
     if args.skip_x:
         return 0 if discord_ok else 1
     # "org_tweet_id" in record with value None = posted but ID unknown; quote is
@@ -728,7 +746,6 @@ def _main(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None = None) 
         print(f"{key}: already announced ({record.get('org_tweet_id')})")
         return 0 if discord_ok else 1
 
-    announcement = compose_announcement(tag, rel.get("body", ""), args.repo, copy)
     link_reply = rel["url"]
     quote_text = compose_quote(tag, args.repo)
 
@@ -762,7 +779,7 @@ def _main(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None = None) 
             # Otherwise keep the pending marker so a later run refuses blind
             # retry. Use --force to reset if certain no tweet was posted.
             return 1
-        record["copy"] = "editor" if copy and copy.post else "default"
+        _keep_words(state, record, announcement, copy)
         _finish_post(state, record, "org_tweet_id", org_id)
     if org_id is None:
         # The org tweet was posted but its ID was not captured.  The reply and

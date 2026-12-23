@@ -33,7 +33,7 @@ _SUMMARY_RE = re.compile(r"^#{1,2} Summary[^\S\n]*\r?$", re.MULTILINE)
 _HEADING_RE = re.compile(r"^#{1,2} \S", re.MULTILINE)
 # A code block, up to the end of the text if it is never closed, as GitHub renders it.
 _FENCE_RE = re.compile(
-    r"^ {0,3}(`{3,}|~{3,})[^`\n]*\n.*?(?:^ {0,3}\1[`~]*[^\S\n]*$|\Z)",
+    r"^ {0,3}(`{3,}|~{3,})[^`\n]*\n.*?(?:^ {0,3}\1[`~]*[^\S\n]*$|(?P<open>\Z))",
     re.MULTILINE | re.DOTALL,
 )
 
@@ -70,10 +70,15 @@ def parse_copy(text: str) -> ReleaseCopy:
     text = _COMMENT_RE.sub("", text.replace("\r\n", "\n"))
     if "<!--" in text:
         raise ValueError("an HTML comment is not closed")
+    if any(block["open"] is not None for block in _FENCE_RE.finditer(text)):
+        # It would swallow the sections below it.
+        raise ValueError("a code block is not closed")
     known = {name.lower(): name for name in _SECTIONS}
-    parts = _SECTION_RE.split(text)
+    heads = list(_SECTION_RE.finditer(_without_code(text)))
+    ends = [head.start() for head in heads[1:]] + [len(text)]
     sections: dict[str, str] = {}
-    for heading, content in zip(parts[1::2], parts[2::2]):
+    for head, end in zip(heads, ends):
+        heading, content = head[1], text[head.end() : end]
         name = known.get(heading.strip().lower())
         if name is None:
             raise ValueError(f"unknown section '##{heading.rstrip()}'")

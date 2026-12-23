@@ -86,6 +86,19 @@ def test_parse_copy_refuses_an_unknown_section(text):
         rc.parse_copy(text)
 
 
+@pytest.mark.parametrize("fence", ["```", "~~~~"])
+def test_parse_copy_reads_no_sections_inside_code(fence):
+    code = f"{fence}sh\n## install the new CLI\n## Post\npipx install x\n{fence}"
+    copy = rc.parse_copy(f"{code}\n\n## Post\n\np\n\n## Summary\n\n{code}\n\n - y\n")
+    assert (copy.post, copy.summary) == ("p", f"{code}\n\n - y")
+
+
+def test_parse_copy_refuses_an_open_code_block():
+    # GitHub renders the rest of the file as code, so the summary would be posted.
+    with pytest.raises(ValueError, match="code block is not closed"):
+        rc.parse_copy("## Post\n\np\n\n```\nx\n\n## Summary\n\n - y\n")
+
+
 def test_parse_copy_reads_section_names_in_any_case():
     copy = rc.parse_copy("## SUMMARY\n\n- x\n\n## No Post\n\nfour small fixes\n")
     assert copy == rc.ReleaseCopy(summary="- x", no_post="four small fixes")
@@ -369,6 +382,61 @@ def test_a_finished_discord_only_release_alarms_once(run, monkeypatch):
 def test_a_failed_post_fails_the_run(run, monkeypatch):
     monkeypatch.setattr(ra, "_post", lambda args, account=None: (False, None, "down"))
     assert run(rc.parse_copy(COPY))[0] == 1
+
+
+@pytest.fixture
+def x_refuses_after_discord(run, monkeypatch):
+    """Run once: Discord takes the editor's post, X rejects it. Then X works again."""
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
+    messages: list[str] = []
+
+    def fake_discord(channel, text):
+        messages.append(text)
+        return True, "5", None
+
+    monkeypatch.setattr(ra, "_post_discord", fake_discord)
+    works = ra._post
+    refusal = (False, None, "HTTP 403: spend cap reached")
+    monkeypatch.setattr(ra, "_is_post_never_created", lambda out: "spend cap" in out)
+    monkeypatch.setattr(ra, "_post", lambda args, account=None: refusal)
+    assert run(rc.parse_copy(COPY), 1, "", "--discord-channel", "1")[0] == 1
+    monkeypatch.setattr(ra, "_post", works)
+    return messages
+
+
+@pytest.mark.parametrize(
+    "later",
+    [None, rc.CopyUnavailable("HTTP 502"), rc.ReleaseCopy(post="Rewritten since")],
+)
+def test_every_channel_gets_the_words_the_first_one_got(
+    run, x_refuses_after_discord, later
+):
+    post = rc.parse_copy(COPY).post
+    _, posts, _ = run(later, 2, "", "--discord-channel", "1")
+    assert x_refuses_after_discord == [f"{post}\n\nhttps://example/rel"]
+    assert posts == [post, "https://example/rel"]
+    assert _record()["copy"] == "editor"
+
+
+def test_a_release_announced_by_an_older_version_stays_as_recorded(run, monkeypatch):
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
+    old = {"org_tweet_id": "7", "discord_1_id": "5", "announced_at": "2026-01-01"}
+    ra.save_state({"a/b#v1.2.3": dict(old)})
+    assert run(rc.parse_copy(COPY), 9, "", "--discord-channel", "1")[:2] == (0, [])
+    assert _record() == old
+
+
+def test_until_a_channel_has_it_the_text_can_still_change(run, monkeypatch):
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
+    monkeypatch.setattr(ra, "_post_discord", lambda *a: (False, None, 429))
+    works = ra._post
+    monkeypatch.setattr(ra, "_is_post_never_created", lambda out: True)
+    monkeypatch.setattr(ra, "_post", lambda args, account=None: (False, None, "403"))
+    assert run(None, 7, "", "--discord-channel", "1")[0] == 1
+    monkeypatch.setattr(ra, "_post", works)
+    late = rc.ReleaseCopy(post="Late, but in time")
+    assert run(late, 8, "", "--discord-channel", "1")[1][0] == "Late, but in time"
+    assert _record()["copy"] == "editor"
 
 
 def test_too_long_post_is_not_cut_or_sent(run, capsys):
