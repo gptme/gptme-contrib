@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from . import config
 
 API_URL = "https://api.anthropic.com/v1/messages"
+# "{" followed by a key, a comment or "}": an object, not a brace in prose
+_OBJECT_OPENING = re.compile(r"""\{\s*(?:["'}/]|[\w-]+\s*:)""")
 
 
 @dataclass
@@ -89,9 +91,33 @@ def complete(
 
 
 def parse_json(text: str) -> dict:
-    """The first JSON object in a model reply (tolerates code fences)."""
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
+    """The decision object in a model reply (tolerates code fences and prose).
+
+    The confidence is kept only if every object in the reply that looks like
+    JSON parses, all decisions agree and none is nested in another object.
+    Otherwise it is 0, so the picker opens and nothing is auto-sent."""
+    decoder = json.JSONDecoder()
+    found: list[dict] = []
+    ambiguous = False
+    start = wrapper_end = 0
+    while (start := text.find("{", start)) != -1:
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            ambiguous |= bool(_OBJECT_OPENING.match(text, start))
+            start += 1
+            continue
+        if "choice" in obj:
+            found.append(obj)
+            ambiguous |= start < wrapper_end
+            start = end
+        else:  # step inside: a decision may be nested in it
+            wrapper_end = max(wrapper_end, end)
+            start += 1
+    if not found:
         raise ValueError("no JSON object in reply")
-    data: dict = json.loads(m.group(0))
-    return data
+    best = found[-1]
+    decision = (best["choice"], best.get("confidence"))
+    if ambiguous or any((o["choice"], o.get("confidence")) != decision for o in found):
+        return {**best, "confidence": 0.0}
+    return best

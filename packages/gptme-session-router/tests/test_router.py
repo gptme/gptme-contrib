@@ -68,12 +68,104 @@ def test_labels_map_back_to_session_ids():
             False,
         ),  # below the gate -> picker
         ('```json\n{"choice": "S1", "confidence": "bad"}\n```', "sid-0", False),
+        (
+            '{"choice": "S1", "confidence": 0.9} {"extra": true}',
+            "sid-0",
+            True,
+        ),  # second JSON object after the first
+        (
+            '{"choice": "S1", "confidence": 0.9} trailing prose {with braces}',
+            "sid-0",
+            True,
+        ),  # prose with braces after the object
+        (
+            '{"choice": "S1", "confidence": 0.9} If none fit I\'d return {"choice": "new", "confidence": 1.0}',
+            None,
+            False,
+        ),  # a hypothetical after the answer -> picker
+        (
+            'e.g. {"choice": "new", "confidence": 1.0} for this one: {"choice": "S1", "confidence": 0.9}',
+            "sid-0",
+            False,
+        ),  # an example before the answer -> picker
+        (
+            '{"choice": "S1", "confidence": 0.4} With a repo name: {"choice": "S1", "confidence": 0.95}',
+            "sid-0",
+            False,
+        ),  # same choice, other confidence -> picker
+        (
+            'Draft: {"choice": "S1", "confidence": 0.9} Final: {"choice": "S1", "confidence": 0.9, "reason": "x"}',
+            "sid-0",
+            True,
+        ),  # the same decision twice
     ],
 )
 def test_choice_and_gate(reply, choice, auto):
     fake_reply(reply)
     d = router.route("x", _cards(2))
     assert d.choice == choice and d.auto is auto
+
+
+ANSWER = '{"choice": "S1", "confidence": 0.9}'
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        ANSWER,
+        f"```json\n{ANSWER}\n```",
+        f"For {{task}}, use {{ carefully. Answer: {ANSWER} post }}",  # braces in prose
+        f"If nothing fits I'd return {{}} but here: {ANSWER}",  # not a decision
+        f'{{"extra": {{"a": 1}}}} {ANSWER}',  # no decision nested in it
+        f"Draft: {ANSWER} Final: {ANSWER}",  # the same decision twice
+    ],
+)
+def test_parse_json_keeps_the_confidence_of_a_clean_reply(reply: str):
+    assert llm.parse_json(reply) == {"choice": "S1", "confidence": 0.9}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # decisions that disagree
+        f'e.g. {{"choice": "new", "confidence": 1.0}} but here: {ANSWER}',
+        f'{ANSWER} If none fit: {{"choice": "new", "confidence": 1.0}}',
+        f'{{"choice": "S1", "confidence": 0.4}} With a repo name: {ANSWER}',
+        f'e.g. {{"choice": "new"}} but here: {ANSWER}',
+        # a malformed object before or after a clean decision
+        f'{{"choice": "S2, "confidence": 0.9}} Corrected: {ANSWER}',
+        f'{ANSWER} or {{"choice": "S2", "confidence": 0.',
+        f"Format is {{name: label. My answer: {ANSWER}",
+        # a decision nested in a valid object that is not a decision
+        f'{{"examples": [{{"choice": "new", "confidence": 1.0}}]}} Answer: {ANSWER}',
+        f'{ANSWER} Rejected: {{"rejected": {{"choice": "new", "confidence": 1.0}}}}',
+        f'{{"decision": {ANSWER}}}',
+        f'{{"extra": {{}}, "decision": {ANSWER}}}',
+        # a decision nested in a malformed or truncated object
+        f'{{"choice": "S2" "alt": {ANSWER}}}',
+        f'{{"reason": "skip }}", "alts": [1, {ANSWER}], "note": "cut',
+        f"{{alts: [{ANSWER}]}}",
+        f"{{'alt': {ANSWER}}}",
+        f'{{ // pick\n"alt": {ANSWER}}}',
+    ],
+)
+def test_parse_json_drops_the_confidence_of_an_ambiguous_reply(reply: str):
+    assert llm.parse_json(reply)["confidence"] == 0
+    fake_reply(reply)
+    assert router.route("x", _cards(2)).auto is False
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "no json here",
+        '{"choice": "S1", "extra": {"a": 1},}',
+        '{"choice": "S1" "meta": {"confidence": 0.9}}',  # fragment, no choice
+    ],
+)
+def test_parse_json_raises_without_a_decision(reply: str):
+    with pytest.raises(ValueError, match="no JSON object in reply"):
+        llm.parse_json(reply)
 
 
 def test_no_sessions_means_new():
