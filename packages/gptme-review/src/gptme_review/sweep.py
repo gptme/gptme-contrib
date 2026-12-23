@@ -570,7 +570,7 @@ def needs_consensus_upgrade(
     times, then once more when ``now`` is at least
     ``DEGRADED_CONSENSUS_LATE_RETRY_AFTER`` past the latest of those runs. The
     late retry needs a readable ``at`` on that history row, so a record without
-    one stays exhausted.
+    one stays exhausted, and it is not offered on a carried head.
     """
     marker_sha = str(marker.get("sha") or "")
     if not marker_sha or not (head_sha.startswith(marker_sha) or current_diff_matches):
@@ -612,6 +612,10 @@ def needs_consensus_upgrade(
     if max(1, len(attempts)) < MAX_DEGRADED_CONSENSUS_ATTEMPTS:
         return True
     if now is None or len(attempts) != MAX_DEGRADED_CONSENSUS_ATTEMPTS:
+        return False
+    if not head_sha.startswith(marker_sha):
+        # A carried head's next run is stamped with the *new* head, which starts
+        # a fresh budget, so the retry would not be bounded to once per head.
         return False
     last_at = _history_at(attempts[-1])
     return last_at is not None and now - last_at >= DEGRADED_CONSENSUS_LATE_RETRY_AFTER

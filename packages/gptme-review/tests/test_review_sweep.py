@@ -1783,6 +1783,22 @@ def test_carried_upgrade_history_budget_stays_marker_sha_scoped() -> None:
     assert select_candidates("o/r", _config(), host, NOW, dry_run=True) == []
 
 
+def test_carried_head_gets_no_late_degraded_retry() -> None:
+    # The late retry on a carried head would be stamped with the new head and
+    # start a fresh budget, so it is only offered on the marker's own head.
+    host = _carried_review_host(
+        {
+            "consensus": {"requested": 3, "answered": 2, "failures": ["x"]},
+            "history": [
+                {"sha": "old-head", "passes": 3, "at": _at(timedelta(hours=60))},
+                {"sha": "old-head", "passes": 3, "at": _at(timedelta(hours=48))},
+            ],
+        }
+    )
+    host.carry = lambda *args: True
+    assert select_candidates("o/r", _config(), host, NOW, dry_run=True) == []
+
+
 def test_missing_base_ref_does_not_attempt_carry() -> None:
     host = _carried_review_host()
     assert host.prs is not None
