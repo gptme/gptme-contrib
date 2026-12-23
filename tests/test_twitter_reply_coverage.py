@@ -619,7 +619,7 @@ def test_trusted_mention_waits_for_pm_classification(
 
 @pytest.mark.parametrize(
     ("hours", "expected"),
-    [("48", 48), ("99999999999", 24 * 365), (None, None), ("0", None), ("x", None)],
+    [("48", 48), ("99999999999", 24 * 30), (None, None), ("0", None), ("x", None)],
 )
 def test_auto_bounds_the_mentions_poll_by_age(
     workflow_module: Any,
@@ -664,5 +664,44 @@ def test_auto_bounds_the_mentions_poll_by_age(
     if expected is None:
         assert "start_time" not in polls[0]
         return
-    age = datetime.now(timezone.utc) - polls[0]["start_time"]
+    start_time = polls[0]["start_time"]
+    # tweepy's Client._process_params converts a tz-aware datetime to the
+    # "YYYY-MM-DDTHH:MM:SSZ" form X requires and leaves a naive one as-is, so the
+    # window is only the intended instant if it is tz-aware UTC.
+    assert start_time.tzinfo is not None
+    assert start_time.utcoffset() == timedelta(0)
+    age = datetime.now(timezone.utc) - start_time
     assert timedelta(hours=expected) <= age < timedelta(hours=expected, minutes=5)
+
+
+def test_a_misconfigured_mentions_age_is_reported(
+    workflow_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A typo such as "48h" must not silently revert to the unbounded poll.
+
+    The unbounded fallback is the safe default, but its only other symptom is the
+    bill: X re-bills every returned mention each UTC day, which is what the bound
+    exists to stop.
+    """
+    printed: list[str] = []
+    monkeypatch.setattr(
+        workflow_module,
+        "console",
+        SimpleNamespace(print=lambda msg: printed.append(str(msg))),
+    )
+
+    monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "48h")
+    assert workflow_module._mentions_window() == {}
+    assert any("Invalid TWITTER_MENTIONS_MAX_AGE_HOURS" in m for m in printed)
+
+    printed.clear()
+    monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "99999999999")
+    window = workflow_module._mentions_window()
+    assert any("exceeds" in m for m in printed)
+    age = datetime.now(timezone.utc) - window["start_time"]
+    assert timedelta(hours=24 * 30) <= age < timedelta(hours=24 * 30, minutes=5)
+
+    printed.clear()
+    monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "0")
+    assert workflow_module._mentions_window() == {}
+    assert printed == []

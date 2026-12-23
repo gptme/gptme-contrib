@@ -2225,20 +2225,38 @@ def should_evaluate_tweet(tweet_text: str, min_length: int = 50) -> Tuple[bool, 
     return True, ""
 
 
+# The mentions endpoint serves the 800 most recent mentions; a start_time far in the
+# past is outside anything it can page back to. Clamp to 30 days so an oversized
+# value cannot produce a start_time the endpoint rejects, which would fail every poll.
+MAX_MENTIONS_AGE_HOURS = 24 * 30
+
+
 def _mentions_window() -> dict[str, datetime]:
     """``start_time`` for the mentions poll, from TWITTER_MENTIONS_MAX_AGE_HOURS.
 
     X bills a post again on every UTC day it is returned, so an unbounded poll pays
-    for the same old mentions daily. Unset, 0 or invalid keeps the poll unbounded.
+    for the same old mentions daily. Unset or 0 keeps the poll unbounded; a
+    non-integer value also falls back to unbounded, but says so, since otherwise
+    the only symptom is the bill. Values above MAX_MENTIONS_AGE_HOURS are clamped
+    to it, with a warning.
     """
+    raw = os.getenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "0")
     try:
-        hours = int(os.getenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "0"))
+        hours = int(raw)
     except ValueError:
-        hours = 0
+        console.print(
+            f"[red]Invalid TWITTER_MENTIONS_MAX_AGE_HOURS={raw!r}, "
+            "polling mentions unbounded"
+        )
+        return {}
     if hours <= 0:
         return {}
-    # X rejects a start_time before 2010-11-06, which would fail every poll.
-    hours = min(hours, 24 * 365)
+    if hours > MAX_MENTIONS_AGE_HOURS:
+        console.print(
+            f"[yellow]TWITTER_MENTIONS_MAX_AGE_HOURS={hours} exceeds "
+            f"{MAX_MENTIONS_AGE_HOURS}h, using {MAX_MENTIONS_AGE_HOURS}h"
+        )
+        hours = MAX_MENTIONS_AGE_HOURS
     return {"start_time": datetime.now(timezone.utc) - timedelta(hours=hours)}
 
 
