@@ -3,6 +3,7 @@
 import logging
 import os
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -29,22 +30,36 @@ def isolated_git_config(monkeypatch):
 
 
 def _skip_watcher_sleeps(monkeypatch, calls: list[float] | None = None) -> None:
-    """Skip (and optionally record) watcher sleeps made by the test's own thread.
+    """Skip (and optionally record) sleeps made by the watcher module itself.
 
     ``watcher.time`` is the global ``time`` module, so patching its ``sleep``
-    reaches every thread. Other threads, such as timers left by earlier tests,
-    keep the real sleep; otherwise they busy-loop and land in ``calls``.
+    reaches every thread and every caller. Sleeps from other threads (timers
+    left by earlier tests) and from other modules on the test's own thread
+    (``subprocess.run(timeout=...)`` polls with ``time.sleep`` while the
+    ``git check-ignore`` call runs) keep the real sleep; otherwise they
+    busy-loop and land in ``calls``.
     """
     real_sleep = time.sleep
     caller = threading.current_thread()
 
     def sleep(seconds: float) -> None:
-        if threading.current_thread() is not caller:
+        in_watcher = sys._getframe(1).f_globals.get("__name__") == "gptme_rag.indexing.watcher"
+        if threading.current_thread() is not caller or not in_watcher:
             real_sleep(seconds)
         elif calls is not None:
             calls.append(seconds)
 
     monkeypatch.setattr("gptme_rag.indexing.watcher.time.sleep", sleep)
+
+
+def test_skip_watcher_sleeps_ignores_subprocess_polling(monkeypatch):
+    """A slow child on the test's own thread must not land in the recorded sleeps."""
+    calls: list[float] = []
+    _skip_watcher_sleeps(monkeypatch, calls)
+
+    subprocess.run(["sleep", "0.05"], timeout=5, check=True)
+
+    assert calls == []
 
 
 class _RecordingCache:
