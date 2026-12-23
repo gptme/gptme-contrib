@@ -559,3 +559,21 @@ def test_dash_C_non_quiet_step_still_blocks_the_fallback(tmp_path: Path) -> None
         tmp_path, "git -C /tmp/wt log -1 && git -C /tmp/wt commit -F /tmp/msg", COMMIT_LINE, code=1
     )
     assert result["git_commits"] == []
+
+
+def test_quoted_assignments_without_git_fail_fast() -> None:
+    # Overlapping word alternatives made this backtrack exponentially
+    # (about 2 minutes at 30 assignments) before returning no match.
+    import time
+
+    from gptme_sessions.agy_signals import _QUIET_STEP_RE
+
+    for word in ('"{}"', "'{}'"):
+        step = " ".join(f"A{i}={word.format(i)}" for i in range(40)) + " make"
+        start = time.monotonic()
+        assert _QUIET_STEP_RE.match(step) is None
+        assert time.monotonic() - start < 1.0
+    options = "git " + " ".join(f'-c "k{i}=v"' for i in range(40)) + " log"
+    start = time.monotonic()
+    assert _QUIET_STEP_RE.match(options) is None
+    assert time.monotonic() - start < 1.0

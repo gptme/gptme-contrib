@@ -28,8 +28,10 @@ _COMPOUND_SPLIT_RE = re.compile(r"&&|\|\||;|\n")
 _COMMIT_ABORTED_RE = re.compile(
     r"COMMIT OUTCOME UNCONFIRMED|pre-commit checks failed|hook failed|Aborting commit"
 )
-# One shell word: a quoted string or a run of non-space characters.
-_WORD = r"""(?:"[^"]*"|'[^']*'|\S+)"""
+# One shell word: a quoted string, or a run of non-space characters that does
+# not start with a quote. The alternatives must not overlap: inside the repeated
+# groups below, an ambiguous word makes a non-matching step backtrack 2^n ways.
+_WORD = r"""(?:"[^"]*"|'[^']*'|[^\s"']\S*)"""
 # "git" in command position, after any "VAR=value" assignments and with git's
 # global options before the subcommand ("git -C /tmp/wt add", gptme-contrib#3718).
 _GIT_INVOCATION = (
