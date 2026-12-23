@@ -423,3 +423,40 @@ def test_second_account_reaches_claude_and_its_own_credentials(tmp_path: Path) -
     assert f"-e CLAUDE_CONFIG_DIR={config}" in new_session
     cached = json.loads((tmp_path / "usage-cache.json").read_text())
     assert cached["_cred_fingerprint"].split(":")[0] == str(creds.stat().st_ino)
+
+
+def test_default_account_does_not_inherit_the_tmux_servers_account(
+    tmp_path: Path,
+) -> None:
+    home = _fake_home(tmp_path, "")
+    log = _trust_tmux(tmp_path, home, ignored_keys=0)
+    result = _run_script(tmp_path, home)
+    assert result.returncode == 0, result.stderr
+    new_session = next(
+        line for line in log.read_text().splitlines() if line.startswith("new-session")
+    )
+    assert "-u CLAUDE_CONFIG_DIR claude" in new_session
+
+
+def test_each_account_has_its_own_cache_and_lock() -> None:
+    """The default account keeps the names that other tools read."""
+    script = SCRIPT.read_text()
+    start = script.index('ACCOUNT_SUFFIX=""')
+    lock = next(line for line in script.splitlines() if line.startswith("SCRAPE_LOCK="))
+    names = script[start : script.index("CACHE_TTL=", start)] + lock
+
+    def files(**env: str) -> list[str]:
+        return subprocess.run(
+            ["bash", "-c", names + '\necho "$CACHE_FILE $SCRAPE_LOCK"'],
+            text=True,
+            capture_output=True,
+            check=True,
+            env={"PATH": os.environ.get("PATH", os.defpath), "HOME": "/home/u", **env},
+        ).stdout.split()
+
+    default = ["/tmp/claude-usage-cache.json", "/tmp/claude-usage-scrape.lock"]
+    assert files() == default
+    assert files(CLAUDE_CONFIG_DIR="/home/u/.claude/") == default
+    second = files(CLAUDE_CONFIG_DIR="/home/u/.claude-second")
+    third = files(CLAUDE_CONFIG_DIR="/home/u/.claude-third")
+    assert len({*default, *second, *third}) == 6

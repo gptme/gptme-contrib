@@ -20,6 +20,7 @@
 #   Results are cached to /tmp/claude-usage-cache.json (default TTL: 10 min).
 #   The tmux/TUI approach takes ~25s, so caching avoids unnecessary overhead
 #   when called from autonomous loops or monitoring scripts.
+#   With CLAUDE_CONFIG_DIR set to another account, the name gets a suffix.
 #   Set CLAUDE_USAGE_CACHE_TTL=<seconds> to override, or use --no-cache.
 
 set -euo pipefail
@@ -39,7 +40,14 @@ for arg in "$@"; do
     esac
 done
 
-CACHE_FILE="${CLAUDE_USAGE_CACHE_FILE:-/tmp/claude-usage-cache.json}"
+# A second account (CLAUDE_CONFIG_DIR) gets its own cache and lock. Sharing them
+# would make each account throw away the other's reading and scrape every time.
+# The default account keeps the plain names, which other tools read.
+ACCOUNT_SUFFIX=""
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ] && [ "${CLAUDE_CONFIG_DIR%/}" != "$HOME/.claude" ]; then
+    ACCOUNT_SUFFIX="-$(printf '%s' "${CLAUDE_CONFIG_DIR%/}" | cksum | cut -d' ' -f1)"
+fi
+CACHE_FILE="${CLAUDE_USAGE_CACHE_FILE:-/tmp/claude-usage-cache${ACCOUNT_SUFFIX}.json}"
 CACHE_TTL="${CLAUDE_USAGE_CACHE_TTL:-600}"
 
 # Determine credential file for fingerprinting.
@@ -111,7 +119,7 @@ fi
 # another holds the lock, serve the most recent cache (even if stale) rather
 # than duplicating the work. fd 9 stays held for the rest of the script and is
 # released automatically on exit.
-SCRAPE_LOCK="${CLAUDE_USAGE_SCRAPE_LOCK:-/tmp/claude-usage-scrape.lock}"
+SCRAPE_LOCK="${CLAUDE_USAGE_SCRAPE_LOCK:-/tmp/claude-usage-scrape${ACCOUNT_SUFFIX}.lock}"
 # flock is Linux-only (util-linux) and absent on macOS. Guard is a no-op there;
 # concurrent scrapes on macOS are benign (no multi-service automated setup).
 # --no-cache explicitly requests a fresh scrape so we skip the guard to avoid
@@ -212,12 +220,17 @@ fi
 # Start CC in a headless tmux session
 # Unset CLAUDECODE (nested protection) and ANTHROPIC_API_KEY (force OAuth).
 # A session in an already running tmux server gets the server's environment, not
-# ours. Pass CLAUDE_CONFIG_DIR on, or a second account's reading silently
-# reports the default account's numbers.
+# ours. Pass CLAUDE_CONFIG_DIR on, or unset it when we have none; otherwise the
+# reading silently reports another account's numbers.
 account_env=()
-[ -n "${CLAUDE_CONFIG_DIR:-}" ] && account_env=(-e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR")
+unset_vars="-u ANTHROPIC_API_KEY -u CLAUDECODE"
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+    account_env=(-e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR")
+else
+    unset_vars="$unset_vars -u CLAUDE_CONFIG_DIR"
+fi
 tmux new-session -d -s "$SESSION_NAME" -x 120 -y 50 ${account_env[@]+"${account_env[@]}"} \
-    "env -u ANTHROPIC_API_KEY -u CLAUDECODE claude 2>&1; sleep 2"
+    "env $unset_vars claude 2>&1; sleep 2"
 
 # Wait for CC to initialize
 for _ in $(seq 1 "$TIMEOUT"); do
