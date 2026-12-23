@@ -1523,9 +1523,18 @@ def markdown_plain(text: str) -> str:
     """Flatten inline markdown to text: images dropped, links to their label."""
     text = _MD_IMAGE_RE.sub("", text)
     text = _MD_LINK_RE.sub(r"\1", text)
-    text = _MD_CODE_RE.sub(r"\1", text)
+    # Code spans are literal: park their content so `__init__` or `*args` inside
+    # backticks is not then read as emphasis.
+    spans: list[str] = []
+
+    def park(m: re.Match[str]) -> str:
+        spans.append(m.group(1))
+        return f"\x00{len(spans) - 1}\x00"
+
+    text = _MD_CODE_RE.sub(park, text)
     text = _MD_STAR_EMPH_RE.sub(r"\2", text)
-    return _MD_UNDERSCORE_EMPH_RE.sub(r"\2", text).strip()
+    text = _MD_UNDERSCORE_EMPH_RE.sub(r"\2", text)
+    return re.sub(r"\x00(\d+)\x00", lambda m: spans[int(m.group(1))], text).strip()
 
 
 def text_excerpt(

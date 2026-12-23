@@ -270,7 +270,7 @@
     <tbody>
     {% for page in extra_pages %}
       <tr>
-        <td class="shrink"><a href="{{ page.page_url }}">{{ page.title }}</a></td>
+        <td class="shrink"><a href="{{ page.page_url | urlencode }}">{{ page.title }}</a></td>
         <td class="dim">{{ page.description }}</td>
         <td class="when">{{ page.page_url }}</td>
       </tr>

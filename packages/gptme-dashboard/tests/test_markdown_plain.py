@@ -13,6 +13,11 @@ from gptme_dashboard.generate import markdown_plain
         ("_em_ and __strong__ and ***both***", "em and strong and both"),
         ("2 * 3 * 4", "2 * 3 * 4"),
         ("[a link](https://x) ![img](y.png)", "a link"),
+        ("Edit `__init__.py` now", "Edit __init__.py now"),
+        ("call `__init__` first", "call __init__ first"),
+        ("`*args` and `**kwargs`", "*args and **kwargs"),
+        ("`a*b` vs `c*d`", "a*b vs c*d"),
+        ("**bold `x_y`**", "bold x_y"),
     ],
 )
 def test_markdown_plain(text: str, expected: str) -> None:

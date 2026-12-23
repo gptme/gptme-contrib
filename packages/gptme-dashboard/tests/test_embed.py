@@ -223,8 +223,11 @@ def test_extra_page_url_is_quoted(workspace: Path, tmp_path: Path):
     out = tmp_path / "out"
     data = generate(workspace, out)
     urls = {p["title"]: p["page_url"] for p in data["extra_pages"]}
-    assert urls["x"] == "site/javascript%3Aalert%281%29.html"
-    assert urls["n"] == "site/notes%231.html"
+    # data.json keeps the raw workspace-relative path; only the href is quoted.
+    assert urls["x"] == "site/javascript:alert(1).html"
+    assert urls["n"] == "site/notes#1.html"
+    html_out = (out / "index.html").read_text()
+    assert 'href="site/javascript%3Aalert%281%29.html"' in html_out
     # The copied file keeps its real name; the link resolves to it.
     assert (out / "site" / "notes#1.html").is_file()
     assert 'href="site/notes%231.html"' in (out / "index.html").read_text()
