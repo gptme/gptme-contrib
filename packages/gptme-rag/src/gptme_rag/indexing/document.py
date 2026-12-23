@@ -21,11 +21,14 @@ _DESCRIPTOR_WALK = hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
 def _read_within_roots(path: Path, allowed_roots: Sequence[Path]) -> tuple[bytes, float]:
     """Read ``path`` and its mtime, checking the opened file against the roots.
 
-    Resolve aliases once, check that name, then open every component relative
-    to its parent descriptor with ``O_NOFOLLOW``. A parent swapped for a link
-    cannot redirect the read, including on systems without Linux procfs.
-    Platforms without ``O_NOFOLLOW``/``dir_fd`` (Windows) get the name check
-    only.
+    Resolve aliases once, check that name, then open every component below the
+    matching root relative to its parent descriptor with ``O_NOFOLLOW``. A
+    parent swapped for a link cannot redirect the read, including on systems
+    without Linux procfs. The walk starts at the root, not at ``/``: an
+    ``O_RDONLY`` directory open needs read permission, which ancestors above a
+    watched root often lack (search-only ``--x``), and whoever controls those
+    ancestors controls the root anyway. Platforms without
+    ``O_NOFOLLOW``/``dir_fd`` (Windows) get the name check only.
     """
     resolved = path.parent.resolve() / path.name
     if not any(resolved.is_relative_to(root) for root in allowed_roots):
@@ -39,20 +42,29 @@ def _read_within_roots(path: Path, allowed_roots: Sequence[Path]) -> tuple[bytes
         with open(full, "rb") as f:
             return f.read(), os.fstat(f.fileno()).st_mtime
 
-    parent_fd = os.open(resolved.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    root = max((r for r in allowed_roots if resolved.is_relative_to(r)), key=lambda r: len(r.parts))
+    rel = resolved.relative_to(root).parts
+    parent_fd: int | None = None
     try:
-        for part in resolved.parts[1:-1]:
-            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-            os.close(parent_fd)
-            parent_fd = next_fd
-        fd = os.open(resolved.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        if not rel:
+            # The root is the file itself (a single watched file).
+            fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW)
+        else:
+            parent_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            for part in rel[:-1]:
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                next_fd = os.open(part, flags, dir_fd=parent_fd)
+                os.close(parent_fd)
+                parent_fd = next_fd
+            fd = os.open(rel[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
     except OSError as e:
         # A no-follow directory open can report ENOTDIR; BSD uses EMLINK.
         if e.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
             raise PathEscapedRootsError(e.errno, "path became a symlink", str(path)) from e
         raise
     finally:
-        os.close(parent_fd)
+        if parent_fd is not None:
+            os.close(parent_fd)
     with os.fdopen(fd, "rb") as f:
         mtime = os.fstat(f.fileno()).st_mtime
         return f.read(), mtime

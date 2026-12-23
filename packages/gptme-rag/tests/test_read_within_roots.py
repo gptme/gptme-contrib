@@ -124,3 +124,32 @@ def test_fallback_without_descriptor_walk_still_refuses_an_escaping_link(tmp_pat
     inside = root / "ok.txt"
     inside.write_text("fine")
     assert document._read_within_roots(inside, [root])[0] == b"fine"
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs POSIX non-root")
+def test_search_only_ancestor_above_the_root_still_reads(tmp_path):
+    """Ancestors above a root may grant search (x) but not read (r)."""
+    locked = tmp_path / "locked"
+    root = locked / "root"
+    (root / "sub").mkdir(parents=True)
+    note = root / "sub" / "note.txt"
+    note.write_text("hello")
+    root = root.resolve()
+    locked.chmod(0o111)
+    try:
+        docs = list(Document.from_file(root / "sub" / "note.txt", allowed_roots=[root]))
+    finally:
+        locked.chmod(0o755)
+
+    assert docs[0].content == "hello"
+
+
+def test_index_directory_skips_a_file_swapped_after_the_scan(tmp_path, indexer):
+    """The initial scan binds reads to the scanned root, like ``index_file``."""
+    root, outside = _tree(tmp_path)
+    note = root / "note.txt"
+    note.symlink_to(outside / "secret.txt")
+    # Simulate the swap landing between _get_valid_files and the open.
+    indexer._get_valid_files = lambda *args, **kwargs: {note}  # type: ignore[method-assign]
+
+    assert indexer.index_directory(root) == 0

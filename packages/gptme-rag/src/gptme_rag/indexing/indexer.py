@@ -1388,8 +1388,10 @@ class Indexer:
     def _index_directory_locked(self, directory: Path, glob_pattern: str) -> int:
         directory = directory.resolve()  # Convert to absolute path
 
-        # Collect documents using the new method
-        documents = self.collect_documents(directory, glob_pattern)
+        # Bind each read to the scanned root: an entry can be swapped for an
+        # escaping link (or a parent for a link) after _get_valid_files checks
+        # its resolved name, the same check-then-use race as index_file (#3480).
+        documents = self.collect_documents(directory, glob_pattern, allowed_roots=[directory])
 
         if not documents:
             return 0
