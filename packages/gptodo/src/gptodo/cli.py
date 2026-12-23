@@ -7562,8 +7562,14 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
         if explicit_paths:
             holder = path.absolute().parent
             for candidate in (holder, *holder.parents):
-                if candidate.name == "tasks":
-                    t_dir, r_root = candidate, candidate.parent
+                if candidate.name != "tasks":
+                    continue
+                # Only trust a "tasks" ancestor whose parent looks like a repo
+                # root: a checkout that is itself named "tasks" would otherwise
+                # rebind to the directory above it and lose its pyproject.
+                root = candidate.parent
+                if (root / ".git").exists() or (root / "pyproject.toml").is_file():
+                    t_dir, r_root = candidate, root
                     break
         key = (t_dir, r_root)
         if key not in contexts:
@@ -7644,7 +7650,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
 
     console.print(
         f"\n[bold]Frontmatter lint — {len(all_findings)} finding(s) across "
-        f"{len({f['task'] for f in all_findings})} task(s):[/]"
+        f"{len({f['path'] for f in all_findings})} task(s):[/]"
     )
     if error_count:
         console.print(f"  [bold red]{error_count}[/] schema error(s)")
@@ -7657,14 +7663,15 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     if waiting_count:
         console.print(f"  [yellow]{waiting_count}[/] waiting-stock warning(s) (gate sweep)")
 
-    # Group findings by task for readable output
-    by_task: Dict[str, list] = {}
+    # Group by path, not stem: one run may cover two repos holding same-named
+    # files, and grouping by stem would merge their findings under one heading.
+    by_path: Dict[str, list] = {}
     for f in all_findings:
-        by_task.setdefault(f["task"], []).append(f)
+        by_path.setdefault(f["path"], []).append(f)
 
-    for task_name in sorted(by_task.keys()):
-        console.print(f"\n[bold]{task_name}[/] ({by_task[task_name][0]['path']}):")
-        for f in by_task[task_name]:
+    for finding_path in sorted(by_path.keys()):
+        console.print(f"\n[bold]{by_path[finding_path][0]['task']}[/] ({finding_path}):")
+        for f in by_path[finding_path]:
             if f["severity"] == "error":
                 console.print(f"  [bold red]ERROR[/] {f['message']}")
             elif f["severity"] == "warning":

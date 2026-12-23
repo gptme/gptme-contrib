@@ -698,3 +698,27 @@ def test_lint_mixed_repos_report_distinct_paths(tmp_path: Path, monkeypatch) -> 
     assert len(paths) == 2, paths
     assert "tasks/x.md" in paths
     assert any(p.endswith("here/tasks/x.md") for p in paths), paths
+
+    # Human output must keep the two files under separate headings too.
+    result = CliRunner().invoke(cli, ["lint", "tasks/x.md", "x.md"])
+    assert "(tasks/x.md)" in result.output
+    assert "(../here/tasks/x.md)" in result.output
+
+
+def test_lint_repo_root_named_tasks_keeps_its_pyproject(tmp_path: Path, monkeypatch) -> None:
+    """A checkout literally named `tasks` must not rebind to its parent."""
+    for name in ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    repo = tmp_path / "tasks"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "notes").mkdir()
+    (repo / "pyproject.toml").write_text(
+        '[tool.gptodo]\nextra_frontmatter_fields = ["custom_field"]\n'
+    )
+    (repo / "notes" / "x.md").write_text(
+        "---\nstate: active\ncreated: 2026-11-13\ncustom_field: v\n---\n# T\n"
+    )
+    monkeypatch.chdir(repo)
+
+    result = CliRunner().invoke(cli, ["lint", "--strict", "notes/x.md"])
+    assert result.exit_code == 0, result.output
