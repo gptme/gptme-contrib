@@ -111,6 +111,11 @@ def test_readme_preview_skips_setext_headings(tmp_path: Path):
     (tmp_path / "README.md").write_text("Project\n---\n\nA tool that does Y.\n")
     assert scan_readme(tmp_path)["preview"] == "A tool that does Y."
     assert text_excerpt("Title\n=====\nBody.") == "Body."
+    # A multi-line heading paragraph goes whole.
+    assert (
+        text_excerpt("Fast agent toolkit\nfor your shell.\n---\n\nReal description.")
+        == "Real description."
+    )
 
 
 def test_core_file_excerpts_are_opt_in(workspace: Path, tmp_path: Path):

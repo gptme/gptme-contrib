@@ -1510,9 +1510,9 @@ _EXCERPT_DROP_RE = re.compile(
     r"<!--.*?-->|```.*?```|~~~.*?~~~",  # comments and fenced code are not prose
     re.DOTALL,
 )
-# A setext heading is a text line over a `===`/`---` underline: drop both, as for `#`.
+# A setext heading is a paragraph over a `===`/`---` underline: drop both, as for `#`.
 _SETEXT_HEADING_RE = re.compile(
-    r"^(?![ \t]*(?:[#|<>]|[-*+][ \t]|\d+\.[ \t]))[^\n]*\S[^\n]*\n {0,3}(?:=+|-+)[ \t]*$",
+    r"(?:^(?![ \t]*(?:[#|<>]|[-*+][ \t]|\d+\.[ \t]))[^\n]*\S[^\n]*\n)+ {0,3}(?:=+|-+)[ \t]*$",
     re.MULTILINE,
 )
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
