@@ -366,7 +366,7 @@ def test_json_escaped_quoted_value(text: str, expected: str, blocked: bool) -> N
         assert {f.severity for f in result.findings} == {Severity.HIGH}
 
 
-@pytest.mark.parametrize("opener", ['\\"', "'"])
+@pytest.mark.parametrize("opener", ['\\"'])
 def test_quoted_curl_user_stops_at_the_json_strings_end(opener: str) -> None:
     # A raw ``"`` ends the JSON string, so an unterminated quoted user cannot run
     # into the next field for its colon (gptme/gptme-contrib#3710 review).
@@ -379,6 +379,18 @@ def test_quoted_curl_user_stops_at_the_json_strings_end(opener: str) -> None:
     real = redact('{"cmd": "curl -u ' + opener + "admin:" + V + closer + ' url"}')
     assert V not in real.redacted
     assert real.blocked
+
+
+def test_single_quoted_curl_user_may_contain_a_double_quote() -> None:
+    # ``'..'`` is a shell quote, so ``"`` is a legal user character; the password
+    # must still be masked (review finding on gptme/gptme-contrib#3731).
+    for text in (
+        "curl -u 'a\"b:" + V + "' https://x",
+        '{"cmd": "curl -u \'a\\"b:' + V + "' https://x\"}",
+    ):
+        result = redact(text)
+        assert V not in result.redacted, text
+        assert result.blocked, text
 
 
 def test_json_escaped_quote_unterminated_masks_to_end_of_line() -> None:
