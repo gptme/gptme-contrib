@@ -101,9 +101,15 @@ def _same_command(name: str, *, escapes: bool = False) -> str:
     word pattern needs this: it fails on a long escaped run, and retrying it
     from every ``\\ -p`` was quadratic (gptme/gptme-contrib#3713). The
     single-fragment pattern always matches at the first stop, so it keeps the
-    looser gap and still masks a ``-p`` after an escaped space.
+    looser gap and still masks a ``-p`` after an escaped space. The escaped
+    byte is not a ``name`` start (``\\mysql``), or the gap would step over
+    every later command name.
+
+    The escape-aware gap cannot end at an escaped space, so ``mysql foo\\
+    -pAb'Cd'`` (one shell word, not a ``-p`` flag) masks only ``Ab``; the
+    quoted tail needs the multi-fragment pattern.
     """
-    escape = r"|\\[^\r\n]" if escapes else ""
+    escape = rf"|\\(?!{name})[^\r\n]" if escapes else ""
     plain = r"[^\r\n|;&'\"`\\]" if escapes else r"[^\r\n|;&'\"`]"
     return (
         rf"(?:(?!{name})(?:'(?:(?!{name})[^'\r\n])*'"

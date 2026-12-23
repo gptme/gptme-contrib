@@ -312,6 +312,10 @@ def test_high_cli_flag_preview_is_fully_masked() -> None:
         ("mysql" + " -p'\\" * 30000, None),
         ("mysql" + ' -p"\\' * 30000, None),
         ("mysql" + " -p${{\\" * 30000, None),
+        # A backslash before a command name must not hide the name from the
+        # gap: each ``\\mysql`` is its own attempt (review of gptme-contrib#3715).
+        ("mysql" + " \\mysql" * 30000, None),
+        ("mysqldump" + " \\mariadb" * 30000, None),
     ],
 )
 def test_many_command_names_stay_linear(text: str, secret: str | None) -> None:
