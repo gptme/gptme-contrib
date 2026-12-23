@@ -99,7 +99,7 @@ def read_manifest(manifest: Path) -> list[Member]:
         if data.get("version") != MANIFEST_VERSION:
             raise ArchiveError(f"{manifest}: unsupported manifest version {data.get('version')!r}")
         return [Member(**m) for m in data["members"]]
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ArchiveError(f"{manifest}: unreadable manifest: {exc}") from exc
 
 

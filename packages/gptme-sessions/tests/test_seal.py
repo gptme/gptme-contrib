@@ -352,3 +352,11 @@ def test_seal_temp_files_are_owner_only_in_a_permissive_existing_out_dir(
 
     assert seen, "no temp file was fsynced"
     assert all(mode & 0o077 == 0 for mode in seen), [oct(m) for m in seen]
+
+
+@pytest.mark.parametrize("text", ["[]", "null", '"x"', "42"])
+def test_read_manifest_wraps_valid_json_that_is_not_an_object(tmp_path: Path, text: str) -> None:
+    manifest = tmp_path / f"x{archive.MANIFEST_SUFFIX}"
+    manifest.write_text(text)
+    with pytest.raises(archive.ArchiveError, match="unreadable manifest"):
+        archive.read_manifest(manifest)
