@@ -17,6 +17,7 @@ import logging
 import os
 import sqlite3
 import stat
+import time
 from collections.abc import Callable, Collection, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -214,9 +215,17 @@ def read_receipt(receipt: Path) -> dict[str, tuple[int, str]]:
 
 
 def _receipt_units(
-    known: Known, receipt: dict[str, tuple[int, str]], result: PruneResult
+    known: Known,
+    receipt: dict[str, tuple[int, str]],
+    result: PruneResult,
+    cutoff_ns: int,
 ) -> list[_Unit]:
-    """Listed transcripts the index is up to date with, and listed bundles."""
+    """Listed transcripts the index is up to date with, and listed bundles.
+
+    A transcript written after *cutoff_ns* stays: the receipt may come from a
+    backup that copies sessions still running, and a harness that appends after
+    its file is unlinked loses those turns. Bundles are never appended to.
+    """
     units: list[_Unit] = []
     companions: set[str] = set()
     for path in receipt:
@@ -237,7 +246,12 @@ def _receipt_units(
             result.kept[path] = "its full-log companion is not in the receipt"
         else:
             files = {p: st for p in parts if (st := _matches(p, *receipt[p])) is not None}
-            if len(files) == len(parts):
+            if (
+                len(files) == len(parts)
+                and max(st.st_mtime_ns for st in files.values()) > cutoff_ns
+            ):
+                result.kept[path] = "written recently, so the session may still be running"
+            elif len(files) == len(parts):
                 units.append(_Unit(path, files))
             else:
                 result.kept[path] = "size or sha256 differs from the receipt"
@@ -374,20 +388,32 @@ def prune_by_receipt(
     index: Path | None = None,
     link_dirs: Sequence[Path] = (),
     apply: bool = False,
+    older_than_days: float = 7.0,
+    now: float | None = None,
 ) -> PruneResult:
     """Remove transcripts and bundles listed in *receipt*; without *apply*, only count.
 
-    An entry counts only if its size and sha256 match the file now. A pruned
+    An entry counts only if its size and sha256 match the file now, and a
+    transcript only if it has had no write for *older_than_days* (as in ``seal``).
+    A pruned
     session keeps its rows in the index. With no bundle left they can no longer
     be re-read, so an index version change carries them across as they are. A
     removed bundle's manifest is renamed to ``*.manifest.json.removed``: the
     record of what it held, no longer read as a seal.
     """
+    if older_than_days < 0:
+        raise ValueError("older_than_days must be >= 0")
     index = _index_file(index)
     listed = read_receipt(receipt)
     result = PruneResult(applied=apply)
+    cutoff_ns = int(((time.time() if now is None else now) - older_than_days * 86400) * 1e9)
     return _prune(
-        index, result, listed, lambda known: _receipt_units(known, listed, result), link_dirs, apply
+        index,
+        result,
+        listed,
+        lambda known: _receipt_units(known, listed, result, cutoff_ns),
+        link_dirs,
+        apply,
     )
 
 

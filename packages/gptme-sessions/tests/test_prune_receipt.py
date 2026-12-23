@@ -80,6 +80,44 @@ def test_only_listed_files_go_and_rows_survive_a_rebuild(
     assert _turns(index) == before
 
 
+def test_a_transcript_written_recently_stays_and_a_quiet_one_goes(
+    tmp_path: Path, paths: list[Path], index: Path
+) -> None:
+    """A backup may list a session that is still running (seal has the same cutoff)."""
+    now = time.time()
+    os.utime(paths[0], (now - 3600, now - 3600))  # an hour old: the harness may still append
+    build_index(index, paths=paths)
+    receipt = _receipt(tmp_path, *paths)
+    env = {"GPTME_SESSIONS_INDEX": str(index)}
+
+    result = CliRunner().invoke(cli, ["prune", "--receipt", str(receipt), "--apply"], env=env)
+
+    assert result.exit_code == 0, result.output
+    assert "1 kept" in result.output and "may still be running" in result.output
+    assert [p.exists() for p in paths] == [True, False]
+    build_index(index, paths=paths[:1])
+    with closing(session_index.open_reader(index)) as conn:
+        assert conn.execute(
+            "SELECT archived_at FROM sessions WHERE path = ?", (str(paths[0]),)
+        ).fetchone() == (None,)
+
+    now_ok = CliRunner().invoke(
+        cli, ["prune", "--receipt", str(receipt), "--older-than", "0", "--apply"], env=env
+    )
+    assert now_ok.exit_code == 0, now_ok.output
+    assert not paths[0].exists()
+
+
+def test_the_age_check_covers_the_agy_companion(tmp_path: Path) -> None:
+    files, index = _agy_pair(tmp_path)
+    now = time.time()
+    os.utime(files[1], (now - 60, now - 60))  # full log written a minute ago
+    build_index(index, paths=files[:1])
+    result = prune_by_receipt(_receipt(tmp_path, *files), index=index, apply=True)
+    assert all(f.exists() for f in files)
+    assert "may still be running" in result.kept[str(files[0])]
+
+
 def test_mismatch_and_foreign_files_stay(tmp_path: Path, paths: list[Path], index: Path) -> None:
     foreign = tmp_path / "notes.txt"
     foreign.write_text("mine")
@@ -245,6 +283,7 @@ def test_agy_companion_must_be_listed_too(tmp_path: Path) -> None:
     files = [logs / "transcript.jsonl", logs / "transcript_full.jsonl"]
     for f in files:
         f.write_text(json.dumps(row) + "\n")
+        os.utime(f, (time.time() - 30 * DAY,) * 2)
     index = tmp_path / "index.db"
     build_index(index, paths=files[:1])
 
@@ -268,6 +307,7 @@ def _agy_pair(tmp_path: Path) -> tuple[list[Path], Path]:
     files = [logs / "transcript.jsonl", logs / "transcript_full.jsonl"]
     for f in files:
         f.write_text(json.dumps(row) + "\n")
+        os.utime(f, (time.time() - 30 * DAY,) * 2)
     index = tmp_path / "index.db"
     build_index(index, paths=files[:1])
     return files, index

@@ -110,12 +110,21 @@ def seal_command(
     help="Also remove hard links to the same transcripts under this directory; repeatable. "
     "A transcript with a hard link that is not found stays, since removing it frees nothing",
 )
+@click.option(
+    "--older-than",
+    "older_than_days",
+    type=click.FloatRange(min=0),
+    default=7.0,
+    show_default=True,
+    help="With --receipt, remove only transcripts with no writes for this many days",
+)
 @click.option("--apply", is_flag=True, help="Remove the files; the default only counts")
 @click.option("--json", "as_json", is_flag=True, help="Output statistics as JSON")
 def prune_command(
     bundles: tuple[Path, ...],
     receipt: Path | None,
     link_dirs: tuple[Path, ...],
+    older_than_days: float,
     apply: bool,
     as_json: bool,
 ) -> None:
@@ -130,7 +139,9 @@ def prune_command(
         raise click.UsageError("give either --local-bundle or --receipt")
     try:
         if receipt is not None:
-            result = prune.prune_by_receipt(receipt, link_dirs=link_dirs, apply=apply)
+            result = prune.prune_by_receipt(
+                receipt, link_dirs=link_dirs, apply=apply, older_than_days=older_than_days
+            )
         else:
             result = prune.prune_local_bundles(bundles, link_dirs=link_dirs, apply=apply)
     except (archive.ArchiveError, session_index.SessionIndexError, OSError) as exc:
