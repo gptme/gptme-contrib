@@ -164,7 +164,10 @@ def _short_flag(*, escapes: bool = False) -> str:
 
 _CURL_USER_FLAG = (
     r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
-    r"(?P<quote>['\"]|(?P<jq>\\\"))?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
+    r"(?P<quote>['\"]|(?P<jq>\\\"))?"
+    # A raw ``"`` ends a JSON string, so it ends a JSON-escaped user too: an
+    # unterminated user must not run into the next JSON field for its colon.
+    r"(?(quote)(?(jq)(?:(?!(?P=quote))[^:\r\n\"])*|(?:(?!(?P=quote))[^:\r\n])*)|[^\s:'\"]*):"
     # Quoted user:pass stops at the closing quote unless more fragments
     # follow (``"admin:FirstHalf9"'SecondHalf7'``); those join into value.
     r"(?P<value>(?(quote)(?(jq)" + _JQ_BODY + r"++"
