@@ -19,11 +19,13 @@ import re
 # value too: masking it whole lets the severity check look inside the body, and
 # skipping it entirely leaked a literal (``$(echo Zq8x...)``). A backslash
 # escapes the next byte, including a space (``FirstHalf9\ SecondHalf7``).
+# ``$(...)`` with one level of nested parentheses (``$(cat $(echo x))``).
+_SUBST = r"\$\((?:[^()\r\n]|\([^()\r\n]*\))*\)"
 _CLI_UNQUOTED = r"(?:\\[^\r\n]|[^\s'\"`;|&<>()\\])"
 _CLI_VALUE = (
     r"(?P<quote>['\"])?"
     r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
-    r"|(?:(?:\$\{\{[^{}\r\n]*\}\}|\$\([^()\r\n]*\)|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
+    r"|(?:(?:\$\{\{[^{}\r\n]*\}\}|" + _SUBST + r"|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
     r"|(?!\$\()(?:\\[^\r\n]|[^\s'\"`;|&<>()\\\-])" + _CLI_UNQUOTED + r"*)))"
     r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)))"
 )
@@ -36,7 +38,7 @@ _CLI_FRAGMENT = (
 # A word of two or more fragments, including a leading substitution so
 # ``$(cmd)'LiteralSuffix9'`` is masked whole instead of leaking the quoted tail.
 _CLI_PIECE = (
-    r"(?:\$\{\{[^{}\r\n]*\}\}|\$\([^()\r\n]*\)|`[^`\r\n]*`|'[^'\r\n]*+'"
+    r"(?:\$\{\{[^{}\r\n]*\}\}|" + _SUBST + r"|`[^`\r\n]*`|'[^'\r\n]*+'"
     r"|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\""
     r"|" + _CLI_UNQUOTED + r"++)"
 )
@@ -121,7 +123,9 @@ _CURL_USER_FLAG = (
     # follow (``"admin:FirstHalf9"'SecondHalf7'``); those join into value.
     r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
     r"(?:(?P=quote)" + _CLI_FRAGMENT + r"++)?"
-    r"|(?!//)(?:\$\{\{[^{}\r\n]*\}\}|\$\([^()\r\n]*\)|`[^`\r\n]*`|"
+    r"|(?!//)(?:\$\{\{[^{}\r\n]*\}\}|"
+    + _SUBST
+    + r"|`[^`\r\n]*`|"
     + _CLI_FRAGMENT
     + r")++))"
 )
@@ -136,8 +140,8 @@ _SHELL_VAR_REF_RE = re.compile(
 )
 # A GitHub Actions expression (``${{ secrets.DOCKER_PASSWORD }}``) names a
 # secret store entry the same way a shell variable does.
-_GHA_EXPR_RE = re.compile(r"\$\{\{[^{}]*\}\}")
-_COMMAND_SUBST_RE = re.compile(r"\$\((?P<a>[^()`]*)\)|`(?P<b>[^`]*)`")
+_GHA_EXPR_RE = re.compile(r"\$\{\{[^{}'\"]*\}\}")
+_COMMAND_SUBST_RE = re.compile(_SUBST + r"|`[^`]*`")
 # A substitution body holds a literal when it contains a credential-shaped
 # token: an 8+ char mixed letter+digit run (a direct value blocks at the same
 # length), or a 13+ all-letter run. The

@@ -39,6 +39,12 @@ V = "Zq8xK2mP9vLw4RtY7nBc"
             f"redis-cli -h h -a {V} ping",
             "redis-cli -h h -a [REDACTED:cli_flag_secret] ping",
         ),
+        # A literal inside a GitHub Actions expression is a credential, not a
+        # reference to the secret store.
+        (
+            "app --password ${{ 'Zq8xK2mP9vLw4RtY7nBc' }}",
+            "app --password [REDACTED:cli_flag_secret]",
+        ),
         (f"mysql -uroot -p{V} db", "mysql -uroot -p[REDACTED:cli_flag_secret] db"),
         (
             "app --db-password 'my secret pw' --verbose",
@@ -243,6 +249,9 @@ def test_non_secret_flags_are_untouched(text: str) -> None:
         "docker login -u x -p ${{ secrets.DOCKER_PASSWORD }}",
         'gh auth login --token "${{ secrets.GH_TOKEN }}"',
         "app --password ${{ secrets.DB_PASSWORD }}",
+        # One level of nested parentheses in a substitution is still one word.
+        "app --password $(cat $(echo Zq8xK2mP9vLw4RtY7nBc))",
+        'app --password "$(cat $(echo Zq8xK2mP9vLw4RtY7nBc))"',
         # curl -u: a substitution or a double-quoted variable in the password.
         "curl -u admin:$(pass show api) https://x.example.com",
         'curl -u admin:"$TOKEN" https://x.example.com',
