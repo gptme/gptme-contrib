@@ -58,6 +58,7 @@ files are skipped. Keep ShellCheck enabled alongside it.
 | [find-dupes.py](./find-dupes.py) | Find duplicate/near-duplicate files |
 | [fleet_vitals.py](./fleet_vitals.py) | Health overview across an agent fleet |
 | [gptme-heartbeat-validate.py](./gptme-heartbeat-validate.py) | Validate heartbeat protocol messages ([protocol docs](../docs/protocols/gptme-heartbeat.md)) |
+| [job-output.py](./job-output.py) | Check or save a background job file against its receipt ([example](#save-a-background-job-file)) |
 | [kuma_push.py](./kuma_push.py) | Uptime Kuma push helper: URL encoding, acknowledgement checks, ack ledger ([docs](../docs/principal-notify.md)) |
 | [perplexity.py](./perplexity.py) | Web search via the Perplexity API |
 | [print-agent-changelog.py](./print-agent-changelog.py) | Print `recommended`/`required` [`CHANGELOG.md`](../CHANGELOG.md) rows between two submodule pins |
@@ -68,6 +69,53 @@ files are skipped. Keep ShellCheck enabled alongside it.
 | [subscription-token-probe.py](./subscription-token-probe.py) | Probe subscription credential health |
 | [vent.py](./vent.py) | Register friction/blockers to the shared friction ledger |
 | [wordcount.py](./wordcount.py) | Word/token counting helper |
+
+## Save a background job file
+
+Keep large or binary results out of the conversation. A shell redirect can
+empty a good file before a retried command fails. Run
+`scripts/job-output.py RECEIPT FILE --id ID` to check an existing file.
+Add `--save` to receive stdin in a private temporary file. The script only
+publishes matching bytes and never replaces an existing file.
+
+Use a trusted JSON receipt up to 64 KiB with `id` (string), `status`
+(`succeeded`), `bytes` (integer) and `sha256` (hex). Supply the expected
+job ID and output path independently. The script uses Python 3.10+ and the
+standard library. Saving requires a local filesystem with hard links.
+
+For a local example with synthetic data, set `work` to an empty private
+directory outside npm workspaces. With permission to download and run the
+pinned example, start in this checkout using Bash, uv, Node 24.20+ on
+24.x and npm 11.
+
+```bash
+(
+  set -euo pipefail
+  set -C
+  umask 077
+  tool="$PWD/scripts/job-output.py"
+  cd "$work"
+  npx --workspaces=false --ignore-scripts @primitivesystemsdev/first-worker@0.1.1 --init
+  cd first-export
+  node worker.mjs request november 2026-11
+  node worker.mjs work-next
+  node worker.mjs status november > november.json
+  node worker.mjs csv november | "$tool" november.json report.csv --id november --save
+)
+```
+
+Expect `saved` and 2,377,880 bytes. To check the file in another session,
+start in this checkout with the same absolute `work` path.
+
+```bash
+dir="$work/first-export"
+scripts/job-output.py "$dir/november.json" "$dir/report.csv" --id november
+```
+
+Expect `verified`. If the file is missing, retrieve it from the same job
+with the last pipeline and `pipefail` enabled. Keep a conflicting file and
+investigate. A match proves byte equality with the receipt. The producer
+still needs to check that it used the right source data.
 
 ## agent-write-loss-scan
 
