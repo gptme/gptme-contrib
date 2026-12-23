@@ -580,21 +580,23 @@ def _finish_post(state: dict, record: dict, step: str, tweet_id: str | None) -> 
     save_state(state)
 
 
-def _load_copy(args: argparse.Namespace, tag: str) -> tuple[ReleaseCopy | None, bool]:
-    """The editor's copy and whether it could be read; unusable copy is reported."""
+def _load_copy(
+    args: argparse.Namespace, tag: str
+) -> tuple[ReleaseCopy | None, list[str]]:
+    """The editor's copy, and what is wrong with it, if anything."""
     try:
         copy = fetch_copy(args.copy_from, args.repo, tag)
     except CopyUnavailable as exc:
         print(f"{args.repo}#{tag}: editor's copy unusable: {exc}", file=sys.stderr)
-        return None, False
+        return None, ["unusable"]
     if copy and copy.post and weighted_length(copy.post) > MAX_TWEET:
         print(
             f"{args.repo}#{tag}: editor's post is too long "
             f"({weighted_length(copy.post)} of {MAX_TWEET})",
             file=sys.stderr,
         )
-        return ReleaseCopy(summary=copy.summary), False
-    return copy, True
+        return ReleaseCopy(summary=copy.summary), ["too long"]
+    return copy, []
 
 
 def _copy_deadline(args: argparse.Namespace, rel: dict) -> datetime | None:
@@ -610,25 +612,55 @@ def _copy_deadline(args: argparse.Namespace, rel: dict) -> datetime | None:
     return published + timedelta(hours=args.copy_wait_hours)
 
 
-def _announce_with_editor(args: argparse.Namespace, rel: dict) -> int:
-    """Take the editor's copy if it is there, wait for it if it is early, else go on."""
-    tag = rel["tagName"]
-    key = f"{args.repo}#{tag}"
-    copy, readable = _load_copy(args, tag)
-    ok = readable
-    body = rel.get("body") or ""
-    if copy and copy.summary and has_summary(body):
+def _add_summary(args: argparse.Namespace, rel: dict, copy: ReleaseCopy) -> bool:
+    """Put the editor's summary on the release page, unless there is one already."""
+    key, body = f"{args.repo}#{rel['tagName']}", rel.get("body") or ""
+    if not copy.summary:
+        return True
+    if has_summary(body):
         if copy.summary not in body.replace("\r\n", "\n"):
             print(f"{key}: the page has a summary already, the editor's was not added")
-    elif copy and copy.summary:
-        if args.dry_run:
-            print(f"--- summary for the release page ---\n{copy.summary}\n")
-        else:
-            added, message = publish_summary(args.repo, tag, copy.summary)
-            print(f"{key}: summary {'added to' if added else 'NOT added to'} the page")
-            if not added:
-                print(message, file=sys.stderr)
-                ok = False
+        return True
+    if args.dry_run:
+        print(f"--- summary for the release page ---\n{copy.summary}\n")
+        return True
+    added, message = publish_summary(args.repo, rel["tagName"], copy.summary)
+    if added:
+        print(f"{key}: summary added to the page")
+        return True
+    print(f"{key}: summary NOT added to the page: {message}", file=sys.stderr)
+    return False
+
+
+def _is_news(args: argparse.Namespace, key: str, trouble: list[str]) -> bool:
+    """Whether trouble with the copy should fail this run.
+
+    Until the release is announced, always. After that only a late summary is left to
+    do, so trouble fails the first run that has it: the same alarm every half hour for
+    two weeks would hide the next real failure.
+    """
+    state = load_state()
+    record = state.get(key, {})
+    if args.dry_run or not record.get("announced_at"):
+        return bool(trouble)
+    known = record.get("copy_trouble", [])
+    if trouble != known:
+        record["copy_trouble"] = trouble
+        save_state(state)
+    return bool(set(trouble) - set(known))
+
+
+def _announce_with_editor(args: argparse.Namespace, rel: dict) -> int:
+    """Take the editor's copy if it is there, wait for it if it is early, else go on."""
+    copy, trouble = _load_copy(args, rel["tagName"])
+    if copy and not _add_summary(args, rel, copy):
+        trouble.append("summary")
+    result = _post_or_wait(args, rel, copy)
+    return 1 if _is_news(args, f"{args.repo}#{rel['tagName']}", trouble) else result
+
+
+def _post_or_wait(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None) -> int:
+    key = f"{args.repo}#{rel['tagName']}"
     state = load_state()
     record = state.get(key, {})
     started = any(k in record for k in ("announced_at", "org_tweet_id")) or any(
@@ -642,19 +674,15 @@ def _announce_with_editor(args: argparse.Namespace, rel: dict) -> int:
             record["announced_at"] = datetime.now(timezone.utc).isoformat()
             state[key] = record
             save_state(state)
-        return 0 if ok else 1
+        return 0
     decided = bool(copy and copy.decided)
     # A tag given by hand, or --force, is somebody announcing now: don't make them wait.
     if not decided and not started and not args.tag and not args.force:
         deadline = _copy_deadline(args, rel)
         if deadline and datetime.now(timezone.utc) < deadline:
             print(f"{key}: waiting for the editor until {deadline:%Y-%m-%d %H:%M} UTC")
-            return 0 if ok else 1
-    # A trouble with the copy fails the run that announces, once. After that the job is
-    # done, and an alarm on every timer run would only hide the next real failure.
-    ok = ok or bool(record.get("announced_at"))
-    result = _main(args, rel, copy)
-    return result if ok else 1
+            return 0
+    return _main(args, rel, copy)
 
 
 def _main(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None = None) -> int:

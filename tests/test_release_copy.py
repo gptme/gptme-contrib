@@ -311,12 +311,42 @@ def test_unreadable_folder_is_reported_and_never_blocks_for_good(run, capsys):
     assert "editor's copy unusable" in capsys.readouterr().err
 
 
-def test_trouble_with_the_copy_alarms_once_not_for_two_weeks(run, monkeypatch):
+def test_trouble_with_the_copy_alarms_once_not_for_two_weeks(run):
     broken = rc.CopyUnavailable("gh api x: HTTP 404")
     assert run(broken, 7)[0] == 1  # the run that announces
-    assert run(broken, 8)[0] == 0  # announced, nothing left to do
+    assert run(broken, 8)[0] == 0  # announced, and the trouble is known
+
+
+def test_a_late_summary_that_fails_alarms_once_each_time_it_starts(run, monkeypatch):
+    late = rc.ReleaseCopy(summary=" - a")
+    assert run(None, 7)[0] == 0
+    works = ra.publish_summary
     monkeypatch.setattr(ra, "publish_summary", lambda *a: (False, "HTTP 403"))
-    assert run(rc.ReleaseCopy(summary=" - a"), 9)[0] == 0
+    assert [run(late, hours)[0] for hours in (9, 10, 11)] == [1, 0, 0]
+    monkeypatch.setattr(ra, "publish_summary", works)
+    assert run(late, 12)[0] == 0
+    assert _record()["copy_trouble"] == []
+    monkeypatch.setattr(ra, "publish_summary", lambda *a: (False, "HTTP 403"))
+    assert run(late, 13)[0] == 1
+
+
+def test_a_second_kind_of_trouble_alarms_too(run, monkeypatch):
+    long = rc.ReleaseCopy(post="x" * 271, summary=" - a")
+    assert run(long, 7)[0] == 1
+    assert run(long, 8)[0] == 0
+    monkeypatch.setattr(ra, "publish_summary", lambda *a: (False, "HTTP 403"))
+    assert [run(long, hours)[0] for hours in (9, 10)] == [1, 0]
+
+
+def test_until_the_release_is_announced_trouble_fails_every_run(run):
+    ra.save_state({"a/b#v1.2.3": {"discord_1_id": "5"}})
+    broken = rc.CopyUnavailable("gh api x: HTTP 404")
+    assert [run(broken, 1, "", "--skip-x")[0] for _ in range(2)] == [1, 1]
+
+
+def test_a_failed_post_fails_the_run(run, monkeypatch):
+    monkeypatch.setattr(ra, "_post", lambda args, account=None: (False, None, "down"))
+    assert run(rc.parse_copy(COPY))[0] == 1
 
 
 def test_too_long_post_is_not_cut_or_sent(run, capsys):
