@@ -36,6 +36,7 @@ from enum import IntEnum
 from pathlib import Path
 
 from redact.ansi import strip_ansi
+from redact.cli_flags import CLI_FLAG_REGEXES, caps_at_high
 
 
 class Severity(IntEnum):
@@ -341,6 +342,12 @@ def _escaped_json_assignment(level: int) -> Pattern:
 # transcript quoted again in another JSON document.
 _ESCAPED_JSON_ASSIGNMENT_PATTERNS = [
     make(n) for make in (_escaped_json_assignment, _escaped_json_list) for n in (1, 2)
+]
+
+# Space-separated CLI flag secrets live in ``redact.cli_flags``.
+_CLI_FLAG_PATTERNS = [
+    Pattern(regex, Severity.CRITICAL, "cli_flag_secret", value_only=True)
+    for regex in CLI_FLAG_REGEXES
 ]
 
 # --- Layer 2 deny-list -------------------------------------------------------
@@ -829,6 +836,7 @@ _PATTERNS: list[Pattern] = [
         Severity.MEDIUM,
         "ethereum_address",
     ),
+    *_CLI_FLAG_PATTERNS,
     # Shell NAME=VALUE words can concatenate quoted and unquoted fragments.
     # Discover the entire word, including quote bytes, when multiple fragments
     # occur. The ordinary fallback below preserves quotes for a single quoted
@@ -1185,6 +1193,17 @@ _CODE_EXPRESSION_VALUE_RE = _code_expression_re(bare_call=True)
 _TIGHT_CODE_EXPRESSION_VALUE_RE = _code_expression_re(bare_call=False)
 
 
+def _cli_flag_severity(match: re.Match[str], severity: Severity) -> Severity:
+    """Cap a cli_flag_secret hit at HIGH unless it is a direct literal.
+
+    See ``redact.cli_flags.caps_at_high``; a literal gets the same prose-shape
+    check as ``key: value``.
+    """
+    if caps_at_high(match):
+        return min(severity, Severity.HIGH)
+    return _assignment_severity(match, severity)
+
+
 def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
     """Downgrade an unquoted, prose-shaped secret_assignment hit to HIGH.
 
@@ -1337,7 +1356,7 @@ def _mask_preview(
     """
     if severity >= Severity.CRITICAL:
         return "****"
-    if category in ("private_key", "secret_assignment"):
+    if category in ("private_key", "secret_assignment", "cli_flag_secret"):
         return "****"
     if category.startswith("trufflehog:"):
         return "****"
@@ -1450,6 +1469,8 @@ def _discover_spans(
                 severity = _p.severity
                 if _p.category == "secret_assignment":
                     severity = _assignment_severity(m, severity)
+                elif _p.category == "cli_flag_secret":
+                    severity = _cli_flag_severity(m, severity)
                 spans.append((*m.span("value"), priority, _p.category, severity))
                 return True
             matched = m.group(0)
