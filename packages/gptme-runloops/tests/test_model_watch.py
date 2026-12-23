@@ -120,6 +120,14 @@ def test_widening_the_pattern_does_not_replay_the_existing_catalog(
     assert result.listed == 1 and calls == []
 
 
+def test_widening_does_not_replay_models_listed_since_the_seed(tmp_path: Path) -> None:
+    state = tmp_path / "seen.json"
+    do_poll(state, OLD)
+    do_poll(state, NEW)  # openai/gpt-7 appears; the default pattern ignores it
+    result, calls = do_poll(state, NEW, patterns=[r"openai/gpt-\d+(?:\.\d+)?"])
+    assert result.listed == 2 and calls == []
+
+
 def test_a_third_party_vendor_does_not_match_the_default(tmp_path: Path) -> None:
     state = tmp_path / "seen.json"
     do_poll(state, OLD)

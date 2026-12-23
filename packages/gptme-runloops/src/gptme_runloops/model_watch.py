@@ -147,6 +147,12 @@ def poll(
         return PollResult(listed=len(listed), seeded=True)
 
     result = PollResult(listed=len(listed))
+    # Ids that do not match now are recorded too, so a pattern widened later does
+    # not replay models listed since the seed.
+    ignored = set(catalog) - set(listed) - seen
+    if ignored and not dry_run:
+        seen |= ignored
+        _save_seen(state, seen)
     for model in sorted(set(listed) - seen):
         if dry_run:
             result.pending.append(model)
