@@ -107,6 +107,7 @@ from gptodo.browse import (
 )
 from gptodo.gate import parse_gate
 from gptodo.gate_sweep import MAX_INTERVAL
+from gptodo.lint_paths import LintPathResolver
 from gptodo.probe_receipts import last_probe_check
 
 # Import utilities directly from utils
@@ -7522,18 +7523,8 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
 
     # Validate paths directly: load_tasks drops unparseable files, which would
     # silently turn a malformed staged task into a successful pre-commit check.
-    paths: list[Path] = []
-    if task_files:
-        for file in task_files:
-            path = Path(file)
-            if not path.is_absolute():
-                if str(path).startswith("tasks/"):
-                    path = repo_root / path
-                else:
-                    path = tasks_dir / path
-            paths.append(path)
-    else:
-        paths = sorted(tasks_dir.glob("*.md"))
+    resolver = LintPathResolver(repo_root, tasks_dir, explicit=bool(task_files))
+    paths = resolver.resolve_all(task_files) if task_files else sorted(tasks_dir.glob("*.md"))
 
     if not paths:
         if output_json:
@@ -7542,26 +7533,22 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             console.print("[yellow]No tasks found[/]")
         return
 
-    # Resolved once, not per task: the workspace pyproject is read from disk on
-    # every call, and this loop runs over every task in the repo.
-    known_fields = resolve_known_frontmatter_fields(repo_root)
-
-    from gptodo.gate_watch import task_exists_lookup
-
-    # The same lookup ``gate sweep`` uses for a bare ``waiting_for`` id, with
-    # the tree scanned once for the whole run instead of once per waiting task.
-    task_exists = task_exists_lookup(tasks_dir)
+    # Explicit paths are reported the way the user named them (relative to
+    # cwd), which also keeps same-stem files from two repos distinguishable.
+    # A no-argument sweep still reports paths relative to the workspace root.
+    display_base = resolver.display_base
 
     # Collect findings across all tasks
     all_findings: list[dict] = []
     for path in paths:
+        known_fields, task_exists = resolver.repo_context(path)
         # Schema errors — always fatal.
         schema_warnings: list[str] = []
         for error_msg in validate_schema(path, collect_warnings=schema_warnings):
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, display_base),
                     "severity": "error",
                     "field": "-",
                     "message": error_msg,
@@ -7572,7 +7559,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, display_base),
                     "severity": "warning",
                     "field": "-",
                     "message": warning_msg,
@@ -7590,7 +7577,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, display_base),
                     "severity": severity,
                     "field": field,
                     "message": message,
@@ -7619,7 +7606,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
 
     console.print(
         f"\n[bold]Frontmatter lint — {len(all_findings)} finding(s) across "
-        f"{len({f['task'] for f in all_findings})} task(s):[/]"
+        f"{len({f['path'] for f in all_findings})} task(s):[/]"
     )
     if error_count:
         console.print(f"  [bold red]{error_count}[/] schema error(s)")
@@ -7632,14 +7619,15 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     if waiting_count:
         console.print(f"  [yellow]{waiting_count}[/] waiting-stock warning(s) (gate sweep)")
 
-    # Group findings by task for readable output
-    by_task: Dict[str, list] = {}
+    # Group by path, not stem: one run may cover two repos holding same-named
+    # files, and grouping by stem would merge their findings under one heading.
+    by_path: Dict[str, list] = {}
     for f in all_findings:
-        by_task.setdefault(f["task"], []).append(f)
+        by_path.setdefault(f["path"], []).append(f)
 
-    for task_name in sorted(by_task.keys()):
-        console.print(f"\n[bold]{task_name}[/] ({by_task[task_name][0]['path']}):")
-        for f in by_task[task_name]:
+    for finding_path in sorted(by_path.keys()):
+        console.print(f"\n[bold]{by_path[finding_path][0]['task']}[/] ({finding_path}):")
+        for f in by_path[finding_path]:
             if f["severity"] == "error":
                 console.print(f"  [bold red]ERROR[/] {f['message']}")
             elif f["severity"] == "warning":
