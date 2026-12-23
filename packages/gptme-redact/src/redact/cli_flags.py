@@ -47,8 +47,10 @@ _CLI_WORD = (
 
 # Unquoted words that start another command in prose or a shell line, so a
 # mention of ``curl`` or ``docker login`` does not anchor to a later
-# ``docker run -u 1000:1000``. A comma or backtick ends the gap as well. The
-# lookbehind keeps a URL path (``https://x/run``) from counting.
+# ``docker run -u 1000:1000``. A backtick or a comma that ends a word (prose:
+# ``Install curl, then``) ends the gap as well; a comma inside a word
+# (``?ids=1,2``, ``Accept: a/b,c/d``) is an ordinary byte. The lookbehind
+# keeps a URL path (``https://x/run``) from counting.
 _GAP_STOP = (
     r"(?<![\w/.:=-])(?:docker|podman|nerdctl|run|exec|then|and|start)(?![\w/.:=-])"
 )
@@ -68,7 +70,7 @@ def _same_command(name: str) -> str:
         rf"(?:(?!{name})(?:'(?:(?!{name})[^'\r\n])*'"
         rf"|\"(?:(?!{name})(?:\\[^\r\n]|[^\"\\\r\n]))*\""
         r"|['\"](?![^'\"\r\n]*['\"])"
-        rf"|(?!{_GAP_STOP})[^\r\n|;&'\"`,]))*?[ \t]"
+        rf"|(?!{_GAP_STOP})(?!,(?:[ \t]|$))[^\r\n|;&'\"`]))*?[ \t]"
     )
 
 
@@ -87,13 +89,15 @@ _MYSQL = r"(?<![\w-])(?:mysql|mysqldump|mysqladmin|mariadb)(?![\w-])"
 # are downgraded to HIGH as for ``key: value``.
 # ``token`` is also a tokenizer knob (``--pad-token``, ``--eos_token``,
 # ``--bos-token``, ``--unk-token``, ``--sep-token``, ``--cls-token``,
-# ``--mask-token``), so those segments are not a secret prefix.
+# ``--mask-token``) and a pagination or idempotency cursor (``--next-token``,
+# ``--starting-token``, ``--page-token``, ``--client-token``), so those
+# segments are not a secret prefix.
 _LONG_FLAG = (
     r"(?<![\w-])--(?!no[-_])"
     r"(?:(?:[a-z0-9]+[-_])*(?:password|passwd|api[-_]?key|secret[-_]key"
     r"|secret[-_]access[-_]key)"
     r"|(?:[a-z0-9]+[-_])+secret"
-    r"|(?:(?!(?:pad|eos|bos|unk|sep|cls|mask)[-_])[a-z0-9]+[-_])*token)"
+    r"|(?:(?!(?:pad|eos|bos|unk|sep|cls|mask|next|starting|page|client|continuation)[-_])[a-z0-9]+[-_])*token)"
     r"(?![\w-])(?P<sep>[ \t]+)"
 )
 # Short flags are ambiguous (``-p 8080``), so only for commands where they

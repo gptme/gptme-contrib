@@ -79,6 +79,18 @@ V = "Zq8xK2mP9vLw4RtY7nBc"
         ('app --password Zq8x"K2mP9vLw4"', "app --password [REDACTED:cli_flag_secret]"),
         ('curl -u admin:pa"ss"word1 x', "curl -u admin:[REDACTED:cli_flag_secret] x"),
         (
+            "curl https://api.example.com/x?ids=1,2 -u admin:SuperSecretPw1",
+            "curl https://api.example.com/x?ids=1,2 -u admin:[REDACTED:cli_flag_secret]",
+        ),
+        (
+            "curl -H Accept:application/json,text/plain -u admin:SuperSecretPw1 x",
+            "curl -H Accept:application/json,text/plain -u admin:[REDACTED:cli_flag_secret] x",
+        ),
+        (
+            "docker login --foo a,b -p SuperSecretPw1 ghcr.io",
+            "docker login --foo a,b -p [REDACTED:cli_flag_secret] ghcr.io",
+        ),
+        (
             "curl -A 'curl/8' -u admin:SuperSecretPw1 x",
             "curl -A 'curl/8' -u admin:[REDACTED:cli_flag_secret] x",
         ),
@@ -173,6 +185,11 @@ def test_cli_flag_secret_is_masked_and_blocks(text: str, expected: str) -> None:
         'train.py --bos-token "<s>"',
         'train.py --unk_token "<unk>"',
         'train.py --sep-token "<sep>"',
+        # Pagination / idempotency cursors are opaque values, not credentials.
+        "aws s3api list-objects-v2 --bucket b --starting-token eyJNYXJrZXIiOiBudWxs",
+        "aws ec2 run-instances --client-token abc123def456 --image-id ami-1",
+        "aws dynamodb scan --table-name t --next-token abc123def456ghi",
+        "gcloud compute instances list --page-token abc123def456ghi",
         # A command name earlier in prose must not anchor to a later,
         # unrelated command's flag (-u is a UID, -p a port).
         "Install curl, then run `docker run -u 1000:1000 app`",
