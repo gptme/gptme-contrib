@@ -1467,8 +1467,9 @@ def scan_readme(workspace: Path) -> dict:
     if not body:
         return {}
 
-    # First prose of the README (badges, headings, comments and code skipped).
-    preview = text_excerpt(body, limit=300)
+    # First prose paragraph of the README (badges, headings, comments and code
+    # skipped before it starts).
+    preview = text_excerpt(body, limit=300, first_paragraph=True)
 
     return {"body": body, "preview": preview}
 
@@ -1527,12 +1528,15 @@ def markdown_plain(text: str) -> str:
     return _MD_UNDERSCORE_EMPH_RE.sub(r"\2", text).strip()
 
 
-def text_excerpt(text: str, limit: int = 220, markdown: bool = True) -> str:
+def text_excerpt(
+    text: str, limit: int = 220, markdown: bool = True, first_paragraph: bool = False
+) -> str:
     """First prose of a file as one plain-text line, at most *limit* characters.
 
     Markdown: frontmatter, headings, fenced code, HTML comments, images/badges and
     tables are skipped and inline markup is flattened. Other text files: comment
-    and blank lines are skipped.
+    and blank lines are skipped. With *first_paragraph*, the excerpt ends at the
+    first blank line or skipped line after prose has started.
     """
     if markdown:
         try:
@@ -1545,9 +1549,13 @@ def text_excerpt(text: str, limit: int = 220, markdown: bool = True) -> str:
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
+            if first_paragraph and words:
+                break
             continue
         if markdown:
             if line.startswith(("#", "|", "<", "---", "===")):
+                if first_paragraph and words:
+                    break
                 continue
             line = re.sub(r"^(>\s*)+", "", line)  # blockquote markers
             line = re.sub(r"^\[!\w+\]\s*", "", line)  # GitHub admonition tag
@@ -1556,6 +1564,8 @@ def text_excerpt(text: str, limit: int = 220, markdown: bool = True) -> str:
             if not line:
                 continue
         elif line.startswith(("#", ";", "//")):
+            if first_paragraph and words:
+                break
             continue
         words.append(line)
         size += len(line) + 1

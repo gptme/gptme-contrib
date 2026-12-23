@@ -94,6 +94,16 @@ def test_readme_preview_skips_badge_lines(tmp_path: Path):
     assert scan_readme(tmp_path)["preview"] == "The real description."
 
 
+def test_readme_preview_is_the_first_paragraph(tmp_path: Path):
+    """The preview stops at the first paragraph, not at 300 characters (#3721)."""
+    (tmp_path / "README.md").write_text(
+        "# Agent\n\nShort description\nwrapped.\n\n## Setup\n\n- clone the repo\n- run make\n"
+    )
+    assert scan_readme(tmp_path)["preview"] == "Short description wrapped."
+    # Other excerpts still read past the first paragraph.
+    assert text_excerpt("One.\n\nTwo.") == "One. Two."
+
+
 def test_core_file_excerpts_are_opt_in(workspace: Path, tmp_path: Path):
     """Core files can be private notes: excerpts only with [dashboard] core_file_excerpts."""
     (workspace / "ABOUT.md").write_text("# About\n\nA secret-ish description of the agent.\n")
