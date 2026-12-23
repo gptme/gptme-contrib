@@ -255,6 +255,10 @@ def _receipt_units(
                 units.append(_Unit(path, files))
             else:
                 result.kept[path] = "size or sha256 differs from the receipt"
+    in_units = {p for u in units for p in u.files}
+    for companion in sorted(companions & set(present)):
+        if companion not in in_units:
+            result.kept.setdefault(companion, "the transcript it goes with stays")
     for path in present:
         if path in known or path in companions:
             continue
@@ -335,8 +339,10 @@ def _plan(
             if len(names[inode]) != st.st_nlink
         }
         for inode, paths in names.items():
-            if any(p not in going and (p in known or p in listed) for p in paths):
+            if any(p not in going and p in known for p in paths):
                 stay.setdefault(inode, "a hard link belongs to a session that stays")
+            elif any(p not in going and p in listed for p in paths):
+                stay.setdefault(inode, "a hard link is listed in the receipt but stays")
         blocked = {
             u.path: stay[inode]
             for u in units
@@ -466,8 +472,9 @@ def _prune(
                 [(now, p) for p in sessions],
             )
             conn.commit()
+            retired = _set_aside_manifests(todo, result)
             _remove(todo, result)
-            _retire_manifests([Path(u.path) for u in todo.units if not u.is_session])
+            _restore_manifests(retired)
             conn.executemany(
                 "UPDATE sessions SET archived_at = NULL WHERE path = ?",
                 [(p,) for p in sessions if os.path.lexists(p)],
@@ -491,22 +498,46 @@ def _mark_gone(conn: sqlite3.Connection, bundles: Sequence[Path]) -> None:
         archived_rows.archive_gone(conn, gone, known, sealed)
 
 
-def _retire_manifests(bundles: Sequence[Path]) -> None:
-    """Set aside the manifest of every bundle that is gone.
+def _set_aside_manifests(plan: _Plan, result: PruneResult) -> list[tuple[Path, Path]]:
+    """Set aside the manifest of every bundle about to go, before its unlink.
 
-    Left in place it would keep vouching for members whose raw transcript still
-    exists: they would never be sealed again, and once deleted they would stay
-    unverified for good. Renamed, it is still the record of what the bundle held,
-    but no manifest scan sees it.
+    Left in place a manifest would keep vouching for members whose raw transcript
+    still exists: they would never be sealed again, and once deleted they would
+    stay unverified for good. Renamed, it is still the record of what the bundle
+    held, but no manifest scan sees it. Done first, a crash or failure leaves a
+    bundle nothing vouches for (seal packs its members again), never a manifest
+    vouching for a bundle that is gone. A bundle whose manifest cannot be set
+    aside stays.
     """
-    for bundle in bundles:
-        if os.path.lexists(bundle):
+    done: list[tuple[Path, Path]] = []
+    keep: set[str] = set()
+    for unit in plan.units:
+        if unit.is_session:
             continue
-        manifest = _bundle_of(bundle)[1]
+        manifest = _bundle_of(Path(unit.path))[1]
+        aside = manifest.with_name(manifest.name + archive.RETIRED_SUFFIX)
         try:
-            os.rename(manifest, manifest.with_name(manifest.name + archive.RETIRED_SUFFIX))
+            os.rename(manifest, aside)
         except OSError as exc:
-            logger.warning("%s: bundle removed but its manifest stays: %s", manifest, exc.strerror)
+            result.kept[unit.path] = f"cannot retire its manifest: {exc.strerror}"
+            keep.add(unit.path)
+        else:
+            done.append((manifest, aside))
+    plan.units = [u for u in plan.units if u.path not in keep]
+    return done
+
+
+def _restore_manifests(retired: Sequence[tuple[Path, Path]]) -> None:
+    """Put back the manifest of a bundle that was not removed after all."""
+    for manifest, aside in retired:
+        if not os.path.lexists(_bundle_of(manifest)[0]):
+            continue
+        try:
+            os.rename(aside, manifest)
+        except OSError as exc:
+            logger.warning(
+                "%s: bundle stays but its manifest is set aside: %s", aside, exc.strerror
+            )
 
 
 def _count(result: PruneResult, units: Sequence[_Unit]) -> None:

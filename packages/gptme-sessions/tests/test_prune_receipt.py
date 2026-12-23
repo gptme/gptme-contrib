@@ -218,6 +218,91 @@ def test_an_archive_dir_whose_bundles_were_all_removed_is_not_an_unmounted_drive
     assert stats.removed == 1
 
 
+def test_the_manifest_is_set_aside_before_the_bundle_is_unlinked(
+    tmp_path: Path, paths: list[Path], index: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crash between the two leaves a bundle nothing vouches for, not the reverse."""
+    out = tmp_path / "bundles"
+    (bundle,) = archive.seal(paths, out, older_than_days=7).bundles
+    manifest = out / (bundle.name[: -len(archive.BUNDLE_SUFFIX)] + archive.MANIFEST_SUFFIX)
+    seen: list[bool] = []
+    real = prune._remove
+
+    def check_then_remove(plan: prune._Plan, result: prune.PruneResult) -> None:
+        seen.append(manifest.exists())
+        real(plan, result)
+
+    monkeypatch.setattr(prune, "_remove", check_then_remove)
+    prune_by_receipt(_receipt(tmp_path, bundle), index=index, apply=True)
+
+    assert seen == [False] and not bundle.exists()
+
+
+def test_a_bundle_that_cannot_be_removed_gets_its_manifest_back(
+    tmp_path: Path, paths: list[Path], index: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "bundles"
+    (bundle,) = archive.seal(paths, out, older_than_days=7).bundles
+    manifest = out / (bundle.name[: -len(archive.BUNDLE_SUFFIX)] + archive.MANIFEST_SUFFIX)
+    real_unlink = os.unlink
+
+    def deny_bundle(path: str, *a: object, **kw: object) -> None:
+        if str(path) == str(bundle):
+            raise PermissionError(13, "Permission denied")
+        real_unlink(path, *a, **kw)
+
+    monkeypatch.setattr(os, "unlink", deny_bundle)
+    result = prune_by_receipt(_receipt(tmp_path, bundle), index=index, apply=True)
+
+    assert result.bundles == 0 and bundle.exists() and manifest.exists()
+    assert "cannot remove" in result.kept[str(bundle)]
+
+
+def test_a_bundle_whose_manifest_cannot_be_set_aside_stays(
+    tmp_path: Path, paths: list[Path], index: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "bundles"
+    (bundle,) = archive.seal(paths, out, older_than_days=7).bundles
+    real_rename = os.rename
+
+    def deny(src: str, dst: str, *a: object, **kw: object) -> None:
+        if str(src).endswith(archive.MANIFEST_SUFFIX):
+            raise PermissionError(13, "Permission denied")
+        real_rename(src, dst, *a, **kw)
+
+    monkeypatch.setattr(os, "rename", deny)
+    result = prune_by_receipt(_receipt(tmp_path, bundle), index=index, apply=True)
+
+    assert result.bundles == 0 and bundle.exists()
+    assert "cannot retire its manifest" in result.kept[str(bundle)]
+
+
+def test_a_kept_agy_transcript_still_reports_its_listed_companion(tmp_path: Path) -> None:
+    files, index = _agy_pair(tmp_path)
+    receipt = _receipt(tmp_path, *files)
+    with files[0].open("a") as f:  # appended since the last index run
+        f.write("{}\n")
+
+    result = prune_by_receipt(receipt, index=index, apply=True)
+
+    assert all(f.exists() for f in files)
+    assert set(result.kept) == {str(f) for f in files}
+
+
+def test_a_listed_copy_that_is_not_a_session_blocks_by_its_own_reason(
+    tmp_path: Path, paths: list[Path], index: Path
+) -> None:
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    os.link(paths[0], copies / "x")
+    receipt = _receipt(tmp_path, paths[0], copies / "x")
+
+    result = prune_by_receipt(receipt, index=index, link_dirs=[copies], apply=True)
+
+    assert "listed in the receipt" in result.kept[str(paths[0])]
+    assert paths[0].exists() and (copies / "x").exists()
+
+
 def test_a_foreign_tarball_with_a_json_sibling_is_kept_not_fatal(
     tmp_path: Path, paths: list[Path], index: Path
 ) -> None:
