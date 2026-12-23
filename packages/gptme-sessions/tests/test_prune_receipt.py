@@ -139,6 +139,44 @@ def test_removing_a_bundle_first_archives_what_only_it_vouches_for(
     assert _turns(index) == before
 
 
+def test_a_foreign_tarball_with_a_json_sibling_is_kept_not_fatal(
+    tmp_path: Path, paths: list[Path], index: Path
+) -> None:
+    """Another tool's ``foo.tar.xz`` + ``foo.manifest.json`` must not abort ``--apply``."""
+    foreign = tmp_path / "other" / "foo.tar.xz"
+    foreign.parent.mkdir()
+    foreign.write_bytes(b"not one of ours")
+    (foreign.parent / "foo.manifest.json").write_text('{"files": []}')
+    receipt = _receipt(tmp_path, foreign, paths[0])
+
+    dry = prune_by_receipt(receipt, index=index)
+    result = prune_by_receipt(receipt, index=index, apply=True)
+
+    assert (dry.bundles, dry.sessions) == (0, 1)
+    assert (result.bundles, result.sessions) == (0, 1)
+    assert (
+        "neither an indexed transcript nor a sealed bundle" in result.kept[str(foreign.resolve())]
+    )
+    assert foreign.exists() and not paths[0].exists()
+
+
+def test_a_bundle_whose_manifest_names_another_hash_is_kept(
+    tmp_path: Path, paths: list[Path], index: Path
+) -> None:
+    (bundle,) = archive.seal(paths, tmp_path / "bundles", older_than_days=7).bundles
+    manifest = bundle.with_name(
+        bundle.name[: -len(archive.BUNDLE_SUFFIX)] + archive.MANIFEST_SUFFIX
+    )
+    manifest.chmod(0o600)
+    data = json.loads(manifest.read_text())
+    data["bundle_sha256"] = "0" * 64
+    manifest.write_text(json.dumps(data))
+
+    result = prune_by_receipt(_receipt(tmp_path, bundle), index=index, apply=True)
+
+    assert result.bundles == 0 and bundle.exists()
+
+
 def test_hard_links_must_all_be_known(tmp_path: Path, paths: list[Path], index: Path) -> None:
     copies = tmp_path / "copies"
     copies.mkdir()

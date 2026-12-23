@@ -241,7 +241,7 @@ def _receipt_units(
     for path in present:
         if path in known or path in companions:
             continue
-        if not _is_bundle(path):
+        if not _is_bundle(path, receipt[path][1]):
             result.kept[path] = "neither an indexed transcript nor a sealed bundle"
         elif (st := _matches(path, *receipt[path])) is not None:
             units.append(_Unit(path, {path: st}, is_session=False))
@@ -250,11 +250,21 @@ def _receipt_units(
     return units
 
 
-def _is_bundle(path: str) -> bool:
+def _is_bundle(path: str, sha256: str) -> bool:
+    """A ``.tar.xz`` with a sibling manifest that is readable and vouches for it.
+
+    A foreign ``X.tar.xz`` next to some other ``X.manifest.json`` must not pass
+    here, or the dry run counts it and ``--apply`` aborts in ``_mark_gone``.
+    """
     if not path.endswith(archive.BUNDLE_SUFFIX):
         return False
-    bundle, manifest = _bundle_of(Path(path))
-    return manifest.is_file()
+    manifest = _bundle_of(Path(path))[1]
+    try:
+        archive.read_manifest(manifest)
+        recorded = json.loads(manifest.read_text(encoding="utf-8")).get("bundle_sha256")
+    except (ArchiveError, OSError, ValueError):
+        return False
+    return bool(recorded == sha256)
 
 
 def _index_is_current(path: str, stored: archived_rows.Fingerprint) -> bool:
