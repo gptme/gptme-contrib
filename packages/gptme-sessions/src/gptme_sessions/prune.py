@@ -482,19 +482,51 @@ def _count(result: PruneResult, units: Sequence[_Unit]) -> None:
     result.bundles += len(units) - result.sessions
 
 
+def _inode(st: os.stat_result) -> Inode:
+    return (st.st_dev, st.st_ino)
+
+
 def _remove(plan: _Plan, result: PruneResult) -> None:
-    for inode, paths in plan.names.items():
-        then = plan.stats[inode]
-        if not all(_unchanged(p, then) for p in paths):
-            result.kept.update(dict.fromkeys(paths, "changed while pruning"))
-            continue
-        removed = 0
-        for path in sorted(paths):
-            try:
-                os.unlink(path)
-                removed += 1
-            except OSError as exc:
-                result.kept[path] = f"cannot remove: {exc.strerror}"
-        result.files += removed
-        if removed == len(paths):
-            result.freed_bytes += then.st_blocks * 512
+    """Remove a unit's files primary first, or none: its companion alone is not
+    recoverable from this host once the transcript it belongs to stays behind.
+    """
+    order = {
+        u.path: [_inode(st) for _, st in sorted(u.files.items(), key=lambda f: f[0] != u.path)]
+        for u in plan.units
+    }
+    held = {
+        inode
+        for inode, paths in plan.names.items()
+        if not all(_unchanged(p, plan.stats[inode]) for p in paths)
+    }
+    changed = set(held)
+    while grown := {i for ins in order.values() if held.intersection(ins) for i in ins} - held:
+        held |= grown
+    for inode in held:
+        why = "changed while pruning" if inode in changed else "a file it goes with changed"
+        result.kept.update(dict.fromkeys(plan.names[inode], why))
+
+    done: set[Inode] = set()
+    for unit_inodes in order.values():
+        broken = False
+        for inode in unit_inodes:
+            if inode in held or inode in done:
+                continue
+            paths = plan.names[inode]
+            if broken:
+                reason = "an earlier file of its session could not be removed"
+                result.kept.update(dict.fromkeys(paths, reason))
+                continue
+            done.add(inode)
+            removed = 0
+            for path in sorted(paths):
+                try:
+                    os.unlink(path)
+                    removed += 1
+                except OSError as exc:
+                    result.kept[path] = f"cannot remove: {exc.strerror}"
+            result.files += removed
+            if removed == len(paths):
+                result.freed_bytes += plan.stats[inode].st_blocks * 512
+            else:
+                broken = True

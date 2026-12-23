@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from gptme_sessions import archive, session_index
+from gptme_sessions import archive, prune, session_index
 from gptme_sessions.cli import cli
 from gptme_sessions.prune import prune_by_receipt, read_receipt
 from gptme_sessions.session_index import build_index
@@ -237,6 +237,67 @@ def test_agy_companion_must_be_listed_too(tmp_path: Path) -> None:
     assert "companion" in result.kept[str(files[0])]
     result = prune_by_receipt(_receipt(tmp_path, *files), index=index, apply=True)
     assert (result.sessions, result.files, result.kept) == (1, 2, {})
+
+
+def _agy_pair(tmp_path: Path) -> tuple[list[Path], Path]:
+    logs = tmp_path / "abc" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    row = {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-03-01T10:00:00Z",
+        "content": "find the zebra",
+    }
+    files = [logs / "transcript.jsonl", logs / "transcript_full.jsonl"]
+    for f in files:
+        f.write_text(json.dumps(row) + "\n")
+    index = tmp_path / "index.db"
+    build_index(index, paths=files[:1])
+    return files, index
+
+
+def test_agy_transcript_that_changed_keeps_its_companion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files, index = _agy_pair(tmp_path)
+    receipt = _receipt(tmp_path, *files)
+    real = prune._remove
+
+    def append_then_remove(plan: prune._Plan, result: prune.PruneResult) -> None:
+        with files[0].open("a") as f:  # agy appends a step while the prune runs
+            f.write("{}\n")
+        real(plan, result)
+
+    monkeypatch.setattr(prune, "_remove", append_then_remove)
+    result = prune_by_receipt(receipt, index=index, apply=True)
+
+    assert all(f.exists() for f in files)
+    assert (result.files, result.sessions) == (0, 0)
+    assert set(result.kept) == {str(f) for f in files}
+    with closing(session_index.open_reader(index)) as conn:
+        assert conn.execute("SELECT path FROM sessions WHERE archived_at IS NULL").fetchall()
+
+
+def test_agy_transcript_that_cannot_go_keeps_its_companion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files, index = _agy_pair(tmp_path)
+    real_unlink = os.unlink
+
+    def deny_transcript(path: str, *a: object, **kw: object) -> None:
+        if str(path) == str(files[0]):
+            raise PermissionError(13, "Permission denied")
+        real_unlink(path, *a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(prune.os, "unlink", deny_transcript)
+    result = prune_by_receipt(_receipt(tmp_path, *files), index=index, apply=True)
+    monkeypatch.undo()
+
+    assert all(f.exists() for f in files)
+    assert result.kept[str(files[0])] == "cannot remove: Permission denied"
+    assert "earlier file" in result.kept[str(files[1])]
 
 
 def test_a_bundle_manifest_is_not_a_receipt(tmp_path: Path, paths: list[Path]) -> None:
