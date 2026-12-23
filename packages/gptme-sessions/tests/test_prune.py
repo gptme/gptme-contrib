@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
@@ -208,6 +209,25 @@ def test_a_link_indexed_as_an_unsealed_session_keeps_both(env: Env) -> None:
 
     assert "session that stays" in result.kept[str(env.paths[0])]
     assert env.paths[0].exists() and twin.exists()
+
+
+def test_an_index_from_an_older_version_is_refused_and_nothing_is_removed(env: Env) -> None:
+    bundle = env.seal()
+    env.build()
+    with closing(session_index._open_writer(env.index, False)) as conn:
+        conn.execute(
+            "UPDATE meta SET value = ? WHERE key = 'version'",
+            (str(session_index.INDEX_VERSION - 1),),
+        )
+        conn.commit()
+
+    for apply in (False, True):
+        with pytest.raises(SessionIndexError, match="another version"):
+            prune_local_bundles([bundle], index=env.index, apply=apply)
+
+    assert all(p.exists() for p in env.paths)
+    with closing(sqlite3.connect(env.index)) as conn:  # not rebuilt by the writer
+        assert conn.execute("SELECT count(*) FROM sessions").fetchone() == (2,)
 
 
 def test_a_file_that_cannot_be_removed_is_not_archived(
