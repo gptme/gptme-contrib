@@ -159,6 +159,83 @@ def test_index_directory_keeps_old_chunks_when_add_fails(indexer, tmp_path):
     assert indexer.collection.get(where={"source": source})["ids"] == before
 
 
+def _fail_upsert_after(indexer, monkeypatch, n_ok):
+    """Let ``n_ok`` batches through, then fail like an unavailable embedder."""
+    real_upsert = indexer.collection.upsert
+    calls = []
+
+    def upsert(**kwargs):
+        calls.append(kwargs)
+        if len(calls) > n_ok:
+            raise RuntimeError("embedding backend unavailable")
+        return real_upsert(**kwargs)
+
+    monkeypatch.setattr(indexer.collection, "upsert", upsert)
+    return calls
+
+
+def test_index_file_restores_old_chunks_when_a_later_batch_fails(indexer, tmp_path, monkeypatch):
+    """Batches written before the failure must not stay mixed with the old chunks."""
+    f = tmp_path / "note.md"
+    f.write_text(_words(200))
+    indexer.index_file(f)
+    before = sorted(_ids_for(indexer, f))
+    assert before
+
+    f.write_text("replacement " * 1500)
+    calls = _fail_upsert_after(indexer, monkeypatch, 1)
+    with pytest.raises(RuntimeError, match="embedding backend unavailable"):
+        indexer.index_file(f)
+
+    assert len(calls) == 2  # The first batch did land before the failure.
+    assert sorted(_ids_for(indexer, f)) == before
+
+
+def test_index_directory_settles_each_source_when_a_later_batch_fails(
+    indexer, tmp_path, monkeypatch
+):
+    """Fully written files keep only new chunks; the interrupted one only old chunks."""
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    files = [corpus / "a.md", corpus / "b.md"]
+    for f in files:
+        f.write_text(_words(100))
+    indexer.index_directory(corpus, glob_pattern="**/*.md")
+    before = {f: set(_ids_for(indexer, f)) for f in files}
+
+    # One short file and one long enough to need several batches, short one first.
+    files[0].write_text("fresh alpha")
+    files[1].write_text("replacement " * 1500)
+    real_collect = indexer.collect_documents
+    monkeypatch.setattr(
+        indexer,
+        "collect_documents",
+        lambda *a, **kw: sorted(real_collect(*a, **kw), key=lambda d: d.metadata["source"]),
+    )
+    _fail_upsert_after(indexer, monkeypatch, 1)
+    with pytest.raises(RuntimeError, match="embedding backend unavailable"):
+        indexer.index_directory(corpus, glob_pattern="**/*.md")
+
+    after_a = set(_ids_for(indexer, files[0]))
+    assert after_a and after_a.isdisjoint(before[files[0]])
+    assert set(_ids_for(indexer, files[1])) == before[files[1]]
+
+
+def test_failed_cleanup_does_not_hide_the_add_failure(indexer, tmp_path, monkeypatch):
+    f = tmp_path / "note.md"
+    f.write_text(_words(200))
+    indexer.index_file(f)
+    f.write_text("replacement " * 1500)
+    _fail_upsert_after(indexer, monkeypatch, 1)
+
+    def broken_delete(ids):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(indexer, "_delete_ids", broken_delete)
+    with pytest.raises(RuntimeError, match="embedding backend unavailable"):
+        indexer.index_file(f)
+
+
 def test_stale_sweep_scan_holds_the_writer_lock(indexer, tmp_path):
     """The pre-add id snapshot is read under the writer lock.
 

@@ -1355,17 +1355,46 @@ class Indexer:
         Callers hold the writer lock from file collection through this sweep:
         a concurrent replacement must not upsert a snapshotted id that we then
         delete. The snapshot also limits deletion to previously stored ids.
-        A failed add raises before the sweep, so the old ids stay in place.
+        A failed add raises before the sweep, so the old ids stay in place;
+        ``_settle_failed_add`` first undoes the batches that did get written.
         """
         new_ids = {doc_id for doc in documents if (doc_id := self._generate_doc_id(doc).doc_id)}
         prior_ids = self._snapshot_source_ids(sources)
         if documents:
-            self.add_documents(documents)
+            try:
+                self.add_documents(documents)
+            except Exception:
+                try:
+                    self._settle_failed_add(documents, prior_ids)
+                except Exception as e:
+                    # Report the add failure, not the cleanup failure.
+                    logger.error(f"Could not clean up after a failed add: {e}", exc_info=True)
+                raise
         stale = sorted(set().union(*prior_ids.values()) - new_ids)
         if stale:
             self._delete_ids(stale)
         added = {str(source) for doc in documents if (source := doc.metadata.get("source"))}
         return added | {source for source, ids in prior_ids.items() if ids}
+
+    def _settle_failed_add(self, documents: list[Document], prior_ids: dict[str, set[str]]) -> None:
+        """Leave re-indexed sources with all-old or all-new chunks, never a mix.
+
+        Documents are written in batches, so a failure on a later batch leaves
+        the earlier ones stored. A source whose new chunks all landed is swept
+        as usual; one that is only partly written goes back to its old chunks.
+        Sources with nothing indexed before keep whatever was written.
+        """
+        new_ids: dict[str, set[str]] = {}
+        for doc in documents:
+            if doc.doc_id:
+                new_ids.setdefault(str(doc.metadata.get("source")), set()).add(doc.doc_id)
+        prior_ids = {source: ids for source, ids in prior_ids.items() if ids}
+        discard: set[str] = set()
+        for source, stored in self._snapshot_source_ids(prior_ids).items():
+            prior, new = prior_ids[source], new_ids.get(source, set())
+            discard |= prior - new if new <= stored else (new & stored) - prior
+        if discard:
+            self._delete_ids(sorted(discard))
 
     def index_directory(
         self,

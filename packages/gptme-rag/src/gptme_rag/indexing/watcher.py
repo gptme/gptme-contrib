@@ -6,7 +6,6 @@ import subprocess
 import time
 from pathlib import Path
 from threading import Lock, Timer
-from datetime import datetime
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
@@ -43,8 +42,6 @@ class IndexEventHandler(FileSystemEventHandler):
         self.pattern = pattern
         self._roots = None if roots is None else [Path(os.path.realpath(r)) for r in roots]
         self.ignore_patterns = ignore_patterns or [".git", "__pycache__", "*.pyc"]
-        self._pending_updates: set[Path] = set()
-        self._last_update = time.time()
         self._update_delay = 1.0  # seconds
         self._lock = Lock()
         self._timers: dict[Path, Timer] = {}
@@ -213,7 +210,7 @@ class IndexEventHandler(FileSystemEventHandler):
             if self._leaves_roots(path) or self._links_to_unselected(path):
                 self._drop_replaced_source(path)
                 return
-            if self._should_skip_file(path, set()):
+            if self._should_skip_file(path):
                 return
 
             # Cancel any existing timer for this path.
@@ -564,15 +561,8 @@ class IndexEventHandler(FileSystemEventHandler):
                                 f"Failed to process moved file after {max_attempts} attempts: {e}"
                             )
 
-    def _should_skip_file(self, path: Path, processed_paths: set[str]) -> bool:
+    def _should_skip_file(self, path: Path) -> bool:
         """Check if a file should be skipped during processing."""
-        canonical_path = str(path.resolve())
-
-        # Skip if already processed
-        if canonical_path in processed_paths:
-            logger.debug(f"Skipping already processed file: {path}")
-            return True
-
         # Skip if not a file
         if not path.is_file():
             logger.debug(f"Skipping non-file: {path}")
@@ -692,138 +682,6 @@ class IndexEventHandler(FileSystemEventHandler):
         except OSError:
             return False
         return resolved == persist_resolved or persist_resolved in resolved.parents
-
-    def _update_index_with_retries(self, path: Path, content: str, max_attempts: int = 5) -> bool:
-        """Update index for a file with retries."""
-        # Try indexing with verification. index_file add-then-sweeps, so a
-        # failed embed keeps the previous chunks.
-        for attempt in range(max_attempts):
-            try:
-                # Exponential backoff
-                if attempt > 0:
-                    wait_time = 0.5 * (2**attempt)
-                    logger.debug(f"Waiting {wait_time}s before retry {attempt + 1}")
-                    time.sleep(wait_time)
-
-                logger.info(f"Indexing attempt {attempt + 1} for {path}")
-
-                # Index the file
-                n_indexed = self.indexer.index_file(path, allowed_roots=self._roots)
-                if n_indexed == 0:
-                    self.indexer.cache.clear()
-                    if self._leaves_roots(path):
-                        self._drop_replaced_source(path)
-                        return True
-                    # An in-root file may be temporarily empty while a writer
-                    # truncates and rewrites it. Preserve its bounded retries.
-                    logger.warning(f"No documents indexed for {path}; retrying")
-                    continue
-
-                # Verify with multiple search attempts
-                for verify_attempt in range(3):
-                    if verify_attempt > 0:
-                        time.sleep(0.2)
-                    if self.indexer.verify_document(path, content=content):
-                        logger.info(f"Successfully verified index update for {path}")
-                        return True
-                    logger.debug(f"Verification attempt {verify_attempt + 1} failed")
-
-                if attempt < max_attempts - 1:
-                    logger.warning(
-                        f"Verification failed, retrying... ({attempt + 1}/{max_attempts})"
-                    )
-
-            except Exception as e:
-                logger.error(f"Error during indexing attempt {attempt + 1}: {e}", exc_info=True)
-                if attempt == max_attempts - 1:
-                    raise
-
-        logger.error(f"Failed to verify index update after {max_attempts} attempts for {path}")
-        return False
-
-    def _process_single_update(self, path: Path, processed_paths: set[str]) -> None:
-        """Process a single file update.
-
-        Args:
-            path: Path to the file to process
-            processed_paths: Set of already processed canonical paths
-        """
-        if self._should_skip_file(path, processed_paths):
-            return
-
-        max_attempts = 3
-        base_delay = 0.2
-
-        for attempt in range(max_attempts):
-            try:
-                # Exponential backoff for retries
-                wait_time = base_delay * (2**attempt)
-                time.sleep(wait_time)
-
-                if not path.exists():
-                    logger.warning(f"File no longer exists: {path}")
-                    return
-
-                # Read current content for verification
-                try:
-                    current_content = self._read_content(path)
-                except PathEscapedRootsError:
-                    self._drop_replaced_source(path)
-                    return
-                except Exception as e:
-                    logger.warning(f"Failed to read file {path}: {e}")
-                    if attempt < max_attempts - 1:
-                        continue
-                    else:
-                        raise
-
-                canonical_path = str(path.resolve())
-
-                # Update index. index_file add-then-sweeps, so a failed embed
-                # keeps the previous chunks.
-                if self._update_index_with_retries(path, current_content):
-                    processed_paths.add(canonical_path)
-                    logger.info(f"Successfully processed update for {path}")
-                    return
-
-            except Exception as e:
-                logger.error(
-                    f"Error processing update for {path} (attempt {attempt + 1}): {e}",
-                    exc_info=True,
-                )
-                if attempt == max_attempts - 1:
-                    raise
-
-    def _process_updates(self) -> None:
-        """Process all pending updates."""
-        if not self._pending_updates:
-            logger.debug("No pending updates to process")
-            return
-
-        # Get all pending updates that still exist
-        existing_updates = [p for p in self._pending_updates if p.exists()]
-        if not existing_updates:
-            logger.debug("No existing files to process")
-            return
-
-        logger.info(f"Processing {len(existing_updates)} updates")
-
-        # Sort updates by modification time to get latest versions
-        updates = sorted(
-            existing_updates,
-            key=lambda p: datetime.fromtimestamp(p.stat().st_mtime),
-            reverse=True,
-        )
-        logger.debug(f"Sorted updates: {[str(p) for p in updates]}")
-
-        # Process only the latest version of each file
-        processed_paths: set[str] = set()
-        for path in updates:
-            self._process_single_update(path, processed_paths)
-
-        self._pending_updates.clear()
-        self._last_update = time.time()
-        logger.info("Finished processing updates")
 
     def cancel_pending_updates(self) -> None:
         """Cancel all pending update timers."""
