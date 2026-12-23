@@ -336,6 +336,80 @@ def test_clean_first_pass_in_upgrade_repo_is_a_consensus_candidate() -> None:
     assert found is not None and found[0].get("consensus_upgrade") is True
 
 
+def _degraded_consensus_marker(*attempt_ats: str | None) -> dict:
+    """A clean marker whose consensus lost a pass, after len(attempt_ats) runs."""
+    return {
+        "engine": "llm",
+        "score": 5,
+        "findings": [],
+        "consensus": {"requested": 3, "answered": 2, "failures": ["pass 3/3: x"]},
+        "history": [
+            {"sha": "abc123", "passes": 3, **({"at": at} if at else {})}
+            for at in attempt_ats
+        ],
+    }
+
+
+def _at(delta: timedelta) -> str:
+    return (NOW - delta).strftime("%Y-%m-%d %H:%M UTC")
+
+
+@pytest.mark.parametrize(
+    ("attempt_ats", "expected"),
+    [
+        # Within the normal budget.
+        ([_at(timedelta(minutes=5))], True),
+        # Budget spent, last run too recent.
+        ([_at(timedelta(hours=30)), _at(timedelta(hours=23))], False),
+        # Budget spent, cooldown elapsed: one late retry.
+        ([_at(timedelta(hours=30)), _at(timedelta(hours=24))], True),
+        # The late retry ran: exhausted for good on this head.
+        (
+            [
+                _at(timedelta(hours=80)),
+                _at(timedelta(hours=70)),
+                _at(timedelta(hours=40)),
+            ],
+            False,
+        ),
+        # No readable stamp on the last run: stays exhausted.
+        ([_at(timedelta(hours=30)), None], False),
+        ([_at(timedelta(hours=30)), "yesterday"], False),
+    ],
+)
+def test_degraded_consensus_gets_one_late_retry(
+    attempt_ats: list[str | None], expected: bool
+) -> None:
+    marker = {"sha": "abc123", **_degraded_consensus_marker(*attempt_ats)}
+    assert needs_consensus_upgrade(marker, "abc123def456", now=NOW) is expected
+
+
+def test_degraded_consensus_late_retry_needs_a_clock() -> None:
+    marker = {
+        "sha": "abc123",
+        **_degraded_consensus_marker(
+            _at(timedelta(hours=60)), _at(timedelta(hours=48))
+        ),
+    }
+    assert needs_consensus_upgrade(marker, "abc123def456") is False
+
+
+@pytest.mark.parametrize(("hours", "selected"), [(23, False), (25, True)])
+def test_sweep_selects_degraded_head_after_the_cooldown(
+    hours: int, selected: bool
+) -> None:
+    extra = _degraded_consensus_marker(
+        _at(timedelta(hours=hours + 5)), _at(timedelta(hours=hours))
+    )
+    host = FakeHost(
+        [_pr(1, "abc123def456")], {1: [_marker_comment("abc123", extra=extra)]}
+    )
+    found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
+    assert _numbers(found) == ([1] if selected else [])
+    if selected:
+        assert found is not None and found[0].get("consensus_upgrade") is True
+
+
 def test_dry_run_does_not_write_reactions() -> None:
     request = {
         "id": 9,

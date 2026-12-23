@@ -23,7 +23,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import NamedTuple, Protocol
 
 from gptme_review.core import (
@@ -60,6 +60,11 @@ _BENIGN_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 REACTION_QUEUED = "eyes"
 MAX_DEGRADED_CONSENSUS_ATTEMPTS = 2
+# After the attempts above, one more consensus run on the same head once this
+# much time has passed since the last one: a provider outage that took a pass
+# down has usually ended by then, and without it a clean PR parks until a human
+# reruns the review by hand.
+DEGRADED_CONSENSUS_LATE_RETRY_AFTER = timedelta(hours=24)
 DEFAULT_MIN_AGE_SECS = 180
 SUBSCRIPTION_DEFERS_LIMIT = 3
 _PATCH_PARSE_CAP = 200_000
@@ -551,6 +556,7 @@ def needs_consensus_upgrade(
     *,
     allow_non_blocking_findings: bool = False,
     current_diff_matches: bool = False,
+    now: datetime | None = None,
 ) -> bool:
     """Whether a current first pass needs merge-gate evidence.
 
@@ -559,6 +565,12 @@ def needs_consensus_upgrade(
     a second pass there is the cheapest way to get the missing evidence.
     ``current_diff_matches`` lets a host-proven carry satisfy freshness without
     another API call. It does not alter the marker-SHA-scoped history budget.
+
+    A consensus run that lost passes is retried ``MAX_DEGRADED_CONSENSUS_ATTEMPTS``
+    times, then once more when ``now`` is at least
+    ``DEGRADED_CONSENSUS_LATE_RETRY_AFTER`` past the latest of those runs. The
+    late retry needs a readable ``at`` on that history row, so a record without
+    one stays exhausted.
     """
     marker_sha = str(marker.get("sha") or "")
     if not marker_sha or not (head_sha.startswith(marker_sha) or current_diff_matches):
@@ -590,14 +602,30 @@ def needs_consensus_upgrade(
         return False
     if not consensus.get("failures"):
         return False
-    attempts_on_head = 0
+    attempts: list[Mapping[str, object]] = []
     for entry in history_rows:
         if not isinstance(entry, dict) or entry.get("sha") != marker_sha:
             continue
         passes = entry.get("passes")
         if isinstance(passes, int) and passes >= 2:
-            attempts_on_head += 1
-    return max(1, attempts_on_head) < MAX_DEGRADED_CONSENSUS_ATTEMPTS
+            attempts.append(entry)
+    if max(1, len(attempts)) < MAX_DEGRADED_CONSENSUS_ATTEMPTS:
+        return True
+    if now is None or len(attempts) != MAX_DEGRADED_CONSENSUS_ATTEMPTS:
+        return False
+    last_at = _history_at(attempts[-1])
+    return last_at is not None and now - last_at >= DEGRADED_CONSENSUS_LATE_RETRY_AFTER
+
+
+def _history_at(entry: Mapping[str, object]) -> datetime | None:
+    """The ``at`` stamp ``review_main`` writes (``%Y-%m-%d %H:%M UTC``)."""
+    value = entry.get("at")
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d %H:%M UTC").replace(tzinfo=UTC)
+    except ValueError:
+        return None
 
 
 def self_merge_eligible_from_marker(marker: Mapping[str, object]) -> bool:
@@ -857,7 +885,7 @@ def select_candidates(
             and review_can_upgrade
         )
         consensus_upgrade = upgrade_allowed and needs_consensus_upgrade(
-            marker, head, current_diff_matches=review_carried
+            marker, head, current_diff_matches=review_carried, now=now
         )
         if (
             upgrade_allowed
