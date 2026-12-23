@@ -264,6 +264,7 @@ class TestCommandRepoDir:
             ('cd "$(mktemp -d)" && git -C sub commit -m x', "/w", None),
             ("cd $WT && git -C /abs/sub commit -m x", "/w", "/abs/sub"),
             ('git -C "$REPO" commit -m x', "/w", None),
+            ("git -C '$x' commit -m y", "/w", "/w/$x"),
         ],
     )
     def test_command_repo_dir(self, cmd, cwd, expected):
