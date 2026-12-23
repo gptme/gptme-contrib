@@ -73,6 +73,34 @@ def test_parse_copy_refuses_contradictions(text):
         rc.parse_copy(text)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "## Post\nHello\n\n## Notes\nreviewer: tighten this\n",
+        "## Notes\nx\n\n## Post\nHello\n",
+        "## Post\nHello\n\n##Summary of the review\nx\n",
+    ],
+)
+def test_parse_copy_refuses_an_unknown_section(text):
+    with pytest.raises(ValueError, match="unknown section"):
+        rc.parse_copy(text)
+
+
+def test_parse_copy_reads_section_names_in_any_case():
+    copy = rc.parse_copy("## SUMMARY\n\n- x\n\n## No Post\n\nfour small fixes\n")
+    assert copy == rc.ReleaseCopy(summary="- x", no_post="four small fixes")
+    with pytest.raises(ValueError, match="twice"):
+        rc.parse_copy("## Post\n\na\n\n## post\n\nb\n")
+
+
+def test_parse_copy_never_publishes_comments():
+    copy = rc.parse_copy("## Post\nHello <!-- too\n## Notes\nlong? -->\n")
+    assert copy == rc.ReleaseCopy(post="Hello")
+    assert not rc.parse_copy("## Post\n<!-- to do -->\n").decided
+    with pytest.raises(ValueError, match="not closed"):
+        rc.parse_copy("## Post\nHello\n<!-- note\n")
+
+
 def _gh(monkeypatch, answers: dict[str, tuple[int, str]]):
     """Answer ``gh api PATH`` from a dict; anything else is a 404."""
 
@@ -98,13 +126,26 @@ def test_fetch_copy_tells_not_written_from_not_readable(monkeypatch):
 
 
 def test_fetch_copy_reads_the_file_of_this_release(monkeypatch):
-    names = [{"name": "a-b-v1.2.2.md"}, {"name": "a-b-v1.2.3.md"}]
-    _gh(
-        monkeypatch,
-        {FOLDER: (0, json.dumps(names)), f"{FOLDER}/a-b-v1.2.3.md": (0, COPY)},
-    )
+    # The folder isn't listed: GitHub cuts a listing off at 1,000 files.
+    _gh(monkeypatch, {f"{FOLDER}/a-b-v1.2.3.md": (0, COPY)})
     copy = rc.fetch_copy("o/shared:/editorial/releases/", "a/b", "v1.2.3")
     assert copy == rc.parse_copy(COPY)
+
+
+def test_fetch_copy_reports_an_unusable_file(monkeypatch):
+    text = "## Post\nHello\n\n## Notes\nx\n"
+    _gh(monkeypatch, {f"{FOLDER}/a-b-v1.2.3.md": (0, text)})
+    with pytest.raises(rc.CopyUnavailable, match="unknown section '## Notes'"):
+        rc.fetch_copy("o/shared:editorial/releases", "a/b", "v1.2.3")
+
+
+def test_fetch_copy_passes_on_other_errors(monkeypatch):
+    _gh(
+        monkeypatch,
+        {FOLDER: (0, "[]"), f"{FOLDER}/a-b-v1.2.3.md": (1, "gh: HTTP 502")},
+    )
+    with pytest.raises(rc.CopyUnavailable, match="502"):
+        rc.fetch_copy("o/shared:editorial/releases", "a/b", "v1.2.3")
 
 
 def test_insert_summary_goes_above_the_first_heading():
@@ -281,6 +322,10 @@ def test_trouble_with_the_copy_alarms_once_not_for_two_weeks(run, monkeypatch):
 def test_too_long_post_is_not_cut_or_sent(run, capsys):
     long = rc.ReleaseCopy(post="x" * 271)
     assert run(long, 1)[:2] == (1, [])
+    assert "too long (271 of 270)" in capsys.readouterr().err
+    # The default goes out after the wait, and that run fails too.
+    code, posts, _ = run(long, 7)
+    assert code == 1 and posts[0] == ra.compose_announcement("v1.2.3", "", "a/b")
     assert "too long (271 of 270)" in capsys.readouterr().err
 
 

@@ -13,7 +13,9 @@ repository that the announcer can read with ``gh``:
 
 Both sections are optional. ``## No post`` followed by a reason, instead of ``## Post``,
 means the editor decided that this release needs no post. Everything before the first
-of these headings is a note to readers of the file and is never published.
+of these headings is a note to readers of the file and is never published, and neither
+are HTML comments. Any other ``##`` heading makes the file unusable: its text would
+otherwise go out as a part of the section above it.
 """
 
 from __future__ import annotations
@@ -23,14 +25,20 @@ import re
 import subprocess
 from dataclasses import dataclass
 
-_SECTION_RE = re.compile(r"^## (Post|No post|Summary)[^\S\n]*$", re.MULTILINE)
+_SECTIONS = ("Post", "No post", "Summary")
+_SECTION_RE = re.compile(r"^ {0,3}##(?!#)(.*)$", re.MULTILINE)
+_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 # Not "### Summary": that is a part of some package's changelog, not of the page.
 _SUMMARY_RE = re.compile(r"^#{1,2} Summary[^\S\n]*\r?$", re.MULTILINE)
 _HEADING_RE = re.compile(r"^#{1,2} \S", re.MULTILINE)
 
 
 class CopyUnavailable(Exception):
-    """The editor's folder could not be read, so nobody knows whether copy exists."""
+    """The editor's folder or file could not be read, or the file is not usable."""
+
+
+class _NotFound(CopyUnavailable):
+    """GitHub answered 404."""
 
 
 @dataclass(frozen=True)
@@ -50,10 +58,20 @@ def copy_filename(repo: str, tag: str) -> str:
 
 
 def parse_copy(text: str) -> ReleaseCopy:
-    """Read the sections. An empty section counts as missing, a duplicate as an error."""
-    parts = _SECTION_RE.split(text.replace("\r\n", "\n"))
+    """Read the sections. An empty section counts as missing.
+
+    Raises ValueError for anything that could publish text nobody meant to publish.
+    """
+    text = _COMMENT_RE.sub("", text.replace("\r\n", "\n"))
+    if "<!--" in text:
+        raise ValueError("an HTML comment is not closed")
+    known = {name.lower(): name for name in _SECTIONS}
+    parts = _SECTION_RE.split(text)
     sections: dict[str, str] = {}
-    for name, content in zip(parts[1::2], parts[2::2]):
+    for heading, content in zip(parts[1::2], parts[2::2]):
+        name = known.get(heading.strip().lower())
+        if name is None:
+            raise ValueError(f"unknown section '##{heading.rstrip()}'")
         if name in sections:
             raise ValueError(f"section '## {name}' appears twice")
         if content.strip():
@@ -75,27 +93,26 @@ def _gh_api(path: str, *extra: str) -> str:
     except (OSError, subprocess.SubprocessError) as exc:
         raise CopyUnavailable(f"gh api {path}: {exc}") from exc
     if result.returncode != 0:
-        raise CopyUnavailable(f"gh api {path}: {result.stderr.strip()}")
+        error = _NotFound if "HTTP 404" in result.stderr else CopyUnavailable
+        raise error(f"gh api {path}: {result.stderr.strip()}")
     return result.stdout
 
 
 def fetch_copy(source: str, repo: str, tag: str) -> ReleaseCopy | None:
     """The editor's copy for this release, or None if there is no file yet.
 
-    ``source`` is ``owner/repo:folder``. The folder is listed first: GitHub answers 404
-    both for a missing file and for a repository the caller may not read, and only the
-    listing tells "not written yet" from "nobody can see it".
+    ``source`` is ``owner/repo:folder``. GitHub answers 404 both for a missing file and
+    for a repository the caller may not read. Only when the folder can be read does a
+    404 for the file mean "not written yet".
     """
     owner_repo, _, folder = source.partition(":")
     base = f"repos/{owner_repo}/contents/{folder.strip('/')}"
     name = copy_filename(repo, tag)
     try:
-        names = {entry["name"] for entry in json.loads(_gh_api(base))}
-    except (json.JSONDecodeError, KeyError, TypeError) as exc:
-        raise CopyUnavailable(f"{source}: not a folder listing ({exc})") from exc
-    if name not in names:
+        text = _gh_api(f"{base}/{name}", "-H", "Accept: application/vnd.github.raw")
+    except _NotFound:
+        _gh_api(base)
         return None
-    text = _gh_api(f"{base}/{name}", "-H", "Accept: application/vnd.github.raw")
     try:
         return parse_copy(text)
     except ValueError as exc:
