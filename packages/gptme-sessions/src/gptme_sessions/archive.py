@@ -138,7 +138,7 @@ def seal(
     if dry_run:
         _seal(paths, out_dir, result, cutoff_ns, max_bundle_bytes, dry_run=True)
         return result
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)  # transcript text: owner only
     with _seal_lock(out_dir):
         for leftover in out_dir.glob(".sessions-*.tmp"):
             leftover.unlink()  # a killed run; never published, so nothing refers to it
@@ -236,7 +236,7 @@ def _flush(
         if not members:
             tmp.unlink()
             return
-        os.chmod(tmp, 0o444)
+        os.chmod(tmp, 0o400)
         bundle_sha256 = _sha256_file(tmp)
         manifest_text = json.dumps(
             {
@@ -312,7 +312,7 @@ def _write_synced(path: Path, text: str) -> None:
         f.write(text)
         f.flush()
         os.fsync(f.fileno())
-    os.chmod(path, 0o444)
+    os.chmod(path, 0o400)
 
 
 def _sha256_file(path: Path) -> str:

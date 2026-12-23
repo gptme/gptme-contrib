@@ -48,7 +48,9 @@ def test_seal_packs_old_transcripts_and_deletes_nothing(tmp_path: Path) -> None:
     assert data["bundle"] == bundle.name
     assert data["bundle_sha256"] == hashlib.sha256(bundle.read_bytes()).hexdigest()
     for written in (bundle, manifest):
-        assert not written.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+        # full transcript text: read-only for the owner and nobody else
+        assert stat.S_IMODE(written.stat().st_mode) == 0o400
+    assert stat.S_IMODE(out.stat().st_mode) == 0o700
     assert not list(out.glob(".*"))
 
 
