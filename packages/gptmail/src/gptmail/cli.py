@@ -296,8 +296,16 @@ def send(message_id: str, force: bool) -> None:
 
 @cli.command(name="list")
 @click.argument("folder", default="inbox")
-def list_cmd(folder: str) -> None:
-    """List messages in folder (default: inbox)."""
+@click.option(
+    "--limit",
+    "-n",
+    type=click.IntRange(min=0),
+    default=20,
+    show_default=True,
+    help="Show only the newest N messages; 0 shows all.",
+)
+def list_cmd(folder: str, limit: int) -> None:
+    """List messages in folder (default: inbox), newest LIMIT in date order."""
     workspace_dir = get_workspace_dir()
     email = AgentEmail(workspace_dir)
 
@@ -305,6 +313,12 @@ def list_cmd(folder: str) -> None:
     if not messages:
         click.echo(f"No messages in {folder}")
         return
+    # Newest-N is this command's contract. Sort here so a store that returns
+    # newest-first or unsorted still keeps the newest LIMIT in date order.
+    messages = sorted(messages, key=lambda m: m[2])
+    hidden = len(messages) - limit if limit else 0
+    if hidden > 0:
+        messages = messages[-limit:]
 
     # Print table header
     click.echo(f"{'Date':<20} | {'Subject':<40} | Message ID")
@@ -315,6 +329,9 @@ def list_cmd(folder: str) -> None:
         date_str = date.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
         subject = subject or "(no subject)"
         click.echo(f"{date_str:<20} | {subject[:40]:<40} | {msg_id}")
+    if hidden > 0:
+        # stderr: the footer is not a table row and must not read as one.
+        click.echo(f"... and {hidden} older (pass --limit 0 for all)", err=True)
 
 
 @cli.command()

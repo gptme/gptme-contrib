@@ -185,15 +185,22 @@ class IndexEventHandler(FileSystemEventHandler):
             pass
 
         # Not in a git repo (exit 128) or git unavailable: fall back to .gitignore parsing.
+        # _load_gitignore roots its rules at the resolved directory, so judge the
+        # candidate under that same resolved directory. Watchdog reports events
+        # under the scheduled (possibly symlinked) path; passing that lexical path
+        # makes every file read as "not ignored" (#3583). Resolve only the
+        # directory part so an ignored symlink keeps its own name.
+        real_dir = Path(os.path.realpath(check_dir))
+        real_file = real_dir / abs_path.relative_to(check_dir)
         load_gitignore = getattr(self.indexer, "_load_gitignore", None)
         is_ignored = getattr(self.indexer, "_is_ignored", None)
         if callable(load_gitignore) and callable(is_ignored):
-            specs = load_gitignore(check_dir)
-            return bool(is_ignored(abs_path, specs))
+            specs = load_gitignore(real_dir)
+            return bool(is_ignored(real_file, specs))
 
         fallback = Indexer.__new__(Indexer)
-        specs = fallback._load_gitignore(check_dir)
-        return fallback._is_ignored(abs_path, specs)
+        specs = fallback._load_gitignore(real_dir)
+        return fallback._is_ignored(real_file, specs)
 
     def _queue_update(self, path: Path) -> None:
         """Queue a file for update with debouncing.
@@ -379,12 +386,26 @@ class IndexEventHandler(FileSystemEventHandler):
             # Remove old file from index if it was being tracked. Gitignore is
             # not consulted: the source may have been indexed before it was
             # ignored, and its chunks must not outlive the rename.
-            if self._should_process(src_str, check_gitignore=False):
+            # When the destination is indexed below, the source is dropped only
+            # after that succeeds (#3464). If it fails, the old chunks stay
+            # searchable under the old path until the destination indexes or the
+            # next start's prune drops the vanished source. A same-path move
+            # never deletes: index_file add-then-sweeps that source itself.
+            src_tracked = src_path != dest_path and self._should_process(
+                src_str, check_gitignore=False
+            )
+
+            source_dropped = False
+
+            def drop_source() -> None:
+                nonlocal source_dropped
+                if not src_tracked or source_dropped:
+                    return
+                source_dropped = True
                 logger.debug(f"Removing old path from index: {src_path}")
                 try:
                     self.indexer.delete_documents({"source": str(src_path)})
-                    # The search cache may still hold results for the old path,
-                    # and nothing below clears it when dest is not indexed.
+                    # The search cache may still hold results for the old path.
                     self.indexer.cache.clear()
                     logger.debug(f"Deleted old documents for: {src_path}")
                 except Exception as e:
@@ -402,9 +423,12 @@ class IndexEventHandler(FileSystemEventHandler):
             # Indexing reads the resolved target, so its ignore state counts
             # too: a link renamed onto an eligible name must not expose an
             # ignored file (the debounce path checks the target in _update_file).
+            if not dest_eligible or dest_skipped_link:
+                drop_source()
             if dest_eligible and (
                 self._is_gitignored(Path(dest_str)) or self._is_gitignored(dest_path)
             ):
+                drop_source()
                 # The destination is gitignored but may have been indexed before
                 # it was (e.g. an editor's atomic save over it): drop the stale
                 # chunks rather than leave the old content searchable.
@@ -446,6 +470,8 @@ class IndexEventHandler(FileSystemEventHandler):
                         content = self._read_content(dest_path)
                         break
                     except PathEscapedRootsError:
+                        # Nothing indexable can arrive, and the source is gone.
+                        drop_source()
                         self._drop_replaced_source(dest_path)
                         return
                     except UnicodeDecodeError as e:
@@ -470,6 +496,9 @@ class IndexEventHandler(FileSystemEventHandler):
                         isinstance(read_error, UnicodeDecodeError | FileNotFoundError)
                         or not dest_path.exists()
                     ):
+                        # Nothing indexable arrived, so the source has no content
+                        # to preserve either.
+                        drop_source()
                         try:
                             self.indexer.delete_documents({"source": str(dest_path)})
                             # Invalidate even though the new content is unindexable.
@@ -488,6 +517,7 @@ class IndexEventHandler(FileSystemEventHandler):
                     try:
                         # Index the file
                         n_indexed = self.indexer.index_file(dest_path, allowed_roots=self._roots)
+                        drop_source()
 
                         # Clear search cache to ensure fresh results. A
                         # tombstone reindex (zero documents) also changes what
@@ -851,7 +881,7 @@ class FileWatcher:
         time.sleep(self.startup_delay)
 
     def _prune_missing_sources(self, path: Path) -> None:
-        """Drop indexed sources under ``path`` whose file no longer exists."""
+        """Drop indexed sources under ``path`` that are gone or no longer eligible."""
         root = str(path.resolve())
         prefix = root.rstrip(os.sep) + os.sep
         # A symlinked file is stored under its target, which may lie outside
@@ -863,18 +893,31 @@ class FileWatcher:
             if link.is_symlink() and not os.path.exists(link)
         }
         metadatas = self.indexer.collection.get(include=["metadatas"])["metadatas"] or []
+        sources = {
+            source for meta in metadatas if meta and isinstance(source := meta.get("source"), str)
+        }
         missing = {
             source
-            for meta in metadatas
-            if meta
-            and isinstance(source := meta.get("source"), str)
-            and (source == root or source.startswith(prefix) or source in dangling)
+            for source in sources
+            if (source == root or source.startswith(prefix) or source in dangling)
             and (
                 not os.path.isfile(source)
                 # A file under root that was replaced by a link to outside it.
                 or (
                     source.startswith(prefix)
                     and not Path(os.path.realpath(source)).is_relative_to(root)
+                )
+                # A file that stopped being eligible while no watcher ran (now
+                # gitignored, or no longer matching the pattern). The following
+                # ``index_directory`` only sweeps sources it collects this run,
+                # so an ineligible file is never collected and its old chunks
+                # would stay searchable forever.
+                or (
+                    source.startswith(prefix)
+                    and (
+                        not self.event_handler._should_process(source)
+                        or self.event_handler._links_to_unselected(Path(source))
+                    )
                 )
             )
         }

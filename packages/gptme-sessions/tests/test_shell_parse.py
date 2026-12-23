@@ -7,6 +7,7 @@ from gptme_sessions.shell_parse import (
     bash_heredoc_write_paths,
     has_git_commit_command,
     has_git_push_command,
+    shell_cwd_at,
 )
 
 # ---------------------------------------------------------------------------
@@ -264,6 +265,31 @@ class TestCommandRepoDir:
         from gptme_sessions.shell_parse import command_repo_dir
 
         assert command_repo_dir(cmd, cwd) == expected
+
+
+class TestShellCwdAt:
+    """shell_cwd_at applies the cds that execute before a given offset."""
+
+    @pytest.mark.parametrize(
+        ("cmd", "end", "expected"),
+        [
+            ("cd repo && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/w/repo"),
+            # A cd after the offset has not run yet at the redirect.
+            ("cat > journal/a.md << 'EOF'\nx\nEOF\ncd repo", 30, "/w"),
+            # A subshell that already closed does not move the parent shell.
+            ("(cd sub && make) && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/w"),
+            # ... but a cd inside a still-open subshell does apply.
+            ("(cd sub && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/w/sub"),
+            ("cd a && cd b && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/w/a/b"),
+            ("cd /abs && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/abs"),
+            ("echo hi", None, "/w"),
+        ],
+    )
+    def test_shell_cwd_at(self, cmd, end, expected):
+        assert shell_cwd_at(cmd, "/w", end) == expected
+
+    def test_shell_cwd_at_without_cwd(self):
+        assert shell_cwd_at("cd a && echo x", None) == "a"
 
 
 class TestQuotedAndSubshellForms:

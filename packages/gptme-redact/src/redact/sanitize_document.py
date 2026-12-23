@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
 
-from . import Finding, Severity
+from . import Finding, Severity, redact
 
 # --- Formula injection (CSV injection / CWE-1236) ----------------------------
 # The classic spreadsheet formula trigger set: the four characters that
@@ -195,10 +195,10 @@ class DocumentScanResult:
 def _preview(category: str, sample: str) -> str:
     """Build a safe preview string for a finding.
 
-    Truncates long samples and strips newlines so report-mode never
-    echoes raw injection content into a single-line log line.
+    Redacts secrets before truncating so partial credentials cannot escape
+    detection. Keeps a short, single-line sample for report-mode diagnostics.
     """
-    sample = sample.strip().replace("\n", " ")
+    sample = redact(sample).redacted.strip().replace("\n", " ")
     if len(sample) > 60:
         sample = sample[:57] + "..."
     return f"{category}: {sample!r}" if sample else category

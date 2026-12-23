@@ -2,15 +2,17 @@
 
 Community-contributed plugins, packages, scripts, skills, and lessons for [gptme](https://github.com/gptme/gptme).
 
-If [gptme](https://github.com/gptme/gptme) is the engine and [gptme-agent-template](https://github.com/gptme/gptme-agent-template) is the chassis, this repo is the parts catalog: everything you need to assemble a full-featured persistent agent — retrieval and memory, a task system, email and social messaging, real-time voice, GitHub automation, run loops for autonomous operation, and the observability to keep it all honest.
+If [gptme](https://github.com/gptme/gptme) is the engine and the essential parts, this repo is the tools, accessories and best practices for building a full-featured persistent agent. [gptme-agent-template](https://github.com/gptme/gptme-agent-template) is a working agent, already assembled: start there.
+
+What you can add from here: retrieval and memory, a task system, email and social messaging, real-time voice, GitHub automation, run loops for autonomous operation, and the observability to keep it all honest.
 
 ## Where this fits in the gptme ecosystem
 
-| Layer | Repo | What it provides |
+| Role | Repo | What it provides |
 |-------|------|------------------|
-| Engine | [gptme](https://github.com/gptme/gptme) | The agent runtime: CLI + server/web UI, built-in tools (shell, tmux, patch, python, browser, vision/computer use, `gh`, `rag`, `todo`, MCP client, autocommit/precommit, …), plugin & hook system |
-| Chassis | [gptme-agent-template](https://github.com/gptme/gptme-agent-template) | Workspace template for persistent agents: identity files, journal, tasks, lessons, knowledge base |
-| Parts | **gptme-contrib** (this repo) | Plugins, packages, scripts, skills, and lessons you compose on top |
+| Engine and essential parts | [gptme](https://github.com/gptme/gptme) | The agent runtime: CLI + server/web UI, built-in tools (shell, tmux, patch, python, browser, vision/computer use, `gh`, `rag`, `todo`, MCP client, autocommit/precommit, …), plugin & hook system |
+| Tools, accessories and best practices | **gptme-contrib** (this repo) | Shared tools such as [gptodo](./packages/gptodo/) and [gptmail](./packages/gptmail/), plugins and scripts to add, and best practices as skills and lessons |
+| Working agent, already assembled | [gptme-agent-template](https://github.com/gptme/gptme-agent-template) | Workspace template for persistent agents: identity files, journal, tasks, lessons, knowledge base |
 
 **Check gptme core before reaching here.** Core already ships a lot, notably the extensive `gptme-util` CLI with subcommands for context (`index`, `retrieve`, `search-conversations`, `git`, `tree`, `journal`), token counting, chat search, models/providers, LLM helpers, tools, prompts, skills, hooks, MCP, status, snapshots, and session resume. See [`gptme-util` docs](https://gptme.org/docs/cli/gptme-util.html). If a capability isn't in core or here, it may exist as a community plugin — see [Discover more](#discover-more).
 

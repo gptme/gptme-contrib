@@ -1317,6 +1317,34 @@ class TestSessionRecordJudgeFields:
         legacy = getattr(updated, "_legacy_fields", {}) or {}
         assert "llm_judge_cascade_context" not in legacy
 
+    def test_writeback_ignores_wrong_typed_trajectory_ref_values(self, tmp_path: Path) -> None:
+        """A trajectory_ref.json whose values are not strings must not be merged:
+        trajectory_path and harness are str fields on the record."""
+        sess_id = "8f0d6c3e-1b2a-4c5d-9e8f-0a1b2c3d4e5f"
+        (tmp_path / f"{sess_id}.trajectory_ref.json").write_text(
+            json.dumps({"backend": ["codex"], "trajectory_path": 7})
+        )
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(SessionRecord(session_id=sess_id, outcome="productive"))
+
+        with patch(
+            "gptme_sessions.judge.judge_session",
+            return_value={"score": 0.6, "reason": "ok", "model": "m"},
+        ):
+            result = judge_and_writeback(
+                text="session text",
+                category="code",
+                goals="ship useful work",
+                session_id=sess_id,
+                sessions_dir=tmp_path,
+                model="m",
+            )
+
+        assert result["status"] == "ok"
+        updated = SessionStore(sessions_dir=tmp_path).load_all()[0]
+        assert updated.trajectory_path in (None, "")
+        assert updated.harness in (None, "", "unknown")
+
     def test_writeback_merges_trajectory_ref_for_codex(self, tmp_path: Path) -> None:
         """write_alignment_grade merges harness+trajectory_path from trajectory_ref.json
         when the stored record is missing them (codex path)."""

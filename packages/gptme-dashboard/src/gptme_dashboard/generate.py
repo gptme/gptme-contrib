@@ -18,6 +18,7 @@ import logging
 import os
 import posixpath
 import re
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -31,11 +32,20 @@ import nh3
 import yaml  # type: ignore[import-untyped]
 from gptme_agent_utils.frontmatter import split_frontmatter
 from jinja2 import Environment, FileSystemLoader
+from markupsafe import Markup
+
 from markdown_it import MarkdownIt
 from pygments import highlight  # type: ignore[import-untyped]
 from pygments.formatters import HtmlFormatter  # type: ignore[import-untyped]
 from pygments.lexers import TextLexer, get_lexer_by_name  # type: ignore[import-untyped]
 
+from .embed import (
+    _THEME_KEY_RE,
+    DATA_SCHEMA_VERSION,
+    resolve_extra_pages,
+    scan_extra_pages,
+    write_assets,
+)
 from .task_stores import (
     build_dependency_maps,
     get_task_stores as _get_task_stores,
@@ -1151,8 +1161,14 @@ def scan_lessons(workspace: Path, source: str = "") -> list[dict]:
         return []
 
     lessons = []
+    dangling = 0
     for md in sorted(lessons_dir.rglob("*.md")):
         if md.name == "README.md":
+            continue
+        # A fresh agent-template clone without `git submodule update` has
+        # lessons symlinked into a missing submodule; skip what cannot be read.
+        if not md.is_file():
+            dangling += 1
             continue
         rel = md.relative_to(lessons_dir)
         category = rel.parts[0] if len(rel.parts) > 1 else "uncategorized"
@@ -1193,6 +1209,13 @@ def scan_lessons(workspace: Path, source: str = "") -> list[dict]:
 
         lessons.append(entry)
 
+    if dangling:
+        logger.warning(
+            "skipped %d unreadable lesson file(s) under %s (dangling symlinks? "
+            "try `git submodule update --init`)",
+            dangling,
+            lessons_dir,
+        )
     return lessons
 
 
@@ -1316,7 +1339,13 @@ def scan_skills(workspace: Path, source: str = "") -> list[dict]:
         return []
 
     skills = []
-    for skill_md in sorted(skills_dir.rglob("SKILL.md")):
+    dangling = 0
+    # The wildcard keeps dangling symlinks in the results on every Python:
+    # 3.11's rglob drops non-existent matches for a literal name like "SKILL.md".
+    for skill_md in sorted(skills_dir.rglob("SKILL.m[d]")):
+        if not skill_md.is_file():  # dangling symlink (uninitialised submodule)
+            dangling += 1
+            continue
         fm, body = parse_frontmatter(skill_md)
         name = fm.get("name")
         if not isinstance(name, str) or not name:
@@ -1359,6 +1388,13 @@ def scan_skills(workspace: Path, source: str = "") -> list[dict]:
 
         skills.append(entry)
 
+    if dangling:
+        logger.warning(
+            "skipped %d unreadable SKILL.md file(s) under %s (dangling symlinks? "
+            "try `git submodule update --init`)",
+            dangling,
+            skills_dir,
+        )
     return skills
 
 
@@ -1431,15 +1467,8 @@ def scan_readme(workspace: Path) -> dict:
     if not body:
         return {}
 
-    # Extract first non-empty, non-heading paragraph as the preview.
-    preview = ""
-    for para in body.split("\n\n"):
-        para = para.strip()
-        if para and not para.startswith("#") and not para.startswith("!"):
-            preview = para[:300]
-            if len(para) > 300:
-                preview += "…"
-            break
+    # First prose of the README (badges, headings, comments and code skipped).
+    preview = text_excerpt(body, limit=300)
 
     return {"body": body, "preview": preview}
 
@@ -1469,7 +1498,90 @@ def read_workspace_config(workspace: Path, _data: dict | None = None) -> dict:
     if isinstance(prompt, dict) and prompt.get("files"):
         config["prompt_files"] = list(prompt["files"])
 
+    dashboard = _data.get("dashboard", {})
+    if isinstance(dashboard, dict) and dashboard:
+        config["dashboard"] = dashboard
+
     return config
+
+
+_EXCERPT_DROP_RE = re.compile(
+    r"<!--.*?-->|```.*?```|~~~.*?~~~",  # comments and fenced code are not prose
+    re.DOTALL,
+)
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+
+
+def markdown_plain(text: str) -> str:
+    """Flatten inline markdown to text: images dropped, links to their label."""
+    text = _MD_IMAGE_RE.sub("", text)
+    text = _MD_LINK_RE.sub(r"\1", text)
+    return re.sub(r"[*_`]{1,3}", "", text).strip()
+
+
+def text_excerpt(text: str, limit: int = 220, markdown: bool = True) -> str:
+    """First prose of a file as one plain-text line, at most *limit* characters.
+
+    Markdown: frontmatter, headings, fenced code, HTML comments, images/badges and
+    tables are skipped and inline markup is flattened. Other text files: comment
+    and blank lines are skipped.
+    """
+    if markdown:
+        try:
+            _, text = split_frontmatter(text)
+        except ValueError:
+            pass
+        text = _EXCERPT_DROP_RE.sub("\n", text)
+    words: list[str] = []
+    size = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if markdown:
+            if line.startswith(("#", "|", "<", "---", "===")):
+                continue
+            line = re.sub(r"^(>\s*)+", "", line)  # blockquote markers
+            line = re.sub(r"^\[!\w+\]\s*", "", line)  # GitHub admonition tag
+            line = re.sub(r"^([-*+]|\d+\.)\s+", "", line)
+            line = markdown_plain(line)
+            if not line:
+                continue
+        elif line.startswith(("#", ";", "//")):
+            continue
+        words.append(line)
+        size += len(line) + 1
+        if size > limit:
+            break
+    out = " ".join(words)
+    return out if len(out) <= limit else out[: limit - 1].rstrip() + "…"
+
+
+def scan_core_file_excerpts(workspace: Path, files: list) -> dict[str, str]:
+    """Plain-text excerpts of the workspace's core (``[prompt] files``) files.
+
+    Only regular files inside the workspace are read: a ``../`` entry or a
+    symlink that leaves the workspace gets no excerpt.
+    """
+    root = workspace.resolve()
+    excerpts: dict[str, str] = {}
+    for name in files:
+        if not isinstance(name, str) or not name:
+            continue
+        path = (workspace / name).resolve()
+        try:
+            if not path.is_relative_to(root) or not path.is_file():
+                continue
+            if path.stat().st_size > 1_000_000:
+                continue
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        excerpt = text_excerpt(text, markdown=path.suffix.lower() in (".md", ".markdown", ""))
+        if excerpt:
+            excerpts[name] = excerpt
+    return excerpts
 
 
 def detect_github_url(workspace: Path) -> str:
@@ -2105,6 +2217,7 @@ def collect_workspace_data(
     }
 
     workspace_name = config.get("agent_name", workspace.resolve().name)
+    extra_pages, _ = scan_extra_pages(workspace, config.get("dashboard", {}).get("pages"))
 
     return {
         "workspace_name": workspace_name,
@@ -2123,7 +2236,16 @@ def collect_workspace_data(
         "summaries": summaries,
         "stats": stats,
         "lesson_categories": lesson_categories,
+        "extra_pages": extra_pages,
         "core_files": config.get("prompt_files", []),
+        # Opt-in (`[dashboard] core_file_excerpts = true`): core files can be private
+        # notes that a published site should not quote. The README preview is
+        # always shown, since the README itself is rendered in full.
+        "core_file_excerpts": (
+            scan_core_file_excerpts(workspace, config.get("prompt_files", []))
+            if config.get("dashboard", {}).get("core_file_excerpts") is True
+            else {}
+        ),
         "submodules": submodule_names,
         "sources": sources,
         "kpi": kpi,
@@ -2160,8 +2282,19 @@ def generate(
     *,
     codesize: dict | None = None,
     task_stores_from_env: bool = False,
+    stylesheets: Iterable[Path] = (),
+    header_html: str = "",
+    theme_key: str = "",
+    pages: Iterable[str] = (),
 ) -> dict:
     """Generate static HTML dashboard from workspace.
+
+    Hosts that embed the site in their own dashboard can pass *stylesheets*
+    (copied to ``assets/host-N.css`` and linked after ``dashboard.css`` on every
+    page, typically overriding the colour tokens), *header_html* (trusted HTML
+    placed at the top of every page, e.g. the host's nav) and *theme_key* (the
+    ``localStorage`` key of the light/dark choice, to share it with the host).
+    *pages* adds globs to ``[dashboard] pages`` (see :func:`scan_extra_pages`).
 
     Returns the collected workspace data dict so callers can reuse it
     (e.g. for JSON export) without rescanning.
@@ -2179,6 +2312,15 @@ def generate(
         loader=FileSystemLoader(str(template_dir)),
         autoescape=True,
     )
+    env.filters["mdplain"] = markdown_plain
+    stylesheets = list(stylesheets)
+    if theme_key and not _THEME_KEY_RE.match(theme_key):
+        raise ValueError(f"theme key must match {_THEME_KEY_RE.pattern}: {theme_key!r}")
+    env.globals.update(
+        theme_key=theme_key,
+        header_html=Markup(header_html),  # noqa: S704 - operator-supplied partial
+        host_stylesheets=[f"host-{i}.css" for i in range(len(stylesheets))],
+    )
 
     data = collect_workspace_data(
         workspace,
@@ -2190,6 +2332,13 @@ def generate(
 
     if codesize is not None:
         data["codesize"] = codesize
+
+    data["extra_pages"], extra_files = resolve_extra_pages(
+        workspace,
+        read_workspace_config(workspace).get("dashboard", {}).get("pages"),
+        pages,
+        exclude=[output],
+    )
 
     template = env.get_template("index.html")
     readme_html = (
@@ -2220,11 +2369,20 @@ def generate(
     # data["tasks"] (all tasks) is still used below to generate every task's detail page.
     template_ctx = {k: v for k, v in data.items() if k != "tasks"}
     index_html = template.render(
-        **template_ctx, tasks=data["tasks_index"], readme_html=readme_html, feed_url=feed_url
+        **template_ctx,
+        tasks=data["tasks_index"],
+        readme_html=readme_html,
+        feed_url=feed_url,
+        root_prefix="",
     )
 
     output.mkdir(parents=True, exist_ok=True)
     (output / "index.html").write_text(index_html)
+    write_assets(output, stylesheets)
+    for rel in extra_files:
+        dest = output / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(workspace / rel, dest)
 
     # Map repo-relative source paths -> generated pages, so relative links inside
     # detail-page bodies point at real destinations instead of raw .md files.
@@ -2476,8 +2634,11 @@ def generate_json(
     *,
     codesize: dict | None = None,
     task_stores_from_env: bool = False,
+    pages: Iterable[str] = (),
 ) -> str:
     """Generate JSON data dump from workspace.
+
+    *pages* adds globs to ``[dashboard] pages`` for the ``extra_pages`` listing.
 
     If output is provided, writes data.json to that directory.
     Returns the JSON string in all cases.
@@ -2495,6 +2656,11 @@ def generate_json(
             task_stores_from_env=task_stores_from_env,
         )
     )
+    if pages:
+        listed, _ = resolve_extra_pages(
+            workspace, read_workspace_config(workspace).get("dashboard", {}).get("pages"), pages
+        )
+        data = {**data, "extra_pages": listed}
     # Exclude large fields (body, all_keywords) from JSON export — they are only
     # needed for HTML page generation and would bloat data.json unnecessarily.
     _JSON_EXCLUDE = {"body", "all_keywords"}
@@ -2502,6 +2668,7 @@ def generate_json(
     # irrelevant for index search/filtering and dominate task payload size.
     _TASK_JSON_EXTRA_EXCLUDE = _JSON_EXCLUDE | {"next_action", "waiting_for", "depends"}
     export_data = {
+        "schema_version": DATA_SCHEMA_VERSION,
         **data,
         "lessons": [
             {k: v for k, v in lesson.items() if k not in _JSON_EXCLUDE}

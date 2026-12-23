@@ -1,0 +1,39 @@
+# Verbatim CC 2.1.353 `/usage` pane (2026-12-21T05:04Z), usage-window region.
+#
+# What changed from 2.1.319: the all-models reset line carries a trailing
+# annotation (`Resets Dec 22, 4pm (UTC) · day 6 of 7`). The reset-time parser
+# was anchored at end-of-string, so this window lost `resets_in_seconds` and the
+# parser stopped emitting `_pacing` (pace gap reported as unknown).
+
+  Settings  Status   Config   Usage   Stats
+
+  Current week (all models)
+  █████████████████████████████████████  ┃           74% used
+  Resets Dec 22, 4pm (UTC) · day 6 of 7
+
+  Current week (Fable)
+                                         ┃           0% used
+  Resets Dec 22, 4pm (UTC)
+
+  What's contributing to your usage?
+  Approximate · sessions on this computer only
+
+  Last 24h · shares overlap
+
+  59%  See what fills your context · run /context
+
+  Skills, subagents, plugins, and MCP servers
+  No attribution data yet
+  Attribution builds up as you use Claude
+
+  Usage credits
+  Usage credits are off · /usage-credits to turn them on
+
+  Session
+  Estimated cost:         $0.0000
+  Total duration (API):   0s
+  Total duration (wall):  8s
+  Total code changes:     0 lines added, 0 lines removed
+  Usage:                  0 input, 0 output, 0 cache read, 0 cache write
+
+  ←/→ to switch · d to show day · w to show week · esc to close

@@ -53,10 +53,14 @@ def test_unrelated_archived_row_is_not_restored(tmp_path: Path, rotate_mid_write
     assert len(store.load_all(include_archives=True)) == 2
 
 
-def test_judged_row_archived_mid_write_is_not_restored(tmp_path: Path, rotate_mid_write) -> None:
+def test_judged_row_archived_mid_write_is_not_restored(
+    tmp_path: Path, rotate_mid_write, caplog: pytest.LogCaptureFixture
+) -> None:
     store = _store(tmp_path, ("target", OLD), ("recent", RECENT))
-    with rotate_mid_write(store):
+    with rotate_mid_write(store), caplog.at_level("WARNING", logger="gptme_sessions.judge"):
         assert not _judge(store, "target")
+    # The only row for this id was archived; the discarded grade is still logged.
+    assert "Row for target was archived while judging; grade not saved" in caplog.text
     assert [r.session_id for r in store.load_all()] == ["recent"]
     assert len(store.load_all(include_archives=True)) == 2
 

@@ -25,6 +25,7 @@ from .forum import (
     Post,
     find_mentions,
     get_agent_name,
+    load_yaml,
     safe_component,
     write_exclusive,
 )
@@ -599,8 +600,8 @@ def msg_list(
         if end == -1:
             continue
         try:
-            meta = yaml.safe_load(text[3:end]) or {}
-        except yaml.YAMLError:
+            meta = load_yaml(text[3:end]) or {}
+        except (yaml.YAMLError, ValueError):
             continue
         if to_agent and meta.get("to") != to_agent:
             continue

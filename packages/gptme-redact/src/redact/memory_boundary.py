@@ -31,7 +31,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,7 +86,7 @@ _CREDENTIAL_SHAPE = re.compile(
     r"|gh[pousr]_[A-Za-z0-9]{20,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
     r"|AKIA[0-9A-Z]{16}"
-    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|xox[abeprs]-[A-Za-z0-9-]{10,}"
     r")"
 )
 # Report fields may embed assignments in prose or paths rather than at a line
@@ -451,6 +453,7 @@ def classify_file(
                 "layer": "unknown",
                 "name": _safe_metadata(rel.stem),
                 "supersedes": None,
+                "inspected": False,
             },
             migration_preview={
                 "action": "refuse",
@@ -511,7 +514,12 @@ def classify_file(
         classification=classification,
         confidence=confidence,
         rationale=_safe_metadata(rationale),
-        provenance={"layer": layer, "name": name, "supersedes": supersedes},
+        provenance={
+            "layer": layer,
+            "name": name,
+            "supersedes": supersedes,
+            "inspected": inspectable,
+        },
         migration_preview={
             "action": action,
             "target_layer": layer if migrates else None,
@@ -528,6 +536,65 @@ def _validate_root(root: str | Path) -> Path:
     return base
 
 
+def _unreadable_dir_verdict(dir_path: Path, *, base: Path) -> Verdict:
+    """Fail-closed verdict for a directory that could not be listed or searched."""
+    try:
+        rel = dir_path.relative_to(base)
+    except ValueError:
+        rel = Path(dir_path.name)
+    if str(rel) == ".":
+        # The audit root itself failed: name it instead of reporting a bare ".".
+        rel = Path(base.name)
+    return Verdict(
+        path=_safe_metadata(str(rel)),
+        classification="ambiguous_leakage",
+        confidence=0.0,
+        rationale=(
+            "directory could not be listed or searched; contents were not "
+            "inspected; requires operator review"
+        ),
+        provenance={
+            "layer": "unknown",
+            "name": _safe_metadata(rel.name or base.name),
+            "supersedes": None,
+            "inspected": False,
+        },
+        migration_preview={
+            "action": "refuse",
+            "target_layer": None,
+            "warnings": ["directory could not be read; contents were not audited"],
+        },
+    )
+
+
+def _unreadable_file_verdict(file_path: Path, *, base: Path) -> Verdict:
+    """Fail-closed verdict for a file that could not be read."""
+    try:
+        rel = file_path.relative_to(base)
+    except ValueError:
+        rel = Path(file_path.name)
+    return Verdict(
+        path=_safe_metadata(str(rel)),
+        classification="ambiguous_leakage",
+        confidence=0.0,
+        rationale=(
+            "file could not be read; contents were not inspected; "
+            "requires operator review"
+        ),
+        provenance={
+            "layer": "unknown",
+            "name": _safe_metadata(rel.stem or rel.name),
+            "supersedes": None,
+            "inspected": False,
+        },
+        migration_preview={
+            "action": "refuse",
+            "target_layer": None,
+            "warnings": ["file could not be read; contents were not audited"],
+        },
+    )
+
+
 def audit_workspace(root: str | Path) -> AuditResult:
     """Walk ``root`` (or ``root/workspace`` when present) and classify every file.
 
@@ -536,13 +603,80 @@ def audit_workspace(root: str | Path) -> AuditResult:
     """
     base = _validate_root(root)
     workspace = base / "workspace"
-    scan_root = workspace if workspace.is_dir() and not workspace.is_symlink() else base
+    try:
+        has_workspace = workspace.is_dir() and not workspace.is_symlink()
+    except OSError:
+        # An unsearchable base: walk it anyway so onerror records the refusal.
+        has_workspace = False
+    scan_root = workspace if has_workspace else base
+
+    file_paths: set[Path] = set()
+    unreadable_dirs: set[Path] = set()
+    unreadable_files: set[Path] = set()
+
+    def _on_walk_error(err: OSError) -> None:
+        failed = Path(err.filename) if err.filename else scan_root
+        # A subdirectory of a directory already reported unreadable is not an
+        # independent finding: an unsearchable parent still lists its names, so
+        # the walk tries (and fails) to descend into each child. Blame the
+        # parent once instead of reporting unreachable phantom entries.
+        if any(parent in unreadable_dirs for parent in failed.parents):
+            return
+        unreadable_dirs.add(failed)
+
+    for dirpath, dirnames, filenames in os.walk(
+        scan_root, onerror=_on_walk_error, followlinks=False
+    ):
+        current = Path(dirpath)
+        for dirname in dirnames:
+            d_path = current / dirname
+            try:
+                st = os.lstat(d_path)
+            except OSError:
+                # An unsearchable parent is the fault (and an empty one would
+                # otherwise yield no verdict at all); otherwise name the entry.
+                if not os.access(current, os.X_OK):
+                    unreadable_dirs.add(current)
+                else:
+                    unreadable_dirs.add(d_path)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                file_paths.add(d_path)
+        for filename in filenames:
+            f_path = current / filename
+            try:
+                st = os.lstat(f_path)
+            except OSError:
+                if not os.access(current, os.X_OK):
+                    unreadable_dirs.add(current)
+                else:
+                    unreadable_files.add(f_path)
+                continue
+            if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
+                file_paths.add(f_path)
+            elif not stat.S_ISDIR(st.st_mode):
+                # FIFOs, sockets and device nodes cannot be content-audited.
+                unreadable_files.add(f_path)
 
     result = AuditResult()
-    for file_path in sorted(
-        p for p in scan_root.rglob("*") if p.is_symlink() or p.is_file()
-    ):
-        result.verdicts.append(classify_file(file_path, root=base))
+    ordered = sorted(
+        [(p, "file") for p in file_paths]
+        + [(p, "unreadable_dir") for p in unreadable_dirs]
+        + [(p, "unreadable_file") for p in unreadable_files],
+        key=lambda item: item[0],
+    )
+    for path, kind in ordered:
+        if kind == "unreadable_dir":
+            result.verdicts.append(_unreadable_dir_verdict(path, base=base))
+        elif kind == "unreadable_file":
+            result.verdicts.append(_unreadable_file_verdict(path, base=base))
+        else:
+            try:
+                result.verdicts.append(classify_file(path, root=base))
+            except OSError:
+                # A file can be lstat-able yet unreadable (e.g. chmod 000 inside a
+                # readable directory); refuse it instead of aborting the audit.
+                result.verdicts.append(_unreadable_file_verdict(path, base=base))
 
     _mark_conflicts(result)
     return result
@@ -552,6 +686,11 @@ def _mark_conflicts(result: AuditResult) -> None:
     """Detect same-name entries across layers; record resolution by nearest root."""
     by_name: dict[str, list[Verdict]] = {}
     for verdict in result.verdicts:
+        # A refusal that inspected nothing (unreadable directory/file, symlink)
+        # names a filesystem entry, not a memory entry: it cannot substantiate a
+        # cross-layer name collision.
+        if verdict.provenance.get("inspected") is False:
+            continue
         by_name.setdefault(verdict.provenance["name"], []).append(verdict)
 
     for name, verdicts in by_name.items():

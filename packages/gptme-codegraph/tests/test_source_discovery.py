@@ -204,6 +204,101 @@ def test_iter_source_files_indexes_gitignored_directory(tmp_path):
     assert {p.name for p in core._iter_source_files(repo)} == set()
 
 
+def test_iter_source_files_self_ignoring_directory_matches_its_children(tmp_path):
+    # A `.gitignore` of `*` (as .venv and tool caches ship) ignores the
+    # contents but not the directory: targeting it must not return [] while
+    # targeting a child gets the rglob fallback (gptme/gptme-contrib#3585).
+    repo = _repo(tmp_path / "repo")
+    venv = repo / "env"
+    child = venv / "lib" / "site"
+    child.mkdir(parents=True)
+    (venv / ".gitignore").write_text("*\n")
+    (child / "mod.py").write_text("def f():\n    pass\n")
+    assert [p.name for p in core._iter_source_files(child)] == ["mod.py"]
+    assert [p.name for p in core._iter_source_files(venv)] == ["mod.py"]
+    # The repo root still honours the ignore rule.
+    assert core._iter_source_files(repo) == []
+
+
+def test_iter_source_files_self_ignoring_dir_keeping_its_gitignore(tmp_path):
+    # `*` plus `!.gitignore` keeps the .gitignore tracked and is the same
+    # self-ignoring directory as a bare `*`; the re-included file is not a
+    # source and must not change the answer (gptme/gptme-contrib#3616 review).
+    repo = _repo(tmp_path / "repo")
+    env = repo / "env"
+    (env / "lib").mkdir(parents=True)
+    (env / ".gitignore").write_text("*\n!.gitignore\n")
+    (env / "lib" / "mod.py").write_text("def f():\n    pass\n")
+    _git(repo, "add", "-f", "env/.gitignore")
+    assert [p.name for p in core._iter_source_files(env / "lib")] == ["mod.py"]
+    assert [p.name for p in core._iter_source_files(env)] == ["mod.py"]
+
+
+def test_iter_source_files_self_ignoring_dir_with_force_added_file(tmp_path):
+    # `git add -f env/lib/a.py` makes ls-files list one file in a self-ignoring
+    # directory. It must keep the rglob fallback an ignored directory gets, or
+    # b.py disappears from discovery until the file is force-added too
+    # (gptme/gptme-contrib#3616 review).
+    repo = _repo(tmp_path / "repo")
+    env = repo / "env"
+    (env / "lib").mkdir(parents=True)
+    (env / ".gitignore").write_text("*\n")
+    (env / "lib" / "a.py").write_text("def a():\n    pass\n")
+    (env / "lib" / "b.py").write_text("def b():\n    pass\n")
+    _git(repo, "add", "-f", "env/.gitignore", "env/lib/a.py")
+    assert [p.name for p in core._iter_source_files(env)] == ["a.py", "b.py"]
+
+
+def test_iter_source_files_allowlist_with_absent_negated_file(tmp_path):
+    # `*` plus `!keep.py` is an allowlist, not a self-ignoring directory. It
+    # stays one whether or not keep.py exists yet, so the ignored file must
+    # never be indexed just because the negated one is absent
+    # (gptme/gptme-contrib#3616 review).
+    repo = _repo(tmp_path / "repo")
+    pkg = repo / "pkg"
+    pkg.mkdir()
+    (pkg / ".gitignore").write_text("*\n!.gitignore\n!keep.py\n")
+    (pkg / "ignored.py").write_text("def ignored():\n    pass\n")
+    _git(repo, "add", "-f", "pkg/.gitignore")
+    assert core._iter_source_files(pkg) == []
+
+
+def test_iter_source_files_local_source_rule_not_self_ignoring(tmp_path):
+    # A local `*.py` rule ignores every child present today, but it excludes
+    # Python files only: the directory does not ignore its contents. The empty
+    # git listing stays authoritative, and discovery must not flip when an
+    # unignored sibling appears (gptme/gptme-contrib#3616 review).
+    repo = _repo(tmp_path / "repo")
+    pkg = repo / "pkg"
+    pkg.mkdir()
+    (pkg / ".gitignore").write_text("*.py\n")
+    (pkg / "generated.py").write_text("def f():\n    pass\n")
+    assert core._iter_source_files(pkg) == []
+    (pkg / "README.md").write_text("# notes\n")
+    assert core._iter_source_files(pkg) == []
+
+
+def test_iter_source_files_parent_ignored_sources_stay_unindexed(tmp_path):
+    # A parent rule that ignores a directory's sources (`gen/*.py`) is not the
+    # directory ignoring itself. The empty git listing stays authoritative, and
+    # the answer must not depend on unrelated non-source siblings
+    # (gptme/gptme-contrib#3616 review).
+    repo = _repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("gen/*.py\n")
+    gen = repo / "gen"
+    gen.mkdir()
+    (gen / "out.py").write_text("def f():\n    pass\n")
+    assert core._iter_source_files(gen) == []
+    # An untracked non-source sibling leaves it alone ...
+    (gen / "README.md").write_text("# notes\n")
+    assert core._iter_source_files(gen) == []
+    # ... and so does a tracked one.
+    _git(repo, "add", "-f", "gen/README.md")
+    assert core._iter_source_files(gen) == []
+    # The repo root is never treated as self-ignoring either.
+    assert core._iter_source_files(repo) == []
+
+
 def test_iter_source_files_ignored_directory_with_force_added_file(tmp_path):
     # ``git add -f vendor/a.py`` makes ``ls-files`` list one file in an ignored
     # directory; discovery must not flip between "one file" and "all files".
@@ -376,3 +471,21 @@ def test_iter_source_files_descends_into_submodule(tmp_path):
     (repo / "libs" / "mod" / "new.py").write_text("def new():\n    pass\n")
     listed = {p.relative_to(repo).as_posix() for p in core._iter_source_files(repo)}
     assert "libs/mod/new.py" in listed, listed
+
+
+def test_non_utf8_subdirectory_prefix_does_not_raise(tmp_path, monkeypatch):
+    # ``git rev-parse --show-prefix`` prints the raw bytes of the prefix, so a
+    # strict text decode raised UnicodeDecodeError for a non-UTF-8 directory
+    # name below the repo root and indexing that directory failed outright
+    # (gptme/gptme-contrib#3582).
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    d = _repo(tmp_path / "repo")
+    sub = Path(os.fsdecode(bytes(d) + b"/caf\xe9"))
+    try:
+        sub.mkdir()
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("filesystem rejects non-UTF-8 names")
+    (sub / "a.py").write_text("def f():\n    pass\n")
+    assert [p.name for p in core._iter_source_files(sub)] == ["a.py"]

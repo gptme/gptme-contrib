@@ -530,6 +530,29 @@ def test_cli_work_list_agent_filter_with_available(tmp_path, capsys) -> None:
     assert "task-b" not in out, out
 
 
+@pytest.mark.parametrize("ttl", [0, -5])
+def test_claim_rejects_non_positive_ttl(work: WorkClaimManager, ttl: int) -> None:
+    """A non-positive TTL must not take over a claim or silently become the default."""
+    held = work.claim("agent-a", "task-ttl")
+    assert held is not None
+    with pytest.raises(ValueError, match="ttl_minutes must be positive"):
+        work.claim("agent-a", "task-ttl", ttl_minutes=ttl)
+    assert work.get("task-ttl") == held
+
+
+@pytest.mark.parametrize("ttl", ["0", "-5"])
+def test_cli_work_claim_rejects_non_positive_ttl(tmp_path, capsys, ttl: str) -> None:
+    from gptme_coordination.cli import main as cli_main
+
+    db = str(tmp_path / "c.db")
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["--db", db, "work-claim", "alice", "t1", "--ttl", ttl])
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert "claimed" not in captured.out
+    assert "must be a positive number of minutes" in captured.err
+
+
 @pytest.mark.parametrize("failure", ["corrupt-db", "huge-ttl"])
 def test_cli_work_claim_error_is_not_denied(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], failure: str

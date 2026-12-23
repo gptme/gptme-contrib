@@ -1220,13 +1220,21 @@ def write_alignment_grade(
             traj_ref_path = sessions_dir / f"{session_id}.trajectory_ref.json"
             if traj_ref_path.exists():
                 try:
-                    traj_ref = json.loads(traj_ref_path.read_text())
-                    if not record.trajectory_path and traj_ref.get("trajectory_path"):
-                        record.trajectory_path = traj_ref["trajectory_path"]
-                    backend = traj_ref.get("backend")
-                    if backend and (not record.harness or record.harness == "unknown"):
-                        record.harness = backend
-                except (json.JSONDecodeError, OSError):
+                    traj_ref = json.loads(traj_ref_path.read_text(encoding="utf-8"))
+                    if isinstance(traj_ref, dict):
+                        # Both fields are str on the record; a sidecar holding
+                        # another type (list, int) must not be persisted as-is.
+                        ref_path = traj_ref.get("trajectory_path")
+                        if not record.trajectory_path and ref_path and isinstance(ref_path, str):
+                            record.trajectory_path = ref_path
+                        backend = traj_ref.get("backend")
+                        if (
+                            backend
+                            and isinstance(backend, str)
+                            and (not record.harness or record.harness == "unknown")
+                        ):
+                            record.harness = backend
+                except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                     pass
 
         score = normalized.get("score")
@@ -1316,9 +1324,10 @@ def write_alignment_grade(
         # session ID: the verdict was computed from the archived row's
         # trajectory, so stamping it on another row would grade the wrong
         # record (and overwrite its own grade if it has one). Returning False
-        # matches the result for a session that isn't in the store.
-        if rows:
-            logger.warning("Row for %s was archived while judging; grade not saved", session_id)
+        # matches the result for a session that isn't in the store. Reaching
+        # here proves the row was in load_all(), so warn even when no row for
+        # this id remains: that is the archived case, not "never stored".
+        logger.warning("Row for %s was archived while judging; grade not saved", session_id)
         return False
     return False
 

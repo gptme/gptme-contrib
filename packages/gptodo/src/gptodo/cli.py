@@ -107,6 +107,7 @@ from gptodo.browse import (
 )
 from gptodo.gate import parse_gate
 from gptodo.gate_sweep import MAX_INTERVAL
+from gptodo.lint_paths import LintPathResolver
 from gptodo.probe_receipts import last_probe_check
 
 # Import utilities directly from utils
@@ -204,6 +205,9 @@ PARK_SELF_CHECK = (
 
 def _print_park_self_check(name: str) -> None:
     click.echo(PARK_SELF_CHECK.format(name=name), err=True)
+
+
+DEFAULT_LIST_LIMIT = 50
 
 
 @click.group()
@@ -780,8 +784,17 @@ def explain_readiness(task_id: str) -> None:
     default=None,
     help="Exclude tasks in this pool (e.g. '--exclude-pool frontier')",
 )
-def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, exclude_pool):
-    """List all tasks in a table format."""
+@click.option(
+    "--limit",
+    type=click.IntRange(min=0),
+    default=None,
+    help=(
+        "Show at most N tasks (0 = unlimited): the newest N for --sort date, "
+        "the first N otherwise. Default: 50 for the table, unlimited for --json/--jsonl."
+    ),
+)
+def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, exclude_pool, limit):
+    """List tasks in a table (at most 50 by default; --json/--jsonl are unbounded)."""
     console = Console()
     try:
         stores = get_task_stores()
@@ -895,10 +908,21 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
     else:  # default: date
         tasks.sort(key=lambda t: t.created)
 
+    # Bound the output. Machine formats stay complete unless --limit is explicit.
+    filtered_tasks = tasks
+    if limit is None:
+        limit = 0 if (output_json or output_jsonl) else DEFAULT_LIST_LIMIT
+    omitted = 0
+    if limit and len(tasks) > limit:
+        omitted = len(tasks) - limit
+        tasks = tasks[-limit:] if sort == "date" else tasks[:limit]
+
     # JSONL output - one task per line (compact for LLM consumption)
     if output_jsonl:
         for task in tasks:
             print(json.dumps(task_to_dict(task)))
+        if omitted:
+            print(f"{omitted} more task(s) omitted (--limit {limit})", file=sys.stderr)
         return
 
     # JSON output for machine consumption
@@ -907,6 +931,8 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
             "tasks": [task_to_dict(t) for t in tasks],
             "count": len(tasks),
         }
+        if omitted:
+            result["omitted"] = omitted
         print(json.dumps(result, indent=2))
         return
 
@@ -1010,14 +1036,16 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
                 dep_str = ", ".join(dep_strs)
                 console.print(f"  {task_store_key(task)} ({enum_id}) -> {dep_str}")
 
-    # Print summary
+    # Print summary over the whole filtered set, not just the displayed page.
     state_counts: Dict[str, int] = {}
-    for task in tasks:
+    for task in filtered_tasks:
         emoji = STATE_EMOJIS.get(task.state or "untracked", "•")
         state_counts[emoji] = state_counts.get(emoji, 0) + 1
 
     summary = [f"{count} {state}" for state, count in state_counts.items()]
-    console.print(f"\nTotal: {len(tasks)} tasks ({', '.join(summary)})")
+    console.print(f"\nTotal: {len(filtered_tasks)} tasks ({', '.join(summary)})")
+    if omitted:
+        console.print(f"{omitted} more task(s) omitted; --limit 0 shows all.")
 
 
 @cli.command("browse-list", hidden=True)
@@ -7495,18 +7523,8 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
 
     # Validate paths directly: load_tasks drops unparseable files, which would
     # silently turn a malformed staged task into a successful pre-commit check.
-    paths: list[Path] = []
-    if task_files:
-        for file in task_files:
-            path = Path(file)
-            if not path.is_absolute():
-                if str(path).startswith("tasks/"):
-                    path = repo_root / path
-                else:
-                    path = tasks_dir / path
-            paths.append(path)
-    else:
-        paths = sorted(tasks_dir.glob("*.md"))
+    resolver = LintPathResolver(repo_root, tasks_dir, explicit=bool(task_files))
+    paths = resolver.resolve_all(task_files) if task_files else sorted(tasks_dir.glob("*.md"))
 
     if not paths:
         if output_json:
@@ -7515,26 +7533,22 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             console.print("[yellow]No tasks found[/]")
         return
 
-    # Resolved once, not per task: the workspace pyproject is read from disk on
-    # every call, and this loop runs over every task in the repo.
-    known_fields = resolve_known_frontmatter_fields(repo_root)
-
-    from gptodo.gate_watch import task_exists_lookup
-
-    # The same lookup ``gate sweep`` uses for a bare ``waiting_for`` id, with
-    # the tree scanned once for the whole run instead of once per waiting task.
-    task_exists = task_exists_lookup(tasks_dir)
+    # Explicit paths are reported the way the user named them (relative to
+    # cwd), which also keeps same-stem files from two repos distinguishable.
+    # A no-argument sweep still reports paths relative to the workspace root.
+    display_base = resolver.display_base
 
     # Collect findings across all tasks
     all_findings: list[dict] = []
     for path in paths:
+        known_fields, task_exists = resolver.repo_context(path)
         # Schema errors — always fatal.
         schema_warnings: list[str] = []
         for error_msg in validate_schema(path, collect_warnings=schema_warnings):
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, display_base),
                     "severity": "error",
                     "field": "-",
                     "message": error_msg,
@@ -7545,7 +7559,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, display_base),
                     "severity": "warning",
                     "field": "-",
                     "message": warning_msg,
@@ -7563,7 +7577,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, display_base),
                     "severity": severity,
                     "field": field,
                     "message": message,
@@ -7592,7 +7606,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
 
     console.print(
         f"\n[bold]Frontmatter lint — {len(all_findings)} finding(s) across "
-        f"{len({f['task'] for f in all_findings})} task(s):[/]"
+        f"{len({f['path'] for f in all_findings})} task(s):[/]"
     )
     if error_count:
         console.print(f"  [bold red]{error_count}[/] schema error(s)")
@@ -7605,14 +7619,15 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     if waiting_count:
         console.print(f"  [yellow]{waiting_count}[/] waiting-stock warning(s) (gate sweep)")
 
-    # Group findings by task for readable output
-    by_task: Dict[str, list] = {}
+    # Group by path, not stem: one run may cover two repos holding same-named
+    # files, and grouping by stem would merge their findings under one heading.
+    by_path: Dict[str, list] = {}
     for f in all_findings:
-        by_task.setdefault(f["task"], []).append(f)
+        by_path.setdefault(f["path"], []).append(f)
 
-    for task_name in sorted(by_task.keys()):
-        console.print(f"\n[bold]{task_name}[/] ({by_task[task_name][0]['path']}):")
-        for f in by_task[task_name]:
+    for finding_path in sorted(by_path.keys()):
+        console.print(f"\n[bold]{by_path[finding_path][0]['task']}[/] ({finding_path}):")
+        for f in by_path[finding_path]:
             if f["severity"] == "error":
                 console.print(f"  [bold red]ERROR[/] {f['message']}")
             elif f["severity"] == "warning":

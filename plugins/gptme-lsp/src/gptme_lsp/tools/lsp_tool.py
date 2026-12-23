@@ -23,6 +23,7 @@ rust-analyzer (Rust), and any other LSP-compliant server.
 """
 
 import logging
+import re
 import shutil
 import subprocess
 from collections.abc import Generator
@@ -462,6 +463,35 @@ def _get_lsp_callees(
     return target, callees
 
 
+# Trailing arguments that may follow the path or position in ``target``,
+# as (pattern, maximum count). Actions not listed take a single argument.
+_TARGET_SUFFIXES = {
+    "rename": (r"\S+", 1),  # new_name
+    "actions": (r"\d+:\d+", 1),  # end_line:end_col
+    "format": (r"\d+|(?i:tabs|spaces)", 2),  # tab_size, tabs|spaces
+    "hints": (r"\d+|\d*:\d*", 1),  # start:end
+    "tokens": (r"\d+|\d*:\d*", 1),  # start:end
+}
+
+
+def _split_target(action: str, target: str) -> list[str]:
+    """Split a native tool call's ``target`` into arguments, keeping paths whole."""
+    head = target.strip()
+    if not head:
+        return []
+    pattern, count = _TARGET_SUFFIXES.get(action.lower(), ("", 0))
+    suffixes: list[str] = []
+    while len(suffixes) < count:
+        parts = head.rsplit(maxsplit=1)
+        if len(parts) < 2 or not re.fullmatch(pattern, parts[1]):
+            break
+        head = parts[0]
+        suffixes.insert(0, parts[1])
+    if len(head) > 1 and head[0] == head[-1] and head[0] in "\"'":
+        head = head[1:-1]
+    return [head, *suffixes]
+
+
 def execute(
     code: str | None,
     args: list[str] | None,
@@ -481,7 +511,10 @@ def execute(
     """
     if not args and kwargs and kwargs.get("action"):
         # Native tool calls pass the declared parameters as kwargs, not args.
-        args = [kwargs["action"], *(kwargs.get("target") or "").split()]
+        args = [
+            kwargs["action"],
+            *_split_target(kwargs["action"], kwargs.get("target") or ""),
+        ]
     if args is None or not args:
         return Message(
             "system",

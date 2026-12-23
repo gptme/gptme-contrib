@@ -50,7 +50,7 @@ the spec it must satisfy.
     },
     "provenance": {
       "type": "object",
-      "required": ["layer", "name"],
+      "required": ["layer", "name", "inspected"],
       "properties": {
         "layer": {
           "type": "string",
@@ -64,6 +64,10 @@ the spec it must satisfy.
         "supersedes": {
           "type": ["string", "null"],
           "description": "Name of an entry this one supersedes, if any."
+        },
+        "inspected": {
+          "type": "boolean",
+          "description": "False when the entry's content was never inspected (unreadable directory or file, symlink, non-UTF-8 content). Its name is a filesystem entry, not a memory entry, so it never counts as a cross-layer name collision."
         }
       }
     },

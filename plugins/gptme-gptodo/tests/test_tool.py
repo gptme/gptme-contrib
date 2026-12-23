@@ -24,3 +24,26 @@ def test_functions_registered():
         "add_task",
     }
     assert func_names == expected
+
+
+def test_list_tasks_requests_unbounded_output(monkeypatch):
+    """The tool hands the whole listing to the agent.
+
+    `gptodo list` now bounds its table to the newest 50 tasks by default, which
+    would silently hide older tasks from an agent using this tool.
+    """
+    from gptme_gptodo.tools import gptodo_tool
+
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run(*args: str, timeout: int = 30) -> str:
+        calls.append(args)
+        return ""
+
+    monkeypatch.setattr(gptodo_tool, "_run_gptodo", fake_run)
+    gptodo_tool.list_tasks(state="all")
+    gptodo_tool.list_tasks()
+    assert calls == [
+        ("list", "--limit", "0"),
+        ("list", "--limit", "0", "--active-only"),
+    ]

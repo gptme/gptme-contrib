@@ -46,7 +46,7 @@ from urllib.parse import quote
 
 from gptme_agent_utils.shell import gh_json, gh_paginated_list
 
-from gptme_review import lifecycle, peer_hooks
+from gptme_review import lifecycle, marker_store, peer_hooks
 from gptme_review import routing as _routing
 from gptme_review.core import (
     CONSENSUS_MIN_AGREEMENT,
@@ -94,6 +94,7 @@ from gptme_review.core import (
 )
 from gptme_review.demotions import demoted_thread_identities
 from gptme_review.disposition_race import dispositions_only_change
+from gptme_review.disposition_stamps import collect_dispositions, disposition_after
 from gptme_review.file_level_threads import post_file_level_comments
 from gptme_review.finding_anchors import (
     published_finding_comment_ids as _anchor_finding_comments,
@@ -125,6 +126,12 @@ from gptme_review.shard import (
     sharding_note,
     split_file_sections,
 )
+from gptme_review.shard import section_path as _shard_section_path
+from gptme_review.suppressions import (
+    merge_suppressions,  # noqa: F401 - used by the cloned review_main
+    select_suppression,
+    trusted_reply_bodies,
+)
 from gptme_review.sweep import SweepIdentity, _is_reviewer_comment
 
 #: Imported for ``review_main``, whose functions are cloned into this module's
@@ -136,6 +143,7 @@ from gptme_review.sweep_outcome import (  # noqa: F401
     print_error,
     single_line,
 )
+from gptme_review.thread_fetch import ThreadListUnreadable, fetch_thread_list
 
 #: Imported for ``review_main``, which reaches them only through ``_io``: a peer
 #: bound with :func:`default_io` falls back to these module globals.
@@ -283,17 +291,11 @@ def _find_all_marker_comments(repo: str, number: int) -> list[dict]:
     spending a review on a PR already reviewed at head, reporting a vanished
     marker mid-publish, or stacking a duplicate one.
     """
-    parsed = _io.gh_json(
-        ["api", f"repos/{repo}/issues/{number}/comments", "--paginate", "--slurp"]
-    )
-    if not isinstance(parsed, list):
+    comments = marker_store.read_candidates(_io.gh_json, _io.run, repo, number)
+    if comments is None:
         raise ReviewError(
             f"cannot read {repo}#{number} comments (GitHub API refused or failed)"
         )
-    if all(isinstance(page, list) for page in parsed):
-        comments: list[object] = [item for page in parsed for item in page]
-    else:
-        comments = list(parsed)
     return [
         c
         for c in comments
@@ -361,6 +363,17 @@ def find_marker_comment(repo: str, number: int, *, cleanup: bool = True) -> dict
         f"warn: {repo}#{number} has {len(all_markers)} marker comments — cleaning duplicates",
         file=sys.stderr,
     )
+    # A review-stored marker's edit time comes from GraphQL, and submission time
+    # would retire a finished verdict in favour of a newer unfinished one. Without
+    # it there is no safe keeper, so refuse rather than guess.
+    if any(
+        c.get(marker_store.STORE_KEY) == marker_store.REVIEW_STORE
+        and not c.get("updated_at")
+        for c in all_markers
+    ):
+        raise ReviewError(
+            f"cannot read {repo}#{number} comments (review edit times unavailable)"
+        )
     all_markers.sort(
         key=lambda c: c.get("updated_at") or c.get("created_at") or "",
         reverse=True,
@@ -368,7 +381,13 @@ def find_marker_comment(repo: str, number: int, *, cleanup: bool = True) -> dict
     keeper: dict = all_markers[0]
     if cleanup:
         for stale in all_markers[1:]:
-            _io._delete_marker_comment(repo, stale["id"])
+            if stale.get(marker_store.STORE_KEY) == marker_store.REVIEW_STORE:
+                # Best effort, like the delete: the keeper is chosen either way.
+                marker_store.update_marker(
+                    _io.run, repo, number, stale, marker_store.RETIRED_REVIEW_BODY
+                )
+            else:
+                _io._delete_marker_comment(repo, stale["id"])
     return keeper
 
 
@@ -721,27 +740,9 @@ def record_unreviewable(
     )
 
     if existing:
-        proc = _io.run(
-            [
-                "gh",
-                "api",
-                "--method",
-                "PATCH",
-                f"repos/{repo}/issues/comments/{existing['id']}",
-                "-f",
-                f"body={body}",
-            ],
-        )
+        proc = marker_store.update_marker(_io.run, repo, number, existing, body)
     else:
-        proc = _io.run(
-            [
-                "gh",
-                "api",
-                f"repos/{repo}/issues/{number}/comments",
-                "-f",
-                f"body={body}",
-            ],
-        )
+        proc, _ = marker_store.create_marker(_io.gh_json, _io.run, repo, number, body)
     if proc.returncode != 0:
         # Non-fatal: the review has already failed, and failing to record WHY
         # only costs a retry next sweep — the pre-existing behaviour.
@@ -933,9 +934,17 @@ def publish_review(
         isinstance(entry, dict) and entry.get("non_blocking") is True
         for entry in advisories
     ):
+        try:
+            threads = _io.fetch_review_threads(repo, number)
+        except ReviewError as exc:
+            # Unreadable thread state would make the demotion aliases wrong;
+            # refuse the run like the marker read below, keeping the bool
+            # contract so direct hosts skip cleanly instead of crashing.
+            print_error(f"error: {exc}; not publishing this run")
+            return False
         aliases = demoted_thread_identities(
             final_state,
-            _io.fetch_review_threads(repo, number),
+            threads,
             reviewer_login=_io.REVIEWER_IDENTITY.login,
             marker_namespace=_io.MARKER_NAMESPACE,
         )
@@ -1071,44 +1080,21 @@ def publish_review(
                 completed_body = marker_body(summary_body, completed_state)
                 print("note: rebased onto a disposition re-render made mid-review")
 
-        summary_id: int | None = None
         if current is not None:
-            raw_id = current.get("id")
-            summary_id = raw_id if isinstance(raw_id, int) else None
-            if summary_id is None:
+            summary: Mapping[str, object] = current
+            if not isinstance(current.get("id"), int):
                 print(
                     "error: existing review marker has no numeric id", file=sys.stderr
                 )
                 return False
-            provisional = _io.run(
-                [
-                    "gh",
-                    "api",
-                    "--method",
-                    "PATCH",
-                    f"repos/{repo}/issues/comments/{summary_id}",
-                    "-f",
-                    f"body={provisional_body}",
-                ]
+            provisional = marker_store.update_marker(
+                _io.run, repo, number, current, provisional_body
             )
         else:
-            provisional = _io.run(
-                [
-                    "gh",
-                    "api",
-                    f"repos/{repo}/issues/{number}/comments",
-                    "-f",
-                    f"body={provisional_body}",
-                    "--jq",
-                    ".id",
-                ]
+            provisional, summary = marker_store.create_marker(
+                _io.gh_json, _io.run, repo, number, provisional_body
             )
-            if provisional.returncode == 0:
-                try:
-                    summary_id = int(provisional.stdout.strip())
-                except ValueError:
-                    summary_id = None
-        if provisional.returncode != 0 or summary_id is None:
+        if provisional.returncode != 0 or summary.get("id") is None:
             print_error(
                 f"error posting provisional summary: {provisional.stderr[-300:]}"
             )
@@ -1231,18 +1217,8 @@ def publish_review(
             datetime.now(UTC).isoformat().replace("+00:00", "Z")
         )
         completed_body = marker_body(summary_body, completed_state)
-        final = _io.run(
-            [
-                "gh",
-                "api",
-                "--method",
-                "PATCH",
-                f"repos/{repo}/issues/comments/{summary_id}",
-                "-f",
-                f"body={completed_body}",
-                "--jq",
-                ".html_url",
-            ]
+        final = marker_store.update_marker(
+            _io.run, repo, number, summary, completed_body, "--jq", ".html_url"
         )
         if final.returncode != 0:
             print_error(f"error finalizing review summary: {final.stderr[-300:]}")
@@ -1364,13 +1340,10 @@ def all_dispositions(comments: Sequence[Mapping[str, object]]) -> dict[str, dict
     a re-render can show a reader *why* a finding is settled, not just that it
     is. Read off the PR itself, same as `disposed_fingerprints`: a crashed run
     or a different session sees the same state. Later replies win on a
-    duplicate fingerprint (should not happen — `dispose()` is idempotent — but
-    last-write-wins is the least surprising tiebreak if it ever does).
+    duplicate fingerprint; ``by_root`` also retains the latest stamp for each
+    thread so a historical collision cannot overwrite the own thread's proof.
     """
-    out: dict[str, dict] = {}
-    for _, stamp in iter_disposition_stamps(comments):
-        out[str(stamp["fp"])] = stamp
-    return out
+    return collect_dispositions(iter_disposition_stamps(comments))
 
 
 #: Phrases that mark a reply as *rejecting* a finding rather than accepting it.
@@ -1516,6 +1489,11 @@ def _classify_review_comments(
     ride on that: a quote-reply ("> <our finding>\\n\\nNot a bug") must not be
     misread as another finding of ours, and a second root-level finding must not
     be miscounted as a reply to the first.
+
+    A root counts as a finding only when its author is the reviewer login. The
+    fp marker is public: anyone can post a fake root and a dismissal-phrase
+    reply, and without this check `rejected_findings` would stamp that root as
+    a newer anchor and move the diff guard (#3610).
     """
     ours: dict[int, dict] = {}
     replies: dict[int, list[str]] = {}
@@ -1528,7 +1506,11 @@ def _classify_review_comments(
             continue
         entry = _thread_entry(body)
         cid = c.get("id")
-        if entry is not None and isinstance(cid, int):
+        if (
+            entry is not None
+            and isinstance(cid, int)
+            and _is_reviewer_comment(c, _io.REVIEWER_IDENTITY)
+        ):
             ours[cid] = entry
     return ours, replies
 
@@ -1542,8 +1524,14 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
     dismisses on its own, resolved or not. See `filter_suppressed` for why
     "raised once, never again" would hide real unfixed bugs behind a 5/5.
     """
-    ours, replies = _classify_review_comments(comments)
+    ours, _ = _classify_review_comments(comments)
+    replies = trusted_reply_bodies(
+        comments,
+        is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
+        is_machine=_is_machine_comment,
+    )
     posted_at = _comment_posting_heads(comments)
+    posted_when = _comment_posting_times(comments)
     out: list[dict] = []
     for cid, entry in ours.items():
         if not any(is_rejection(b) for b in replies.get(cid, ())):
@@ -1555,8 +1543,37 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
         head = posted_at.get(cid)
         if head and "head" not in dismissed:
             dismissed["head"] = head
+        # When the *finding* was posted, not when the dismissal reply was: the
+        # ledger replays every historical rejecting thread on each sweep, so
+        # `merge_suppressions` needs an order. The anchor is the right one — a
+        # re-raised finding is a new thread with a newer anchor, while a late
+        # reply on an old thread must not outrank the newer thread's dismissal.
+        anchor_at = posted_when.get(cid)
+        if anchor_at:
+            dismissed["anchor_at"] = anchor_at
         out.append(dismissed)
     return out
+
+
+def _comment_posting_times(comments: Sequence[Mapping[str, object]]) -> dict[int, str]:
+    """``{root comment id: created_at}`` for the reviewer's finding comments.
+
+    Used to order dismissal entries: a replayed thread from an older anchor
+    must not overwrite the ledger's dismissal from a newer one. Third-party
+    roots carrying the fp marker are ignored — they must not become anchors.
+    """
+    times: dict[int, str] = {}
+    for c in comments:
+        cid = c.get("id")
+        created = str(c.get("created_at") or "")
+        if (
+            isinstance(cid, int)
+            and created
+            and _thread_entry(str(c.get("body") or ""))
+            and _is_reviewer_comment(c, _io.REVIEWER_IDENTITY)
+        ):
+            times[cid] = created
+    return times
 
 
 def _comment_posting_heads(comments: Sequence[Mapping[str, object]]) -> dict[int, str]:
@@ -1622,7 +1639,9 @@ def guarded_filter_suppressed(
     The PR diff must never be the guard's input: it always contains the lines a
     finding was written against, so it would re-enable every suppression. Each
     muted finding is instead re-checked against the incremental diff from the
-    commit its dismissal was anchored to (``entry["head"]``) up to ``head_sha``.
+    commit its *selected* dismissal was anchored to (``select_suppression``'s
+    ``entry["head"]``) up to ``head_sha``. Checking an older matching dismissal
+    would revive a finding a human has already re-dismissed against later code.
     Unstamped entries, and entries whose diff cannot be decided, keep
     suppressing — the library's own default.
 
@@ -1635,7 +1654,11 @@ def guarded_filter_suppressed(
     diffs: dict[str, str | None] = {}
     revived: set[int] = set()
     for f in muted:
-        entry = next((e for e in suppressed if matches_entry(f, e)), None)
+        # Anchor on the entry that actually muted the finding: the newest
+        # dismissal. Checking an older one would revive a finding a human has
+        # already re-dismissed against later code (#3610 P1). A re-dismissal
+        # refreshes the anchor in `merge_suppressions`.
+        entry = select_suppression(f, suppressed)
         base = str((entry or {}).get("head") or "")
         if (
             not entry
@@ -1979,13 +2002,24 @@ def fetch_review_threads(
     Pass `_out_declared_total=container` (a single-element list) to receive the
     GitHub-declared thread count after the call.  Useful for callers that need to
     distinguish "thread genuinely absent" from "GitHub eventual-consistency lag".
+
+    Raises `ReviewError` when no attempt read the complete list — any page
+    failed, a cursor was missing, the page cap was hit, or GraphQL returned
+    `errors`. An unreadable or truncated list is never treated as empty. If an
+    earlier attempt was readable, its result is returned instead.
     """
     owner, _, name = repo.partition("/")
 
-    def _fetch_once() -> tuple[list[dict], int | None]:
+    def _fetch_once() -> tuple[list[dict], int | None, bool]:
         threads: list[dict] = []
         cursor: str | None = None
         declared_total: int | None = None
+        # Only a pagination that reaches `hasNextPage == false` is a readable
+        # list. Every other exit — a failed later page, a missing cursor, the
+        # page cap, or a GraphQL `errors` array alongside partial data — yields
+        # a silently truncated list, which must not be mistaken for "all
+        # threads" (gptme-contrib#3575, erbot review 2026-12-22).
+        complete = False
         for _ in range(MAX_THREAD_PAGES):
             cmd = [
                 "api",
@@ -2004,10 +2038,16 @@ def fetch_review_threads(
             data = _io.gh_json(cmd)
             if not isinstance(data, dict):
                 break
+            if data.get("errors"):
+                # GraphQL can serve partial `data` alongside a non-empty
+                # `errors` array; the missing portion would be dropped.
+                break
             pr = (
                 ((data.get("data") or {}).get("repository") or {}).get("pullRequest")
             ) or {}
-            block = pr.get("reviewThreads") or {}
+            block = pr.get("reviewThreads")
+            if not isinstance(block, dict):
+                break
             if declared_total is None:
                 raw_count = block.get("totalCount")
                 if isinstance(raw_count, int):
@@ -2018,15 +2058,22 @@ def fetch_review_threads(
                 threads.append(_thread_node_to_dict(node))
             page = block.get("pageInfo") or {}
             if not page.get("hasNextPage"):
+                complete = True
                 break
             cursor = page.get("endCursor")
             if not cursor:
                 break
 
+        readable = complete
+
         # Supplement: GitHub's eventual consistency can cause `first:100` to return
         # fewer nodes than totalCount for a just-published thread. Fetch from the
         # tail with `last:` to capture the missing ones, deduplicated by id.
-        if isinstance(declared_total, int) and declared_total > len(threads):
+        if (
+            complete
+            and isinstance(declared_total, int)
+            and declared_total > len(threads)
+        ):
             missing = min(declared_total - len(threads), _MAX_SUPPLEMENT_THREADS)
             tail_cmd = [
                 "api",
@@ -2057,24 +2104,21 @@ def fetch_review_threads(
                     if str(node["id"]) in seen_ids:
                         continue
                     threads.append(_thread_node_to_dict(node))
-        return threads, declared_total
+        return threads, declared_total, readable
 
-    threads: list[dict] = []
-    declared_total: int | None = None
-    for attempt in range(_max_retries):
-        threads, declared_total = _fetch_once()
-        if declared_total is None or declared_total <= len(threads):
-            break
-        if attempt < _max_retries - 1:
-            print(
-                f"WARNING: fetch_review_threads({repo}#{number}): fetched "
-                f"{len(threads)}/{declared_total} threads — GitHub eventual-consistency "
-                f"lag (both first: and last: queries missed a recently-published "
-                f"thread). Retrying in {_retry_delay:.0f}s (attempt {attempt + 1}/"
-                f"{_max_retries}).",
-                file=sys.stderr,
-            )
-            time.sleep(_retry_delay)
+    # An unreadable list is not an empty one: returning [] would re-post
+    # findings that already have live threads, lose dismissal memory and leave
+    # superseded threads open. Same contract as `_find_all_marker_comments`.
+    try:
+        threads, declared_total = fetch_thread_list(
+            _fetch_once,
+            label=f"fetch_review_threads({repo}#{number})",
+            subject=f"{repo}#{number}",
+            max_retries=_max_retries,
+            retry_delay=_retry_delay,
+        )
+    except ThreadListUnreadable as exc:
+        raise ReviewError(str(exc)) from exc
 
     # Warn if the retries still didn't recover all threads — both first: and
     # last: queries can miss a freshly-published thread during GitHub's
@@ -2397,6 +2441,8 @@ def build_disposition_rows(
     auto_resolved: Collection[str] = (),
     expected_author: str | None = None,
     non_blocking_findings: Sequence[Mapping[str, object]] = (),
+    finding_comment_ids: Mapping[str, object] | None = None,
+    completed_at: object = None,
 ) -> list[dict]:
     """One row per our own finding thread, current head or not.
 
@@ -2417,7 +2463,16 @@ def build_disposition_rows(
     flagged lines changed after the finding was posted. A retired thread on
     unchanged lines keeps blocking until a reply disposes it
     (ErikBjare/bob#1810, gptme/gptme-cloud#1430).
+    ``finding_comment_ids`` is the same marker's fp -> root inline comment id
+    map. A resolved, outdated thread with that root is the finding's own
+    thread (the author pushed a fix and it was disposed), so it still anchors
+    the finding (gptme/gptme-contrib#3485).
     """
+    own_roots = {
+        str(fp): root
+        for fp, root in (finding_comment_ids or {}).items()
+        if type(root) is int
+    }
     current_fps = (
         {
             str(f.get("fp"))
@@ -2455,11 +2510,18 @@ def build_disposition_rows(
         # An unresolved thread with no replies cannot carry a disposition stamp
         # of its own; do not let an older disposed thread that shares `fp`
         # silently clear it.
-        disp = (
-            dispositions.get(fp)
-            if (t.get("isResolved") or t.get("replyCount"))
-            else None
-        )
+        thread_disp = dispositions.get(fp)
+        if (
+            thread_disp
+            and fp in own_roots
+            and own_roots[fp] == t.get("root_comment_id")
+        ):
+            by_root = thread_disp.get("by_root")
+            if isinstance(by_root, dict):
+                # No fallback: a stamp that is not on this root belongs to a
+                # colliding thread and must not dispose this one.
+                thread_disp = by_root.get(str(t.get("root_comment_id")))
+        disp = thread_disp if (t.get("isResolved") or t.get("replyCount")) else None
         outdated = t.get("isOutdated") is True
         superseded = bool(
             current_fps is not None
@@ -2469,6 +2531,8 @@ def build_disposition_rows(
         )
         row = {
             "fp": fp,
+            "own_thread": own_roots.get(fp) is not None
+            and t.get("root_comment_id") == own_roots[fp],
             "file": entry.get("file") or "",
             "line": entry.get("line"),
             "severity": severity,
@@ -2508,8 +2572,21 @@ def build_disposition_rows(
             # outdated thread. Exception: a fingerprint in `auto_resolved` is a
             # reopened hold `retain_reopened_holds` kept under its own thread,
             # so that thread (and its disposition) is the finding's anchor.
+            # The marker's own thread (`finding_comment_ids`) also anchors it
+            # once a pushed fix made it outdated and a disposition reply on
+            # that thread resolved it (gptme/gptme-contrib#3485). A colliding
+            # thread has another root. Bind the stamp to that root as well:
+            # an ordinary reply must not borrow a colliding thread's stamp.
             covered = fp in auto_resolved or any(
-                not (r.get("isResolved") and r.get("isOutdated")) for r in prior_rows
+                (
+                    r.get("own_thread")
+                    and r.get("replied")
+                    and r.get("disposition")
+                    and r["disposition"].get("root_comment_id") == own_roots[fp]
+                    and disposition_after(r["disposition"], completed_at)
+                )
+                or not (r.get("isResolved") and r.get("isOutdated"))
+                for r in prior_rows
             )
             if covered:
                 continue
@@ -4397,30 +4474,15 @@ def _diff_deletes_whole_file(file_diff: list[str]) -> bool:
 def _diff_section_path(section: list[str]) -> str | None:
     """The repository-relative new-side path of one ``diff --git`` section.
 
-    Read from the section's ``+++ b/<path>`` line, not by splitting the
-    ``diff --git a/<old> b/<new>`` header. Git does not escape spaces in
-    paths, so a path that itself contains `` b/ `` (legal) makes that split
-    land mid-path; the section is then keyed under a name no caller looks up
-    and a genuinely visual change is silently exempted from rule 1c. Only the
-    header region is scanned — an added line whose content starts with
-    ``+ b/`` renders as ``+++ b/`` inside a hunk.
-
-    A deletion has ``+++ /dev/null``, so it falls back to the ``--- a/<path>``
-    name that `_diff_deletes_whole_file` expects.
+    Delegates to the shard parser that builds ``touched_files``, so the two
+    always key a file the same way. That parser reads ``+++ b/<path>`` rather
+    than splitting the ``diff --git`` header (Git does not escape spaces, so a
+    path containing `` b/ `` would split mid-path), decodes Git's C-quoting
+    (``+++ "b/B\\303\\274tton.tsx"`` for a non-ASCII name, gptme-contrib#3576),
+    scans only the header region, and falls back to ``--- a/<path>`` for a
+    deletion, as `_diff_deletes_whole_file` expects.
     """
-    new_path: str | None = None
-    old_path: str | None = None
-    for raw in section:
-        if raw.startswith("@@"):
-            break
-        if raw.startswith("+++ b/"):
-            new_path = raw[len("+++ b/") :]
-        elif raw.startswith("--- a/"):
-            old_path = raw[len("--- a/") :]
-    chosen = new_path if new_path is not None else old_path
-    if chosen is None:
-        return None
-    return chosen.split("\t", 1)[0].rstrip() or None
+    return _shard_section_path(section) or None
 
 
 def _check_visual_screenshot(

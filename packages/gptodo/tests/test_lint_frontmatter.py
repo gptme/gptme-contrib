@@ -559,3 +559,166 @@ def test_known_fields_include_all_documented_ones() -> None:
         f"gptodo edit exposes fields not in KNOWN_FRONTMATTER_FIELDS: {missing}. "
         "Add them to gptodo/utils.py to avoid spurious lint warnings."
     )
+
+
+@pytest.mark.parametrize("env_var", ["GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"])
+def test_lint_explicit_path_reads_the_named_file_not_the_env_repo(
+    tmp_path: Path, monkeypatch, env_var: str
+) -> None:
+    """A pre-commit hook passes cwd-relative paths; a same-named task in the
+    repo the environment points at must not be linted in their place."""
+    for name in ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    other, here = tmp_path / "other", tmp_path / "here"
+    for repo, state in ((other, "active"), (here, "bogus")):
+        (repo / "tasks" / "archive").mkdir(parents=True)
+        for directory in (repo / "tasks", repo / "tasks" / "archive"):
+            _write(directory, "x", f"---\nstate: {state}\ncreated: 2026-11-13\n---\n# T\n")
+    monkeypatch.setenv(env_var, str(other / "tasks" if env_var == "GPTODO_TASKS_DIR" else other))
+    monkeypatch.chdir(here)
+
+    for name in ("tasks/x.md", "tasks/archive/x.md"):
+        result = CliRunner().invoke(cli, ["lint", name])
+        assert result.exit_code == 1, result.output
+        assert "bogus" in result.output
+
+    # A name that is not a file under cwd still resolves in the configured repo.
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli, ["lint", "tasks/x.md"])
+    assert result.exit_code == 0, result.output
+
+    # A bare name means the task even when cwd holds a file of that name. The
+    # cwd file is invalid, so linting it would exit 1: exit 0 proves it wasn't.
+    (tmp_path / "x.md").write_text("---\nstate: bogus\ncreated: 2026-11-13\n---\n# T\n")
+    result = CliRunner().invoke(cli, ["lint", "x.md"])
+    assert result.exit_code == 0, result.output
+    assert "bogus" not in result.output
+
+
+@pytest.mark.parametrize("env_var", ["GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"])
+def test_lint_nested_archive_reads_fields_from_the_holding_repo(
+    tmp_path: Path, monkeypatch, env_var: str
+) -> None:
+    """The tasks tree nests arbitrarily (tasks/archive/<year>/x.md); the holder
+    rebinding must find `tasks` above the archive, not one level up."""
+    for name in ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    other, here = tmp_path / "other", tmp_path / "here"
+    for repo in (other, here):
+        (repo / "tasks" / "archive" / "2025").mkdir(parents=True)
+    # Only `here` registers the extra field the archived task uses.
+    (here / "pyproject.toml").write_text(
+        '[tool.gptodo]\nextra_frontmatter_fields = ["custom_field"]\n'
+    )
+    _write(
+        here / "tasks" / "archive" / "2025",
+        "x",
+        "---\nstate: active\ncreated: 2026-11-13\ncustom_field: v\n---\n# T\n",
+    )
+    monkeypatch.setenv(env_var, str(other / "tasks" if env_var == "GPTODO_TASKS_DIR" else other))
+    monkeypatch.chdir(here)
+
+    result = CliRunner().invoke(cli, ["lint", "--strict", "tasks/archive/2025/x.md"])
+    assert result.exit_code == 0, result.output
+    assert "custom_field" not in result.output
+
+
+def test_lint_mixed_paths_keep_bare_names_in_the_configured_repo(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A cwd path must not rebind the repo for the other arguments: a bare name
+    still means the configured repo's task, not a missing file under cwd."""
+    for name in ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    other, here = tmp_path / "other", tmp_path / "here"
+    (other / "tasks").mkdir(parents=True)
+    (here / "tasks").mkdir(parents=True)
+    _write(here / "tasks", "x", "---\nstate: active\ncreated: 2026-11-13\n---\n# T\n")
+    _write(other / "tasks", "y", "---\nstate: bogus\ncreated: 2026-11-13\n---\n# T\n")
+    monkeypatch.setenv("GPTODO_TASKS_DIR", str(other / "tasks"))
+    monkeypatch.chdir(here)
+
+    result = CliRunner().invoke(cli, ["lint", "tasks/x.md", "y.md"])
+    assert result.exit_code == 1, result.output
+    assert "bogus" in result.output
+    assert "Cannot read file" not in result.output
+
+
+def test_lint_mixed_repos_resolve_fields_per_holder(tmp_path: Path, monkeypatch) -> None:
+    """Each explicit file uses its own repo's schema and sibling ids.
+
+    Resolving them once from ``paths[0]`` makes the result depend on argument
+    order: the other repo's custom field is reported unknown and its
+    ``waiting_for`` sibling is reported missing. Both orders must pass.
+    """
+    for name in ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    other, here = tmp_path / "other", tmp_path / "here"
+    for repo, field, sibling in (
+        (other, "other_field", "sibling-other"),
+        (here, "here_field", "sibling-here"),
+    ):
+        (repo / "tasks").mkdir(parents=True)
+        (repo / "pyproject.toml").write_text(
+            f'[tool.gptodo]\nextra_frontmatter_fields = ["{field}"]\n'
+        )
+        _write(
+            repo / "tasks",
+            "x",
+            "---\nstate: waiting\ncreated: 2026-11-13\n"
+            f"waiting_for: [{sibling}]\n{field}: v\n---\n# T\n",
+        )
+        _write(
+            repo / "tasks",
+            sibling,
+            "---\nstate: active\ncreated: 2026-11-13\n---\n# T\n",
+        )
+    monkeypatch.setenv("GPTODO_TASKS_DIR", str(other / "tasks"))
+    monkeypatch.chdir(here)
+
+    # `tasks/x.md` is here's file; `x.md` is the configured repo's bare name.
+    for args in (["tasks/x.md", "x.md"], ["x.md", "tasks/x.md"]):
+        result = CliRunner().invoke(cli, ["lint", "--strict", *args])
+        assert result.exit_code == 0, (args, result.output)
+
+
+def test_lint_mixed_repos_report_distinct_paths(tmp_path: Path, monkeypatch) -> None:
+    """A --json finding's path must say which repo's file it belongs to."""
+    for name in ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    other, here = tmp_path / "other", tmp_path / "here"
+    for repo in (other, here):
+        (repo / "tasks").mkdir(parents=True)
+        _write(repo / "tasks", "x", "---\nstate: active\ncreated: 2026-11-13\nbogus: v\n---\n# T\n")
+    monkeypatch.setenv("GPTODO_TASKS_DIR", str(other / "tasks"))
+    monkeypatch.chdir(here)
+
+    result = CliRunner().invoke(cli, ["lint", "--json", "tasks/x.md", "x.md"])
+    paths = {f["path"] for f in json.loads(result.output)["findings"]}
+    # cwd-relative: the file the user named keeps its name, the other repo's
+    # file is distinguishable instead of collapsing to the same "tasks/x.md".
+    assert paths == {"tasks/x.md", "../other/tasks/x.md"}, paths
+
+    # Human output must keep the two files under separate headings too.
+    result = CliRunner().invoke(cli, ["lint", "tasks/x.md", "x.md"])
+    assert "(tasks/x.md)" in result.output
+    assert "(../other/tasks/x.md)" in result.output
+
+
+def test_lint_repo_root_named_tasks_keeps_its_pyproject(tmp_path: Path, monkeypatch) -> None:
+    """A checkout literally named `tasks` must not rebind to its parent."""
+    for name in ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    repo = tmp_path / "tasks"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "notes").mkdir()
+    (repo / "pyproject.toml").write_text(
+        '[tool.gptodo]\nextra_frontmatter_fields = ["custom_field"]\n'
+    )
+    (repo / "notes" / "x.md").write_text(
+        "---\nstate: active\ncreated: 2026-11-13\ncustom_field: v\n---\n# T\n"
+    )
+    monkeypatch.chdir(repo)
+
+    result = CliRunner().invoke(cli, ["lint", "--strict", "notes/x.md"])
+    assert result.exit_code == 0, result.output

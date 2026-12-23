@@ -81,6 +81,53 @@ jobs:
         # Keep artifacts in the package-local dist that the next step uploads.
         run: uv build --out-dir dist
 
+      - name: Verify dist contains LICENSE
+        working-directory: packages/${{ steps.parse.outputs.package }}/dist
+        env:
+          PKG: ${{ steps.parse.outputs.package }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          pkg = os.environ["PKG"]
+          # Opt-in per package. Most publish.yml packages still ship no license
+          # text, so failing unconditionally would block their releases (the
+          # tag would have to be deleted and re-pushed). A package-local
+          # LICENSE*/COPYING* turns the gate on for that package: adding the
+          # file is the entire opt-in, no list to maintain here.
+          local = [
+              p
+              for p in Path("..").glob("*")
+              if p.is_file() and p.name.startswith(("LICENSE", "COPYING"))
+          ]
+          if not local:
+              print(
+                  f"::notice::packages/{pkg} ships no package-local LICENSE; "
+                  "skipping the dist license check"
+              )
+              raise SystemExit(0)
+
+          whls = list(Path(".").glob("*.whl"))
+          sdists = list(Path(".").glob("*.tar.gz"))
+          assert len(whls) == 1 and len(sdists) == 1, (whls, sdists)
+
+          with zipfile.ZipFile(whls[0]) as zf:
+              wlic = [n for n in zf.namelist() if ".dist-info/licenses/" in n]
+          assert wlic, f"{whls[0].name} ships no dist-info/licenses/* file (add package-local LICENSE)"
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              slic = [
+                  n
+                  for n in tf.getnames()
+                  if len(Path(n).parts) == 2 and Path(n).parts[1].startswith(("LICENSE", "COPYING"))
+              ]
+          assert slic, f"{sdists[0].name} ships no top-level LICENSE file (add package-local LICENSE)"
+          print(f"Verified license files: wheel={wlic}, sdist={slic}")
+          PY
+
       - name: Record dist hashes
         id: hash
         # The publish job re-checks the downloaded files against this output.

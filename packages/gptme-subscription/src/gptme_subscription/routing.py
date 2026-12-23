@@ -241,14 +241,14 @@ def load_rebalance_state(
     if not state_path.exists():
         return None
     try:
-        raw = state_path.read_text()
+        raw = state_path.read_text(encoding="utf-8")
         if not raw.strip():
             return None
         data = json.loads(raw)
         if not isinstance(data, dict):
             return None
         return {str(key): value for key, value in data.items()}
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
         return None
 
 

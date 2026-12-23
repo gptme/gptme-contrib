@@ -408,3 +408,17 @@ def test_pool_invalid_value_rejected(tmp_path):
     )
     errors = validate_schema(p)
     assert any("pool" in e for e in errors)
+
+
+def test_impossible_date_reported_by_schema(tmp_path):
+    p = _write_task(tmp_path, "---\nstate: backlog\ncreated: 2026-02-30\n---\n# task\n")
+    errors = validate_schema(p)
+    assert any("Failed to parse frontmatter" in e for e in errors)
+
+
+def test_unhashable_key_reported_by_schema(tmp_path):
+    for raw_yaml in ("? [a, b]\n: 1", "{x: 1}: y"):
+        p = _write_task(tmp_path, f"---\n{raw_yaml}\n---\n# task\n")
+        errors = validate_schema(p)
+        assert any("Failed to parse frontmatter" in e for e in errors)
+        assert not any("Duplicate frontmatter key" in e for e in errors)

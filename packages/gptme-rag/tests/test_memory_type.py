@@ -612,3 +612,15 @@ def test_classify_document_frontmatter_utf8_bom(rules: dict):
     """A UTF-8 BOM before the opening --- must not hide the frontmatter."""
     content = "\ufeff---\npriority: high\nstate: active\n---\n"
     assert classify_document("tasks/foo.md", content, rules) == "goal"
+
+
+def test_classify_document_frontmatter_closing_fence_trailing_spaces(rules: dict):
+    """A closing fence with trailing blanks must still close the block (#3587)."""
+    content = "---\npriority: high\nstate: active\n---  \n# My Task\n"
+    assert classify_document("tasks/foo.md", content, rules) == "goal"
+
+
+def test_extract_frontmatter_closing_fence_trailing_tab():
+    from gptme_rag.memory_type import _extract_frontmatter
+
+    assert _extract_frontmatter("---\ntype: feedback\n---\t\nbody\n") == {"type": "feedback"}

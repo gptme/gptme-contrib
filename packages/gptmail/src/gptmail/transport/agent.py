@@ -52,6 +52,21 @@ Deliver = Callable[[Path, str], bool]
 # The correct delimiter is three dashes occupying an entire line.
 _FM_DELIM = re.compile(r"^---[ \t]*$", re.MULTILINE)
 _MAILBOX_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+# Everything ``str.splitlines`` or a terminal may treat as a line break, then the
+# remaining C0/C1 controls (escape sequences, backspace, ...).
+_WHITESPACE_CTRL_RE = re.compile(r"[\t\n\x0b\x0c\r\x1c-\x1e\x85\u2028\u2029]+")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+def sanitize_single_line(value: object) -> str:
+    """Render a peer-controlled header value on one line, without control characters.
+
+    Listings print one row per message and scripts parse those rows, so a header
+    value must never be able to start a row of its own.
+    """
+    cleaned = _WHITESPACE_CTRL_RE.sub(" ", str(value))
+    cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
+    return " ".join(cleaned.split())
 
 
 # Env chain naming the sending agent's current session — same order as
@@ -74,6 +89,20 @@ def current_session_id() -> str | None:
     return None
 
 
+class _FrontmatterLoader(yaml.SafeLoader):
+    """SafeLoader that keeps an impossible date (``2026-02-30``) as a string."""
+
+
+def _construct_timestamp(loader: _FrontmatterLoader, node: yaml.ScalarNode) -> object:
+    try:
+        return loader.construct_yaml_timestamp(node)
+    except ValueError:
+        return str(node.value)
+
+
+_FrontmatterLoader.add_constructor("tag:yaml.org,2002:timestamp", _construct_timestamp)
+
+
 def split_frontmatter(content: str) -> tuple[dict | None, str]:
     """Split a message's leading YAML frontmatter from its markdown body.
 
@@ -94,8 +123,8 @@ def split_frontmatter(content: str) -> tuple[dict | None, str]:
     if len(parts) < 3:
         return None, content
     try:
-        meta = yaml.safe_load(parts[1])
-    except yaml.YAMLError:
+        meta = yaml.load(parts[1], Loader=_FrontmatterLoader)
+    except (yaml.YAMLError, ValueError):
         return None, content
     if not isinstance(meta, dict):
         return None, content
@@ -145,8 +174,8 @@ def stamp_frontmatter_flags(content: str, flags: dict[str, bool]) -> str | None:
     fm = parts[1]
     try:
         node = yaml.compose(fm, Loader=yaml.SafeLoader)
-        meta = yaml.safe_load(fm)
-    except yaml.YAMLError:
+        meta = yaml.load(fm, Loader=_FrontmatterLoader)
+    except (yaml.YAMLError, ValueError):
         return None
     if not isinstance(node, yaml.MappingNode) or node.flow_style or not isinstance(meta, dict):
         return None
@@ -291,7 +320,8 @@ class AgentTransport:
             "from": sender,
             "to": recipient,
             "timestamp": ts,
-            "subject": subject,
+            # One line: receivers refuse control characters in a subject.
+            "subject": sanitize_single_line(subject),
             "read": False,
             "mailbox": mailbox,
         }

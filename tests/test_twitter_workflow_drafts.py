@@ -85,6 +85,12 @@ def _load_workflow_module() -> tuple[Any, dict[str, Any]]:
     rich_prompt_stub: Any = types.ModuleType("rich.prompt")
     rich_prompt_stub.Confirm = SimpleNamespace(ask=lambda *args, **kwargs: True)
     rich_prompt_stub.Prompt = SimpleNamespace(ask=lambda *args, **kwargs: "")
+    rich_markup_stub: Any = types.ModuleType("rich.markup")
+    # Same contract as rich.markup.escape: square brackets can no longer open a
+    # markup tag once they are backslash-escaped.
+    rich_markup_stub.escape = lambda text: text.replace("\\", "\\\\").replace(
+        "[", "\\["
+    )
 
     trusted_users_stub: Any = types.ModuleType("trusted_users")
     trusted_users_stub.is_trusted_user = lambda *args, **kwargs: False
@@ -138,6 +144,7 @@ def _load_workflow_module() -> tuple[Any, dict[str, Any]]:
         "rich": rich_stub,
         "rich.console": rich_console_stub,
         "rich.prompt": rich_prompt_stub,
+        "rich.markup": rich_markup_stub,
         "trusted_users": trusted_users_stub,
         "twitter": twitter_pkg_stub,
         "twitter.llm": twitter_llm_stub,
@@ -149,6 +156,21 @@ def _load_workflow_module() -> tuple[Any, dict[str, Any]]:
     }
     for name, stub in stubbed_modules.items():
         sys.modules[name] = stub
+
+    # The mentions window is a real module of its own (workflow.py is over the
+    # file-size ratchet), so load it rather than stubbing it: the test that
+    # exercises its warning path must run the shipped code.
+    original_modules["twitter.mentions_window"] = sys.modules.get(
+        "twitter.mentions_window", _MISSING
+    )
+    mentions_spec = importlib.util.spec_from_file_location(
+        "twitter.mentions_window",
+        REPO_ROOT / "scripts" / "twitter" / "mentions_window.py",
+    )
+    assert mentions_spec and mentions_spec.loader
+    mentions_module: Any = importlib.util.module_from_spec(mentions_spec)
+    sys.modules["twitter.mentions_window"] = mentions_module
+    mentions_spec.loader.exec_module(mentions_module)
 
     spec = importlib.util.spec_from_file_location(
         "twitter_workflow_under_test", WORKFLOW_PATH

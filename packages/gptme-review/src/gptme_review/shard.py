@@ -187,7 +187,7 @@ def _unquote_path(path: str) -> str:
     return path
 
 
-def _section_path(lines: Sequence[str]) -> str | None:
+def section_path(lines: Sequence[str]) -> str | None:
     """Post-image path of a section (pre-image for a deletion)."""
     pre: str | None = None
     for line in lines:
@@ -242,7 +242,7 @@ def split_file_sections(diff: str) -> list[FileSection]:
     out: list[FileSection] = []
     for lines in sections:
         added, removed = _count_changes(lines)
-        path = _section_path(lines) if lines[0].startswith("diff --git") else None
+        path = section_path(lines) if lines[0].startswith("diff --git") else None
         out.append(FileSection(path, "".join(lines), added, removed))
     return out
 

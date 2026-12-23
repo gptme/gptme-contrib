@@ -256,3 +256,19 @@ def test_parser_stamps_read_at() -> None:
     assert stamped.tzinfo is not None
     age = datetime.now(timezone.utc) - stamped
     assert timedelta(0) <= age < timedelta(seconds=10)
+
+
+def test_cc_2_1_353_annotated_reset_keeps_pacing() -> None:
+    """CC 2.1.353 appends `· day N of 7` to the weekly reset line.
+
+    The annotation must not reach the reset parser: without a parsed reset the
+    weekly window has no `resets_in_seconds` and `_pacing` is never emitted, so
+    every pacing consumer silently reads "unknown".
+    """
+    proc = run_parser((FIXTURES / "usage-pane-2.1.353.pane").read_text())
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["seven_day"]["utilization"] == 0.74
+    assert data["seven_day"]["resets"] == "Dec 22, 4pm (UTC)"
+    assert "resets_in_seconds" in data["seven_day"]
+    assert data["_pacing"]["pace_gap_used_minus_target"] is not None

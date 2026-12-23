@@ -1285,8 +1285,20 @@ def _normalize_findings(items: object) -> list[dict]:
     for item in items:
         if not isinstance(item, dict):
             continue
-        body = item.get("body")
-        if not isinstance(body, str) or not body.strip():
+        # Promote the alternate keys models use instead of ``body``. The
+        # nested/problems recovery passes already map ``message`` and
+        # ``summary``; doing it here too keeps the flat ``findings[]`` path
+        # from silently dropping every finding and scoring a clean 5/5
+        # (gptme/gptme-contrib#3570).
+        body = next(
+            (
+                item[key]
+                for key in ("body", "message", "description", "summary")
+                if isinstance(item.get(key), str) and item[key].strip()
+            ),
+            None,
+        )
+        if body is None:
             continue
         file_raw = item.get("file")
         file = file_raw if isinstance(file_raw, str) else ""
@@ -1563,6 +1575,9 @@ def parse_findings(output: str) -> list[dict] | None:
 # ---------------------------------------------------------------------------
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+#: Every content line in a hunk is prefixed (``+``, ``-``, space or ``\``), so
+#: one of these raw starts means the header overcounted the hunk it ended.
+_HUNK_ENDS = ("diff --git ", "@@ ")
 
 
 def commentable_lines(diff: str) -> dict[str, set[int]]:
@@ -1577,30 +1592,50 @@ def commentable_lines(diff: str) -> dict[str, set[int]]:
     result: dict[str, set[int]] = {}
     path: str | None = None
     lineno = 0
-    for raw in diff.splitlines():
-        if raw.startswith("+++ "):
-            target = _unquote_path(raw[4:].split("\t", 1)[0])
+    old_left = new_left = 0
+    # Only LF separates Git records; source Unicode separators are content.
+    # Hunk counts decide where a hunk ends, so an added line whose content
+    # starts with ``++ b/`` is not mistaken for a file header (#3574).
+    for raw in diff.split("\n"):
+        # Negative = overdrawn, not open; see _HUNK_ENDS for overcounted hunks.
+        if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
+            if raw.startswith(("+", " ")):
+                if path is not None:
+                    result[path].add(lineno)
+                lineno += 1
+                new_left -= 1
+            if raw.startswith(("-", " ")):
+                old_left -= 1
+            continue
+        old_left = new_left = 0
+        if raw.startswith("diff --git "):
+            path = None
+        elif raw.startswith("+++ "):
+            target = _unquote_path(_header_target(raw))
             path = target.removeprefix("b/")
             if path == "/dev/null":
                 path = None
-            elif path is not None:
+            else:
                 result.setdefault(path, set())
-            continue
-        if path is None:
-            continue
-        m = _HUNK_RE.match(raw)
-        if m:
+        elif m := _HUNK_RE.match(raw):
             lineno = int(m.group(1))
-            continue
-        if raw.startswith("+"):
-            result[path].add(lineno)
-            lineno += 1
-        elif raw.startswith(("-", "\\")):
-            continue
-        elif raw.startswith(" "):
-            result[path].add(lineno)
-            lineno += 1
+            new_left = int(m.group(2)) if m.group(2) is not None else 1
+            old_left = _hunk_old_count(raw)
     return result
+
+
+def _header_target(raw: str) -> str:
+    """The path field of a ``--- ``/``+++ `` header, before unquoting.
+
+    Timestamps follow a tab; a CRLF diff leaves ``\\r`` at the end. Git quotes
+    a path containing CR, so an unquoted trailing CR is never part of it.
+    """
+    return raw[4:].removesuffix("\r").split("\t", 1)[0]
+
+
+def _hunk_old_count(header: str) -> int:
+    m = re.match(r"^@@ -\d+(?:,(\d+))? ", header)
+    return int(m.group(1)) if m and m.group(1) is not None else 1
 
 
 def added_lines(diff: str) -> dict[str, set[int]]:
@@ -1637,7 +1672,8 @@ def _changed_lines(diff: str, *, old_side: bool) -> dict[str, set[int]]:
     hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
     # Only LF separates Git records; source Unicode separators are content.
     for raw in diff.split("\n"):
-        if old_left or new_left:
+        # Negative = overdrawn, not open; see _HUNK_ENDS for overcounted hunks.
+        if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
             if raw.startswith(change) and path is not None:
                 result[path].add(lineno)
             if raw.startswith((change, " ")):
@@ -1647,10 +1683,11 @@ def _changed_lines(diff: str, *, old_side: bool) -> dict[str, set[int]]:
             if raw.startswith(("+", " ")):
                 new_left -= 1
             continue
+        old_left = new_left = 0
         if raw.startswith("diff --git "):
             path = None
         elif raw.startswith(header):
-            target = _unquote_path(raw[4:].split("\t", 1)[0])
+            target = _unquote_path(_header_target(raw))
             path = target.removeprefix(prefix) if target != "/dev/null" else None
             if path is not None:
                 result.setdefault(path, set())
@@ -1673,19 +1710,31 @@ def rank_changed_paths_by_hunks(diff: str) -> list[str]:
     order: list[str] = []
     counts: dict[str, int] = {}
     path: str | None = None
-    for raw in diff.splitlines():
+    old_left = new_left = 0
+    for raw in diff.split("\n"):
+        # Negative = overdrawn, not open; see _HUNK_ENDS for overcounted hunks.
+        if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
+            if raw.startswith(("+", " ")):
+                new_left -= 1
+            if raw.startswith(("-", " ")):
+                old_left -= 1
+            continue
+        old_left = new_left = 0
         if raw.startswith("diff --git "):
             path = None
         elif raw.startswith("+++ "):
-            target = _unquote_path(raw[4:].split("\t", 1)[0])
+            target = _unquote_path(_header_target(raw))
             path = target.removeprefix("b/")
             if path == "/dev/null":
                 path = None
             elif path not in counts:
                 order.append(path)
                 counts[path] = 0
-        elif path is not None and _HUNK_RE.match(raw):
-            counts[path] += 1
+        elif m := _HUNK_RE.match(raw):
+            if path is not None:
+                counts[path] += 1
+            new_left = int(m.group(2)) if m.group(2) is not None else 1
+            old_left = _hunk_old_count(raw)
     position = {path: index for index, path in enumerate(order)}
     ranked = sorted(order, key=lambda item: (-counts[item], position[item]))
     return [item for item in ranked if not is_lockfile(item)] or ranked
@@ -1702,12 +1751,26 @@ def changed_paths(diff: str) -> list[str]:
 
     out: list[str] = []
     seen: set[str] = set()
-    for raw in diff.splitlines():
+    old_left = new_left = 0
+    for raw in diff.split("\n"):
+        # Inside a hunk, ``--- x`` is a removed ``-- x`` line, not a header.
+        if (old_left > 0 or new_left > 0) and not raw.startswith(_HUNK_ENDS):
+            if raw.startswith(("-", " ")):
+                old_left -= 1
+            if raw.startswith(("+", " ")):
+                new_left -= 1
+            continue
+        old_left = new_left = 0
+        if hunk := re.match(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", raw):
+            old_left, new_left = (1 if n is None else int(n) for n in hunk.groups())
+            continue
         if not raw.startswith(("--- ", "+++ ")):
             continue
         # Split timestamps before unquoting: an escaped tab belongs to the path.
-        target = _unquote_path(raw[4:].split("\t", 1)[0])
-        path = target.removeprefix("a/").removeprefix("b/")
+        target = _unquote_path(_header_target(raw))
+        # Strip only this side's prefix, once: ``--- a/b/foo.py`` is a file
+        # under a directory named ``b/``, not ``foo.py`` (#3572).
+        path = target.removeprefix("a/" if raw.startswith("--- ") else "b/")
         if not path or path == "/dev/null" or path in seen:
             continue
         seen.add(path)
@@ -7220,6 +7283,11 @@ MAX_SUPPRESSED = 40
 
 def _fingerprint_tokens(body: str) -> list[str]:
     """The most identifying content words of a finding, in a stable order."""
+    # The ASCII tokenizer loses non-ASCII claims even when code identifiers
+    # survive. Use full-body identity instead of matching unrelated claims on
+    # those identifiers alone, including through the marker's fuzzy fallback.
+    if any(not char.isascii() and char.isalnum() for char in body):
+        return []
     tokens = _claim_tokens(body)
     return sorted(sorted(tokens, key=lambda t: (-len(t), t))[:FINGERPRINT_TOKENS])
 
@@ -7230,8 +7298,16 @@ def finding_fingerprint(f: Mapping[str, object]) -> str:
     File plus normalised claim tokens. Not the line number: a finding does not
     become a different argument because the code moved down four lines.
     """
-    tokens = _fingerprint_tokens(str(f.get("body") or ""))
-    payload = f"{f.get('file') or ''}|{' '.join(tokens)}"
+    body = str(f.get("body") or "")
+    tokens = _fingerprint_tokens(body)
+    if tokens:
+        payload = f"{f.get('file') or ''}|{' '.join(tokens)}"
+    else:
+        # No usable claim tokens, including mixed-script bodies: token-only
+        # identity could make unrelated findings collide and one dismissal
+        # silence the rest (gptme/gptme-contrib#3571). Prefer an extra thread
+        # on rewording over silently suppressing a distinct non-ASCII claim.
+        payload = f"{f.get('file') or ''}|body:{' '.join(body.lower().split())}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 
@@ -7508,12 +7584,11 @@ def filter_suppressed(
 
     touched = removed_lines(diff) if (diff and base_head) else {}
 
+    # Local import: suppressions imports matches_entry from this module.
+    from .suppressions import select_suppression
+
     for f in findings:
-        suppression = None
-        for e in suppressed:
-            if matches_entry(f, e):
-                suppression = e
-                break
+        suppression = select_suppression(f, suppressed)
 
         # Resolution is a claim, not evidence — never suppress why="resolved"
         # entries. A fixed defect disappears naturally; if the LLM re-derives

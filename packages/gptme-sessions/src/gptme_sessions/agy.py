@@ -647,13 +647,47 @@ def extract_usage_agy(msgs: list[dict]) -> dict[str, Any]:
     return result
 
 
+# ``run_command`` output opens with an optional duration, then the exit code.
+_AGY_EXIT_CODE_RE = re.compile(r"\A(?:Duration: [^\n]*\n)?Command exited with code (-?\d+)\.")
+
+
+def agy_command_results(msgs: list[dict]) -> list[tuple[str, str, int | None]]:
+    """Return ``(command, output, exit_code)`` for each finished shell step.
+
+    Only wrapper logs pair a command with its output; native logs yield nothing.
+    The exit code is ``None`` when the output doesn't state one.
+    """
+    results: list[tuple[str, str, int | None]] = []
+    seen: set[object] = set()
+    for record in msgs:
+        event = record.get("event") if record.get("type") == "stream_event" else None
+        update = event.get("step_update") if isinstance(event, dict) else None
+        if not isinstance(update, dict) or update.get("state") not in ("DONE", "ERROR"):
+            continue
+        info = update.get("tool_info")
+        if not isinstance(info, dict) or info.get("name") != "run_command":
+            continue
+        key = (update.get("conversation_id"), update.get("step_index"))
+        if None not in key and key in seen:
+            continue
+        seen.add(key)
+        params = info.get("parameters")
+        command = _unquote_agy_arg(params.get("CommandLine")) if isinstance(params, dict) else None
+        output = info.get("output")
+        if command and isinstance(output, str):
+            match = _AGY_EXIT_CODE_RE.search(output)
+            results.append((command, output, int(match.group(1)) if match else None))
+    return results
+
+
 def extract_signals_agy(msgs: list[dict]) -> dict[str, Any]:
     """Extract productivity signals from an agy trajectory.
 
     Counts tool calls and file writes from native planner ``tool_calls`` or
     wrapper ``stream_event`` tool steps, and errors from ``GENERIC`` results
     with ``status == "ERROR"``, failed wrapper tool steps and a non-success
-    runner ``result``. Git commits are not inferred.
+    runner ``result``. Commits and PRs need command output, so ``agy_signals``
+    adds them from :func:`agy_command_results`.
     """
     from .trajectory import _parse_timestamp
 

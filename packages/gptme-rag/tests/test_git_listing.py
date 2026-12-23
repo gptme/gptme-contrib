@@ -125,3 +125,36 @@ def test_get_valid_files_checks_targets_behind_linked_directories(tmp_path, targ
     indexer = Indexer.__new__(Indexer)
 
     assert indexer._get_valid_files(repo, "docs/linkdir/*.md") == set()
+
+
+@pytest.mark.parametrize("git", [False, True])
+def test_get_valid_files_skips_non_utf8_names(tmp_path, git):
+    """A name that cannot be decoded to UTF-8 must not abort the whole directory."""
+    import os
+
+    if git and shutil.which("git") is None:
+        pytest.skip("git not installed")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "good.txt").write_text("good content\n")
+    bad = os.path.join(os.fsencode(repo), b"caf\xe9.txt")
+    try:
+        with open(bad, "wb") as f:
+            f.write(b"latin one name")
+        # A link whose *target* has an undecodable name must not leak through.
+        (repo / "link.txt").symlink_to(os.fsdecode(bad))
+    except OSError as e:  # e.g. APFS rejects non-UTF-8 names (EILSEQ)
+        pytest.skip(f"filesystem rejects non-UTF-8 names: {e}")
+    if "\udce9" not in os.fsdecode(bad):
+        pytest.skip("non-UTF-8 locale: fsdecode yields an encodable name")
+    if git:
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+
+    indexer = Indexer.__new__(Indexer)
+    files = indexer._get_valid_files(repo, "**/*.*")
+
+    names = {p.name for p in files}
+    assert "good.txt" in names
+    assert all("\udce9" not in str(p) for p in files)

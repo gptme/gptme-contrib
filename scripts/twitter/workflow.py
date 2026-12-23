@@ -98,6 +98,8 @@ from twitter.llm import (
     process_tweet,
     verify_draft,
 )
+from twitter.mentions_window import mentions_window
+from twitter.pm_mentions import pm_defers as _pm_defers
 from twitter.reply_coverage import find_replies_covering_message
 from twitter.twitter import (
     POST_DEDUP_TTL,
@@ -2440,6 +2442,19 @@ def process_timeline_tweets(
                     f"@{author_username}; evaluate and cache, skip drafting[/dim]"
                 )
 
+            # The PM mention pipeline answers session-routed mentions, and trusted
+            # mentions it has not classified yet (it runs less often than this loop
+            # polls). Replying here first blocks the session's reply (duplicate
+            # guard). Applied to every source: a followed user's mention of, or reply to,
+            # the account also reaches the home timeline (the same engagement test
+            # as is_reply_restricted).
+            if _pm_defers(
+                tweet_id_str,
+                not reply_blocked and is_trusted_user(author_username),
+            ):
+                console.print(f"[yellow]Skip: {tweet_id_str} is PM-owned or pending")
+                continue
+
             # Prepare tweet data for processing
             tweet_data = {
                 "id": tweet.id,
@@ -3027,6 +3042,7 @@ def auto(
             mentions = client.get_users_mentions(
                 me.data.id,
                 max_results=max_tweets,
+                **mentions_window(),
                 tweet_fields=[
                     "created_at",
                     "author_id",
