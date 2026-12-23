@@ -149,6 +149,10 @@ def test_unmounted_archive_drive_drops_nothing(env: dict, tmp_path: Path) -> Non
         build_index(index, paths=env["paths"][1:], archives=[mount_point])
     with pytest.raises(SessionIndexError, match="drive mounted"):
         build_index(index, rebuild=True, paths=env["paths"][1:], archives=[mount_point])
+    # The refused rebuild left the index as it was: live sessions still answer
+    # without another index run.
+    assert not index.with_name(index.name + ".carry").exists()
+    assert _citations(index, "gnu")
 
     stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
     assert (stats.archived, stats.removed) == (1, 0)

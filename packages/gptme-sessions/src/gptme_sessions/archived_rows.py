@@ -39,7 +39,17 @@ def _gone(paths: Iterable[str]) -> list[str]:
     return [p for p in paths if not os.path.lexists(p)]
 
 
-def park(path: Path, carry: Path, *, sealing: bool = False) -> bool:
+def _unmounted(empty_dirs: Sequence[Path], count: int) -> session_index.SessionIndexError:
+    return session_index.SessionIndexError(
+        f"no sealed manifests found in {', '.join(map(str, empty_dirs))}, and {count} "
+        "indexed sessions have no transcript on disk; is the archive drive mounted? "
+        "Nothing was dropped."
+    )
+
+
+def park(
+    path: Path, carry: Path, *, sealing: bool = False, empty_dirs: Sequence[Path] = ()
+) -> bool:
     """Move an index aside if it holds sessions whose transcript is gone.
 
     Those have no file to re-read, so discarding the index would lose them.
@@ -48,17 +58,24 @@ def park(path: Path, carry: Path, *, sealing: bool = False) -> bool:
     dropped anyway, so it never makes a rebuild wait for a reader.
     Returns False when there is nothing to keep. Raises when that cannot be
     established, or when a reader stops the WAL from being folded in: the WAL
-    may hold the only copy of the rows.
+    may hold the only copy of the rows. Also raises, before anything moves,
+    when ``empty_dirs`` (see :func:`archive_gone`) could hold the bundle of an
+    unmarked gone session: parking first would leave a rebuilt index with only
+    the carried sessions when :func:`archive_gone` then refuses.
     """
     try:
         with closing(sqlite3.connect(path)) as old:
             columns = {row[1] for row in old.execute("PRAGMA table_info(sessions)")}
             if "archived_at" not in columns:
                 return False  # predates sealing
-            query = "SELECT path FROM sessions"
-            if not sealing:
-                query += " WHERE archived_at IS NOT NULL"
-            if not _gone(p for (p,) in old.execute(query)):
+            rows = old.execute("SELECT path, archived_at FROM sessions").fetchall()
+            gone_paths = set(_gone(p for p, _ in rows))
+            unmarked = [p for p, mark in rows if mark is None and p in gone_paths]
+            if empty_dirs and unmarked:
+                raise _unmounted(empty_dirs, len(unmarked))
+            if not any(mark is not None and p in gone_paths for p, mark in rows) and not (
+                sealing and unmarked
+            ):
                 return False
             busy = old.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
     except sqlite3.DatabaseError as exc:
@@ -215,11 +232,7 @@ def archive_gone(
     wanted: dict[Path, dict[str, str]] = {}  # bundle -> {arcname: sha256}
     unmarked = [p for p in gone if p in indexed and indexed[p] is None]
     if empty_dirs and unmarked:
-        raise session_index.SessionIndexError(
-            f"no sealed manifests found in {', '.join(map(str, empty_dirs))}, and {len(unmarked)} "
-            "indexed sessions have no transcript on disk; is the archive drive mounted? "
-            "Nothing was dropped."
-        )
+        raise _unmounted(empty_dirs, len(unmarked))
     for path in gone:
         if path not in indexed:
             continue
