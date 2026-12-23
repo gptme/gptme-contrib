@@ -107,6 +107,7 @@ from gptodo.browse import (
 )
 from gptodo.gate import parse_gate
 from gptodo.gate_sweep import MAX_INTERVAL
+from gptodo.lint_paths import LintPathResolver
 from gptodo.probe_receipts import last_probe_check
 
 # Import utilities directly from utils
@@ -7522,24 +7523,8 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
 
     # Validate paths directly: load_tasks drops unparseable files, which would
     # silently turn a malformed staged task into a successful pre-commit check.
-    paths: list[Path] = []
-    explicit_paths = bool(task_files)
-    if task_files:
-        for file in task_files:
-            path = Path(file)
-            if not path.is_absolute():
-                if len(path.parts) > 1 and path.is_file():
-                    # An existing relative path wins: GPTODO_TASKS_DIR may name
-                    # another repo holding a same-named task. A bare name still
-                    # means the task, not a same-named file in cwd.
-                    path = path.absolute()
-                elif str(path).startswith("tasks/"):
-                    path = repo_root / path
-                else:
-                    path = tasks_dir / path
-            paths.append(path)
-    else:
-        paths = sorted(tasks_dir.glob("*.md"))
+    resolver = LintPathResolver(repo_root, tasks_dir, explicit=bool(task_files))
+    paths = resolver.resolve_all(task_files) if task_files else sorted(tasks_dir.glob("*.md"))
 
     if not paths:
         if output_json:
@@ -7548,49 +7533,15 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             console.print("[yellow]No tasks found[/]")
         return
 
-    from gptodo.gate_watch import task_exists_lookup  # noqa: PLC0415
-
-    # A run may name files from different repos, so the schema and sibling-id
-    # lookup are resolved per holder (nearest "tasks" ancestor, which handles
-    # nested tasks/archive/<year>/x.md). Cached per repo: reading the pyproject
-    # and scanning the task tree are expensive and a normal run has one repo.
-    contexts: dict[tuple[Path, Path], tuple[Set[str], Any]] = {}
-
-    def _repo_context(path: Path) -> tuple[Set[str], Any]:
-        """Return (known_fields, task_exists) for the repo holding path."""
-        t_dir, r_root = tasks_dir, repo_root
-        if explicit_paths:
-            holder = path.absolute().parent
-            for candidate in (holder, *holder.parents):
-                if candidate.name != "tasks":
-                    continue
-                # Only trust a "tasks" ancestor whose parent looks like a repo
-                # root: a checkout that is itself named "tasks" would otherwise
-                # rebind to the directory above it and lose its pyproject.
-                root = candidate.parent
-                if (root / ".git").exists() or (root / "pyproject.toml").is_file():
-                    t_dir, r_root = candidate, root
-                    break
-        key = (t_dir, r_root)
-        if key not in contexts:
-            contexts[key] = (
-                resolve_known_frontmatter_fields(r_root),
-                # The same lookup ``gate sweep`` uses for a bare ``waiting_for``
-                # id, with the tree scanned once per repo instead of once per
-                # waiting task.
-                task_exists_lookup(t_dir),
-            )
-        return contexts[key]
-
     # Explicit paths are reported the way the user named them (relative to
     # cwd), which also keeps same-stem files from two repos distinguishable.
     # A no-argument sweep still reports paths relative to the workspace root.
-    display_base = Path.cwd() if explicit_paths else repo_root
+    display_base = resolver.display_base
 
     # Collect findings across all tasks
     all_findings: list[dict] = []
     for path in paths:
-        known_fields, task_exists = _repo_context(path)
+        known_fields, task_exists = resolver.repo_context(path)
         # Schema errors — always fatal.
         schema_warnings: list[str] = []
         for error_msg in validate_schema(path, collect_warnings=schema_warnings):
