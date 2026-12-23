@@ -462,3 +462,13 @@ def test_json_escaped_adjacent_fragments_are_masked_whole(text: str) -> None:
     assert "Zq8xK2mP9vLw4RtY7nBc" not in result.redacted
     assert result.blocked
     assert result.redacted.endswith('", "o": "ok"}')
+
+
+# A raw ``"`` ends the JSON string: an unterminated ``\"`` value is masked up to
+# it and does not run on into later fields.
+def test_json_escaped_quote_unterminated_stops_at_json_string_end() -> None:
+    result = redact('{"cmd": "x --password \\"my secret pw", "note": "see \\"x\\""}')
+    assert result.redacted == (
+        '{"cmd": "x --password \\"[REDACTED:cli_flag_secret]", "note": "see \\"x\\""}'
+    )
+    assert result.blocked
