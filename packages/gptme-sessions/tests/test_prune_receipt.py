@@ -165,6 +165,21 @@ def test_a_removed_bundle_no_longer_vouches_for_transcripts_still_on_disk(
     assert _turns(index) == before
 
 
+def test_an_archive_dir_whose_bundles_were_all_removed_is_not_an_unmounted_drive(
+    tmp_path: Path, paths: list[Path], index: Path
+) -> None:
+    """A retired manifest shows the directory is mounted, so a plain deletion still drops."""
+    out = tmp_path / "out"
+    (bundle,) = archive.seal(paths[:1], out, older_than_days=7).bundles
+    prune_by_receipt(_receipt(tmp_path, bundle), index=index, apply=True)
+    assert not list(out.glob(f"*{archive.MANIFEST_SUFFIX}"))
+    paths[1].unlink()  # never sealed
+
+    stats = build_index(index, paths=paths[:1], archives=[out])
+
+    assert stats.removed == 1
+
+
 def test_a_foreign_tarball_with_a_json_sibling_is_kept_not_fatal(
     tmp_path: Path, paths: list[Path], index: Path
 ) -> None:

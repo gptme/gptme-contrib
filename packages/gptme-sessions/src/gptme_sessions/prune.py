@@ -29,7 +29,6 @@ from .archive import ArchiveError, Member, SealedMember
 
 Inode = tuple[int, int]
 RECEIPT_VERSION = 1
-RETIRED_SUFFIX = ".removed"
 
 logger = logging.getLogger(__name__)
 
@@ -472,7 +471,7 @@ def _retire_manifests(bundles: Sequence[Path]) -> None:
             continue
         manifest = _bundle_of(bundle)[1]
         try:
-            os.rename(manifest, manifest.with_name(manifest.name + RETIRED_SUFFIX))
+            os.rename(manifest, manifest.with_name(manifest.name + archive.RETIRED_SUFFIX))
         except OSError as exc:
             logger.warning("%s: bundle removed but its manifest stays: %s", manifest, exc.strerror)
 

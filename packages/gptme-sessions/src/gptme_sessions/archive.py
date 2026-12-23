@@ -30,6 +30,7 @@ from .agy import native_full_companion
 
 MANIFEST_SUFFIX = ".manifest.json"
 BUNDLE_SUFFIX = ".tar.xz"
+RETIRED_SUFFIX = ".removed"  # appended to the manifest of a bundle that prune removed
 MANIFEST_VERSION = 1
 DEFAULT_MAX_BUNDLE_BYTES = 1 << 30
 _CHUNK = 1 << 20
@@ -135,8 +136,12 @@ def load_sealed(dirs: Iterable[Path]) -> dict[str, list[SealedMember]]:
 
 
 def empty_dirs(dirs: Iterable[Path]) -> list[Path]:
-    """The directories in *dirs* that hold no manifest, such as an unmounted drive's mount point."""
-    return [d for d in dirs if not any(d.glob(f"*{MANIFEST_SUFFIX}"))]
+    """The directories in *dirs* that hold no manifest, such as an unmounted drive's mount point.
+
+    A retired manifest counts: it shows the drive is mounted.
+    """
+    names = (f"*{MANIFEST_SUFFIX}", f"*{MANIFEST_SUFFIX}{RETIRED_SUFFIX}")
+    return [d for d in dirs if not any(any(d.glob(name)) for name in names)]
 
 
 def verify_members(bundle: Path, expected: Mapping[str, str]) -> set[str]:
