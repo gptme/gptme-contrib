@@ -116,6 +116,7 @@ ANSWER = '{"choice": "S1", "confidence": 0.9}'
         f"```json\n{ANSWER}\n```",
         f"For {{task}}, use {{ carefully. Answer: {ANSWER} post }}",  # braces in prose
         f"If nothing fits I'd return {{}} but here: {ANSWER}",  # not a decision
+        f'{{"extra": {{"a": 1}}}} {ANSWER}',  # no decision nested in it
         f"Draft: {ANSWER} Final: {ANSWER}",  # the same decision twice
     ],
 )
@@ -135,6 +136,11 @@ def test_parse_json_keeps_the_confidence_of_a_clean_reply(reply: str):
         f'{{"choice": "S2, "confidence": 0.9}} Corrected: {ANSWER}',
         f'{ANSWER} or {{"choice": "S2", "confidence": 0.',
         f"Format is {{name: label. My answer: {ANSWER}",
+        # a decision nested in a valid object that is not a decision
+        f'{{"examples": [{{"choice": "new", "confidence": 1.0}}]}} Answer: {ANSWER}',
+        f'{ANSWER} Rejected: {{"rejected": {{"choice": "new", "confidence": 1.0}}}}',
+        f'{{"decision": {ANSWER}}}',
+        f'{{"extra": {{}}, "decision": {ANSWER}}}',
         # a decision nested in a malformed or truncated object
         f'{{"choice": "S2" "alt": {ANSWER}}}',
         f'{{"reason": "skip }}", "alts": [1, {ANSWER}], "note": "cut',

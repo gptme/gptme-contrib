@@ -94,12 +94,12 @@ def parse_json(text: str) -> dict:
     """The decision object in a model reply (tolerates code fences and prose).
 
     The confidence is kept only if every object in the reply that looks like
-    JSON parses and all decisions agree. Otherwise it is 0, so the picker
-    opens and nothing is auto-sent."""
+    JSON parses, all decisions agree and none is nested in another object.
+    Otherwise it is 0, so the picker opens and nothing is auto-sent."""
     decoder = json.JSONDecoder()
     found: list[dict] = []
     ambiguous = False
-    start = 0
+    start = wrapper_end = 0
     while (start := text.find("{", start)) != -1:
         try:
             obj, end = decoder.raw_decode(text, start)
@@ -109,7 +109,11 @@ def parse_json(text: str) -> dict:
             continue
         if "choice" in obj:
             found.append(obj)
-        start = end
+            ambiguous |= start < wrapper_end
+            start = end
+        else:  # step inside: a decision may be nested in it
+            wrapper_end = max(wrapper_end, end)
+            start += 1
     if not found:
         raise ValueError("no JSON object in reply")
     best = found[-1]
