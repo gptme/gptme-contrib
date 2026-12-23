@@ -712,15 +712,9 @@ def test_a_misconfigured_mentions_age_is_reported(
     assert mentions_window_module.mentions_window() == {}
     assert any("Invalid TWITTER_MENTIONS_MAX_AGE_HOURS" in m for m in printed)
 
-    # Rich interprets [blue] as markup; the operator value must be escaped or
-    # the warning line is styled away instead of printed as configured.
-    printed.clear()
-    from rich.markup import escape as escape_markup
-
-    monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "[blue]48h")
-    assert mentions_window_module.mentions_window() == {}
-    assert any(repr(escape_markup("[blue]48h")) in m for m in printed)
-
+    # Markup in the value ("[blue]48h") is covered by rendering it through a real
+    # Console in tests/test_twitter_mentions_window_markup.py: the unrendered
+    # string can't tell an escaped value from a doubled backslash (#3724).
     printed.clear()
     monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "99999999999")
     window = mentions_window_module.mentions_window()
