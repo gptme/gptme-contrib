@@ -286,19 +286,45 @@ def _changed_while_pruning(plan: _Plan) -> set[Inode]:
 
 
 def _remove(plan: _Plan, result: PruneResult) -> None:
+    """Unlink unit by unit, the transcript first.
+
+    If the transcript cannot go, its companion stays too and the session stays
+    unarchived. If only the companion fails, the transcript is already gone and
+    the session stays archived: the bundle still holds both files, so the index
+    loses nothing.
+    """
     stay = _changed_while_pruning(plan)
-    for inode, paths in plan.names.items():
-        then = plan.stats[inode]
-        if inode in stay:
-            result.kept.update(dict.fromkeys(paths, "changed while pruning"))
-            continue
-        removed = 0
-        for path in sorted(paths):
-            try:
-                os.unlink(path)
-                removed += 1
-            except OSError as exc:
-                result.kept[path] = f"cannot remove: {exc.strerror}"
-        result.files += removed
-        if removed == len(paths):
-            result.freed_bytes += then.st_blocks * 512
+    done: set[Inode] = set()
+    for unit in plan.units:
+        inodes = sorted(
+            (
+                inode
+                for inode, paths in plan.names.items()
+                if any(m.path in paths for m in unit.members)
+            ),
+            key=lambda inode: unit.path not in plan.names[inode],
+        )
+        blocked = False
+        for inode in inodes:
+            if inode in done:
+                continue
+            done.add(inode)
+            paths = plan.names[inode]
+            if inode in stay:
+                result.kept.update(dict.fromkeys(paths, "changed while pruning"))
+                continue
+            if blocked:
+                result.kept.update(dict.fromkeys(paths, "kept: another file of its session stays"))
+                continue
+            removed = 0
+            for path in sorted(paths):
+                try:
+                    os.unlink(path)
+                    removed += 1
+                except OSError as exc:
+                    result.kept[path] = f"cannot remove: {exc.strerror}"
+            result.files += removed
+            if removed == len(paths):
+                result.freed_bytes += plan.stats[inode].st_blocks * 512
+            else:
+                blocked = True

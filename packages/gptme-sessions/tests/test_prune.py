@@ -317,6 +317,54 @@ def test_agy_unit_stays_whole_when_one_file_grows_while_pruning(
         assert conn.execute("SELECT count(archived_at) FROM sessions").fetchall() == [(0,)]
 
 
+def _agy_unit(tmp_path: Path) -> tuple[list[Path], Path, Path]:
+    logs = tmp_path / "abc" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    row = {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-03-01T10:00:00Z",
+        "content": "find the zebra",
+    }
+    files = [logs / "transcript.jsonl", logs / "transcript_full.jsonl"]
+    for f in files:
+        f.write_text(json.dumps(row) + "\n")
+        _age(f)
+    index = tmp_path / "index.db"
+    (bundle,) = archive.seal(files[:1], tmp_path / "out", older_than_days=7).bundles
+    build_index(index, paths=files[:1])
+    return files, bundle, index
+
+
+@pytest.mark.parametrize("failing", [0, 1], ids=["transcript", "companion"])
+def test_agy_unlink_failure_never_strands_the_index_without_the_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: int
+) -> None:
+    files, bundle, index = _agy_unit(tmp_path)
+    real = os.unlink
+
+    def deny(path: str) -> None:
+        if path == str(files[failing].resolve()):
+            raise PermissionError(13, "Permission denied")
+        real(path)
+
+    monkeypatch.setattr(prune.os, "unlink", deny)
+    result = prune_local_bundles([bundle], index=index, apply=True)
+    monkeypatch.undo()
+
+    with closing(session_index.open_reader(index)) as conn:
+        archived = conn.execute("SELECT archived_at IS NOT NULL FROM sessions").fetchall()
+    if failing == 0:  # nothing of the unit was removed, so it is not archived
+        assert all(f.exists() for f in files) and archived == [(0,)]
+        assert result.sessions == 0
+    else:  # the transcript is gone, the bundle vouches for it, the companion is left over
+        assert [f.exists() for f in files] == [False, True] and archived == [(1,)]
+        assert result.sessions == 1
+    assert str(files[failing].resolve()) in result.kept
+
+
 def test_cli_search_and_read_work_after_prune(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     # Only these logs: every other harness default would scan the host.
     monkeypatch.setattr(session_index, "_DISCOVERERS", {})
