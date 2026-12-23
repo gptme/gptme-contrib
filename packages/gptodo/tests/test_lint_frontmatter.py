@@ -567,6 +567,8 @@ def test_lint_explicit_path_reads_the_named_file_not_the_env_repo(
 ) -> None:
     """A pre-commit hook passes cwd-relative paths; a same-named task in the
     repo the environment points at must not be linted in their place."""
+    for name in ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"):
+        monkeypatch.delenv(name, raising=False)
     other, here = tmp_path / "other", tmp_path / "here"
     for repo, state in ((other, "active"), (here, "bogus")):
         (repo / "tasks" / "archive").mkdir(parents=True)
@@ -597,6 +599,8 @@ def test_lint_nested_archive_reads_fields_from_the_holding_repo(
 ) -> None:
     """The tasks tree nests arbitrarily (tasks/archive/<year>/x.md); the holder
     rebinding must find `tasks` above the archive, not one level up."""
+    for name in ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"):
+        monkeypatch.delenv(name, raising=False)
     other, here = tmp_path / "other", tmp_path / "here"
     for repo in (other, here):
         (repo / "tasks" / "archive" / "2025").mkdir(parents=True)
@@ -615,3 +619,24 @@ def test_lint_nested_archive_reads_fields_from_the_holding_repo(
     result = CliRunner().invoke(cli, ["lint", "--strict", "tasks/archive/2025/x.md"])
     assert result.exit_code == 0, result.output
     assert "custom_field" not in result.output
+
+
+def test_lint_mixed_paths_keep_bare_names_in_the_configured_repo(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A cwd path must not rebind the repo for the other arguments: a bare name
+    still means the configured repo's task, not a missing file under cwd."""
+    for name in ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    other, here = tmp_path / "other", tmp_path / "here"
+    (other / "tasks").mkdir(parents=True)
+    (here / "tasks").mkdir(parents=True)
+    _write(here / "tasks", "x", "---\nstate: active\ncreated: 2026-11-13\n---\n# T\n")
+    _write(other / "tasks", "y", "---\nstate: bogus\ncreated: 2026-11-13\n---\n# T\n")
+    monkeypatch.setenv("GPTODO_TASKS_DIR", str(other / "tasks"))
+    monkeypatch.chdir(here)
+
+    result = CliRunner().invoke(cli, ["lint", "tasks/x.md", "y.md"])
+    assert result.exit_code == 1, result.output
+    assert "bogus" in result.output
+    assert "Cannot read file" not in result.output
