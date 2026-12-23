@@ -26,8 +26,11 @@ _CLI_UNQUOTED = r"(?:\\[^\r\n]|[^\s'\"`;|&<>()\\])"
 # string) opens and closes a quoted value like a plain one
 # (gptme/gptme-contrib#3709).
 _CLI_VALUE = (
-    r"(?P<quote>['\"]|\\\")?"
-    r"(?P<value>(?(quote)(?:(?!(?P=quote))(?:\\[^\r\n]|[^\\\r\n]))+"
+    r"(?P<quote>['\"]|(?P<jq>\\\"))?"
+    # In JSON mode a shell escape is a JSON backslash (``\\\\``) plus the next JSON
+    # token, so ``\\\"`` (shell ``\"``) stays inside the value and ``\\\\\"`` closes it.
+    r"(?P<value>(?(quote)(?:(?!(?P=quote))(?:(?(jq)\\\\(?:\\\\|\\\"|[^\r\n])|(?!))"
+    r"|\\[^\r\n]|[^\\\r\n]))+"
     r"|(?:(?:\$\{\{[^{}\r\n]*\}\}|" + _SUBST + r"|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
     r"|(?!\$\()(?:\\[^\r\n]|[^\s'\"`;|&<>()\\\-])" + _CLI_UNQUOTED + r"*)))"
     r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)))"

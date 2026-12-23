@@ -367,3 +367,24 @@ def test_json_escaped_quotes_stay_linear() -> None:
     redact("--token " + '\\"a ' * 50000)
     redact('--token \\" ' + "\\\\" * 50000)
     assert time.monotonic() - start < 5
+
+
+# Shell-escaped quotes inside a JSON-escaped quoted value: the JSON form of
+# shell ``\"`` is ``\\\"`` and of shell ``\\`` is ``\\\\``.
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            '{"cmd": "x --password \\"pa\\\\\\"ss word\\" y"}',
+            '{"cmd": "x --password \\"[REDACTED:cli_flag_secret]\\" y"}',
+        ),
+        (
+            '{"cmd": "x --password \\"pa\\\\\\\\\\" y"}',
+            '{"cmd": "x --password \\"[REDACTED:cli_flag_secret]\\" y"}',
+        ),
+    ],
+)
+def test_json_escaped_quote_with_shell_escapes(text: str, expected: str) -> None:
+    result = redact(text)
+    assert result.redacted == expected
+    assert result.blocked
