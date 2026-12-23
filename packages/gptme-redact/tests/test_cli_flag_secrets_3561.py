@@ -306,6 +306,12 @@ def test_high_cli_flag_preview_is_fully_masked() -> None:
         (("curl -s 'x' " * 20000) + "-u admin:SuperSecretPw1", "SuperSecretPw1"),
         ("sshpass -f " * 30000, None),
         ("--token " + "a'b'" * 50000 + "`", None),
+        # An escaped space ends no flag gap for the multi-fragment word, which
+        # fails on the long escaped run (gptme/gptme-contrib#3713).
+        ("mysql" + " -p\\" * 30000, None),
+        ("mysql" + " -p'\\" * 30000, None),
+        ("mysql" + ' -p"\\' * 30000, None),
+        ("mysql" + " -p${{\\" * 30000, None),
     ],
 )
 def test_many_command_names_stay_linear(text: str, secret: str | None) -> None:
@@ -472,3 +478,11 @@ def test_json_escaped_quote_unterminated_stops_at_json_string_end() -> None:
         '{"cmd": "x --password \\"[REDACTED:cli_flag_secret]", "note": "see \\"x\\""}'
     )
     assert result.blocked
+
+
+def test_short_flag_after_escaped_space_is_still_masked() -> None:
+    # The escape-aware gap only applies to the multi-fragment word pattern;
+    # the single-fragment one still masks a ``-p`` after an escaped space.
+    result = redact("mysql foo\\ -pSecretPw9x")
+    assert result.blocked
+    assert "SecretPw9x" not in result.redacted

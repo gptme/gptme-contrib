@@ -86,7 +86,7 @@ _GAP_STOP = (
 )
 
 
-def _same_command(name: str) -> str:
+def _same_command(name: str, *, escapes: bool = False) -> str:
     """The rest of a command after ``name``, up to a space before a flag.
 
     Quoted words may hold ``;``, ``&`` or ``|`` (a URL query, a header). A
@@ -95,12 +95,21 @@ def _same_command(name: str) -> str:
     attempt scans its own stretch and a line with many command names stays
     linear. A ``-u`` after a quoted ``curl/8`` is still found: that inner
     ``curl`` starts its own attempt.
+
+    With ``escapes``, a backslash and the byte after it are one unit, so the
+    gap cannot end at an escaped space (``-p\\ -p\\ ...``). The multi-fragment
+    word pattern needs this: it fails on a long escaped run, and retrying it
+    from every ``\\ -p`` was quadratic (gptme/gptme-contrib#3713). The
+    single-fragment pattern always matches at the first stop, so it keeps the
+    looser gap and still masks a ``-p`` after an escaped space.
     """
+    escape = r"|\\[^\r\n]" if escapes else ""
+    plain = r"[^\r\n|;&'\"`\\]" if escapes else r"[^\r\n|;&'\"`]"
     return (
         rf"(?:(?!{name})(?:'(?:(?!{name})[^'\r\n])*'"
         rf"|\"(?:(?!{name})(?:\\[^\r\n]|[^\"\\\r\n]))*\""
         r"|['\"](?![^'\"\r\n]*['\"])"
-        rf"|(?!{_GAP_STOP})(?!,(?:[ \t]|$))[^\r\n|;&'\"`]))*?[ \t]"
+        rf"{escape}|(?!{_GAP_STOP})(?!,(?:[ \t]|$)){plain}))*?[ \t]"
     )
 
 
@@ -130,18 +139,21 @@ _LONG_FLAG = (
     r"|(?:(?!(?:pad|eos|bos|unk|sep|cls|mask|next|starting|page|client|continuation)[-_])[a-z0-9]+[-_])*token)"
     r"(?![\w-])(?P<sep>[ \t]+)"
 )
+
+
 # Short flags are ambiguous (``-p 8080``), so only for commands where they
 # mean a password: ``docker login -p``, ``sshpass -p``, ``redis-cli -a``,
 # and the attached ``mysql -pSECRET`` (``mysql -p X`` prompts; X is the
 # database name). ``sshpass`` wraps another command, so only its own options
 # may precede ``-p``: ``sshpass -e ssh -p 2222 host`` is an SSH port. It
 # has few options, so the bound keeps ``sshpass -f`` repeats linear.
-_SHORT_FLAG = (
-    rf"(?:{_LOGIN}{_same_command(_LOGIN)}-p[ \t]+"
-    r"|(?<![\w-])sshpass(?:[ \t]+-(?:[fdP](?:[ \t]*[^\s-]\S*)?|[evh])){0,4}[ \t]+-p[ \t]*"
-    rf"|{_REDIS_CLI}{_same_command(_REDIS_CLI)}-a[ \t]+"
-    rf"|{_MYSQL}{_same_command(_MYSQL)}-p(?=\S))"
-)
+def _short_flag(*, escapes: bool = False) -> str:
+    return (
+        rf"(?:{_LOGIN}{_same_command(_LOGIN, escapes=escapes)}-p[ \t]+"
+        r"|(?<![\w-])sshpass(?:[ \t]+-(?:[fdP](?:[ \t]*[^\s-]\S*)?|[evh])){0,4}[ \t]+-p[ \t]*"
+        rf"|{_REDIS_CLI}{_same_command(_REDIS_CLI, escapes=escapes)}-a[ \t]+"
+        rf"|{_MYSQL}{_same_command(_MYSQL, escapes=escapes)}-p(?=\S))"
+    )
 
 
 _CURL_USER_FLAG = (
@@ -209,9 +221,9 @@ CLI_FLAG_REGEXES = [
     # ``-u`` after it has no command name left for finditer; match it too.
     re.compile(_CURL + _same_command(_CURL) + _CURL_USER_FLAG, re.IGNORECASE),
     re.compile(_NEXT + _same_command(_NEXT) + _CURL_USER_FLAG, re.IGNORECASE),
-    re.compile(_SHORT_FLAG + _CLI_WORD),
-    re.compile(_SHORT_FLAG + _CLI_WORD_JQ),
-    re.compile(_SHORT_FLAG + _CLI_VALUE),
+    re.compile(_short_flag(escapes=True) + _CLI_WORD),
+    re.compile(_short_flag(escapes=True) + _CLI_WORD_JQ),
+    re.compile(_short_flag() + _CLI_VALUE),
 ]
 
 
