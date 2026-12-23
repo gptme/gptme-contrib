@@ -240,19 +240,29 @@ def bind_io(namespace: object) -> SimpleNamespace:
 
 
 def default_io(
-    identity: SweepIdentity, host: DefaultWriterHost | None = None
+    identity: SweepIdentity,
+    host: DefaultWriterHost | None = None,
+    trusted_associations: Collection[str] | None = None,
 ) -> SimpleNamespace:
     """A peer host's namespace: this module's I/O plus *identity*'s markers.
 
     *host* supplies the run ledger and subscription engine hooks used by the
     engine call helpers; ``None`` means :class:`DefaultWriterHost`.
+    *trusted_associations* is the author associations whose replies settle a
+    finding or carry a disposition stamp. A host that narrows
+    ``SweepConfig.trusted_associations`` must pass the same set here, or the
+    writer keeps the wider default; ``None`` means ``TRUSTED_ASSOCIATIONS``.
     """
     ns = identity.marker_prefix
     return SimpleNamespace(
         REVIEWER_IDENTITY=identity,
         WRITER_HOST=host if host is not None else DefaultWriterHost(),
         MAINTAINER_COMMANDS=("review",),
-        TRUSTED_ASSOCIATIONS=TRUSTED_ASSOCIATIONS,
+        TRUSTED_ASSOCIATIONS=(
+            TRUSTED_ASSOCIATIONS
+            if trusted_associations is None
+            else frozenset(trusted_associations)
+        ),
         review=review,
         fetch_file_contents=fetch_file_contents,
         _ORIGINAL_FETCH_FILE_CONTENTS=fetch_file_contents,

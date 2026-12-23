@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 from gptme_review import writer
-from gptme_review.sweep import sweep_identity
+from gptme_review.sweep import TRUSTED_ASSOCIATIONS, sweep_identity
 
 
 @pytest.fixture
@@ -84,3 +84,13 @@ def test_hosts_narrowed_trusted_set_governs_stamps_and_dismissals(alice_io):
     assert [
         e["fp"] for e in writer.bind_io(alice_io).rejected_findings([finding, reply])
     ] == ["a1"]
+
+
+def test_default_io_takes_the_hosts_trusted_set():
+    """A peer that narrows SweepConfig.trusted_associations passes it to default_io."""
+    identity = sweep_identity("alice-agent", "alice-ai-review")
+    io = writer.default_io(identity, trusted_associations=frozenset({"OWNER"}))
+    assert io.TRUSTED_ASSOCIATIONS == frozenset({"OWNER"})
+    stamp = _reply(1, 10, "alice-ai-review", "a1", author_association="COLLABORATOR")
+    assert writer.bind_io(io).disposed_fingerprints([stamp]) == set()
+    assert writer.default_io(identity).TRUSTED_ASSOCIATIONS == TRUSTED_ASSOCIATIONS
