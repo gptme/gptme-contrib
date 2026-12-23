@@ -127,7 +127,7 @@ gptme-runloops model-watch --state state/model-watch.json --ok-exit 4 -- \
 
 COMMAND is your own dispatch entry point. It must queue the work and return within 120 seconds; one
 that runs the session itself is killed and retried. The first poll records what is already listed and
-runs nothing. The first poll prints how many ids matched, and every later poll warns when none do, since that usually means a mistyped `--pattern`; it then records nothing, so a real launch is not swallowed. Overlapping polls on one state file skip. An id is recorded only once COMMAND exits 0 (or an `--ok-exit` code), so a failed
+runs nothing. The first poll prints how many ids matched, and every later poll warns about each `--pattern` that matches nothing, since that usually means a mistyped `--pattern`; while one does, the poll records nothing it ignored, so a real launch is not swallowed. Overlapping polls on one state file skip. An id is recorded only once COMMAND exits 0 (or an `--ok-exit` code), so a failed
 dispatch is retried and COMMAND must tolerate seeing an id twice. Keep one state file per agent.
 The default pattern matches Anthropic flagship ids such as `anthropic/claude-opus-5.6`. `--pattern`
 is matched against the full catalog id, vendor included; `{id}` is the bare name (`claude-opus-5.6`).

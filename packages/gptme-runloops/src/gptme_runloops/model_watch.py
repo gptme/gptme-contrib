@@ -44,6 +44,9 @@ class WatchError(Exception):
 class PollResult:
     listed: int = 0  # catalog ids matching the patterns; 0 may be a pattern typo
     seeded: bool = False
+    unmatched: list[str] = field(
+        default_factory=list
+    )  # patterns matching no id: typos?
     busy: bool = False  # another poll holds the state file's lock; nothing was done
     dispatched: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
@@ -73,6 +76,8 @@ def _load_seen(path: Path) -> set[str] | None:
         raise WatchError(f"cannot read state {path}: {exc!r}") from exc
     if not isinstance(seen, list):
         raise WatchError(f"cannot read state {path}: 'seen' is not a list")
+    if not all(isinstance(s, str) for s in seen):
+        raise WatchError(f"cannot read state {path}: 'seen' holds non-string ids")
     return set(seen)
 
 
@@ -170,12 +175,17 @@ def _poll(
             _save_seen(state, set(catalog))
         return PollResult(listed=len(listed), seeded=True)
 
-    result = PollResult(listed=len(listed))
+    unmatched = [
+        p
+        for p, c in zip(patterns, compiled)
+        if not any(c.fullmatch(m) for m in catalog)
+    ]
+    result = PollResult(listed=len(listed), unmatched=unmatched)
     # Ids that do not match now are recorded too, so a pattern widened later does
     # not replay models listed since the seed.
-    # Not when nothing matches: that is most likely a mistyped --pattern, and
-    # recording the catalog then would swallow a real launch.
-    ignored = (set(catalog) - set(listed) - seen) if listed else set()
+    # Not while any pattern matches nothing: that is most likely a typo, and
+    # recording the catalog then would swallow the launch it was meant to catch.
+    ignored = set(catalog) - set(listed) - seen if not unmatched else set()
     if ignored and not dry_run:
         seen |= ignored
         _save_seen(state, seen)

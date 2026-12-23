@@ -657,9 +657,10 @@ def model_watch_cmd(
     if result.seeded:
         verb = "would record" if dry_run else "recorded"
         click.echo(f"first poll: {verb} {result.listed} matching ids, ran nothing")
-    elif result.listed == 0:
+    for pattern in result.unmatched:
         click.echo(
-            "warning: --pattern matched no catalog ids; is it mistyped?", err=True
+            f"warning: --pattern {pattern!r} matched no catalog ids; is it mistyped?",
+            err=True,
         )
     for label in ("pending", "dispatched", "failed"):
         for model in getattr(result, label):

@@ -94,7 +94,10 @@ def test_dry_run_changes_nothing(tmp_path: Path) -> None:
     assert state.read_text() == before
 
 
-@pytest.mark.parametrize("damaged", ["", "[]", '{"seen": "claude-opus-5.6"}'])
+@pytest.mark.parametrize(
+    "damaged",
+    ["", "[]", '{"seen": "claude-opus-5.6"}', '{"seen": [["a"]]}', '{"seen": [{}, 3]}'],
+)
 def test_damaged_state_is_not_a_first_poll(tmp_path: Path, damaged: str) -> None:
     state = tmp_path / "seen.json"
     state.write_text(damaged)
@@ -234,6 +237,18 @@ def test_a_pattern_matching_nothing_does_not_swallow_a_launch(tmp_path: Path) ->
     result, _ = do_poll(state, NEW, patterns=typo)
     assert result.listed == 0
     result, calls = do_poll(state, NEW, patterns=[r"openai/gpt-\d+"])
+    assert result.dispatched == ["openai/gpt-7"]
+
+
+def test_one_mistyped_pattern_among_good_ones_does_not_swallow_a_launch(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "seen.json"
+    do_poll(state, OLD)
+    good, typo = rf"{A}claude-opus-\d+(?:\.\d+)?", r"openai/gpt7"
+    result, _ = do_poll(state, NEW, patterns=[good, typo])
+    assert result.unmatched == [typo]
+    result, _ = do_poll(state, NEW, patterns=[good, r"openai/gpt-\d+"])
     assert result.dispatched == ["openai/gpt-7"]
 
 
