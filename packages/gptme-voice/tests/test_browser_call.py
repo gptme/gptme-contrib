@@ -3,9 +3,13 @@
 import asyncio
 import base64
 import json
+import logging
+import socket
 from pathlib import Path
 
 import pytest
+import uvicorn
+import websockets
 from gptme_voice.realtime.server import (
     TranscriptTurn,
     VoiceServer,
@@ -276,8 +280,59 @@ def test_voice_server_run_bounds_websocket_frame_size(
     )
     VoiceServer().run()
     assert captured["ws_max_size"] == 6 * 1024 * 1024
-    # ?ticket= / ?resume= credentials in the websocket URL stay out of access logs
     assert captured["access_log"] is False
+
+
+def test_voice_server_run_keeps_websocket_credentials_out_of_logs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """uvicorn logs websocket URLs to uvicorn.error, whatever access_log says."""
+    # uvicorn.Config reconfigures these process-wide, as in production; the
+    # filter has to survive that, and later tests must not inherit it.
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        log = logging.getLogger(name)
+        monkeypatch.setattr(log, "handlers", list(log.handlers))
+        monkeypatch.setattr(log, "filters", list(log.filters))
+        monkeypatch.setattr(log, "propagate", log.propagate)
+        monkeypatch.setattr(log, "level", log.level)
+    uvicorn_log = logging.getLogger("uvicorn.error")
+    captured: dict = {}
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server.uvicorn.run",
+        lambda app, **kwargs: captured.update(kwargs, app=app),
+    )
+    voice = VoiceServer(enable_browser_transport=True)
+    voice.gateway_redeem_url = "http://127.0.0.1:1/redeem"  # nothing listens
+    voice.gateway_token = "svc"
+    voice.run()
+
+    async def _connect() -> None:
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        server = uvicorn.Server(uvicorn.Config(**{**captured, "lifespan": "off"}))
+        uvicorn_log.addHandler(caplog.handler)
+        task = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            url = f"ws://127.0.0.1:{sock.getsockname()[1]}/voice"
+            with pytest.raises(websockets.InvalidStatus):  # redeem fails: 403
+                await websockets.connect(f"{url}?ticket=SECRET&resumable=1")
+            ws = await websockets.connect(f"{url}?resume=SECRET")  # accepted first
+            with pytest.raises(websockets.ConnectionClosed):
+                await ws.recv()
+        finally:
+            uvicorn_log.removeHandler(caplog.handler)
+            server.should_exit = True
+            await task
+
+    asyncio.run(asyncio.wait_for(_connect(), 15))
+    lines = [m for m in caplog.messages if "WebSocket /voice" in m]
+    assert [line.split('"', 1)[1] for line in lines] == [
+        'WebSocket /voice" 403',
+        'WebSocket /voice" [accepted]',
+    ]
+    assert "SECRET" not in caplog.text
 
 
 def test_ws_frame_limit_admits_a_max_size_vision_frame() -> None:

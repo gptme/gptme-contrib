@@ -115,6 +115,21 @@ _MAX_PENDING_TYPED_MESSAGES = 8
 # (vision._MAX_IMAGE_BYTES) base64-encoded is ~5.4 MiB, so allow 6 MiB.
 _WS_MAX_FRAME_BYTES = 6 * 1024 * 1024
 
+
+def _drop_logged_query(record: logging.LogRecord) -> bool:
+    """Log filter: cut the query string from any URL path in the record.
+
+    uvicorn writes its "WebSocket /voice?ticket=..." [accepted] lines to
+    uvicorn.error, which access_log=False does not silence.
+    """
+    if isinstance(record.args, tuple):
+        record.args = tuple(
+            a.split("?", 1)[0] if isinstance(a, str) and a.startswith("/") else a
+            for a in record.args
+        )
+    return True
+
+
 # Header gptme-server's tunnel sets when this process is its voice sidecar.
 _BROWSER_SECRET_HEADER = "x-gptme-voice-secret"
 
@@ -3971,13 +3986,14 @@ class VoiceServer:
 
     def run(self):
         """Run the server."""
+        # The websocket URL carries ?ticket= and ?resume= credentials; the
+        # ingress already keeps them out of its logs, so uvicorn must too.
+        logging.getLogger("uvicorn.error").addFilter(_drop_logged_query)
         uvicorn.run(
             self.app,
             host=self.host,
             port=self.port,
             ws_max_size=_WS_MAX_FRAME_BYTES,
-            # The websocket URL carries ?ticket= and ?resume= credentials; the
-            # ingress already keeps them out of its logs, so uvicorn must too.
             access_log=False,
         )
 
