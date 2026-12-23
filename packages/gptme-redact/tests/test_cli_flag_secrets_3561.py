@@ -71,9 +71,10 @@ V = "Zq8xK2mP9vLw4RtY7nBc"
             "python train.py --wandb_api_key [REDACTED:cli_flag_secret]",
         ),
         (f"app --db_password {V}", "app --db_password [REDACTED:cli_flag_secret]"),
+        # A ``${VAR:-default}`` word is a real literal default, not a fetch.
         (
-            f'app --password "$(echo {V})"',
-            'app --password "[REDACTED:cli_flag_secret]"',
+            'gh auth login --token "${GH_TOKEN:-Hunter2024x}"',
+            'gh auth login --token "[REDACTED:cli_flag_secret]"',
         ),
         ('app --password Zq8x"K2mP9vLw4"', "app --password [REDACTED:cli_flag_secret]"),
         ('curl -u admin:pa"ss"word1 x', "curl -u admin:[REDACTED:cli_flag_secret] x"),
@@ -97,27 +98,6 @@ V = "Zq8xK2mP9vLw4RtY7nBc"
         ),
         (
             "app --password correcthorsebatterystaple",
-            "app --password [REDACTED:cli_flag_secret]",
-        ),
-        # An unquoted command substitution is a value: a literal in its body
-        # must be masked and block, not be skipped entirely.
-        (
-            "app --password $(echo Zq8xK2mP9vLw4RtY7nBc)",
-            "app --password [REDACTED:cli_flag_secret]",
-        ),
-        (
-            "app --password `echo Zq8xK2mP9vLw4RtY7nBc`",
-            "app --password [REDACTED:cli_flag_secret]",
-        ),
-        # All-letter passphrase inside a substitution: the digit requirement
-        # on the mixed-run arm used to leave this HIGH, while the same
-        # literal as a direct value stayed CRITICAL.
-        (
-            'app --password "$(echo correcthorsebatterystaple)"',
-            'app --password "[REDACTED:cli_flag_secret]"',
-        ),
-        (
-            "app --password $(echo correcthorsebatterystaple)",
             "app --password [REDACTED:cli_flag_secret]",
         ),
         # Tokenizer exclusion is the whole segment (``sep-token``), not a
@@ -228,6 +208,21 @@ def test_non_secret_flags_are_untouched(text: str) -> None:
         'mysql --password "$1"',
         'run.sh --token "$@"',
         'gh auth login --token "${GH_TOKEN:-}"',
+        # A whole command substitution is masked but never blocks: the value's
+        # shape cannot reliably separate a fetch from a literal, and the AWS
+        # region/service words made canonical login commands fail closed.
+        "app --password $(echo Zq8xK2mP9vLw4RtY7nBc)",
+        "app --password `echo Zq8xK2mP9vLw4RtY7nBc`",
+        'app --password "$(echo correcthorsebatterystaple)"',
+        "app --password $(echo correcthorsebatterystaple)",
+        'app --password "$(echo Zq8xK2mP9vLw4RtY7nBc)"',
+        'sshpass -p "$(echo Pa55w0rd99)" ssh h',
+        "app --password $(printf %s Hunter2024x)",
+        'docker login -p "$(echo Pa55w0rd99)"',
+        # Regression for the P1: a canonical ECR login fetches the password and
+        # names the region; neither is a literal to block on.
+        'docker login -u AWS -p "$(aws ecr get-login-password --region us-east-1)" 1234.dkr.ecr.us-east-1.amazonaws.com',
+        'app --password "$(aws secretsmanager get-secret-value --secret-id db --query SecretString --output text)"',
     ],
 )
 def test_variable_or_prose_value_is_masked_without_blocking(text: str) -> None:
@@ -235,24 +230,6 @@ def test_variable_or_prose_value_is_masked_without_blocking(text: str) -> None:
     assert "[REDACTED:cli_flag_secret]" in result.redacted
     assert not result.blocked
     assert {f.severity for f in result.findings} == {Severity.HIGH}
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        # A literal behind a trivial command or default is still a literal: the
-        # gate holds substitutions to the same bar as a direct value (8+ chars).
-        'sshpass -p "$(echo Pa55w0rd99)" ssh h',
-        "app --password $(printf %s Hunter2024x)",
-        'gh auth login --token "${GH_TOKEN:-Hunter2024x}"',
-        'docker login -p "$(echo Pa55w0rd99)"',
-    ],
-)
-def test_literal_behind_substitution_still_blocks(text: str) -> None:
-    result = redact(text)
-    assert result.blocked
-    for secret in ("Pa55w0rd99", "Hunter2024x"):
-        assert secret not in result.redacted
 
 
 def test_curl_after_prose_mention_still_finds_its_own_flag() -> None:

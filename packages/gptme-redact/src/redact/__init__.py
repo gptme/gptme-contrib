@@ -467,10 +467,9 @@ _CLI_FLAG_PATTERNS = [
     _cli_flag_pattern(_SHORT_FLAG, _CLI_WORD),
     _cli_flag_pattern(_SHORT_FLAG, _CLI_VALUE),
 ]
-# A value that only names a shell variable (``--token "$GH_TOKEN"``) or a
-# command substitution that fetches one (``--token "$(gh auth token)"``) is
-# the usual, safe way to pass a secret; it is masked but does not block. A
-# substitution holding a credential-shaped literal (``$(echo Zq8x...)``) does.
+# A value that only names a shell variable (``--token "$GH_TOKEN"``) or is a
+# whole command substitution (``--token "$(gh auth token)"``) is masked but
+# does not block: the value's shape cannot reliably tell a fetch from a literal.
 _SHELL_VAR_REF_RE = re.compile(
     r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?]"
     r"|\{(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*])(?::?[-=?+](?P<word>[^{}]*))?\})\Z"
@@ -482,6 +481,9 @@ _COMMAND_SUBST_RE = re.compile(r"\$\((?P<a>[^()`]*)\)|`(?P<b>[^`]*)`")
 # all-letter arm matches the direct-value prose cap (``[a-z]{1,12}``), so
 # ``$(echo correcthorsebatterystaple)`` blocks the same way the bare
 # passphrase does. Command names and ``$(gh auth token)`` stay below both.
+# A ``${VAR:-default}`` word is a literal when it carries a credential shape
+# (mixed letter+digit, or a long all-letter run). Whole command substitutions
+# do not use this: their arguments made benign fetch commands fail closed.
 _LITERAL_IN_SUBST_RE = re.compile(
     r"(?:(?=[^\s'\"]*[A-Za-z])(?=[^\s'\"]*\d)[^\s'\"/]{8,}|[A-Za-z]{13,})"
 )
@@ -1257,28 +1259,32 @@ _TYPE_ANNOTATION_VALUE_RE = re.compile(
 
 
 def _cli_flag_severity(match: re.Match[str], severity: Severity) -> Severity:
-    """Downgrade a cli_flag_secret hit to HIGH when it is not a literal secret.
+    """Downgrade a cli_flag_secret hit to HIGH when it is not a direct literal.
 
     A bare shell variable (``--token "$GH_TOKEN"``) names a secret without
-    holding it, and a substitution that only fetches one
-    (``sshpass -p "$(echo $PW)"``) is the same: there is no literal to leak, so
-    it is masked but does not block. The substitution must be the whole value
-    (``$(cmd)literal`` keeps CRITICAL). That applies to every flag form — the
-    command-specific short flags included — because the value, not the flag, is
-    what decides. Only a *literal* value keeps its CRITICAL severity for the
-    unambiguous short flags and ``curl -u user:pass``; a long flag's space
-    separator additionally reads like prose, so its value gets the same
-    prose-shape check as ``key: value``.
+    holding it, and a whole command substitution (``sshpass -p "$(echo $PW)"``)
+    is the usual way to fetch one: both are masked but do not block. A
+    substitution with a suffix (``$(cmd)literal``) is not a whole value, so it
+    stays CRITICAL. This applies to every flag form — the command-specific
+    short flags included — because the value, not the flag, is what decides.
+    A direct literal keeps its CRITICAL severity for the unambiguous short
+    flags and ``curl -u user:pass``; a long flag's space separator additionally
+    reads like prose, so its value gets the same prose-shape check as
+    ``key: value``.
     """
     value = match.group("value")
     subst = _COMMAND_SUBST_RE.fullmatch(value)
     var_ref = _SHELL_VAR_REF_RE.match(value)
-    if (
-        var_ref
-        and not _LITERAL_IN_SUBST_RE.search(var_ref["word"] or "")
-        or subst
-        and not _LITERAL_IN_SUBST_RE.search(subst["a"] or subst["b"] or "")
-    ):
+    # A whole command substitution is masked but never blocks. Judging whether
+    # the command inside holds a literal (``$(echo Zq8x...)``) or a benign
+    # argument (``$(aws ecr get-login-password --region us-east-1)``) from the
+    # value's shape is not reliable: the letter/digit arms also match region
+    # names and service words, so canonical AWS login commands failed closed.
+    # Masking already prevents the leak. A ``${VAR:-default}`` word is a real
+    # default literal, so it keeps the shape check.
+    if subst:
+        return min(severity, Severity.HIGH)
+    if var_ref and not _LITERAL_IN_SUBST_RE.search(var_ref["word"] or ""):
         return min(severity, Severity.HIGH)
     if (
         {"sep", "quote"} <= match.re.groupindex.keys()
