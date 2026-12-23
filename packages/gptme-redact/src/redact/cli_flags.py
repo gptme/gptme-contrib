@@ -1,0 +1,203 @@
+"""Credentials passed as space-separated command-line arguments.
+
+``--password X``, ``docker login -p X``, ``curl -u user:pass``
+(gptme/gptme-contrib#3561). ``redact`` wraps ``CLI_FLAG_REGEXES`` as
+``cli_flag_secret`` patterns and asks ``caps_at_high`` whether a hit blocks.
+"""
+
+from __future__ import annotations
+
+import re
+
+# A credential passed as a space-separated command-line argument
+# (gptme/gptme-contrib#3561): ``--password X``, ``docker login -p X``,
+# ``curl -u user:pass``. The assignment patterns only accept ``=``/``:`` as a
+# separator, and command lines are common transcript content.
+# The value is one shell word, quoted or not. An unquoted value may not start
+# with ``-`` so ``--token --verbose`` does not mask the next flag. An unquoted
+# command substitution (``--password $(cat pw)``, ``--password `cat pw```) is a
+# value too: masking it whole lets the severity check look inside the body, and
+# skipping it entirely leaked a literal (``$(echo Zq8x...)``). A backslash
+# escapes the next byte, including a space (``FirstHalf9\ SecondHalf7``).
+_CLI_UNQUOTED = r"(?:\\[^\r\n]|[^\s'\"`;|&<>()\\])"
+_CLI_VALUE = (
+    r"(?P<quote>['\"])?"
+    r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
+    r"|(?:(?:\$\([^()\r\n]*\)|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
+    r"|(?!\$\()(?:\\[^\r\n]|[^\s'\"`;|&<>()\\\-])" + _CLI_UNQUOTED + r"*)))"
+    r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)))"
+)
+# Shell joins adjacent fragments into one word (``"$PREFIX"'tail'``,
+# ``ab"cd"``). ``_CLI_VALUE`` would stop at the first fragment and leak the
+# rest, so a word of two or more fragments is masked whole, quotes included.
+_CLI_FRAGMENT = (
+    r"(?:'[^'\r\n]*+'|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\"" r"|" + _CLI_UNQUOTED + r"++)"
+)
+# A word of two or more fragments, including a leading substitution so
+# ``$(cmd)'LiteralSuffix9'`` is masked whole instead of leaking the quoted tail.
+_CLI_PIECE = (
+    r"(?:\$\([^()\r\n]*\)|`[^`\r\n]*`|'[^'\r\n]*+'"
+    r"|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\""
+    r"|" + _CLI_UNQUOTED + r"++)"
+)
+_CLI_WORD = (
+    r"(?P<value>(?=[^\s\-])" + _CLI_PIECE + _CLI_PIECE + r"++)" r"(?=[\s;|&<>()]|\Z)"
+)
+
+
+# Unquoted words that start another command in prose or a shell line, so a
+# mention of ``curl`` or ``docker login`` does not anchor to a later
+# ``docker run -u 1000:1000``. A comma or backtick ends the gap as well. The
+# lookbehind keeps a URL path (``https://x/run``) from counting.
+_GAP_STOP = (
+    r"(?<![\w/.:=-])(?:docker|podman|nerdctl|run|exec|then|and|start)(?![\w/.:=-])"
+)
+
+
+def _same_command(name: str) -> str:
+    """The rest of a command after ``name``, up to a space before a flag.
+
+    Quoted words may hold ``;``, ``&`` or ``|`` (a URL query, a header). A
+    quote that never closes on the line (truncated output) is a plain byte.
+    The gap never crosses another ``name``, not even inside quotes, so each
+    attempt scans its own stretch and a line with many command names stays
+    linear. A ``-u`` after a quoted ``curl/8`` is still found: that inner
+    ``curl`` starts its own attempt.
+    """
+    return (
+        rf"(?:(?!{name})(?:'(?:(?!{name})[^'\r\n])*'"
+        rf"|\"(?:(?!{name})(?:\\[^\r\n]|[^\"\\\r\n]))*\""
+        r"|['\"](?![^'\"\r\n]*['\"])"
+        rf"|(?!{_GAP_STOP})[^\r\n|;&'\"`,]))*?[ \t]"
+    )
+
+
+_CURL = r"(?<![\w-])curl(?![\w-])"
+_NEXT = r"(?<![\w-])--next(?![\w-])"
+_LOGIN = r"(?<![\w-])(?:docker|podman|nerdctl)[ \t]+login(?![\w-])"
+_REDIS_CLI = r"(?<![\w-])redis-cli(?![\w-])"
+_MYSQL = r"(?<![\w-])(?:mysql|mysqldump|mysqladmin|mariadb)(?![\w-])"
+# Long flags whose name ends in a secret word: ``--password``, ``--token``,
+# ``--db-password``, ``--api-key``, ``--client-secret``. ``(?![\w-])`` keeps
+# ``--password-stdin``, ``--token-file`` and ``--max-tokens`` out, and
+# ``no-`` flags are booleans. ``_`` separates segments too (``--db_password``).
+# Bare ``--secret`` is a reference in
+# Docker/BuildKit (``--secret id=npmrc,src=.npmrc``), so ``secret`` needs a
+# prefix. A space separator is prose-like, so short or placeholder values
+# are downgraded to HIGH as for ``key: value``.
+# ``token`` is also a tokenizer knob (``--pad-token``, ``--eos_token``,
+# ``--bos-token``, ``--unk-token``, ``--sep-token``, ``--cls-token``,
+# ``--mask-token``), so those segments are not a secret prefix.
+_LONG_FLAG = (
+    r"(?<![\w-])--(?!no[-_])"
+    r"(?:(?:[a-z0-9]+[-_])*(?:password|passwd|api[-_]?key|secret[-_]key"
+    r"|secret[-_]access[-_]key)"
+    r"|(?:[a-z0-9]+[-_])+secret"
+    r"|(?:(?!(?:pad|eos|bos|unk|sep|cls|mask)[-_])[a-z0-9]+[-_])*token)"
+    r"(?![\w-])(?P<sep>[ \t]+)"
+)
+# Short flags are ambiguous (``-p 8080``), so only for commands where they
+# mean a password: ``docker login -p``, ``sshpass -p``, ``redis-cli -a``,
+# and the attached ``mysql -pSECRET`` (``mysql -p X`` prompts; X is the
+# database name). ``sshpass`` wraps another command, so only its own options
+# may precede ``-p``: ``sshpass -e ssh -p 2222 host`` is an SSH port. It
+# has few options, so the bound keeps ``sshpass -f`` repeats linear.
+_SHORT_FLAG = (
+    rf"(?:{_LOGIN}{_same_command(_LOGIN)}-p[ \t]+"
+    r"|(?<![\w-])sshpass(?:[ \t]+-(?:[fdP](?:[ \t]*[^\s-]\S*)?|[evh])){0,4}[ \t]+-p[ \t]*"
+    rf"|{_REDIS_CLI}{_same_command(_REDIS_CLI)}-a[ \t]+"
+    rf"|{_MYSQL}{_same_command(_MYSQL)}-p(?=\S))"
+)
+
+
+_CURL_USER_FLAG = (
+    r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
+    r"(?P<quote>['\"])?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
+    # Quoted user:pass stops at the closing quote unless more fragments
+    # follow (``"admin:FirstHalf9"'SecondHalf7'``); those join into value.
+    r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
+    r"(?:(?P=quote)" + _CLI_FRAGMENT + r"++)?"
+    r"|(?!//)" + _CLI_FRAGMENT + r"++))"
+)
+
+
+# A value that only names a shell variable (``--token "$GH_TOKEN"``) or is a
+# whole command substitution (``--token "$(gh auth token)"``) is masked but
+# does not block: the value's shape cannot reliably tell a fetch from a literal.
+_SHELL_VAR_REF_RE = re.compile(
+    r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?]"
+    r"|\{(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*])(?::?[-=?+](?P<word>[^{}]*))?\})\Z"
+)
+_COMMAND_SUBST_RE = re.compile(r"\$\((?P<a>[^()`]*)\)|`(?P<b>[^`]*)`")
+# A substitution body holds a literal when it contains a credential-shaped
+# token: an 8+ char mixed letter+digit run (a direct value blocks at the same
+# length), or a 13+ all-letter run. The
+# all-letter arm matches the direct-value prose cap (``[a-z]{1,12}``), so
+# ``$(echo correcthorsebatterystaple)`` blocks the same way the bare
+# passphrase does. Command names and ``$(gh auth token)`` stay below both.
+# A ``${VAR:-default}`` word is a literal when it carries a credential shape
+# (mixed letter+digit, or a long all-letter run). Whole command substitutions
+# do not use this: their arguments made benign fetch commands fail closed.
+_LITERAL_IN_SUBST_RE = re.compile(
+    r"(?:(?=[^\s'\"]*[A-Za-z])(?=[^\s'\"]*\d)[^\s'\"/]{8,}|[A-Za-z]{13,})"
+)
+# Prose and ``--help`` metavars after a long flag: ``--password PASSWORD``,
+# ``the --password argument``. Metavars carry no digits and prose words are
+# short: an unbounded match also swallowed credential shapes such as a base32
+# ``J5K8Q2W9R4T7Y1U3X6`` or a lowercase passphrase, downgrading them to HIGH so
+# they did not block.
+_CLI_PROSE_VALUE_RE = re.compile(r"[A-Z][A-Z_]{0,19}|[a-z]{1,12}[.,;:!?)]*")
+
+
+CLI_FLAG_REGEXES = [
+    re.compile(_LONG_FLAG + _CLI_WORD, re.IGNORECASE),
+    re.compile(_LONG_FLAG + _CLI_VALUE, re.IGNORECASE),
+    # ``curl -u user:pass`` / ``--user user:pass``: only the password part.
+    # Without a colon curl prompts, so nothing is masked. An unquoted
+    # password may carry quoted fragments (``pa"ss"``). ``(?!//)`` keeps the
+    # scheme colon out: ``curl -u https://example.com`` is a URL argument, not
+    # a credential, and masking ``//example.com`` failed closed on public URLs.
+    # ``--next`` starts another transfer on the same curl line, so a second
+    # ``-u`` after it has no command name left for finditer; match it too.
+    re.compile(_CURL + _same_command(_CURL) + _CURL_USER_FLAG, re.IGNORECASE),
+    re.compile(_NEXT + _same_command(_NEXT) + _CURL_USER_FLAG, re.IGNORECASE),
+    re.compile(_SHORT_FLAG + _CLI_WORD),
+    re.compile(_SHORT_FLAG + _CLI_VALUE),
+]
+
+
+def caps_at_high(match: re.Match[str]) -> bool:
+    """True when a cli_flag_secret hit is masked but must not block.
+
+    A bare shell variable (``--token "$GH_TOKEN"``) names a secret without
+    holding it, and a whole command substitution (``sshpass -p "$(echo $PW)"``)
+    is the usual way to fetch one: both are masked but do not block. A
+    substitution with a suffix (``$(cmd)literal``) is not a whole value, so it
+    stays CRITICAL. This applies to every flag form — the command-specific
+    short flags included — because the value, not the flag, is what decides.
+    A direct literal keeps its CRITICAL severity for the unambiguous short
+    flags and ``curl -u user:pass``; a long flag's space separator additionally
+    reads like prose, so its value gets the same prose-shape check as
+    ``key: value``.
+    """
+    value = match.group("value")
+    subst = _COMMAND_SUBST_RE.fullmatch(value)
+    var_ref = _SHELL_VAR_REF_RE.match(value)
+    # A whole command substitution is masked but never blocks. Judging whether
+    # the command inside holds a literal (``$(echo Zq8x...)``) or a benign
+    # argument (``$(aws ecr get-login-password --region us-east-1)``) from the
+    # value's shape is not reliable: the letter/digit arms also match region
+    # names and service words, so canonical AWS login commands failed closed.
+    # Masking already prevents the leak. A ``${VAR:-default}`` word is a real
+    # default literal, so it keeps the shape check.
+    if subst:
+        return True
+    if var_ref and not _LITERAL_IN_SUBST_RE.search(var_ref["word"] or ""):
+        return True
+    if (
+        {"sep", "quote"} <= match.re.groupindex.keys()
+        and not match.group("quote")
+        and _CLI_PROSE_VALUE_RE.fullmatch(value)
+    ):
+        return True
+    return False
