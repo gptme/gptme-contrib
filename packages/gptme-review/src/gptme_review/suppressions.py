@@ -8,7 +8,7 @@ diff guard must select through the same function.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 from gptme_review.core import finding_fingerprint, matches_entry
 from gptme_review.sweep import TRUSTED_ASSOCIATIONS
@@ -170,11 +170,30 @@ def select_suppression(
     return exact_chosen or exact_fallback or fuzzy_chosen or fuzzy_fallback
 
 
+def is_trusted_replier(
+    comment: Mapping[str, object],
+    *,
+    is_reviewer: Callable[[Mapping[str, object]], bool],
+    trusted_associations: Collection[str] = TRUSTED_ASSOCIATIONS,
+) -> bool:
+    """Whether *comment* may settle a finding: the reviewer or a trusted author.
+
+    The one rule behind both a rejecting reply and a disposition stamp, so the
+    two cannot drift apart. *trusted_associations* is the host's set (the same
+    one it uses to let a commenter trigger a review), defaulting to the shared
+    constant.
+    """
+    return is_reviewer(comment) or (
+        str(comment.get("author_association") or "") in trusted_associations
+    )
+
+
 def trusted_reply_bodies(
     comments: Sequence[Mapping[str, object]],
     *,
     is_reviewer: Callable[[Mapping[str, object]], bool],
     is_machine: Callable[[str], bool],
+    trusted_associations: Collection[str] = TRUSTED_ASSOCIATIONS,
 ) -> dict[int, list[str]]:
     """``{root comment id: reply bodies}``, counting only trusted repliers.
 
@@ -200,8 +219,8 @@ def trusted_reply_bodies(
         body = str(c.get("body") or "")
         if not isinstance(parent, int) or is_machine(body):
             continue
-        if is_reviewer(c) or (
-            str(c.get("author_association") or "") in TRUSTED_ASSOCIATIONS
+        if is_trusted_replier(
+            c, is_reviewer=is_reviewer, trusted_associations=trusted_associations
         ):
             replies.setdefault(parent, []).append(body)
     return replies

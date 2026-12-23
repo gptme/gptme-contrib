@@ -128,11 +128,16 @@ from gptme_review.shard import (
 )
 from gptme_review.shard import section_path as _shard_section_path
 from gptme_review.suppressions import (
+    is_trusted_replier,
     merge_suppressions,  # noqa: F401 - used by the cloned review_main
     select_suppression,
     trusted_reply_bodies,
 )
-from gptme_review.sweep import SweepIdentity, _is_reviewer_comment
+from gptme_review.sweep import (
+    TRUSTED_ASSOCIATIONS,
+    SweepIdentity,
+    _is_reviewer_comment,
+)
 
 #: Imported for ``review_main``, whose functions are cloned into this module's
 #: globals by :func:`bind_io` and so cannot see ``review_main``'s own imports.
@@ -235,18 +240,29 @@ def bind_io(namespace: object) -> SimpleNamespace:
 
 
 def default_io(
-    identity: SweepIdentity, host: DefaultWriterHost | None = None
+    identity: SweepIdentity,
+    host: DefaultWriterHost | None = None,
+    trusted_associations: Collection[str] | None = None,
 ) -> SimpleNamespace:
     """A peer host's namespace: this module's I/O plus *identity*'s markers.
 
     *host* supplies the run ledger and subscription engine hooks used by the
     engine call helpers; ``None`` means :class:`DefaultWriterHost`.
+    *trusted_associations* is the author associations whose replies settle a
+    finding or carry a disposition stamp. A host that narrows
+    ``SweepConfig.trusted_associations`` must pass the same set here, or the
+    writer keeps the wider default; ``None`` means ``TRUSTED_ASSOCIATIONS``.
     """
     ns = identity.marker_prefix
     return SimpleNamespace(
         REVIEWER_IDENTITY=identity,
         WRITER_HOST=host if host is not None else DefaultWriterHost(),
         MAINTAINER_COMMANDS=("review",),
+        TRUSTED_ASSOCIATIONS=(
+            TRUSTED_ASSOCIATIONS
+            if trusted_associations is None
+            else frozenset(trusted_associations)
+        ),
         review=review,
         fetch_file_contents=fetch_file_contents,
         _ORIGINAL_FETCH_FILE_CONTENTS=fetch_file_contents,
@@ -1294,9 +1310,21 @@ def iter_disposition_stamps(
     *,
     diagnostics: list[str] | None = None,
 ) -> Iterable[tuple[Mapping[str, object], dict]]:
-    """Every source reply/stamp in order, before collapsing duplicate findings."""
+    """Every source reply/stamp in order, before collapsing duplicate findings.
+
+    Only a stamp posted by the reviewer login or a trusted author association
+    counts, the same rule as a rejecting reply (`trusted_reply_bodies`): a
+    stamp settles a finding on every later round, so an untrusted commenter
+    must not be able to write one by pasting the marker into a reply.
+    """
     for comment in comments:
         if type(comment.get("in_reply_to_id")) is not int:
+            continue
+        if not is_trusted_replier(
+            comment,
+            is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
+            trusted_associations=_io.TRUSTED_ASSOCIATIONS,
+        ):
             continue
         body = str(comment.get("body") or "")
         payloads = _disposition_re().findall(body)
@@ -1529,6 +1557,7 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
         comments,
         is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
         is_machine=_is_machine_comment,
+        trusted_associations=_io.TRUSTED_ASSOCIATIONS,
     )
     posted_at = _comment_posting_heads(comments)
     posted_when = _comment_posting_times(comments)
