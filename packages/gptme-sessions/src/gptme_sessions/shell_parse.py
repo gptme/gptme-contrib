@@ -500,17 +500,30 @@ def shell_cwd_at(cmd: str, cwd: str | None, end: int | None = None) -> str | Non
     before ``end``, so relative steps resolve as the shell would. A ``cd``
     inside a subshell that has already closed before ``end``, ``(cd x && make)``
     or ``$(cd x; pwd)``, does not move the parent shell.
+
+    Returns ``None`` when the directory is unknown: after a ``cd`` whose target
+    needs expansion (``cd "$(git rev-parse --show-toplevel)"``, ``cd $WT``), until
+    a later absolute ``cd``. The analyzer cannot expand it the way the shell did.
     """
     end = len(cmd) if end is None else end
     closed = [(a, b) for a, b in _subshell_spans(cmd) if b < end]
     steps = [
-        _first_group(m)
+        m
         for m in _CD_RE.finditer(cmd, 0, end)
-        if not any(a < m.end() <= b for a, b in closed)
+        # The cd itself must sit inside the subshell: in ``cd $(pwd)`` the span
+        # is only the cd's argument.
+        if not any(a <= m.start() and m.end() <= b for a, b in closed)
     ]
     here = cwd
-    for step in steps:
-        step = os.path.expanduser(step)
+    unknown = False
+    for m in steps:
+        step = os.path.expanduser(_first_group(m))
+        if m.group(2) is None and ("$" in step or "`" in step):
+            here, unknown = None, True
+            continue
+        if unknown and not os.path.isabs(step):
+            continue
+        unknown = False
         here = (
             step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
         )

@@ -394,3 +394,60 @@ def test_windows_journal_write_routes_to_journal_paths(name, build, extract, pat
     sigs = extract(build(path))
     assert path not in sigs["file_writes"]
     assert sigs["journal_paths"] == [path]
+
+
+@pytest.mark.parametrize(
+    "cd",
+    [
+        'cd "$(git rev-parse --show-toplevel)"',
+        "cd $(git rev-parse --show-toplevel)",
+        "cd $WT",
+        'cd "${WT}"',
+        "cd `pwd`",
+        # An unknown directory stays unknown through a relative step.
+        "cd $WT && cd sub",
+    ],
+)
+def test_extract_signals_cc_bash_heredoc_after_cd_to_unexpanded_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cd: str
+):
+    """A journal heredoc after ``cd "$(...)"`` or ``cd $VAR`` is still a journal write.
+
+    gptme/gptme-contrib#3722: the analyzer cannot expand the ``cd`` target, so the
+    directory at the redirect is unknown. Joining the literal ``$(...)`` onto the
+    session cwd dropped the write; the relative ``journal/`` rule applies instead.
+    """
+    analyzer_cwd = tmp_path / "analyzer"
+    analyzer_cwd.mkdir()
+    monkeypatch.chdir(analyzer_cwd)
+
+    msgs = [
+        {
+            "type": "user",
+            "timestamp": "2026-03-18T09:59:00.000Z",
+            "cwd": str(tmp_path),
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-03-18T10:00:00.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "Bash",
+                        "input": {
+                            "command": (
+                                f"{cd} && cat >> journal/2026-03-18/session.md"
+                                " << 'EOF'\n## Entry\nEOF"
+                            )
+                        },
+                    }
+                ],
+            },
+        },
+    ]
+    sigs = extract_signals_cc(msgs)
+    assert sigs["journal_paths"] == ["journal/2026-03-18/session.md"]
+    assert sigs["file_writes"] == []
