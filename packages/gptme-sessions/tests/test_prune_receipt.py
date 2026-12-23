@@ -389,3 +389,17 @@ def test_cli_needs_exactly_one_proof(tmp_path: Path, paths: list[Path], index: P
     assert dry.exit_code == 0, dry.output
     assert "would remove 1 files of 1 sessions" in dry.output
     assert paths[0].exists()
+
+
+def test_a_bundle_is_not_removed_while_a_seal_run_holds_its_directory(
+    tmp_path: Path, paths: list[Path], index: Path
+) -> None:
+    (bundle,) = archive.seal(paths, tmp_path / "bundles", older_than_days=7).bundles
+    receipt = _receipt(tmp_path, bundle)
+
+    with archive._seal_lock(bundle.parent):  # what `seal --out` holds while it writes
+        with pytest.raises(archive.ArchiveError, match="another seal run"):
+            prune_by_receipt(receipt, index=index, apply=True)
+
+    assert bundle.exists()
+    assert prune_by_receipt(receipt, index=index, apply=True).bundles == 1

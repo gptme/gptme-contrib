@@ -19,7 +19,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Callable, Collection, Iterable, Sequence
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -448,7 +448,14 @@ def _prune(
     with session_index._writer_lock(index):
         todo = plan()
         sessions = [u.path for u in todo.units if u.is_session]
-        with closing(session_index._open_writer(index, False)) as conn:
+        # A seal run reads the manifests of its --out once, then writes under this
+        # lock; removing a bundle meanwhile would leave what it skipped uncovered.
+        out_dirs = sorted(
+            {str(_bundle_of(Path(u.path))[1].parent) for u in todo.units if not u.is_session}
+        )
+        with ExitStack() as locks, closing(session_index._open_writer(index, False)) as conn:
+            for out_dir in out_dirs:
+                locks.enter_context(archive._seal_lock(Path(out_dir)))
             # The marks must be on disk before the first unlink. Under NORMAL a
             # commit is not, and a reader can block the checkpoint that syncs it.
             conn.execute("PRAGMA synchronous=FULL")
