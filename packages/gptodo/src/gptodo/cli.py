@@ -7556,8 +7556,8 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     # and scanning the task tree are expensive and a normal run has one repo.
     contexts: dict[tuple[Path, Path], tuple[Set[str], Any]] = {}
 
-    def _repo_context(path: Path) -> tuple[Path, Path, Set[str], Any]:
-        """Return (tasks_dir, repo_root, known_fields, task_exists) for path."""
+    def _repo_context(path: Path) -> tuple[Set[str], Any]:
+        """Return (known_fields, task_exists) for the repo holding path."""
         t_dir, r_root = tasks_dir, repo_root
         if explicit_paths:
             holder = path.absolute().parent
@@ -7574,20 +7574,19 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
                 # waiting task.
                 task_exists_lookup(t_dir),
             )
-        known_fields, task_exists = contexts[key]
-        return t_dir, r_root, known_fields, task_exists
+        return contexts[key]
 
     # Collect findings across all tasks
     all_findings: list[dict] = []
     for path in paths:
-        _, path_root, known_fields, task_exists = _repo_context(path)
+        known_fields, task_exists = _repo_context(path)
         # Schema errors — always fatal.
         schema_warnings: list[str] = []
         for error_msg in validate_schema(path, collect_warnings=schema_warnings):
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, path_root),
+                    "path": os.path.relpath(path, repo_root),
                     "severity": "error",
                     "field": "-",
                     "message": error_msg,
@@ -7598,7 +7597,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, path_root),
+                    "path": os.path.relpath(path, repo_root),
                     "severity": "warning",
                     "field": "-",
                     "message": warning_msg,
@@ -7616,7 +7615,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, path_root),
+                    "path": os.path.relpath(path, repo_root),
                     "severity": severity,
                     "field": field,
                     "message": message,

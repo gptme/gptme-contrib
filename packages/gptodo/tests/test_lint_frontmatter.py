@@ -680,3 +680,21 @@ def test_lint_mixed_repos_resolve_fields_per_holder(tmp_path: Path, monkeypatch)
     for args in (["tasks/x.md", "x.md"], ["x.md", "tasks/x.md"]):
         result = CliRunner().invoke(cli, ["lint", "--strict", *args])
         assert result.exit_code == 0, (args, result.output)
+
+
+def test_lint_mixed_repos_report_distinct_paths(tmp_path: Path, monkeypatch) -> None:
+    """A --json finding's path must say which repo's file it belongs to."""
+    for name in ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    other, here = tmp_path / "other", tmp_path / "here"
+    for repo in (other, here):
+        (repo / "tasks").mkdir(parents=True)
+        _write(repo / "tasks", "x", "---\nstate: active\ncreated: 2026-11-13\nbogus: v\n---\n# T\n")
+    monkeypatch.setenv("GPTODO_TASKS_DIR", str(other / "tasks"))
+    monkeypatch.chdir(here)
+
+    result = CliRunner().invoke(cli, ["lint", "--json", "tasks/x.md", "x.md"])
+    paths = {f["path"] for f in json.loads(result.output)["findings"]}
+    assert len(paths) == 2, paths
+    assert "tasks/x.md" in paths
+    assert any(p.endswith("here/tasks/x.md") for p in paths), paths
