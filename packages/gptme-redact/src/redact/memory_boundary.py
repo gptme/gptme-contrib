@@ -421,11 +421,13 @@ def _read_text(file_path: Path) -> tuple[str, bool]:
     try:
         # utf-8-sig: a leading BOM would otherwise hide the frontmatter block.
         text = raw.decode("utf-8-sig")
+        inspectable = "\x00" not in text
     except UnicodeDecodeError:
-        return raw.decode("utf-8-sig", errors="replace"), False
+        text, inspectable = raw.decode("utf-8-sig", errors="replace"), False
     # The line-anchored checks only know "\n". Old Mac, form-feed and Unicode
-    # separators also start a new line for whoever reads the note.
-    return "\n".join(text.splitlines()), "\x00" not in text
+    # separators also start a new line for whoever reads the note, and the
+    # lossy text of an uninspectable cache file is still checked.
+    return "\n".join(text.splitlines()), inspectable
 
 
 def classify_file(
