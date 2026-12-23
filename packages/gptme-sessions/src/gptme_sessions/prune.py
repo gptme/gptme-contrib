@@ -248,6 +248,8 @@ def prune_local_bundles(
             )
             conn.commit()
             _remove(plan, result)
+            # Judged by the transcript itself: a native agy unit whose companion
+            # alone survived is still archived, its raw transcript is gone.
             left = [u.path for u in plan.units if os.path.lexists(u.path)]
             conn.executemany(
                 "UPDATE sessions SET archived_at = NULL WHERE path = ?", [(p,) for p in left]
@@ -257,10 +259,37 @@ def prune_local_bundles(
     return result
 
 
+def _changed_while_pruning(plan: _Plan) -> set[Inode]:
+    """Inodes that stay: one that changed, plus every other inode of a unit it belongs to.
+
+    A unit goes whole or not at all. Removing a native agy transcript but not
+    its companion (or the reverse) leaves a session the index can no longer
+    rebuild from either the disk or the bundle.
+    """
+    stay = {
+        inode
+        for inode, paths in plan.names.items()
+        if not all(_unchanged(p, plan.stats[inode]) for p in paths)
+    }
+    unit_inodes = [
+        {inode for inode, paths in plan.names.items() if any(m.path in paths for m in u.members)}
+        for u in plan.units
+    ]
+    grown = True
+    while grown:
+        grown = False
+        for inodes in unit_inodes:
+            if inodes & stay and not inodes <= stay:
+                stay |= inodes
+                grown = True
+    return stay
+
+
 def _remove(plan: _Plan, result: PruneResult) -> None:
+    stay = _changed_while_pruning(plan)
     for inode, paths in plan.names.items():
         then = plan.stats[inode]
-        if not all(_unchanged(p, then) for p in paths):
+        if inode in stay:
             result.kept.update(dict.fromkeys(paths, "changed while pruning"))
             continue
         removed = 0

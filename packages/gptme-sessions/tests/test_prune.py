@@ -256,6 +256,47 @@ def test_agy_companion_goes_with_its_transcript(tmp_path: Path) -> None:
     assert not any(f.exists() for f in files)
 
 
+@pytest.mark.parametrize("grown", [0, 1], ids=["transcript", "companion"])
+def test_agy_unit_stays_whole_when_one_file_grows_while_pruning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grown: int
+) -> None:
+    logs = tmp_path / "abc" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    row = {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-03-01T10:00:00Z",
+        "content": "find the zebra",
+    }
+    files = [logs / "transcript.jsonl", logs / "transcript_full.jsonl"]
+    for f in files:
+        f.write_text(json.dumps(row) + "\n")
+        _age(f)
+    index = tmp_path / "index.db"
+    (bundle,) = archive.seal(files[:1], tmp_path / "out", older_than_days=7).bundles
+    build_index(index, paths=files[:1])
+
+    real_plan = prune._plan
+
+    def plan_then_append(*args: object, **kwargs: object) -> prune._Plan:
+        plan = real_plan(*args, **kwargs)  # type: ignore[arg-type]
+        with files[grown].open("a") as f:  # a resumed agy session
+            f.write(json.dumps({**row, "step_index": 1}) + "\n")
+        return plan
+
+    monkeypatch.setattr(prune, "_plan", plan_then_append)
+    result = prune_local_bundles([bundle], index=index, apply=True)
+    monkeypatch.undo()
+
+    assert all(f.exists() for f in files)
+    assert result.kept == dict.fromkeys(map(str, files), "changed while pruning")
+    assert (result.sessions, result.files) == (0, 0)
+    with closing(session_index.open_reader(index)) as conn:
+        assert conn.execute("SELECT count(archived_at) FROM sessions").fetchall() == [(0,)]
+
+
 def test_cli_search_and_read_work_after_prune(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     # Only these logs: every other harness default would scan the host.
     monkeypatch.setattr(session_index, "_DISCOVERERS", {})
