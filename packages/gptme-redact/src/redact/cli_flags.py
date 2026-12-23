@@ -22,12 +22,24 @@ import re
 # ``$(...)`` with one level of nested parentheses (``$(cat $(echo x))``).
 _SUBST = r"\$\((?:[^()\r\n]|\([^()\r\n]*\))*\)"
 _CLI_UNQUOTED = r"(?:\\[^\r\n]|[^\s'\"`;|&<>()\\])"
+# A JSON-escaped quote (``\"``, the transcript form of a command inside a JSON
+# string) opens and closes a quoted value like a plain one
+# (gptme/gptme-contrib#3709).
+# The body of a JSON-escaped quoted value up to (not including) its closing
+# ``\"``. A shell escape is a JSON backslash plus the next JSON token, so
+# ``\\\"`` (shell ``\"``) stays inside the value and ``\\\\\"`` closes it. The
+# arms are mutually exclusive, so a backslash run has one parse. A raw ``"``
+# ends the JSON string and so ends the value too.
+_JQ_BODY = (
+    r"(?:(?!\\\")(?:\\\\(?:\\\\|\\\"|[^\r\n\\\"])|\\(?![\\\"])[^\r\n]|[^\\\r\n\"]))"
+)
 _CLI_VALUE = (
-    r"(?P<quote>['\"])?"
-    r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
+    r"(?P<quote>['\"]|(?P<jq>\\\"))?"
+    r"(?P<value>(?(quote)(?(jq)" + _JQ_BODY + r"++"
+    r"|(?:(?!(?P=quote))(?:\\[^\r\n]|[^\\\r\n]))+)"
     r"|(?:(?:\$\{\{[^{}\r\n]*\}\}|" + _SUBST + r"|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
     r"|(?!\$\()(?:\\[^\r\n]|[^\s'\"`;|&<>()\\\-])" + _CLI_UNQUOTED + r"*)))"
-    r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)))"
+    r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)|(?(jq)(?=\")|(?!))))"
 )
 # Shell joins adjacent fragments into one word (``"$PREFIX"'tail'``,
 # ``ab"cd"``). ``_CLI_VALUE`` would stop at the first fragment and leak the
@@ -42,8 +54,24 @@ _CLI_PIECE = (
     r"|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\""
     r"|" + _CLI_UNQUOTED + r"++)"
 )
+# A word that opens with a JSON-escaped quote (``\"``) is a quoted value for
+# ``_CLI_VALUE``: as a word its closing ``\"`` plus the string's own ``"`` would
+# fragment-join into the next JSON field (gptme/gptme-contrib#3709).
 _CLI_WORD = (
-    r"(?P<value>(?=[^\s\-])" + _CLI_PIECE + _CLI_PIECE + r"++)" r"(?=[\s;|&<>()]|\Z)"
+    r"(?P<value>(?=[^\s\-])(?!\\\")" + _CLI_PIECE + _CLI_PIECE + r"++)"
+    r"(?=[\s;|&<>()]|\Z)"
+)
+# Adjacent fragments of a word that opens with ``\"`` (``\"pre\"\"Secret\"``,
+# ``\"pre\"'Secret'``) are masked whole, like ``_CLI_WORD``. The raw ``"`` after
+# a closing ``\"`` ends the JSON string, so it is never a fragment.
+_CLI_PIECE_JQ = (
+    r"(?:\\\"" + _JQ_BODY + r"*+\\\"|'[^'\r\n]*+'"
+    r"|\$\{\{[^{}\r\n]*\}\}|" + _SUBST + r"|`[^`\r\n]*`"
+    r"|[^\s'\"`;|&<>()\\]++)"
+)
+_CLI_WORD_JQ = (
+    r"(?P<value>(?=\\\")" + _CLI_PIECE_JQ + _CLI_PIECE_JQ + r"++)"
+    r"(?=[\"\\\s;|&<>()]|\Z)"
 )
 
 
@@ -118,11 +146,17 @@ _SHORT_FLAG = (
 
 _CURL_USER_FLAG = (
     r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
-    r"(?P<quote>['\"])?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
+    r"(?P<quote>['\"]|(?P<jq>\\\"))?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
     # Quoted user:pass stops at the closing quote unless more fragments
     # follow (``"admin:FirstHalf9"'SecondHalf7'``); those join into value.
-    r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
-    r"(?:(?P=quote)" + _CLI_FRAGMENT + r"++)?"
+    r"(?P<value>(?(quote)(?(jq)" + _JQ_BODY + r"++"
+    r"|(?:(?!(?P=quote))(?:\\[^\r\n]|[^\\\r\n]))+)"
+    # A JSON-escaped value joins only shell fragments (``\"..\"``, ``'..'``, a
+    # bare run): the raw ``"`` after its closing ``\"`` is the JSON string's own
+    # end, not a fragment.
+    r"(?(jq)(?:(?P=quote)(?:'[^'\r\n]*+'|\\\"" + _JQ_BODY + r"*+"
+    r"|[^\s'\"`;|&<>()\\]++))*+"
+    r"|(?:(?P=quote)" + _CLI_FRAGMENT + r"++)?)"
     r"|(?!//)(?:\$\{\{[^{}\r\n]*\}\}|"
     + _SUBST
     + r"|`[^`\r\n]*`|"
@@ -164,6 +198,7 @@ _CLI_PROSE_VALUE_RE = re.compile(r"[A-Z][A-Z_]{0,19}|[a-z]{1,12}[.,;:!?)]*")
 
 CLI_FLAG_REGEXES = [
     re.compile(_LONG_FLAG + _CLI_WORD, re.IGNORECASE),
+    re.compile(_LONG_FLAG + _CLI_WORD_JQ, re.IGNORECASE),
     re.compile(_LONG_FLAG + _CLI_VALUE, re.IGNORECASE),
     # ``curl -u user:pass`` / ``--user user:pass``: only the password part.
     # Without a colon curl prompts, so nothing is masked. An unquoted
@@ -175,6 +210,7 @@ CLI_FLAG_REGEXES = [
     re.compile(_CURL + _same_command(_CURL) + _CURL_USER_FLAG, re.IGNORECASE),
     re.compile(_NEXT + _same_command(_NEXT) + _CURL_USER_FLAG, re.IGNORECASE),
     re.compile(_SHORT_FLAG + _CLI_WORD),
+    re.compile(_SHORT_FLAG + _CLI_WORD_JQ),
     re.compile(_SHORT_FLAG + _CLI_VALUE),
 ]
 
