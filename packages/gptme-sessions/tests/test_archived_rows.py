@@ -155,6 +155,28 @@ def test_unmounted_archive_drive_drops_nothing(env: dict, tmp_path: Path) -> Non
     assert _citations(index, "zebra")
 
 
+def test_one_unmounted_archive_among_several_drops_nothing(env: dict, tmp_path: Path) -> None:
+    """``--archive`` repeats: a populated directory must not vouch for an empty one."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    mount_point = tmp_path / "usb"
+    mount_point.mkdir()
+
+    for rebuild in (False, True):
+        with pytest.raises(SessionIndexError, match="drive mounted"):
+            build_index(
+                index,
+                rebuild=rebuild,
+                paths=env["paths"][1:],
+                archives=[env["bundles"], mount_point],
+            )
+
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    assert (stats.archived, stats.removed) == (1, 0)
+    assert _citations(index, "zebra")
+
+
 def test_rebuild_without_archived_sessions_ignores_a_reader(env: dict) -> None:
     """Nothing here was archived, so a reader holding the WAL has nothing to protect."""
     index = env["index"]

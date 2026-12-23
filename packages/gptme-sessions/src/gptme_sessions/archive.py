@@ -64,17 +64,19 @@ class SealResult:
     unreadable: int = 0
 
 
-def sealed_versions(out_dir: Path) -> set[tuple[str, int, int]]:
-    """``(path, size, mtime_ns)`` of every member listed in a manifest in *out_dir*.
+def sealed_versions(out_dir: Path) -> set[tuple[str, int, int, int]]:
+    """``(path, size, mtime_ns, ino)`` of every member listed in a manifest in *out_dir*.
 
     A transcript that was appended to after sealing has a new size or mtime, so
-    it is no longer covered and is sealed again.
+    it is no longer covered and is sealed again. So is one copied back to the
+    same path with its mtime kept (``rsync -a``, a restore): the index reads it
+    under a new inode, and only a member with that inode can archive its rows.
     """
-    found: set[tuple[str, int, int]] = set()
+    found: set[tuple[str, int, int, int]] = set()
     if not out_dir.is_dir():
         return found
     for manifest in sorted(out_dir.glob(f"*{MANIFEST_SUFFIX}")):
-        found.update((m.path, m.size, m.mtime_ns) for m in read_manifest(manifest))
+        found.update((m.path, m.size, m.mtime_ns, m.ino) for m in read_manifest(manifest))
     return found
 
 
@@ -130,6 +132,11 @@ def load_sealed(dirs: Iterable[Path]) -> dict[str, list[SealedMember]]:
             for member in read_manifest(manifest):
                 found.setdefault(member.path, []).append(SealedMember(bundle, member))
     return found
+
+
+def empty_dirs(dirs: Iterable[Path]) -> list[Path]:
+    """The directories in *dirs* that hold no manifest, such as an unmounted drive's mount point."""
+    return [d for d in dirs if not any(d.glob(f"*{MANIFEST_SUFFIX}"))]
 
 
 def verify_members(bundle: Path, expected: Mapping[str, str]) -> set[str]:
@@ -257,7 +264,9 @@ def _seal(
         except OSError:
             result.unreadable += len(group)
             continue
-        if all((str(p), st.st_size, st.st_mtime_ns) in done for p, st in zip(group, stats)):
+        if all(
+            (str(p), st.st_size, st.st_mtime_ns, st.st_ino) in done for p, st in zip(group, stats)
+        ):
             result.already_sealed += len(group)
             continue
         if max(st.st_mtime_ns for st in stats) >= cutoff_ns:

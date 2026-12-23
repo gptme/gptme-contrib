@@ -183,7 +183,7 @@ def archive_gone(
     known: Mapping[str, Fingerprint],
     sealed: Sealed,
     *,
-    expect_manifests: bool = False,
+    empty_dirs: Sequence[Path] = (),
 ) -> Kept:
     """Mark gone sessions that a sealed bundle holds, and say which rows to keep.
 
@@ -195,9 +195,10 @@ def archive_gone(
     them even without ``--archive``; the first build that can read the bundle
     verifies them. They may be the last readable copy.
 
-    ``expect_manifests`` says the caller named archive directories. When those
-    hold no manifest at all (an unmounted drive), nothing could be matched, so
-    unmarked gone sessions are not dropped: that raises instead.
+    ``empty_dirs`` are the named archive directories that hold no manifest. Such
+    a directory (an unmounted drive) may hold the bundle of any gone session, and
+    the other directories cannot say it does not, so unmarked gone sessions are
+    not dropped: that raises instead.
     """
     kept = Kept()
     # A transcript moved back with its inode and mtime intact counts as
@@ -213,9 +214,9 @@ def archive_gone(
     members: dict[str, tuple[SealedMember, ...]] = {}
     wanted: dict[Path, dict[str, str]] = {}  # bundle -> {arcname: sha256}
     unmarked = [p for p in gone if p in indexed and indexed[p] is None]
-    if expect_manifests and not sealed and unmarked:
+    if empty_dirs and unmarked:
         raise session_index.SessionIndexError(
-            f"no sealed manifests found in the --archive directories, and {len(unmarked)} "
+            f"no sealed manifests found in {', '.join(map(str, empty_dirs))}, and {len(unmarked)} "
             "indexed sessions have no transcript on disk; is the archive drive mounted? "
             "Nothing was dropped."
         )

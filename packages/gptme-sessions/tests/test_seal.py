@@ -65,6 +65,24 @@ def test_seal_skips_already_sealed_transcripts(tmp_path: Path) -> None:
     assert len(list(out.glob(f"*{archive.BUNDLE_SUFFIX}"))) == 1
 
 
+def test_seal_reseals_a_transcript_copied_back_under_a_new_inode(tmp_path: Path) -> None:
+    """``rsync -a`` or a restore keeps path, size and mtime but not the inode, and
+    the index only archives rows for a member with the inode it indexed."""
+    old = _transcript(tmp_path / "logs", "a", b"x\n", 10)
+    out = tmp_path / "bundles"
+    archive.seal([old], out, older_than_days=7)
+    st = old.stat()
+    copy = old.with_name("copy")
+    copy.write_bytes(old.read_bytes())
+    os.utime(copy, ns=(st.st_atime_ns, st.st_mtime_ns))
+    copy.replace(old)  # same path, size and mtime; a different inode
+    assert old.stat().st_ino != st.st_ino
+
+    again = archive.seal([old], out, older_than_days=7)
+
+    assert (again.sealed, again.already_sealed) == (1, 0)
+
+
 def test_seal_splits_bundles_at_the_size_cap(tmp_path: Path) -> None:
     paths = [_transcript(tmp_path / "logs", n, b"y" * 600, 10) for n in "abc"]
 

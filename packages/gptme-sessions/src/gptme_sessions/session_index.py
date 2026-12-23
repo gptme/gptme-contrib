@@ -34,7 +34,7 @@ from typing import Any, Protocol
 
 from . import archived_rows
 from .agy import native_full_companion
-from .archive import ArchiveError, load_sealed
+from .archive import ArchiveError, empty_dirs, load_sealed
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
 from .discovery import (
     discover_cc_sessions,
@@ -861,7 +861,7 @@ def build_index(
         }
         gone = [p for p in known if not os.path.lexists(p)]
         kept = archived_rows.archive_gone(
-            conn, gone, known, sealed, expect_manifests=bool(archives)
+            conn, gone, known, sealed, empty_dirs=empty_dirs(archives or ())
         )
         for known_path in gone:
             if known_path in kept:
