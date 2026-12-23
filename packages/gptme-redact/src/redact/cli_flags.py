@@ -29,8 +29,8 @@ _CLI_VALUE = (
     r"(?P<quote>['\"]|(?P<jq>\\\"))?"
     # In JSON mode a shell escape is a JSON backslash (``\\\\``) plus the next JSON
     # token, so ``\\\"`` (shell ``\"``) stays inside the value and ``\\\\\"`` closes it.
-    r"(?P<value>(?(quote)(?:(?!(?P=quote))(?:(?(jq)\\\\(?:\\\\|\\\"|[^\r\n])|(?!))"
-    r"|\\[^\r\n]|[^\\\r\n]))+"
+    r"(?P<value>(?(quote)(?:(?!(?P=quote))(?:(?(jq)\\\\(?:\\\\|\\\"|[^\r\n\\])|(?!))"
+    r"|(?(jq)\\(?![\\\"])[^\r\n]|\\[^\r\n])|[^\\\r\n]))+"
     r"|(?:(?:\$\{\{[^{}\r\n]*\}\}|" + _SUBST + r"|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
     r"|(?!\$\()(?:\\[^\r\n]|[^\s'\"`;|&<>()\\\-])" + _CLI_UNQUOTED + r"*)))"
     r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)))"
@@ -48,8 +48,12 @@ _CLI_PIECE = (
     r"|\"(?:\\[^\r\n]|[^\"\\\r\n])*+\""
     r"|" + _CLI_UNQUOTED + r"++)"
 )
+# A word that opens with a JSON-escaped quote (``\"``) is a quoted value for
+# ``_CLI_VALUE``: as a word its closing ``\"`` plus the string's own ``"`` would
+# fragment-join into the next JSON field (gptme/gptme-contrib#3709).
 _CLI_WORD = (
-    r"(?P<value>(?=[^\s\-])" + _CLI_PIECE + _CLI_PIECE + r"++)" r"(?=[\s;|&<>()]|\Z)"
+    r"(?P<value>(?=[^\s\-])(?!\\\")" + _CLI_PIECE + _CLI_PIECE + r"++)"
+    r"(?=[\s;|&<>()]|\Z)"
 )
 
 
@@ -127,8 +131,8 @@ _CURL_USER_FLAG = (
     r"(?P<quote>['\"]|(?P<jq>\\\"))?(?(quote)(?:(?!(?P=quote))[^:\r\n])*|[^\s:'\"]*):"
     # Quoted user:pass stops at the closing quote unless more fragments
     # follow (``"admin:FirstHalf9"'SecondHalf7'``); those join into value.
-    r"(?P<value>(?(quote)(?:(?!(?P=quote))(?:(?(jq)\\\\(?:\\\\|\\\"|[^\r\n])|(?!))"
-    r"|\\[^\r\n]|[^\\\r\n]))+"
+    r"(?P<value>(?(quote)(?:(?!(?P=quote))(?:(?(jq)\\\\(?:\\\\|\\\"|[^\r\n\\])|(?!))"
+    r"|(?(jq)\\(?![\\\"])[^\r\n]|\\[^\r\n])|[^\\\r\n]))+"
     # A JSON-escaped value is not fragment-joined: the byte after ``\"`` is the
     # JSON string's own closing quote, not a shell fragment.
     r"(?(jq)|(?:(?P=quote)" + _CLI_FRAGMENT + r"++)?)"

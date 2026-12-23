@@ -364,7 +364,12 @@ def test_json_escaped_quote_unterminated_masks_to_end_of_line() -> None:
 
 def test_json_escaped_quotes_stay_linear() -> None:
     start = time.monotonic()
-    for text in ("--token " + '\\"a ' * 50000, '--token \\" ' + "\\\\" * 50000):
+    for text in (
+        "--token " + '\\"a ' * 50000,
+        '--token \\" ' + "\\\\" * 50000,
+        # A run that fails to close forces the matcher to re-partition it.
+        '--token \\" ' + "\\\\" * 50000 + "x\\",
+    ):
         # Masking proves the jq branch matched; a fail-open regex is also fast.
         assert "[REDACTED:cli_flag_secret]" in redact(text).redacted
     assert time.monotonic() - start < 5
@@ -405,3 +410,34 @@ def test_json_escaped_curl_user_does_not_swallow_next_json_field() -> None:
         '{"cmd": "curl -u \\"admin:[REDACTED:cli_flag_secret]\\"", "out": "ok"}'
     )
     assert not result.blocked
+
+
+# The sibling ``_CLI_WORD`` patterns (``--flag`` and ``docker login -p``) used to
+# match ``\\"$TOKEN\\"`` as an unquoted run and then fragment-join the JSON
+# string's own closing quote into the next field.
+@pytest.mark.parametrize(
+    ("text", "expected", "blocked"),
+    [
+        (
+            '{"cmd": "gh auth login --token \\"$GH_TOKEN\\"", "output": "Logged in as me"}',
+            '{"cmd": "gh auth login --token \\"[REDACTED:cli_flag_secret]\\"", "output": "Logged in as me"}',
+            False,
+        ),
+        (
+            '{"cmd": "gh auth login --token \\"abcdefgh12345678\\"", "output": "Logged in as me"}',
+            '{"cmd": "gh auth login --token \\"[REDACTED:cli_flag_secret]\\"", "output": "Logged in as me"}',
+            True,
+        ),
+        (
+            '{"cmd": "docker login -u me -p \\"$PW\\"", "output": "Login Succeeded ok"}',
+            '{"cmd": "docker login -u me -p \\"[REDACTED:cli_flag_secret]\\"", "output": "Login Succeeded ok"}',
+            False,
+        ),
+    ],
+)
+def test_json_escaped_word_does_not_swallow_next_json_field(
+    text: str, expected: str, blocked: bool
+) -> None:
+    result = redact(text)
+    assert result.redacted == expected
+    assert result.blocked is blocked
