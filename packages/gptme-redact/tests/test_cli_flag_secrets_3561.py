@@ -441,3 +441,22 @@ def test_json_escaped_word_does_not_swallow_next_json_field(
     result = redact(text)
     assert result.redacted == expected
     assert result.blocked is blocked
+
+
+# A shell word of adjacent fragments (``"pre""Secret"``, ``"pre"'Secret'``)
+# keeps its tail when only the first JSON-escaped quoted fragment is masked.
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"cmd": "x --password \\"pre\\"\\"Zq8xK2mP9vLw4RtY7nBc\\"", "o": "ok"}',
+        '{"cmd": "x --password \\"pre\\"\'Zq8xK2mP9vLw4RtY7nBc\'", "o": "ok"}',
+        '{"cmd": "docker login -p \\"pre\\"\\"Zq8xK2mP9vLw4RtY7nBc\\"", "o": "ok"}',
+        '{"cmd": "curl -u \\"admin:pre\\"\\"Zq8xK2mP9vLw4RtY7nBc\\"", "o": "ok"}',
+        '{"cmd": "curl -u \\"admin:pre\\"\'Zq8xK2mP9vLw4RtY7nBc\'", "o": "ok"}',
+    ],
+)
+def test_json_escaped_adjacent_fragments_are_masked_whole(text: str) -> None:
+    result = redact(text)
+    assert "Zq8xK2mP9vLw4RtY7nBc" not in result.redacted
+    assert result.blocked
+    assert result.redacted.endswith('", "o": "ok"}')

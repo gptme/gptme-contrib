@@ -55,6 +55,22 @@ _CLI_WORD = (
     r"(?P<value>(?=[^\s\-])(?!\\\")" + _CLI_PIECE + _CLI_PIECE + r"++)"
     r"(?=[\s;|&<>()]|\Z)"
 )
+# The body of a JSON-escaped quoted value up to (not including) its closing
+# ``\"``. A shell escape is a JSON backslash plus the next JSON token; the arms
+# are mutually exclusive, so a backslash run has one parse.
+_JQ_BODY = r"(?:(?!\\\")(?:\\\\(?:\\\\|\\\"|[^\r\n\\])|\\(?![\\\"])[^\r\n]|[^\\\r\n]))"
+# Adjacent fragments of a word that opens with ``\"`` (``\"pre\"\"Secret\"``,
+# ``\"pre\"'Secret'``) are masked whole, like ``_CLI_WORD``. The raw ``"`` after
+# a closing ``\"`` ends the JSON string, so it is never a fragment.
+_CLI_PIECE_JQ = (
+    r"(?:\\\"" + _JQ_BODY + r"*+\\\"|'[^'\r\n]*+'"
+    r"|\$\{\{[^{}\r\n]*\}\}|" + _SUBST + r"|`[^`\r\n]*`"
+    r"|[^\s'\"`;|&<>()\\]++)"
+)
+_CLI_WORD_JQ = (
+    r"(?P<value>(?=\\\")" + _CLI_PIECE_JQ + _CLI_PIECE_JQ + r"++)"
+    r"(?=[\"\s;|&<>()]|\Z)"
+)
 
 
 # Unquoted words that start another command in prose or a shell line, so a
@@ -133,9 +149,12 @@ _CURL_USER_FLAG = (
     # follow (``"admin:FirstHalf9"'SecondHalf7'``); those join into value.
     r"(?P<value>(?(quote)(?:(?!(?P=quote))(?:(?(jq)\\\\(?:\\\\|\\\"|[^\r\n\\])|(?!))"
     r"|(?(jq)\\(?![\\\"])[^\r\n]|\\[^\r\n])|[^\\\r\n]))+"
-    # A JSON-escaped value is not fragment-joined: the byte after ``\"`` is the
-    # JSON string's own closing quote, not a shell fragment.
-    r"(?(jq)|(?:(?P=quote)" + _CLI_FRAGMENT + r"++)?)"
+    # A JSON-escaped value joins only shell fragments (``\"..\"``, ``'..'``, a
+    # bare run): the raw ``"`` after its closing ``\"`` is the JSON string's own
+    # end, not a fragment.
+    r"(?(jq)(?:(?P=quote)(?:'[^'\r\n]*+'|\\\"" + _JQ_BODY + r"*+"
+    r"|[^\s'\"`;|&<>()\\]++))*+"
+    r"|(?:(?P=quote)" + _CLI_FRAGMENT + r"++)?)"
     r"|(?!//)(?:\$\{\{[^{}\r\n]*\}\}|"
     + _SUBST
     + r"|`[^`\r\n]*`|"
@@ -177,6 +196,7 @@ _CLI_PROSE_VALUE_RE = re.compile(r"[A-Z][A-Z_]{0,19}|[a-z]{1,12}[.,;:!?)]*")
 
 CLI_FLAG_REGEXES = [
     re.compile(_LONG_FLAG + _CLI_WORD, re.IGNORECASE),
+    re.compile(_LONG_FLAG + _CLI_WORD_JQ, re.IGNORECASE),
     re.compile(_LONG_FLAG + _CLI_VALUE, re.IGNORECASE),
     # ``curl -u user:pass`` / ``--user user:pass``: only the password part.
     # Without a colon curl prompts, so nothing is masked. An unquoted
@@ -188,6 +208,7 @@ CLI_FLAG_REGEXES = [
     re.compile(_CURL + _same_command(_CURL) + _CURL_USER_FLAG, re.IGNORECASE),
     re.compile(_NEXT + _same_command(_NEXT) + _CURL_USER_FLAG, re.IGNORECASE),
     re.compile(_SHORT_FLAG + _CLI_WORD),
+    re.compile(_SHORT_FLAG + _CLI_WORD_JQ),
     re.compile(_SHORT_FLAG + _CLI_VALUE),
 ]
 
