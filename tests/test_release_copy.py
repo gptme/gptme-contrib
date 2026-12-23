@@ -186,6 +186,7 @@ def test_fetch_picture_saves_the_file_beside_the_text(monkeypatch, tmp_path):
         "![x](..)",
         "![x](https://example.com/a.png)",
         f"{PICTURE}\n\nand a sentence",
+        "![Before](a.png) and ![After](b.png)",
     ],
 )
 def test_fetch_picture_takes_one_picture_beside_the_text(section, tmp_path):

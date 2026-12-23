@@ -71,7 +71,8 @@ TWITTER_ACCESS_SECRET=your_access_secret
 2. Log in with `./twitter.py login`, or `./twitter.py --account NAME login` for a second
 account. It asks for a new login even if the saved one works, which is what a new scope
 needs (`media`, for pictures, since December 2026). The saved login is only replaced once
-the new one is confirmed as the right account. If the browser is on another machine,
+the new one is confirmed as the right account; for the default account, put its name into
+`.env` first (`TWITTER_EXPECTED_USERNAME=NAME`). If the browser is on another machine,
 forward the port that the login comes back to:
 ```sh
 ssh -t -L 9876:localhost:9876 HOST ".../twitter.py --account NAME login"

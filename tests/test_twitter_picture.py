@@ -304,3 +304,30 @@ def test_login_replaces_the_saved_one_only_for_the_right_account(
     assert [tokens["TWITTER_OAUTH2_ACCESS_TOKEN"] for tokens in stored] == (
         ["new"] if saved else []
     )
+
+
+@pytest.mark.parametrize("expected", [None, ""])
+def test_login_needs_to_know_which_account_is_the_right_one(
+    twitter_module: Any, monkeypatch: pytest.MonkeyPatch, expected
+) -> None:
+    t = twitter_module
+    printed: list[str] = []
+    monkeypatch.delenv("TWITTER_ACCOUNT", raising=False)
+    monkeypatch.delenv("TWITTER_EXPECTED_USERNAME", raising=False)
+    if expected is not None:
+        monkeypatch.setenv("TWITTER_EXPECTED_USERNAME", expected)
+    for name in ("BEARER_TOKEN", "CLIENT_ID", "CLIENT_SECRET"):
+        monkeypatch.setenv(f"TWITTER_{name}", "x")
+    monkeypatch.setattr(t, "install_read_meter", lambda: None)
+    monkeypatch.setattr(t, "_load_environment", lambda: None)
+    monkeypatch.setattr(
+        t, "console", SimpleNamespace(print=lambda s, **kw: printed.append(s))
+    )
+
+    def handler(**kw) -> None:
+        raise AssertionError("asked X for a login")
+
+    monkeypatch.setattr(t.tweepy, "OAuth2UserHandler", handler, raising=False)
+    with pytest.raises(SystemExit):
+        t.login()
+    assert "TWITTER_EXPECTED_USERNAME" in printed[-1]

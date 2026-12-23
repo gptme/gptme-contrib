@@ -35,7 +35,8 @@ from pathlib import Path
 _SECTIONS = ("Post", "No post", "Summary", "Picture")
 _SECTION_RE = re.compile(r"^ {0,3}##(?!#)(.*)$", re.MULTILINE)
 # One file name, no folders: the picture lies beside the text.
-_PICTURE_RE = re.compile(r"!\[(.+)\]\((\w[\w.-]*)\)")
+# Brackets are fine in the description, "](" is not: that would be a second picture.
+_PICTURE_RE = re.compile(r"!\[((?:(?!\]\().)+)\]\((\w[\w.-]*)\)")
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 # Not "### Summary": that is a part of some package's changelog, not of the page.
 _SUMMARY_RE = re.compile(r"^#{1,2} Summary[^\S\n]*\r?$", re.MULTILINE)

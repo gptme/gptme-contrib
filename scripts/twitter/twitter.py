@@ -602,6 +602,15 @@ def load_twitter_client(
         _env_path = account_env_path(_account)
         console.print(f"[dim]Account profile: @{_account} ({_env_path})")
 
+    if relogin and not os.getenv("TWITTER_EXPECTED_USERNAME"):
+        # Without a name to compare with, a login as the wrong account would
+        # replace the saved one.
+        console.print(
+            "[red]Which account? Use --account NAME, or set "
+            "TWITTER_EXPECTED_USERNAME=NAME in .env for the default account"
+        )
+        sys.exit(1)
+
     # Check for bearer token (required for read operations)
     bearer_token = os.getenv("TWITTER_BEARER_TOKEN")
     if not bearer_token:
