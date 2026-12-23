@@ -287,8 +287,15 @@ def test_voice_server_run_keeps_websocket_credentials_out_of_logs(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """uvicorn logs websocket URLs to uvicorn.error, whatever access_log says."""
+    # uvicorn.Config reconfigures these process-wide, as in production; the
+    # filter has to survive that, and later tests must not inherit it.
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        log = logging.getLogger(name)
+        monkeypatch.setattr(log, "handlers", list(log.handlers))
+        monkeypatch.setattr(log, "filters", list(log.filters))
+        monkeypatch.setattr(log, "propagate", log.propagate)
+        monkeypatch.setattr(log, "level", log.level)
     uvicorn_log = logging.getLogger("uvicorn.error")
-    monkeypatch.setattr(uvicorn_log, "filters", [])
     captured: dict = {}
     monkeypatch.setattr(
         "gptme_voice.realtime.server.uvicorn.run",
