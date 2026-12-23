@@ -18,6 +18,7 @@ _STRING_OR_BRACE = re.compile(r'"(?:\\.|[^"\\])*"|[{}"]')
 _BRACE = re.compile(r"[{}]")
 # "{" followed by a key or "}": the start of an object, not a brace in prose
 _OBJECT_OPENING = re.compile(r"""\{\s*(?:["'}]|\w+\s*:)""")
+_VALUE_POSITION = re.compile(r'(?:[\[,]|"\s*:)$')
 
 
 @dataclass
@@ -127,7 +128,7 @@ def parse_json(text: str) -> dict:
     decoder = json.JSONDecoder()
     found: list[dict] = []
     start = 0
-    unsure = False
+    unsure = broken = False
     while True:
         start = text.find("{", start)
         if start == -1:
@@ -135,6 +136,7 @@ def parse_json(text: str) -> dict:
         try:
             obj, end = decoder.raw_decode(text, start)
         except json.JSONDecodeError:
+            broken = True
             # Skip the whole broken span, so an object nested inside it is
             # not returned in its place.
             close = _closing_brace_end(text, start)
@@ -152,7 +154,9 @@ def parse_json(text: str) -> dict:
                 unsure |= ambiguous
             continue
         # After an unclear end, only a whole decision is safe from fragments.
-        if not unsure or ("choice" in obj and "confidence" in obj):
+        # One written as a JSON value belongs to the broken object around it.
+        nested = broken and _VALUE_POSITION.search(text[:start].rstrip())
+        if not nested and (not unsure or ("choice" in obj and "confidence" in obj)):
             found.append(obj)
         start = end
     if not found:
