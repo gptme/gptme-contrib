@@ -106,113 +106,60 @@ def test_choice_and_gate(reply, choice, auto):
     assert d.choice == choice and d.auto is auto
 
 
-def test_parse_json_ignores_prose_with_braces():
-    assert llm.parse_json(
-        'pre {draft} {"choice": "S1", "reason": "use {braces}"} post }'
-    ) == {"choice": "S1", "reason": "use {braces}"}
-    assert llm.parse_json(
-        '{"choice": "S1, "confidence": 0.9} {"choice": "S1", "confidence": 0.9}'
-    ) == {"choice": "S1", "confidence": 0.9}
-    with pytest.raises(ValueError, match="no JSON object in reply"):
-        llm.parse_json("no json here")
-    with pytest.raises(ValueError, match="no JSON object in reply"):
-        llm.parse_json('{"choice": "S1", "extra": {"a": 1},}')
+ANSWER = '{"choice": "S1", "confidence": 0.9}'
 
 
 @pytest.mark.parametrize(
-    "prose",
+    "reply",
     [
-        "Note: use { carefully.",
-        'Note: use { with a 5" pipe.',
-        "An example: {",
-        "Note: use { carefully. Between S1 and S2,",
-        "Note: use { carefully. Of the 2 sessions, not 1,",
+        ANSWER,
+        f"```json\n{ANSWER}\n```",
+        f"For {{task}}, use {{ carefully. Answer: {ANSWER} post }}",  # braces in prose
+        f"If nothing fits I'd return {{}} but here: {ANSWER}",  # not a decision
+        f"Draft: {ANSWER} Final: {ANSWER}",  # the same decision twice
     ],
 )
-@pytest.mark.parametrize("after", ["", " post }"])
-def test_parse_json_steps_over_a_lone_brace_in_prose(prose: str, after: str):
-    reply = f'{prose} {{"choice": "S1", "confidence": 0.9}}{after}'
-    assert llm.parse_json(reply) == {"choice": "S1", "confidence": 0.9}
-
-
-@pytest.mark.parametrize(
-    "prose",
-    [
-        "Format is {name: label. My answer:",
-        "Format is {name: label. Between S1 and S2,",
-    ],
-)
-def test_parse_json_steps_over_an_unclosed_bare_key_in_prose(prose: str):
-    reply = f'{prose} {{"choice": "S1", "confidence": 0.9}}'
-    assert llm.parse_json(reply) == {"choice": "S1", "confidence": 0.9}
-
-
-@pytest.mark.parametrize(
-    "prose",
-    [
-        "Note: use { carefully. Given that, ",
-        "For {task}, ",
-        "Set {x} aside, my answer is, ",
-        '{"choice": "S1" "confidence": 0.1}, corrected, ',
-        '{"choice": "S1" "confidence": 0.1}, ',
-        'Use {x}, "answer": ',
-    ],
-)
-def test_parse_json_reads_a_decision_after_a_prose_comma(prose: str):
-    reply = prose + '{"choice": "S1", "confidence": 0.9}'
-    assert llm.parse_json(reply) == {"choice": "S1", "confidence": 0.9}
-
-
-@pytest.mark.parametrize(
-    "prose",
-    [
-        "If nothing fits I'd return {} but here:",
-        'e.g. {"choice": "new"}',
-    ],
-)
-def test_parse_json_prefers_the_decision_over_objects_in_prose(prose: str):
-    reply = f'{prose} {{"choice": "S1", "confidence": 0.9}}'
+def test_parse_json_keeps_the_confidence_of_a_clean_reply(reply: str):
     assert llm.parse_json(reply) == {"choice": "S1", "confidence": 0.9}
 
 
 @pytest.mark.parametrize(
     "reply",
     [
-        '{"choice": "S1" "meta": {"confidence": 0.9}}',  # missing comma
-        '{"choice": "S1", "meta": {"confidence": 0.9}',  # truncated
-        '{choice: "S1", "meta": {"confidence": 0.9}',  # truncated, bare key
-        '{ // pick\\n"choice": "S1", "meta": {"confidence": 0.9}}',  # comment first
-        '{choice: "}", "meta": {"confidence": 0.9}}',  # brace inside a string
-        '{"choice": "S1, "meta": {"confidence": 0.9}}',  # unbalanced quote
-        '{"choice": "S1", "reason": "use } here", "meta": {"confidence": 0.9}, "note": "cut',  # truncated inside string after brace in string
-        '{"reason": "skip }", "alts": [{"choice": "S2", "confidence": 0.4}], "note": "cut',  # nested in a list
-        '{"reason": "skip }", "alt": {"choice": "S2", "confidence": 0.4}, "note": "cut',  # nested as a value
-        '{"reason": "skip }", "alts": [1, {"choice": "S2", "confidence": 0.4}], "note": "cut',  # later list item
-        '{ // pick\\n"alts": [1, {"choice": "S2", "confidence": 0.4}], "note": "cut',  # comment first, later list item
-        '{alts: [1.5, {"choice": "S2", "confidence": 0.4}], "note": "cut',  # bare key, later list item
-        '{alt: {"choice": "S2", "confidence": 0.4}, "note": "cut',  # bare key, nested as a value
-        '{n: 1, alt: {"choice": "S2", "confidence": 0.4}, "note": "cut',  # nested under a later bare key
-        '{mode: fast, alt: {"choice": "S2", "confidence": 0.4}, "note": "cut',  # after a bare value
-        '{alts: [fast, {"choice": "S2", "confidence": 0.4}], note: "cut',  # after a bare list item
-        '{n: 1, my-alt: {"choice": "S2", "confidence": 0.4}, "note": "cut',  # under a hyphenated key
-        '{alts: [ // x\n {"choice": "S2", "confidence": 0.4}], "note": "cut',  # after a comment in a list
-        '{n: \'a\', alt: {"choice": "S2", "confidence": 0.4}, note: \'cut',  # after a single-quoted value
-        '{my-alt: {"choice": "S2", "confidence": 0.4}, "note": "cut',  # hyphenated first key
+        # decisions that disagree
+        f'e.g. {{"choice": "new", "confidence": 1.0}} but here: {ANSWER}',
+        f'{ANSWER} If none fit: {{"choice": "new", "confidence": 1.0}}',
+        f'{{"choice": "S1", "confidence": 0.4}} With a repo name: {ANSWER}',
+        f'e.g. {{"choice": "new"}} but here: {ANSWER}',
+        # a malformed object before or after a clean decision
+        f'{{"choice": "S2, "confidence": 0.9}} Corrected: {ANSWER}',
+        f'{ANSWER} or {{"choice": "S2", "confidence": 0.',
+        f"Format is {{name: label. My answer: {ANSWER}",
+        # a decision nested in a malformed or truncated object
+        f'{{"choice": "S2" "alt": {ANSWER}}}',
+        f'{{"reason": "skip }}", "alts": [1, {ANSWER}], "note": "cut',
+        f"{{alts: [{ANSWER}]}}",
+        f"{{'alt': {ANSWER}}}",
+        f'{{ // pick\n"alt": {ANSWER}}}',
     ],
 )
-def test_parse_json_never_returns_a_fragment(reply: str):
+def test_parse_json_drops_the_confidence_of_an_ambiguous_reply(reply: str):
+    assert llm.parse_json(reply)["confidence"] == 0
+    fake_reply(reply)
+    assert router.route("x", _cards(2)).auto is False
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "no json here",
+        '{"choice": "S1", "extra": {"a": 1},}',
+        '{"choice": "S1" "meta": {"confidence": 0.9}}',  # fragment, no choice
+    ],
+)
+def test_parse_json_raises_without_a_decision(reply: str):
     with pytest.raises(ValueError, match="no JSON object in reply"):
         llm.parse_json(reply)
-
-
-@pytest.mark.parametrize("between", [" Corrected: ", "\n```\n```json\n"])
-def test_parse_json_reads_a_correction_after_text(between: str):
-    reply = (
-        '{"choice": "S1, "confidence": 0.9}'
-        + between
-        + '{"choice": "S2", "confidence": 0.8}'
-    )
-    assert llm.parse_json(reply) == {"choice": "S2", "confidence": 0.8}
 
 
 def test_no_sessions_means_new():
