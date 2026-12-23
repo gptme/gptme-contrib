@@ -1521,10 +1521,8 @@ _MD_UNDERSCORE_EMPH_RE = re.compile(r"(?<!\w)(_{1,3})(?=\S)(.+?)(?<=\S)\1(?!\w)"
 
 def markdown_plain(text: str) -> str:
     """Flatten inline markdown to text: images dropped, links to their label."""
-    text = _MD_IMAGE_RE.sub("", text)
-    text = _MD_LINK_RE.sub(r"\1", text)
-    # Code spans are literal: park their content so `__init__` or `*args` inside
-    # backticks is not then read as emphasis.
+    # Code spans are literal: park their content first so `__init__`, `*args` or
+    # `[x](y)` inside backticks is not read as emphasis, a link or an image.
     spans: list[str] = []
 
     def park(m: re.Match[str]) -> str:
@@ -1532,6 +1530,8 @@ def markdown_plain(text: str) -> str:
         return f"\x00{len(spans) - 1}\x00"
 
     text = _MD_CODE_RE.sub(park, text)
+    text = _MD_IMAGE_RE.sub("", text)
+    text = _MD_LINK_RE.sub(r"\1", text)
     text = _MD_STAR_EMPH_RE.sub(r"\2", text)
     text = _MD_UNDERSCORE_EMPH_RE.sub(r"\2", text)
     return re.sub(r"\x00(\d+)\x00", lambda m: spans[int(m.group(1))], text).strip()

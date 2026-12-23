@@ -18,6 +18,8 @@ from gptme_dashboard.generate import markdown_plain
         ("`*args` and `**kwargs`", "*args and **kwargs"),
         ("`a*b` vs `c*d`", "a*b vs c*d"),
         ("**bold `x_y`**", "bold x_y"),
+        ("Write `[label](url)` links", "Write [label](url) links"),
+        ("Use `![alt](src.png)` for images", "Use ![alt](src.png) for images"),
     ],
 )
 def test_markdown_plain(text: str, expected: str) -> None:
