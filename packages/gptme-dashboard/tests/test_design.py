@@ -118,14 +118,28 @@ def test_readme_preview_skips_setext_headings(tmp_path: Path):
     )
 
 
-def test_setext_scan_is_linear_on_a_long_wrapped_paragraph():
-    """A hard-wrapped paragraph with no underline must not backtrack (#3729)."""
-    import time
+def test_setext_scan_is_linear_on_a_long_wrapped_paragraph(tmp_path: Path):
+    """The real README caller must handle long non-heading paragraphs (#3729)."""
+    import subprocess
+    import sys
 
-    text = "\n".join("word " * 14 for _ in range(12)) + "\n\nNext."
-    start = time.monotonic()
-    assert text_excerpt(text, limit=5000).endswith("Next.")
-    assert time.monotonic() - start < 2
+    text = "\n".join("word " * 14 for _ in range(12000)) + "\n\nNext."
+    (tmp_path / "README.md").write_text(text)
+    # Bound a regression in a child so a quadratic scan cannot hang the suite.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; from gptme_dashboard.generate import scan_readme; "
+            "print(scan_readme(Path(__import__('sys').argv[1]))['preview'])",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    assert result.stdout.strip() == text_excerpt("word " * 100, limit=300)
 
 
 def test_core_file_excerpts_are_opt_in(workspace: Path, tmp_path: Path):

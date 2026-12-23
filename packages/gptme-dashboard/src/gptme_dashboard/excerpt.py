@@ -9,10 +9,29 @@ _EXCERPT_DROP_RE = re.compile(
     re.DOTALL,
 )
 # A setext heading is a paragraph over a `===`/`---` underline: drop both, as for `#`.
-_SETEXT_HEADING_RE = re.compile(
-    r"(?:^(?![ \t]*(?:[#|<>]|[-*+][ \t]|\d+\.[ \t]))(?=[^\n]*\S)[^\n]*\n)+ {0,3}(?:=+|-+)[ \t]*$",
-    re.MULTILINE,
-)
+_SETEXT_UNDERLINE_RE = re.compile(r" {0,3}(?:=+|-+)[ \t]*")
+_SETEXT_TEXT_RE = re.compile(r"^(?![ \t]*(?:[#|<>]|[-*+][ \t]|\d+\.[ \t]))(?=[^\n]*\S)")
+
+
+def _without_setext_headings(text: str) -> str:
+    """Drop heading paragraphs once, without retrying every paragraph suffix."""
+    lines: list[str] = []
+    paragraph_start: int | None = None
+    for line in text.splitlines():
+        if paragraph_start is not None and _SETEXT_UNDERLINE_RE.fullmatch(line):
+            del lines[paragraph_start:]
+            lines.append("")
+            paragraph_start = None
+            continue
+        if _SETEXT_TEXT_RE.match(line):
+            if paragraph_start is None:
+                paragraph_start = len(lines)
+        else:
+            paragraph_start = None
+        lines.append(line)
+    return "\n".join(lines)
+
+
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 # Only paired emphasis markers are markup; underscores inside identifiers such as
@@ -56,7 +75,7 @@ def text_excerpt(
         except ValueError:
             pass
         text = _EXCERPT_DROP_RE.sub("\n", text)
-        text = _SETEXT_HEADING_RE.sub("", text)
+        text = _without_setext_headings(text)
     words: list[str] = []
     size = 0
     for raw in text.splitlines():
