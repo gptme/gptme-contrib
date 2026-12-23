@@ -137,12 +137,12 @@ repos:
     description: Detects copy-paste code duplication across the codebase.
     entry: jscpd
     language: node
-    # prek resolves `node` to nodeenv's "default" (nodeenv builds a node from
-    # nodejs.org) unless told otherwise. When npm lives under $HOME, nodeenv's
-    # prerelease "latest" (27.0.0-alpha...) crashes its own version parser
-    # (ValueError: invalid literal for int() with base 10: '0-alpha'), so the
-    # hook env never installs. Pin the system node instead of building one.
-    language_version: system
+    # Pin an explicit node. With `default`, nodeenv resolves "latest" from
+    # nodejs.org, and when that is a prerelease (27.0.0-alpha...) its own version
+    # parser crashes (ValueError: invalid literal for int() with base 10:
+    # '0-alpha'), so the hook env never installs. An explicit version skips that
+    # lookup and, unlike `system`, still works where node is not installed.
+    language_version: 22.12.0
     additional_dependencies: ['jscpd@3.5.10']
     pass_filenames: false
     always_run: true
