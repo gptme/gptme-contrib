@@ -19,6 +19,8 @@ State file schema (one record per ``"<repo>#<tag>"`` key):
   ``bob_quote_skip_reason`` why the quote was skipped (only when skipped)
   ``discord_<channel>_id``  id of the Discord message posted to that channel
   ``announced_at``          ISO timestamp; presence means "do not re-announce"
+  ``copy``                  whose words went out: "editor", "default" or "none"
+  ``no_post_reason``        why the editor wanted no post (only then)
   ``*_pending_at``          in-flight marker; blocks blind retry until cleared
 
 Bob can only quote a post he authored or is mentioned in, so cross-account
@@ -32,6 +34,11 @@ Usage:
     release_announce.py --dry-run             # print tweets, post nothing
     release_announce.py --skip-quote          # org tweet only
     release_announce.py --skip-x --discord-channel 123   # Discord only (needs DISCORD_TOKEN)
+
+An editor can write the text (``--copy-from``, format in ``release_copy.py``). A new
+release then waits for it for ``--copy-wait-hours``, and after that goes out with the
+factual default, so a late editor never holds up an announcement for good:
+    release_announce.py --copy-from OWNER/REPO:editorial/releases
 """
 
 from __future__ import annotations
@@ -48,8 +55,17 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_copy import (  # type: ignore[import-not-found]  # noqa: E402
+    CopyUnavailable,
+    ReleaseCopy,
+    fetch_copy,
+    has_summary,
+    publish_summary,
+)
 
 _USER_CONTEXT_VARS = (
     "TWITTER_OAUTH2_ACCESS_TOKEN",
@@ -333,7 +349,11 @@ def bullet_emoji(feature: str) -> str:
     return _DEFAULT_BULLET_EMOJI
 
 
-def compose_announcement(tag: str, body: str, repo: str) -> str:
+def compose_announcement(
+    tag: str, body: str, repo: str, copy: ReleaseCopy | None = None
+) -> str:
+    if copy and copy.post:
+        return str(copy.post)
     version = tag.lstrip("v")
     header = f"{product_name(repo)} v{version} is out 🎉"
     # Release-author editorial copy, not a model's guess at which five commit
@@ -560,14 +580,88 @@ def _finish_post(state: dict, record: dict, step: str, tweet_id: str | None) -> 
     save_state(state)
 
 
-def _main(args: argparse.Namespace, rel: dict) -> int:
+def _load_copy(args: argparse.Namespace, tag: str) -> tuple[ReleaseCopy | None, bool]:
+    """The editor's copy and whether it could be read; unusable copy is reported."""
+    try:
+        copy = fetch_copy(args.copy_from, args.repo, tag)
+    except CopyUnavailable as exc:
+        print(f"{args.repo}#{tag}: editor's copy unusable: {exc}", file=sys.stderr)
+        return None, False
+    if copy and copy.post and weighted_length(copy.post) > MAX_TWEET:
+        print(
+            f"{args.repo}#{tag}: editor's post is too long "
+            f"({weighted_length(copy.post)} of {MAX_TWEET})",
+            file=sys.stderr,
+        )
+        return ReleaseCopy(summary=copy.summary), False
+    return copy, True
+
+
+def _copy_deadline(args: argparse.Namespace, rel: dict) -> datetime | None:
+    """Until when to wait for the editor; None when the release has no usable date."""
+    try:
+        published = datetime.fromisoformat(
+            str(rel.get("publishedAt") or "").replace("Z", "+00:00")
+        )
+    except ValueError:
+        return None
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=timezone.utc)
+    return published + timedelta(hours=args.copy_wait_hours)
+
+
+def _announce_with_editor(args: argparse.Namespace, rel: dict) -> int:
+    """Take the editor's copy if it is there, wait for it if it is early, else go on."""
+    tag = rel["tagName"]
+    key = f"{args.repo}#{tag}"
+    copy, readable = _load_copy(args, tag)
+    ok = readable
+    body = rel.get("body") or ""
+    if copy and copy.summary and not has_summary(body):
+        if args.dry_run:
+            print(f"--- summary for the release page ---\n{copy.summary}\n")
+        else:
+            added, message = publish_summary(args.repo, tag, body, copy.summary)
+            print(f"{key}: summary {'added to' if added else 'NOT added to'} the page")
+            if not added:
+                print(message, file=sys.stderr)
+                ok = False
+    state = load_state()
+    record = state.get(key, {})
+    started = any(k in record for k in ("announced_at", "org_tweet_id")) or any(
+        k.endswith("_pending_at") or k.startswith("discord_") for k in record
+    )
+    if copy and copy.no_post and not started and not args.force:
+        print(f"{key}: no post, the editor's decision: {copy.no_post}")
+        if not args.dry_run:
+            record["no_post_reason"] = copy.no_post
+            record["copy"] = "none"
+            record["announced_at"] = datetime.now(timezone.utc).isoformat()
+            state[key] = record
+            save_state(state)
+        return 0 if ok else 1
+    decided = bool(copy and copy.decided)
+    # A tag given by hand, or --force, is somebody announcing now: don't make them wait.
+    if not decided and not started and not args.tag and not args.force:
+        deadline = _copy_deadline(args, rel)
+        if deadline and datetime.now(timezone.utc) < deadline:
+            print(f"{key}: waiting for the editor until {deadline:%Y-%m-%d %H:%M} UTC")
+            return 0 if ok else 1
+    result = _main(args, rel, copy)
+    return result if ok else 1
+
+
+def _main(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None = None) -> int:
     tag = rel["tagName"]
     state = load_state()
     key = f"{args.repo}#{tag}"
     record = state.get(key, {}) if not args.force else {}
+    if record.get("no_post_reason"):
+        print(f"{key}: no post, the editor's decision: {record['no_post_reason']}")
+        return 0
     discord_ok = True
     if args.discord_channel and not args.dry_run:
-        announcement = compose_announcement(tag, rel.get("body", ""), args.repo)
+        announcement = compose_announcement(tag, rel.get("body", ""), args.repo, copy)
         announcement = announcement.removesuffix("\n\nRelease notes in the reply.")
         text = f"{announcement}\n\n{rel['url']}"
         if not _discord_step(args, state, key, record, text):
@@ -591,7 +685,7 @@ def _main(args: argparse.Namespace, rel: dict) -> int:
         print(f"{key}: already announced ({record.get('org_tweet_id')})")
         return 0 if discord_ok else 1
 
-    announcement = compose_announcement(tag, rel.get("body", ""), args.repo)
+    announcement = compose_announcement(tag, rel.get("body", ""), args.repo, copy)
     link_reply = rel["url"]
     quote_text = compose_quote(tag, args.repo)
 
@@ -625,6 +719,7 @@ def _main(args: argparse.Namespace, rel: dict) -> int:
             # Otherwise keep the pending marker so a later run refuses blind
             # retry. Use --force to reset if certain no tweet was posted.
             return 1
+        record["copy"] = "editor" if copy and copy.post else "default"
         _finish_post(state, record, "org_tweet_id", org_id)
     if org_id is None:
         # The org tweet was posted but its ID was not captured.  The reply and
@@ -728,6 +823,19 @@ def main() -> int:
         action="store_true",
         help="skip the X/Twitter steps (Discord-only run or backfill)",
     )
+    ap.add_argument(
+        "--copy-from",
+        metavar="OWNER/REPO:FOLDER",
+        help="take the post and the release-page summary from the editor's file in "
+        "this folder (read with gh); see release_copy.py for the format",
+    )
+    ap.add_argument(
+        "--copy-wait-hours",
+        type=float,
+        default=6,
+        help="with --copy-from: how long after its publication a release waits for the "
+        "editor before it goes out with the default text (default 6)",
+    )
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument(
         "--max-age-days",
@@ -782,10 +890,11 @@ def main() -> int:
     if not STABLE_TAG_RE.match(tag):
         print(f"{tag}: not a stable vX.Y.Z tag — skipping")
         return 0
+    announce = _announce_with_editor if args.copy_from else _main
     if args.dry_run:
-        return _main(args, rel)
+        return announce(args, rel)
     with state_lock():
-        return _main(args, rel)
+        return announce(args, rel)
 
 
 if __name__ == "__main__":
