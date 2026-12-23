@@ -1575,11 +1575,14 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                             resolved = os.path.expanduser(jpath)
                             if not os.path.isabs(resolved) and write_cwd:
                                 resolved = os.path.join(write_cwd, resolved)
-                            elif not os.path.isabs(resolved) and command_cwd and "$" not in jpath:
+                            elif not os.path.isabs(resolved) and command_cwd:
                                 # A `cd "$(...)"`/`cd $VAR` hid the directory, so the
                                 # file cannot be checked: keep the relative journal/
-                                # rule, as for a Write tool path (contrib#3722).
-                                journal_paths.append(jpath)
+                                # rule, as for a Write tool path (contrib#3722). A path
+                                # that itself holds a `$` cannot be expanded either, and
+                                # must not be globbed against the analyzer's cwd.
+                                if "$" not in jpath:
+                                    journal_paths.append(jpath)
                                 continue
                             # If unresolved ${VAR} remains, glob for a match.
                             # Sort by proximity to session end time (not recency)

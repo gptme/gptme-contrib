@@ -547,6 +547,8 @@ def command_repo_dir(cmd: str, cwd: str | None = None) -> str | None:
     if not explicit:
         return here
     step = os.path.expanduser(_first_group(explicit))
+    if cwd is not None and ("$" in step or "`" in step):
+        return None  # an unexpanded -C target (``git -C "$REPO"``) is unknown too
     if here is None and cwd is not None:
         # An unknown ``cd`` (``cd $VAR``) left the directory unresolvable, so a
         # relative ``-C`` has no base; keep it unknown, not a bare relative path.

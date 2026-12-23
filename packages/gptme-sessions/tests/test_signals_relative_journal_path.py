@@ -451,3 +451,44 @@ def test_extract_signals_cc_bash_heredoc_after_cd_to_unexpanded_dir(
     sigs = extract_signals_cc(msgs)
     assert sigs["journal_paths"] == ["journal/2026-03-18/session.md"]
     assert sigs["file_writes"] == []
+
+
+@pytest.mark.parametrize("target", ["journal/${DATE}/session.md", "journal/$DATE/session.md"])
+def test_extract_signals_cc_bash_heredoc_unexpanded_journal_path_after_unknown_cd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+):
+    """``cd $WT && cat >> journal/${DATE}/x.md`` must not match the analyzer's journal/.
+
+    Both the directory and the file name are unknown, so the write is not
+    recorded; globbing the relative pattern would pick an unrelated journal file
+    from whatever workspace the analyzer runs in.
+    """
+    decoy = tmp_path / "analyzer" / "journal" / "2026-03-17" / "session.md"
+    decoy.parent.mkdir(parents=True)
+    decoy.write_text("other session")
+    monkeypatch.chdir(tmp_path / "analyzer")
+
+    msgs = [
+        {
+            "type": "user",
+            "timestamp": "2026-03-18T09:59:00.000Z",
+            "cwd": str(tmp_path),
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-03-18T10:00:00.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "Bash",
+                        "input": {"command": f"cd $WT && cat >> {target} << 'EOF'\n## Entry\nEOF"},
+                    }
+                ],
+            },
+        },
+    ]
+    sigs = extract_signals_cc(msgs)
+    assert sigs["journal_paths"] == []
