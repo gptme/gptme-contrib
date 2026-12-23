@@ -140,6 +140,16 @@ def test_parse_json_never_returns_a_fragment(reply: str):
         llm.parse_json(reply)
 
 
+@pytest.mark.parametrize("between", [" Corrected: ", "\n```\n```json\n"])
+def test_parse_json_reads_a_correction_after_text(between: str):
+    reply = (
+        '{"choice": "S1, "confidence": 0.9}'
+        + between
+        + '{"choice": "S2", "confidence": 0.8}'
+    )
+    assert llm.parse_json(reply) == {"choice": "S2", "confidence": 0.8}
+
+
 def test_no_sessions_means_new():
     assert router.route("x", []).choice is None
 

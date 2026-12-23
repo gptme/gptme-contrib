@@ -92,18 +92,21 @@ def complete(
     return Completion(text=text.strip(), seconds=time.monotonic() - t0)
 
 
-def _raw_closing_brace_end(text: str, start: int) -> int | None:
+def _raw_closing_brace_end(text: str, start: int) -> tuple[int, bool] | None:
     depth = 0
     for m in _BRACE.finditer(text, start):
         depth += 1 if m.group() == "{" else -1
         if depth == 0:
             rest = text[m.end() :].lstrip()
-            return m.end() if not rest or rest.startswith("{") else len(text)
+            return m.end(), bool(rest) and not rest.startswith("{")
     return None
 
 
-def _closing_brace_end(text: str, start: int) -> int | None:
-    """Index after the brace closing ``text[start]``, or None if it never closes."""
+def _closing_brace_end(text: str, start: int) -> tuple[int, bool] | None:
+    """Index after the brace closing ``text[start]``, or None if it never closes.
+
+    The flag is set when that brace may sit inside a string, so what follows
+    may still belong to the broken object."""
     depth = 0
     for m in _STRING_OR_BRACE.finditer(text, start):
         tok = m.group()
@@ -112,7 +115,7 @@ def _closing_brace_end(text: str, start: int) -> int | None:
             return _raw_closing_brace_end(text, start)
         depth += {"{": 1, "}": -1}.get(tok, 0)
         if depth == 0:
-            return m.end()
+            return m.end(), False
     return None
 
 
@@ -124,6 +127,7 @@ def parse_json(text: str) -> dict:
     decoder = json.JSONDecoder()
     found: list[dict] = []
     start = 0
+    unsure = False
     while True:
         start = text.find("{", start)
         if start == -1:
@@ -137,10 +141,14 @@ def parse_json(text: str) -> dict:
             if close is None:
                 # A lone brace in prose is stepped over; a truncated object
                 # takes the rest of the reply with it.
-                close = len(text) if _OBJECT_OPENING.match(text, start) else start + 1
-            start = close
+                start = len(text) if _OBJECT_OPENING.match(text, start) else start + 1
+            else:
+                start, ambiguous = close
+                unsure |= ambiguous
             continue
-        found.append(obj)
+        # After an unclear end, only a whole decision is safe from fragments.
+        if not unsure or ("choice" in obj and "confidence" in obj):
+            found.append(obj)
         start = end
     if not found:
         raise ValueError("no JSON object in reply")
