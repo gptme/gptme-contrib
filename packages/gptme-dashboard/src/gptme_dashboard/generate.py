@@ -1510,6 +1510,11 @@ _EXCERPT_DROP_RE = re.compile(
     r"<!--.*?-->|```.*?```|~~~.*?~~~",  # comments and fenced code are not prose
     re.DOTALL,
 )
+# A setext heading is a text line over a `===`/`---` underline: drop both, as for `#`.
+_SETEXT_HEADING_RE = re.compile(
+    r"^(?![ \t]*(?:[#|<>]|[-*+][ \t]|\d+\.[ \t]))[^\n]*\S[^\n]*\n {0,3}(?:=+|-+)[ \t]*$",
+    re.MULTILINE,
+)
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 # Only paired emphasis markers are markup; underscores inside identifiers such as
@@ -1553,6 +1558,7 @@ def text_excerpt(
         except ValueError:
             pass
         text = _EXCERPT_DROP_RE.sub("\n", text)
+        text = _SETEXT_HEADING_RE.sub("", text)
     words: list[str] = []
     size = 0
     for raw in text.splitlines():

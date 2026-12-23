@@ -267,6 +267,20 @@ def test_earlier_build_elsewhere_in_workspace_is_not_listed(workspace: Path, tmp
     assert not (tmp_path / "out" / "build").exists()
 
 
+def test_earlier_library_build_without_data_json_is_not_listed(workspace: Path, tmp_path: Path):
+    """generate() writes no data.json; its assets/dashboard.css still marks a build (#3729)."""
+    (workspace / "gptme.toml").write_text('[dashboard]\npages = ["**/*.html"]\n')
+    earlier = workspace / "build" / "site"
+    generate(workspace, earlier)
+    assert not (earlier / "data.json").exists()
+    data = generate(workspace, tmp_path / "out")
+    assert sorted(p["page_url"] for p in data["extra_pages"]) == [
+        "site/explainer.html",
+        "site/report.html",
+    ]
+    assert not (tmp_path / "out" / "build").exists()
+
+
 def test_a_page_dir_with_unrelated_data_json_is_still_listed(workspace: Path, tmp_path: Path):
     """Only a data.json with `schema_version` marks a build."""
     (workspace / "site" / "data.json").write_text('{"rows": []}')

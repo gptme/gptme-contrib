@@ -84,7 +84,13 @@ def _html_title_and_description(path: Path) -> tuple[str, str]:
 
 
 def _is_build_dir(directory: Path) -> bool:
-    """Whether *directory* holds a ``data.json`` this generator wrote."""
+    """Whether *directory* holds a build of this generator.
+
+    ``generate()`` always writes ``assets/dashboard.css``; the CLI also writes a
+    ``data.json`` carrying ``schema_version``. Either marks a build.
+    """
+    if (directory / "assets" / "dashboard.css").is_file():
+        return True
     try:
         data = json.loads((directory / "data.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
