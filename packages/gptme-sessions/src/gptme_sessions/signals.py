@@ -1575,7 +1575,11 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                             resolved = os.path.expanduser(jpath)
                             if not os.path.isabs(resolved) and write_cwd:
                                 resolved = os.path.join(write_cwd, resolved)
-                            elif not os.path.isabs(resolved) and command_cwd:
+                            elif not os.path.isabs(resolved) and (
+                                command_cwd
+                                or shell_cwd_at(unbody, "/", heredoc_write_offset(unbody, jpath))
+                                is None
+                            ):
                                 # A `cd "$(...)"`/`cd $VAR` hid the directory, so the
                                 # file cannot be checked: keep the relative journal/
                                 # rule, as for a Write tool path (contrib#3722). A path
