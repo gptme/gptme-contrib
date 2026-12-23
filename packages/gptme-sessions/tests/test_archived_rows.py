@@ -313,23 +313,34 @@ def test_interrupted_rebuild_restores_parked_index(env: dict) -> None:
     assert not carry.exists()
 
 
-@pytest.mark.parametrize("leftover", ["empty", "no_schema"])
+@pytest.mark.parametrize("leftover", ["empty", "wal_only"])
 def test_interrupted_rebuild_with_a_fresh_file_restores_parked_index(
     env: dict, leftover: str
 ) -> None:
-    """A kill after the new file was created but before its schema committed leaves it behind."""
+    """A kill after the new file was created but before its schema checkpointed leaves it behind."""
     index = env["index"]
     build_index(index, paths=env["paths"], archives=[env["bundles"]])
     env["paths"][0].unlink()
     build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
     carry = index.with_name(index.name + archived_rows.CARRY_SUFFIX)
     assert archived_rows.park(index, carry)
+    held = None
     if leftover == "empty":
         index.touch()
     else:
-        sqlite3.connect(index).close()
+        # Committed schema frames that live only in the WAL, as after a kill.
+        held = sqlite3.connect(index)
+        held.execute("PRAGMA journal_mode=WAL")
+        held.execute("PRAGMA wal_autocheckpoint=0")
+        held.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        held.commit()
+        assert index.with_name(index.name + "-wal").stat().st_size > 0
 
-    build_index(index, paths=env["paths"][1:])
+    try:
+        build_index(index, paths=env["paths"][1:])
+    finally:
+        if held is not None:
+            held.close()
 
     assert _citations(index, "zebra")
     assert not carry.exists()

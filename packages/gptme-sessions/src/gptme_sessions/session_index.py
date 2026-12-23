@@ -397,6 +397,9 @@ def _open_writer_counting(path: Path, rebuild: bool) -> tuple[sqlite3.Connection
     _sweep_stale_probes(path)
     carry = path.with_name(path.name + archived_rows.CARRY_SUFFIX)
     if carry.exists() and (not path.exists() or _is_unfinished_rebuild(path)):
+        _remove_db(
+            path
+        )  # the fresh file and its sidecars: a stale WAL would replay onto the parked index
         carry.replace(path)  # an earlier run stopped between parking and rebuilding
     if path.exists():
         try:
