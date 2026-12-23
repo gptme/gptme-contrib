@@ -76,6 +76,14 @@ preserves the resulting committed tree but collapses the local commit window.
 Local trunk moves only after successful publication, using a compare-and-swap
 ref update.
 
+Publishers serialize on `.git/push.lock`. The commit flock is held only while the
+helper reads or moves local trunk, so commits can land during the fetch and during
+a fast-forward push. Commits made during the fetch go out in the current run;
+commits made during a successful fast-forward push are published by the next run. After a fast-forward push
+the helper says how many newer local commits are still unpublished, and warns if
+local trunk no longer contains the commit it published. A divergent publish moves
+local trunk and keeps the commit flock until that is done.
+
 After a replay or squash, the helper separately attempts to materialize upstream changes
 into the index and working tree. Publication success does **not** mean every
 local path now matches the published tree. The summary reports updated,
@@ -116,7 +124,7 @@ replay a prior materialization step.
 ## Preview
 
 `--help` performs no Git operation or lock acquisition. Unknown arguments fail
-before Git. `--dry-run` takes the lock and fetches, then previews without
+before Git. `--dry-run` fetches, takes the commit lock (not the push lock), then previews without
 publication, local-trunk update, index changes or filesystem materialization.
 Fetch updates tracking metadata and merge-tree computation may write Git objects.
 A successful preview is not a publication receipt.
