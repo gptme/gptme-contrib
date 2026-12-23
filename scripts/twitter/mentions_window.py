@@ -29,9 +29,11 @@ MAX_MENTIONS_AGE_HOURS = 24 * 30
 def mentions_window() -> dict[str, datetime]:
     """``start_time`` for the mentions poll, from TWITTER_MENTIONS_MAX_AGE_HOURS.
 
-    Unset or 0 keeps the poll unbounded; a non-integer value also falls back to
-    unbounded, but says so, since otherwise the only symptom is the bill. Values
-    above MAX_MENTIONS_AGE_HOURS are clamped to it, with a warning.
+    Unset or 0 keeps the poll unbounded. A non-integer or negative value also
+    falls back to unbounded, but says so, since otherwise the only symptom is
+    the bill: ``int("-48")`` parses fine, so without an explicit check a sign
+    slip would silently re-bill weeks-old mentions every UTC day. Values above
+    MAX_MENTIONS_AGE_HOURS are clamped to it, with a warning.
     """
     raw = os.getenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "0")
     try:
@@ -42,7 +44,13 @@ def mentions_window() -> dict[str, datetime]:
             "polling mentions unbounded"
         )
         return {}
-    if hours <= 0:
+    if hours < 0:
+        console.print(
+            f"[red]Invalid TWITTER_MENTIONS_MAX_AGE_HOURS={raw!r}, "
+            "polling mentions unbounded"
+        )
+        return {}
+    if hours == 0:
         return {}
     if hours > MAX_MENTIONS_AGE_HOURS:
         console.print(

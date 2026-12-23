@@ -698,6 +698,13 @@ def test_a_misconfigured_mentions_age_is_reported(
     assert mentions_window_module.mentions_window() == {}
     assert any("Invalid TWITTER_MENTIONS_MAX_AGE_HOURS" in m for m in printed)
 
+    # A negative value parses as an int, so it needs its own check: a sign slip
+    # must not silently mean "unbounded" with no log line.
+    printed.clear()
+    monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "-48")
+    assert mentions_window_module.mentions_window() == {}
+    assert any("Invalid TWITTER_MENTIONS_MAX_AGE_HOURS" in m for m in printed)
+
     printed.clear()
     monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "99999999999")
     window = mentions_window_module.mentions_window()
