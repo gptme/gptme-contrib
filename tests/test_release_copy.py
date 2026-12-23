@@ -115,6 +115,31 @@ def test_insert_summary_goes_above_the_first_heading():
     assert rc.insert_summary("", " - a") == "## Summary\n\n - a\n\n"
 
 
+def test_publish_summary_edits_the_page_as_it_is_now(monkeypatch):
+    page = {"body": "Notes.\n\n# Installation\n"}
+    edits: list[str] = []
+
+    def fake_run(cmd, **kw):
+        if cmd[2] == "view":
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(page))
+        edits.append(kw["input"])
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+    monkeypatch.setattr(rc.subprocess, "run", fake_run)
+    assert rc.publish_summary("a/b", "v1", " - a") == (True, "")
+    assert edits == ["Notes.\n\n## Summary\n\n - a\n\n# Installation\n"]
+    page["body"] = "## Summary\n\n - somebody was faster\n"
+    assert rc.publish_summary("a/b", "v1", " - a")[0] and len(edits) == 1
+
+
+def test_publish_summary_reports_a_refusal(monkeypatch):
+    def refuse(cmd, **kw):
+        raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 403")
+
+    monkeypatch.setattr(rc.subprocess, "run", refuse)
+    assert rc.publish_summary("a/b", "v1", " - a") == (False, "HTTP 403")
+
+
 # --- the announcer --------------------------------------------------------
 
 
@@ -131,7 +156,7 @@ def run(monkeypatch, tmp_path):
 
     monkeypatch.setattr(ra, "_post", fake_post)
 
-    def fake_publish(repo, tag, body, summary):
+    def fake_publish(repo, tag, summary):
         pages.append(summary)
         return True, ""
 
@@ -200,6 +225,20 @@ def test_summary_is_added_once_and_alone_does_not_end_the_wait(run):
     assert run(only_summary, 1, "## Summary\n\n - a\n")[1:] == ([], [" - a"])
 
 
+def test_a_summary_somebody_else_wrote_stays_and_is_reported(run, capsys):
+    copy = rc.ReleaseCopy(summary=" - a")
+    assert run(copy, 1, "## Summary\r\n\r\n - theirs\r\n")[2] == []
+    assert "has a summary already" in capsys.readouterr().out
+    # Ours, published earlier: nothing to say.
+    assert run(copy, 1, "## Summary\r\n\r\n - a\r\n")[2] == []
+    assert "has a summary already" not in capsys.readouterr().out
+
+
+def test_a_summary_inside_a_changelog_is_not_the_page_summary(run):
+    body = "# Changes\n\n### Summary\n- feat: x\n"
+    assert run(rc.ReleaseCopy(summary=" - a"), 1, body)[2] == [" - a"]
+
+
 def test_late_summary_still_reaches_the_page(run):
     run(None, 7)
     _, posts, pages = run(rc.parse_copy(COPY), 9)
@@ -229,6 +268,14 @@ def test_unreadable_folder_is_reported_and_never_blocks_for_good(run, capsys):
     code, posts, _ = run(broken, 7)
     assert code == 1 and len(posts) == 2
     assert "editor's copy unusable" in capsys.readouterr().err
+
+
+def test_trouble_with_the_copy_alarms_once_not_for_two_weeks(run, monkeypatch):
+    broken = rc.CopyUnavailable("gh api x: HTTP 404")
+    assert run(broken, 7)[0] == 1  # the run that announces
+    assert run(broken, 8)[0] == 0  # announced, nothing left to do
+    monkeypatch.setattr(ra, "publish_summary", lambda *a: (False, "HTTP 403"))
+    assert run(rc.ReleaseCopy(summary=" - a"), 9)[0] == 0
 
 
 def test_too_long_post_is_not_cut_or_sent(run, capsys):

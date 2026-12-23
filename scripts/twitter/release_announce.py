@@ -617,11 +617,14 @@ def _announce_with_editor(args: argparse.Namespace, rel: dict) -> int:
     copy, readable = _load_copy(args, tag)
     ok = readable
     body = rel.get("body") or ""
-    if copy and copy.summary and not has_summary(body):
+    if copy and copy.summary and has_summary(body):
+        if copy.summary not in body.replace("\r\n", "\n"):
+            print(f"{key}: the page has a summary already, the editor's was not added")
+    elif copy and copy.summary:
         if args.dry_run:
             print(f"--- summary for the release page ---\n{copy.summary}\n")
         else:
-            added, message = publish_summary(args.repo, tag, body, copy.summary)
+            added, message = publish_summary(args.repo, tag, copy.summary)
             print(f"{key}: summary {'added to' if added else 'NOT added to'} the page")
             if not added:
                 print(message, file=sys.stderr)
@@ -647,6 +650,9 @@ def _announce_with_editor(args: argparse.Namespace, rel: dict) -> int:
         if deadline and datetime.now(timezone.utc) < deadline:
             print(f"{key}: waiting for the editor until {deadline:%Y-%m-%d %H:%M} UTC")
             return 0 if ok else 1
+    # A trouble with the copy fails the run that announces, once. After that the job is
+    # done, and an alarm on every timer run would only hide the next real failure.
+    ok = ok or bool(record.get("announced_at"))
     result = _main(args, rel, copy)
     return result if ok else 1
 

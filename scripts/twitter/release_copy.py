@@ -24,7 +24,8 @@ import subprocess
 from dataclasses import dataclass
 
 _SECTION_RE = re.compile(r"^## (Post|No post|Summary)[^\S\n]*$", re.MULTILINE)
-_SUMMARY_RE = re.compile(r"^#{1,3} Summary[^\S\n]*$", re.MULTILINE)
+# Not "### Summary": that is a part of some package's changelog, not of the page.
+_SUMMARY_RE = re.compile(r"^#{1,2} Summary[^\S\n]*\r?$", re.MULTILINE)
 _HEADING_RE = re.compile(r"^#{1,2} \S", re.MULTILINE)
 
 
@@ -114,16 +115,32 @@ def insert_summary(body: str, summary: str) -> str:
     return body[: first.start()] + section + body[first.start() :]
 
 
-def publish_summary(repo: str, tag: str, body: str, summary: str) -> tuple[bool, str]:
-    """Add the summary to the release page. Returns (success, message)."""
-    try:
-        result = subprocess.run(
-            ["gh", "release", "edit", tag, "--repo", repo, "--notes-file", "-"],
-            input=insert_summary(body, summary),
+def publish_summary(repo: str, tag: str, summary: str) -> tuple[bool, str]:
+    """Add the summary to the release page. Returns (success, message).
+
+    The edit replaces the whole text, so read it right before: somebody may have changed
+    the page since the caller looked at it.
+    """
+
+    def gh_release(*args: str, stdin: str | None = None) -> str:
+        return subprocess.run(
+            ["gh", "release", *args, "--repo", repo],
+            input=stdin,
             capture_output=True,
             text=True,
             timeout=60,
+            check=True,
+        ).stdout
+
+    try:
+        body = json.loads(gh_release("view", tag, "--json", "body"))["body"]
+        if has_summary(body):
+            return True, "there already"
+        gh_release(
+            "edit", tag, "--notes-file", "-", stdin=insert_summary(body, summary)
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except subprocess.CalledProcessError as exc:
+        return False, str(exc.stderr or exc).strip()
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
         return False, str(exc)
-    return result.returncode == 0, (result.stderr or result.stdout).strip()
+    return True, ""
