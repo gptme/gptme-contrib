@@ -316,3 +316,54 @@ def test_many_command_names_stay_linear(text: str, secret: str | None) -> None:
         assert secret not in result.redacted
         assert result.blocked
         assert "[REDACTED:cli_flag_secret]" in result.redacted
+
+
+# JSON-escaped quotes (gptme/gptme-contrib#3709): a command inside a JSON string
+# is the main transcript format, so ``\"`` must open and close a quoted value.
+@pytest.mark.parametrize(
+    ("text", "expected", "blocked"),
+    [
+        # A variable reference stays masked-but-not-blocked, as in plain shell.
+        (
+            '{"cmd": "gh auth login --token \\"$GH_TOKEN\\""}',
+            '{"cmd": "gh auth login --token \\"[REDACTED:cli_flag_secret]\\""}',
+            False,
+        ),
+        # A quoted multi-word value is masked whole, not just its first word.
+        (
+            '{"cmd": "x --password \\"my secret pw\\""}',
+            '{"cmd": "x --password \\"[REDACTED:cli_flag_secret]\\""}',
+            True,
+        ),
+        (
+            f'{{"cmd": "docker login -u me -p \\"{V}\\" reg"}}',
+            '{"cmd": "docker login -u me -p \\"[REDACTED:cli_flag_secret]\\" reg"}',
+            True,
+        ),
+        # An escaped backslash inside the value does not end it.
+        (
+            '{"cmd": "x --password \\"a\\\\\\\\b c\\" y"}',
+            '{"cmd": "x --password \\"[REDACTED:cli_flag_secret]\\" y"}',
+            True,
+        ),
+    ],
+)
+def test_json_escaped_quoted_value(text: str, expected: str, blocked: bool) -> None:
+    result = redact(text)
+    assert result.redacted == expected
+    assert result.blocked is blocked
+    if not blocked:
+        assert {f.severity for f in result.findings} == {Severity.HIGH}
+
+
+def test_json_escaped_quote_unterminated_masks_to_end_of_line() -> None:
+    result = redact('{"cmd": "x --password \\"my secret pw')
+    assert result.redacted == '{"cmd": "x --password \\"[REDACTED:cli_flag_secret]'
+    assert result.blocked
+
+
+def test_json_escaped_quotes_stay_linear() -> None:
+    start = time.monotonic()
+    redact("--token " + '\\"a ' * 50000)
+    redact('--token \\" ' + "\\\\" * 50000)
+    assert time.monotonic() - start < 5

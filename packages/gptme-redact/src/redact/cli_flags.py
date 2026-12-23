@@ -22,9 +22,12 @@ import re
 # ``$(...)`` with one level of nested parentheses (``$(cat $(echo x))``).
 _SUBST = r"\$\((?:[^()\r\n]|\([^()\r\n]*\))*\)"
 _CLI_UNQUOTED = r"(?:\\[^\r\n]|[^\s'\"`;|&<>()\\])"
+# A JSON-escaped quote (``\"``, the transcript form of a command inside a JSON
+# string) opens and closes a quoted value like a plain one
+# (gptme/gptme-contrib#3709).
 _CLI_VALUE = (
-    r"(?P<quote>['\"])?"
-    r"(?P<value>(?(quote)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+"
+    r"(?P<quote>['\"]|\\\")?"
+    r"(?P<value>(?(quote)(?:(?!(?P=quote))(?:\\[^\r\n]|[^\\\r\n]))+"
     r"|(?:(?:\$\{\{[^{}\r\n]*\}\}|" + _SUBST + r"|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
     r"|(?!\$\()(?:\\[^\r\n]|[^\s'\"`;|&<>()\\\-])" + _CLI_UNQUOTED + r"*)))"
     r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)))"
