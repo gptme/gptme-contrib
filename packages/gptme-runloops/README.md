@@ -129,7 +129,9 @@ COMMAND is your own dispatch entry point. It must queue the work and return with
 that runs the session itself is killed and retried. The first poll records what is already listed and
 runs nothing. It prints how many ids matched, so 0 can mean a mistyped `--pattern`. An id is recorded only once COMMAND exits 0 (or an `--ok-exit` code), so a failed
 dispatch is retried and COMMAND must tolerate seeing an id twice. Keep one state file per agent.
-The default pattern matches Anthropic flagship ids such as `claude-opus-5.6`.
+The default pattern matches Anthropic flagship ids such as `anthropic/claude-opus-5.6`. `--pattern`
+is matched against the full catalog id, vendor included; `{id}` is the bare name (`claude-opus-5.6`).
+The first poll records every catalog id, so widening `--pattern` later does not replay old models.
 
 ### Lane policy: `select --lane`
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import urllib.request
@@ -25,9 +26,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 CATALOG_URL = "https://openrouter.ai/api/v1/models"
-# Anthropic flagship ids, e.g. claude-opus-5.6. Dated snapshots and ``:thinking``
-# variants do not match.
-DEFAULT_PATTERN = r"claude-(?:opus|sonnet|haiku|fable|mythos)-\d+(?:\.\d+)?"
+# Anthropic flagship ids, e.g. anthropic/claude-opus-5.6. Patterns match the full
+# catalog id, vendor included, so a third party's ``somevendor/claude-opus-6`` does
+# not match. Dated snapshots and ``:thinking`` variants do not match either.
+DEFAULT_PATTERN = r"anthropic/claude-(?:opus|sonnet|haiku|fable|mythos)-\d+(?:\.\d+)?"
 COMMAND_TIMEOUT = 120
 
 
@@ -45,13 +47,13 @@ class PollResult:
 
 
 def fetch_catalog() -> dict[str, int | None]:
-    """Model id (vendor prefix removed) -> publish time in unix seconds, if known."""
+    """Full model id (``vendor/name``) -> publish time in unix seconds, if known."""
     url = CATALOG_URL
     request = urllib.request.Request(url, headers={"User-Agent": "gptme-runloops"})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             entries = json.load(response)["data"]
-        return {e["id"].split("/", 1)[-1]: e.get("created") for e in entries}
+        return {e["id"]: e.get("created") for e in entries}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise WatchError(f"cannot read catalog {url}: {exc!r}") from exc
 
@@ -90,10 +92,22 @@ def _summary(model: str, created: int | None) -> str:
 
 
 def _run(argv: list[str]) -> int:
+    # Own session, so a timeout can kill what a wrapper script spawned, not just
+    # the wrapper: an orphan would keep running while the id is retried.
     try:
-        return subprocess.run(argv, timeout=COMMAND_TIMEOUT, check=False).returncode
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        proc = subprocess.Popen(argv, start_new_session=True)
+    except OSError as exc:
         print(f"command failed: {exc}")
+        return -1
+    try:
+        return proc.wait(timeout=COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        print(f"command failed: {exc}")
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
         return -1
 
 
@@ -123,7 +137,9 @@ def poll(
     seen = _load_seen(state)
     if seen is None:
         if not dry_run:
-            _save_seen(state, set(listed))
+            # Everything listed, not just the matches: a later, widened --pattern
+            # must not treat the existing catalog as new launches.
+            _save_seen(state, set(catalog))
         return PollResult(listed=len(listed), seeded=True)
 
     result = PollResult(listed=len(listed))
@@ -131,7 +147,8 @@ def poll(
         if dry_run:
             result.pending.append(model)
             continue
-        values = {"{id}": model, "{summary}": _summary(model, listed[model])}
+        name = model.split("/", 1)[-1]  # {id} is the bare name, e.g. claude-opus-5.6
+        values = {"{id}": name, "{summary}": _summary(name, listed[model])}
         argv = [
             re.sub(r"\{id\}|\{summary\}", lambda m: values[m.group()], arg)
             for arg in command

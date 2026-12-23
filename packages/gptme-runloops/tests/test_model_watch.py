@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -12,8 +14,19 @@ from gptme_runloops import model_watch
 from gptme_runloops.cli import main
 from gptme_runloops.model_watch import WatchError, poll
 
-OLD = {"claude-opus-5.5": 1, "gpt-6.2": 1, "claude-opus-5.5:thinking": 1}
-NEW = {**OLD, "claude-opus-5.6": 1797840000, "claude-opus-5.6-20261221": 2, "gpt-7": 3}
+A = "anthropic/"
+OLD = {
+    f"{A}claude-opus-5.5": 1,
+    "openai/gpt-6.2": 1,
+    f"{A}claude-opus-5.5:thinking": 1,
+}
+NEW = {
+    **OLD,
+    f"{A}claude-opus-5.6": 1797840000,
+    f"{A}claude-opus-5.6-20261221": 2,
+    "somevendor/claude-sonnet-6": 4,
+    "openai/gpt-7": 3,
+}
 
 
 def do_poll(state: Path, catalog: dict, exit_code: int = 0, **kw):
@@ -33,7 +46,7 @@ def test_first_poll_seeds_then_one_launch_dispatches_once(tmp_path: Path) -> Non
     assert result.seeded and calls == []
 
     result, calls = do_poll(state, NEW)
-    assert result.dispatched == ["claude-opus-5.6"]
+    assert result.dispatched == [f"{A}claude-opus-5.6"]
     assert calls == [
         [
             "ingest",
@@ -52,15 +65,15 @@ def test_failed_dispatch_is_retried(tmp_path: Path) -> None:
     state = tmp_path / "seen.json"
     do_poll(state, OLD)
     result, _ = do_poll(state, NEW, exit_code=2)
-    assert (result.failed, result.dispatched) == (["claude-opus-5.6"], [])
-    assert do_poll(state, NEW)[0].dispatched == ["claude-opus-5.6"]
+    assert (result.failed, result.dispatched) == ([f"{A}claude-opus-5.6"], [])
+    assert do_poll(state, NEW)[0].dispatched == [f"{A}claude-opus-5.6"]
 
 
 def test_ok_exit_counts_as_dispatched(tmp_path: Path) -> None:
     state = tmp_path / "seen.json"
     do_poll(state, OLD)
     result, _ = do_poll(state, NEW, exit_code=4, ok_exits=(0, 4))
-    assert result.dispatched == ["claude-opus-5.6"]
+    assert result.dispatched == [f"{A}claude-opus-5.6"]
     assert do_poll(state, NEW)[1] == []
 
 
@@ -77,7 +90,7 @@ def test_dry_run_changes_nothing(tmp_path: Path) -> None:
     do_poll(state, OLD)
     before = state.read_text()
     result, calls = do_poll(state, NEW, dry_run=True)
-    assert result.pending == ["claude-opus-5.6"] and calls == []
+    assert result.pending == [f"{A}claude-opus-5.6"] and calls == []
     assert state.read_text() == before
 
 
@@ -92,10 +105,48 @@ def test_damaged_state_is_not_a_first_poll(tmp_path: Path, damaged: str) -> None
 
 def test_first_member_of_an_unlaunched_family_dispatches(tmp_path: Path) -> None:
     state = tmp_path / "seen.json"
-    result, _ = do_poll(state, OLD, patterns=[r"gpt-7(\.\d+)?"])
+    result, _ = do_poll(state, OLD, patterns=[r"openai/gpt-7(\.\d+)?"])
     assert result.seeded and result.listed == 0
-    result, _ = do_poll(state, NEW, patterns=[r"gpt-7(\.\d+)?"])
-    assert result.dispatched == ["gpt-7"]
+    result, _ = do_poll(state, NEW, patterns=[r"openai/gpt-7(\.\d+)?"])
+    assert result.dispatched == ["openai/gpt-7"]
+
+
+def test_widening_the_pattern_does_not_replay_the_existing_catalog(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "seen.json"
+    do_poll(state, OLD)  # seeded with the default (Anthropic) pattern
+    result, calls = do_poll(state, OLD, patterns=[r"openai/gpt-\d+(?:\.\d+)?"])
+    assert result.listed == 1 and calls == []
+
+
+def test_a_third_party_vendor_does_not_match_the_default(tmp_path: Path) -> None:
+    state = tmp_path / "seen.json"
+    do_poll(state, OLD)
+    result, _ = do_poll(state, NEW)
+    assert "somevendor/claude-sonnet-6" not in result.dispatched
+    assert result.listed == 2  # opus-5.5 and opus-5.6 only
+
+
+def test_a_timed_out_command_kills_what_it_spawned(tmp_path: Path, monkeypatch) -> None:
+    pidfile = tmp_path / "child.pid"
+    script = (
+        "import subprocess,sys,time;"
+        "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+        f"open({str(pidfile)!r},'w').write(str(p.pid));time.sleep(60)"
+    )
+    monkeypatch.setattr(model_watch, "COMMAND_TIMEOUT", 2)
+    assert model_watch._run([sys.executable, "-c", script]) == -1
+    pid = int(pidfile.read_text())
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+    os.kill(pid, 9)
+    pytest.fail("grandchild survived the timeout")
 
 
 def test_empty_catalog_does_not_seed(tmp_path: Path) -> None:
@@ -108,7 +159,7 @@ def test_cli_dry_run_does_not_claim_to_have_recorded(
     tmp_path: Path, monkeypatch
 ) -> None:
     catalog = tmp_path / "catalog.json"
-    catalog.write_text(json.dumps({"data": [{"id": "vendor/claude-opus-5.5"}]}))
+    catalog.write_text(json.dumps({"data": [{"id": "anthropic/claude-opus-5.5"}]}))
     monkeypatch.setattr(model_watch, "CATALOG_URL", catalog.as_uri())
     args = ["model-watch", "--state", str(tmp_path / "s.json"), "--", "true"]
     dry = CliRunner().invoke(main, [*args[:-2], "--dry-run", *args[-2:]])
@@ -126,11 +177,11 @@ def test_cli_runs_a_real_command(tmp_path: Path, monkeypatch) -> None:
     args += [sys.executable, "-c", script, "--thread", "{id}"]
     monkeypatch.setattr(model_watch, "CATALOG_URL", catalog.as_uri())
     for models in (OLD, NEW):
-        entries = [{"id": f"vendor/{m}", "created": c} for m, c in models.items()]
+        entries = [{"id": m, "created": c} for m, c in models.items()]
         catalog.write_text(json.dumps({"data": entries}))
         result = CliRunner().invoke(main, args)
         assert result.exit_code == 0, result.output
-    assert "dispatched: claude-opus-5.6" in result.output
+    assert "dispatched: anthropic/claude-opus-5.6" in result.output
     assert json.loads(out.read_text()) == ["--thread", "claude-opus-5.6"]
 
     catalog.write_text("not json")
