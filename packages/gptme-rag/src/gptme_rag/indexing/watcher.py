@@ -11,6 +11,7 @@ from datetime import datetime
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
+from .document import PathEscapedRootsError, _read_within_roots
 from .indexer import Indexer
 
 logger = logging.getLogger(__name__)
@@ -291,6 +292,13 @@ class IndexEventHandler(FileSystemEventHandler):
                         return
             self._update_file(path)
 
+    def _read_content(self, path: Path, *, errors: str = "strict") -> str:
+        """Use the same root-bound read for verification as for indexing."""
+        if self._roots is None:
+            return path.read_text(encoding="utf-8", errors=errors)
+        content, _ = _read_within_roots(path.resolve(), self._roots)
+        return content.decode("utf-8", errors=errors)
+
     def _update_file(self, path: Path) -> None:
         """Update the index while serialized with moves and deletions."""
         logger.debug(f"Processing update for {path}")
@@ -317,13 +325,13 @@ class IndexEventHandler(FileSystemEventHandler):
 
             # Read file content to ensure it's readable. Undecodable bytes must
             # still reach index_file, which drops the file's previous chunks.
-            content = path.read_text(encoding="utf-8", errors="replace")
+            content = self._read_content(path, errors="replace")
             canonical_path = str(path)
 
             # Indexer.index_file add-then-sweeps, so a failed embed keeps the
             # previous chunks. Do not delete first.
             logger.debug(f"Indexing new content for {canonical_path}")
-            n_indexed = self.indexer.index_file(path)
+            n_indexed = self.indexer.index_file(path, allowed_roots=self._roots)
 
             # Clear search cache to ensure fresh results. A tombstone reindex
             # (zero documents) also changes what is searchable, so this must
@@ -331,6 +339,11 @@ class IndexEventHandler(FileSystemEventHandler):
             self.indexer.cache.clear()
 
             if n_indexed == 0:
+                # The indexer skipped the path: it resolved outside the roots,
+                # so it was swapped for an escaping link after the checks above.
+                # Its old chunks are stored under the lexical source; drop them.
+                if self._leaves_roots(path):
+                    self._drop_replaced_source(path)
                 logger.warning(f"No documents indexed for {path}")
                 return
 
@@ -344,6 +357,8 @@ class IndexEventHandler(FileSystemEventHandler):
             else:
                 logger.debug(f"Successfully updated {path}")
 
+        except PathEscapedRootsError:
+            self._drop_replaced_source(path)
         except FileNotFoundError:
             logger.debug(f"File no longer exists (likely moved/deleted): {path}")
         except Exception as e:
@@ -452,8 +467,13 @@ class IndexEventHandler(FileSystemEventHandler):
                 read_error: Exception | None = None
                 for attempt in range(max_attempts):
                     try:
-                        content = dest_path.read_text(encoding="utf-8")
+                        content = self._read_content(dest_path)
                         break
+                    except PathEscapedRootsError:
+                        # Nothing indexable can arrive, and the source is gone.
+                        drop_source()
+                        self._drop_replaced_source(dest_path)
+                        return
                     except UnicodeDecodeError as e:
                         read_error = e
                         break
@@ -496,11 +516,24 @@ class IndexEventHandler(FileSystemEventHandler):
                 for attempt in range(max_attempts):
                     try:
                         # Index the file
-                        self.indexer.index_file(dest_path)
+                        n_indexed = self.indexer.index_file(dest_path, allowed_roots=self._roots)
                         drop_source()
 
-                        # Clear search cache to ensure fresh results for verification
+                        # Clear search cache to ensure fresh results. A
+                        # tombstone reindex (zero documents) also changes what
+                        # is searchable, so this must precede the early break.
                         self.indexer.cache.clear()
+
+                        if n_indexed == 0:
+                            # Nothing was indexed (the destination resolved
+                            # outside the roots, or the file is empty); retrying
+                            # only widens the window in which a link can be
+                            # swapped in. An escaping link's old chunks sit under
+                            # the lexical source, so drop them as _update_file does.
+                            if self._leaves_roots(dest_path):
+                                self._drop_replaced_source(dest_path)
+                            logger.warning(f"No documents indexed for moved file: {dest_path}")
+                            break
 
                         # Verify the update with content-based search
                         results, _, _ = self.indexer.search(
@@ -675,9 +708,15 @@ class IndexEventHandler(FileSystemEventHandler):
                 logger.info(f"Indexing attempt {attempt + 1} for {path}")
 
                 # Index the file
-                n_indexed = self.indexer.index_file(path)
+                n_indexed = self.indexer.index_file(path, allowed_roots=self._roots)
                 if n_indexed == 0:
-                    logger.warning(f"No documents indexed for {path}")
+                    self.indexer.cache.clear()
+                    if self._leaves_roots(path):
+                        self._drop_replaced_source(path)
+                        return True
+                    # An in-root file may be temporarily empty while a writer
+                    # truncates and rewrites it. Preserve its bounded retries.
+                    logger.warning(f"No documents indexed for {path}; retrying")
                     continue
 
                 # Verify with multiple search attempts
@@ -727,7 +766,10 @@ class IndexEventHandler(FileSystemEventHandler):
 
                 # Read current content for verification
                 try:
-                    current_content = path.read_text(encoding="utf-8")
+                    current_content = self._read_content(path)
+                except PathEscapedRootsError:
+                    self._drop_replaced_source(path)
+                    return
                 except Exception as e:
                     logger.warning(f"Failed to read file {path}: {e}")
                     if attempt < max_attempts - 1:

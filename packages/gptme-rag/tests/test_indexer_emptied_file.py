@@ -124,7 +124,7 @@ def test_index_file_keeps_old_chunks_when_add_fails(indexer, tmp_path):
 
     tombstone = Document(content="", metadata={"source": source})
     replacement = Document(content=_words(200) + " changed", metadata={"source": source})
-    indexer.collect_documents = lambda path: [tombstone, replacement]  # type: ignore[method-assign]
+    indexer.collect_documents = lambda path, **_kwargs: [tombstone, replacement]  # type: ignore[method-assign]
 
     def failing_add(documents):
         raise RuntimeError("embedding backend unavailable")

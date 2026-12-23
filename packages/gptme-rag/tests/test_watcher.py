@@ -65,7 +65,7 @@ class _RecordingIndexer:
     def delete_documents(self, where: dict) -> None:
         pass
 
-    def index_file(self, path) -> int:
+    def index_file(self, path, allowed_roots=None) -> int:
         self.indexed.append(path)
         return 1
 
@@ -557,7 +557,7 @@ class _FailingReindexIndexer:
     def delete_documents(self, where: dict) -> None:
         self.deleted.append(where)
 
-    def index_file(self, _path) -> int:
+    def index_file(self, _path, allowed_roots=None) -> int:
         raise RuntimeError("embedding backend unavailable")
 
     def search(self, *args, **kwargs):
@@ -630,6 +630,26 @@ def test_watcher_empty_file_invalidates_cached_search(tmp_path, indexer):
     assert indexer.search("stale zebra content", n_results=1)[0] == []
 
 
+def test_watcher_move_of_empty_file_invalidates_cached_search(tmp_path, indexer):
+    """Moving an empty file over an indexed one must clear cached results.
+
+    The tombstone reindex returns zero documents and breaks out of the
+    verification loop; the cache clear has to happen before that break.
+    """
+    dest = (tmp_path / "note.md").resolve()
+    dest.write_text("stale zebra content")
+    handler = IndexEventHandler(indexer)
+    handler._update_file(dest)
+    assert indexer.search("stale zebra content", n_results=1)[0]
+
+    src = tmp_path / "note.md.tmp"
+    src.write_text("")
+    src.replace(dest)
+    handler._process_move(FileMovedEvent(str(src), str(dest)))
+
+    assert indexer.search("stale zebra content", n_results=1)[0] == []
+
+
 def test_watcher_move_keeps_dest_chunks_when_reindex_fails(tmp_path):
     """Atomic-save on_moved must not drop the destination before reindex."""
     src = tmp_path / "note.md.tmp"
@@ -653,7 +673,7 @@ class _FlakyReindexIndexer(_FailingReindexIndexer):
         self.failures = failures
         self.index_calls: list = []
 
-    def index_file(self, path) -> int:
+    def index_file(self, path, allowed_roots=None) -> int:
         self.index_calls.append(path)
         if len(self.index_calls) <= self.failures:
             raise RuntimeError("embedding backend unavailable")
@@ -1114,14 +1134,14 @@ def test_queued_update_rechecks_gitignore_before_reading(
     (root / ".gitignore").write_text("notes.md\n")
     handler.on_modified(FileModifiedEvent(str(root / ".gitignore")))
     reads = []
-    read_text = Path.read_text
+    read_content = handler._read_content
 
     def record_read(path, *args, **kwargs):
         if path == note:
             reads.append(path)
-        return read_text(path, *args, **kwargs)
+        return read_content(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", record_read)
+    monkeypatch.setattr(handler, "_read_content", record_read)
     pending.function()
 
     assert note not in handler._timers
@@ -1364,6 +1384,127 @@ def test_queued_update_does_not_follow_replacement_link_to_ignored_target(tmp_pa
     assert indexer.indexed == []
 
 
+def test_watcher_does_not_index_a_link_swapped_in_after_the_root_check(tmp_path, indexer):
+    """The check and the read must share one resolution (gptme-contrib#3480)."""
+    watched, _, _ = _watched_tree_with_links(tmp_path)
+    note = watched / "docs" / "note.txt"
+    secret = (tmp_path / "secret.txt").resolve()
+    handler = IndexEventHandler(indexer, roots=[watched])
+
+    original = handler._leaves_roots
+
+    def check_then_swap(path):
+        verdict = original(path)
+        # An in-tree writer replaces the file just after the check passed.
+        if not verdict and not note.is_symlink():
+            note.unlink()
+            note.symlink_to(secret)
+        return verdict
+
+    handler._leaves_roots = check_then_swap  # type: ignore[method-assign]
+    handler._update_file(note)
+
+    assert note.is_symlink(), "the swap must have happened for this test to mean anything"
+    assert str(secret) not in _indexed_sources(indexer)
+
+
+def test_index_file_refuses_a_directory_swapped_in_outside_the_roots(tmp_path, indexer):
+    """A swap to a link pointing at an outside directory must not index it.
+
+    The directory branch of ``_get_valid_files`` compares against the path it
+    already resolved, so the root check has to run before that branch
+    (gptme-contrib#3577 review finding).
+    """
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("private")
+
+    link = root / "link"
+    link.symlink_to(outside, target_is_directory=True)
+
+    assert indexer._get_valid_files(link, allowed_roots=[root.resolve()]) == set()
+    assert indexer.index_file(link, allowed_roots=[root.resolve()]) == 0
+    assert not any(str(outside.resolve()) in s for s in _indexed_sources(indexer))
+
+
+def test_watcher_drops_stale_chunks_when_a_swapped_link_is_rejected(tmp_path, indexer):
+    """A file that becomes an escaping link loses its old chunks.
+
+    The caller's checks can pass and the indexer still reject the resolved
+    path; the old chunks live under the lexical source and must go
+    (gptme-contrib#3577 review finding).
+    """
+    watched, _, _ = _watched_tree_with_links(tmp_path)
+    note = watched / "docs" / "note.txt"
+    indexer.index_file(note)
+    old_source = str(note.resolve())
+    assert old_source in _indexed_sources(indexer)
+    secret = (tmp_path / "secret.txt").resolve()
+
+    handler = IndexEventHandler(indexer, roots=[watched])
+    original_leaves = handler._leaves_roots
+    calls = {"n": 0}
+
+    def leaves_roots_stale_once(path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False  # the verdict the caller took before the swap
+        return original_leaves(path)
+
+    handler._leaves_roots = leaves_roots_stale_once  # type: ignore[method-assign]
+    handler._links_to_unselected = lambda _path: False  # type: ignore[method-assign]
+    note.unlink()
+    note.symlink_to(secret)
+
+    handler._update_file(note)
+
+    sources = _indexed_sources(indexer)
+    assert str(secret) not in sources
+    assert old_source not in sources
+
+
+def test_batch_update_zero_documents_clears_stale_source_without_retry(
+    tmp_path, indexer, monkeypatch
+):
+    """The real batch caller treats an escaping link as terminal."""
+    root = tmp_path / "root"
+    root.mkdir()
+    note = root / "note.txt"
+    note.write_text("previous batch content")
+    old_source = str(note.resolve())
+    indexer.index_file(note)
+    assert old_source in _indexed_sources(indexer)
+    indexer.search("previous batch content")
+    assert indexer.cache.get_stats()["entries"] > 0
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside content")
+    real_index_file = indexer.index_file
+    indexed = []
+
+    def replace_before_index(path, **kwargs):
+        # _process_single_update has passed its selection check and read the
+        # old file. Replace it immediately before the real indexer opens it.
+        indexed.append(path)
+        note.unlink()
+        note.symlink_to(outside)
+        return real_index_file(path, **kwargs)
+
+    monkeypatch.setattr(indexer, "index_file", replace_before_index)
+    sleep_calls = []
+    monkeypatch.setattr(time, "sleep", sleep_calls.append)
+    handler = IndexEventHandler(indexer, roots=[root])
+    handler._process_single_update(note, set())
+
+    assert old_source not in _indexed_sources(indexer)
+    assert str(outside.resolve()) not in _indexed_sources(indexer)
+    assert indexer.cache.get_stats()["entries"] == 0
+    assert indexed == [note]
+    assert sleep_calls == [0.2]  # Initial batch delay only, no retry backoff.
+
+
 @pytest.mark.parametrize("event_kind", ["move", "queued"])
 def test_file_replaced_by_link_to_unselected_target_drops_former_source(
     tmp_path, monkeypatch, event_kind
@@ -1508,3 +1649,70 @@ def test_move_onto_linked_directory_does_not_drop_the_targets_chunks(tmp_path, m
     handler._process_move(FileMovedEvent(str(tmp_file), str(root / "linkdir" / "x.md")))
 
     assert {"source": str(root / "private" / "x.md")} not in deleted
+
+
+@pytest.mark.parametrize("caller", ["queued", "batch", "move"])
+def test_watcher_verification_read_refuses_a_swap(tmp_path, indexer, monkeypatch, caller):
+    """All three real update callers refuse a link before verification reads."""
+    root = tmp_path / "root"
+    root.mkdir()
+    note = root / "note.txt"
+    note.write_text("previous content")
+    indexer.index_file(note)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside content")
+    handler = IndexEventHandler(indexer, roots=[root])
+    real_read = handler._read_content
+    reads = []
+
+    def swap_then_read(path, **kwargs):
+        reads.append(path)
+        note.unlink()
+        note.symlink_to(outside)
+        return real_read(path, **kwargs)
+
+    monkeypatch.setattr(handler, "_read_content", swap_then_read)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    if caller == "queued":
+        handler._update_file(note)
+    elif caller == "batch":
+        handler._process_single_update(note, set())
+    else:
+        handler.on_moved(FileMovedEvent(str(root / "old.txt"), str(note)))
+
+    assert reads == [note]
+    assert str(note) not in _indexed_sources(indexer)
+    assert str(outside) not in _indexed_sources(indexer)
+
+
+def test_batch_update_retries_a_transiently_empty_file(tmp_path, indexer, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    note = root / "note.txt"
+    note.write_text("previous content")
+    indexer.index_file(note)
+    real_index_file = indexer.index_file
+    indexed = []
+
+    def truncate_on_first_index(path, **kwargs):
+        indexed.append(path)
+        if len(indexed) == 1:
+            note.write_text("")
+        return real_index_file(path, **kwargs)
+
+    def finish_write_during_backoff(delay):
+        if indexed:
+            note.write_text("replacement content")
+
+    monkeypatch.setattr(indexer, "index_file", truncate_on_first_index)
+    monkeypatch.setattr(time, "sleep", finish_write_during_backoff)
+
+    handler = IndexEventHandler(indexer, roots=[root])
+    handler._process_single_update(note, set())
+
+    # The empty result was retried rather than treated as a final tombstone.
+    # (Verification still compares against the pre-read content, as on master,
+    # so later attempts may repeat; what matters is the rewrite is indexed.)
+    assert len(indexed) >= 2
+    result = indexer.collection.get(where={"source": str(note)})
+    assert any("replacement content" in text for text in result["documents"])
