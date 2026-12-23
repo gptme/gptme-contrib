@@ -1305,16 +1305,6 @@ def _disposition_re() -> re.Pattern[str]:
     )
 
 
-def _trusted_associations() -> Collection[str]:
-    """The host's trusted author associations, else the shared default.
-
-    A host that narrows who may trigger a review (``SweepConfig``) exposes the
-    same set as ``TRUSTED_ASSOCIATIONS`` on its bound namespace, so dismissals
-    and stamps follow it instead of the module constant.
-    """
-    return frozenset(_io.TRUSTED_ASSOCIATIONS)
-
-
 def iter_disposition_stamps(
     comments: Sequence[Mapping[str, object]],
     *,
@@ -1333,7 +1323,7 @@ def iter_disposition_stamps(
         if not is_trusted_replier(
             comment,
             is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
-            trusted_associations=_trusted_associations(),
+            trusted_associations=_io.TRUSTED_ASSOCIATIONS,
         ):
             continue
         body = str(comment.get("body") or "")
@@ -1567,7 +1557,7 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
         comments,
         is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
         is_machine=_is_machine_comment,
-        trusted_associations=_trusted_associations(),
+        trusted_associations=_io.TRUSTED_ASSOCIATIONS,
     )
     posted_at = _comment_posting_heads(comments)
     posted_when = _comment_posting_times(comments)
