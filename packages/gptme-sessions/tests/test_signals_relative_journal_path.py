@@ -394,3 +394,163 @@ def test_windows_journal_write_routes_to_journal_paths(name, build, extract, pat
     sigs = extract(build(path))
     assert path not in sigs["file_writes"]
     assert sigs["journal_paths"] == [path]
+
+
+@pytest.mark.parametrize(
+    "cd",
+    [
+        'cd "$(git rev-parse --show-toplevel)"',
+        "cd $(git rev-parse --show-toplevel)",
+        "cd $WT",
+        'cd "${WT}"',
+        "cd `pwd`",
+        # An unknown directory stays unknown through a relative step.
+        "cd $WT && cd sub",
+    ],
+)
+def test_extract_signals_cc_bash_heredoc_after_cd_to_unexpanded_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cd: str
+):
+    """A journal heredoc after ``cd "$(...)"`` or ``cd $VAR`` is still a journal write.
+
+    gptme/gptme-contrib#3722: the analyzer cannot expand the ``cd`` target, so the
+    directory at the redirect is unknown. Joining the literal ``$(...)`` onto the
+    session cwd dropped the write; the relative ``journal/`` rule applies instead.
+    """
+    analyzer_cwd = tmp_path / "analyzer"
+    analyzer_cwd.mkdir()
+    monkeypatch.chdir(analyzer_cwd)
+
+    msgs = [
+        {
+            "type": "user",
+            "timestamp": "2026-03-18T09:59:00.000Z",
+            "cwd": str(tmp_path),
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-03-18T10:00:00.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "Bash",
+                        "input": {
+                            "command": (
+                                f"{cd} && cat >> journal/2026-03-18/session.md"
+                                " << 'EOF'\n## Entry\nEOF"
+                            )
+                        },
+                    }
+                ],
+            },
+        },
+    ]
+    sigs = extract_signals_cc(msgs)
+    assert sigs["journal_paths"] == ["journal/2026-03-18/session.md"]
+    assert sigs["file_writes"] == []
+
+
+@pytest.mark.parametrize("target", ["journal/${DATE}/session.md", "journal/$DATE/session.md"])
+def test_extract_signals_cc_bash_heredoc_unexpanded_journal_path_after_unknown_cd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+):
+    """``cd $WT && cat >> journal/${DATE}/x.md`` must not match the analyzer's journal/.
+
+    Both the directory and the file name are unknown, so the write is not
+    recorded; globbing the relative pattern would pick an unrelated journal file
+    from whatever workspace the analyzer runs in.
+    """
+    decoy = tmp_path / "analyzer" / "journal" / "2026-03-17" / "session.md"
+    decoy.parent.mkdir(parents=True)
+    decoy.write_text("other session")
+    monkeypatch.chdir(tmp_path / "analyzer")
+
+    msgs = [
+        {
+            "type": "user",
+            "timestamp": "2026-03-18T09:59:00.000Z",
+            "cwd": str(tmp_path),
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-03-18T10:00:00.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "Bash",
+                        "input": {"command": f"cd $WT && cat >> {target} << 'EOF'\n## Entry\nEOF"},
+                    }
+                ],
+            },
+        },
+    ]
+    sigs = extract_signals_cc(msgs)
+    assert sigs["journal_paths"] == []
+
+
+@pytest.mark.parametrize("target", ["journal/${DATE}/session.md", "journal/$DATE/session.md"])
+def test_extract_signals_cc_bash_heredoc_unexpanded_journal_path_after_unknown_cd_no_session_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+):
+    """The same decoy case when the session recorded no cwd at all."""
+    decoy = tmp_path / "analyzer" / "journal" / "2026-03-17" / "session.md"
+    decoy.parent.mkdir(parents=True)
+    decoy.write_text("other session")
+    monkeypatch.chdir(tmp_path / "analyzer")
+
+    msgs = [
+        {
+            "type": "assistant",
+            "timestamp": "2026-03-18T10:00:00.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "Bash",
+                        "input": {"command": f"cd $WT && cat >> {target} << 'EOF'\n## Entry\nEOF"},
+                    }
+                ],
+            },
+        },
+    ]
+    sigs = extract_signals_cc(msgs)
+    assert sigs["journal_paths"] == []
+
+
+@pytest.mark.parametrize(
+    "target", ["journal/2026-03-18/session.md", "journal/$(date +%Y-%m-%d)/session.md"]
+)
+def test_extract_signals_cc_bash_heredoc_journal_after_unknown_cd_no_session_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+):
+    """``cd $WT`` with no recorded session cwd keeps the relative journal/ path.
+
+    The ``$(date ...)`` spelling is rewritten before the check, so the redirect's
+    position in the command must be found from the original spelling.
+    """
+    monkeypatch.chdir(tmp_path)
+    msgs = [
+        {
+            "type": "assistant",
+            "timestamp": "2026-03-18T10:00:00.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "Bash",
+                        "input": {"command": f"cd $WT && cat >> {target} << 'EOF'\n## Entry\nEOF"},
+                    }
+                ],
+            },
+        },
+    ]
+    sigs = extract_signals_cc(msgs)
+    assert sigs["journal_paths"] == ["journal/2026-03-18/session.md"]
