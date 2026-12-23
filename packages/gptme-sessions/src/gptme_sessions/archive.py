@@ -185,16 +185,20 @@ def _seal(
             continue
         size = sum(st.st_size for st in stats)
         if batch and batch_bytes + size > max_bundle_bytes:
-            _flush(batch, out_dir, result, dry_run)
+            _flush(batch, out_dir, result, dry_run, cutoff_ns)
             batch, batch_bytes = [], 0
         batch.append(group)
         batch_bytes += size
     if batch:
-        _flush(batch, out_dir, result, dry_run)
+        _flush(batch, out_dir, result, dry_run, cutoff_ns)
 
 
 def _flush(
-    batch: Sequence[tuple[Path, ...]], out_dir: Path, result: SealResult, dry_run: bool
+    batch: Sequence[tuple[Path, ...]],
+    out_dir: Path,
+    result: SealResult,
+    dry_run: bool,
+    cutoff_ns: int,
 ) -> None:
     if dry_run:
         for path in (p for group in batch for p in group):
@@ -217,7 +221,7 @@ def _flush(
     try:
         with open(tmp, "xb") as raw, tarfile.open(fileobj=raw, mode="w:xz") as tar:
             for group in batch:
-                read = [_read(path) for path in group]
+                read = [_read(path, cutoff_ns) for path in group]
                 good = [r for r in read if isinstance(r, tuple)]
                 failed = sum(isinstance(r, OSError) for r in read)
                 if len(good) < len(group):
@@ -264,8 +268,9 @@ def _flush(
     result.sealed_bytes += sum(m.size for m in members)
 
 
-def _read(path: Path) -> tuple[os.stat_result, bytes] | OSError | None:
-    """The file's stat and bytes; None if it changed while being read."""
+def _read(path: Path, cutoff_ns: int) -> tuple[os.stat_result, bytes] | OSError | None:
+    """The file's stat and bytes; None if it changed while being read, or if it
+    was written after the recency check that admitted it to the batch."""
     try:
         with open(path, "rb") as f:
             before = os.fstat(f.fileno())
@@ -273,6 +278,8 @@ def _read(path: Path) -> tuple[os.stat_result, bytes] | OSError | None:
             after = os.fstat(f.fileno())
     except OSError as exc:
         return exc
+    if before.st_mtime_ns >= cutoff_ns:
+        return None
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or len(
         data
     ) != before.st_size:

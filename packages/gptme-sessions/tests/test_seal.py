@@ -111,6 +111,29 @@ def test_seal_leaves_out_a_file_that_changes_while_read(
     assert not list((tmp_path / "out").iterdir())
 
 
+def test_seal_leaves_out_a_file_written_after_the_recency_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = _transcript(tmp_path / "logs", "a", b"x\n", 10)
+    other = _transcript(tmp_path / "logs", "b", b"y\n", 10)
+    real_read = archive._read
+
+    def resumed_before_read(path: Path, cutoff_ns: int):  # type: ignore[no-untyped-def]
+        if path == old:  # the session resumes after the stat passed the cutoff
+            path.write_bytes(b"x\nmore\n")
+        return real_read(path, cutoff_ns)
+
+    monkeypatch.setattr(archive, "_read", resumed_before_read)
+    result = archive.seal([old, other], tmp_path / "out", older_than_days=7)
+
+    assert (result.sealed, result.changed) == (1, 1)
+    sealed = {
+        m["path"]
+        for m in json.loads(next((tmp_path / "out").glob("*.manifest.json")).read_text())["members"]
+    }
+    assert sealed == {str(other.resolve())}
+
+
 def test_read_member_reads_back_from_a_tar(tmp_path: Path) -> None:
     old = _transcript(tmp_path / "logs", "a", b"hello\n", 10)
     result = archive.seal([old], tmp_path / "out", older_than_days=7)
@@ -260,7 +283,9 @@ def test_seal_leaves_out_both_agy_files_when_one_is_recent_or_changes(
     compact, _ = _agy_session(tmp_path / "changing", 10, 10)
     real = archive._read
     monkeypatch.setattr(
-        archive, "_read", lambda p: None if p.name == "transcript.jsonl" else real(p)
+        archive,
+        "_read",
+        lambda p, cutoff_ns: None if p.name == "transcript.jsonl" else real(p, cutoff_ns),
     )
     result = archive.seal([compact], tmp_path / "out", older_than_days=7)
     assert (result.sealed, result.changed) == (0, 2)
