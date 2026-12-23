@@ -695,14 +695,14 @@ def test_lint_mixed_repos_report_distinct_paths(tmp_path: Path, monkeypatch) -> 
 
     result = CliRunner().invoke(cli, ["lint", "--json", "tasks/x.md", "x.md"])
     paths = {f["path"] for f in json.loads(result.output)["findings"]}
-    assert len(paths) == 2, paths
-    assert "tasks/x.md" in paths
-    assert any(p.endswith("here/tasks/x.md") for p in paths), paths
+    # cwd-relative: the file the user named keeps its name, the other repo's
+    # file is distinguishable instead of collapsing to the same "tasks/x.md".
+    assert paths == {"tasks/x.md", "../other/tasks/x.md"}, paths
 
     # Human output must keep the two files under separate headings too.
     result = CliRunner().invoke(cli, ["lint", "tasks/x.md", "x.md"])
     assert "(tasks/x.md)" in result.output
-    assert "(../here/tasks/x.md)" in result.output
+    assert "(../other/tasks/x.md)" in result.output
 
 
 def test_lint_repo_root_named_tasks_keeps_its_pyproject(tmp_path: Path, monkeypatch) -> None:

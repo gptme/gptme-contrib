@@ -7582,6 +7582,11 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             )
         return contexts[key]
 
+    # Explicit paths are reported the way the user named them (relative to
+    # cwd), which also keeps same-stem files from two repos distinguishable.
+    # A no-argument sweep still reports paths relative to the workspace root.
+    display_base = Path.cwd() if explicit_paths else repo_root
+
     # Collect findings across all tasks
     all_findings: list[dict] = []
     for path in paths:
@@ -7592,7 +7597,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, display_base),
                     "severity": "error",
                     "field": "-",
                     "message": error_msg,
@@ -7603,7 +7608,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, display_base),
                     "severity": "warning",
                     "field": "-",
                     "message": warning_msg,
@@ -7621,7 +7626,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, display_base),
                     "severity": severity,
                     "field": field,
                     "message": message,
