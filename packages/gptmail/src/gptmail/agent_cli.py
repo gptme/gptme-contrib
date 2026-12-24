@@ -71,8 +71,7 @@ from gptmail.transport.agent import (
     meta_of,
     sanitize_single_line,
     split_frontmatter,
-    stamp_frontmatter_flags,
-    write_inbox_metadata,
+    stamp_inbox_flags,
 )
 from gptmail.transport.receive import (
     MAX_MESSAGE_BYTES,
@@ -730,12 +729,8 @@ def _mark_replied(path: Path) -> None:
 
 
 def _stamp_inbox(path: Path, flags: dict[str, bool]) -> None:
-    if not path.exists():
-        return
-    content = path.read_text()
-    stamped = stamp_frontmatter_flags(content, flags)
-    if stamped is not None and stamped != content:
-        write_inbox_metadata(path, stamped)
+    if path.exists():
+        stamp_inbox_flags(path, flags)
 
 
 def _message_id_candidates(message_id: str) -> list[str]:
@@ -1598,7 +1593,6 @@ def read(message_id: str, thread: bool, mailbox: str | None) -> None:
     except FileNotFoundError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
-    _mark_read(msg_path)
 
 
 @agent.command()
@@ -1617,7 +1611,11 @@ def ack(message_id: str, mailbox: str | None) -> None:
     mailbox_name, msg_path = resolved
     transport = _transport(mailbox=mailbox_name)
     with _send_lock(transport, f"reply:{msg_path.name}"):
-        _mark_replied(msg_path)
+        try:
+            _mark_replied(msg_path)
+        except OSError as exc:
+            click.echo(f"Error: could not mark {msg_path.name} replied: {exc}", err=True)
+            sys.exit(1)
         meta = meta_of(msg_path)
     # _mark_replied skips files without parseable frontmatter; never report a
     # stamp that did not land, or the message stays pending and re-dispatches.
@@ -1687,7 +1685,12 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
         reply_id = outbound.send(recipient, subject, body, reply_to=parent_id, reply_fence=fence)
         if _delivery_failed(reply_id, mailbox=return_mailbox):
             if return_mailbox != mailbox_name and not _is_push_reachable(recipient, agents):
-                _mark_replied(msg_path)  # a pulled draft; this outbox scan cannot see it
+                try:
+                    _mark_replied(msg_path)  # a pulled draft; this outbox scan cannot see it
+                except OSError as exc:
+                    click.echo(
+                        f"Warning: {message_id} could not be marked replied ({exc}).", err=True
+                    )
             click.echo(
                 f"Delivery to {recipient} FAILED — saved to outbox (delivered: false). "
                 "It was NOT received.",
@@ -1695,7 +1698,14 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
             )
             sys.exit(1)
         _track_sent(outbound, reply_id, reply_to=parent_id, local_reply_to=local_id)
-        _mark_replied(msg_path)
+        try:
+            _mark_replied(msg_path)
+        except OSError as exc:
+            click.echo(
+                f"Warning: the reply was sent, but {message_id} could not be marked replied "
+                f"({exc}). Do not send it again.",
+                err=True,
+            )
     click.echo(f"Replied to {recipient}: {subject}")
 
 

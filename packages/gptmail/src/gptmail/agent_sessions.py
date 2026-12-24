@@ -49,8 +49,7 @@ from gptmail.transport.agent import (
     current_session_id,
     sanitize_single_line,
     split_frontmatter,
-    stamp_frontmatter_flags,
-    write_inbox_metadata,
+    stamp_inbox_flags,
 )
 
 # Safe session name: starts with lowercase alphanumeric, followed by lowercase
@@ -872,7 +871,7 @@ def queue_event_in_adapters_inbox(
             # Keyed on the mailbox file: a retry, an overlapping watcher or a restarted
             # one finds the record already queued or settled and does not queue a copy.
             if existing[0] != "queued":
-                _stamp_read(path, content)  # the hook settled it before this retry
+                stamp_inbox_flags(path, {"read": True})  # the hook settled it before this retry
             return None  # nothing new for this caller to wake the session for
         rec = enqueue_adapters_message(
             harness,
@@ -890,12 +889,6 @@ def _adapters_box(harness: str, session_id: str) -> Path:
 
 def _event_source_id(event: dict[str, Any], path: Path) -> str:
     return f"{event.get('mailbox') or 'default'}/{event.get('id') or path.name}"
-
-
-def _stamp_read(path: Path, content: str) -> None:
-    stamped = stamp_frontmatter_flags(content, {"read": True})
-    if stamped is not None and stamped != content:
-        write_inbox_metadata(path, stamped)
 
 
 def mark_settled_mail_read(
@@ -923,7 +916,7 @@ def mark_settled_mail_read(
         )
         if found is None or found[0] == "queued":
             return False
-        _stamp_read(path, content)
+        stamp_inbox_flags(path, {"read": True})
     return True
 
 

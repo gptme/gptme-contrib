@@ -1666,6 +1666,55 @@ def test_reply_rechecks_replied_under_lock(
     assert _peer_inbox_count(workspace) == 0
 
 
+def test_ack_that_cannot_be_stamped_reports_an_error(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = _seed_inbox(workspace)
+
+    def locked(path: Path) -> None:
+        raise TimeoutError("lock taken")
+
+    monkeypatch.setattr(agent_cli, "_mark_replied", locked)
+    result = CliRunner().invoke(agent, ["ack", name])
+    assert result.exit_code == 1
+    assert f"could not mark {name} replied: lock taken" in result.output
+
+
+def test_reply_that_cannot_be_stamped_says_it_was_sent(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reply is out by then, so a crash would invite a duplicate."""
+    name = _seed_inbox(workspace)
+
+    def locked(path: Path) -> None:
+        raise TimeoutError("lock taken")
+
+    monkeypatch.setattr(agent_cli, "_mark_replied", locked)
+    result = CliRunner().invoke(agent, ["reply", name, "answer"])
+    assert result.exit_code == 0, result.output
+    assert "Do not send it again" in result.output
+    assert _peer_inbox_count(workspace) == 1
+
+
+def test_undelivered_reply_that_cannot_be_stamped_still_reports_the_failure(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = _seed_inbox(workspace)
+
+    def locked(path: Path) -> None:
+        raise TimeoutError("lock taken")
+
+    monkeypatch.setattr(agent_cli, "_mark_replied", locked)
+    monkeypatch.setattr(agent_cli, "reply_mailbox", lambda meta, mailbox: "session")
+    monkeypatch.setattr(agent_cli, "_delivery_failed", lambda *args, **kwargs: True)
+    monkeypatch.setattr(agent_cli, "_is_push_reachable", lambda *args: False)
+    result = CliRunner().invoke(agent, ["reply", name, "answer"])
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.exit_code == 1
+    assert "could not be marked replied (lock taken)" in result.output
+    assert "FAILED — saved to outbox" in result.output
+
+
 @pytest.mark.parametrize("command", ["send", "reply", "broadcast"])
 def test_forbidden_cli_output_never_delivered_or_marked_replied(
     workspace: Path, monkeypatch: pytest.MonkeyPatch, command: str
@@ -2715,7 +2764,8 @@ def test_ssh_push_racing_pull_preserves_delivery_and_send_dedup(tmp_path, monkey
     assert destination.stat().st_ino == inode
     assert (meta_of(destination) or {}).get("read") is True
     assert list(outbox.glob("*.md")) == [sent]
-    assert not list(inbox.glob(".*"))
+    # No delivery temporaries; the stamp lock file stays by design.
+    assert {p.name for p in inbox.glob(".*")} <= {".stamp.lock"}
 
 
 @pytest.mark.parametrize("failure", ["directory", "link"])
