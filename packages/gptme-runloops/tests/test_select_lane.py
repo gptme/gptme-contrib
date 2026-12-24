@@ -641,6 +641,20 @@ def test_invalid_max_age_keeps_the_staleness_guard(tmp_path, max_age):
     assert r.used is None and "stale" in (r.note or "")
 
 
+@pytest.mark.parametrize("max_age", [0, -5, 0.0])
+def test_non_positive_max_age_falls_back_to_default(tmp_path, max_age):
+    # A fresh reading must stay readable: 0 or a negative limit would mark every
+    # reading with age > 0 as stale and switch the pool guards off.
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps({"seven_day": {"utilization": 0.1}}))
+    old = time.time() - 60
+    os.utime(cache, (old, old))
+    r = read_pool_usage(
+        "claude-usage", {"usage_cache": str(cache), "usage_max_age_s": max_age}
+    )
+    assert r.used is not None, r.note
+
+
 @pytest.mark.parametrize("toml_value", ['"900"', "true", "0", "-5", "nan"])
 def test_validate_warns_on_invalid_max_age(tmp_path, reading, toml_value):
     text = POLICY.replace(

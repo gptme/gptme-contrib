@@ -220,9 +220,9 @@ def read_pool_usage(provider: str, options: Mapping[str, Any]) -> PoolReading:
         reading = PoolReading(
             None, None, reading.age_s, reading.source, "usage not reported"
         )
+    # Unset, or not a positive number (``--validate`` warns): never drop the guard.
     max_age = _number(options.get("usage_max_age_s"))
-    if max_age is None:
-        # Unset, or not a number (``--validate`` warns): never drop the guard.
+    if max_age is None or max_age <= 0:
         max_age = DEFAULT_MAX_AGE_S
     if (
         reading.used is not None
