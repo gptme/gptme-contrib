@@ -168,18 +168,17 @@ def read_text_newline(path: Path) -> tuple[str, str]:
     return raw.replace("\r\n", "\n").replace("\r", "\n"), newline
 
 
-def _splice_body(raw_body: str, old: str, new: str) -> str:
+def _splice_body(raw_body: str, old: str, new: str, *, in_place: bool) -> str:
     """Put ``new`` where the whitespace-stripped ``old`` sits in ``raw_body``.
 
     Loading strips the body, so its leading blank lines, first-line indent and
     trailing whitespace exist only in ``raw_body``. They are kept for an in-place
-    edit (same number of lines) and next to a first or last line that is unchanged.
+    edit, and in a replaced body next to a first or last line that is unchanged.
     """
     lead, trail = ("\n" if new.startswith("\n") else "\n\n"), ("" if new.endswith("\n") else "\n")
     if old and raw_body.strip() == old:
         start = raw_body.index(old)
         old_lines, new_lines = old.split("\n"), new.split("\n")
-        in_place = len(old_lines) == len(new_lines)
         if in_place or old_lines[0] == new_lines[0]:
             lead = raw_body[:start]
         if in_place or old_lines[-1] == new_lines[-1]:
@@ -187,13 +186,14 @@ def _splice_body(raw_body: str, old: str, new: str) -> str:
     return lead + new + trail
 
 
-def render_update(raw_text: str, old: Any, new: Any) -> str:
+def render_update(raw_text: str, old: Any, new: Any, *, in_place: bool = False) -> str:
     """Render ``new`` as a task file, preserving ``raw_text`` wherever unchanged.
 
     Unchanged keys keep their original lines (comments and quoting included),
     keys keep their order, and an unchanged body is reproduced byte-for-byte,
     trailing whitespace and final newline included. An edited body keeps the
-    whitespace around it (see ``_splice_body``). A changed key is dumped fresh. If the result does not load back to exactly ``new``'s metadata,
+    whitespace around it (see ``_splice_body``); ``in_place`` says the edit only
+    changed lines, such as a checkbox. A changed key is dumped fresh. If the result does not load back to exactly ``new``'s metadata,
     fall back to a plain dump that still keeps key order.
     """
     raw_text = raw_text.removeprefix(_BOM)
@@ -207,7 +207,7 @@ def render_update(raw_text: str, old: Any, new: Any) -> str:
         body = "\n"
     else:
         raw_body = raw_text[closing + len(_DELIM) :] if closing is not None else ""
-        body = _splice_body(raw_body, old.content, new.content)
+        body = _splice_body(raw_body, old.content, new.content, in_place=in_place)
 
     rendered: str | None = None
     parsed = None

@@ -105,10 +105,19 @@ def test_subtask_edit_changes_only_its_line(tmp_path: Path, body: str) -> None:
     assert path.read_text(encoding="utf-8") == HEAD + body.replace("[ ]", "[x]")
 
 
-def test_replaced_body_does_not_inherit_the_old_edges(tmp_path: Path) -> None:
-    path = _write(tmp_path, HEAD + "\n    indented code\n\nlast line   \n\n")
-    mutate_task(path, [("set_body", "", "# New")])
-    assert path.read_text(encoding="utf-8") == HEAD + "\n\n# New\n"
+@pytest.mark.parametrize(
+    ("body", "new"),
+    [
+        ("\n    indented code\n\nlast line   \n\n", "# New"),
+        ("\n    indented code\n", "# New"),
+        ("\n  - [ ] a\n  - [ ] b   \n", "- [ ] x\n- [ ] y"),
+    ],
+    ids=["shorter", "same-length", "same-length-list"],
+)
+def test_replaced_body_does_not_inherit_the_old_edges(tmp_path: Path, body: str, new: str) -> None:
+    path = _write(tmp_path, HEAD + body)
+    mutate_task(path, [("set_body", "", new)])
+    assert path.read_text(encoding="utf-8") == HEAD + "\n\n" + new + "\n"
 
 
 @pytest.mark.parametrize(

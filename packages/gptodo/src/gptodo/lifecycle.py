@@ -727,7 +727,9 @@ def mutate_task(
         effective = normalize_state(str(post.metadata.get("state") or old), warn=False)
         result = MutationResult(old, requested, effective, fields, post, changed and not dry_run)
         if result.written:
-            _write_atomic(path, render_update(raw_text, prior, post), newline)
+            in_place = all(op != "set_body" for op, _field, _value in operations)
+            text = render_update(raw_text, prior, post, in_place=in_place)
+            _write_atomic(path, text, newline)
     if (
         not dry_run
         and completion_effects
