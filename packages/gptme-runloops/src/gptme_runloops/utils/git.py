@@ -108,8 +108,8 @@ def git_pull_with_retry(
                 # No retry: a half-updated tree makes the next attempt look like
                 # the safe dirty-tree skip below and report success.
                 log(
-                    f"ERROR: Git fast-forward timed out after {MERGE_TIMEOUT_S:.0f}s, "
-                    "continuing with current state"
+                    f"ERROR: Git fast-forward timed out after {MERGE_TIMEOUT_S:.0f}s; "
+                    f"check {workspace} for a partly updated working tree"
                 )
                 return False
             if merge.returncode != 0:

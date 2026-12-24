@@ -154,13 +154,21 @@ def clone_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     origin = tmp_path / "origin"
     origin.mkdir()
     _git(origin, "init", "-q")
-    _git(origin, "commit", "-q", "--allow-empty", "-m", "one")
+    # Names a filter that is only defined in the stalled-merge test.
+    (origin / ".gitattributes").write_text("new.txt filter=stall\n")
+    _git(origin, "add", ".gitattributes")
+    _git(origin, "commit", "-q", "-m", "one")
     clone = tmp_path / "clone"
     _git(tmp_path, "clone", "-q", str(origin), str(clone))
     (origin / "new.txt").write_text("x")
     _git(origin, "add", "new.txt")
     _git(origin, "commit", "-q", "-m", "two")
     return clone
+
+
+needs_procfs = pytest.mark.skipif(
+    not Path("/proc/self/stat").exists(), reason="checks process state in /proc"
+)
 
 
 def _stall_script(path: Path) -> Path:
@@ -183,6 +191,7 @@ def test_real_fast_forward_still_lands(clone_behind: Path) -> None:
     assert (clone_behind / "new.txt").exists()
 
 
+@needs_procfs
 def test_stalled_fetch_times_out_and_retries(
     clone_behind: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -198,16 +207,29 @@ def test_stalled_fetch_times_out_and_retries(
     _assert_all_dead(script, expected=2)
 
 
+@needs_procfs
 def test_stalled_merge_times_out_without_retry(
     clone_behind: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    script = _stall_script(clone_behind / ".git" / "hooks" / "post-merge")
-    _git(clone_behind, "config", "core.hooksPath", str(script.parent))
+    """The merge stalls mid-checkout, while git holds ``index.lock``."""
+    script = _stall_script(tmp_path / "smudge")
+    _git(clone_behind, "config", "filter.stall.smudge", str(script))
     monkeypatch.setattr(git_utils, "MERGE_TIMEOUT_S", 1.0)
+
+    lock = clone_behind / ".git" / "index.lock"
+    lock_held = []
+    real_kill = git_utils._kill_process_group
+
+    def recording_kill(proc: subprocess.Popen) -> None:
+        lock_held.append(lock.exists())
+        real_kill(proc)
+
+    monkeypatch.setattr(git_utils, "_kill_process_group", recording_kill)
 
     start = time.monotonic()
     assert git_pull_with_retry(clone_behind, max_retries=3, retry_delay=0) is False
 
     assert time.monotonic() - start < 20
     _assert_all_dead(script, expected=1)
-    assert not (clone_behind / ".git" / "index.lock").exists()
+    assert lock_held == [True]
+    assert not lock.exists()
