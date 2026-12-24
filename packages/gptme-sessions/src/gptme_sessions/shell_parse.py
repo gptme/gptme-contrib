@@ -841,7 +841,7 @@ _LINE_CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # git subcommands that report refs and paths, never a line that is only a PR URL.
 _GIT_NO_URL_LINE = frozenset(
-    {"add", "branch", "checkout", "commit", "fetch", "push", "rebase", "remote", "rm", "status"}
+    {"add", "branch", "checkout", "commit", "fetch", "push", "rebase", "rm", "status"}
 )
 # ...unless an option runs a command or prints text of the caller's choice.
 _GIT_ARBITRARY_OUTPUT = ("-x", "--exec", "--format", "--receive-pack", "--upload-pack")
@@ -911,6 +911,9 @@ def _is_silent_step(step: list[str]) -> bool:
         for i, token in enumerate(step)
     ) or any(token in ("(", ")") or _paren_delta(token) for token in step):
         return False
+    # A substitution runs a command of its own, which can write to stderr.
+    if any("$(" in token or "`" in token for token in step):
+        return False
     while step and _ASSIGNMENT.match(step[0]):
         step = step[1:]
     if not step or step == ["true"]:
@@ -922,6 +925,8 @@ def _is_silent_step(step: list[str]) -> bool:
     args = step[1:]
     while len(args) > 2 and args[0] == "-C":
         args = args[2:]
+    if args == ["remote", "-v"]:  # "name<TAB>url (fetch)"; get-url prints a bare URL
+        return True
     return (
         bool(args)
         and args[0] in _GIT_NO_URL_LINE

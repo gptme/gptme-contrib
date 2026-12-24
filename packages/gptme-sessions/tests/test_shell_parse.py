@@ -499,7 +499,7 @@ class TestHasPrCreateCommandAfterGitSteps:
             'WT=/tmp/w\ncd "$WT"\ngit push -u origin fix/x\n/h/safe-pr-create.sh --repo a/b\n',
             'WT=/tmp/w; git -C "$WT" push 2>&1; gh pr create --fill',
             "cd /tmp/w && git branch --unset-upstream 2>/dev/null || true && git push && gh pr create",
-            'git commit -m "$(cat msg.txt)" && git push && gh pr create --fill',
+            "cd /tmp/w && git remote -v && git push && gh pr create --fill",
         ],
     )
     def test_credited(self, cmd):
@@ -517,6 +517,10 @@ class TestHasPrCreateCommandAfterGitSteps:
             "git rebase -x 'gh pr view 5 --json url -q .url' HEAD~1 && gh pr create --web",
             "git fetch --upload-pack=/tmp/print-url /tmp/repo && gh pr create --fill",
             "git branch --format='%(contents)' && gh pr create --fill",
+            "git remote get-url p && gh pr create --fill",
+            'X="$(gh pr view 5 --json url -q .url >&2)"; gh pr create --fill',
+            'git commit -m "$(cat url.txt >&2)" && gh pr create --fill',
+            "cd `cat dir.txt` && gh pr create --fill",
             "git push | tee url.txt && gh pr create --fill",
             "git push & cat url.txt; gh pr create --fill",
             "(git push; cat url.txt) && gh pr create --fill",
