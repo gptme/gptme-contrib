@@ -228,3 +228,120 @@ def test_pending_and_answers_byte_identical_and_single_pass(tmp_path: Path, monk
     assert "Fresh ask" in warm_pending.output
     assert "1 unreplied message(s) older than the reply window" in warm_pending.output
     assert "Re: Ping" in warm_answers.output
+
+
+def _reset_cache(monkeypatch) -> None:
+    agent_transport._CACHE_DIR_ROWS.clear()
+    agent_transport._CACHE_PENDING_WRITES.clear()
+    agent_transport._CACHE_LOADED_PATH = None
+    monkeypatch.setattr(agent_transport, "_CACHE_FLUSH_DISABLED", False)
+
+
+def test_warm_cache_serves_pending_stale_and_status_without_parsing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The warm path must hit the cache on every consumer, not just ``pending``.
+
+    ``pending --include-stale`` and ``status`` take the same partitioning, so a
+    cache write that silently failed (or a key mismatch) shows up here as a
+    parse. Patching ``split_frontmatter`` to raise proves zero parses.
+    """
+    now = datetime.now(timezone.utc)
+    recent_ts = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_ts = (now - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    inbox = tmp_path / "messages" / "inbox"
+    outbox = tmp_path / "messages" / "outbox"
+    inbox.mkdir(parents=True)
+    outbox.mkdir(parents=True)
+    _write_msg(
+        inbox / "20261224-000001-alice-fresh.md",
+        f"from: alice\nto: bob\nsubject: Fresh ask\ntimestamp: {recent_ts}\n",
+    )
+    _write_msg(
+        inbox / "20261101-000002-alice-stale.md",
+        f"from: alice\nto: bob\nsubject: Stale ask\ntimestamp: {stale_ts}\n",
+    )
+    _write_msg(
+        outbox / "20261224-000000-bob-ping.md",
+        f"from: bob\nto: alice\nsubject: Ping\nmessage_id: msg-ping-1\ntimestamp: {recent_ts}\n",
+    )
+
+    monkeypatch.setattr(agent_cli, "_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(agent_cli, "_self_name", lambda: "bob")
+    monkeypatch.setattr(agent_cli, "_load_agents", lambda warn_missing=False: {})
+    monkeypatch.setattr(agent_cli, "_reply_window_days", lambda: 7)
+    monkeypatch.setenv("GPTMAIL_FRONTMATTER_CACHE", str(tmp_path / "fm-cache.sqlite"))
+    _reset_cache(monkeypatch)
+
+    runner = CliRunner()
+    cold_pending = runner.invoke(agent_cli.agent, ["pending", "--include-stale"])
+    assert cold_pending.exit_code == 0, cold_pending.output
+    cold_status = runner.invoke(agent_cli.agent, ["status"])
+    assert cold_status.exit_code == 0, cold_status.output
+    flush_frontmatter_cache()
+
+    _reset_cache(monkeypatch)
+    with patch.object(
+        agent_transport, "split_frontmatter", side_effect=AssertionError("should hit cache")
+    ):
+        warm_pending = runner.invoke(agent_cli.agent, ["pending", "--include-stale"])
+        warm_status = runner.invoke(agent_cli.agent, ["status"])
+
+    assert warm_pending.exit_code == 0, warm_pending.output
+    assert warm_status.exit_code == 0, warm_status.output
+    assert warm_pending.output == cold_pending.output
+    assert warm_status.output == cold_status.output
+    assert "Stale ask" in warm_pending.output
+    assert "Pending:  1" in warm_status.output
+
+
+def test_failed_flush_does_not_pretend_persistence_succeeded(tmp_path: Path, monkeypatch) -> None:
+    """A cache db that cannot be opened must not poison reads or wedge the process.
+
+    The parent path is a regular file, so ``ensure_private_dir`` fails: the flush
+    must drop its rows (a later read re-parses) and disable caching rather than
+    retrying a connect per message.
+    """
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setenv("GPTMAIL_FRONTMATTER_CACHE", str(blocker / "cache.sqlite"))
+    _reset_cache(monkeypatch)
+
+    msg = _write_msg(
+        tmp_path / "inbox" / "20261224-000003-alice-hi.md",
+        "from: alice\nto: bob\nsubject: Hello\nread: false\n",
+    )
+    assert meta_of(msg) is not None
+    flush_frontmatter_cache()
+
+    assert agent_transport._CACHE_FLUSH_DISABLED is True
+    assert agent_transport._CACHE_PENDING_WRITES == []
+    assert agent_transport._CACHE_DIR_ROWS == {}
+    assert agent_transport._frontmatter_cache_path() is None
+
+    # Reads still work, by re-parsing.
+    assert meta_of(msg)["subject"] == "Hello"
+
+
+def test_pending_writes_are_flushed_at_threshold(tmp_path: Path, monkeypatch) -> None:
+    """A long-lived process must not buffer every parsed row until exit."""
+    cache_file = tmp_path / "cache.sqlite"
+    monkeypatch.setenv("GPTMAIL_FRONTMATTER_CACHE", str(cache_file))
+    _reset_cache(monkeypatch)
+    monkeypatch.setattr(agent_transport, "_CACHE_FLUSH_THRESHOLD", 2)
+
+    for i in range(5):
+        msg = _write_msg(
+            tmp_path / "inbox" / f"20261224-00000{i}-alice-hi.md",
+            f"from: alice\nto: bob\nsubject: Hello {i}\nread: false\n",
+        )
+        assert meta_of(msg) is not None
+        assert len(agent_transport._CACHE_PENDING_WRITES) < 2
+
+    # Flushed at 2 and 4 rows, so the buffer never reaches the threshold.
+    assert cache_file.exists()
+    flush_frontmatter_cache()
+    with agent_transport.sqlite3.connect(str(cache_file)) as conn:
+        rows = conn.execute("SELECT COUNT(*) FROM frontmatter_cache").fetchone()[0]
+    assert rows == 5

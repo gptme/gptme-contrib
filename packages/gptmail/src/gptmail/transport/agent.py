@@ -144,9 +144,16 @@ _CACHE_DIR_ROWS: dict[str, dict[str, tuple[int, int, int, int, str | None]]] = {
 _CACHE_PENDING_WRITES: list[tuple[str, str, int, int, int, int, str | None]] = []
 _CACHE_LOADED_PATH: str | None = None
 _CACHE_ATEXIT_REGISTERED = False
+_CACHE_FLUSH_DISABLED = False
+# Flush buffered rows once this many are queued, so a long-lived process (the
+# ``agent watch`` loop) neither grows the buffer without bound nor holds every
+# parsed row in memory until exit.
+_CACHE_FLUSH_THRESHOLD = 512
 
 
 def _frontmatter_cache_path() -> Path | None:
+    if _CACHE_FLUSH_DISABLED:
+        return None
     raw = os.environ.get("GPTMAIL_FRONTMATTER_CACHE")
     if raw is not None:
         val = raw.strip()
@@ -223,9 +230,25 @@ def _tighten_cache_files(cache_path: Path) -> None:
 
 def _open_cache_db(cache_path: Path) -> sqlite3.Connection:
     ensure_private_dir(cache_path.parent)
-    conn = sqlite3.connect(str(cache_path), timeout=2.0)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
+    # Pre-create the db owner-only so it never exists world-readable, and hold a
+    # restrictive umask while SQLite creates its own WAL/SHM siblings — those
+    # are made by the library, so chmod-after-open always leaves a window where
+    # they carry the caller's umask.
+    try:
+        os.close(os.open(str(cache_path), os.O_RDWR | os.O_CREAT, PRIVATE_FILE_MODE))
+    except OSError:
+        pass
+    previous_umask = os.umask(0o077)
+    try:
+        conn = sqlite3.connect(str(cache_path), timeout=2.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error:
+            conn.close()
+            raise
+    finally:
+        os.umask(previous_umask)
     _tighten_cache_files(cache_path)
     conn.execute(
         """
@@ -270,7 +293,14 @@ def flush_frontmatter_cache() -> None:
         finally:
             conn.close()
     except (sqlite3.Error, OSError):
-        pass
+        # A failed write must not leave the process behaving as if persistence
+        # succeeded: drop the buffered and in-memory rows (reads then re-parse
+        # the real files) and stop retrying — a broken or locked cache db should
+        # not cost a connect attempt per message.
+        global _CACHE_FLUSH_DISABLED
+        _CACHE_FLUSH_DISABLED = True
+        _CACHE_PENDING_WRITES.clear()
+        _CACHE_DIR_ROWS.clear()
 
 
 def _load_dir_cache(
@@ -356,6 +386,8 @@ def meta_of(path: Path) -> dict | None:
             if not _CACHE_ATEXIT_REGISTERED:
                 atexit.register(flush_frontmatter_cache)
                 _CACHE_ATEXIT_REGISTERED = True
+            if len(_CACHE_PENDING_WRITES) >= _CACHE_FLUSH_THRESHOLD:
+                flush_frontmatter_cache()
         except (TypeError, ValueError):
             pass
 
