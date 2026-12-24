@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -127,6 +128,39 @@ def test_quoted_source_taints_its_own_call(ws, command):
     assert run(ws, command) is not None
 
 
+# A prefix assignment does not keep the builtin out of the current shell.
+@pytest.mark.parametrize(
+    "first",
+    [
+        "DEBUG=1 source ./deploy.env",
+        "FOO=bar . ./env.sh",
+        "A= B='x y' C=\"p q\" source ./deploy.env",
+        "A=$(date +%s) B=`date -u` C=$HOME source ./deploy.env",
+        "cd /tmp && A=1 builtin source ./deploy.env",
+        'A=1 eval "$SETUP"',
+        "bash -c 'A=1 source ./deploy.env'",
+    ],
+)
+def test_an_unnamed_write_after_a_prefix_assignment_taints(ws, first):
+    run(ws, first)
+    assert run(ws, "gh pr merge 5 --squash") is not None
+
+
+@pytest.mark.parametrize(
+    "first", ["A=1 make source", "A=1 find . -name x", "echo A=1 source x"]
+)
+def test_a_prefix_assignment_before_another_command_does_not_taint(ws, first):
+    run(ws, first)
+    assert run(ws, "gh pr merge 5 --squash") is None
+
+
+@pytest.mark.parametrize("value", ["\\a", "$", "$(x)", "a=", "`x`", "'x'"])
+def test_a_long_prefix_assignment_is_read_in_linear_time(value):
+    start = time.perf_counter()
+    session_taint.call_unnamed_writes("A=" + value * 20_000 + " ls; " * 3)
+    assert time.perf_counter() - start < 2
+
+
 # A quote that nothing runs as shell text is data: jq programs, messages.
 @pytest.mark.parametrize(
     "first",
@@ -215,6 +249,18 @@ def test_an_unnamed_write_does_not_deny_an_unforced_push(ws, setup, push):
     # A call that names GIT_DIR still does, whichever came first.
     run(ws, "export GIT_DIR=/elsewhere/.git")
     assert run(ws, push) is not None
+
+
+def test_a_git_dir_gptme_was_started_with_is_not_a_move(ws, monkeypatch):
+    manifest = Path(os.environ["GPTME_SCOPE_MANIFEST"])
+    cfg = yaml.safe_load(manifest.read_text())
+    cfg["scopes"]["force_push_protected_refs"] = ["main"]
+    manifest.write_text(yaml.dump(cfg))
+    monkeypatch.setenv("GIT_DIR", str(ws / ".git"))
+    assert run(ws, "source .venv/bin/activate; git push") is None
+    assert run(ws, "git push") is None
+    assert run(ws, "git push -f origin feat") is not None
+    assert run(ws, "GIT_DIR=/other/.git git push") is not None
 
 
 @pytest.mark.parametrize(

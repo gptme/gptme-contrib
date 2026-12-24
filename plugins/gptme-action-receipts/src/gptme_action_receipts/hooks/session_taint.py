@@ -15,6 +15,7 @@ make the gate trust a checkout the live shell no longer matches (a fail-open).
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Collection
 
@@ -59,9 +60,16 @@ _RUNS_STRING = (
     r"|(?:bash|sh|zsh|dash|ksh|su|script|SHELL\}?\"?)\b[^;&|\n]{0,200}?"
     r"\s-[A-Za-z]*c(?:\s+--)?\s+\$?[\"'])"
 )
+# ``DEBUG=1 source f``: a prefix assignment does not keep a builtin out of this
+# shell. Each character has one way to match, so a long value cannot backtrack.
+_PREFIX_ASSIGNMENT = (
+    r"[A-Za-z_]\w*(?:\[[^\]\s]*\])?\+?="
+    r"(?:\"[^\"]*\"|'[^']*'|`[^`]*`|\$\([^()]*\)|\$(?!\()|[^\s;&|\"'`$])*"
+)
 _CMD_START = (
     rf"(?:^|[;&|(\n{{]|{_RUNS_STRING})\s*"
-    r"(?:(?:then|do|else|elif|if|while|until|time|builtin|command|!)\s+)*"
+    r"(?:(?:then|do|else|elif|if|while|until|time|builtin|command|!"
+    rf"|{_PREFIX_ASSIGNMENT})\s+)*"
 )
 # What follows ``.`` in a jq program (``| . + {a: 1}``, ``select(. > 1)``,
 # ``. as $x``) and cannot start the file name the ``.`` builtin takes.
@@ -123,9 +131,11 @@ def taint_pins(tainted: Collection[str]) -> dict[str, str]:
 
 def apply_pins(env: dict[str, str], pins: dict[str, str]) -> None:
     """Put the pins over ``env``. A ``GIT_DIR`` this call sets itself did move the
-    checkout, so an unseen one counts as named: the push fails closed."""
+    checkout, so an unseen one counts as named: the push fails closed. The one
+    gptme was started with did not."""
     unseen = pins.get("GIT_DIR", "")
-    moved = UNSEEN_GIT_DIR in unseen and env.get("GIT_DIR", unseen) != unseen
+    not_moved = (unseen, os.environ.get("GIT_DIR", unseen))
+    moved = UNSEEN_GIT_DIR in unseen and env.get("GIT_DIR", unseen) not in not_moved
     env.update(pins)
     if moved:
         env["GIT_DIR"] = _UNRESOLVED.format(TAINT_MARKER.format("GIT_DIR"))
