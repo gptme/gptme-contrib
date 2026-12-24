@@ -253,10 +253,18 @@ def _stamp_lock_file(inbox: Path) -> Path:
             os.link(tmp_name, lock)
         except FileExistsError:
             # A lock made while the inbox was still private stays 0600 after the
-            # inbox is shared. Only its owner can widen it.
-            st = lock.stat()
-            if st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) != mode:
-                os.chmod(lock, mode)
+            # inbox is shared. Only its owner can widen it. Open without following
+            # links, so a symlink planted by another inbox user is refused instead
+            # of having its target's mode changed.
+            lock_fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                st = os.fstat(lock_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f"{lock} is not a regular file")
+                if st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) != mode:
+                    os.fchmod(lock_fd, mode)
+            finally:
+                os.close(lock_fd)
     finally:
         os.unlink(tmp_name)
     return lock
@@ -264,6 +272,11 @@ def _stamp_lock_file(inbox: Path) -> Path:
 
 def stamp_inbox_flags(path: Path, flags: dict[str, bool]) -> str:
     """Set frontmatter ``flags`` on an inbox message and return its content.
+
+    The returned text is what the message holds once the flags are set: the
+    locked re-read when a write was needed, or the text already carrying them
+    when nothing was. Flags only move to ``True``, so nothing a concurrent
+    stamper adds is lost to the early return.
 
     Every stamper must go through here. The read and the replace happen under
     one lock, so a ``read`` stamp computed from older text cannot overwrite a

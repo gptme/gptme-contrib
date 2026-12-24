@@ -124,3 +124,54 @@ def test_stamp_lock_made_while_private_is_widened_when_the_inbox_is_shared(
 
     assert stat.S_IMODE((inbox / ".stamp.lock").stat().st_mode) == 0o664
     assert sorted(p.name for p in inbox.iterdir()) == [".stamp.lock", "m.md"]
+
+
+def test_stamp_lock_that_is_a_symlink_is_refused_and_its_target_untouched(
+    tmp_path: Path,
+) -> None:
+    """Another inbox user must not turn the lock into a chmod of our own file."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    inbox.chmod(0o2775)
+    path = inbox / "m.md"
+    path.write_text(MESSAGE)
+    victim = tmp_path / "private.txt"
+    victim.write_text("secret")
+    victim.chmod(0o600)
+    (inbox / ".stamp.lock").symlink_to(victim)
+
+    with pytest.raises(OSError):
+        transport_agent.stamp_inbox_flags(path, {"read": True})
+
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o600
+    assert victim.read_text() == "secret"
+    assert "read: false" in path.read_text()
+
+
+def test_stamp_returns_the_text_under_the_lock_not_the_one_read_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A concurrent ``replied`` stamp is in the text the reader gets back."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    path = inbox / "m.md"
+    path.write_text(MESSAGE)
+
+    looks = 0
+    original = transport_agent.stamp_frontmatter_flags
+
+    def paused(content: str, flags: dict[str, bool]) -> str | None:
+        nonlocal looks
+        looks += 1
+        if looks == 1:
+            # The reader holds the old text; a reply lands before it takes the lock.
+            agent_cli._mark_replied(path)
+        return original(content, flags)
+
+    monkeypatch.setattr(transport_agent, "stamp_frontmatter_flags", paused)
+
+    returned = transport_agent.stamp_inbox_flags(path, {"read": True})
+
+    assert "replied: true" in returned
+    assert "read: true" in returned
+    assert returned == path.read_text()
