@@ -920,7 +920,10 @@ def has_pr_create_command(command: str) -> bool:
     if (
         _PR_CREATE_WRAPPER not in command
         and not ("gh" in command and "pr" in command and "create" in command)
+        # Quotes and backslashes are removed by the lexer: ``g'h' pr create`` is ``gh pr create``.
         and "\\" not in command
+        and "'" not in command
+        and '"' not in command
     ):
         return False
     try:

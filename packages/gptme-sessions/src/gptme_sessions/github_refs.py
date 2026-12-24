@@ -293,7 +293,10 @@ def resolve_repo_from_dir(
                         if len(unique_slugs) == 1:
                             result = next(iter(unique_slugs))
     except Exception:
-        result = None
+        # A transient failure (e.g. a ``git config`` timeout) must not poison the
+        # shared index-time cache: every later file in this directory would
+        # resolve to ``None`` and never be re-read.
+        return None
 
     if cache is not None:
         cache[cache_key] = result

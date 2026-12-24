@@ -92,6 +92,9 @@ def test_shell_prefilters_do_not_skip_edge_cases() -> None:
     assert has_pr_create_command("safe-pr-create.sh --repo o/r --title x") is True
     assert has_pr_create_command("gh pr create --title x --body y") is True
     assert has_pr_create_command("g\\h pr create --title x --body y") is True
+    # Quotes are stripped by the lexer, so they defeat a raw-substring prefilter too
+    assert has_pr_create_command("g'h' pr create --title x --body y") is True
+    assert has_pr_create_command('safe-pr-"create".sh --title x') is True
 
 
 def test_extract_refs_prefilter_preserves_all_ref_shapes_and_branch_reset() -> None:
@@ -205,3 +208,32 @@ def test_build_index_shares_repo_cache_across_files(tmp_path: Path) -> None:
     assert git_config_calls == 1
     res = session_index.refs_for("gptme/gptme-contrib#102", path=idx)
     assert len(res.sessions) == 1
+
+
+def test_resolve_repo_from_dir_does_not_cache_a_transient_failure(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/gptme/gptme-contrib.git"],
+        cwd=repo,
+        check=True,
+    )
+    orig_run = github_refs.subprocess.run
+    calls = 0
+
+    def flaky_run(*args, **kwargs):
+        nonlocal calls
+        if args and args[0][:2] == ["git", "config"]:
+            calls += 1
+            if calls == 1:
+                raise subprocess.TimeoutExpired(args[0], 5)
+        return orig_run(*args, **kwargs)
+
+    cache: dict[str, str | None] = {}
+    with patch.object(github_refs.subprocess, "run", side_effect=flaky_run):
+        assert github_refs.resolve_repo_from_dir(str(repo), cache) is None
+        assert cache == {}
+        assert github_refs.resolve_repo_from_dir(str(repo), cache) == "gptme/gptme-contrib"
+        assert github_refs.resolve_repo_from_dir(str(repo), cache) == "gptme/gptme-contrib"
+    assert calls == 2
