@@ -1666,6 +1666,22 @@ def test_reply_rechecks_replied_under_lock(
     assert _peer_inbox_count(workspace) == 0
 
 
+def test_reply_that_cannot_be_stamped_says_it_was_sent(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reply is out by then, so a crash would invite a duplicate."""
+    name = _seed_inbox(workspace)
+
+    def locked(path: Path) -> None:
+        raise TimeoutError("lock taken")
+
+    monkeypatch.setattr(agent_cli, "_mark_replied", locked)
+    result = CliRunner().invoke(agent, ["reply", name, "answer"])
+    assert result.exit_code == 0, result.output
+    assert "Do not send it again" in result.output
+    assert _peer_inbox_count(workspace) == 1
+
+
 @pytest.mark.parametrize("command", ["send", "reply", "broadcast"])
 def test_forbidden_cli_output_never_delivered_or_marked_replied(
     workspace: Path, monkeypatch: pytest.MonkeyPatch, command: str

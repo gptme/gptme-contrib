@@ -235,7 +235,7 @@ def write_inbox_metadata(path: Path, content: str) -> None:
 
 
 # Held only for one small read and write; this bounds the wait on a stopped holder.
-STAMP_LOCK_TIMEOUT = 30.0
+STAMP_LOCK_TIMEOUT = 5.0
 
 
 def _stamp_lock_file(inbox: Path) -> Path:
@@ -287,17 +287,24 @@ def stamp_inbox_flags(path: Path, flags: dict[str, bool]) -> str:
     concurrent ``replied`` stamp. The lock is a separate file because each
     stamp replaces the message file, and with it the inode a lock on the
     message would hold.
+
+    Raises ``OSError`` when the flags cannot be written, ``TimeoutError`` if the
+    lock stays taken.
     """
     content = path.read_text()
     if stamp_frontmatter_flags(content, flags) in (None, content):
         return content  # nothing to write, so a read-only inbox stays readable
-    with FileLock(_stamp_lock_file(path.parent), timeout=STAMP_LOCK_TIMEOUT):
-        content = path.read_text()
-        stamped = stamp_frontmatter_flags(content, flags)
-        if stamped is None or stamped == content:
-            return content
-        write_inbox_metadata(path, stamped)
-        return stamped
+    try:
+        with FileLock(_stamp_lock_file(path.parent), timeout=STAMP_LOCK_TIMEOUT):
+            content = path.read_text()
+            stamped = stamp_frontmatter_flags(content, flags)
+            if stamped is None or stamped == content:
+                return content
+            write_inbox_metadata(path, stamped)
+            return stamped
+    except LockError as exc:
+        # Callers retry or report an OSError; the inbox watcher must not die on this.
+        raise TimeoutError(str(exc)) from exc
 
 
 class AgentTransport:
@@ -576,7 +583,7 @@ class AgentTransport:
             raise FileNotFoundError(f"Message not found: {message_id}")
         try:
             content = stamp_inbox_flags(path, {"read": True})
-        except (OSError, LockError) as exc:
+        except OSError as exc:
             # The flag is bookkeeping: a lock another user owns must not hide the mail.
             content = path.read_text()
             logger.warning("%s not marked read: %s", path.name, exc)

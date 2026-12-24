@@ -212,3 +212,18 @@ def test_a_message_is_still_read_when_it_cannot_be_stamped(tmp_path: Path) -> No
 
     assert "body" in AgentTransport(tmp_path, "bob").read("m.md")
     assert "read: false" in path.read_text()
+
+
+def test_a_held_stamp_lock_is_an_oserror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The inbox watcher retries on OSError; any other exception would end it."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    path = inbox / "m.md"
+    path.write_text(MESSAGE)
+    monkeypatch.setattr(transport_agent, "STAMP_LOCK_TIMEOUT", 0.1)
+
+    with transport_agent.FileLock(inbox / ".stamp.lock"):
+        with pytest.raises(TimeoutError):
+            transport_agent.stamp_inbox_flags(path, {"read": True})
+        assert "body" in AgentTransport(tmp_path, "bob").read("m.md")
+    assert "read: false" in path.read_text()

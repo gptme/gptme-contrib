@@ -1674,7 +1674,14 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
             )
             sys.exit(1)
         _track_sent(outbound, reply_id, reply_to=parent_id, local_reply_to=local_id)
-        _mark_replied(msg_path)
+        try:
+            _mark_replied(msg_path)
+        except OSError as exc:
+            click.echo(
+                f"Warning: the reply was sent, but {message_id} could not be marked replied "
+                f"({exc}). Do not send it again.",
+                err=True,
+            )
     click.echo(f"Replied to {recipient}: {subject}")
 
 
