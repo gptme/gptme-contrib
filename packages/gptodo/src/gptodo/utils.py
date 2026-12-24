@@ -1303,7 +1303,9 @@ def skipped_subtask_items(content: str) -> list[tuple[str, bool]]:
             current = None
 
     fence = ""
-    for raw in content.splitlines():
+    # split("\n") like count_subtasks: splitlines() would find a skipped item after a
+    # \u2028 that --set-subtask cannot select.
+    for raw in content.split("\n"):
         unquoted = re.sub(r"^\s*>", "", raw, count=1)
         indent = len(unquoted) - len(unquoted.lstrip())
         line = unquoted.strip()
