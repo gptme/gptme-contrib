@@ -13,7 +13,7 @@ Originally extracted from Bob-local ``scripts/analysis/llm_smell_detector.py``
 (idea backlog #382, Phase 1). This copy is the canonical pattern table and
 scorer: overlap-aware hit counting, staccato cadence, opener/rhetorical/jargon
 tells, and the tapestry-of lookahead so "tapestry" and "tapestry of" do not
-double-count. Bob's local script should import this module rather than keep a
+double-count. Agent-local scripts should import this module rather than keep a
 fork.
 
 Scoring: each pattern carries a weight reflecting how strongly it signals
@@ -401,7 +401,7 @@ def detect_smells(text: str, *, em_dash_tolerance: float = 1.0) -> dict:
         em_dash_tolerance: Tolerated em-dashes per 1000 words before excess
             contributes to the score. Default 1.0 (original calibration);
             raise to 5.0 for balanced mode or 8.0 for relaxed mode on
-            heavy-em-dash writers like Bob.
+            heavy-em-dash writers.
 
     Returns a dict with:
       word_count, total_hits, weighted_score (weighted hits / 1000 words),
