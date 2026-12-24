@@ -80,6 +80,39 @@ def test_a_removed_twin_does_not_clear_a_registration_or_unnamed_read(
     assert not new_modules_are_internal("refactor: x", [_shape(line), old], {NEW})
 
 
+def _edit(path: str, line: str, sign: str) -> dict:
+    added = int(sign == "+")
+    patch = f"@@ @@\n{sign}{line}"
+    return {"path": path, "status": "modified", "additions": added, "patch": patch}
+
+
+@pytest.mark.parametrize(
+    ("path", "line", "internal"),
+    [
+        ("gptme/hooks/__init__.py", 'register_hook("x", HookType.STEP, x)', False),
+        ("gptme/commands/__init__.py", 'register_command("x", cmd_x)', False),
+        ("gptme/chat.py", 'os.environ["GPTME_NEW"]', False),
+        ("gptme/hooks/__init__.py", "from ._new import check", True),
+        ("tests/test_new.py", 'monkeypatch.setenv("X", os.environ["Y"])', True),
+    ],
+)
+def test_a_registration_beside_the_new_module_counts(
+    path: str, line: str, internal: bool
+) -> None:
+    shapes = [_shape("def check(): ..."), _edit(path, line, "+")]
+    assert new_modules_are_internal("fix(hooks): y", shapes, {NEW}) is internal
+
+
+@pytest.mark.parametrize(
+    ("path", "internal"),
+    [("gptme/old.py", True), ("docs/env.md", False), ("tests/test_x.py", False)],
+)
+def test_only_product_code_can_move_a_read(path: str, internal: bool) -> None:
+    line = 'os.environ.get("GPTME_X")'
+    shapes = [_shape(line), _edit(path, line, "-")]
+    assert new_modules_are_internal("refactor: move", shapes, {NEW}) is internal
+
+
 def test_size_bound_and_unreadable_patch_fail_closed() -> None:
     ok, big = MAX_ADDED_LINES, MAX_ADDED_LINES + 1
     assert new_modules_are_internal("fix: x", [_shape("y", ok)], {NEW})

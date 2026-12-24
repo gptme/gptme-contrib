@@ -36,12 +36,23 @@ def _lines(patch: str | None, sign: str) -> list[str]:
     ]
 
 
+def _path(entry: Mapping[str, Any]) -> str:
+    return str(entry.get("path", "")).replace("\\", "/").removeprefix("./")
+
+
+def _is_product(path: str) -> bool:
+    return path.startswith("gptme/") and path.endswith(".py")
+
+
 def new_modules_are_internal(
     title: str, file_shapes: Sequence[Mapping[str, Any]], new_modules: Collection[str]
 ) -> bool:
-    """True when no added module gives users anything new to meet.
+    """True when a PR that adds modules gives users nothing new to meet.
 
-    An environment read that the same PR removes elsewhere is moved, not new, if
+    Every file of the package counts, not only the new ones: hooks and commands
+    are registered in the ``__init__.py`` beside the module.
+
+    An environment read that the same PR removes from the package is moved, not new, if
     the line names the variable. A registration never is: `tool = ToolSpec(` looks
     the same in every tool. Fails closed: a file with added lines (or an unknown
     number) and no patch counts as visible.
@@ -51,6 +62,7 @@ def new_modules_are_internal(
     removed = Counter(
         line.strip()
         for entry in file_shapes
+        if _is_product(_path(entry))
         for line in _lines(entry.get("patch"), "-")
     )
     added_total = 0
@@ -61,11 +73,11 @@ def new_modules_are_internal(
             return False
         added = _lines(patch, "+")
         added_total += additions
-        path = str(entry.get("path", "")).replace("\\", "/").removeprefix("./")
-        if path not in new_modules:
-            continue
-        if not added:
+        path = _path(entry)
+        if path in new_modules and not added:
             return False
+        if path not in new_modules and not _is_product(path):
+            continue
         for line in added:
             if not _SURFACE_RE.search(line):
                 continue
