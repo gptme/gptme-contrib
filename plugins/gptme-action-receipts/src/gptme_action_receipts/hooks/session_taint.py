@@ -49,8 +49,8 @@ _READ_RE = re.compile(rf"\$(?:(?:{_READ_NAMES})(?!\w)|\{{(?:{_READ_NAMES})\}})")
 # (``export $(cat env)``, ``export -- $names``, ``export A=1 $(cmd)``) export
 # whatever it yields; ``source``/``.`` run a file whose lines the call does not
 # show, and ``eval`` with an expansion runs text it does not show. These taint
-# ``UNNAMED_WRITE_ENV``. The last three only count at the
-# start of a command, so prose such as ``find . -name x`` does not taint.
+# ``UNNAMED_WRITE_ENV``, and only at the start of a command, so prose such as
+# ``find . -name x`` does not.
 _WORD = r"(?:\"[^\"]*\"|'[^']*'|[^\s;&|\"'])+"
 # What runs a string as shell text: ``eval`` and ``trap`` (in this shell) and a
 # shell's ``-c``. Any other quote is data (``jq '. | x'``, ``-m 'source x'``).
@@ -67,9 +67,9 @@ _CMD_START = (
 # ``. as $x``) and cannot start the file name the ``.`` builtin takes.
 _JQ_AFTER_DOT = r"(?:[|,;&)\]}]|(?:[-+*/%<>]|//|[<>=!]=|and|or)(?:\s|$)|as\s+[$\[{])"
 _UNKNOWN_EXPORT_RE = re.compile(
-    rf"(?:^|[\s;&|(]|{_RUNS_STRING})(?:set\s+(?:-[a-zA-Z]*a[a-zA-Z]*|-o\s+allexport)"
-    rf"|(?:export|declare|typeset)\s+(?:{_WORD}\s+)*?[\"']?(?:\$|`))"
-    rf"|{_CMD_START}(?:(?:source\s+|\.\s+(?!\s|{_JQ_AFTER_DOT}))\S|eval\s+[^;&|\n]*[$`])"
+    rf"{_CMD_START}(?:set\s+(?:-[a-zA-Z]*a[a-zA-Z]*|-o\s+allexport)"
+    rf"|(?:export|declare|typeset)\s+(?:{_WORD}\s+)*?[\"']?(?:\$|`)"
+    rf"|(?:source\s+|\.\s+(?!\s|{_JQ_AFTER_DOT}))\S|eval\s+[^;&|\n]*[$`])"
 )
 
 

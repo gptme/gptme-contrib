@@ -723,7 +723,7 @@ def _push_ref_actions(
                 (
                     _REFS_KEY,
                     _UNRESOLVED.format(
-                        "GIT_DIR unknown, so git config may force this push; "
+                        "GIT_DIR or GIT_CONFIG unknown, so git config may force this push; "
                         "use an explicit refspec: git push <remote> HEAD:<branch>"
                     ),
                 )

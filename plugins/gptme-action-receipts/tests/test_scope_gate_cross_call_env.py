@@ -664,6 +664,8 @@ def test_exports_with_unnamed_targets_taint_bare_commands(ws, first):
         "eval echo hi",  # no expansion: nothing the call does not show
         "echo the time . is now",  # a keyword in prose, not at command start
         "git commit -m 'if source x'",
+        "git commit -m 'remember to set -a first'",
+        "git commit -m 'why export $VARS is unsafe'",
     ],
 )
 def test_ordinary_set_and_export_do_not_taint(ws, first):
