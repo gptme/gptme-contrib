@@ -22,6 +22,7 @@ between the two.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -549,6 +550,95 @@ def restore_truncated_fields(msgs: list[dict], path: Path) -> list[dict]:
         else:
             merged.pop("truncated_fields", None)
         restored.append(merged)
+    return restored
+
+
+# The runner stream cuts long tool parameters and appends this mark.
+_AGY_CUT_MARK = "\u2026"
+
+
+def _brain_shell_commands(conversation_id: str) -> dict[int, list[str]]:
+    """Return the shell commands of each planner step in a conversation's full log.
+
+    Every planner step is a key, also one without shell calls, so a caller can
+    tell which planner step directly precedes a tool step.
+    """
+    commands: dict[int, list[str]] = {}
+    # Same override as discovery.
+    override = os.environ.get("AGY_BRAIN_DIR")
+    try:
+        brain_dir = (
+            Path(override).expanduser()
+            if override
+            else Path.home() / ".gemini" / "antigravity-cli" / "brain"
+        )
+    except RuntimeError:  # no HOME and no passwd entry
+        return commands
+    log = brain_dir / conversation_id / ".system_generated" / "logs" / AGY_FULL_COMPANION
+    for record in _read_jsonl_tolerant(log):
+        if not is_agy_native_record(record) or record["type"] != "PLANNER_RESPONSE":
+            continue
+        step = commands.setdefault(record["step_index"], [])
+        calls = record.get("tool_calls")
+        for call in calls if isinstance(calls, list) else []:
+            if not isinstance(call, dict) or call.get("name") != "run_command":
+                continue
+            args = call.get("args")
+            command = _unquote_agy_arg(args.get("CommandLine")) if isinstance(args, dict) else None
+            if command:
+                step.append(command)
+    return commands
+
+
+def restore_cut_commands(msgs: list[dict]) -> list[dict]:
+    """Restore shell commands the runner stream cut, from agy's own full log.
+
+    The stream keeps the first 512 characters of ``CommandLine``, often ending
+    inside a quoted commit message or PR body, so the command no longer parses.
+    agy's log for the same conversation has the whole command on the planner
+    step that directly precedes the tool step. A command stays cut when that log
+    is missing or that planner step holds no single command it is the start of.
+    """
+    logs: dict[str, dict[int, list[str]]] = {}
+    restored: list[dict] = []
+    for record in msgs:
+        restored.append(record)
+        event = record.get("event") if record.get("type") == "stream_event" else None
+        if not isinstance(event, dict):
+            continue
+        update = event.get("step_update")
+        if not isinstance(update, dict):
+            continue
+        info = update.get("tool_info")
+        if not isinstance(info, dict) or info.get("name") != "run_command":
+            continue
+        params = info.get("parameters")
+        if not isinstance(params, dict):
+            continue
+        cut = params.get("CommandLine")
+        conversation_id = update.get("conversation_id")
+        step_index = update.get("step_index")
+        if (
+            not isinstance(cut, str)
+            or not cut.endswith(_AGY_CUT_MARK)
+            or not isinstance(conversation_id, str)
+            or not _is_safe_conversation_id(conversation_id)
+            or not isinstance(step_index, int)
+        ):
+            continue
+        if conversation_id not in logs:
+            logs[conversation_id] = _brain_shell_commands(conversation_id)
+        by_step = logs[conversation_id]
+        planner_step = max((i for i in by_step if i < step_index), default=None)
+        if planner_step is None:
+            continue
+        start = cut[: -len(_AGY_CUT_MARK)]
+        full = {c for c in by_step[planner_step] if len(c) > len(start) and c.startswith(start)}
+        if len(full) != 1:
+            continue
+        params = {**params, "CommandLine": full.pop()}
+        update = {**update, "tool_info": {**info, "parameters": params}}
+        restored[-1] = {**record, "event": {**event, "step_update": update}}
     return restored
 
 

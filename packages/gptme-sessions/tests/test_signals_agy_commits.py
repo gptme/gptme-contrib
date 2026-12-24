@@ -577,3 +577,103 @@ def test_quoted_assignments_without_git_fail_fast() -> None:
     start = time.monotonic()
     assert _QUIET_STEP_RE.match(options) is None
     assert time.monotonic() - start < 1.0
+
+
+def _planner(step_index: int, *commands: str) -> dict:
+    return {
+        "step_index": step_index,
+        "type": "PLANNER_RESPONSE",
+        "source": "MODEL",
+        "created_at": "2026-12-24T10:00:00Z",
+        "tool_calls": [{"name": "run_command", "args": {"CommandLine": c}} for c in commands],
+    }
+
+
+def _write_brain(home: Path, *records: dict) -> None:
+    logs = home / ".gemini/antigravity-cli/brain/c1/.system_generated/logs"
+    logs.mkdir(parents=True)
+    (logs / "transcript_full.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+
+
+LONG_BODY = "## Summary\n" + "Reads the usage cache once per run. " * 20
+PR_COMMAND = f"cd /tmp/w && gh pr create --title 'perf: cache' --body '{LONG_BODY}'"
+# The cut falls inside the file list, so the commit itself is lost.
+COMMIT_COMMAND = (
+    "git add "
+    + " ".join(f"src/usage/cache_{i:02}.py" for i in range(30))
+    + " && git commit -m 'perf(usage): cache config'"
+)
+
+
+def _cut(command: str) -> str:
+    # What the runner stream keeps: 512 characters and an ellipsis.
+    assert len(command) > 512
+    return command[:512] + "\u2026"
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.delenv("AGY_BRAIN_DIR", raising=False)
+    return home
+
+
+def test_cut_pr_create_is_credited_from_the_brain_log(tmp_path: Path, home: Path) -> None:
+    _write_brain(home, _planner(0, PR_COMMAND))
+    assert _extract(tmp_path, _cut(PR_COMMAND), PR_URL)["deliverables"] == [PR_URL]
+
+
+def test_cut_commit_is_credited_from_the_brain_log(tmp_path: Path, home: Path) -> None:
+    _write_brain(home, _planner(0, COMMIT_COMMAND))
+    result = _extract(tmp_path, _cut(COMMIT_COMMAND), COMMIT_LINE)
+    assert result["git_commits"] == ["perf(usage): cache config (e19eae77a)"]
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        pytest.param([], id="no planner step"),
+        pytest.param([_planner(0, "gh pr list")], id="another command"),
+        # Only the planner step right before the tool step issued it.
+        pytest.param([_planner(-1, PR_COMMAND), _planner(0, "gh pr list")], id="older step"),
+        pytest.param([_planner(1, PR_COMMAND)], id="not an earlier step"),
+        # Parallel calls that differ after the cut: which one ran is unknown.
+        pytest.param([_planner(0, PR_COMMAND, PR_COMMAND + " --draft")], id="ambiguous"),
+    ],
+)
+def test_cut_command_stays_cut_without_one_exact_source(
+    tmp_path: Path, home: Path, records: list[dict]
+) -> None:
+    _write_brain(home, *records)
+    assert _extract(tmp_path, _cut(PR_COMMAND), PR_URL)["deliverables"] == []
+
+
+def test_cut_command_without_a_brain_log_is_left_alone(tmp_path: Path, home: Path) -> None:
+    assert _extract(tmp_path, _cut(PR_COMMAND), PR_URL)["deliverables"] == []
+
+
+def test_command_one_character_over_the_limit_is_restored(tmp_path: Path, home: Path) -> None:
+    command = PR_COMMAND[:512] + "'"
+    _write_brain(home, _planner(0, command))
+    assert _extract(tmp_path, _cut(command), PR_URL)["deliverables"] == [PR_URL]
+
+
+def test_cut_command_without_a_home_directory_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_home() -> Path:
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", no_home)
+    monkeypatch.delenv("AGY_BRAIN_DIR", raising=False)
+    assert _extract(tmp_path, _cut(PR_COMMAND), PR_URL)["deliverables"] == []
+
+
+def test_brain_dir_override_is_used(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = tmp_path / "other"
+    _write_brain(other, _planner(0, PR_COMMAND))
+    monkeypatch.setenv("AGY_BRAIN_DIR", str(other / ".gemini/antigravity-cli/brain"))
+    assert _extract(tmp_path, _cut(PR_COMMAND), PR_URL)["deliverables"] == [PR_URL]
