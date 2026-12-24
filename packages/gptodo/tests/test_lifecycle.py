@@ -392,6 +392,10 @@ def test_mutation_lock_survives_a_task_dir_without_owner_read_bit(tmp_path):
             assert mutate_task(path, patch={"priority": priority}).written
     finally:
         path.parent.chmod(0o755)
+    # Root bypasses permission checks, so pin the modes as well.
+    lock_dir = path.parent / ".gptodo-locks"
+    assert lock_dir.stat().st_mode & 0o700 == 0o700
+    assert all(f.stat().st_mode & 0o600 == 0o600 for f in lock_dir.iterdir())
 
 
 def test_mutation_lock_never_follows_or_blocks_on_a_planted_lock_file(tmp_path):
