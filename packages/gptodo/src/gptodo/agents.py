@@ -107,7 +107,8 @@ def _read_status(status_file: Path) -> AgentInfo:
     if not isinstance(data, dict) or not isinstance(data.get("agent_id"), str):
         raise ValueError("not an agent status object")
     for key in ("started", "last_heartbeat"):
-        if not isinstance(data.get(key, ""), str):
+        # AgentInfo backfills a missing or null timestamp.
+        if not isinstance(data.get(key) or "", str):
             raise ValueError(f"{key} is not a string")
     return AgentInfo.from_dict(data)
 

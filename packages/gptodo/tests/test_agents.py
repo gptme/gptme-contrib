@@ -93,3 +93,12 @@ def test_stale_agent_is_still_cleaned_up(tmp_path: Path) -> None:
     path.write_text(json.dumps(data))
     assert agents.cleanup_stale_agents(workspace=tmp_path) == ["a1"]
     assert not path.exists()
+
+
+def test_null_timestamps_are_backfilled(tmp_path: Path) -> None:
+    path = _status_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text('{"agent_id": "a1", "started": null, "last_heartbeat": null}')
+    assert agents.cleanup_stale_agents(workspace=tmp_path) == []
+    info = agents.update_agent_status("a1", "working", workspace=tmp_path)
+    assert info is not None and info.started and info.last_heartbeat
