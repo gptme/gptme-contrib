@@ -222,6 +222,10 @@ LISTING = json.dumps([{"html_url": COMMENT_URL}, {"html_url": REVIEW_URL}])
             json.dumps({"html_url": REVIEW_URL}),
         ),
         ("gh pr comment 7 -b x; cat notes.md > /dev/fd/1", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; cat notes.md >/tmp/f >&2", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; cat notes.md > /tmp/f 1>&2", REVIEW_URL + "\n"),
+        ('gh pr comment 7 -b x; cat notes.md > "$OUT"', REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; bash -c 'cat notes.md >&2' >/dev/null", REVIEW_URL + "\n"),
         ("gh pr comment 7 -b x; cat notes.md > '/proc/self/fd/1'", REVIEW_URL + "\n"),
         (
             "gh pr comment 7 -b x; gh api repos/o/r/issues/7/comments "
