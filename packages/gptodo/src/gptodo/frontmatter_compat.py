@@ -176,16 +176,19 @@ def _splice_body(raw_body: str, old: str, new: str, *, in_place: bool) -> str:
     edit, and in a replaced body next to a first or last line that is unchanged.
     """
     lead, trail = ("\n" if new.startswith("\n") else "\n\n"), ("" if new.endswith("\n") else "\n")
-    if old != old.strip():
-        # The fallback loader keeps the first-line indent and trailing whitespace.
-        old, new = old.strip(), new.strip()
-    if old and raw_body.strip() == old:
-        start = raw_body.index(old)
+    core = old.strip()
+    if core and raw_body.strip() == core:
+        start = raw_body.index(core)
         old_lines, new_lines = old.split("\n"), new.split("\n")
+        if old != core:
+            # The fallback loader keeps the edges: compare the first and last text lines.
+            old_lines = [*old.lstrip("\n").split("\n")[:1], *old.rstrip().split("\n")[-1:]]
+            new_lines = [*new.lstrip("\n").split("\n")[:1], *new.rstrip().split("\n")[-1:]]
+        # An edge taken from raw_body replaces the one new came with.
         if in_place or old_lines[0] == new_lines[0]:
-            lead = raw_body[:start]
+            lead, new = raw_body[:start], new.lstrip()
         if in_place or old_lines[-1] == new_lines[-1]:
-            trail = raw_body[start + len(old) :]
+            trail, new = raw_body[start + len(core) :], new.rstrip()
     return lead + new + trail
 
 

@@ -148,3 +148,22 @@ def test_fallback_loader_keeps_body_edges(body: str) -> None:
     new = compat_loads(raw)
     new.content = old.content.replace("[ ]", "[x]")
     assert render_update(raw, old, new, in_place=True) == HEAD + body.replace("[ ]", "[x]")
+
+
+@pytest.mark.parametrize(
+    ("new", "expected"),
+    [
+        ("# New\n", "\n\n# New\n"),
+        ("# New", "\n\n# New\n"),
+        ("    code\n", "\n\n    code\n"),
+        ("\n# New\n", "\n\n# New\n"),
+        ("    indented code\n\nnew last\n", "\n    indented code\n\nnew last\n"),
+        ("# New\n\nlast line\n", "\n\n# New\n\nlast line   \n\n"),
+    ],
+    ids=["newline", "no-newline", "indent", "leading-newline", "same-first", "same-last"],
+)
+def test_fallback_loader_replaced_body_keeps_its_own_edges(new: str, expected: str) -> None:
+    raw = HEAD + "\n    indented code\n\nlast line   \n\n"
+    post = compat_loads(raw)
+    post.content = new
+    assert render_update(raw, compat_loads(raw), post) == HEAD + expected
