@@ -401,11 +401,11 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
         else str(task.path)
     )
     table.add_row("File", file_display)
-    table.add_row("State", task.state or "unknown")
+    table.add_row("State", markup_escape(task.state or "unknown"))
     table.add_row("Created", task.created_ago)
     table.add_row("Modified", task.modified_ago)
     if task.priority:
-        table.add_row("Priority", STATE_EMOJIS.get(task.priority) or task.priority)
+        table.add_row("Priority", STATE_EMOJIS.get(task.priority) or markup_escape(task.priority))
     if task.tags:
         table.add_row("Tags", markup_escape(", ".join(task.tags)))
     if task.requires:
@@ -499,13 +499,13 @@ def effective(task_id: str):
     eff_style = eff_style_tuple[0] if eff_style_tuple else "white"
     actual_state = task.state or "unknown"
 
-    console.print(f"\n[bold]Actual State:[/]  [{actual_style}]{actual_state}[/]")
-    console.print(f"[bold]Effective State:[/] [{eff_style}]{eff_state}[/]")
+    console.print(f"\n[bold]Actual State:[/]  [{actual_style}]{markup_escape(actual_state)}[/]")
+    console.print(f"[bold]Effective State:[/] [{eff_style}]{markup_escape(eff_state)}[/]")
 
     if blocking_reasons:
         console.print("\n[bold yellow]Blocking Reasons:[/]")
         for reason in blocking_reasons:
-            console.print(f"  • {reason}")
+            console.print(f"  • {markup_escape(reason)}")
     else:
         if task.requires:
             console.print(f"\n[green]✓ All {len(task.requires)} dependencies resolved[/]")
@@ -522,9 +522,9 @@ def effective(task_id: str):
                 if cached:
                     state = cached.get("state", "unknown")
                     style = "green" if state in ("CLOSED", "MERGED") else "yellow"
-                    console.print(f"  • [{style}]{req}[/] ({state})")
+                    console.print(f"  • [{style}]{markup_escape(req)}[/] ({state})")
                 else:
-                    console.print(f"  • [dim]{req}[/] (not cached)")
+                    console.print(f"  • [dim]{markup_escape(req)}[/] (not cached)")
             else:
                 # Task requirement
                 dep_task = all_tasks.get(req)
@@ -532,9 +532,11 @@ def effective(task_id: str):
                     dep_state = dep_task.state or "unknown"
                     dep_style_tuple = STATE_STYLES.get(dep_state)
                     dep_style = dep_style_tuple[0] if dep_style_tuple else "white"
-                    console.print(f"  • [{dep_style}]{req}[/] ({dep_state})")
+                    console.print(
+                        f"  • [{dep_style}]{markup_escape(req)}[/] ({markup_escape(dep_state)})"
+                    )
                 else:
-                    console.print(f"  • [red]{req}[/] (missing)")
+                    console.print(f"  • [red]{markup_escape(req)}[/] (missing)")
 
 
 @cli.command("explain")
@@ -582,7 +584,7 @@ def explain_readiness(task_id: str) -> None:
 
     console.print(f"\n[bold]Task:[/] {task.name}")
     console.print(f"[bold]File:[/] {task.path.relative_to(repo_root)}")
-    console.print(f"[bold]State:[/] {task.state or 'unknown'}")
+    console.print(f"[bold]State:[/] {markup_escape(task.state or 'unknown')}")
     _receipt_line = _gate_receipt_line(task)
     if _receipt_line:
         console.print(f"[bold]Gate check:[/] {markup_escape(_receipt_line)}")
@@ -1002,12 +1004,14 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
 
     console.print(
         "\n"
-        + tabulate(
-            display_rows,
-            headers=headers,
-            tablefmt="simple",
-            maxcolwidths=colwidths,
-            colalign=colaligns,
+        + markup_escape(
+            tabulate(
+                display_rows,
+                headers=headers,
+                tablefmt="simple",
+                maxcolwidths=colwidths,
+                colalign=colaligns,
+            )
         )
     )
 
@@ -1034,7 +1038,7 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
                     else:
                         dep_strs.append(f"{dep} (missing)")
                 dep_str = ", ".join(dep_strs)
-                console.print(f"  {task_store_key(task)} ({enum_id}) -> {dep_str}")
+                console.print(f"  {task_store_key(task)} ({enum_id}) -> {markup_escape(dep_str)}")
 
     # Print summary over the whole filtered set, not just the displayed page.
     state_counts: Dict[str, int] = {}
@@ -1181,7 +1185,7 @@ def print_status_section(
     for task in display_items:
         # Format display string
         subtask_str = f" {task.subtasks}" if task.subtasks.total > 0 else ""
-        priority_str = f" [{task.priority}]" if task.priority else ""
+        priority_str = markup_escape(f" [{task.priority}]") if task.priority else ""
 
         # Get state info if needed
         state_info = ""
@@ -1198,7 +1202,7 @@ def print_status_section(
 
         # Show issues inline
         if task.issues:
-            console.print(f"    ! {', '.join(task.issues)}")
+            console.print(f"    ! {markup_escape(', '.join(task.issues))}")
 
     # Show remaining count for new tasks
     if remaining > 0:
@@ -1743,7 +1747,8 @@ def status(
                 config = CONFIGS[dir_type]
                 console.print(f"\n{config.emoji} {dir_type.title()} Issues:")
                 for item in issue_items:
-                    console.print(f"  • {task_store_key(item)}: {', '.join(item.issues)}")
+                    issue_text = markup_escape(", ".join(item.issues))
+                    console.print(f"  • {task_store_key(item)}: {issue_text}")
 
         if not has_issues:
             console.print("\n[green]No issues found![/]")
@@ -1960,25 +1965,25 @@ def check(fix: bool, done_unresolved: bool, task_files: list[str]):
         has_issues = True
         console.print("\n[bold red]Validation Issues:[/]")
         for issue in validation_issues:
-            console.print(f"  • {issue}")
+            console.print(f"  • {markup_escape(issue)}")
 
     if dependency_issues:
         has_issues = True
         console.print("\n[bold red]Dependency Issues:[/]")
         for issue in dependency_issues:
-            console.print(f"  • {issue}")
+            console.print(f"  • {markup_escape(issue)}")
 
     if cycle_issues:
         has_issues = True
         console.print("\n[bold red]Circular Dependencies:[/]")
         for issue in cycle_issues:
-            console.print(f"  • {issue}")
+            console.print(f"  • {markup_escape(issue)}")
 
     if link_issues:
         has_issues = True
         console.print("\n[bold red]Broken Links:[/]")
         for issue in link_issues:
-            console.print(f"  • {issue}")
+            console.print(f"  • {markup_escape(issue)}")
 
     if has_issues:
         if fix:
@@ -3418,7 +3423,7 @@ def tags(state: str | None, show_tasks: bool, filter_tags: tuple[str, ...]):
 
     # Print table using tabulate with simple format
     headers = ["Tag", "Count", "Tasks"] if (show_tasks or filter_tags) else ["Tag", "Count"]
-    console.print(tabulate(rows, headers=headers, tablefmt="plain"))
+    console.print(markup_escape(tabulate(rows, headers=headers, tablefmt="plain")))
 
     # Print summary
     total_tags = len(sorted_tags)
@@ -5335,15 +5340,17 @@ def plan(task_id: str, output_json: bool):
     state_emoji = STATE_EMOJIS.get(task.state or "untracked", "•")
 
     console.print(f"\n[bold cyan]Impact Analysis: {task.name}[/] (#{target_id})")
-    console.print(f"State: {state_emoji} {task.state or 'unknown'}")
-    console.print(f"Priority: {task.priority or 'none'}")
+    console.print(f"State: {state_emoji} {markup_escape(task.state or 'unknown')}")
+    console.print(f"Priority: {markup_escape(task.priority or 'none')}")
 
     # Show unmet dependencies (blockers for this task)
     if unmet_dependencies:
         console.print(f"\n[bold red]⚠ Blocked by {len(unmet_dependencies)} unmet dependencies:[/]")
         for dep in unmet_dependencies:
             dep_emoji = STATE_EMOJIS.get(dep["state"], "•")
-            console.print(f"  - {dep_emoji} {dep['task']} ({dep['state']})")
+            console.print(
+                f"  - {dep_emoji} {markup_escape(dep['task'])} ({markup_escape(str(dep['state']))})"
+            )
 
     # Show what would be unblocked
     console.print(f"\n[bold green]Impact Score: {impact_score:.1f}[/]")
@@ -7629,20 +7636,18 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     for finding_path in sorted(by_path.keys()):
         console.print(f"\n[bold]{by_path[finding_path][0]['task']}[/] ({finding_path}):")
         for f in by_path[finding_path]:
+            message = markup_escape(str(f["message"]))
+            field = markup_escape(str(f["field"]))
             if f["severity"] == "error":
-                console.print(f"  [bold red]ERROR[/] {f['message']}")
+                console.print(f"  [bold red]ERROR[/] {message}")
             elif f["severity"] == "warning":
-                console.print(f"  [yellow]WARN[/] schema warning: {f['message']}")
+                console.print(f"  [yellow]WARN[/] schema warning: {message}")
             elif f["severity"] in ("warn-waiting", "warn-unread"):
-                console.print(f"  [yellow]WARN[/] [bold]{f['field']}[/]: {f['message']}")
+                console.print(f"  [yellow]WARN[/] [bold]{field}[/]: {message}")
             elif f["severity"] == "warn-deprecated":
-                console.print(
-                    f"  [red]WARN[/] deprecated field [bold]{f['field']}[/]: {f['message']}"
-                )
+                console.print(f"  [red]WARN[/] deprecated field [bold]{field}[/]: {message}")
             else:
-                console.print(
-                    f"  [yellow]WARN[/] unknown field [bold]{f['field']}[/]: {f['message']}"
-                )
+                console.print(f"  [yellow]WARN[/] unknown field [bold]{field}[/]: {message}")
 
     if has_errors or (strict and has_warnings):
         sys.exit(1)

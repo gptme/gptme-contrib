@@ -1086,3 +1086,33 @@ def test_task_metadata_display_keeps_markup(
     assert result.exit_code == 0, result.exception
     # ``show`` also prints the raw body, so look at the metadata part only.
     assert "ls [/]x[a-z]" in result.output.split("Content:")[0]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["status"], ["status", "--compact"], ["status", "--issues"], ["list"], ["check"]]
+    + [["lint"], ["tags"], ["effective", "odd-task"], ["plan", "odd-task"]]
+    + [["show", "odd-task"], ["explain", "odd-task"]],
+    ids=" ".join,
+)
+def test_one_task_with_markup_does_not_break_store_commands(
+    tmp_path: Path, monkeypatch, args: list[str]
+) -> None:
+    """``[/]`` in one task file must not take down every store-wide command."""
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "ok", state="todo")
+    _write(
+        tmp_path / "tasks",
+        "odd-task",
+        state="st[/]x",
+        priority="pr[/]x",
+        tags=["tag[/]x"],
+        requires=["req[/]x"],
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+
+    result = CliRunner().invoke(cli, args)
+    # check and lint exit 1 because they report the invalid task.
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    assert "[/]x" in result.output.split("Content:")[0]
