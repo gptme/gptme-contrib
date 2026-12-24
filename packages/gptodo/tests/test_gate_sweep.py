@@ -1068,6 +1068,26 @@ def test_unapplied_release_does_not_throttle_the_next_apply(
     assert _meta(path)["state"] == "todo"
 
 
+def test_dry_run_sweeps_stay_throttled_and_apply_acts(tmp_path: Path) -> None:
+    """Report-only sweeps keep the probe throttle; the next --apply bypasses it."""
+    marker = tmp_path / "probe-runs"
+    tasks = tmp_path / "tasks"
+    path = _write(
+        tasks, "t", gate={"kind": "event", "deadline": FUTURE}, probe=f"echo x >> {marker}"
+    )
+
+    [first] = sweep(tasks, apply=False, now=NOW)
+    assert first.action == "release" and not first.applied
+    for minutes in (1, 2):
+        [r] = sweep(tasks, apply=False, now=NOW + timedelta(minutes=minutes))
+        assert r.result == "skipped"
+    assert len(marker.read_text().splitlines()) == 1
+
+    [r] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=3))
+    assert r.applied
+    assert _meta(path)["state"] == "todo"
+
+
 @pytest.mark.parametrize("url_state", ["CLOSED", "OPEN"])
 def test_timeout_default_checks_url_dependencies_as_urls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url_state: str

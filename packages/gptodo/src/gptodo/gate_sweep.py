@@ -342,6 +342,7 @@ def _evaluate(
     event_interval: timedelta,
     force: bool,
     ungated_interval: timedelta | None = None,
+    apply: bool = False,
 ) -> tuple[Receipt, Gate | None]:
     stamp = _iso(now)
 
@@ -394,7 +395,11 @@ def _evaluate(
                 eligible = min(eligible, last + cap)
             except OverflowError:
                 pass
-        if not force and eligible is not None and now < eligible:
+        # An --apply sweep must not sit behind the throttle of a sweep that only
+        # planned the action (dry run) or failed to apply it. Report-only sweeps
+        # keep the throttle, so a scheduled dry run does not re-probe every time.
+        unapplied = bool(prior and prior.get("action") and not prior.get("applied"))
+        if not force and not (apply and unapplied) and eligible is not None and now < eligible:
             return receipt(
                 "skipped", source, f"probe not eligible until {_iso(eligible)}", eligible
             )
@@ -573,6 +578,7 @@ def sweep(
             event_interval=event_interval,
             force=force,
             ungated_interval=ungated_interval,
+            apply=apply,
         )
         if gate is not None:
             if result.result == "resolved":
@@ -629,10 +635,6 @@ def sweep(
                 except (StaleTaskError, TransitionError, OSError) as exc:
                     result.result = "error"
                     result.detail += f"; {result.action} failed: {exc}"
-            if result.action and not result.applied:
-                # Dry run or failed apply: nothing changed, so don't throttle
-                # the sweep that will act on it.
-                result.next_eligible = None
         receipts.append(result)
 
     if write_receipts:
