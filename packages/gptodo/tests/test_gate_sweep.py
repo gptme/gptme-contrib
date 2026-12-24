@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1045,6 +1046,158 @@ def test_deadline_past_the_utc_range_does_not_abort_sweep(
     # ``triage`` reports on the same deadlines.
     triaged = CliRunner().invoke(cli, ["triage"], env={"GPTODO_TASKS_DIR": str(tasks)})
     assert triaged.exit_code == 0, triaged.exception
+
+
+@pytest.mark.parametrize("args", [["show", "t"], ["explain", "t"], ["check-waiting"]])
+def test_receipt_display_keeps_markup_in_probe_text(
+    tmp_path: Path, monkeypatch, args: list[str]
+) -> None:
+    """Probe text is data: ``[/]`` must not crash Rich and ``[a-z]`` must not vanish."""
+    (tmp_path / ".git").mkdir()
+    tasks = tmp_path / "tasks"
+    _write(tasks, "t", gate={"kind": "event", "deadline": FUTURE}, probe="ls [/]x[a-z]; false")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+    sweep(tasks, now=NOW)
+
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.exception
+    assert "ls [/]x[a-z]; false" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "meta"),
+    [
+        (["show", "t"], {"success_criterion": "ls [/]x[a-z]"}),
+        (["show", "t"], {"tags": ["ls [/]x[a-z]"]}),
+        (["show", "t"], {"requires": ["ls [/]x[a-z]"]}),
+        (["show", "t"], {"gate": {"kind": "event", "ref": "ls [/]x[a-z]", "deadline": FUTURE}}),
+        (["explain", "t"], {"waiting_for": "ls [/]x[a-z]"}),
+        (["check-waiting"], {"waiting_for": {"type": "ls [/]x[a-z]", "ref": "o/r#1"}}),
+    ],
+)
+def test_task_metadata_display_keeps_markup(
+    tmp_path: Path, monkeypatch, args: list[str], meta: dict[str, Any]
+) -> None:
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "t", **meta)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.exception
+    # ``show`` also prints the raw body, so look at the metadata part only.
+    assert "ls [/]x[a-z]" in result.output.split("Content:")[0]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["status"], ["status", "--compact"], ["status", "--issues"], ["list"], ["check"]]
+    + [["lint"], ["tags"], ["effective", "odd-task"], ["plan", "odd-task"]]
+    + [["show", "odd-task"], ["explain", "odd-task"]],
+    ids=" ".join,
+)
+def test_one_task_with_markup_does_not_break_store_commands(
+    tmp_path: Path, monkeypatch, args: list[str]
+) -> None:
+    """``[/]`` in one task file must not take down every store-wide command."""
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "ok", state="todo")
+    _write(
+        tmp_path / "tasks",
+        "odd-task",
+        state="st[/]x",
+        priority="pr[/]x",
+        tags=["tag[/]x"],
+        requires=["req[/]x"],
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+
+    result = CliRunner().invoke(cli, args)
+    # check and lint exit 1 because they report the invalid task.
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    assert "[/]x" in result.output.split("Content:")[0]
+
+
+def test_edit_reports_a_change_to_a_value_with_markup(tmp_path: Path, monkeypatch) -> None:
+    """The file is already written here, so a crash would report a landed edit as failed."""
+    (tmp_path / ".git").mkdir()
+    path = _write(tmp_path / "tasks", "t", success_criterion="ls [/]x")
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", "t", "--set", "success_criterion", "ls [a-z]"])
+    assert result.exit_code == 0, result.exception
+    assert "ls [/]x -> ls [a-z]" in result.output
+    assert _meta(path)["success_criterion"] == "ls [a-z]"
+
+
+def test_edit_can_repair_a_state_with_markup(tmp_path: Path, monkeypatch) -> None:
+    """edit is how such a task gets fixed, so it must explain the refusal and accept --force."""
+    (tmp_path / ".git").mkdir()
+    path = _write(tmp_path / "tasks", "t", state="st[/]x")
+    monkeypatch.chdir(tmp_path)
+
+    refused = CliRunner().invoke(cli, ["edit", "t", "--set", "state", "todo"])
+    assert isinstance(refused.exception, SystemExit), refused.exception
+    assert "st[/]x → todo. Terminal states are sticky" in refused.output
+
+    forced = CliRunner().invoke(cli, ["edit", "t", "--set", "state", "todo", "--force"])
+    assert forced.exit_code == 0, forced.exception
+    assert _meta(path)["state"] == "todo"
+
+
+@pytest.mark.parametrize("tracking", ["ref[/]x", "o/r#1"], ids=["bad-ref", "out-of-sync"])
+def test_sync_table_keeps_markup_from_task_files(
+    tmp_path: Path, monkeypatch, tracking: str
+) -> None:
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "t", state="st[/]x", tracking=tracking, waiting_since="on[/]x")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+    monkeypatch.setattr("gptodo.cli.fetch_github_issue_state", lambda *a, **k: "OPEN")
+    monkeypatch.setattr("gptodo.cli.fetch_github_issue_details", lambda *a, **k: {})
+
+    result = CliRunner().invoke(cli, ["sync"])
+    assert result.exit_code == 0, result.exception
+    assert tracking in result.output
+    assert "st[/]x" in result.output
+    if tracking == "o/r#1":
+        assert "expected: st[/]x" in result.output
+        assert "since on[/]x" in result.output
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["ready"], ["next"], ["ready", "--state", "both"], ["stale", "--days", "1"], ["plan", "dep"]],
+    ids=" ".join,
+)
+def test_markup_in_a_workable_tasks_priority_does_not_break_the_queue(
+    tmp_path: Path, monkeypatch, args: list[str]
+) -> None:
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "dep", state="active", priority="pr[/]x")
+    _write(tmp_path / "tasks", "user", state="active", priority="pr[/]x", requires=["dep"])
+    for path in (tmp_path / "tasks").iterdir():
+        os.utime(path, (0, 0))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.exception
+    assert "pr[/]x" in result.output.split("Content:")[0]
+
+
+@pytest.mark.parametrize("command", ["effective", "show", "plan"])
+@pytest.mark.parametrize("meta", [{"state": None}, {"state": 5}, {"priority": 3}], ids=str)
+def test_non_string_state_or_priority_still_displays(
+    tmp_path: Path, monkeypatch, command: str, meta: dict[str, Any]
+) -> None:
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "odd-task", **{"state": "todo", **meta})
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli, [command, "odd-task"])
+    assert result.exit_code == 0, result.exception
+    assert "not found" not in result.output.lower()
 
 
 @pytest.mark.parametrize("apply_fails", [False, True], ids=["dry-run", "failed-apply"])
