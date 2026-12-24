@@ -725,6 +725,17 @@ def _index_file(
     # successful INSERT. Only replace the row after a successful parse.
     if transcript is not None and error is None:
         joined = _carried_join(conn, path, transcript)
+        if (
+            joined is None
+            and conn.execute(
+                "SELECT 1 FROM sessions WHERE path = ? AND archived_at IS NOT NULL", (str(path),)
+            ).fetchone()
+        ):
+            # An unrelated session now sits at the path of an archived one. The
+            # rows may be the only index of a transcript that left the disk, and
+            # the path cannot hold both: keep them, and leave this file unread.
+            logger.warning("%s is not the archived session indexed there; left unindexed", path)
+            return False
         _delete_session(conn, str(path))
         cur = conn.execute(
             "INSERT INTO sessions (session_id, harness, session_name, project, model,"

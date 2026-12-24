@@ -391,6 +391,34 @@ def test_reappearing_transcript_wins_over_the_archived_row(env: dict) -> None:
     assert _rows(index, "SELECT count(*) FROM sessions WHERE archived_at IS NOT NULL") == [(0,)]
 
 
+def test_unrelated_transcript_at_an_archived_path_does_not_take_its_rows(env: dict) -> None:
+    """gptme names conversations by date and title: a new one can reuse the path."""
+    index, victim = env["index"], env["paths"][0]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    victim.unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    victim.write_text(
+        "".join(
+            json.dumps({"role": role, "content": text, "timestamp": ts}) + "\n"
+            for role, text, ts in [
+                ("user", "find the llama", "2026-06-01T10:00:00+00:00"),
+                ("assistant", "done", "2026-06-01T10:01:00+00:00"),
+            ]
+        )
+    )
+    stats = build_index(index, paths=env["paths"], archives=[env["bundles"]])
+
+    assert (stats.failed, stats.indexed) == (1, 0)
+    assert _citations(index, "zebra")
+    assert not _citations(index, "llama")
+    assert _rows(index, "SELECT count(*) FROM sessions WHERE archived_at IS NOT NULL") == [(1,)]
+
+    victim.unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    assert _citations(index, "zebra")
+
+
 def test_transcript_moved_back_is_no_longer_archived(env: dict, tmp_path: Path) -> None:
     """Same inode, size and mtime: unchanged for the index, but live again."""
     index, victim = env["index"], env["paths"][0]

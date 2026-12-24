@@ -223,6 +223,17 @@ class Kept:
         return path in self.archived or path in self.newly or path in self.unverified
 
 
+def _is_indexed_file(path: str, known: Mapping[str, Fingerprint]) -> bool:
+    """Whether the file at *path* is the one the index last read (size and mtime)."""
+    stored = known.get(path)
+    if stored is None:
+        return True
+    try:
+        return session_index._source_fingerprint(Path(path)) == stored[:2]
+    except OSError:
+        return True
+
+
 def archive_gone(
     conn: sqlite3.Connection,
     gone: Sequence[str],
@@ -248,11 +259,13 @@ def archive_gone(
     """
     kept = Kept()
     # A transcript moved back with its inode and mtime intact counts as
-    # unchanged, so no re-read would clear the mark.
+    # unchanged, so no re-read would clear the mark. A file that differs from
+    # the one indexed keeps the mark: the re-read decides whether it is the same
+    # session, and an unrelated one at the same path must not take the rows.
     marked = conn.execute("SELECT path FROM sessions WHERE archived_at IS NOT NULL").fetchall()
     conn.executemany(
         "UPDATE sessions SET archived_at = NULL WHERE path = ?",
-        [row for row in marked if os.path.lexists(row[0])],
+        [row for row in marked if os.path.lexists(row[0]) and _is_indexed_file(row[0], known)],
     )
     if not gone:
         return kept
