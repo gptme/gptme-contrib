@@ -237,7 +237,8 @@ warn → block transition and log interpretation in detail.
   (`script -c "..."`) is unresolved when the call names any `GIT_CONFIG*`
   variable or such a rewrite. An earlier call that named `GIT_CONFIG*`
   taints these variables too. A rewrite already
-  saved in `.git/config` or `~/.gitconfig` (`git config url.X.insteadOf Y`) is a
+  saved in `.git/config` or `~/.gitconfig` (`git config url.X.insteadOf Y`), or in a
+  `GIT_CONFIG_*` variable gptme itself was started with, is a
   known gap for an explicit push URL: the gate judges the URL as written.
 - **A quoted command name is data only for print/search commands.**
   `rg "<command>" dir/` is allowed; the same text after `ssh`, `xargs` or a pipe

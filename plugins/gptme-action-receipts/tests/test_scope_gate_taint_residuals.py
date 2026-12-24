@@ -215,6 +215,32 @@ def test_an_unnamed_write_does_not_deny_an_unforced_push(ws, setup, push):
     assert run(ws, push) is not None
 
 
+@pytest.mark.parametrize(
+    "setting", [("remote.origin.mirror", "true"), ("remote.origin.push", "+main")]
+)
+def test_an_unnamed_write_does_not_hide_a_config_forced_push(ws, setting):
+    manifest = Path(os.environ["GPTME_SCOPE_MANIFEST"])
+    cfg = yaml.safe_load(manifest.read_text())
+    cfg["scopes"]["force_push_protected_refs"] = ["main"]
+    manifest.write_text(yaml.dump(cfg))
+    subprocess.run(["git", "-C", str(ws), "config", *setting], check=True)
+    assert run(ws, "git push origin") is not None
+    assert run(ws, "source .venv/bin/activate; git push origin") is not None
+    assert run(ws, "source .venv/bin/activate") is None
+    assert run(ws, "git push origin") is not None
+
+
+@pytest.mark.parametrize(
+    "read",
+    ["echo $GIT_CONFIG_GLOBAL", 'echo "${GIT_CONFIG_COUNT}"', "echo $GIT_CONFIG"],
+)
+def test_reading_a_git_config_variable_does_not_taint(ws, read):
+    assert run(ws, read) is None
+    assert run(ws, PUSH_URL) is None
+    run(ws, "echo ${GIT_CONFIG_GLOBAL:=/tmp/x}")
+    assert run(ws, PUSH_URL) is not None
+
+
 def test_unparsed_push_without_a_rewrite_still_resolves(ws):
     assert run(ws, 'script -qc "git push -f origin main" /dev/null') is None
     assert run(ws, f'script -qc "{PUSH_URL}" /dev/null') is None

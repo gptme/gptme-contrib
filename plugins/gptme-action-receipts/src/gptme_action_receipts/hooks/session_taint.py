@@ -41,13 +41,8 @@ TAINT_MARKER = "{} may be set by an earlier shell call or by unread text in this
 # the flag. A longer name that contains one (``MY_GH_REPO``) taints too.
 _MENTION_RE = re.compile("|".join(INHERITED_ENV))
 # ``$NAME`` / ``${NAME}`` only read the variable (``${NAME:=x}`` still counts).
-_READ_RE = re.compile(
-    r"\$(?:(?:"
-    + "|".join(INHERITED_ENV)
-    + r")(?![\w])|\{(?:"
-    + "|".join(INHERITED_ENV)
-    + r")\})"
-)
+_READ_NAMES = "|".join(INHERITED_ENV) + r"|GIT_CONFIG_\w+"
+_READ_RE = re.compile(rf"\$(?:(?:{_READ_NAMES})(?!\w)|\{{(?:{_READ_NAMES})\}})")
 # Writes whose target names never appear in the call: ``set -a`` / ``set -o
 # allexport`` makes a later ``source file`` export everything it sets;
 # ``export``/``declare -x`` with a word that starts with an expansion

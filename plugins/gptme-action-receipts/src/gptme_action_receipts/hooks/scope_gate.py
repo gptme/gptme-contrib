@@ -680,6 +680,8 @@ def _push_ref_actions(
     forced = global_force or mirror or any(r.startswith("+") for r in refspecs)
     # Where HEAD, a missing refspec or push.default is read from.
     git_args: list[str] | None
+    if not forced and UNSEEN_GIT_DIR in (git_dir or ""):
+        git_dir = None  # no sign it moved: the checkout's config decides
     # Independent of ``where``: an unknown directory must not mask a taint.
     git_dir_tainted = bool(git_dir) and _git_dir_unknown(git_dir or "")
     unresolved = where if isinstance(where, str) else _UNRESOLVED.format("directory")
@@ -710,7 +712,6 @@ def _push_ref_actions(
         # causes (a prefix such as ``then``/``echo``) stay allowed as before.
         if (
             git_dir_tainted
-            and UNSEEN_GIT_DIR not in (git_dir or "")
             and (not refspecs or bare)
             and not (not refspecs and flags & {"--tags"})
         ):
