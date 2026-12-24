@@ -290,10 +290,10 @@ def _add_gate_rows(table: Table, task: TaskInfo) -> None:
         for field in ("ref", "actor", "deadline", "on_timeout", "escalated"):
             if raw.get(field) is not None:
                 parts.append(f"{field}={raw[field]}")
-        table.add_row("Gate", " ".join(parts))
+        table.add_row("Gate", markup_escape(" ".join(parts)))
     receipt = _gate_receipt_line(task)
     if receipt:
-        table.add_row("Gate check", receipt)
+        table.add_row("Gate check", markup_escape(receipt))
 
 
 @cli.command("show")
@@ -407,9 +407,9 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
     if task.priority:
         table.add_row("Priority", STATE_EMOJIS.get(task.priority) or task.priority)
     if task.tags:
-        table.add_row("Tags", ", ".join(task.tags))
+        table.add_row("Tags", markup_escape(", ".join(task.tags)))
     if task.requires:
-        table.add_row("Requires", ", ".join(task.requires))
+        table.add_row("Requires", markup_escape(", ".join(task.requires)))
     if task.subtasks.total > 0:
         skipped_note = f", {task.subtasks.skipped} skipped" if task.subtasks.skipped else ""
         table.add_row(
@@ -417,9 +417,9 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
             f"{task.subtasks.completed}/{task.subtasks.total} completed{skipped_note}",
         )
     if task.issues:
-        table.add_row("Issues", ", ".join(task.issues))
+        table.add_row("Issues", markup_escape(", ".join(task.issues)))
     if task.success_criterion:
-        table.add_row("Success Criterion", task.success_criterion)
+        table.add_row("Success Criterion", markup_escape(task.success_criterion))
     _add_gate_rows(table, task)
     if task.state == "waiting":
         last_probe = last_probe_check(repo_root, task.name)
@@ -585,7 +585,7 @@ def explain_readiness(task_id: str) -> None:
     console.print(f"[bold]State:[/] {task.state or 'unknown'}")
     _receipt_line = _gate_receipt_line(task)
     if _receipt_line:
-        console.print(f"[bold]Gate check:[/] {_receipt_line}")
+        console.print(f"[bold]Gate check:[/] {markup_escape(_receipt_line)}")
     console.print()
     console.print("[bold]Readiness filters:[/]")
 
@@ -595,7 +595,7 @@ def explain_readiness(task_id: str) -> None:
     def check(label: str, passed: bool, detail: str = "") -> None:
         nonlocal all_pass
         icon = "[green]✓[/]" if passed else "[red]✗[/]"
-        suffix = f" — {detail}" if detail else ""
+        suffix = f" — {markup_escape(detail)}" if detail else ""
         console.print(f"  {icon} {label}{suffix}")
         if not passed:
             all_pass = False
@@ -2075,7 +2075,7 @@ def check_waiting(fix: bool, verbose: bool):
             else:
                 all_resolved = False
                 err = checked.error or "pending"
-                status_parts.append(f"[yellow]⏳ {checked.type.value}: {err}[/]")
+                status_parts.append(f"[yellow]⏳ {checked.type.value}: {markup_escape(err)}[/]")
 
         # Report status
         status_str = ", ".join(status_parts)
@@ -2101,7 +2101,8 @@ def check_waiting(fix: bool, verbose: bool):
     if gated:
         console.print("\n[bold]Gate receipts (gptodo gate sweep):[/]")
         for task in gated:
-            console.print(f"  {task_store_key(task)}: {_gate_receipt_line(task)}")
+            receipt = markup_escape(str(_gate_receipt_line(task)))
+            console.print(f"  {task_store_key(task)}: {receipt}")
 
     # Summary
     console.print("\n[bold]Summary:[/]")

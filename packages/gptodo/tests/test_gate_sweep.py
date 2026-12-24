@@ -1044,3 +1044,45 @@ def test_deadline_past_the_utc_range_does_not_abort_sweep(
     # ``triage`` reports on the same deadlines.
     triaged = CliRunner().invoke(cli, ["triage"], env={"GPTODO_TASKS_DIR": str(tasks)})
     assert triaged.exit_code == 0, triaged.exception
+
+
+@pytest.mark.parametrize("args", [["show", "t"], ["explain", "t"], ["check-waiting"]])
+def test_receipt_display_keeps_markup_in_probe_text(
+    tmp_path: Path, monkeypatch, args: list[str]
+) -> None:
+    """Probe text is data: ``[/]`` must not crash Rich and ``[a-z]`` must not vanish."""
+    (tmp_path / ".git").mkdir()
+    tasks = tmp_path / "tasks"
+    _write(tasks, "t", gate={"kind": "event", "deadline": FUTURE}, probe="ls [/]x[a-z]; false")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+    sweep(tasks, now=NOW)
+
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.exception
+    assert "ls [/]x[a-z]; false" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "meta"),
+    [
+        (["show", "t"], {"success_criterion": "ls [/]x[a-z]"}),
+        (["show", "t"], {"tags": ["ls [/]x[a-z]"]}),
+        (["show", "t"], {"requires": ["ls [/]x[a-z]"]}),
+        (["show", "t"], {"gate": {"kind": "event", "ref": "ls [/]x[a-z]", "deadline": FUTURE}}),
+        (["explain", "t"], {"waiting_for": "ls [/]x[a-z]"}),
+        (["check-waiting"], {"waiting_for": {"type": "ls [/]x[a-z]", "ref": "o/r#1"}}),
+    ],
+)
+def test_task_metadata_display_keeps_markup(
+    tmp_path: Path, monkeypatch, args: list[str], meta: dict[str, Any]
+) -> None:
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "t", **meta)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.exception
+    # ``show`` also prints the raw body, so look at the metadata part only.
+    assert "ls [/]x[a-z]" in result.output.split("Content:")[0]
