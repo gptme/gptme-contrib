@@ -519,6 +519,10 @@ def _part_text(part: EmailMessage) -> str:
         return str(payload or "")
 
 
+class ReplyStateError(ValueError):
+    """The reply tracker could not be read, so no mail can be called handled."""
+
+
 class UnrepliedEmail(NamedTuple):
     """Typed representation of an unreplied email.
 
@@ -758,12 +762,22 @@ class AgentEmail:
 
         Returns:
             True if the message is completed (replied or no reply needed), False otherwise.
+
+        Raises:
+            ReplyStateError: If the tracker cannot be read (corrupt, locked, ...).
         """
         # Normalize message ID format
         normalized_id = message_id.strip("<>")
         conversation_id = "email"  # Single conversation for all emails
 
-        msg_info = self.tracker.get_message_state(conversation_id, normalized_id)
+        try:
+            msg_info = self.tracker.get_message_state(conversation_id, normalized_id)
+        except Exception as e:
+            state_file = self.locks_dir / f"{conversation_id}.json"
+            raise ReplyStateError(
+                f"Cannot read reply state for {message_id} from {state_file}: "
+                f"{type(e).__name__}: {e}"
+            ) from e
         return msg_info is not None and msg_info.state in (
             MessageState.COMPLETED,
             MessageState.NO_REPLY_NEEDED,
@@ -796,6 +810,9 @@ class AgentEmail:
 
         Returns:
             List of UnrepliedEmail named tuples, sorted by date oldest-first.
+
+        Raises:
+            ReplyStateError: If the reply tracker cannot be read.
 
         Auto-reply candidates are To, Bcc, or envelope-delivered (stripped BCC)
         messages. Cc is visible via ``list_messages`` but never auto-replied.
@@ -904,6 +921,9 @@ class AgentEmail:
                         )
                     )
 
+                except ReplyStateError:
+                    # Skipping would report pending mail as "nothing to do".
+                    raise
                 except Exception as e:
                     print(f"Error processing {email_file}: {e}")
                     continue
