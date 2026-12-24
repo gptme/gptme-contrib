@@ -23,7 +23,6 @@ Two deliberate design choices, both resolved with Bob (see task
 
 from __future__ import annotations
 
-import logging
 import os
 import re
 import shutil
@@ -32,6 +31,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
+from logging import getLogger
 from pathlib import Path
 
 import yaml
@@ -43,7 +43,7 @@ from gptmail.communication_utils.outbound_redact import (
 )
 from gptmail.communication_utils.state.locks import FileLock, LockError
 
-logger = logging.getLogger(__name__)
+logger = getLogger(__name__)
 
 # A delivery hook: given the local outbox path and the recipient name, place the
 # message in the recipient's inbox (SSH/SCP, shared repo, …) and return whether
