@@ -2565,25 +2565,27 @@ def sync(
 
             source_revision = _trajectory_revision(traj_path) if traj_path.is_file() else None
             # Some fields stay None after extraction (Claude Code never reports a
-            # context window or byte sizes), so only look for them again once the
-            # file has changed since the revision stamped at the last backfill.
-            usage_backfill_needed = existing.trajectory_revision != source_revision and any(
+            # context window or byte sizes), so the default only looks for them
+            # again once the file has changed since the last extraction.
+            usage_backfill_needed = any(
                 getattr(existing, field) is None
                 for field in _usage_backfill_fields(existing.harness)
-            )
+            ) and (bool(with_signals) or existing.trajectory_revision != source_revision)
             # Pre-wake_summary CC records have a known outcome and full usage, so
             # no other trigger would ever re-extract them.
             wake_backfill_needed = (
                 existing.harness == "claude-code" and existing.wake_summary is None
             )
             # Cheap backfill for non-resumable harnesses: stamp revision once
-            # the source file is still readable. Pi and agy keep
+            # the source file is still readable, unless usage is still missing:
+            # the stamp would tell later syncs it was extracted. Pi and agy keep
             # revision as an extract-success marker so a failed extract can
             # retry instead of looking "up to date".
             if (
                 existing.harness not in {"pi", "agy"}
                 and source_revision is not None
                 and existing.trajectory_revision is None
+                and not usage_backfill_needed
                 and "trajectory_revision" not in existing.annotated_fields
             ):
                 existing.trajectory_revision = source_revision

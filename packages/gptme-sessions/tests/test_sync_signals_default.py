@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from gptme_sessions import SessionStore
+from gptme_sessions import SessionRecord, SessionStore
 from gptme_sessions.cli import main
 
 
@@ -96,4 +96,27 @@ def test_unchanged_trajectory_is_not_extracted_again(tmp_path: Path, monkeypatch
     os.utime(traj, (settled, settled))
     _sync(tmp_path, monkeypatch)
     _sync(tmp_path, monkeypatch)
+    assert calls == [traj, traj]
+
+
+@pytest.mark.parametrize("later", [[], ["--signals"]])
+def test_usage_missing_from_a_known_outcome_is_still_filled_later(
+    tmp_path: Path, monkeypatch, later: list[str]
+):
+    """A sync that extracts nothing must not mark the file as extracted."""
+    traj, calls = _setup(tmp_path, monkeypatch, age_seconds=3600)
+    record = SessionRecord(
+        harness="claude-code", trajectory_path=str(traj), outcome="productive", wake_summary={}
+    )
+    SessionStore(sessions_dir=tmp_path / "sessions").append(record)
+
+    assert _sync(tmp_path, monkeypatch, "--no-signals").input_tokens is None
+    assert _sync(tmp_path, monkeypatch, *later).input_tokens == 748
+    assert calls == [traj]
+
+
+def test_explicit_signals_looks_again_at_an_unchanged_file(tmp_path: Path, monkeypatch):
+    traj, calls = _setup(tmp_path, monkeypatch, age_seconds=3600)
+    _sync(tmp_path, monkeypatch)
+    _sync(tmp_path, monkeypatch, "--signals")
     assert calls == [traj, traj]
