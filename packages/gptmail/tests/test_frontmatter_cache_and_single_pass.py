@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -62,12 +63,57 @@ def test_meta_of_cache_roundtrips_types_and_invalidates_on_change(
     assert second["timestamp"] == first["timestamp"]
     assert second["day"] == first["day"]
 
-    # Atomic metadata update preserves mtime but changes inode -> must invalidate cache.
-    updated = msg.read_text().replace("read: false", "read: true")
+    # Atomic metadata update preserves mtime but changes inode -> must invalidate
+    # cache. Keep the byte length identical: otherwise the size check alone would
+    # invalidate the row and this would not exercise the inode comparison.
+    original = msg.read_text()
+    updated = original.replace("subject: Hello", "subject: Hellp")
+    assert len(updated) == len(original)
+    before = msg.stat()
     write_inbox_metadata(msg, updated)
+    # write_inbox_metadata round-trips mtime through a float, which can perturb
+    # st_mtime_ns. Pin the exact pre-write mtime so only the inode differs.
+    os.utime(msg, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = msg.stat()
+    assert after.st_ino != before.st_ino
+    assert after.st_mtime_ns == before.st_mtime_ns
+    assert after.st_size == before.st_size
     third = meta_of(msg)
     assert third is not None
-    assert third["read"] is True
+    assert third["subject"] == "Hellp"
+
+
+def test_cache_files_and_dir_are_owner_only(tmp_path: Path, monkeypatch) -> None:
+    cache_file = tmp_path / "xdg" / "gptmail" / "cache.sqlite"
+    monkeypatch.setenv("GPTMAIL_FRONTMATTER_CACHE", str(cache_file))
+    agent_transport._CACHE_DIR_ROWS.clear()
+    agent_transport._CACHE_PENDING_WRITES.clear()
+    agent_transport._CACHE_LOADED_PATH = None
+
+    msg = _write_msg(
+        tmp_path / "inbox" / "20261224-000002-alice-hi.md",
+        "from: alice\nto: bob\nsubject: Secret\nread: false\n",
+    )
+    assert meta_of(msg) is not None
+    flush_frontmatter_cache()
+
+    assert cache_file.exists()
+    assert cache_file.stat().st_mode & 0o777 == 0o600
+    assert cache_file.parent.stat().st_mode & 0o777 == 0o700
+    for sibling in ("-wal", "-shm"):
+        path = Path(str(cache_file) + sibling)
+        if path.exists():
+            assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_cache_path_disabled_when_home_unavailable(monkeypatch) -> None:
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+
+    def _no_home() -> Path:
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", staticmethod(_no_home))
+    assert agent_transport._frontmatter_cache_path() is None
 
 
 def test_meta_of_caches_malformed_files_as_none(tmp_path: Path, monkeypatch) -> None:

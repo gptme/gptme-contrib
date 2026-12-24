@@ -38,7 +38,11 @@ from pathlib import Path
 
 import yaml
 
-from gptmail.communication_utils.private_io import ensure_private_dir, write_private_text
+from gptmail.communication_utils.private_io import (
+    PRIVATE_FILE_MODE,
+    ensure_private_dir,
+    write_private_text,
+)
 from gptmail.communication_utils.outbound_redact import (
     SecretScannerUnavailable,
     guard_outbound,
@@ -150,7 +154,15 @@ def _frontmatter_cache_path() -> Path | None:
             return None
         return Path(val)
     xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
-    base = Path(xdg) if xdg else (Path.home() / ".cache")
+    if xdg:
+        base = Path(xdg)
+    else:
+        try:
+            base = Path.home() / ".cache"
+        except RuntimeError:
+            # No HOME and no passwd entry (e.g. a bare container): the cache is
+            # best-effort, so disable it instead of aborting the whole scan.
+            return None
     return base / "gptmail" / "frontmatter-cache-v1.sqlite"
 
 
@@ -195,11 +207,26 @@ def _decode_meta(raw: str) -> dict | None:
     return val if isinstance(val, dict) else None
 
 
+def _tighten_cache_files(cache_path: Path) -> None:
+    """Make the cache db and its WAL/SHM siblings owner-only.
+
+    The cached rows hold parsed message metadata (senders, subjects, flags), so
+    a world-readable cache leaks the same private correspondence the message
+    files protect with ``write_private_text``.
+    """
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.chmod(str(cache_path) + suffix, PRIVATE_FILE_MODE)
+        except OSError:
+            pass
+
+
 def _open_cache_db(cache_path: Path) -> sqlite3.Connection:
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(cache_path.parent)
     conn = sqlite3.connect(str(cache_path), timeout=2.0)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    _tighten_cache_files(cache_path)
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS frontmatter_cache (
@@ -239,6 +266,7 @@ def flush_frontmatter_cache() -> None:
                 batch,
             )
             conn.commit()
+            _tighten_cache_files(cache_path)
         finally:
             conn.close()
     except (sqlite3.Error, OSError):
