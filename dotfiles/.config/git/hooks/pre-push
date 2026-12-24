@@ -930,6 +930,8 @@ fi
 # Runs last, so a push another guard rejects leaves the request alone. The script
 # comes from the checkout that owns this hook (see above) and does nothing for
 # branches without an open PR. The URL filter keeps it out of other pushes.
+# With `git config --global pre-push.redraftOwnPr true` it then puts the pusher's
+# own ready PR back in draft (fail-open), so the push starts no test suite.
 case "${2:-}" in
     *github.com*/[Gg][Pp][Tt][Mm][Ee]*)
         if [ -n "$_HOOK_REPO" ] && [ -x "$_HOOK_REPO/scripts/hooks/disarm_auto_merge.py" ]; then
