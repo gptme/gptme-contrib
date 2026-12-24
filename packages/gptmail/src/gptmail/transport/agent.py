@@ -528,7 +528,7 @@ def _stamp_lock_file(inbox: Path) -> Path:
         except FileExistsError:
             # A lock made while the inbox was still private stays 0600 after the
             # inbox is shared. Only its owner can widen it. Open without following
-            # links, so a symlink planted by another inbox user is refused instead
+            # symlinks, so one planted by another inbox user is refused instead
             # of having its target's mode changed.  O_NONBLOCK keeps a planted FIFO
             # from hanging the open.
             lock_fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -539,6 +539,11 @@ def _stamp_lock_file(inbox: Path) -> Path:
                 if st.st_uid == os.getuid() and (
                     stat.S_IMODE(st.st_mode) != mode or st.st_gid != access.st_gid
                 ):
+                    # Another inbox user can hard-link a file of ours here.
+                    # Checked only when widening: a lock just linked into
+                    # place has two links for a moment, with its final mode.
+                    if st.st_nlink > 1:
+                        raise OSError(f"{lock} has another hard link")
                     _share_lock(lock_fd, access.st_gid, mode)
             finally:
                 os.close(lock_fd)

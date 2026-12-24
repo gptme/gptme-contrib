@@ -270,3 +270,33 @@ def test_a_lock_file_swapped_after_the_check_is_refused(tmp_path: Path, kind: st
     with pytest.raises(OSError):
         FileLock(lock, timeout=0).acquire()
     assert target.read_text() == "keep me"
+
+
+def test_stamp_lock_that_is_a_hard_link_is_not_shared(tmp_path: Path) -> None:
+    """Another inbox user may link a file of ours into place as the lock."""
+    secret = tmp_path / "secret"
+    secret.write_text("keep me")
+    secret.chmod(0o600)
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    inbox.chmod(0o2775)
+    os.link(secret, inbox / ".stamp.lock")
+    path = inbox / "m.md"
+    path.write_text(MESSAGE)
+
+    with pytest.raises(OSError, match="hard link"):
+        transport_agent.stamp_inbox_flags(path, {"read": True})
+
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o600
+    assert secret.read_text() == "keep me"
+
+
+def test_taking_a_lock_does_not_empty_the_file(tmp_path: Path) -> None:
+    """A lock path may be a hard link to a file that matters."""
+    lock = tmp_path / ".stamp.lock"
+    lock.write_text("keep me")
+
+    with FileLock(lock):
+        pass
+
+    assert lock.read_text() == "keep me"
