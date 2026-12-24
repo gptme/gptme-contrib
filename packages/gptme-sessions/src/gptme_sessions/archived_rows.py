@@ -71,9 +71,13 @@ def park(
     try:
         with closing(sqlite3.connect(path)) as old:
             columns = {row[1] for row in old.execute("PRAGMA table_info(sessions)")}
-            if "archived_at" not in columns:
-                return False  # predates sealing
-            rows = old.execute("SELECT path, archived_at FROM sessions").fetchall()
+            files = {row[1] for row in old.execute("PRAGMA table_info(files)")}
+            if "path" not in columns or "file_id" not in files:
+                return False  # too old to match against a sealed member
+            # An index from before ``archived_at`` may still hold a session that was
+            # sealed and lost its transcript since the last run.
+            mark = "archived_at" if "archived_at" in columns else "NULL"
+            rows = old.execute(f"SELECT path, {mark} FROM sessions").fetchall()  # noqa: S608
             gone_paths = set(_gone(p for p, _ in rows))
             unmarked = [p for p, mark in rows if mark is None and p in gone_paths]
             if empty_dirs and unmarked:
@@ -302,11 +306,12 @@ def reparse(
     parser only reads from disk.
 
     With *only*, just those sessions. Returns the number re-read and the sessions
-    whose member did not verify or did not parse, so the caller can retry them
-    later; a session this function never asks for (the agy case) is not one.
+    to retry later: no bundle in *sealed* holds them, or the member did not verify
+    or did not parse. The agy case is not one: no later run could re-read it.
     """
     wanted: dict[Path, dict[str, str]] = {}
     by_member: dict[tuple[Path, str], tuple[str, str, SealedMember]] = {}
+    unreadable: set[str] = set()
     for path, archived_at in conn.execute(
         "SELECT path, archived_at FROM sessions WHERE archived_at IS NOT NULL"
     ).fetchall():
@@ -317,8 +322,9 @@ def reparse(
             (entry,) = found
             wanted.setdefault(entry.bundle, {})[entry.member.arcname] = entry.member.sha256
             by_member[(entry.bundle, entry.member.arcname)] = (path, archived_at, entry)
+        elif not found:
+            unreadable.add(path)  # its bundle may be in a directory not named this time
     done = 0
-    unreadable: set[str] = set()
     for bundle, expected in wanted.items():
         read: set[str] = set()
         for arcname, data in iter_verified(bundle, expected):

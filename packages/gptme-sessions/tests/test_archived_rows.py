@@ -620,3 +620,43 @@ def test_a_reparse_the_parser_fails_on_keeps_the_rows_and_is_retried(
     monkeypatch.setattr(session_index, "render_turn", lambda msg: "v2 " + real(msg))
     assert build_index(index, paths=[], archives=[env["bundles"]]).reparsed == 1
     assert _citations(index, "v2 find the zebra")
+
+
+def test_pending_reparse_waits_for_the_directory_that_holds_the_bundle(
+    env: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index, logs = env["index"], env["logs"]
+    more, other = _gptme(logs, "gamma", "find the yak"), tmp_path / "other"
+    archive.seal([more], other, older_than_days=7)
+    build_index(index, paths=[*env["paths"], more])
+    for path in (*env["paths"], more):
+        path.unlink()
+    build_index(index, paths=[], archives=[env["bundles"], other])
+    real = session_index.render_turn
+    monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
+    monkeypatch.setattr(session_index, "render_turn", lambda msg: "v2 " + real(msg))
+
+    build_index(index, paths=[])  # the version bump, with no bundle at hand
+    runs = [
+        build_index(index, paths=[], archives=[d]).reparsed for d in (env["bundles"], other, other)
+    ]
+
+    assert runs == [2, 1, 0]
+    assert _citations(index, "v2 find the yak")
+
+
+@pytest.mark.parametrize("sealed", [True, False])
+def test_upgrade_from_an_index_without_archived_at(env: dict, sealed: bool) -> None:
+    """Sealed and deleted before the first run of the version that knows about bundles."""
+    index = env["index"]
+    build_index(index, paths=env["paths"])
+    before = _citations(index, "zebra")
+    with closing(sqlite3.connect(index)) as conn, conn:
+        conn.execute("ALTER TABLE sessions RENAME COLUMN archived_at TO not_there_yet")
+        conn.execute("UPDATE meta SET value = '11' WHERE key = 'version'")
+    env["paths"][0].unlink()
+
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]] if sealed else None)
+
+    assert _citations(index, "zebra") == (before if sealed else [])
+    assert _citations(index, "gnu")
