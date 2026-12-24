@@ -48,6 +48,13 @@ V = "Zq8xK2mP9vLw4RtY7nBc"
             "app --password [REDACTED:cli_flag_secret]",
         ),
         (f"mysql -uroot -p{V} db", "mysql -uroot -p[REDACTED:cli_flag_secret] db"),
+        # An attached password may start with a literal ``\t``; the JSON
+        # tab-indent guard must only reject a tab after a continuation
+        # (gptme/gptme-contrib#3711).
+        (
+            f"mysql -u root -p\\t{V} db",
+            "mysql -u root -p[REDACTED:cli_flag_secret] db",
+        ),
         (
             "app --db-password 'my secret pw' --verbose",
             "app --db-password '[REDACTED:cli_flag_secret]' --verbose",

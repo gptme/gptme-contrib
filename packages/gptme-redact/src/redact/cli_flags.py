@@ -193,7 +193,13 @@ def _short_flag(*, escapes: bool = False) -> str:
         rf"|(?<![\w-])sshpass(?:{_SEP}-(?:[fdP](?:{_BLANK}*+{_OPTION_VALUE})?|[evh])){{0,4}}"
         rf"{_SEP}-p{_BLANK}*+"
         rf"|{_REDIS_CLI}{_same_command(_REDIS_CLI, escapes=escapes)}-a{_SEP}"
-        rf"|{_MYSQL}{_same_command(_MYSQL, escapes=escapes)}-p(?:{_CONT_PLAIN}|{_CONT_JSON})*+(?!\\t)(?=\S))"
+        # A JSON tab after a continuation means the value is on the next line
+        # (``mysql -p`` prompts). The tab is only rejected after a continuation,
+        # so a plain attached password that starts with ``\t`` is still a value
+        # (gptme/gptme-contrib#3711).
+        rf"|{_MYSQL}{_same_command(_MYSQL, escapes=escapes)}-p(?:"
+        rf"(?:(?:{_CONT_PLAIN}|{_CONT_JSON})(?:{_CONT_PLAIN}|{_CONT_JSON})*+(?!\\t)"
+        rf"|(?!(?:{_CONT_PLAIN}|{_CONT_JSON}))(?=\S))))"
     )
 
 
