@@ -465,6 +465,50 @@ def test_fallback_shape_missing_workflow_name_does_not_supersede() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("template", "replacements", "expected"),
+    [
+        # gptme/gptme#7007: two events at once, the first run cancelled before its
+        # matrix was expanded, the second one green.
+        (
+            "Test (${{ matrix.shard }}/4)",
+            [("Test (1/4)", "SUCCESS"), ("Test (2/4)", "SUCCESS")],
+            "green",
+        ),
+        (
+            "API tests with ${{ matrix.model }}",
+            [("API tests with a/b", "SUCCESS")],
+            "green",
+        ),
+        # Red or cancelled shards of the replacement still count.
+        (
+            "Test (${{ matrix.shard }}/4)",
+            [("Test (1/4)", "SUCCESS"), ("Test (2/4)", "FAILURE")],
+            "bad",
+        ),
+        (
+            "Test (${{ matrix.shard }}/4)",
+            [("Test (1/4)", "SUCCESS"), ("Test (2/4)", "CANCELLED")],
+            "bad",
+        ),
+        # Another job, and a name that is nothing but a placeholder.
+        ("Test (${{ matrix.shard }}/4)", [("Test (1/2)", "SUCCESS")], "bad"),
+        ("${{ matrix.os }}", [("lint", "SUCCESS")], "bad"),
+    ],
+)
+def test_unexpanded_matrix_job_is_superseded_by_its_shards(
+    template: str, replacements: list[tuple[str, str]], expected: str
+) -> None:
+    old = _fallback_entry("CANCELLED", "2026-12-24T13:05:21Z", "Test") | {
+        "name": template
+    }
+    new = [
+        _fallback_entry(conclusion, "2026-12-24T15:23:24Z", "Test") | {"name": name}
+        for name, conclusion in replacements
+    ]
+    assert _classify([old, *new]) == expected
+
+
 def test_pr_3472_shape_is_inflight_not_green() -> None:
     """The real stranded PR: mostly green, one CANCELLED, three QUEUED for hours.
 
