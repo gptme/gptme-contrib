@@ -41,7 +41,8 @@ def test_unparseable_date_ranks_oldest_in_list_and_thread(
     listed = [subject for _, subject, _ in agent.list_messages("inbox")]
     assert listed == ["bad", "root"]
     thread = [m["id"] for m in agent.get_thread_messages("<root@example.com>")]
-    assert thread == ["<bad@example.com>", "<root@example.com>"]
+    # a reply with a garbage Date stays after the message it answers
+    assert thread == ["<root@example.com>", "<bad@example.com>"]
 
 
 def test_thread_structure_shows_raw_unparseable_date(
@@ -53,6 +54,20 @@ def test_thread_structure_shows_raw_unparseable_date(
 
     assert result.exit_code == 0, result.output
     assert f"{GARBAGE[:16]} | alice@example.com" in result.output
+
+
+def test_thread_structure_shows_unknown_for_empty_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path, monkeypatch)
+    bad = tmp_path / "workspace" / "email" / "inbox" / "bad_at_example.com.md"
+    bad.write_text(bad.read_text().replace(f"Date: {GARBAGE}\n", "Date:\n"))
+
+    result = CliRunner().invoke(cli, ["thread", "<root@example.com>", "--structure"])
+
+    assert result.exit_code == 0, result.output
+    assert "| alice@example.com" in result.output
+    assert "[inbox  ] Unknown | alice@example.com" in result.output
 
 
 def test_thread_stats_leaves_unparseable_date_out_of_range(

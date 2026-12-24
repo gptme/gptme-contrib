@@ -1947,9 +1947,18 @@ class AgentEmail:
         return last_valid_id
 
     def _collect_thread_messages(
-        self, message_id: str, collected: list[dict], seen: set[str]
+        self,
+        message_id: str,
+        collected: list[dict],
+        seen: set[str],
+        parent_timestamp: datetime | None = None,
     ) -> None:
-        """Recursively collect all messages in a thread."""
+        """Recursively collect all messages in a thread.
+
+        A reply whose Date is unparseable inherits its parent's timestamp, so the
+        stable sort in ``get_thread_messages`` keeps it after the message it
+        answers instead of ranking it before it as the oldest mail.
+        """
         if message_id in seen:
             return
 
@@ -1961,6 +1970,9 @@ class AgentEmail:
 
             # Parse timestamp for sorting
             timestamp = self._parse_email_date(headers.get("Date", ""))
+            # year 1 is the unparseable-date sentinel
+            if timestamp.year == 1 and parent_timestamp is not None:
+                timestamp = parent_timestamp
 
             # Find which folder this message is in
             folder = self._find_message_folder(message_id)
@@ -1978,7 +1990,7 @@ class AgentEmail:
             # Find all replies to this message
             replies = self._find_replies_to(message_id)
             for reply_id in replies:
-                self._collect_thread_messages(reply_id, collected, seen)
+                self._collect_thread_messages(reply_id, collected, seen, timestamp)
 
         except ValueError:
             # Message not found, skip

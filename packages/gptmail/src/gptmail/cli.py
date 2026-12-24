@@ -573,7 +573,7 @@ def thread(message_id: str, structure: bool = False, stats: bool = False) -> Non
                 parsed_date = email._parse_email_date(date)
                 # year 1 is the unparseable-date sentinel: show the header text
                 if parsed_date.year == 1:
-                    date = date[:16]
+                    date = date[:16] or "Unknown"
                 else:
                     date = parsed_date.strftime("%Y-%m-%d %H:%M")
 

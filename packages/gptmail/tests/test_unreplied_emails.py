@@ -358,7 +358,7 @@ def test_list_messages_ranks_malformed_dates_oldest(agent: AgentEmail) -> None:
     ]
 
 
-def test_get_thread_messages_ranks_malformed_dates_oldest(agent: AgentEmail) -> None:
+def test_get_thread_messages_keeps_malformed_date_reply_after_parent(agent: AgentEmail) -> None:
     inbox = agent.email_dir / "inbox"
     sent = agent.email_dir / "sent"
 
@@ -385,7 +385,7 @@ def test_get_thread_messages_ranks_malformed_dates_oldest(agent: AgentEmail) -> 
 
     thread_messages = agent.get_thread_messages(root_id)
 
-    assert [message["id"] for message in thread_messages] == [reply_id, root_id]
+    assert [message["id"] for message in thread_messages] == [root_id, reply_id]
 
 
 def test_inbound_recipient_role_ignores_body_to_line() -> None:
