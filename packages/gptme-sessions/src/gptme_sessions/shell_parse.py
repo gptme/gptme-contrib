@@ -839,6 +839,10 @@ _PR_CREATE_WRAPPER = "safe-pr-create.sh"
 # backslashes before the newline is escaped backslashes, and the newline stays.
 _LINE_CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# git subcommands that report refs and paths, never a line that is only a PR URL.
+_GIT_NO_URL_LINE = frozenset(
+    {"add", "branch", "checkout", "commit", "fetch", "push", "rebase", "remote", "rm", "status"}
+)
 # Pipes that only trim the creation output (`... 2>&1 | tail -3`).
 _OUTPUT_TRIMMERS = ("tail", "head", "cat")
 _TRIMMER_VALUE_OPTS = {
@@ -898,6 +902,48 @@ def _raw_tokens(command: str) -> list[str]:
         return []
 
 
+def _is_silent_step(step: list[str]) -> bool:
+    """True when one simple command cannot print a line that is only a PR URL."""
+    if any(
+        token.strip("\n") in ("|", "&", "|&") and not _is_redirect_amp(step, i)
+        for i, token in enumerate(step)
+    ) or any(token in ("(", ")") or _paren_delta(token) for token in step):
+        return False
+    while step and _ASSIGNMENT.match(step[0]):
+        step = step[1:]
+    if not step or step == ["true"]:
+        return True
+    if step[0] == "cd":
+        return len(step) == 2
+    if step[0] != "git":
+        return False
+    args = step[1:]
+    while len(args) > 2 and args[0] == "-C":
+        args = args[2:]
+    return bool(args) and args[0] in _GIT_NO_URL_LINE
+
+
+def _only_silent_steps(prefix: list[str]) -> bool:
+    """True when everything before the create is a silent step that lets it run.
+
+    ``STEP || create`` is refused: the create runs only when STEP fails, so a
+    successful command with no output would not show that it ran.
+    """
+    if not prefix:
+        return True
+    if prefix[-1].strip("\n") not in ("", ";", "&&"):
+        return False
+    step: list[str] = []
+    for token in prefix:
+        if token.strip("\n") in ("", ";", "&&", "||"):
+            if not _is_silent_step(step):
+                return False
+            step = []
+        else:
+            step.append(token)
+    return True
+
+
 def has_pr_create_command(command: str) -> bool:
     """Conservatively recognize ``gh pr create`` or ``safe-pr-create.sh`` as the final command.
 
@@ -930,19 +976,14 @@ def has_pr_create_command(command: str) -> bool:
             width = pos - index + 1
         else:
             continue
-        # Only a silent directory change may precede creation. Arbitrary prior
-        # commands can print existing PR URLs into the same successful result.
+        # Only silent steps (cd, assignments, git add/commit/push) may precede
+        # creation. Arbitrary prior commands can print existing PR URLs into the
+        # same successful result.
         # ``NAME=value`` words before the command only set its environment.
         start = index
         while start and _ASSIGNMENT.match(tokens[start - 1]):
             start -= 1
-        prefix = tokens[:start]
-        if prefix and not (
-            len(prefix) == 3
-            and prefix[0] == "cd"
-            and prefix[1].startswith("/")
-            and prefix[2] in (";", "&&", "\n")
-        ):
+        if not _only_silent_steps(tokens[:start]):
             continue
         end = index + width
         while end < len(tokens) and (

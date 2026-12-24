@@ -484,3 +484,48 @@ class TestHasPrCreateCommandContinuationsAndEnv:
         from gptme_sessions.shell_parse import has_pr_create_command
 
         assert has_pr_create_command(cmd) is expected
+
+
+class TestHasPrCreateCommandAfterGitSteps:
+    """Steps that cannot print a PR URL line may precede the create."""
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "cd /tmp/w && git push -u fork fix/x && gh pr create --fill",
+            "cd /tmp/w && git add a.py && git commit -m 'fix: x' && git push && gh pr create --fill",
+            "git fetch origin && git rebase origin/master && git push && gh pr create --fill",
+            'WT=/tmp/w\ncd "$WT"\ngit push -u origin fix/x\n/h/safe-pr-create.sh --repo a/b\n',
+            'WT=/tmp/w; git -C "$WT" push 2>&1; gh pr create --fill',
+            "cd /tmp/w && git branch --unset-upstream 2>/dev/null || true && git push && gh pr create",
+            'git commit -m "$(cat msg.txt)" && git push && gh pr create --fill',
+        ],
+    )
+    def test_credited(self, cmd):
+        from gptme_sessions.shell_parse import has_pr_create_command
+
+        assert has_pr_create_command(cmd) is True
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            # These can print a saved or existing PR URL
+            "git push && gh pr list --json url --jq '.[].url' && gh pr create --fill",
+            "git log -1 --format=%b && gh pr create --fill",
+            "git -C /tmp/w show HEAD:url.txt && gh pr create --fill",
+            "git push | tee url.txt && gh pr create --fill",
+            "git push & cat url.txt; gh pr create --fill",
+            "(git push; cat url.txt) && gh pr create --fill",
+            "cd /tmp/w && cat url.txt && gh pr create --fill",
+            # The create need not have run
+            "git push || gh pr create --fill",
+            "true || gh pr create --fill",
+            # Still a lookup after the create, and still a dry run
+            "git push && gh pr create --fill; gh pr view --json url --jq .url",
+            "git push && gh pr create --dry-run",
+        ],
+    )
+    def test_not_credited(self, cmd):
+        from gptme_sessions.shell_parse import has_pr_create_command
+
+        assert has_pr_create_command(cmd) is False
