@@ -974,6 +974,16 @@ def parse_recur_interval(recur: str) -> timedelta | None:
     return None  # cron or unrecognised — caller decides
 
 
+def resets_on_done(recur: object) -> bool:
+    """Whether marking a task with this ``recur`` done resets it to waiting.
+
+    The one predicate for both the reset in ``mutate_task`` and the done gates
+    that exempt a resetting task. A cron or malformed recur parses to None, so
+    the task stays in done and is gated like any other.
+    """
+    return bool(recur) and parse_recur_interval(str(recur)) is not None
+
+
 def is_cron_recur_expression(recur: str) -> bool:
     """Return True for cron-like recur: strings we accept but do not yet compute.
 

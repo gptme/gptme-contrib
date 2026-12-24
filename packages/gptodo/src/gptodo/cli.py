@@ -154,7 +154,7 @@ from gptodo.utils import (
     has_new_activity,
     is_task_ready,
     is_valid_recur_value,
-    parse_recur_interval,
+    resets_on_done,
     KNOWN_FRONTMATTER_FIELDS,
     lint_frontmatter_fields,
     resolve_known_frontmatter_fields,
@@ -2990,7 +2990,7 @@ def edit(
         for op, field, value in changes:
             if op == "set" and field == "recur":
                 recur = value
-        return bool(recur) and parse_recur_interval(str(recur)) is not None
+        return resets_on_done(recur)
 
     pending_done = []
     pending_ids = []

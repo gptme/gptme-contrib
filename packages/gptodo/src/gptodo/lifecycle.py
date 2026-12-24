@@ -35,8 +35,8 @@ from gptodo.utils import (
     is_valid_recur_value,
     load_tasks,
     normalize_state,
-    parse_recur_interval,
     parse_wait,
+    resets_on_done,
     skipped_subtask_items,
     validate_task_file,
 )
@@ -413,7 +413,7 @@ def transform_post(
     # permanent traceability.
     # cancelled is terminal regardless of recur. A done task only escapes the
     # terminal path when the recurrence reset below actually fires, and that
-    # reset is gated on parse_recur_interval() — so gate the *completed stamp*
+    # reset is gated on resets_on_done() — so gate the *completed stamp*
     # on the same parse rather than on the truthiness of recur:. Values the
     # parser rejects (malformed strings, and cron expressions, which are
     # documented-valid but not yet computed) leave the task sitting in done, so
@@ -429,11 +429,7 @@ def transform_post(
     # values are not a recurrence at all, so they are cleaned like any terminal
     # task.
     recur = post.metadata.get("recur")
-    _will_recur = (
-        post.metadata.get("state") == "done"
-        and recur is not None
-        and parse_recur_interval(str(recur)) is not None
-    )
+    _will_recur = post.metadata.get("state") == "done" and resets_on_done(recur)
     _recur_is_valid = recur is not None and is_valid_recur_value(str(recur))
     _is_terminal_nonrecurring = post.metadata.get("state") == "cancelled" or (
         post.metadata.get("state") == "done" and not _will_recur
@@ -531,11 +527,7 @@ def transform_post(
 
     if any(op == "set" and field == "state" and value == "done" for op, field, value in changes):
         recur = post.metadata.get("recur")
-        if (
-            post.metadata.get("state") == "done"
-            and recur
-            and parse_recur_interval(str(recur)) is not None
-        ):
+        if post.metadata.get("state") == "done" and resets_on_done(recur):
             next_wait = advance_wait(parse_wait(post.metadata.get("wait")), str(recur), now=now)
             wait_iso = next_wait.isoformat()
             post.metadata.update(
