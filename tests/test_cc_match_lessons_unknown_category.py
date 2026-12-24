@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -21,20 +22,9 @@ CATEGORY_VARS = (
 )
 
 
-@pytest.mark.parametrize(
-    "category, setting, gated_fires",
-    [
-        (None, None, False),
-        (None, "exclude", False),
-        (None, "include", True),
-        ("code", "include", False),  # a known category still applies the gate
-        ("social", None, True),
-    ],
-)
-def test_unknown_category_setting(
-    tmp_path: Path, category: str | None, setting: str | None, gated_fires: bool
-) -> None:
-    """The hook, run as Claude Code runs it, in a workspace with two lessons."""
+@pytest.fixture
+def ws(tmp_path: Path) -> Path:
+    """A workspace with a gated and an ungated lesson for the same keyword."""
     ws = tmp_path / "ws"
     (ws / "lessons").mkdir(parents=True)
     (ws / "gptme.toml").write_text('[lessons]\ndirs = ["lessons"]\n')
@@ -43,12 +33,17 @@ def test_unknown_category_setting(
             f"---\nmatch:\n  keywords:\n    - frobnicate the widget\n{gate}"
             f"status: active\n---\n# Lesson {name}\n\nBody of {name}.\n"
         )
-    (ws / ".claude").mkdir()
-    (ws / ".claude" / "hooks").symlink_to(HOOK_DIR)
+    # A copy, not a link: the hook looks for its workspace above its real path,
+    # and this checkout may itself sit inside an agent workspace.
+    shutil.copytree(HOOK_DIR, ws / ".claude" / "hooks")
+    return ws
 
+
+def _run(ws: Path, session: str, category: str | None, setting: str | None) -> str:
+    """The text the hook injects, run as Claude Code runs it."""
     drop = (*CATEGORY_VARS, "MATCH_LESSONS_UNKNOWN_CATEGORY", "HOLDOUT_LESSONS")
     env = {k: v for k, v in os.environ.items() if k not in drop}
-    env["TMPDIR"] = str(tmp_path)
+    env["TMPDIR"] = str(ws.parent)
     if category is not None:
         env["CASCADE_CATEGORY"] = category
     if setting is not None:
@@ -58,7 +53,7 @@ def test_unknown_category_setting(
         input=json.dumps(
             {
                 "hook_event_name": "UserPromptSubmit",
-                "session_id": "s",
+                "session_id": session,
                 "prompt": "frobnicate the widget",
                 "cwd": str(ws),
             }
@@ -71,6 +66,28 @@ def test_unknown_category_setting(
         check=True,
     )
     output = json.loads(result.stdout)["hookSpecificOutput"]
-    context = output.get("additionalContext", "")
-    assert "Body of free." in context, result.stderr
+    return str(output.get("additionalContext", ""))
+
+
+@pytest.mark.parametrize(
+    "category, setting, gated_fires",
+    [
+        (None, None, False),
+        (None, "exclude", False),
+        (None, "include", True),
+        ("code", "include", False),  # a known category still applies the gate
+        ("social", None, True),
+    ],
+)
+def test_unknown_category_setting(
+    ws: Path, category: str | None, setting: str | None, gated_fires: bool
+) -> None:
+    context = _run(ws, "s", category, setting)
+    assert "Body of free." in context
     assert ("Body of gated." in context) is gated_fires
+
+
+def test_turning_the_setting_on_is_not_a_repeated_prompt(ws: Path) -> None:
+    """The fixed-prompt window must not hide the lessons the setting adds."""
+    assert "Body of gated." not in _run(ws, "s1", None, None)
+    assert "Body of gated." in _run(ws, "s2", None, "include")
