@@ -664,3 +664,22 @@ class TestFanInDoneGate:
         )
         assert result is not None
         assert post.metadata["state"] == "done"
+
+    def test_interval_recur_parent_is_exempt_like_edit(self, tmp_path):
+        """A parseable `recur` resets to waiting, so `edit` exempts the criterion; fan-in must too."""
+        _, post = self._fan_in(
+            tmp_path, {"success_criterion": "p99 below 200ms", "recur": "7d"}, "- [x] done\n"
+        )
+        # Not held by the gate: the transition runs and the reset leaves the parent waiting.
+        assert post.metadata["state"] == "waiting"
+
+    def test_cron_recur_parent_is_gated_like_edit(self, tmp_path):
+        """A cron `recur` is not reset by gptodo, so it would stay done: the gate applies."""
+        with pytest.warns(UserWarning, match="success_criterion has no `verified` evidence"):
+            result, post = self._fan_in(
+                tmp_path,
+                {"success_criterion": "p99 below 200ms", "recur": "0 9 * * 1"},
+                "- [x] done\n",
+            )
+        assert result is None
+        assert post.metadata["state"] == "active"
