@@ -414,7 +414,8 @@ workspace can put one command on a timer instead of writing its own evaluator:
   stamps `gate.escalated` and reports the task once, after which the owner
   decides; `drop` cancels the task with a notice appended to its body.
 - A gate belongs to one waiting spell. When the task leaves `waiting`, by the sweep
-  or by an edit, `gate:` is removed along with `waiting_for`. A gate written later
+  or by an edit, `gate:` is removed along with `waiting_for`, and so is the `probe:`
+  of an `event` gate. A gate written later
   is a new one, with its own single deadline push.
 - Without `--apply` nothing in `tasks/` is written; planned actions are shown.
 - Ungated waiting tasks are evaluated and reported, never released.

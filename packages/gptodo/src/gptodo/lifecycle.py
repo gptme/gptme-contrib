@@ -317,10 +317,18 @@ def transform_post(
             "waiting_since",
             "wait_kind",
             "recheck_after",
-            "gate",
         ):
             if _blocker_field not in _explicit:
                 post.metadata.pop(_blocker_field, None)
+        if "gate" not in _explicit:
+            _gate = post.metadata.pop("gate", None)
+            # An event gate is its probe:, so the two end together.
+            if (
+                isinstance(_gate, dict)
+                and _gate.get("kind") == "event"
+                and "probe" not in _explicit
+            ):
+                post.metadata.pop("probe", None)
     # Auto-set waiting_since only when THIS edit explicitly sets state to waiting
     # AND waiting_for is either already present or being set in the same edit.
     # Guarding on waiting_for prevents an injected waiting_since from triggering

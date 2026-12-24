@@ -63,3 +63,20 @@ def test_gate_set_in_the_releasing_edit_is_kept(tmp_path: Path) -> None:
     path = _write(tmp_path / "tasks", "t", waiting_for="x")
     mutate_task(path, [("set", "state", "todo"), ("set", "gate", gate)])
     assert _meta(path)["gate"] == gate
+
+
+def test_event_gate_takes_its_probe_with_it(tmp_path: Path) -> None:
+    gate = {"kind": "event", "deadline": PAST}
+    path = _write(tmp_path / "tasks", "t", waiting_for="x", gate=gate, probe="true")
+    mutate_task(path, [("set", "state", "todo")])
+    assert "gate" not in _meta(path) and "probe" not in _meta(path)
+
+    new = {"kind": "pr", "ref": "o/r#1"}
+    mutate_task(path, [("set", "state", "waiting"), ("set", "gate", new)])
+    assert _meta(path)["gate"] == new
+
+
+def test_probe_without_a_gate_survives_release(tmp_path: Path) -> None:
+    path = _write(tmp_path / "tasks", "t", waiting_for="x", probe="true")
+    mutate_task(path, [("set", "state", "todo")])
+    assert _meta(path)["probe"] == "true"
