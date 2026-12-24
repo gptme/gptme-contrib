@@ -275,6 +275,10 @@ _FILLER_WORDS = frozenset(
 )
 
 
+# Words that can precede the verb of a request: "please click the button".
+_LEADING_WORDS = {"please", "then", "now"}
+
+
 def _act_target_matches(
     query: str, element: dict[str, Any], elements: list[dict[str, Any]]
 ) -> bool:
@@ -304,9 +308,13 @@ def _act_target_matches(
     label = name_tokens - _FILLER_WORDS - _ROLE_WORDS
     # "click the button": the lone action word is the verb, not a label, so a
     # button named "Click" gets no head start over the page's other buttons.
-    first = next(
-        (w for w in re.findall(r"\w+", query.lower()) if w not in _FILLER_WORDS), ""
-    )
+    # Only a word that opens the request is the verb: in "the submit button"
+    # or "submit button" it is the label, and the role-only rule must not
+    # pick a page's only button for it.
+    words = [w for w in re.findall(r"\w+", query.lower()) if w not in _LEADING_WORDS]
+    first = words[0] if words else ""
+    if len(words) > 1 and words[1] in _ROLE_WORDS:
+        first = ""
     verb_only = bool(q_tokens & _ROLE_WORDS) and descriptive == {first}
     if not verb_only and descriptive & name_tokens and label <= descriptive:
         return True

@@ -738,6 +738,9 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         # An action word past the verb is a label, and it names neither the
         # page's only button nor any other element.
         ('- button "Delete account" [ref=e1]\n', "press the submit button"),
+        # Without a verb the action word is the label too, wherever it sits.
+        ('- button "Delete account" [ref=e1]\n', "the submit button"),
+        ('- button "Delete account" [ref=e1]\n', "submit button"),
         (
             '- link "Home" [ref=e1]\n- button "Delete account" [ref=e2]\n',
             "click the open button",
@@ -797,11 +800,23 @@ def test_act_string_form_refuses_unnamed_element(
             "click the big blue cancel button",
             "[ref=e1]",
         ),
-        # The docstring's own example: only locative words besides the label.
+        # A request may open with "please" before its verb.
         (
-            '- button "Submit" [ref=e1]\n',
+            '- link "Home" [ref=e1]\n- button "Delete account" [ref=e2]\n',
+            "please click the button",
+            "[ref=e2]",
+        ),
+        # The docstring's own example: only locative words besides the label.
+        # A second button keeps the role-only rule from passing it instead.
+        (
+            '- button "Cancel" [ref=e1]\n- button "Submit" [ref=e2]\n',
             "the submit button at the bottom of the form",
-            "[ref=e1]",
+            "[ref=e2]",
+        ),
+        (
+            '- button "Cancel" [ref=e1]\n- button "Submit" [ref=e2]\n',
+            "submit button",
+            "[ref=e2]",
         ),
         # A boosted unrelated button that shares a noun loses to the named link.
         (
