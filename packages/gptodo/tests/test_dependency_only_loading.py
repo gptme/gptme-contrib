@@ -1,5 +1,6 @@
 """Dependency-only archive loads must avoid unused body scans, not parsing."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -149,7 +150,11 @@ def _run_in_fresh_store(root: Path, argv: list[str], monkeypatch) -> tuple[int, 
     monkeypatch.chdir(root)
     result = CliRunner().invoke(cli, argv)
     output = result.output.replace(str(root), "<ROOT>")
-    files = {p.name: p.read_text() for p in sorted(tasks.glob("*.md"))}
+    # ``claim`` stamps assigned_at from the wall clock; two runs can straddle a second.
+    files = {
+        p.name: re.sub(r"(?m)^(assigned_at:).*$", r"\1 <NOW>", p.read_text())
+        for p in sorted(tasks.glob("*.md"))
+    }
     return result.exit_code, output, files
 
 
