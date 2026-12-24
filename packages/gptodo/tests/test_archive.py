@@ -933,3 +933,82 @@ def test_dry_run_does_not_repair(repo: Path, monkeypatch: pytest.MonkeyPatch) ->
     (tasks / "archive" / ".rebase-pending").write_text("old.md\n")
     _archive_json(repo, monkeypatch, "--dry-run")
     assert "(./live.md)" in old.read_text()
+
+
+# ---------- Repair resolves like rebase_links (gptme/gptme-contrib#3846) -------
+
+
+def _kill_on_second_rebase(monkeypatch: pytest.MonkeyPatch) -> None:
+    import gptodo.archive as archive_mod
+
+    real_replace = archive_mod._replace_text
+    calls = [0]
+
+    def killed(path: Path, text: str) -> None:
+        calls[0] += 1
+        if calls[0] == 2:
+            raise KeyboardInterrupt
+        real_replace(path, text)
+
+    monkeypatch.setattr(archive_mod, "_replace_text", killed)
+
+
+@pytest.mark.parametrize(
+    "layout, link, rebased",
+    [
+        # Same path in tasks/ and at the root: tasks/ wins, as in rebase_links.
+        ("root", "README.md", "../README.md"),
+        # An older archive/live.md sits next to the live tasks/live.md.
+        ("archive", "./live.md", "../live.md"),
+    ],
+)
+def test_repair_prefers_the_tasks_target_like_an_uninterrupted_run(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, layout: str, link: str, rebased: str
+) -> None:
+    tasks = repo / "tasks"
+    archive = tasks / "archive"
+    _write(tasks, "live", "active")
+    (tasks / "README.md").write_text("tasks readme\n")
+    if layout == "root":
+        (repo / "README.md").write_text("root readme\n")
+    else:
+        archive.mkdir()
+        _write(archive, "live", "done")
+    for name in ("a", "b"):
+        _write(tasks, name, "done", f"completed: '{_ago(30)}'", f"See [x]({link}#top).\n")
+    _commit_all(repo)
+
+    with monkeypatch.context() as patch:
+        _kill_on_second_rebase(patch)
+        first = _run(repo, monkeypatch, "archive", "--older-than", "0")
+    assert "Aborted!" in first.output
+    texts = {n: (archive / f"{n}.md").read_text() for n in ("a", "b")}
+    [done] = [n for n in ("a", "b") if f"({rebased}#top)" in texts[n]]
+    [stranded] = [n for n in ("a", "b") if f"({link}#top)" in texts[n]]
+    # The rebased file left the list before the kill; only the stranded one is pending.
+    assert (archive / ".rebase-pending").read_text().split() == [f"{stranded}.md"]
+
+    again = _archive_json(repo, monkeypatch, "--older-than", "0")
+    assert again["errors"] == []
+    assert again["repaired"] == [f"archive/{stranded}.md"]
+    assert not (archive / ".rebase-pending").exists()
+    for name in ("a", "b"):
+        assert f"See [x]({rebased}#top).\n" in (archive / f"{name}.md").read_text(), name
+
+
+def test_rebased_file_is_not_repaired_again(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A killed run's rebased file keeps ``../README.md``, not a doubled ``../../README.md``."""
+    tasks = repo / "tasks"
+    archive = tasks / "archive"
+    (repo / "README.md").write_text("root readme\n")
+    (tasks / "README.md").write_text("tasks readme\n")
+    for name in ("a", "b"):
+        _write(tasks, name, "done", f"completed: '{_ago(30)}'", "[r](README.md)\n")
+    _commit_all(repo)
+
+    with monkeypatch.context() as patch:
+        _kill_on_second_rebase(patch)
+        _run(repo, monkeypatch, "archive", "--older-than", "0")
+    _archive_json(repo, monkeypatch, "--older-than", "0")
+    for name in ("a", "b"):
+        assert "[r](../README.md)\n" in (archive / f"{name}.md").read_text(), name

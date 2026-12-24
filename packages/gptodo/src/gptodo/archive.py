@@ -632,17 +632,25 @@ def apply_archive(plan: ArchivePlan, tasks_dir: Path, *, repo_root: Optional[Pat
 
     move_map = {cand.task.path.resolve(): dest.resolve() for cand, dest, _ in moved.values()}
     unrebased: List[str] = []
+    # Take each file off the pending list once its links are rebased: the
+    # repair reads links as written for tasks/, so it must not see a file
+    # whose links already point from archive/.
+    to_rebase = {dest.name for _, dest, _ in moved.values()} | set(repair_failed)
     for cand, dest, record in moved.values():
         plan.moved.append(record)
         try:
             text = dest.read_text(encoding="utf-8")
             new_text = rebase_links(text, cand.task.path.parent, archive_dir, move_map, repo_root)
-            if new_text == text:
-                continue
-            _replace_text(dest, new_text)
+            if new_text != text:
+                _replace_text(dest, new_text)
         except OSError as exc:
             plan.errors.append({"id": record["id"], "error": f"moved, links not rebased: {exc}"})
             unrebased.append(dest.name)
+            continue
+        to_rebase.discard(dest.name)
+        # A failed write keeps a longer list; the write after the loop reports it.
+        _write_pending(pending, sorted(to_rebase))
+        if new_text == text:
             continue
         record["links_rebased"] = True
         if record["method"] == "git mv":
@@ -694,13 +702,19 @@ def _pending_names(pending: Path) -> List[str]:
 def repair_unrebased_links(text: str, tasks_dir: Path, archive_dir: Path, repo_root: Path) -> str:
     """Rebase the links an interrupted archive run moved but never rewrote.
 
-    The file sits directly under ``archive/`` and came from ``tasks/``. A relative link
-    that resolves neither from ``archive/`` nor from the repository root, but
-    does resolve from ``tasks/``, is still written for its old place, so it is
-    rewritten relative to ``archive/``. A link to a task that was itself archived
-    points at its archived file, from the root if it was written from the root.
-    A link that is broken from every place is left alone, as are links inside
-    code, absolute paths and URLs.
+    The file sits directly under ``archive/`` and came from ``tasks/``. Links
+    resolve in the order ``rebase_links`` uses, so the result is what an
+    uninterrupted run would have written: a relative link that resolves from
+    ``tasks/`` is rewritten relative to ``archive/``, even when the same path
+    also exists in ``archive/`` or at the repository root. A link that resolves
+    only from ``archive/`` or the root is left alone. A link to a task that was
+    itself archived points at its archived file, from the root if it was
+    written from the root. A link that is broken from every place is left
+    alone, as are links inside code, absolute paths and URLs.
+
+    The text must not have been rebased yet: a rebased ``../X`` would be read
+    from ``tasks/`` again. ``apply_archive`` takes each file off the pending
+    list once its links are rebased, so only unrebased files reach this.
     """
 
     def new_dest(target: str) -> Optional[str]:
@@ -714,6 +728,12 @@ def repair_unrebased_links(text: str, tasks_dir: Path, archive_dir: Path, repo_r
         file_part, suffix = target[:cut], target[cut:]
         if not file_part:
             return None
+        old_target = (tasks_dir / file_part).resolve()
+        if old_target.exists():
+            rel = os.path.relpath(old_target, archive_dir.resolve()).replace(os.sep, "/")
+            if file_part.endswith("/") and not rel.endswith("/"):
+                rel += "/"
+            return None if rel == file_part else rel + suffix
         if (archive_dir / file_part).exists() or (repo_root / file_part).exists():
             return None
         for old_base, new_base in ((tasks_dir, archive_dir), (repo_root, repo_root)):
