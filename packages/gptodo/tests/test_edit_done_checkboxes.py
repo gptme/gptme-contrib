@@ -391,3 +391,120 @@ def test_same_edit_subtask_todo_counts_as_pending(tmp_path, monkeypatch):
     assert result.exit_code != 0, result.output
     assert "unresolved checkbox" in result.output
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("bullet", ["*", "+", "1.", "2)", "> *", "  +", "2. -"])
+@pytest.mark.parametrize("box", ["[ ]", "[-]", "[SKIP]", "🏃"])
+def test_set_subtask_ticks_every_bullet_the_gate_counts(tmp_path, monkeypatch, bullet, box):
+    """The done gate refuses these items, so ``--set-subtask`` must be able to tick them."""
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": f"{bullet} {box} ship release"})
+    result = CliRunner().invoke(
+        cli,
+        ["edit", "task", "--set-subtask", "ship release", "done", "--set", "state", "done"],
+    )
+    assert result.exit_code == 0, result.output
+    post = frontmatter.load(path)
+    assert post["state"] == "done"
+    assert f"{bullet} [x] ship release" in post.content
+
+
+@pytest.mark.parametrize(
+    ("line", "selector", "expected"),
+    [
+        ("- [SKIP] support foo()", "support", "- [x] support foo()"),
+        ("- [SKIP] port helper (v2)", "port helper", "- [x] port helper (v2)"),
+        ("- [-] port helper (deferred: see (issue #5))", "port helper", "- [x] port helper"),
+    ],
+)
+def test_set_subtask_strips_a_reason_only_from_the_dash_skip_marker(
+    tmp_path, monkeypatch, line, selector, expected
+):
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": line})
+    result = CliRunner().invoke(cli, ["edit", "task", "--set-subtask", selector, "done"])
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(path).content.splitlines()[-1] == expected
+
+
+def test_set_subtask_toggles_only_the_leading_checkbox(tmp_path, monkeypatch):
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": "* [ ] document the - [ ] ~~old~~ form"})
+    result = CliRunner().invoke(cli, ["edit", "task", "--set-subtask", "document", "done"])
+    assert result.exit_code == 0, result.output
+    assert "* [x] document the - [ ] ~~old~~ form" in frontmatter.load(path).content
+
+
+def test_fenced_example_is_not_a_subtask_anywhere(tmp_path, monkeypatch):
+    """The gate ignores fenced examples, so the listings must not report them as open."""
+    make_tasks(tmp_path, monkeypatch, {"task": "- [x] real work\n\n```\n- [ ] example item\n```"})
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code == 0, result.output
+
+    unresolved = CliRunner().invoke(cli, ["check", "--done-unresolved"])
+    assert unresolved.exit_code == 0, unresolved.output
+    assert "No done tasks with open or skipped items" in unresolved.output
+    listed = CliRunner().invoke(cli, ["list", "--json"])
+    assert '"total": 1' in listed.output, listed.output
+
+
+def test_unicode_line_separator_does_not_create_a_checkbox(tmp_path, monkeypatch):
+    """``\\u2028`` (pasted from a browser) is not a newline to ``--set-subtask``, so the gate must not count it."""
+    make_tasks(tmp_path, monkeypatch, {"task": "- [x] real\nnotes\u2028- [ ] ship release"})
+    listed = CliRunner().invoke(cli, ["list", "--json"])
+    assert '"total": 1' in listed.output, listed.output
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code == 0, result.output
+
+
+def test_unicode_line_separator_does_not_create_a_skipped_item(tmp_path, monkeypatch):
+    """A ``[-]`` after ``\\u2028`` is not a line to ``--set-subtask``, so the gate must not demand a follow-up for it."""
+    make_tasks(
+        tmp_path, monkeypatch, {"task": "- [x] real\nnotes\u2028- [-] dropped (deferred: later)"}
+    )
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code == 0, result.output
+
+
+def test_checkbox_nested_in_a_numbered_item_blocks_completion(tmp_path, monkeypatch):
+    """GitHub renders ``2. - [ ] step`` as a checkbox, so an open one is open work."""
+    make_tasks(tmp_path, monkeypatch, {"task": "1. - [x] first\n2. - [ ] second"})
+    listed = CliRunner().invoke(cli, ["list", "--json"])
+    assert '"total": 2' in listed.output, listed.output
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code != 0
+    assert "1 unresolved checkbox" in result.output
+
+
+def test_recurring_task_reopens_a_checkbox_nested_in_a_numbered_item(tmp_path, monkeypatch):
+    (path,) = make_tasks(
+        tmp_path, monkeypatch, {"task": "1. - [x] first\n2. - [x] second"}, extra="recur: 7d\n"
+    )
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code == 0, result.output
+    assert "1. - [ ] first\n2. - [ ] second" in frontmatter.load(path).content
+
+
+def test_set_subtask_ignores_a_fenced_copy_of_the_item(tmp_path, monkeypatch):
+    fenced = "```\n- [ ] ship release\n```"
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": f"{fenced}\n\n- [ ] ship release"})
+    args = ["edit", "task", "--set-subtask", "ship release", "done"]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert f"{fenced}\n\n- [x] ship release" in frontmatter.load(path).content
+
+
+@pytest.mark.parametrize(
+    "example", ["- item\n  ```\n  code", "> ```\n> code"], ids=["list item", "blockquote"]
+)
+def test_fence_left_open_ends_with_its_container(tmp_path, monkeypatch, example):
+    """GitHub renders the item after the container as a checkbox, so it is open work."""
+    body = f"{example}\n\n- [ ] ship release\n- [-] docs (deferred: later)"
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": body})
+    listed = CliRunner().invoke(cli, ["list", "--json"])
+    assert '"total": 2' in listed.output, listed.output
+    refused = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert refused.exit_code != 0
+    assert "1 unresolved checkbox" in refused.output
+    ticked = CliRunner().invoke(cli, ["edit", "task", "--set-subtask", "ship release", "done"])
+    assert ticked.exit_code == 0, ticked.output
+    assert "- [x] ship release" in frontmatter.load(path).content
+    dropped = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert dropped.exit_code != 0, "the skipped item has no follow-up"

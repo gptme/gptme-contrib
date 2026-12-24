@@ -43,6 +43,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from gptodo.frontmatter_compat import Post as fmPost
+from gptodo.fences import unfenced_lines
 from gptodo.gate import checkable_waiting_for, parse_gate, validate_gate, validate_value
 
 logger = logging.getLogger(__name__)
@@ -1159,20 +1160,9 @@ def check_links(content: str, task_path: Path, repo_root: Path) -> List[str]:
 # markers (``3.``/``3)``) must start their line, so prose such as
 # "version 2. [x]" or "a + [ ] b" never counts.
 _BULLET_OR_NUMBER = r"(?:[-*+]|\d+[.)])"
+# A checkbox may sit in a nested item on the same line: ``2. - [ ] step``.
+_ITEM_PREFIX = rf"(?:{_BULLET_OR_NUMBER}[ \t]+)*{_BULLET_OR_NUMBER}"
 _ITEM_MARKER = r"(?:-|(?m:^)[ \t]*(?:>[ \t]*)?(?:[*+]|\d+[.)]))"
-
-
-def _fence_opening(line: str) -> re.Match[str] | None:
-    """Match a fence opener at the start of an unindented, unquoted line.
-
-    Backtick fence info strings cannot contain backticks: a line like
-    ```bash``` is an inline code span, not a fence opener (mirrors
-    :func:`gptodo.lifecycle.untick_checklist`).
-    """
-    opening = re.match(r"(`{3,}|~{3,})", line)
-    if opening and opening.group(1)[0] == "`" and "`" in line[opening.end() :]:
-        return None
-    return opening
 
 
 def count_subtasks(content: str, *, checklist_only: bool = False) -> SubtaskCount:
@@ -1222,18 +1212,12 @@ def count_subtasks(content: str, *, checklist_only: bool = False) -> SubtaskCoun
         # Completion gates count actual list entries, excluding prose and fenced
         # examples. Normalize titles so embedded checkbox examples do not count.
         entries = []
-        fence = ""
-        for line in content.splitlines():
-            line = re.sub(r"^\s*(?:>\s*)?", "", line)
-            if fence:
-                if re.fullmatch(rf"{re.escape(fence[0])}{{{len(fence)},}}\s*", line):
-                    fence = ""
-                continue
-            opening = _fence_opening(line)
-            if opening:
-                fence = opening.group(1)
-                continue
-            item = re.match(rf"{_BULLET_OR_NUMBER} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
+        # split("\n") like resolve_subtask_lines: splitlines() also breaks on \u2028 etc.,
+        # which would count a checkbox the --set-subtask selector cannot find.
+        lines = content.split("\n")
+        for index, _, _ in unfenced_lines(lines):
+            line = re.sub(r"^\s*(?:>\s*)?", "", lines[index])
+            item = re.match(rf"{_ITEM_PREFIX} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
             if item:
                 marker, title = item.groups()
                 title = "~~skipped~~" if re.match(r"~~.+?~~", title) else "item"
@@ -1300,25 +1284,23 @@ def skipped_subtask_items(content: str) -> list[tuple[str, bool]]:
             items.append((title, accounted))
             current = None
 
-    fence = ""
-    for raw in content.splitlines():
-        unquoted = re.sub(r"^\s*>", "", raw, count=1)
+    # split("\n") like count_subtasks: splitlines() would find a skipped item after a
+    # \u2028 that --set-subtask cannot select.
+    lines = content.split("\n")
+    previous = -1
+    for index, _, _ in unfenced_lines(lines):
+        if index != previous + 1:
+            finish()  # a fenced block ends the item
+        previous = index
+        unquoted = re.sub(r"^\s*>", "", lines[index], count=1)
         indent = len(unquoted) - len(unquoted.lstrip())
         line = unquoted.strip()
-        if fence:
-            if re.fullmatch(rf"{re.escape(fence[0])}{{{len(fence)},}}\s*", line):
-                fence = ""
-            continue
-        opening = _fence_opening(line)
-        item = re.match(rf"{_BULLET_OR_NUMBER} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
+        item = re.match(rf"{_ITEM_PREFIX} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
         list_start = re.match(r"(?:[-+*]|\d+[.)])(?:\s|$)", line)
-        if current is not None and line and not opening and not list_start and indent > current[2]:
+        if current is not None and line and not list_start and indent > current[2]:
             current[1].append(line)
             continue
         finish()
-        if opening:
-            fence = opening.group(1)
-            continue
         if not item:
             continue
         marker, title = item.groups()
@@ -1454,7 +1436,7 @@ def load_task(file: Path) -> Tuple[fmPost, SubtaskCount]:
     """Load a single task file and count its subtasks."""
     frontmatter = _get_frontmatter()
     post = frontmatter.load(file)
-    subtasks = count_subtasks(post.content)
+    subtasks = count_subtasks(post.content, checklist_only=True)
     return post, subtasks
 
 
@@ -1545,7 +1527,12 @@ def load_tasks(
             issues = validate_task_file(file, post)
 
             # Dependency-only consumers do not need body checkbox counts.
-            subtasks = count_subtasks(post.content) if include_subtasks else SubtaskCount(0, 0, 0)
+            # Count like the done gate: fenced examples are not subtasks.
+            subtasks = (
+                count_subtasks(post.content, checklist_only=True)
+                if include_subtasks
+                else SubtaskCount(0, 0, 0)
+            )
 
             # Get state (default to backlog if missing)
             state = metadata.get("state")
