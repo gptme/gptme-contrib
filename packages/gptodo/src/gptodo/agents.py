@@ -108,7 +108,7 @@ def _read_status(status_file: Path) -> AgentInfo:
         if not isinstance(data, dict) or not isinstance(data.get("agent_id"), str):
             raise ValueError("not an agent status object")
         for key in ("started", "last_heartbeat"):
-            if not isinstance(data.get(key) or "", str):
+            if data.get(key) is not None and not isinstance(data[key], str):
                 raise ValueError(f"{key} is not a string")
         if not data.get("started"):
             # Backfill legacy files from the version we read, not the read time:

@@ -89,6 +89,11 @@ def test_failed_write_keeps_the_previous_status(
         b"\xff\xfe",
         b'{"agent_id": null}',
         b'{"agent_id": "a1", "last_heartbeat": 5}',
+        *[
+            json.dumps({"agent_id": "a1", key: value}).encode()
+            for key in ("started", "last_heartbeat")
+            for value in (0, False, [], {})
+        ],
     ],
 )
 def test_malformed_status_file(tmp_path: Path, content: bytes) -> None:
