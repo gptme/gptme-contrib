@@ -6,12 +6,18 @@ After a rebase or cherry-pick the tip keeps its author's ``Git-Session-Id``
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import pytest
 from gptme_agent_events import Follower
 from gptme_agent_events.event import AgentEvent
 from gptme_agent_events.gitwatch import GitWatcher
 
-from test_commit_dedup import commit, git, repo  # noqa: F401  (fixture)
+# The repo runs pytest with --import-mode=importlib, which leaves sibling test
+# modules off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_commit_dedup import commit, git, repo  # noqa: E402, F401  (fixture)
 
 
 def _follower(repo, now):  # noqa: F811
