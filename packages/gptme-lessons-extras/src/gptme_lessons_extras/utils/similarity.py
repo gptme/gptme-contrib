@@ -294,6 +294,20 @@ def check_against_existing_lessons(
     return similar_lessons
 
 
+def _free_archive_path(archive_dir: Path, filepath: Path) -> Path:
+    """Return an unused path in the flat archive for ``filepath``.
+
+    Lessons in different categories can share a file name, and ``Path.rename``
+    silently replaces an existing file, so a taken name gets a numeric suffix.
+    """
+    dest = archive_dir / filepath.name
+    n = 2
+    while dest.exists():
+        dest = archive_dir / f"{filepath.stem}-{n}{filepath.suffix}"
+        n += 1
+    return dest
+
+
 def deduplicate_lessons(
     lesson_dir: Path,
     archive_dir: Path,
@@ -334,7 +348,7 @@ def deduplicate_lessons(
             if lesson["filepath"] != best["filepath"]:
                 if not dry_run:
                     archive_dir.mkdir(parents=True, exist_ok=True)
-                    dest = archive_dir / lesson["filepath"].name
+                    dest = _free_archive_path(archive_dir, lesson["filepath"])
                     lesson["filepath"].rename(dest)
                 lessons_archived.append(lesson)
 
