@@ -1503,6 +1503,9 @@ def load_tasks(
         if not single_file.exists():
             logging.error(f"File not found: {single_file}")
             return []
+        # An explicit README.md is still not a task (`gptodo check tasks/README.md`)
+        if single_file.name in CONFIGS["tasks"].special_files:
+            return []
         files = [single_file]
     else:
         # Determine glob pattern based on recursive flag
@@ -1510,7 +1513,9 @@ def load_tasks(
         files = [
             f
             for f in tasks_dir.glob(pattern)
-            if not recursive or not any(d in f.parts for d in excluded_dirs)
+            # README.md and friends document the directory; they are not tasks
+            if f.name not in CONFIGS["tasks"].special_files
+            and (not recursive or not any(d in f.parts for d in excluded_dirs))
         ]
 
     # Directory order changes when a file is rewritten on some filesystems.
@@ -1901,7 +1906,10 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
                 # archive/templates/ could resolve a dependency here that
                 # `gptodo check` (which uses load_tasks) reports as missing.
                 for path in sorted(self._archive_dir.glob("**/*.md"), key=_task_path_order):
-                    if any(d in path.parts for d in EXCLUDED_TASK_DIRS):
+                    if (
+                        any(d in path.parts for d in EXCLUDED_TASK_DIRS)
+                        or path.name in CONFIGS["tasks"].special_files
+                    ):
                         continue
                     # Both modes walk the same sorted order; they differ only in
                     # which duplicate wins.
