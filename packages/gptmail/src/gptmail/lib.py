@@ -2479,17 +2479,24 @@ class AgentEmail:
         return self.email_dir / f".sync_state_{folder}.json"
 
     def _load_sync_state(self, folder: str) -> set[str]:
-        """Load set of already-processed maildir filenames."""
+        """Load set of already-processed maildir filenames.
+
+        A state file that cannot be parsed, or has the wrong shape, counts as
+        empty: the next save replaces it.
+        """
         state_path = self._get_sync_state_path(folder)
         if state_path.exists():
             import json
 
             try:
-                with open(state_path) as f:
-                    data = json.load(f)
-                    return set(data.get("processed_files", []))
-            except (json.JSONDecodeError, KeyError, OSError):
+                data = json.loads(state_path.read_text())
+            except (ValueError, OSError):
+                # ValueError covers JSONDecodeError and UnicodeDecodeError.
                 return set()
+            entries = data.get("processed_files", []) if isinstance(data, dict) else None
+            if isinstance(entries, list) and all(isinstance(e, str) for e in entries):
+                return set(entries)
+            print(f"Warning: Ignoring malformed sync state: {state_path}")
         return set()
 
     def _prune_sync_state(
@@ -2499,20 +2506,30 @@ class AgentEmail:
 
         Removes entries for maildir files that no longer exist, preventing
         unbounded state growth. Returns the pruned set.
+
+        A maildir that cannot be listed, or lists as empty, is more likely
+        unmounted or not populated yet than emptied. Pruning then would forget
+        every message and re-import archived mail when the maildir returns.
         """
         if not processed_files:
             return processed_files
 
         # Build set of currently existing maildir filenames (normalized)
         existing_maildir_files: set[str] = set()
-        for subdir in ["cur", "new"]:
-            subdir_path = maildir_folder / subdir
-            if subdir_path.exists():
-                for msg_path in subdir_path.glob("*"):
+        try:
+            for subdir in ["cur", "new"]:
+                # iterdir() raises on a missing or unreadable directory, where
+                # glob() can report it as empty.
+                for msg_path in (maildir_folder / subdir).iterdir():
                     if msg_path.name != ".gitkeep":
                         # Normalize filename by stripping flags
                         normalized = msg_path.name.split(":")[0]
                         existing_maildir_files.add(normalized)
+        except OSError as e:
+            print(f"Warning: Keeping sync state, cannot list maildir: {e}")
+            return processed_files
+        if not existing_maildir_files:
+            return processed_files
 
         # Remove entries that no longer exist
         stale_entries = processed_files - existing_maildir_files
