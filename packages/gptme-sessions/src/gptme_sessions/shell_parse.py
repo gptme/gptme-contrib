@@ -835,9 +835,6 @@ def _is_redirect_amp(tokens: list[str], i: int) -> bool:
 
 
 _PR_CREATE_WRAPPER = "safe-pr-create.sh"
-# A backslash-newline outside single quotes joins lines; an even run of
-# backslashes before the newline is escaped backslashes, and the newline stays.
-_LINE_CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # git subcommands that report refs and paths, never a line that is only a PR URL.
 _GIT_NO_URL_LINE = frozenset(
@@ -893,10 +890,42 @@ def _trimmer_uses_stdin_only(trimmer: str, args: list[str]) -> bool:
     return True
 
 
+def _join_lines(command: str) -> str:
+    """Join backslash-newlines and drop comments, both only where bash does.
+
+    shlex's own comment handling also eats the newline that ends the comment,
+    which would turn the next command into arguments of the one before it.
+    """
+    out: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if ch == "\\" and quote != "'":
+            if command[i + 1 : i + 2] != "\n":
+                out.append(command[i : i + 2])
+            i += 2
+            continue
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "#" and (not out or out[-1] in tuple(" \t\r\n;&|()<>")):
+            end = command.find("\n", i)
+            if end < 0:
+                break
+            i = end
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _raw_tokens(command: str) -> list[str]:
     """Tokens with quotes and backslashes kept, to tell a quoted ``'>f'`` from a redirect."""
     try:
         lexer = shlex.shlex(command, posix=False, punctuation_chars=";&|()\n")
+        lexer.commenters = ""
         lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         return list(lexer)
@@ -975,9 +1004,10 @@ def has_pr_create_command(command: str) -> bool:
     Heredocs and mixed-command output cannot establish which command produced
     a URL. Prefer missing ambiguous evidence to crediting a read-only lookup.
     """
-    command = _LINE_CONTINUATION.sub(r"\1", command)
+    command = _join_lines(command)
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+        lexer.commenters = ""
         lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         tokens = list(lexer)

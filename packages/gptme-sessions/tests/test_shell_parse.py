@@ -480,6 +480,17 @@ class TestHasPrCreateCommandContinuationsAndEnv:
             ('X="$(gh pr view 5 --json url -q .url >&2)" gh pr create --fill', False),
             ('SKIP=1 X="`cat url.txt >&2`" Y=2 gh pr create --fill', False),
             ("SKIP=1 gh pr create --dry-run", False),
+            # Comments end at their newline, also after a backslash
+            ("# it's ready\ngit push  # publish\ngh pr create --fill  # done", True),
+            ("gh pr create --fill --title fix:#5", True),
+            ("git push  # publish\ngh pr view --json url -q .url\ngh pr create --web", False),
+            ("git push  # don't\ncat url.txt  # it's\ngh pr create --web", False),
+            ("git push  # publish \\\ncat url.txt\ngh pr create --web", False),
+            ("git push; # publish\ncat url.txt\ngh pr create --web", False),
+            # Not a comment: the word goes on, or the # is quoted or escaped
+            ("git push a#b; cat url.txt; gh pr create --web", False),
+            ("git commit -m 'a # b' && cat url.txt && gh pr create --web", False),
+            ("git add a\\ #b; cat url.txt\ngh pr create --web", False),
             ("gh pr list \\\n; gh pr create --fill", False),
         ],
     )
