@@ -200,3 +200,42 @@ def test_ready_and_lint_ignore_directory_readme(tmp_path: Path, monkeypatch) -> 
     assert ready.exit_code == 0, ready.output
     assert "README" not in ready.output
     assert "README" not in lint.output
+
+
+def test_lint_skips_directory_readme_passed_as_explicit_path(tmp_path: Path, monkeypatch) -> None:
+    """gptme/gptme-contrib#3807 review: pre-commit hands `lint` the staged path
+    `tasks/README.md`; it must agree with the no-argument sweep, not exit 1."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "README.md").write_text("# notes\n")
+    (tasks_dir / "valid.md").write_text(VALID_TASK)
+    monkeypatch.chdir(tmp_path)
+
+    for argv in (
+        ["lint", "tasks/README.md"],
+        ["lint", "./tasks/README.md"],
+        ["lint", str(tasks_dir / "README.md")],
+        ["lint", "tasks/README.md", "tasks/valid.md"],
+    ):
+        result = CliRunner().invoke(cli, argv)
+        assert result.exit_code == 0, (argv, result.output)
+        assert "README" not in result.output, (argv, result.output)
+
+
+def test_archived_dependency_does_not_resolve_to_archive_readme(tmp_path: Path) -> None:
+    """gptme/gptme-contrib#3807 review: the archive index must skip special
+    files too, so `requires: [README]` cannot resolve to tasks/archive/README.md."""
+    from gptodo.utils import _LazyArchiveTasks  # noqa: PLC0415
+
+    archive = tmp_path / "tasks" / "archive"
+    archive.mkdir(parents=True)
+    (archive / "README.md").write_text("# archive notes\n")
+    (archive / "done.md").write_text(VALID_TASK)
+
+    for preserve in (True, False):
+        lazy = _LazyArchiveTasks.__new__(_LazyArchiveTasks)
+        lazy._archive_dir = archive
+        lazy._preserve_load_order = preserve
+        lazy._archive_index = None
+        assert not lazy.has_archived("README"), preserve
+        assert lazy.has_archived("done"), preserve

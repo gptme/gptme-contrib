@@ -1916,7 +1916,10 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
                 # archive/templates/ could resolve a dependency here that
                 # `gptodo check` (which uses load_tasks) reports as missing.
                 for path in sorted(self._archive_dir.glob("**/*.md"), key=_task_path_order):
-                    if any(d in path.parts for d in EXCLUDED_TASK_DIRS):
+                    if (
+                        any(d in path.parts for d in EXCLUDED_TASK_DIRS)
+                        or path.name in CONFIGS["tasks"].special_files
+                    ):
                         continue
                     # Both modes walk the same sorted order; they differ only in
                     # which duplicate wins.
