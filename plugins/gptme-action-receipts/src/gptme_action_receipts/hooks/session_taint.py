@@ -121,6 +121,15 @@ def taint_pins(tainted: Collection[str]) -> dict[str, str]:
     return {var: _UNRESOLVED.format(TAINT_MARKER.format(n)) for var, n in names.items()}
 
 
+def apply_pins(env: dict[str, str], pins: dict[str, str]) -> None:
+    """Put the pins over ``env``. A ``GIT_DIR`` this call sets itself did move the
+    checkout, so an unseen one counts as named: the push fails closed."""
+    moved = "GIT_DIR" in env and UNSEEN_GIT_DIR in pins.get("GIT_DIR", "")
+    env.update(pins)
+    if moved:
+        env["GIT_DIR"] = _UNRESOLVED.format(TAINT_MARKER.format("GIT_DIR"))
+
+
 _TAINT_HINT = (
     ". Pass --repo OWNER/REPO or a PR URL (an explicit target still resolves);"
     " GH_REPO/GIT_DIR/GIT_CONFIG set earlier in this session or by a file this call"

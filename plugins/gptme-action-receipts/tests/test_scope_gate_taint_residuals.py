@@ -228,6 +228,10 @@ def test_an_unnamed_write_does_not_hide_a_config_forced_push(ws, setting):
     assert run(ws, "source .venv/bin/activate; git push origin") is not None
     assert run(ws, "source .venv/bin/activate") is None
     assert run(ws, "git push origin") is not None
+    subprocess.run(["git", "-C", str(ws), "config", "--unset", setting[0]], check=True)
+    assert run(ws, "git push origin") is None
+    # A GIT_DIR the call sets is another checkout, whose config is not this one's.
+    assert run(ws, "GIT_DIR=/other/.git git push origin") is not None
 
 
 @pytest.mark.parametrize(

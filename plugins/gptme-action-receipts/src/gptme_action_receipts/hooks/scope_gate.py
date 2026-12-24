@@ -81,6 +81,7 @@ from .session_taint import (
     TAINT_MARKER,
     TAINTED_SESSIONS,
     UNSEEN_GIT_DIR,
+    apply_pins,
     call_unnamed_writes,
     inherited_env_mentions,
     names_url_rewrite,
@@ -1332,7 +1333,7 @@ def _sensitive_actions(
             if m := _ASSIGN_RE.match(words[0]):
                 env[m.group(1)] = m.group(2)
             words = words[1:]
-        env.update(pin)
+        apply_pins(env, pin)
         if not words:
             return
         if "/" in words[0] and words[0].rsplit("/", 1)[-1] in _RUN_THROUGH:
