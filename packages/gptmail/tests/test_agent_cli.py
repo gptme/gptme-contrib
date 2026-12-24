@@ -1666,6 +1666,20 @@ def test_reply_rechecks_replied_under_lock(
     assert _peer_inbox_count(workspace) == 0
 
 
+def test_ack_that_cannot_be_stamped_reports_an_error(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = _seed_inbox(workspace)
+
+    def locked(path: Path) -> None:
+        raise TimeoutError("lock taken")
+
+    monkeypatch.setattr(agent_cli, "_mark_replied", locked)
+    result = CliRunner().invoke(agent, ["ack", name])
+    assert result.exit_code == 1
+    assert f"could not mark {name} replied: lock taken" in result.output
+
+
 def test_reply_that_cannot_be_stamped_says_it_was_sent(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

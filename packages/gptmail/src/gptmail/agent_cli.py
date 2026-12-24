@@ -1611,7 +1611,11 @@ def ack(message_id: str, mailbox: str | None) -> None:
     mailbox_name, msg_path = resolved
     transport = _transport(mailbox=mailbox_name)
     with _send_lock(transport, f"reply:{msg_path.name}"):
-        _mark_replied(msg_path)
+        try:
+            _mark_replied(msg_path)
+        except OSError as exc:
+            click.echo(f"Error: could not mark {msg_path.name} replied: {exc}", err=True)
+            sys.exit(1)
         meta = meta_of(msg_path)
     # _mark_replied skips files without parseable frontmatter; never report a
     # stamp that did not land, or the message stays pending and re-dispatches.
