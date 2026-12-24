@@ -59,6 +59,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from gptme_runloops.utils.state import atomic_write_text
+
 # A trigger answers: did something happen that justifies firing this slot?
 #   returns (fired, reason). reason is a short human-readable log line when fired.
 Trigger = Callable[["TriggerState"], "tuple[bool, str | None]"]
@@ -182,13 +184,10 @@ def save_state(path: str | Path, state: TriggerState) -> None:
     """Persist trigger state atomically (write-temp-then-rename).
 
     Atomicity matters: a torn write on this single file would corrupt every future
-    gate decision. The temp file lives beside the target so the rename is same-filesystem.
+    gate decision. Each writer gets its own temp file, so concurrent saves cannot tear
+    each other's; the last one wins.
     """
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(state.to_dict(), indent=2, sort_keys=True))
-    tmp.replace(p)
+    atomic_write_text(Path(path), json.dumps(state.to_dict(), indent=2, sort_keys=True))
 
 
 def in_blocked_window(state: TriggerState, *, now: float | None = None) -> bool:
