@@ -1515,7 +1515,9 @@ def load_tasks(
             if not recursive or not any(d in f.parts for d in excluded_dirs)
         ]
 
-    for file in files:
+    # Directory order changes when a file is rewritten on some filesystems.
+    # Callers sort by date and number the rows, so ties need a fixed order.
+    for file in sorted(files):
         try:
             # Read frontmatter and content
             post = frontmatter.load(file)

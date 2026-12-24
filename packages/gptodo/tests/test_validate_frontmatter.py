@@ -302,6 +302,17 @@ def test_owner_field_rejected(tmp_path):
     assert any("owner" in f[1] for f in findings), "owner should be flagged as deprecated"
 
 
+def test_leading_bom_does_not_hide_text_level_errors(tmp_path):
+    """The loader strips a BOM, so lint must not skip its raw-text checks (#3772)."""
+    text = "---\nstate: todo\nstate: done\ncreated: 2026-07-02 20:00:00\n---\n# B\n"
+    plain, bom = tmp_path / "plain.md", tmp_path / "bom.md"
+    plain.write_text(text, encoding="utf-8")
+    bom.write_text(text, encoding="utf-8-sig")
+    errors = validate_schema(plain)
+    assert any("duplicate" in e.lower() for e in errors)
+    assert validate_schema(bom) == errors
+
+
 def test_duplicate_key_caught_by_schema(tmp_path):
     raw = "---\nstate: backlog\nstate: active\ncreated: 2026-07-01\n---\n# task\n"
     p = _write_task(tmp_path, raw)
