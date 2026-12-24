@@ -1444,7 +1444,7 @@ def load_task(file: Path) -> Tuple[fmPost, SubtaskCount]:
     """Load a single task file and count its subtasks."""
     frontmatter = _get_frontmatter()
     post = frontmatter.load(file)
-    subtasks = count_subtasks(post.content)
+    subtasks = count_subtasks(post.content, checklist_only=True)
     return post, subtasks
 
 
@@ -1525,7 +1525,12 @@ def load_tasks(
             issues = validate_task_file(file, post)
 
             # Dependency-only consumers do not need body checkbox counts.
-            subtasks = count_subtasks(post.content) if include_subtasks else SubtaskCount(0, 0, 0)
+            # Count like the done gate: fenced examples are not subtasks.
+            subtasks = (
+                count_subtasks(post.content, checklist_only=True)
+                if include_subtasks
+                else SubtaskCount(0, 0, 0)
+            )
 
             # Get state (default to backlog if missing)
             state = metadata.get("state")

@@ -15,12 +15,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, TypedDict
 
-from .frontmatter_compat import frontmatter
 from .utils import (
-    SubtaskCount,
     TaskInfo,
     build_dependency_universe,
-    count_subtasks,
     load_tasks,
 )
 
@@ -131,24 +128,6 @@ VALID_TRANSITIONS: dict[str, list[str]] = {
 }
 
 
-def _gate_subtask_counts(task: TaskInfo) -> SubtaskCount:
-    """Count checklist entries the way the CLI done gate does.
-
-    ``TaskInfo.subtasks`` also counts checkbox text inside fenced code examples,
-    so a done task with an example ``- [ ]`` would fail here while the done
-    gate accepts it. Recount with ``checklist_only=True``; fall back to the
-    loaded counts if the file cannot be read.
-    """
-    path = getattr(task, "path", None)
-    if path is None:
-        return task.subtasks
-    try:
-        content = frontmatter.load(path).content
-    except (OSError, ValueError):
-        return task.subtasks
-    return count_subtasks(content, checklist_only=True)
-
-
 def check_subtask_completion(task: TaskInfo) -> CheckResultDict:
     """Check if all subtasks are completed for a task marked as done/ready_for_review."""
     details: CheckDetails = {}
@@ -159,7 +138,7 @@ def check_subtask_completion(task: TaskInfo) -> CheckResultDict:
         "details": details,
     }
 
-    subtasks = _gate_subtask_counts(task)
+    subtasks = task.subtasks
     if subtasks.total == 0:
         result["message"] = "No subtasks defined"
         return result

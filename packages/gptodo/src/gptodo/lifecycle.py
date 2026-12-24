@@ -29,6 +29,7 @@ import yaml
 from gptodo.frontmatter_compat import frontmatter, render_update
 from gptodo.gate import check_gate_change, stamp_deadline_push
 from gptodo.utils import (
+    _BULLET_OR_NUMBER,
     advance_wait,
     count_subtasks,
     find_repo_root,
@@ -159,25 +160,24 @@ def _list_item_matches(item: Any, value: Any) -> bool:
     return bool(item == typed)
 
 
+# The checkbox items the done gate counts (see ``count_subtasks``): any bullet or
+# number, optionally blockquoted. Groups: everything before the box, its marker.
+_CHECKBOX_LINE = re.compile(rf"^(\s*(?:>\s*)?{_BULLET_OR_NUMBER} )\[([ x-])\]")
+
+
 def resolve_subtask_lines(content: str, edits: list[tuple[str, str]]) -> dict[str, int]:
     """Map each checklist selector to its unique line in ``content`` (empty if no edits).
 
     Resolved against the original body so a batch is order-independent: a missing,
     ambiguous or line-sharing selector rejects the whole batch.
     """
-    import re
-
     if not edits:
         return {}
     lines = content.split("\n")
     selected: dict[str, int] = {}
     used: set[int] = set()
     for text, _state in edits:
-        matches = [
-            i
-            for i, line in enumerate(lines)
-            if text in line and re.match(r"^\s*(?:>\s*)?- \[[ x-]\]", line)
-        ]
+        matches = [i for i, line in enumerate(lines) if text in line and _CHECKBOX_LINE.match(line)]
         if not matches:
             raise TransitionError(f"Subtask not found: {text}")
         if len(matches) != 1:
@@ -196,29 +196,23 @@ def set_subtask_line_state(line: str, value: str) -> str:
     ``transform_post`` and the CLI's done-gate preview so both agree on every
     checkbox form ``resolve_subtask_lines`` selects (bare, blockquoted, skipped).
     """
-    import re
-
-    target = "- [x]" if value == "done" else "- [ ]"
-    # "- [-]" is the intentionally-skipped marker; recognize it so an
-    # already-skipped item can still be toggled back to done/todo.
-    # Setting an item *to* skipped is not exposed via the CLI: a skip
+    match = _CHECKBOX_LINE.match(line)
+    if not match:
+        return line
+    # Only the leading checkbox is toggled, never one quoted in the item title.
+    # "[-]" is the intentionally-skipped marker; it can be toggled back to
+    # done/todo. Setting an item *to* skipped is not exposed via the CLI: a skip
     # must carry a reason (see TASKS.md, Checkbox Semantics).
-    for marker in ("- [ ]", "- [x]", "- [-]"):
-        # Anchor to line start (after optional whitespace/blockquote)
-        # so prose occurrences like "- [x] See - [ ] item" don't
-        # steal the slot before the actual leading checkbox is found.
-        if re.match(rf"^\s*(?:>\s*)?{re.escape(marker)}", line):
-            new_line = line.replace(marker, target, 1)
-            # Strikethrough forms must have their ~~ markup stripped when
-            # toggling back; otherwise count_subtasks re-classifies the
-            # result as skipped and the toggle is a silent no-op.
-            new_line = re.sub(r"([ \t]*- \[[x ]\])\s*~~(.+?)~~.*$", r"\1 \2", new_line)
-            # Bare [-] form: strip the trailing reason parenthetical via
-            # regex (one nested level, e.g. "(deferred: see (issue #5))").
-            if marker == "- [-]":
-                new_line = re.sub(r"\s*\([^)]*(?:\([^)]*\)[^)]*)*\)\s*$", "", new_line).rstrip()
-            return new_line
-    return line
+    prefix, marker = match.groups()
+    # Strikethrough forms must have their ~~ markup stripped when toggling
+    # back; otherwise count_subtasks re-classifies the result as skipped and
+    # the toggle is a silent no-op.
+    title = re.sub(r"^\s*~~(.+?)~~.*$", r" \1", line[match.end() :])
+    # Bare [-] form: strip the trailing reason parenthetical via regex (one
+    # nested level, e.g. "(deferred: see (issue #5))").
+    if marker == "-":
+        title = re.sub(r"\s*\([^)]*(?:\([^)]*\)[^)]*)*\)\s*$", "", title).rstrip()
+    return f"{prefix}[{'x' if value == 'done' else ' '}]{title}"
 
 
 def transform_post(

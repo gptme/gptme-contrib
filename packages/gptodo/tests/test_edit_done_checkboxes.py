@@ -391,3 +391,37 @@ def test_same_edit_subtask_todo_counts_as_pending(tmp_path, monkeypatch):
     assert result.exit_code != 0, result.output
     assert "unresolved checkbox" in result.output
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("bullet", ["*", "+", "1.", "2)", "> *", "  +"])
+@pytest.mark.parametrize("box", ["[ ]", "[-]"])
+def test_set_subtask_ticks_every_bullet_the_gate_counts(tmp_path, monkeypatch, bullet, box):
+    """The done gate refuses these items, so ``--set-subtask`` must be able to tick them."""
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": f"{bullet} {box} ship release"})
+    result = CliRunner().invoke(
+        cli,
+        ["edit", "task", "--set-subtask", "ship release", "done", "--set", "state", "done"],
+    )
+    assert result.exit_code == 0, result.output
+    post = frontmatter.load(path)
+    assert post["state"] == "done"
+    assert f"{bullet} [x] ship release" in post.content
+
+
+def test_set_subtask_toggles_only_the_leading_checkbox(tmp_path, monkeypatch):
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": "* [ ] document the - [ ] ~~old~~ form"})
+    result = CliRunner().invoke(cli, ["edit", "task", "--set-subtask", "document", "done"])
+    assert result.exit_code == 0, result.output
+    assert "* [x] document the - [ ] ~~old~~ form" in frontmatter.load(path).content
+
+
+def test_fenced_example_is_not_a_subtask_anywhere(tmp_path, monkeypatch):
+    """The gate ignores fenced examples, so the listings must not report them as open."""
+    make_tasks(tmp_path, monkeypatch, {"task": "- [x] real work\n\n```\n- [ ] example item\n```"})
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code == 0, result.output
+
+    unresolved = CliRunner().invoke(cli, ["check", "--done-unresolved"])
+    assert "1/2" not in unresolved.output
+    listed = CliRunner().invoke(cli, ["list", "--json"])
+    assert '"total": 1' in listed.output, listed.output
