@@ -54,6 +54,9 @@ def test_only_a_comment_on_its_own_line_ends_the_paragraph(text, expected):
         ("Year\n2024. Title\n---\nBody", "Body"),
         ("Steps:\n1. one\n2. two\n   more\n3) three", "Steps: one two more three"),
         ("4. four\n5. five", "four five"),
+        ("- Released in\n  2024. It works.", "Released in 2024. It works."),
+        ("1. Jobs (12,\n   34) failed.\n2. two", "Jobs (12, 34) failed. two"),
+        ("1. a\n   1. x\n   2. y\n2. b\n3. c", "a x y b c"),
     ],
 )
 def test_a_wrapped_number_is_not_a_list_marker(text, expected):

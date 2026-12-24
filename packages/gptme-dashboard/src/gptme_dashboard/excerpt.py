@@ -1,6 +1,7 @@
 """Plain-text excerpts of markdown and text files for the dashboard."""
 
 import re
+from collections.abc import Collection
 
 from gptme_agent_utils.frontmatter import split_frontmatter
 
@@ -17,14 +18,20 @@ _LIST_MARKER_RE = re.compile(r"(?:[-*+]|(\d{1,9})[.)])[ \t]+")
 _NOT_PARAGRAPH = ("#", "|", "<")
 
 
-def _list_marker(line: str, in_paragraph: bool) -> re.Match[str] | None:
-    """Match a list marker; only a list starting at 1 can interrupt a paragraph.
+def _list_marker(
+    line: str, after_text: bool, numbers: Collection[int] = ()
+) -> re.Match[str] | None:
+    """Match a list marker at the start of *line*.
 
-    So a wrapped sentence whose next line starts with ``2024.`` keeps its year.
+    Directly after other text, a number is only a marker if it is 1 or follows one
+    of the list *numbers* seen so far. So a sentence wrapped before ``2024.`` keeps
+    its year, also inside a list item.
     """
     marker = _LIST_MARKER_RE.match(line)
-    if marker and in_paragraph and marker[1] and int(marker[1]) != 1:
-        return None
+    if marker and after_text and marker[1]:
+        number = int(marker[1])
+        if number != 1 and number - 1 not in numbers:
+            return None
     return marker
 
 
@@ -111,11 +118,13 @@ def text_excerpt(
         text = _without_setext_headings(text)
     words: list[str] = []
     size = 0
-    in_paragraph = in_list = False
+    after_text = False  # the line above is text of the same block
+    numbers: set[int] = set()  # list numbers seen in this block
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
-            in_paragraph = in_list = False
+            after_text = False
+            numbers.clear()
             if first_paragraph and words:
                 break
             continue
@@ -125,15 +134,17 @@ def text_excerpt(
             if line.startswith(("#", "|", "<", "---", "===")) or (
                 quoted in ("-", "*", "+") or _THEMATIC_BREAK_RE.fullmatch(quoted)
             ):
-                in_paragraph = in_list = False
+                after_text = False
+                numbers.clear()
                 if first_paragraph and words:
                     break
                 continue
             line = re.sub(r"^\[!\w+\]\s*", "", quoted)  # GitHub admonition tag
-            if marker := _list_marker(line, in_paragraph):
+            if marker := _list_marker(line, after_text, numbers):
                 line = line[marker.end() :]
-                in_list = True
-            in_paragraph = not in_list
+                if marker[1]:
+                    numbers.add(int(marker[1]))
+            after_text = True
             line = markdown_plain(line)
             if not line:
                 continue
