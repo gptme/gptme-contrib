@@ -488,3 +488,39 @@ def test_a_bundle_is_not_removed_while_a_seal_run_holds_its_directory(
 
     assert bundle.exists()
     assert prune_by_receipt(receipt, index=index, apply=True).bundles == 1
+
+
+def test_a_listed_symlink_does_not_vouch_for_its_target(
+    tmp_path: Path, paths: list[Path], index: Path
+) -> None:
+    link = tmp_path / "link.jsonl"
+    link.symlink_to(paths[0])
+
+    result = prune_by_receipt(_receipt(tmp_path, link), index=index, apply=True)
+
+    assert (result.sessions, result.files) == (0, 0)
+    assert "symlink" in result.kept[str(link)]
+    assert paths[0].exists() and link.is_symlink()
+
+
+def test_no_hard_link_goes_when_one_directory_is_not_writable(
+    tmp_path: Path, paths: list[Path], index: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    copies = tmp_path / "copies"  # sorts before logs/
+    copies.mkdir()
+    link = copies / "a.jsonl"
+    os.link(paths[0], link)
+    build_index(index, paths=paths)
+    real_access = os.access
+
+    def deny_logs(path: str, mode: int) -> bool:  # os.access itself, so root runs it too
+        return str(path) != str(paths[0].parent) and real_access(path, mode)
+
+    monkeypatch.setattr(prune.os, "access", deny_logs)
+    result = prune_by_receipt(
+        _receipt(tmp_path, paths[0]), index=index, link_dirs=[copies], apply=True
+    )
+
+    assert (result.sessions, result.files, result.freed_bytes) == (0, 0, 0)
+    assert "not writable" in result.kept[str(paths[0])]
+    assert paths[0].exists() and link.exists()

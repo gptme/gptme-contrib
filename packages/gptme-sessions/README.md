@@ -432,7 +432,8 @@ gptme-sessions only reads it and never writes one:
 A listed file is removed only if its size and sha256 match now and it is either a transcript the
 index is up to date with or a sealed bundle. A transcript with a write in the last `--older-than`
 days (default 7, as in `seal`) stays: the backup may have copied a session that is still running,
-and a harness that appends after the file is unlinked would lose those turns. Anything else is kept and reported. Hard links follow
+and a harness that appends after the file is unlinked would lose those turns. Anything else is kept and reported,
+including a listed symlink, which does not vouch for its target. Hard links follow
 the rules above. Pruned sessions stay searchable. Once neither a raw file nor a bundle is left, a
 later parser change cannot re-read them, so their rows are carried across unchanged. A pruned
 bundle's manifest is renamed to `*.manifest.json.removed`: it stays as the record of what the

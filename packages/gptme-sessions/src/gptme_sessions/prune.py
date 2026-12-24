@@ -206,7 +206,9 @@ def read_receipt(receipt: Path) -> dict[str, tuple[int, str]]:
                 raise ValueError(f"bad size or sha256 for {path!r}")
             if not os.path.isabs(path):
                 raise ValueError(f"not an absolute path: {path!r}")
-            path = os.path.realpath(path)
+            # Resolve the directory only: a listed symlink vouches for the link, not
+            # for the file it points to.
+            path = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
             if found.setdefault(path, (size, sha256)) != (size, sha256):
                 raise ValueError(f"listed twice with different content: {path!r}")
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -231,7 +233,9 @@ def _receipt_units(
     for path in receipt:
         if not os.path.lexists(path):
             result.already_gone += 1
-    present = [path for path in sorted(receipt) if os.path.lexists(path)]
+        elif os.path.islink(path):
+            result.kept[path] = "a symlink; the receipt must list the file it points to"
+    present = [p for p in sorted(receipt) if os.path.lexists(p) and not os.path.islink(p)]
     for path in present:
         if path not in known:
             continue
@@ -572,10 +576,26 @@ def _remove(plan: _Plan, result: PruneResult) -> None:
         if not all(_unchanged(p, plan.stats[inode]) for p in paths)
     }
     changed = set(held)
+    # Checked for every name before the first unlink, so hard links go together.
+    writable = {
+        d: os.access(d, os.W_OK | os.X_OK)
+        for d in {os.path.dirname(p) for paths in plan.names.values() for p in paths}
+    }
+    locked = {
+        inode
+        for inode, paths in plan.names.items()
+        if not all(writable[os.path.dirname(p)] for p in paths)
+    }
+    held |= locked
     while grown := {i for ins in order.values() if held.intersection(ins) for i in ins} - held:
         held |= grown
     for inode in held:
-        why = "changed while pruning" if inode in changed else "a file it goes with changed"
+        if inode in changed:
+            why = "changed while pruning"
+        elif inode in locked:
+            why = "cannot remove: a directory that holds it or a hard link is not writable"
+        else:
+            why = "a file it goes with stays"
         result.kept.update(dict.fromkeys(plan.names[inode], why))
 
     done: set[Inode] = set()
