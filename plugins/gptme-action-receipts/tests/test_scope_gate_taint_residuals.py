@@ -201,7 +201,9 @@ def test_an_unnamed_write_leaves_an_explicit_force_push_url_usable(ws, setup):
 @pytest.mark.parametrize(
     "setup", ["source .venv/bin/activate", 'eval "$(ssh-agent -s)"', "set -a"]
 )
-@pytest.mark.parametrize("push", ["git push", "git push -u origin feat"])
+@pytest.mark.parametrize(
+    "push", ["git push", "git push -u origin feat", "bash -c 'git push'"]
+)
 def test_an_unnamed_write_does_not_deny_an_unforced_push(ws, setup, push):
     manifest = Path(os.environ["GPTME_SCOPE_MANIFEST"])
     cfg = yaml.safe_load(manifest.read_text())
@@ -243,6 +245,11 @@ def test_reading_a_git_config_variable_does_not_taint(ws, read):
     assert run(ws, PUSH_URL) is None
     run(ws, "echo ${GIT_CONFIG_GLOBAL:=/tmp/x}")
     assert run(ws, PUSH_URL) is not None
+
+
+def test_a_remote_url_setting_wins_over_a_url_shaped_remote_name(ws):
+    url = "remote.evil/acme/w.url=git@github.com:evil/x.git"
+    assert run(ws, f"git -c {url} push -f evil/acme/w main") is not None
 
 
 def test_unparsed_push_without_a_rewrite_still_resolves(ws):

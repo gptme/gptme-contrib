@@ -124,7 +124,8 @@ def taint_pins(tainted: Collection[str]) -> dict[str, str]:
 def apply_pins(env: dict[str, str], pins: dict[str, str]) -> None:
     """Put the pins over ``env``. A ``GIT_DIR`` this call sets itself did move the
     checkout, so an unseen one counts as named: the push fails closed."""
-    moved = "GIT_DIR" in env and UNSEEN_GIT_DIR in pins.get("GIT_DIR", "")
+    unseen = pins.get("GIT_DIR", "")
+    moved = UNSEEN_GIT_DIR in unseen and env.get("GIT_DIR", unseen) != unseen
     env.update(pins)
     if moved:
         env["GIT_DIR"] = _UNRESOLVED.format(TAINT_MARKER.format("GIT_DIR"))

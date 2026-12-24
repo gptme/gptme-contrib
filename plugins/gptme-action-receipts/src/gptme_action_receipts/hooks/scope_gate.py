@@ -973,10 +973,10 @@ def _git_repo_action(
     # URL, an explicit one and one read from any ``--git-dir`` included.
     if taint := _config_taint(env):
         return [(key, taint)]
-    if (repo := _parse_repo_from_url(remote)) and ("/" in remote or ":" in remote):
-        return [(key, repo)]
     if url_override:  # ``-c remote.X.url=...`` changes where the remote points
         return [(key, _UNRESOLVED.format("git -c remote.*.url push"))]
+    if (repo := _parse_repo_from_url(remote)) and ("/" in remote or ":" in remote):
+        return [(key, repo)]
     if isinstance(where, str):
         return [(key, where)]
     if git_dir:
