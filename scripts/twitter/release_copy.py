@@ -11,11 +11,17 @@ repository that the announcer can read with ``gh``:
     ## Summary
      - What changed for users since the last stable release.
 
-Both sections are optional. ``## No post`` followed by a reason, instead of ``## Post``,
+    ## Picture
+    ![What it shows, for people who can't see it](name-of-a-file-beside-this-one.png)
+
+All sections are optional. ``## No post`` followed by a reason, instead of ``## Post``,
 means the editor decided that this release needs no post. Everything before the first
 of these headings is a note to readers of the file and is never published, and neither
 are HTML comments. Any other ``##`` heading makes the file unusable: its text would
 otherwise go out as a part of the section above it.
+
+The picture goes with the post on X. Whatever is wrong with it, the post goes out
+without it.
 """
 
 from __future__ import annotations
@@ -24,9 +30,13 @@ import json
 import re
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
-_SECTIONS = ("Post", "No post", "Summary")
+_SECTIONS = ("Post", "No post", "Summary", "Picture")
 _SECTION_RE = re.compile(r"^ {0,3}##(?!#)(.*)$", re.MULTILINE)
+# One file name, no folders: the picture lies beside the text.
+# Brackets are fine in the description, "](" is not: that would be a second picture.
+_PICTURE_RE = re.compile(r"!\[((?:(?!\]\().)+)\]\((\w[\w.-]*)\)")
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 # Not "### Summary": that is a part of some package's changelog, not of the page.
 _SUMMARY_RE = re.compile(r"^#{1,2} Summary[^\S\n]*\r?$", re.MULTILINE)
@@ -36,6 +46,8 @@ _FENCE_RE = re.compile(
     r"^ {0,3}(`{3,}|~{3,})[^`\n]*\n.*?(?:^ {0,3}\1[`~]*[^\S\n]*$|(?P<open>\Z))",
     re.MULTILINE | re.DOTALL,
 )
+
+_RAW = "Accept: application/vnd.github.raw"
 
 
 class CopyUnavailable(Exception):
@@ -51,6 +63,7 @@ class ReleaseCopy:
     post: str | None = None
     summary: str | None = None
     no_post: str | None = None
+    picture: str | None = None  # the section as written; see fetch_picture
 
     @property
     def decided(self) -> bool:
@@ -92,20 +105,45 @@ def parse_copy(text: str) -> ReleaseCopy:
         post=sections.get("Post"),
         summary=sections.get("Summary"),
         no_post=sections.get("No post"),
+        picture=sections.get("Picture"),
     )
 
 
-def _gh_api(path: str, *extra: str) -> str:
+def _gh_api(path: str, *extra: str, text: bool = True):
+    """What GitHub answers, as text or (``text=False``) as bytes."""
     try:
         result = subprocess.run(
-            ["gh", "api", path, *extra], capture_output=True, text=True, timeout=60
+            ["gh", "api", path, *extra], capture_output=True, text=text, timeout=60
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise CopyUnavailable(f"gh api {path}: {exc}") from exc
     if result.returncode != 0:
-        error = _NotFound if "HTTP 404" in result.stderr else CopyUnavailable
-        raise error(f"gh api {path}: {result.stderr.strip()}")
+        stderr = result.stderr if text else result.stderr.decode(errors="replace")
+        error = _NotFound if "HTTP 404" in stderr else CopyUnavailable
+        raise error(f"gh api {path}: {stderr.strip()}")
     return result.stdout
+
+
+def _contents_path(source: str) -> str:
+    owner_repo, _, folder = source.partition(":")
+    return f"repos/{owner_repo}/contents/{folder.strip('/')}"
+
+
+def fetch_picture(source: str, section: str, target: Path) -> tuple[Path, str]:
+    """Save the picture of a ``## Picture`` section in ``target``: (file, description)."""
+    match = _PICTURE_RE.fullmatch(section)
+    if match is None:
+        raise CopyUnavailable(
+            "'## Picture' must be one line, ![what it shows](file-beside-the-text.png)"
+        )
+    alt, name = match.groups()
+    content = _gh_api(f"{_contents_path(source)}/{name}", "-H", _RAW, text=False)
+    path = target / name
+    try:
+        path.write_bytes(content)
+    except OSError as exc:
+        raise CopyUnavailable(f"{name}: {exc}") from exc
+    return path, alt
 
 
 def fetch_copy(source: str, repo: str, tag: str) -> ReleaseCopy | None:
@@ -115,11 +153,10 @@ def fetch_copy(source: str, repo: str, tag: str) -> ReleaseCopy | None:
     for a repository the caller may not read. Only when the folder can be read does a
     404 for the file mean "not written yet".
     """
-    owner_repo, _, folder = source.partition(":")
-    base = f"repos/{owner_repo}/contents/{folder.strip('/')}"
+    base = _contents_path(source)
     name = copy_filename(repo, tag)
     try:
-        text = _gh_api(f"{base}/{name}", "-H", "Accept: application/vnd.github.raw")
+        text = _gh_api(f"{base}/{name}", "-H", _RAW)
     except _NotFound:
         _gh_api(base)
         return None

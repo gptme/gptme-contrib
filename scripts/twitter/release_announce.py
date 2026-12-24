@@ -21,6 +21,7 @@ State file schema (one record per ``"<repo>#<tag>"`` key):
   ``announced_at``          ISO timestamp; presence means "do not re-announce"
   ``copy``                  whose words went out: "editor", "default" or "none"
   ``text``                  the words themselves, once one channel has them
+  ``picture``               "posted", or why it was left out (only if there was one)
   ``no_post_reason``        why the editor wanted no post (only then)
   ``*_pending_at``          in-flight marker; blocks blind retry until cleared
 
@@ -64,6 +65,7 @@ from release_copy import (  # type: ignore[import-not-found]  # noqa: E402
     CopyUnavailable,
     ReleaseCopy,
     fetch_copy,
+    fetch_picture,
     has_summary,
     publish_summary,
 )
@@ -188,6 +190,10 @@ _PRE_API_REFUSAL_RE = re.compile(
     r"|Outbound secret scan unavailable; refusing to post"
     r"|Aborting post\s*[\u2014-]+\s*fix dead URLs before tweeting"
 )
+
+
+# twitter.py posted the text, but without the picture it was given.
+_LEFT_OUT_RE = re.compile(r"^Left out the picture: (.*)$", re.MULTILINE)
 
 
 def _is_post_never_created(output: str) -> bool:
@@ -614,6 +620,22 @@ def _load_copy(
     return copy, []
 
 
+def _get_picture(
+    args: argparse.Namespace, copy: ReleaseCopy | None, announcement: str, target: Path
+) -> tuple[list[str], str | None]:
+    """The editor's picture as options for twitter.py, and why there is none.
+
+    It belongs to the editor's post, so it never goes out with other words.
+    """
+    if not copy or not copy.picture or copy.post != announcement:
+        return [], None
+    try:
+        path, alt = fetch_picture(args.copy_from, copy.picture, target)
+    except CopyUnavailable as exc:
+        return [], " ".join(str(exc).split())
+    return [f"--media={path}", f"--alt={alt}", "--media-optional"], None
+
+
 def _copy_deadline(args: argparse.Namespace, rel: dict) -> datetime | None:
     """Until when to wait for the editor; None when the release has no usable date."""
     try:
@@ -754,14 +776,23 @@ def _main(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None = None) 
     if not args.skip_quote:
         print(f"--- Bob quote ---\n{quote_text}\n")
     if args.dry_run:
+        with tempfile.TemporaryDirectory() as folder:
+            picture, lost = _get_picture(args, copy, announcement, Path(folder))
+        if picture or lost:
+            print(f"--- picture ---\n{lost or ' '.join(picture[:2])}\n")
         print("dry-run: nothing posted")
         return 0
 
     org_id = record.get("org_tweet_id")
     if "org_tweet_id" not in record:
-        if not _begin_post(state, key, record, "org_tweet_id"):
-            return 1
-        posted, org_id, out = _post(["post", announcement], account=args.org_account)
+        with tempfile.TemporaryDirectory() as folder:
+            # Before the pending marker: a run killed in here has posted nothing.
+            picture, lost = _get_picture(args, copy, announcement, Path(folder))
+            if not _begin_post(state, key, record, "org_tweet_id"):
+                return 1
+            posted, org_id, out = _post(
+                ["post", announcement, *picture], account=args.org_account
+            )
         if not posted:
             if _is_post_never_created(out):
                 # X rejected the request (e.g. 403 monthly spend cap), so no
@@ -780,6 +811,12 @@ def _main(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None = None) 
             # retry. Use --force to reset if certain no tweet was posted.
             return 1
         _keep_words(state, record, announcement, copy)
+        if left_out := _LEFT_OUT_RE.search(out):
+            lost = left_out[1]
+        if lost:
+            print(f"{key}: posted without its picture: {lost}", file=sys.stderr)
+        if picture or lost:
+            record["picture"] = f"left out: {lost}" if lost else "posted"
         _finish_post(state, record, "org_tweet_id", org_id)
     if org_id is None:
         # The org tweet was posted but its ID was not captured.  The reply and

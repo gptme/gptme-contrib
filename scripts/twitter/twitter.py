@@ -35,6 +35,8 @@ Authentication Methods:
 
 Usage:
     ./twitter.py post "Hello world!"      # Post a tweet
+    ./twitter.py post "Look" --media a.png --alt "What it shows"
+    ./twitter.py login                    # New OAuth 2.0 login, e.g. for a new scope
     ./twitter.py me                       # Read your tweets
     ./twitter.py user @username           # Read another user's tweets
     ./twitter.py replies --unanswered     # Check unanswered replies
@@ -47,7 +49,7 @@ Authentication Flow:
 For OAuth 2.0 setup:
 1. Configure app in Twitter Developer Portal
 2. Add callback URL: http://localhost:9876 (for local development)
-3. Request scopes: tweet.read, tweet.write, users.read, follows.write
+3. Request scopes: tweet.read, tweet.write, users.read, follows.write, media
 4. Add client credentials to .env file
 """
 
@@ -90,6 +92,7 @@ from gptmail.communication_utils.messaging import (
 )
 from rich.console import Console
 from url_utils import validate_urls_in_text  # type: ignore[import-not-found]
+from x_media import PictureError, create_with_picture  # type: ignore[import-not-found]
 
 DEFAULT_SINCE = "7d"
 DEFAULT_LIMIT = 10
@@ -560,7 +563,7 @@ def _default_env_path() -> Path | None:
 
 
 def load_twitter_client(
-    require_auth: bool = False, headless: bool = False
+    require_auth: bool = False, headless: bool = False, relogin: bool = False
 ) -> tweepy.Client:
     """Initialize Twitter client with credentials from .env
 
@@ -570,6 +573,8 @@ def load_twitter_client(
             fall back directly to OAuth 1.0a when the saved token/refresh fails.
             Use this in automated/headless environments where no user can interact
             with a browser.
+        relogin: If True, ask for a new OAuth 2.0 login even if the saved one works.
+            The saved one stays until the new one is confirmed as the right account.
 
     Note: We use override=True with load_dotenv() to ensure we always get
     the latest tokens from .env. This is critical because after token refresh,
@@ -597,6 +602,15 @@ def load_twitter_client(
         _env_path = account_env_path(_account)
         console.print(f"[dim]Account profile: @{_account} ({_env_path})")
 
+    if relogin and not os.getenv("TWITTER_EXPECTED_USERNAME"):
+        # Without a name to compare with, a login as the wrong account would
+        # replace the saved one.
+        console.print(
+            "[red]Which account? Use --account NAME, or set "
+            "TWITTER_EXPECTED_USERNAME=NAME in .env for the default account"
+        )
+        sys.exit(1)
+
     # Check for bearer token (required for read operations)
     bearer_token = os.getenv("TWITTER_BEARER_TOKEN")
     if not bearer_token:
@@ -620,7 +634,7 @@ def load_twitter_client(
             # console.print(f"  Client Secret: {'*' * 8}...")
 
             # Check for saved OAuth 2.0 tokens (access + refresh)
-            saved_token = os.getenv("TWITTER_OAUTH2_ACCESS_TOKEN")
+            saved_token = None if relogin else os.getenv("TWITTER_OAUTH2_ACCESS_TOKEN")
             saved_refresh_token = os.getenv("TWITTER_OAUTH2_REFRESH_TOKEN")
             saved_expires_at_str = os.getenv("TWITTER_OAUTH2_EXPIRES_AT")
 
@@ -708,6 +722,7 @@ def load_twitter_client(
                             "tweet.write",
                             "users.read",
                             "follows.write",
+                            "media",
                             "offline.access",
                         ],
                     )
@@ -717,7 +732,8 @@ def load_twitter_client(
                     console.print(
                         "[yellow]Please open this URL in your browser to authorize the application:"
                     )
-                    console.print(f"[blue]{auth_url}")
+                    # soft_wrap: a line break inside the URL would be copied with it
+                    console.print(f"[blue]{auth_url}", soft_wrap=True)
 
                     # Wait for OAuth callback using shared utility
                     console.print(
@@ -787,6 +803,9 @@ def load_twitter_client(
                         console.print(f"[red]Details: {str(e)}")
                         raise
 
+                    # X may name a scope by its alias ("media.write" for "media"),
+                    # which oauthlib would otherwise take for a failed login.
+                    os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
                     # Get access token using the full callback URL
                     access_token = oauth2_user_handler.fetch_token(
                         authorization_response=full_url
@@ -797,10 +816,32 @@ def load_twitter_client(
                     )
                     console.print(
                         f"[dim]  expires_in={access_token.get('expires_in', 'MISSING')}"
+                        f" scope={access_token.get('scope', 'MISSING')}"
                     )
                     console.print(
                         f"[dim]  refresh_token={'present' if 'refresh_token' in access_token else 'MISSING'}"
                     )
+
+                    # Create client with OAuth 2.0 User Context authentication
+                    client = tweepy.Client(
+                        access_token[
+                            "access_token"
+                        ],  # Pass access token directly as first argument
+                        wait_on_rate_limit=True,
+                    )
+                    _bind_read_budget(client)
+                    client._use_user_auth = False  # OAuth 2.0: use bearer token
+
+                    # Test the credentials with OAuth 2.0
+                    test = _authentication_get_me(client, user_auth=False)
+                    if not test.data:
+                        console.print(
+                            "[red]Could not get user info after OAuth 2.0 authentication"
+                        )
+                        sys.exit(1)
+                    # Before saving: a login as the wrong account must not replace
+                    # the saved one, whose refresh token exists nowhere else.
+                    _verify_account_identity(test.data.username, console)
 
                     # Save all tokens atomically to .env
                     try:
@@ -850,33 +891,18 @@ def load_twitter_client(
                         console.print(f"[red]Error saving token: {str(e)}")
                         sys.exit(1)
 
-                    # Create client with OAuth 2.0 User Context authentication
-                    client = tweepy.Client(
-                        access_token[
-                            "access_token"
-                        ],  # Pass access token directly as first argument
-                        wait_on_rate_limit=True,
+                    console.print(
+                        f"[green]Successfully authenticated as @{test.data.username}"
                     )
-                    _bind_read_budget(client)
-                    client._use_user_auth = False  # OAuth 2.0: use bearer token
-
-                    # Test the credentials with OAuth 2.0
-                    test = _authentication_get_me(client, user_auth=False)
-                    if test.data:
-                        _verify_account_identity(test.data.username, console)
-                        console.print(
-                            f"[green]Successfully authenticated as @{test.data.username}"
-                        )
-                        return client
-                    else:
-                        console.print(
-                            "[red]Could not get user info after OAuth 2.0 authentication"
-                        )
-                        sys.exit(1)
+                    return client
 
                 except tweepy.TweepyException as e:
                     console.print(f"[red]OAuth 2.0 authentication failed: {str(e)}")
                     console.print("[yellow]Falling back to OAuth 1.0a...")
+
+        if relogin:
+            console.print("[red]No new login; the saved one is unchanged")
+            sys.exit(1)
 
         # Fall back to OAuth 1.0a if OAuth 2.0 fails or isn't configured
         console.print("[yellow]Debug: Using OAuth 1.0a authentication")
@@ -1129,6 +1155,18 @@ POST_DEDUP_DIR = Path.home() / ".local" / "state" / "gptme" / "twitter-post-dedu
 POST_DUPLICATE_EXIT_CODE = 3
 
 
+@cli.command()
+def login() -> None:
+    """Log in again with OAuth 2.0, even if the saved login still works.
+
+    A login keeps the scopes it was made with, so a new scope needs a new login.
+    With the browser on another machine, forward the port the login comes back to:
+
+        ssh -t -L 9876:localhost:9876 HOST ".../twitter.py --account NAME login"
+    """
+    load_twitter_client(require_auth=True, relogin=True)
+
+
 def _post_dedup_key(
     text: str, reply_to: str | None, quote_id: str | None, account: str
 ) -> str:
@@ -1191,6 +1229,17 @@ def _post_dedup_gate(key: str, force: bool):
     help="Post even if the same tweet (or a reply/quote to the same target) "
     "was posted from this account within the last 24h.",
 )
+@click.option(
+    "--media",
+    type=click.Path(exists=True, dir_okay=False),
+    help="Picture to attach (png, jpg or webp, up to 5 MB); needs --alt",
+)
+@click.option("--alt", help="What the picture shows, for people who can't see it")
+@click.option(
+    "--media-optional",
+    is_flag=True,
+    help="If the picture can't be attached, post the text without it and say so.",
+)
 def post(
     text: str,
     reply_to: str | None,
@@ -1198,6 +1247,9 @@ def post(
     quote_id: str | None = None,
     headless: bool = False,
     force: bool = False,
+    media: str | None = None,
+    alt: str | None = None,
+    media_optional: bool = False,
 ) -> None:
     """Post a tweet (requires OAuth authentication)
 
@@ -1210,8 +1262,14 @@ def post(
     if quote_id and reply_to:
         console.print("[red]--quote cannot be combined with --reply-to")
         sys.exit(1)
+    if bool(media) != bool(alt):
+        console.print("[red]--media and --alt need each other")
+        sys.exit(1)
+    if media and thread:
+        console.print("[red]--media cannot be combined with --thread")
+        sys.exit(1)
     # Scan before URL validation (which can make network requests) or OAuth.
-    _require_safe_outbound(text)
+    _require_safe_outbound(f"{text}\n{alt}" if alt else text)
     if thread:
         _abort_on_bad_urls([message.text for message in split_thread(text)])
     else:
@@ -1238,7 +1296,17 @@ def post(
                 "Use --force to post anyway."
             )
             sys.exit(POST_DUPLICATE_EXIT_CODE)
-        _post_now(client, text, reply_to, thread, quote_id, mark_posted)
+        picture = (Path(media), alt) if media and alt else None
+        _post_now(
+            client,
+            text,
+            reply_to,
+            thread,
+            quote_id,
+            mark_posted,
+            picture,
+            media_optional,
+        )
 
 
 def _require_safe_outbound(text: str) -> None:
@@ -1267,6 +1335,8 @@ def _post_now(
     thread: bool,
     quote_id: str | None,
     on_posted: Callable[[], None],
+    picture: tuple[Path, str] | None = None,
+    picture_optional: bool = False,
 ) -> None:
     # ``on_posted`` runs only once the first tweet is *confirmed created* (the
     # response carries a tweet id), so a failed first call writes no marker while
@@ -1274,9 +1344,8 @@ def _post_now(
     # Validate every actual segment before the first irreversible API call.
     # Keep this at the sink too: direct callers need not go through post().
     thread_messages = split_thread(text) if thread else []
-    _require_safe_outbound(
-        "\n".join(message.text for message in thread_messages) if thread else text
-    )
+    parts = [message.text for message in thread_messages] if thread else [text]
+    _require_safe_outbound("\n".join([*parts, picture[1]] if picture else parts))
     if thread:
         reply_to_id: str | None = None
 
@@ -1311,12 +1380,17 @@ def _post_now(
             console.print(f"[green]Posted tweet: {message.text}")
     else:
         # Single tweet
-        response = client.create_tweet(
-            text=text,
-            in_reply_to_tweet_id=reply_to,
-            quote_tweet_id=quote_id,
-            user_auth=_get_user_auth(client),
-        )
+        tweet = {
+            "text": text,
+            "in_reply_to_tweet_id": reply_to,
+            "quote_tweet_id": quote_id,
+            "user_auth": _get_user_auth(client),
+        }
+        try:
+            response = create_with_picture(client, tweet, picture, picture_optional)
+        except PictureError as exc:
+            console.print(f"Nothing was posted: {exc}", markup=False, soft_wrap=True)
+            sys.exit(1)
         if not response.data:
             console.print("[red]Error: No response data from tweet creation")
             sys.exit(1)
@@ -1385,7 +1459,7 @@ def follow(usernames: tuple[str, ...], dry_run: bool) -> None:
     """Follow one or more Twitter accounts (requires follows.write scope).
 
     Note: If re-authorization is needed (scope not previously granted),
-    run 'twitter.py me' to trigger the OAuth flow with the updated scope.
+    run 'twitter.py login' for a new login with the updated scope.
 
     Example: ./twitter.py follow karpathy AnthropicAI steipete
     """
@@ -1489,7 +1563,7 @@ def create_list(
 ) -> None:
     """Create a new Twitter list and optionally add initial members.
 
-    Requires lists.write OAuth scope (re-authorize with --force-reauth if needed).
+    Requires lists.write OAuth scope (re-authorize with `twitter.py login` if needed).
 
     Example: ./twitter.py create-list --name "AI Interesting" --add garrytan --add karpathy --add NousResearch
     """
