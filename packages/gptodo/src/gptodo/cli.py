@@ -3548,7 +3548,7 @@ def _print_overdue_waiting(all_tasks, output_json, output_jsonl, pool_filter, ex
     for task in overdue_tasks:
         table.add_row(
             task.name,
-            task.state or "",
+            _plain(task.state or ""),
             _gate_cell(task),
             markup_escape(str(task.metadata.get("waiting_for") or ("state: waiting"))),
         )
