@@ -6,6 +6,7 @@ import pytest
 from click.testing import CliRunner
 
 from gptodo.cli import cli
+from gptodo.utils import build_dependency_universe
 
 NAMES = ["aa", "bb", "cc", "dd"]
 
@@ -42,3 +43,20 @@ def run(tmp_path, monkeypatch):
 )
 def test_tied_dates_keep_one_order(run, args):
     assert run(NAMES, *args) == run(NAMES[::-1], *args)
+
+
+def test_check_resolves_a_duplicate_archived_stem_in_path_order(tmp_path, monkeypatch):
+    tasks = tmp_path / "tasks"
+    for sub in ("a", "b"):
+        (tasks / "archive" / sub).mkdir(parents=True)
+        (tasks / "archive" / sub / "x.md").write_text(
+            "---\nstate: done\ncreated: 2026-12-01\n---\n# x\n"
+        )
+    glob = Path.glob
+    monkeypatch.setattr(
+        Path, "glob", lambda self, pattern: iter(sorted(glob(self, pattern), reverse=True))
+    )
+
+    universe = build_dependency_universe({}, tasks, preserve_load_order=True)
+
+    assert universe["x"].path == tasks / "archive" / "a" / "x.md"

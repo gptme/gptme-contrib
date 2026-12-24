@@ -1891,13 +1891,11 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
         if self._archive_index is None:
             index: Dict[str, List[Path]] = {}
             if self._archive_dir.is_dir():
-                # ready/next sort duplicate stems for deterministic resolution;
-                # check preserves load_tasks' recursive traversal. Mirror its
-                # exclusion list, otherwise a file under
+                # Sorted like load_tasks, so duplicate stems resolve the same way
+                # every time. Mirror its exclusion list, otherwise a file under
                 # archive/templates/ could resolve a dependency here that
                 # `gptodo check` (which uses load_tasks) reports as missing.
-                paths = self._archive_dir.glob("**/*.md")
-                for path in paths if self._preserve_load_order else sorted(paths):
+                for path in sorted(self._archive_dir.glob("**/*.md")):
                     if any(d in path.parts for d in EXCLUDED_TASK_DIRS):
                         continue
                     if self._preserve_load_order:
