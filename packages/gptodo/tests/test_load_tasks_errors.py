@@ -225,6 +225,22 @@ def test_lint_skips_directory_readme_passed_as_explicit_path(tmp_path: Path, mon
         assert "README" not in result.output, (argv, result.output)
 
 
+def test_lint_skips_readme_with_relative_tasks_dir_env(tmp_path: Path, monkeypatch) -> None:
+    """gptme/gptme-contrib#3807 review: the README filter compares paths
+    lexically, so it relies on the tasks dir being absolute even when
+    GPTODO_TASKS_DIR is relative and the argument is absolute."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "README.md").write_text("# notes\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GPTODO_TASKS_DIR", "tasks")
+
+    for argv in (["lint", str(tasks_dir / "README.md")], ["lint", "tasks/README.md"]):
+        result = CliRunner().invoke(cli, argv)
+        assert result.exit_code == 0, (argv, result.output)
+        assert "README" not in result.output, (argv, result.output)
+
+
 def test_archived_dependency_does_not_resolve_to_archive_readme(tmp_path: Path) -> None:
     """gptme/gptme-contrib#3807 review: `requires: [README]` must not resolve to
     tasks/archive/README.md through the lazy archive lookup `ready`/`check` use."""
