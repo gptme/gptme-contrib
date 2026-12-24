@@ -69,6 +69,28 @@ async def test_error_text_falls_through_to_the_next_backend() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_failed_backend_is_logged_even_when_the_next_one_answers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The fallback hides a dead primary (e.g. a spent budget) from the caller."""
+
+    def search(query: str, backend: str) -> str:
+        if backend == "perplexity":
+            return (
+                "Error: The requested search backend 'perplexity' failed for "
+                f"query '{query}'.\n- perplexity: 403 - daily budget exceeded"
+            )
+        return "snippets"
+
+    long_query = "what changed in the newest openpilot release " * 5
+    with caplog.at_level("WARNING"):
+        result = await run_web_search(long_query, search=search)
+    assert result["backend"] == "duckduckgo"
+    assert "daily budget exceeded" in caplog.text
+    assert "openpilot" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_every_backend_failing_reports_each_attempt() -> None:
     def search(query: str, backend: str) -> str:
         if backend == "perplexity":

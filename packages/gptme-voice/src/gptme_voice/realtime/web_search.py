@@ -297,7 +297,11 @@ async def run_web_search(
                         "sources": "citation markers only; no source links returned",
                     }
                 status = "error"
-                detail = (text or "empty result").removeprefix("Error:").strip()[:200]
+                # gptme's error quotes the query before the reason: drop it, so
+                # the cut keeps the reason and the log never carries the query.
+                detail = (text or "").removeprefix("Error:").replace(query, "<query>")
+                detail = " ".join(detail.split())[:200] or "empty result"
+            logger.warning("web_search backend %s %s: %s", backend, status, detail)
             attempts.append(
                 {
                     "backend": backend,
