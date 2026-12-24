@@ -310,6 +310,20 @@ def cli(ctx: click.Context, sessions_dir: Path | None) -> None:
     help="Scan PATH (globs ok) instead of HARNESS's default log root; repeatable. "
     "Default roots follow env vars: " + ROOT_ENV_HELP,
 )
+@click.option(
+    "--cc-newest",
+    type=click.IntRange(min=1),
+    default=None,
+    metavar="N",
+    help="Report only the N most recently written Claude Code sessions in the window, "
+    "without opening the older transcripts. Other harnesses are not limited.",
+)
+@click.option(
+    "--cc-undated",
+    is_flag=True,
+    help="List Claude Code transcripts by file time without opening any: no session "
+    "date, and sessions that started before the window but were written in it are included.",
+)
 @click.pass_context
 def discover(
     ctx: click.Context,
@@ -319,6 +333,8 @@ def discover(
     unsynced: bool,
     as_json: bool,
     root_specs: tuple[str, ...],
+    cc_newest: int | None,
+    cc_undated: bool,
 ) -> None:
     """Discover trajectories from gptme, Claude Code, Codex, Copilot, and Pi.
 
@@ -327,6 +343,8 @@ def discover(
     [?] sync status unknown (reader-only install).
     Use --unsynced to list only sessions pending import.
     """
+    if cc_newest is not None and cc_undated:
+        raise click.UsageError("--cc-newest and --cc-undated cannot be combined")
     roots = _parse_roots(root_specs)
     parsed_since = _parse_since(since)
     today = date.today()
@@ -349,17 +367,24 @@ def discover(
     for name, date_key in _DISCOVER_DATE_KEYS:
         if harness not in (None, name):
             continue
-        for p in discover_harness_sessions(name, start, today, roots.get(name)):
+        start_dates: dict[Path, date] = {}
+        for p in discover_harness_sessions(
+            name,
+            start,
+            today,
+            roots.get(name),
+            cc_newest=cc_newest,
+            cc_undated=cc_undated,
+            start_dates=start_dates,
+        ):
             if name == "gptme":
                 jsonl = p / "conversation.jsonl"
                 p = jsonl if jsonl.exists() else p
-            discovered.append(
-                {
-                    "harness": name,
-                    "path": str(p),
-                    "session_date": session_date_from_path(date_key, p),
-                }
-            )
+            if name == "claude-code":
+                session_date = start_dates.get(p)
+            else:
+                session_date = session_date_from_path(date_key, p)
+            discovered.append({"harness": name, "path": str(p), "session_date": session_date})
 
     # Sort chronologically across all harnesses; entries without a date sort last.
     discovered.sort(key=lambda e: e.get("session_date") or date.max)
