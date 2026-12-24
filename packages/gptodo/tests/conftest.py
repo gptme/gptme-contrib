@@ -10,6 +10,8 @@ import pytest
 # tests moved 136 real someday tasks to expired before this fixture existed.
 WORKSPACE_ENV_VARS = (
     "GPTODO_TASKS_DIR",
+    # Read by load_tasks callers (utils.TASKS_PATH_ENV); a leaked value would
+    # make the new ordering tests read the live named stores.
     "GPTODO_TASKS_PATH",
     "TASKS_REPO_ROOT",
     "GPTODO_GATE_RECEIPTS",

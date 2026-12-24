@@ -1898,12 +1898,14 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
                 for path in sorted(self._archive_dir.glob("**/*.md")):
                     if any(d in path.parts for d in EXCLUDED_TASK_DIRS):
                         continue
+                    # Both modes walk the same sorted order; they differ only in
+                    # which duplicate wins.
                     if self._preserve_load_order:
-                        # check used the first successfully parsed task in
-                        # load_tasks' traversal, skipping malformed duplicates.
+                        # check: the first successfully parsed duplicate wins,
+                        # skipping malformed ones (matches load_tasks).
                         index.setdefault(path.stem, []).append(path)
                     else:
-                        # ready/next used dict.update: last duplicate wins.
+                        # ready/next: the last duplicate wins (dict.update).
                         index[path.stem] = [path]
             self._archive_index = index
         return self._archive_index.get(name, [])
