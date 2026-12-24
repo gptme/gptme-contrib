@@ -39,6 +39,7 @@ from gptodo.utils import (
     parse_recur_interval,
     parse_wait,
     skipped_subtask_items,
+    unfenced_lines,
     validate_task_file,
 )
 
@@ -162,7 +163,7 @@ def _list_item_matches(item: Any, value: Any) -> bool:
 
 # The checkbox items the done gate counts (see ``count_subtasks``): any bullet or
 # number, optionally blockquoted. Groups: everything before the box, its marker.
-_CHECKBOX_LINE = re.compile(rf"^(\s*(?:>\s*)?{_ITEM_PREFIX} )\[([ x-])\]")
+_CHECKBOX_LINE = re.compile(rf"^(\s*(?:>\s*)?{_ITEM_PREFIX} )(\[[ x-]\]|\[SKIP\]|✅|🏃)")
 
 
 def resolve_subtask_lines(content: str, edits: list[tuple[str, str]]) -> dict[str, int]:
@@ -177,7 +178,11 @@ def resolve_subtask_lines(content: str, edits: list[tuple[str, str]]) -> dict[st
     selected: dict[str, int] = {}
     used: set[int] = set()
     for text, _state in edits:
-        matches = [i for i, line in enumerate(lines) if text in line and _CHECKBOX_LINE.match(line)]
+        matches = [
+            i
+            for i, _ in unfenced_lines(lines)
+            if text in lines[i] and _CHECKBOX_LINE.match(lines[i])
+        ]
         if not matches:
             raise TransitionError(f"Subtask not found: {text}")
         if len(matches) != 1:
@@ -208,9 +213,11 @@ def set_subtask_line_state(line: str, value: str) -> str:
     # back; otherwise count_subtasks re-classifies the result as skipped and
     # the toggle is a silent no-op.
     title = re.sub(r"^\s*~~(.+?)~~.*$", r" \1", line[match.end() :])
+    if title and not title[0].isspace():
+        title = f" {title}"  # "✅shipped" needs a space to become a real checkbox
     # Bare [-] form: strip the trailing reason parenthetical via regex (one
     # nested level, e.g. "(deferred: see (issue #5))").
-    if marker == "-":
+    if marker in ("[-]", "[SKIP]"):
         title = re.sub(r"\s*\([^)]*(?:\([^)]*\)[^)]*)*\)\s*$", "", title).rstrip()
     return f"{prefix}[{'x' if value == 'done' else ' '}]{title}"
 

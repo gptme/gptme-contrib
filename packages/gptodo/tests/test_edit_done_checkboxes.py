@@ -394,7 +394,7 @@ def test_same_edit_subtask_todo_counts_as_pending(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("bullet", ["*", "+", "1.", "2)", "> *", "  +", "2. -"])
-@pytest.mark.parametrize("box", ["[ ]", "[-]"])
+@pytest.mark.parametrize("box", ["[ ]", "[-]", "[SKIP]", "🏃"])
 def test_set_subtask_ticks_every_bullet_the_gate_counts(tmp_path, monkeypatch, bullet, box):
     """The done gate refuses these items, so ``--set-subtask`` must be able to tick them."""
     (path,) = make_tasks(tmp_path, monkeypatch, {"task": f"{bullet} {box} ship release"})
@@ -422,7 +422,8 @@ def test_fenced_example_is_not_a_subtask_anywhere(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
 
     unresolved = CliRunner().invoke(cli, ["check", "--done-unresolved"])
-    assert "1/2" not in unresolved.output
+    assert unresolved.exit_code == 0, unresolved.output
+    assert "No done tasks with open or skipped items" in unresolved.output
     listed = CliRunner().invoke(cli, ["list", "--json"])
     assert '"total": 1' in listed.output, listed.output
 
@@ -444,3 +445,12 @@ def test_recurring_task_reopens_a_checkbox_nested_in_a_numbered_item(tmp_path, m
     result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
     assert result.exit_code == 0, result.output
     assert "1. - [ ] first\n2. - [ ] second" in frontmatter.load(path).content
+
+
+def test_set_subtask_ignores_a_fenced_copy_of_the_item(tmp_path, monkeypatch):
+    fenced = "```\n- [ ] ship release\n```"
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": f"{fenced}\n\n- [ ] ship release"})
+    args = ["edit", "task", "--set-subtask", "ship release", "done"]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert f"{fenced}\n\n- [x] ship release" in frontmatter.load(path).content

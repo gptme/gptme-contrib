@@ -1167,6 +1167,24 @@ def _fence_opening(line: str) -> re.Match[str] | None:
     return opening
 
 
+def unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """``(index, text)`` of each line outside fenced code, indent and quote removed."""
+    out = []
+    fence = ""
+    for index, raw in enumerate(lines):
+        line = re.sub(r"^\s*(?:>\s*)?", "", raw)
+        if fence:
+            if re.fullmatch(rf"{re.escape(fence[0])}{{{len(fence)},}}\s*", line):
+                fence = ""
+            continue
+        opening = _fence_opening(line)
+        if opening:
+            fence = opening.group(1)
+            continue
+        out.append((index, line))
+    return out
+
+
 def count_subtasks(content: str, *, checklist_only: bool = False) -> SubtaskCount:
     """Count completed, total, and intentionally-skipped subtasks.
 
@@ -1214,17 +1232,7 @@ def count_subtasks(content: str, *, checklist_only: bool = False) -> SubtaskCoun
         # Completion gates count actual list entries, excluding prose and fenced
         # examples. Normalize titles so embedded checkbox examples do not count.
         entries = []
-        fence = ""
-        for line in content.splitlines():
-            line = re.sub(r"^\s*(?:>\s*)?", "", line)
-            if fence:
-                if re.fullmatch(rf"{re.escape(fence[0])}{{{len(fence)},}}\s*", line):
-                    fence = ""
-                continue
-            opening = _fence_opening(line)
-            if opening:
-                fence = opening.group(1)
-                continue
+        for _, line in unfenced_lines(content.splitlines()):
             item = re.match(rf"{_ITEM_PREFIX} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
             if item:
                 marker, title = item.groups()
