@@ -328,6 +328,8 @@ class Follower:
         # Tool results can arrive a poll after the corresponding reflog entry.
         self._git_shell: list[tuple[float, Path, AgentEvent]] = []
         self._git_pending: list[tuple[float, Path, AgentEvent]] = []
+        # Reflog pushes released without a shell push, while they can still be a rival.
+        self._git_unpaired: list[tuple[float, Path, AgentEvent]] = []
         # Resolved commit hashes are immutable; memoized for one _with_git call so
         # the pairwise tip comparison forks `git rev-parse` once per sha, not per pair.
         self._sha_memo: dict[tuple[Path, str], str] = {}
@@ -828,6 +830,7 @@ class Follower:
                     self.git.watch(e.detail[key])
         now = self.clock()
         self._git_shell = [item for item in self._git_shell if now - item[0] <= 120]
+        self._git_unpaired = [item for item in self._git_unpaired if now - item[0] <= 120]
         self._git_emitted = [
             item for item in self._git_emitted if now - item[0] <= GIT_EMITTED_RETENTION
         ]
@@ -893,8 +896,9 @@ class Follower:
                     if len(possible) != 1:
                         continue
                 matches.append(item)
-            if not matches and e.kind == "push" and e.session:
-                matches = self._push_by_other_session(seen, common, e, batch)
+            if not matches and e.kind == "push" and e.session and now - seen >= hold:
+                # Its own session's result had its chance; e would be released now.
+                matches = self._push_by_other_session(seen, common, e)
             if len(matches) == 1:
                 item = matches[0]
                 shell = item[2]
@@ -912,6 +916,7 @@ class Follower:
             # pushes need a receipt for a late counterpart.
             if e.kind != "push" or len(matches) != 1:
                 self._mark_emitted(now, common, e)
+                self._git_unpaired.append((seen, common, e))
             kept.append(e)
         self._git_pending = pending
         # If no reflog exists (e.g. core.logAllRefUpdates=false), retain the
@@ -920,7 +925,9 @@ class Follower:
         for seen, common, e in self._git_shell:
             if self._emitted(common, e):
                 continue  # a duplicate shell report, or the reflog already won
-            if now - seen >= hold:
+            # A reflog push still waiting for its own session may need this one.
+            wanted = any(self._pushes_may_meet(item, (seen, common, e)) for item in pending)
+            if now - seen >= hold and not wanted:
                 self._mark_emitted(now, common, e)
                 kept.append(e)
             else:
@@ -929,43 +936,40 @@ class Follower:
         return kept
 
     def _push_by_other_session(
-        self,
-        seen: float,
-        common: Path,
-        e: AgentEvent,
-        batch: list[tuple[float, Path, AgentEvent]],
+        self, seen: float, common: Path, e: AgentEvent
     ) -> list[tuple[float, Path, AgentEvent]]:
         """The shell push behind a reflog push whose tip another session authored.
 
         Without the session to tell pushes apart, repo and time must single out
         one push on each side; otherwise nothing is paired.
         """
-
-        def compatible(git_push: AgentEvent, shell: AgentEvent) -> bool:
-            return self._push_may_pair(git_push, shell) and (
-                not shell.detail.get("sha") or self._same_tip(common, git_push, shell)
-            )
-
         shells = [
-            item
-            for item in self._git_shell
-            if item[1] == common
-            and item[2].kind == "push"
-            and abs(item[0] - seen) <= 5
-            and compatible(e, item[2])
+            item for item in self._git_shell if self._pushes_may_meet((seen, common, e), item)
         ]
         if len(shells) != 1:
             return []
-        when, _, shell = shells[0]
-        pushes = [
-            other
-            for stamp, repo, other in batch
-            if repo == common
-            and other.kind == "push"
-            and abs(when - stamp) <= 5
-            and compatible(other, shell)
+        rivals = [
+            item
+            for item in (*self._git_pending, *self._git_unpaired)
+            if item[2] is not e and self._pushes_may_meet(item, shells[0])
         ]
-        return shells if len(pushes) == 1 else []
+        return [] if rivals else shells
+
+    def _pushes_may_meet(
+        self,
+        reflog: tuple[float, Path, AgentEvent],
+        shell: tuple[float, Path, AgentEvent],
+    ) -> bool:
+        """Whether both can be one push, judged by repo, time, ref and tip alone."""
+        seen, common, e = reflog
+        when, repo, other = shell
+        return (
+            repo == common
+            and e.kind == other.kind == "push"
+            and abs(when - seen) <= 5
+            and self._push_may_pair(e, other)
+            and (not other.detail.get("sha") or self._same_tip(common, e, other))
+        )
 
     def _same_tip(self, common: Path, e: AgentEvent, shell: AgentEvent) -> bool:
         """Whether a reflog event and a shell event name the same commit."""
