@@ -24,7 +24,6 @@ Two deliberate design choices, both resolved with Bob (see task
 from __future__ import annotations
 
 import atexit
-import contextlib
 import json
 import os
 import logging
@@ -497,8 +496,10 @@ def _share_lock(fd: int, gid: int, mode: int) -> None:
     # Without setgid on the inbox, a new file has its creator's own group, and the
     # inbox group could not open the lock. An owner outside that group cannot set it.
     if os.fstat(fd).st_gid != gid:
-        with contextlib.suppress(PermissionError):
+        try:
             os.fchown(fd, -1, gid)
+        except PermissionError:
+            mode &= ~0o070  # not for the creator's own group instead
     os.fchmod(fd, mode)
 
 

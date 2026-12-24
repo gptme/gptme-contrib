@@ -300,3 +300,27 @@ def test_taking_a_lock_does_not_empty_the_file(tmp_path: Path) -> None:
         pass
 
     assert lock.read_text() == "keep me"
+
+
+def test_stamp_lock_gives_no_group_access_when_the_group_cannot_be_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The group bits are meant for the inbox's group, not the creator's own."""
+    shared = next((g for g in os.getgroups() if g != os.getegid()), None)
+    if shared is None:
+        pytest.skip("needs a supplementary group")
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    os.chown(inbox, -1, shared)
+    inbox.chmod(0o775)
+    path = inbox / "m.md"
+    path.write_text(MESSAGE)
+
+    def not_a_member(*args: object) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(os, "fchown", not_a_member)
+    transport_agent.stamp_inbox_flags(path, {"read": True})
+
+    assert stat.S_IMODE((inbox / ".stamp.lock").stat().st_mode) == 0o600
+    assert "read: true" in path.read_text()
