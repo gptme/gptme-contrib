@@ -243,14 +243,22 @@ def _stamp_lock_file(inbox: Path) -> Path:
     """
     lock = inbox / ".stamp.lock"
     mode = stat.S_IMODE(inbox.stat().st_mode) & 0o666
+    # Build the file with its final mode first and link it into place, so a
+    # stamper from another uid never opens a lock that is still 0600.
+    fd, tmp_name = tempfile.mkstemp(dir=inbox, prefix=".stamp.lock.")
     try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
-    except FileExistsError:
-        return lock
-    try:
-        os.fchmod(fd, mode)  # os.open applied the umask
-    finally:
+        os.fchmod(fd, mode)
         os.close(fd)
+        try:
+            os.link(tmp_name, lock)
+        except FileExistsError:
+            # A lock made while the inbox was still private stays 0600 after the
+            # inbox is shared. Only its owner can widen it.
+            st = lock.stat()
+            if st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) != mode:
+                os.chmod(lock, mode)
+    finally:
+        os.unlink(tmp_name)
     return lock
 
 

@@ -105,3 +105,22 @@ def test_stamp_lock_has_the_access_of_its_inbox(
 
     assert stat.S_IMODE((inbox / ".stamp.lock").stat().st_mode) == lock_mode
     assert "read: true" in path.read_text()
+
+
+def test_stamp_lock_made_while_private_is_widened_when_the_inbox_is_shared(
+    tmp_path: Path,
+) -> None:
+    """A 0600 lock left from the private phase must not lock out a group."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    inbox.chmod(0o700)
+    path = inbox / "m.md"
+    path.write_text(MESSAGE)
+    transport_agent.stamp_inbox_flags(path, {"read": True})
+    assert stat.S_IMODE((inbox / ".stamp.lock").stat().st_mode) == 0o600
+
+    inbox.chmod(0o2775)
+    transport_agent.stamp_inbox_flags(path, {"replied": True})
+
+    assert stat.S_IMODE((inbox / ".stamp.lock").stat().st_mode) == 0o664
+    assert sorted(p.name for p in inbox.iterdir()) == [".stamp.lock", "m.md"]
