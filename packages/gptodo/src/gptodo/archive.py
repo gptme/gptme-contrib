@@ -557,7 +557,7 @@ def apply_archive(plan: ArchivePlan, tasks_dir: Path, *, repo_root: Optional[Pat
     """
     repo_root = repo_root if repo_root is not None else tasks_dir.parent
     archive_dir = tasks_dir / "archive"
-    _repair_unrebased(plan, tasks_dir, archive_dir, repo_root)
+    repair_failed = _repair_unrebased(plan, tasks_dir, archive_dir, repo_root)
     if not plan.selected:
         return
     archive_dir.mkdir(exist_ok=True)
@@ -644,9 +644,11 @@ def apply_archive(plan: ArchivePlan, tasks_dir: Path, *, repo_root: Optional[Pat
         if record["method"] == "git mv":
             _git(tasks_dir, "add", "--", record["to"])
 
-    # Keep a file whose rewrite failed on the list, so a rerun can finish it.
-    if unrebased:
-        pending.write_text("".join(f"{n}\n" for n in sorted(unrebased)), encoding="utf-8")
+    # Keep a file whose rewrite failed, in this run or in the repair above, on
+    # the list so a rerun can finish it.
+    still_pending = sorted({*unrebased, *repair_failed})
+    if still_pending:
+        pending.write_text("".join(f"{n}\n" for n in still_pending), encoding="utf-8")
     else:
         pending.unlink(missing_ok=True)
     _relink_archived(plan, tasks_dir, archive_dir, move_map, repo_root)
@@ -706,8 +708,11 @@ def repair_unrebased_links(text: str, tasks_dir: Path, archive_dir: Path, repo_r
 
 def _repair_unrebased(
     plan: ArchivePlan, tasks_dir: Path, archive_dir: Path, repo_root: Path
-) -> None:
+) -> List[str]:
     """Finish the link rebase of files a killed earlier run left in ``archive/``.
+
+    Returns the names whose repair failed. The pending file is kept for them;
+    the caller must carry them forward if it rewrites the file.
 
     Runs on every real archive run, including one with nothing new to move.
     Only the files listed in the pending file are touched; archived files from
@@ -715,8 +720,8 @@ def _repair_unrebased(
     """
     pending = archive_dir / PENDING_REBASE_NAME
     if not pending.exists():
-        return
-    failed = False
+        return []
+    failed: List[str] = []
     for name in _pending_names(pending):
         path = archive_dir / name
         if not path.is_file():
@@ -728,7 +733,7 @@ def _repair_unrebased(
             continue  # never rebased by an archive run either; nothing to finish
         except OSError as exc:
             plan.errors.append({"id": path.stem, "error": f"links not repaired in {rel}: {exc}"})
-            failed = True
+            failed.append(name)
             continue
         try:
             new_text = repair_unrebased_links(text, tasks_dir, archive_dir, repo_root)
@@ -737,13 +742,14 @@ def _repair_unrebased(
             _replace_text(path, new_text)
         except OSError as exc:
             plan.errors.append({"id": path.stem, "error": f"links not repaired in {rel}: {exc}"})
-            failed = True
+            failed.append(name)
             continue
         plan.repaired.append(rel)
         if _git(tasks_dir, "ls-files", "--error-unmatch", "--", rel) is not None:
             _git(tasks_dir, "add", "--", rel)
     if not failed:
         pending.unlink(missing_ok=True)
+    return failed
 
 
 def _relink_archived(

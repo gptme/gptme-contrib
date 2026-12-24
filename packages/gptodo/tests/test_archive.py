@@ -805,6 +805,39 @@ def test_rerun_repairs_a_file_whose_link_rewrite_failed(
     assert "(../live.md#top)" in (tasks / "archive" / "mover.md").read_text()
 
 
+def test_failed_repair_survives_a_run_that_archives_more_tasks(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run 2 fails to repair mover.md yet archives other.md: mover.md stays listed."""
+    tasks = repo / "tasks"
+    _write(tasks, "live", "active")
+    _write(tasks, "mover", "done", f"completed: '{_ago(30)}'", "See [live](./live.md#top).\n")
+    _commit_all(repo)
+
+    real_replace = os.replace
+
+    def failing_replace(src, dst, *args, **kwargs):
+        if Path(dst).name == "mover.md":
+            raise OSError(28, "No space left on device")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    _run(repo, monkeypatch, "archive", "--older-than", "0", "--json")
+    _write(tasks, "other", "done", f"completed: '{_ago(30)}'", "See [live](./live.md#top).\n")
+    _commit_all(repo)
+    second = json.loads(_run(repo, monkeypatch, "archive", "--older-than", "0", "--json").output)
+    assert [m["id"] for m in second["archived"]] == ["other"]
+    assert any("links not repaired" in e["error"] for e in second["errors"])
+    pending = tasks / "archive" / ".rebase-pending"
+    assert pending.read_text().split() == ["mover.md"]
+
+    monkeypatch.setattr(os, "replace", real_replace)
+    third = _archive_json(repo, monkeypatch, "--older-than", "0")
+    assert third["repaired"] == ["archive/mover.md"]
+    assert not pending.exists()
+    assert "(../live.md#top)" in (tasks / "archive" / "mover.md").read_text()
+
+
 def test_repair_leaves_correct_and_broken_links_alone(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
