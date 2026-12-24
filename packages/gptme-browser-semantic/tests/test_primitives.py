@@ -735,6 +735,13 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         # button: the role-only fallback needs a query with no such word.
         ('- button "Delete account" [ref=e1]\n', "click the wrong button"),
         ('- button "Delete account" [ref=e1]\n', "click it"),
+        # An action word past the verb is a label, and it names neither the
+        # page's only button nor any other element.
+        ('- button "Delete account" [ref=e1]\n', "press the submit button"),
+        (
+            '- link "Home" [ref=e1]\n- button "Delete account" [ref=e2]\n',
+            "click the open button",
+        ),
         # A locative word ("here") is not identifying either.
         (
             '- button "Click here to delete" [ref=e1]\n',

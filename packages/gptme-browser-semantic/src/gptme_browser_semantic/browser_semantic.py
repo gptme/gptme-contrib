@@ -310,6 +310,11 @@ def _act_target_matches(
     verb_only = bool(q_tokens & _ROLE_WORDS) and descriptive == {first}
     if not verb_only and descriptive & name_tokens and label <= descriptive:
         return True
+    # The role-only rule needs a query that names no label: an action word
+    # past the verb is one, so "press the submit button" must not pick a
+    # page's only button when it is "Delete account".
+    if descriptive - {first}:
+        return False
     role = element["role"].lower()
     return role in q_tokens and sum(e["role"].lower() == role for e in elements) == 1
 
