@@ -469,6 +469,13 @@ def test_cli_needs_exactly_one_proof(tmp_path: Path, paths: list[Path], index: P
     env = {"GPTME_SESSIONS_INDEX": str(index)}
     none = CliRunner().invoke(cli, ["prune", "--apply"], env=env)
     assert none.exit_code == 2
+    bundles = tmp_path / "bundles"
+    (bundle,) = archive.seal(paths, bundles, older_than_days=7).bundles
+    aged = CliRunner().invoke(
+        cli, ["prune", "--local-bundle", str(bundle), "--older-than", "30", "--apply"], env=env
+    )
+    assert aged.exit_code == 2 and "only to --receipt" in aged.output
+    assert all(p.exists() for p in paths)
     receipt = _receipt(tmp_path, paths[0])
     dry = CliRunner().invoke(cli, ["prune", "--receipt", str(receipt)], env=env)
     assert dry.exit_code == 0, dry.output

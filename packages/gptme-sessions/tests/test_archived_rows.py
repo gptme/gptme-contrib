@@ -529,6 +529,32 @@ def test_pending_reparse_survives_a_damaged_bundle(
     assert _citations(index, "v2 find the zebra")
 
 
+def test_a_damaged_bundle_does_not_make_every_run_reread_the_good_ones(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index, logs = env["index"], env["logs"]
+    more = _gptme(logs, "gamma", "find the yak")
+    archive.seal([more], env["bundles"], older_than_days=7)
+    build_index(index, paths=[*env["paths"], more], archives=[env["bundles"]])
+    for path in (*env["paths"], more):
+        path.unlink()
+    build_index(index, paths=[], archives=[env["bundles"]])
+    (bad,) = {m.bundle for m in session_index.load_sealed([env["bundles"]])[str(more.resolve())]}
+    good = bad.read_bytes()
+    bad.chmod(0o644)
+    bad.write_bytes(b"damaged")
+    real = session_index.render_turn
+    monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
+    monkeypatch.setattr(session_index, "render_turn", lambda msg: "v2 " + real(msg))
+
+    runs = [build_index(index, paths=[], archives=[env["bundles"]]).reparsed for _ in range(3)]
+    assert runs == [2, 0, 0]
+    build_index(index, paths=[])  # a run without bundles keeps the short list
+    bad.write_bytes(good)
+    assert build_index(index, paths=[], archives=[env["bundles"]]).reparsed == 1
+    assert _citations(index, "v2 find the yak")
+
+
 def test_version_bump_keeps_carried_rows_when_the_bundle_is_damaged(
     env: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:

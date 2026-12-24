@@ -878,16 +878,19 @@ def build_index(
         # without a bundle to re-read them from, and the next ``--archive`` run
         # no longer sees a carry. Remember it, so the parser change still
         # reaches them.
-        pending_reparse = archived_rows.take_reparse_pending(conn)
+        pending_reparse, only = archived_rows.take_reparse_pending(conn)
+        if carried:
+            only = None  # a new carry: every archived row needs the re-read
         if sealed and (carried or pending_reparse):
-            stats.reparsed, unreadable = archived_rows.reparse(conn, known, sealed)
+            stats.reparsed, unreadable = archived_rows.reparse(conn, known, sealed, only)
             if unreadable:
                 # A bundle that does not verify right now must not lose the
-                # pending re-read: keep it for the build that can read it.
-                archived_rows.mark_reparse_pending(conn)
+                # pending re-read: keep it for the build that can read it, for
+                # its own sessions only, or every run would re-read all bundles.
+                archived_rows.mark_reparse_pending(conn, unreadable)
                 conn.commit()
         elif carried or pending_reparse:
-            archived_rows.mark_reparse_pending(conn)
+            archived_rows.mark_reparse_pending(conn, only)
             conn.commit()
         pending = 0
         for i, source in enumerate(found):

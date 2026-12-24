@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import click
+from click.core import ParameterSource
 
 from . import archive, prune, session_index
 from .discovery import ROOT_ENV_HELP, parse_root_specs
@@ -137,6 +138,9 @@ def prune_command(
     """
     if bool(bundles) == (receipt is not None):
         raise click.UsageError("give either --local-bundle or --receipt")
+    older_than = click.get_current_context().get_parameter_source("older_than_days")
+    if bundles and older_than is not ParameterSource.DEFAULT:
+        raise click.UsageError("--older-than applies only to --receipt")
     try:
         if receipt is not None:
             result = prune.prune_by_receipt(

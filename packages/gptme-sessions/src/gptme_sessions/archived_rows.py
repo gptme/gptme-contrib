@@ -7,10 +7,11 @@ matching sealed member is dropped.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -158,17 +159,24 @@ def carry_over(conn: sqlite3.Connection, carry: Path) -> int:
     return carried
 
 
-def mark_reparse_pending(conn: sqlite3.Connection) -> None:
-    """Remember that carried rows still need a parser re-read from their bundle."""
-    conn.execute("INSERT OR REPLACE INTO meta VALUES (?, '1')", (REPARSE_PENDING,))
+def mark_reparse_pending(conn: sqlite3.Connection, only: Collection[str] | None = None) -> None:
+    """Remember that carried rows still need a parser re-read from their bundle:
+    the sessions in *only*, or all of them."""
+    value = json.dumps(None if only is None else sorted(only))
+    conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (REPARSE_PENDING, value))
 
 
-def take_reparse_pending(conn: sqlite3.Connection) -> bool:
-    """Return and clear the pending mark, so a re-read does not repeat every run."""
-    if conn.execute("SELECT 1 FROM meta WHERE key = ?", (REPARSE_PENDING,)).fetchone() is None:
-        return False
+def take_reparse_pending(conn: sqlite3.Connection) -> tuple[bool, list[str] | None]:
+    """Return and clear the pending mark, so a re-read does not repeat every run.
+
+    The second value is what ``mark_reparse_pending`` got as *only*.
+    """
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (REPARSE_PENDING,)).fetchone()
+    if row is None:
+        return False, None
     conn.execute("DELETE FROM meta WHERE key = ?", (REPARSE_PENDING,))
-    return True
+    only = json.loads(row[0])
+    return True, only if isinstance(only, list) else None
 
 
 def sealed_as(path: str, stored: Fingerprint, sealed: Sealed) -> tuple[SealedMember, ...] | None:
@@ -283,29 +291,34 @@ def archive_gone(
 
 
 def reparse(
-    conn: sqlite3.Connection, known: Mapping[str, Fingerprint], sealed: Sealed
-) -> tuple[int, int]:
+    conn: sqlite3.Connection,
+    known: Mapping[str, Fingerprint],
+    sealed: Sealed,
+    only: Collection[str] | None = None,
+) -> tuple[int, set[str]]:
     """Re-read carried archived sessions from their bundles, so they follow the
     current parser. A session whose member no longer verifies keeps its carried
     rows, and so does an agy session with a companion, whose two files the
     parser only reads from disk.
 
-    Returns ``(re-read, unreadable)``. A member that was found but did not
-    verify counts as unreadable, so the caller can retry it later; a session
-    this function never asks for (the agy case) does not.
+    With *only*, just those sessions. Returns the number re-read and the sessions
+    whose member was found but did not verify, so the caller can retry them
+    later; a session this function never asks for (the agy case) is not one.
     """
     wanted: dict[Path, dict[str, str]] = {}
     by_member: dict[tuple[Path, str], tuple[str, str, SealedMember]] = {}
     for path, archived_at in conn.execute(
         "SELECT path, archived_at FROM sessions WHERE archived_at IS NOT NULL"
     ).fetchall():
+        if only is not None and path not in only:
+            continue
         found = sealed_as(path, known[path], sealed) if path in known else None
         if found and len(found) == 1:
             (entry,) = found
             wanted.setdefault(entry.bundle, {})[entry.member.arcname] = entry.member.sha256
             by_member[(entry.bundle, entry.member.arcname)] = (path, archived_at, entry)
     done = 0
-    unreadable = 0
+    unreadable: set[str] = set()
     for bundle, expected in wanted.items():
         read: set[str] = set()
         for arcname, data in iter_verified(bundle, expected):
@@ -327,7 +340,7 @@ def reparse(
                 )
                 _restore_context(conn, path, context)
                 done += 1
-        unreadable += len(set(expected) - read)
+        unreadable.update(by_member[(bundle, name)][0] for name in set(expected) - read)
     return done, unreadable
 
 
