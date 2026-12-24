@@ -17,6 +17,7 @@ import io
 import json
 import lzma
 import os
+import stat
 import tarfile
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -81,22 +82,37 @@ def sealed_versions(out_dir: Path) -> set[tuple[str, int, int, int]]:
     return found
 
 
-def _groups(paths: Iterable[Path]) -> list[tuple[Path, ...]]:
+def _groups(paths: Iterable[Path], result: SealResult) -> list[tuple[Path, ...]]:
     """Resolved transcript paths, each with its agy full-log companion (if any).
 
     The companion is part of the transcript: fields the compact log truncates
     are restored from it. So the two are sealed together, in one bundle, or
-    not at all.
+    not at all. A path that cannot be examined is counted and left out.
     """
     found: dict[Path, tuple[Path, ...]] = {}
-    for path in {p.resolve() for p in paths}:
+    for listed in set(paths):
         try:
-            companion = native_full_companion(path)
-        except OSError:
-            companion = None
-        found[path] = (path, companion.resolve()) if companion and companion.is_file() else (path,)
+            path = listed.resolve()
+            full = _companion(path)
+        except (OSError, RuntimeError):  # RuntimeError: a symlink loop before Python 3.13
+            result.unreadable += 1
+            continue
+        found[path] = (path, full) if full else (path,)
     companions = {group[1] for group in found.values() if len(group) == 2}
     return [found[path] for path in sorted(found.keys() - companions)]
+
+
+def _companion(path: Path) -> Path | None:
+    """The resolved agy full log of *path*, if there is one beside it."""
+    companion = native_full_companion(path)
+    if companion is None:
+        return None
+    try:
+        is_file = stat.S_ISREG(companion.stat().st_mode)
+    except FileNotFoundError:
+        return None
+    full = companion.resolve()
+    return full if is_file and full != path else None
 
 
 def read_manifest(manifest: Path) -> list[Member]:
@@ -263,7 +279,7 @@ def _seal(
     done = sealed_versions(out_dir)
     batch: list[tuple[Path, ...]] = []
     batch_bytes = 0
-    for group in _groups(paths):
+    for group in _groups(paths, result):
         try:
             stats = [path.stat() for path in group]
         except OSError:
@@ -317,10 +333,11 @@ def _flush(
             for group in batch:
                 read = [_read(path, cutoff_ns) for path in group]
                 good = [r for r in read if isinstance(r, tuple)]
-                failed = sum(isinstance(r, OSError) for r in read)
                 if len(good) < len(group):
-                    result.unreadable += failed
-                    result.changed += len(group) - failed
+                    if any(isinstance(r, OSError) for r in read):
+                        result.unreadable += len(group)
+                    else:
+                        result.changed += len(group)
                     continue
                 for path, (st, data) in zip(group, good):
                     members.append(_add(tar, path, f"{len(members):06d}-{path.name}", st, data))

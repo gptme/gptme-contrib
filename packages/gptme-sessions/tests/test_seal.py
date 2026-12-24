@@ -378,3 +378,97 @@ def test_read_manifest_wraps_valid_json_that_is_not_an_object(tmp_path: Path, te
     manifest.write_text(text)
     with pytest.raises(archive.ArchiveError, match="unreadable manifest"):
         archive.read_manifest(manifest)
+
+
+def test_read_member_reports_a_damaged_bundle_as_an_archive_error(tmp_path: Path) -> None:
+    old = _transcript(tmp_path / "logs", "a", os.urandom(200_000), 10)
+    (bundle,) = archive.seal([old], tmp_path / "out", older_than_days=7).bundles
+    data = bundle.read_bytes()
+    middle = len(data) // 2
+    damaged = tmp_path / "damaged.tar.xz"
+    for content in (data[:middle], data[:middle] + b"\0" * 64 + data[middle + 64 :]):
+        damaged.write_bytes(content)
+        with pytest.raises(archive.ArchiveError, match="cannot read"):
+            archive.read_member(damaged, "000000-conversation.jsonl")
+
+
+def test_seal_goes_on_past_a_session_it_cannot_examine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fine = _transcript(tmp_path / "logs", "a", b"x\n", 10)
+    compact, full = _agy_session(tmp_path / "agy", 10, 10)
+    real_stat = Path.stat
+
+    def denied(self: Path, **kwargs: bool) -> os.stat_result:
+        # As for a companion linked into a directory without search permission.
+        if self == full:
+            raise PermissionError(13, "Permission denied")
+        return real_stat(self, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    result = archive.seal([compact, fine], tmp_path / "out", older_than_days=7)
+
+    assert (result.sealed, result.unreadable) == (1, 1)
+    assert _sealed_sets(tmp_path / "out") == [{str(fine.resolve())}]
+
+
+def test_seal_goes_on_past_a_symlink_loop(tmp_path: Path) -> None:
+    fine = _transcript(tmp_path / "logs", "a", b"x\n", 10)
+    loop = tmp_path / "loop.jsonl"
+    loop.symlink_to(loop)
+
+    result = archive.seal([loop, fine], tmp_path / "out", older_than_days=7)
+
+    assert (result.sealed, result.unreadable) == (1, 1)
+
+
+def test_seal_keeps_a_transcript_whose_companion_links_back_to_it(tmp_path: Path) -> None:
+    compact, full = _agy_session(tmp_path / "agy", 10, 10)
+    full.unlink()
+    full.symlink_to(compact)
+
+    archive.seal([compact], tmp_path / "out", older_than_days=7)
+
+    assert _sealed_sets(tmp_path / "out") == [{str(compact.resolve())}]
+
+
+def test_seal_counts_a_session_with_an_unreadable_file_as_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    compact, full = _agy_session(tmp_path / "agy", 10, 10)
+    real_read = archive._read
+
+    def read(path: Path, cutoff_ns: int) -> object:
+        return PermissionError(13, "denied") if path == full else real_read(path, cutoff_ns)
+
+    monkeypatch.setattr(archive, "_read", read)
+    result = archive.seal([compact], tmp_path / "out", older_than_days=7)
+
+    assert (result.sealed, result.unreadable, result.changed) == (0, 2, 0)
+
+
+def test_seal_cli_dry_run_names_no_bundle_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = _transcript(tmp_path / "logs", "a", b"x\n", 10)
+    monkeypatch.setattr(archive_cli.session_index, "discover_paths", lambda *_: [old])
+    args = ["--out", str(tmp_path / "out")]
+
+    dry = CliRunner().invoke(archive_cli.seal_command, [*args, "--dry-run"])
+    real = CliRunner().invoke(archive_cli.seal_command, args)
+
+    assert dry.output.startswith("would seal 1 transcripts (0.0 MiB); 0 already sealed")
+    assert real.output.startswith("sealed 1 transcripts (0.0 MiB) into 1 bundles; ")
+
+
+@pytest.mark.parametrize("days", ["nan", "inf", "1e308"])
+def test_older_than_must_be_a_finite_number(tmp_path: Path, days: str) -> None:
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text("{}")
+    for command, args in (
+        (archive_cli.seal_command, ["--out", str(tmp_path / "out")]),
+        (archive_cli.prune_command, ["--receipt", str(receipt)]),
+    ):
+        run = CliRunner().invoke(command, [*args, "--older-than", days])
+        assert run.exit_code == 2, run.output
+        assert "not a finite number of days" in run.output

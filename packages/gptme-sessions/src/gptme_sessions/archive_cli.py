@@ -4,14 +4,31 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import click
 from click.core import ParameterSource
 
 from . import archive, prune, session_index
 from .discovery import ROOT_ENV_HELP, parse_root_specs
+
+
+class _Days(click.FloatRange):
+    """A number of days >= 0. ``FloatRange`` alone lets ``nan`` and ``inf`` through."""
+
+    def __init__(self) -> None:
+        super().__init__(min=0)
+
+    def convert(
+        self, value: Any, param: click.Parameter | None, ctx: click.Context | None
+    ) -> float:
+        days = float(super().convert(value, param, ctx))
+        if not math.isfinite(days * 86400):
+            self.fail(f"{value} is not a finite number of days.", param, ctx)
+        return days
 
 
 @click.command("seal")
@@ -25,7 +42,7 @@ from .discovery import ROOT_ENV_HELP, parse_root_specs
 @click.option(
     "--older-than",
     "older_than_days",
-    type=click.FloatRange(min=0),
+    type=_Days(),
     default=7.0,
     show_default=True,
     help="Seal only transcripts with no writes for this many days",
@@ -81,9 +98,11 @@ def seal_command(
         click.echo(json.dumps(data))
         return
     verb = "would seal" if dry_run else "sealed"
+    # A dry run plans no bundles, so it has no number to give.
+    into = "" if dry_run else f" into {len(result.bundles)} bundles"
     click.echo(
-        f"{verb} {result.sealed} transcripts ({result.sealed_bytes / 2**20:.1f} MiB) "
-        f"into {len(result.bundles)} bundles; {result.already_sealed} already sealed, "
+        f"{verb} {result.sealed} transcripts ({result.sealed_bytes / 2**20:.1f} MiB)"
+        f"{into}; {result.already_sealed} already sealed, "
         f"{result.too_recent} too recent, {result.changed} changed while reading, "
         f"{result.unreadable} unreadable"
     )
@@ -115,7 +134,7 @@ def seal_command(
 @click.option(
     "--older-than",
     "older_than_days",
-    type=click.FloatRange(min=0),
+    type=_Days(),
     default=7.0,
     show_default=True,
     help="With --receipt, remove only transcripts with no writes for this many days",
