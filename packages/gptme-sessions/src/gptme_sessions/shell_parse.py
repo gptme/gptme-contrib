@@ -843,6 +843,8 @@ _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _GIT_NO_URL_LINE = frozenset(
     {"add", "branch", "checkout", "commit", "fetch", "push", "rebase", "remote", "rm", "status"}
 )
+# ...unless an option runs a command or prints text of the caller's choice.
+_GIT_ARBITRARY_OUTPUT = ("-x", "--exec", "--format", "--receive-pack", "--upload-pack")
 # Pipes that only trim the creation output (`... 2>&1 | tail -3`).
 _OUTPUT_TRIMMERS = ("tail", "head", "cat")
 _TRIMMER_VALUE_OPTS = {
@@ -920,7 +922,11 @@ def _is_silent_step(step: list[str]) -> bool:
     args = step[1:]
     while len(args) > 2 and args[0] == "-C":
         args = args[2:]
-    return bool(args) and args[0] in _GIT_NO_URL_LINE
+    return (
+        bool(args)
+        and args[0] in _GIT_NO_URL_LINE
+        and not any(arg.startswith(_GIT_ARBITRARY_OUTPUT) for arg in args[1:])
+    )
 
 
 def _only_silent_steps(prefix: list[str]) -> bool:

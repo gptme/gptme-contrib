@@ -472,8 +472,9 @@ class TestHasPrCreateCommandContinuationsAndEnv:
             ("cd /tmp/w && SKIP=1 gh pr create --fill", True),
             # Still rejected: a quoted mention followed by a lookup
             ("rg 'gh pr create' x ; gh pr list", False),
-            # An escaped backslash before the newline leaves a real boundary
-            ("echo a\\\\\ngh pr create --fill", False),
+            # An escaped backslash before the newline leaves a real boundary;
+            # joining the lines would hide the create inside `git add`.
+            ("git add a\\\\\ngh pr create --fill", True),
             # A substitution in the assignment is a prior command
             ("X=$(gh pr list) gh pr create --fill", False),
             ("SKIP=1 gh pr create --dry-run", False),
@@ -513,6 +514,9 @@ class TestHasPrCreateCommandAfterGitSteps:
             "git push && gh pr list --json url --jq '.[].url' && gh pr create --fill",
             "git log -1 --format=%b && gh pr create --fill",
             "git -C /tmp/w show HEAD:url.txt && gh pr create --fill",
+            "git rebase -x 'gh pr view 5 --json url -q .url' HEAD~1 && gh pr create --web",
+            "git fetch --upload-pack=/tmp/print-url /tmp/repo && gh pr create --fill",
+            "git branch --format='%(contents)' && gh pr create --fill",
             "git push | tee url.txt && gh pr create --fill",
             "git push & cat url.txt; gh pr create --fill",
             "(git push; cat url.txt) && gh pr create --fill",
