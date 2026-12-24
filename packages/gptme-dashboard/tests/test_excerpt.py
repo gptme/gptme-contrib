@@ -28,6 +28,20 @@ def test_rules_and_empty_bullets_are_not_text(rule):
     assert text_excerpt(f"Intro.\n\n{rule}\n\nMore.") == "Intro. More."
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Intro\n*\nmore", "Intro * more"),
+        ("> a\n> +\n> b", "a + b"),
+        ("* a\n  more\n*\n* b", "a more"),
+        ("Intro\n\n*\n\nmore", "Intro"),
+    ],
+    ids=["paragraph", "quote", "list", "own-block"],
+)
+def test_a_lone_marker_inside_a_paragraph_is_text(text, expected):
+    assert text_excerpt(text, first_paragraph=True) == expected
+
+
 def test_rule_ends_the_paragraph_above_a_heading():
     assert text_excerpt("Intro\n***\nTitle\n---\nBody") == "Intro Body"
     assert text_excerpt("Intro\n***\nmore", first_paragraph=True) == "Intro"

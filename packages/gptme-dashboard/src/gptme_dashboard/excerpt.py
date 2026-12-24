@@ -120,6 +120,7 @@ def text_excerpt(
     size = 0
     after_text = False  # the line above is text of the same block
     after_blank = False
+    in_item = False  # that block is a list item
     columns: set[int] = set()  # where the numbered items of this list start
     for raw in text.splitlines():
         line = raw.strip()
@@ -132,8 +133,12 @@ def text_excerpt(
         if markdown:
             line = re.sub(r"[ \t]+", " ", line)  # a dropped comment leaves its spaces
             quoted = re.sub(r"^(>\s*)+", "", line)  # blockquote markers
-            if line.startswith(("#", "|", "<", "---", "===")) or (
-                quoted in ("-", "*", "+") or _THEMATIC_BREAK_RE.fullmatch(quoted)
+            # An empty bullet cannot interrupt a paragraph: there `*` and `+` are text.
+            empty_bullet = quoted == "-" or (quoted in ("*", "+") and (in_item or not after_text))
+            if (
+                line.startswith(("#", "|", "<", "---", "==="))
+                or empty_bullet
+                or _THEMATIC_BREAK_RE.fullmatch(quoted)
             ):
                 after_text = False
                 columns.clear()
@@ -146,6 +151,7 @@ def text_excerpt(
             if after_blank and not marker and not raw.startswith(("  ", "\t")):
                 columns.clear()  # a paragraph at the margin ends the list
             after_blank = False
+            in_item = bool(marker) or (in_item and after_text)
             if marker:
                 line = line[marker.end() :]
                 # A new item ends the lists nested in the items before it.
