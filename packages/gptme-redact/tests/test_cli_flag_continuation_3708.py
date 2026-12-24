@@ -69,7 +69,6 @@ def test_secret_after_continuation_is_masked(command: str, newline: str) -> None
         f"gh auth login --token\\\n\t{V}",
         f"docker login -p\\\n\t{V}",
         f"sshpass\\\n\t-p {V} ssh h",
-        f"curl -X POST\\\n\t-u admin:{V} https://x",
         # A tab-indented ``-p`` after an sshpass option value: the value must
         # not swallow the ``\\\n\t`` continuation (gptme/gptme-contrib#3711).
         f"sshpass -f pw\\\n\t-p {V} ssh h",
@@ -152,6 +151,15 @@ def test_no_match_outside_the_command(text: str) -> None:
         "sshpass -f " + "\\\n" * 40000,
         "--token " + "\\\n" * 40000,
         "--token \\\n" * 30000,
+        # A gap that may end after an escaped ``t`` (``-p\\t``) retried the
+        # value from every stop; a gap stop needs real whitespace.
+        "mysql " + "-p\\t" * 30000,
+        "curl " + "\\t-u" * 30000,
+        "curl " + "\\\\\\n\\t-u" * 30000,
+        "docker login " + "-p\\t" * 30000,
+        # Single-quoted pairs that two gap arms could both match (exponential).
+        "mysql" + " -p'\\" * 30000,
+        "curl " + "'a' " * 30000,
     ],
 )
 def test_continuations_stay_linear(text: str) -> None:

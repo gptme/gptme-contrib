@@ -149,11 +149,13 @@ def _same_command(name: str, *, escapes: bool = False) -> str:
         # JSON body between the command and its flag). Bounded so an
         # unclosed quote cannot scan the rest of the transcript
         # (gptme/gptme-contrib#3711).
-        rf"|'(?:(?!{name})[^']){{0,200}}+'"
+        # It holds a line break (otherwise the arm above is the same match, and
+        # two ways to match each quoted pair backtrack exponentially).
+        rf"|'(?:(?!{name})[^'\r\n])*+[\r\n](?:(?!{name})[^']){{0,200}}+'"
         rf"|{double_quoted}"
         rf"|(?!{double_quoted})['\"](?![^'\"\r\n]*['\"])"
         rf"{escape}|{continuation}"
-        rf"|(?!{_GAP_STOP})(?!,(?:[ \t]|$)){plain}))*?(?:[ \t](?:{_CONTINUATION})*+|(?<=\\t))"
+        rf"|(?!{_GAP_STOP})(?!,(?:[ \t]|$)){plain}))*?[ \t](?:{_CONTINUATION})*+"
     )
 
 
