@@ -457,3 +457,103 @@ class TestHasPrCreateCommandTrimmerFileOperands:
         from gptme_sessions.shell_parse import has_pr_create_command
 
         assert has_pr_create_command(cmd) is expected
+
+
+class TestHasPrCreateCommandContinuationsAndEnv:
+    """Line continuations and ``NAME=value`` prefixes are still the final command."""
+
+    @pytest.mark.parametrize(
+        ("cmd", "expected"),
+        [
+            ("bash /h/safe-pr-create.sh \\\n  --repo a/b --title x", True),
+            ("gh pr create \\\n  --title x \\\n  --body y", True),
+            ("SKIP=1 /h/safe-pr-create.sh --repo a/b", True),
+            ("SKIP=1 GH_TOKEN=t bash /h/safe-pr-create.sh --repo a/b", True),
+            ("cd /tmp/w && SKIP=1 gh pr create --fill", True),
+            # Still rejected: a quoted mention followed by a lookup
+            ("rg 'gh pr create' x ; gh pr list", False),
+            # An escaped backslash before the newline leaves a real boundary;
+            # joining the lines would hide the create inside `git add`.
+            ("git add a\\\\\ngh pr create --fill", True),
+            # A substitution in the assignment is a prior command
+            ("X=$(gh pr list) gh pr create --fill", False),
+            ('X="$(gh pr view 5 --json url -q .url >&2)" gh pr create --fill', False),
+            ('SKIP=1 X="`cat url.txt >&2`" Y=2 gh pr create --fill', False),
+            ("SKIP=1 gh pr create --dry-run", False),
+            # Comments end at their newline, also after a backslash
+            ("# it's ready\ngit push  # publish\ngh pr create --fill  # done", True),
+            ("gh pr create --fill --title fix:#5", True),
+            ("git push  # publish\ngh pr view --json url -q .url\ngh pr create --web", False),
+            ("git push  # don't\ncat url.txt  # it's\ngh pr create --web", False),
+            ("git push  # publish \\\ncat url.txt\ngh pr create --web", False),
+            ("git push; # publish\ncat url.txt\ngh pr create --web", False),
+            # Not a comment: the word goes on, or the # is quoted or escaped
+            ("git push a#b; cat url.txt; gh pr create --web", False),
+            ("git commit -m 'a # b' && cat url.txt && gh pr create --web", False),
+            ("git add a\\ #b; cat url.txt\ngh pr create --web", False),
+            ("gh pr list \\\n; gh pr create --fill", False),
+        ],
+    )
+    def test_shapes(self, cmd, expected):
+        from gptme_sessions.shell_parse import has_pr_create_command
+
+        assert has_pr_create_command(cmd) is expected
+
+
+class TestHasPrCreateCommandAfterGitSteps:
+    """Steps that cannot print a PR URL line may precede the create."""
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "cd /tmp/w && git push -u fork fix/x && gh pr create --fill",
+            "cd /tmp/w && git add a.py && git commit -m 'fix: x' && git push && gh pr create --fill",
+            "git fetch origin && git rebase origin/master && git push && gh pr create --fill",
+            'WT=/tmp/w\ncd "$WT"\ngit push -u origin fix/x\n/h/safe-pr-create.sh --repo a/b\n',
+            'WT=/tmp/w; git -C "$WT" push 2>&1; gh pr create --fill',
+            "cd /tmp/w && git branch --unset-upstream 2>/dev/null || true && git push && gh pr create",
+            "cd /tmp/w && git remote -v && git push && gh pr create --fill",
+            "git add -- a.py && git push --force-with-lease && gh pr create --fill",
+        ],
+    )
+    def test_credited(self, cmd):
+        from gptme_sessions.shell_parse import has_pr_create_command
+
+        assert has_pr_create_command(cmd) is True
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            # These can print a saved or existing PR URL
+            "git push && gh pr list --json url --jq '.[].url' && gh pr create --fill",
+            "git log -1 --format=%b && gh pr create --fill",
+            "git -C /tmp/w show HEAD:url.txt && gh pr create --fill",
+            "git rebase -x 'gh pr view 5 --json url -q .url' HEAD~1 && gh pr create --web",
+            "git rebase -fx 'gh pr view 5 --json url -q .url' HEAD~1 && gh pr create --web",
+            "git fetch --upload-pack=/tmp/print-url /tmp/repo && gh pr create --fill",
+            "git branch --format='%(contents)' && gh pr create --fill",
+            # git accepts any unambiguous abbreviation of a long option
+            "git branch --form='%(contents)' && gh pr create --fill",
+            "git fetch --upload=/tmp/print-url /tmp/repo && gh pr create --fill",
+            "git push --rec /tmp/print-url /tmp/repo && gh pr create --fill",
+            "GIT_SSH_COMMAND=/tmp/print-url git fetch && gh pr create --fill",
+            "git remote get-url p && gh pr create --fill",
+            'X="$(gh pr view 5 --json url -q .url >&2)"; gh pr create --fill',
+            'git commit -m "$(cat url.txt >&2)" && gh pr create --fill',
+            "cd `cat dir.txt` && gh pr create --fill",
+            "git push | tee url.txt && gh pr create --fill",
+            "git push & cat url.txt; gh pr create --fill",
+            "(git push; cat url.txt) && gh pr create --fill",
+            "cd /tmp/w && cat url.txt && gh pr create --fill",
+            # The create need not have run
+            "git push || gh pr create --fill",
+            "true || gh pr create --fill",
+            # Still a lookup after the create, and still a dry run
+            "git push && gh pr create --fill; gh pr view --json url --jq .url",
+            "git push && gh pr create --dry-run",
+        ],
+    )
+    def test_not_credited(self, cmd):
+        from gptme_sessions.shell_parse import has_pr_create_command
+
+        assert has_pr_create_command(cmd) is False
