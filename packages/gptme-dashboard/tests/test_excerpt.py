@@ -23,7 +23,7 @@ def test_heading_after_a_list_is_still_dropped():
     assert text_excerpt("- a\n\nTitle\n---\nBody") == "a Body"
 
 
-@pytest.mark.parametrize("rule", ["***", "___", "* * *", "- - -", "> ---", "-"])
+@pytest.mark.parametrize("rule", ["***", "___", "* * *", "- - -", "> ---", "-", "*", "+"])
 def test_rules_and_empty_bullets_are_not_text(rule):
     assert text_excerpt(f"Intro.\n\n{rule}\n\nMore.") == "Intro. More."
 
@@ -34,9 +34,8 @@ def test_rules_and_empty_bullets_are_not_text(rule):
         ("Intro\n*\nmore", "Intro * more"),
         ("> a\n> +\n> b", "a + b"),
         ("* a\n  more\n*\n* b", "a more"),
-        ("Intro\n\n*\n\nmore", "Intro"),
     ],
-    ids=["paragraph", "quote", "list", "own-block"],
+    ids=["paragraph", "quote", "list"],
 )
 def test_a_lone_marker_inside_a_paragraph_is_text(text, expected):
     assert text_excerpt(text, first_paragraph=True) == expected
