@@ -23,6 +23,7 @@ Two deliberate design choices, both resolved with Bob (see task
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -40,7 +41,9 @@ from gptmail.communication_utils.outbound_redact import (
     SecretScannerUnavailable,
     guard_outbound,
 )
-from gptmail.communication_utils.state.locks import FileLock
+from gptmail.communication_utils.state.locks import FileLock, LockError
+
+logger = logging.getLogger(__name__)
 
 # A delivery hook: given the local outbox path and the recipient name, place the
 # message in the recipient's inbox (SSH/SCP, shared repo, …) and return whether
@@ -571,7 +574,12 @@ class AgentTransport:
         path = self._resolve_in_inbox(message_id)
         if path is None:
             raise FileNotFoundError(f"Message not found: {message_id}")
-        content = stamp_inbox_flags(path, {"read": True})
+        try:
+            content = stamp_inbox_flags(path, {"read": True})
+        except (OSError, LockError) as exc:
+            # The flag is bookkeeping: a lock another user owns must not hide the mail.
+            content = path.read_text()
+            logger.warning("%s not marked read: %s", path.name, exc)
         if not include_thread:
             return content
         chain = self._thread_chain(message_id)

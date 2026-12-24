@@ -1578,7 +1578,6 @@ def read(message_id: str, thread: bool, mailbox: str | None) -> None:
     except FileNotFoundError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
-    _mark_read(msg_path)
 
 
 @agent.command()

@@ -200,3 +200,15 @@ def test_stamp_lock_that_is_a_fifo_is_refused_not_waited_on(tmp_path: Path) -> N
     assert not thread.is_alive(), "stamping hung on a FIFO lock file"
     assert len(failed) == 1
     assert "read: false" in path.read_text()
+
+
+def test_a_message_is_still_read_when_it_cannot_be_stamped(tmp_path: Path) -> None:
+    """A lock this user cannot take must not hide the message text."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    path = inbox / "m.md"
+    path.write_text(MESSAGE)
+    (inbox / ".stamp.lock").symlink_to(tmp_path / "elsewhere")
+
+    assert "body" in AgentTransport(tmp_path, "bob").read("m.md")
+    assert "read: false" in path.read_text()
