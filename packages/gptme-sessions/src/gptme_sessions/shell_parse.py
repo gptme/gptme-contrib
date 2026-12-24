@@ -415,6 +415,8 @@ def bash_heredoc_write_paths(cmd: str) -> list[str]:
     Excludes /dev/* and /proc/*. All other paths are returned; callers apply
     further filtering (e.g. skip /tmp/ scratch, route /journal/ separately).
     """
+    if "<<" not in cmd:
+        return []
     if _TREE_SITTER_AVAILABLE:
         raw = _ts_heredoc_write_paths(cmd)
         # Supplement with regex: tree-sitter may truncate paths that contain
@@ -432,6 +434,8 @@ def has_git_commit_command(cmd: str) -> bool:
 
     Uses tree-sitter-bash when available; falls back to regex otherwise.
     """
+    if "commit" not in cmd:
+        return False
     if _TREE_SITTER_AVAILABLE:
         return _ts_has_git_commit(cmd)
     return bool(_COMMIT_AT_CMD_POS_RE.search(_mask_quoted(cmd)))
@@ -442,6 +446,8 @@ def has_git_push_command(cmd: str) -> bool:
 
     Uses tree-sitter-bash when available; falls back to regex otherwise.
     """
+    if "push" not in cmd or "git" not in cmd:
+        return False
     if _TREE_SITTER_AVAILABLE:
         return _ts_has_git_push(cmd)
     return bool(_PUSH_CMD_RE.search(cmd))
@@ -462,6 +468,8 @@ def _subshell_spans(cmd: str) -> list[tuple[int, int]]:
     is still a command substitution, so it opens a span and resets quoting
     until its ``)``, after which the enclosing double quote resumes.
     """
+    if "(" not in cmd:
+        return []
     spans: list[tuple[int, int]] = []
     stack: list[tuple[int, str | None]] = []  # (open offset, quote to restore)
     quote: str | None = None
@@ -595,6 +603,9 @@ def _subst_end(cmd: str, i: int) -> int:
     return n
 
 
+_SEGMENT_SEP_RE = re.compile(r"[|&;\n#]")
+
+
 def _split_shell_segments(cmd: str) -> list[str]:
     """Split a shell command on ``|``, ``||``, ``&&``, ``;`` and newlines.
 
@@ -603,6 +614,8 @@ def _split_shell_segments(cmd: str) -> list[str]:
     honoured outside single quotes. Not a full shell parser: an unterminated
     quote just runs to the end of the command.
     """
+    if not _SEGMENT_SEP_RE.search(cmd):
+        return [cmd]
     segments: list[str] = []
     buf: list[str] = []
     quote: str | None = None
@@ -662,6 +675,8 @@ def _command_substitutions(cmd: str, *, heredoc: bool = False) -> list[str]:
     In an unquoted heredoc, quotes and comment markers are literal and only
     command substitutions (not process substitutions) expand.
     """
+    if "$(" not in cmd and "`" not in cmd and (heredoc or ("<(" not in cmd and ">(" not in cmd)):
+        return []
     bodies: list[str] = []
     quote: str | None = None
     i, n = 0, len(cmd)
@@ -737,6 +752,8 @@ def _mask_substitutions(segment: str) -> str:
     body as a command of its own. Masking happens before quote removal, so a
     single-quoted backtick (``--jq '"`"'``) stays literal data.
     """
+    if "$(" not in segment and "`" not in segment and "<(" not in segment and ">(" not in segment:
+        return segment
     out: list[str] = []
     quote: str | None = None
     i, n = 0, len(segment)
@@ -900,6 +917,12 @@ def has_pr_create_command(command: str) -> bool:
     Heredocs and mixed-command output cannot establish which command produced
     a URL. Prefer missing ambiguous evidence to crediting a read-only lookup.
     """
+    if (
+        _PR_CREATE_WRAPPER not in command
+        and not ("gh" in command and "pr" in command and "create" in command)
+        and "\\" not in command
+    ):
+        return False
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
         lexer.whitespace = " \t\r"
@@ -1072,6 +1095,8 @@ def _gh_api_args(segment: str) -> list[str] | None:
     basename (``/usr/bin/gh``). A ``gh api`` mentioned inside a
     quoted argument stays part of one token and does not count.
     """
+    if "gh" not in segment or "api" not in segment:
+        return None
     tokens = _shell_tokens(_mask_substitutions(segment))
     for i in range(len(tokens) - 1):
         name = re.split(r"[=({!$`]", tokens[i])[-1].rsplit("/", 1)[-1]
@@ -1186,6 +1211,8 @@ def _strip_heredoc_bodies(cmd: str) -> str:
     matching the terminator; ``<<<`` (here-string) is not a heredoc. Bodies
     supplied as a shell's stdin script are retained for recursive matching.
     """
+    if "<<" not in cmd:
+        return cmd
     out: list[str] = []
     pending: list[tuple[str, bool, bool, int]] = []  # delimiter, quoted, strip_tabs, header_start
     quote: str | None = None

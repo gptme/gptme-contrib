@@ -847,6 +847,7 @@ def build_index(
                 conn.execute("DELETE FROM files WHERE path = ?", (known_path,))
                 stats.removed += 1
         pending = 0
+        repo_cache: dict[str, str | None] = {}
         for i, source in enumerate(found):
             try:
                 # Stat before reading: a write during the read looks like a
@@ -869,7 +870,9 @@ def build_index(
                         (mtime_ns, file_id, str(source)),
                     )
                     stats.unchanged += 1
-                elif _index_file(conn, source, size, mtime_ns, file_id=file_id):
+                elif _index_file(
+                    conn, source, size, mtime_ns, repo_cache=repo_cache, file_id=file_id
+                ):
                     stats.indexed += 1
                 else:
                     stats.failed += 1

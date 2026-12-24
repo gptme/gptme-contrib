@@ -114,6 +114,8 @@ def is_single_creating_post(cmd: str) -> bool:
     explicit or default POST counts. Ambiguous compounds record
     nothing: under-crediting is the safe error.
     """
+    if "gh" not in cmd:
+        return False
     posts = 0
     for segment in _split_shell_segments(_strip_heredoc_bodies(cmd)):
         api_args = _gh_api_args(segment)

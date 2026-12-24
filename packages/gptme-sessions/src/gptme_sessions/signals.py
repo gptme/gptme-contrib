@@ -341,6 +341,8 @@ def _gh_cmd_matches(pattern: re.Pattern[str], cmd: str) -> bool:
     so a write inside ``x="$(gh api ...)"`` counts even though shell
     tokenization keeps the quoted substitution in one token.
     """
+    if "gh" not in cmd:
+        return False
     cmd = _strip_heredoc_bodies(cmd)
     for sub in _command_substitutions(cmd):
         if _gh_cmd_matches(pattern, sub):
@@ -398,6 +400,23 @@ _GH_WRAPPER_SUBCOMMANDS = {"greptile-helper.sh": "trigger"}
 # Wrappers that review and then ``git push`` their trailing arguments.
 _PUSH_WRAPPER_SCRIPTS = frozenset({"pm-review-and-push.py"})
 
+# Cheap prefilter for ``_github_side_write``: skip full shell lexing when none
+# of the target commands/wrappers appear anywhere in the command string.
+_GITHUB_SIDE_WRITE_HINT_RE = re.compile(
+    "|".join(
+        [
+            "gh",
+            "push",
+            *(
+                re.escape(name)
+                for name in sorted(
+                    _GH_WRAPPER_SCRIPTS | _GH_WRAPPER_SUBCOMMANDS.keys() | _PUSH_WRAPPER_SCRIPTS
+                )
+            ),
+        ]
+    )
+)
+
 
 def _github_side_write(cmd: str) -> bool:
     """Whether a shell command changes GitHub-side state without a local commit.
@@ -409,6 +428,8 @@ def _github_side_write(cmd: str) -> bool:
     rebase-only maintenance session grades as a noop. A plain push is not
     counted; its commits already are.
     """
+    if not _GITHUB_SIDE_WRITE_HINT_RE.search(cmd):
+        return False
     if _gh_cmd_matches(_GH_INTERACTION_RE, cmd):
         return True
     cmd = _strip_heredoc_bodies(cmd)

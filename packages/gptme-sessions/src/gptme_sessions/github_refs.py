@@ -472,6 +472,14 @@ def _parse_git_push(tokens: list[str]) -> tuple[str | None, str | None] | None:
     return remote, branch
 
 
+_BODY_VALUE_PREFIXES = tuple(f + "=" for f in _BODY_VALUE_FLAGS)
+
+# Cheap prefilter for ``_extract_from_shell``: skip heredoc stripping, segment
+# splitting, and shlex tokenization when the command contains none of the
+# tokens that can emit a GitHub RefEvent or clear ``last_pushed_branch``.
+_SHELL_REF_HINT_RE = re.compile(r"gh|github\.com|#|push|switch|checkout", re.IGNORECASE)
+
+
 def _extract_non_body_refs(tokens: list[str]) -> list[ParsedRef]:
     """Find explicit ``owner/repo#N`` or GitHub URLs in CLI tokens outside body flags."""
     refs: list[ParsedRef] = []
@@ -483,22 +491,24 @@ def _extract_non_body_refs(tokens: list[str]) -> list[ParsedRef]:
         if tok in _BODY_VALUE_FLAGS:
             i += 2
             continue
-        if any(tok.startswith(f + "=") for f in _BODY_VALUE_FLAGS):
+        if tok.startswith(_BODY_VALUE_PREFIXES):
             i += 1
             continue
-        for m in _GH_URL_RE.finditer(tok):
-            repo = m.group(1).lower()
-            kind = "pr" if m.group(2).lower() == "pull" else "issue"
-            num = int(m.group(3))
-            if (repo, num) not in seen:
-                seen.add((repo, num))
-                refs.append(ParsedRef(repo=repo, number=num, kind=kind))
-        for m in _GH_SLUG_REF_RE.finditer(tok):
-            repo = m.group(1).lower()
-            num = int(m.group(2))
-            if (repo, num) not in seen:
-                seen.add((repo, num))
-                refs.append(ParsedRef(repo=repo, number=num, kind="unknown"))
+        if "github.com" in tok.lower():
+            for m in _GH_URL_RE.finditer(tok):
+                repo = m.group(1).lower()
+                kind = "pr" if m.group(2).lower() == "pull" else "issue"
+                num = int(m.group(3))
+                if (repo, num) not in seen:
+                    seen.add((repo, num))
+                    refs.append(ParsedRef(repo=repo, number=num, kind=kind))
+        if "#" in tok:
+            for m in _GH_SLUG_REF_RE.finditer(tok):
+                repo = m.group(1).lower()
+                num = int(m.group(2))
+                if (repo, num) not in seen:
+                    seen.add((repo, num))
+                    refs.append(ParsedRef(repo=repo, number=num, kind="unknown"))
         i += 1
     return refs
 
@@ -515,6 +525,8 @@ def _extract_from_shell(
     shell_depth: int = 0,
 ) -> list[RefEvent]:
     """Extract RefEvents from one shell tool call."""
+    if not _SHELL_REF_HINT_RE.search(cmd):
+        return []
     # Preserve raw heredoc text only for linked-issue extraction on create/comment/edit.
     stripped = _strip_heredoc_bodies(cmd)
     # Keep parenthesized shell groups intact so their cwd/branch changes cannot
