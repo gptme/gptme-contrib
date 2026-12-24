@@ -127,6 +127,16 @@ def _message_text(item: dict) -> str:
     return "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
 
 
+# GPT-Live decides itself when to speak, so a request for quiet can only be
+# honoured by the model. Without this it answers "let me think" turns.
+_QUIET_INSTRUCTIONS = (
+    "\n\nQUIET ON REQUEST: when the caller asks you not to reply, to wait, to be "
+    "quiet or to let them think, say nothing at all, not even an acknowledgement. "
+    "Stay completely silent while they think aloud, including when they pause. "
+    "Speak again only when they ask you a question or invite you to speak."
+)
+
+
 def _delegation_instructions(tools: list[dict]) -> str:
     """Tell the voice model what it can delegate; only the delegate sees tools."""
     names = [tool["name"] for tool in tools if tool.get("name")]
@@ -235,7 +245,9 @@ class GPTLiveClient(OpenAIRealtimeClient):
             responses["tools"] = tools
         return {
             "model": cfg.model,
-            "instructions": instructions + _delegation_instructions(tools),
+            "instructions": instructions
+            + _QUIET_INSTRUCTIONS
+            + _delegation_instructions(tools),
             "audio": {"format": audio_format, "output": {"voice": cfg.voice}},
             "delegation": {"type": "responses", "responses": responses},
         }
