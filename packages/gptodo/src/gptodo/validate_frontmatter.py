@@ -333,7 +333,8 @@ def validate_schema(file: Path, *, collect_warnings: list[str] | None = None) ->
     from gptodo.frontmatter_compat import frontmatter  # noqa: PLC0415
 
     try:
-        text = file.read_text(encoding="utf-8")
+        # The loader drops a leading BOM, so the text checks must see past it too.
+        text = file.read_text(encoding="utf-8-sig")
     except OSError as exc:
         return [f"Cannot read file: {exc}"]
 

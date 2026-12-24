@@ -1469,6 +1469,12 @@ def _as_list(value: Any, dep_field: bool = False) -> list:
     return [str(value)]
 
 
+def _task_path_order(path: Path) -> Tuple[Tuple[int, str], ...]:
+    """Sort key: files before subdirectories at each level, then by name."""
+    *dirs, name = path.parts
+    return (*((1, d) for d in dirs), (0, name))
+
+
 def load_tasks(
     tasks_dir: Path,
     recursive: bool = False,
@@ -1515,7 +1521,11 @@ def load_tasks(
             if not recursive or not any(d in f.parts for d in excluded_dirs)
         ]
 
-    for file in files:
+    # Directory order changes when a file is rewritten on some filesystems.
+    # Callers sort by date and number the rows, so ties need a fixed order.
+    # A directory's own files come before its subdirectories (what `**` yields),
+    # so a live task still beats an archived copy of the same stem.
+    for file in sorted(files, key=_task_path_order):
         try:
             # Read frontmatter and content
             post = frontmatter.load(file)
@@ -1889,21 +1899,21 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
         if self._archive_index is None:
             index: Dict[str, List[Path]] = {}
             if self._archive_dir.is_dir():
-                # ready/next sort duplicate stems for deterministic resolution;
-                # check preserves load_tasks' recursive traversal. Mirror its
-                # exclusion list, otherwise a file under
+                # Sorted like load_tasks, so duplicate stems resolve the same way
+                # every time. Mirror its exclusion list, otherwise a file under
                 # archive/templates/ could resolve a dependency here that
                 # `gptodo check` (which uses load_tasks) reports as missing.
-                paths = self._archive_dir.glob("**/*.md")
-                for path in paths if self._preserve_load_order else sorted(paths):
+                for path in sorted(self._archive_dir.glob("**/*.md"), key=_task_path_order):
                     if any(d in path.parts for d in EXCLUDED_TASK_DIRS):
                         continue
+                    # Both modes walk the same sorted order; they differ only in
+                    # which duplicate wins.
                     if self._preserve_load_order:
-                        # check used the first successfully parsed task in
-                        # load_tasks' traversal, skipping malformed duplicates.
+                        # check: the first successfully parsed duplicate wins,
+                        # skipping malformed ones (matches load_tasks).
                         index.setdefault(path.stem, []).append(path)
                     else:
-                        # ready/next used dict.update: last duplicate wins.
+                        # ready/next: the last duplicate wins (dict.update).
                         index[path.stem] = [path]
             self._archive_index = index
         return self._archive_index.get(name, [])
