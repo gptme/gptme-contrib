@@ -21,6 +21,8 @@ Tracking: ErikBjare/bob#263
 
 import json
 import logging
+import os
+import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -99,6 +101,32 @@ def get_agents_dir(workspace: Path | None = None) -> Path:
     return workspace / "state" / "agents"
 
 
+def _read_status(status_file: Path) -> AgentInfo:
+    """Read a status file, raising ``ValueError`` for any malformed content."""
+    data = json.loads(status_file.read_text())
+    if not isinstance(data, dict) or not isinstance(data.get("agent_id"), str):
+        raise ValueError("not an agent status object")
+    for key in ("started", "last_heartbeat"):
+        if not isinstance(data.get(key, ""), str):
+            raise ValueError(f"{key} is not a string")
+    return AgentInfo.from_dict(data)
+
+
+def _write_status(status_file: Path, agent_info: AgentInfo) -> None:
+    """Replace a status file atomically.
+
+    ``cleanup_stale_agents`` deletes files it cannot parse, so a reader must
+    never see a heartbeat half-written.
+    """
+    # Not "*.status", which the registry scans would pick up.
+    tmp = status_file.with_name(f".{status_file.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(agent_info.to_dict(), indent=2))
+        os.replace(tmp, status_file)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def register_agent(
     agent_id: str,
     workspace: Path | None = None,
@@ -123,8 +151,8 @@ def register_agent(
     existing = None
     if status_file.exists():
         try:
-            existing = AgentInfo.from_dict(json.loads(status_file.read_text()))
-        except (json.JSONDecodeError, KeyError):
+            existing = _read_status(status_file)
+        except (ValueError, FileNotFoundError):
             pass
 
     # Create or update agent info
@@ -146,7 +174,7 @@ def register_agent(
         )
 
     # Write status file
-    status_file.write_text(json.dumps(agent_info.to_dict(), indent=2))
+    _write_status(status_file, agent_info)
     logger.info(f"Registered agent: {agent_id}")
 
     return agent_info
@@ -177,8 +205,8 @@ def update_agent_status(
         return None
 
     try:
-        agent_info = AgentInfo.from_dict(json.loads(status_file.read_text()))
-    except (json.JSONDecodeError, KeyError) as e:
+        agent_info = _read_status(status_file)
+    except (ValueError, FileNotFoundError) as e:
         logger.error(f"Failed to read agent status: {e}")
         return None
 
@@ -191,7 +219,7 @@ def update_agent_status(
     # (This is a simple heuristic - could be made more sophisticated)
 
     # Write updated status
-    status_file.write_text(json.dumps(agent_info.to_dict(), indent=2))
+    _write_status(status_file, agent_info)
 
     return agent_info
 
@@ -238,15 +266,14 @@ def list_agents(
     agents = []
     for status_file in agents_dir.glob("*.status"):
         try:
-            data = json.loads(status_file.read_text())
-            agent_info = AgentInfo.from_dict(data)
+            agent_info = _read_status(status_file)
 
             # Skip stale agents unless requested
             if not include_stale and agent_info.is_stale(timeout_minutes):
                 continue
 
             agents.append(agent_info)
-        except (json.JSONDecodeError, KeyError) as e:
+        except (ValueError, FileNotFoundError) as e:
             logger.warning(f"Failed to read agent status {status_file}: {e}")
             continue
 
@@ -275,16 +302,17 @@ def cleanup_stale_agents(
     cleaned = []
     for status_file in agents_dir.glob("*.status"):
         try:
-            data = json.loads(status_file.read_text())
-            agent_info = AgentInfo.from_dict(data)
+            agent_info = _read_status(status_file)
 
             if agent_info.is_stale(timeout_minutes):
-                status_file.unlink()
+                status_file.unlink(missing_ok=True)
                 cleaned.append(agent_info.agent_id)
                 logger.info(f"Cleaned up stale agent: {agent_info.agent_id}")
-        except (json.JSONDecodeError, KeyError) as e:
+        except FileNotFoundError:
+            continue  # unregistered since the listing
+        except ValueError as e:
             # Remove corrupt status files
-            status_file.unlink()
+            status_file.unlink(missing_ok=True)
             cleaned.append(status_file.stem)
             logger.warning(f"Removed corrupt agent status {status_file}: {e}")
 
@@ -308,7 +336,6 @@ def get_agent(agent_id: str, workspace: Path | None = None) -> AgentInfo | None:
         return None
 
     try:
-        data = json.loads(status_file.read_text())
-        return AgentInfo.from_dict(data)
-    except (json.JSONDecodeError, KeyError):
+        return _read_status(status_file)
+    except (ValueError, FileNotFoundError):
         return None
