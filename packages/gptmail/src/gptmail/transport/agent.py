@@ -23,7 +23,6 @@ Two deliberate design choices, both resolved with Bob (see task
 
 from __future__ import annotations
 
-import fcntl
 import os
 import re
 import shutil
@@ -41,6 +40,7 @@ from gptmail.communication_utils.outbound_redact import (
     SecretScannerUnavailable,
     guard_outbound,
 )
+from gptmail.communication_utils.state.locks import FileLock
 
 # A delivery hook: given the local outbox path and the recipient name, place the
 # message in the recipient's inbox (SSH/SCP, shared repo, …) and return whether
@@ -231,26 +231,29 @@ def write_inbox_metadata(path: Path, content: str) -> None:
         Path(name).unlink(missing_ok=True)
 
 
+# Held only for one small read and write; this bounds the wait on a stopped holder.
+STAMP_LOCK_TIMEOUT = 30.0
+
+
 def stamp_inbox_flags(path: Path, flags: dict[str, bool]) -> str:
     """Set frontmatter ``flags`` on an inbox message and return its content.
 
     Every stamper must go through here. The read and the replace happen under
     one lock, so a ``read`` stamp computed from older text cannot overwrite a
-    concurrent ``replied`` stamp. The lock is on the inbox directory because
-    each stamp replaces the message file, and with it the inode a lock on the
-    file would hold.
+    concurrent ``replied`` stamp. The lock is a separate file because each
+    stamp replaces the message file, and with it the inode a lock on the
+    message would hold.
     """
-    fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    content = path.read_text()
+    if stamp_frontmatter_flags(content, flags) in (None, content):
+        return content  # nothing to write, so a read-only inbox stays readable
+    with FileLock(path.parent / ".stamp.lock", timeout=STAMP_LOCK_TIMEOUT):
         content = path.read_text()
         stamped = stamp_frontmatter_flags(content, flags)
         if stamped is None or stamped == content:
             return content
         write_inbox_metadata(path, stamped)
         return stamped
-    finally:
-        os.close(fd)  # releases the lock
 
 
 class AgentTransport:

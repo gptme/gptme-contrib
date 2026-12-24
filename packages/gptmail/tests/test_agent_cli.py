@@ -2715,7 +2715,8 @@ def test_ssh_push_racing_pull_preserves_delivery_and_send_dedup(tmp_path, monkey
     assert destination.stat().st_ino == inode
     assert (meta_of(destination) or {}).get("read") is True
     assert list(outbox.glob("*.md")) == [sent]
-    assert not list(inbox.glob(".*"))
+    # No delivery temporaries; the stamp lock file stays by design.
+    assert {p.name for p in inbox.glob(".*")} <= {".stamp.lock"}
 
 
 @pytest.mark.parametrize("failure", ["directory", "link"])

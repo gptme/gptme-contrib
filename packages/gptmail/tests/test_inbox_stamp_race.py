@@ -23,9 +23,14 @@ def _transport_read(path: Path) -> None:
     AgentTransport(path.parent.parent, "bob").read(path.name)
 
 
+# The reader looks at the text twice: before taking the lock and again under it.
+@pytest.mark.parametrize("pause_at_look", [1, 2])
 @pytest.mark.parametrize("read", [_cli_read, _transport_read])
 def test_read_stamp_does_not_erase_a_concurrent_replied_stamp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read: Callable[[Path], None]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    read: Callable[[Path], None],
+    pause_at_look: int,
 ) -> None:
     inbox = tmp_path / "inbox"
     inbox.mkdir()
@@ -34,14 +39,18 @@ def test_read_stamp_does_not_erase_a_concurrent_replied_stamp(
 
     reader_has_text = threading.Event()
     replied_done = threading.Event()
+    looks = 0
     original = transport_agent.stamp_frontmatter_flags
 
     def paused(content: str, flags: dict[str, bool]) -> str | None:
-        if "replied" not in flags and not reader_has_text.is_set():
-            # The reader holds the old text; let the replier run now. Under the
-            # lock it cannot finish until the reader is done, so this times out.
-            reader_has_text.set()
-            replied_done.wait(timeout=0.5)
+        nonlocal looks
+        if "replied" not in flags:
+            looks += 1
+            if looks == pause_at_look:
+                # The reader holds the old text; let the replier run now. Under
+                # the lock it cannot finish yet, so there this wait times out.
+                reader_has_text.set()
+                replied_done.wait(timeout=0.5)
         return original(content, flags)
 
     monkeypatch.setattr(transport_agent, "stamp_frontmatter_flags", paused)
@@ -49,7 +58,7 @@ def test_read_stamp_does_not_erase_a_concurrent_replied_stamp(
     monkeypatch.setattr(agent_cli, "stamp_frontmatter_flags", paused, raising=False)
 
     def reply() -> None:
-        reader_has_text.wait(timeout=5)
+        reader_has_text.wait(timeout=2)
         agent_cli._mark_replied(path)
         replied_done.set()
 
@@ -63,4 +72,13 @@ def test_read_stamp_does_not_erase_a_concurrent_replied_stamp(
     meta = meta_of(path)
     assert meta is not None
     assert (meta["read"], meta["replied"]) == (True, True)
+    assert [p.name for p in inbox.glob("*.md")] == ["m.md"]
+
+
+def test_reading_an_already_read_message_writes_nothing(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    path = inbox / "m.md"
+    path.write_text(MESSAGE.replace("read: false", "read: true"))
+    assert "body" in transport_agent.stamp_inbox_flags(path, {"read": True})
     assert [p.name for p in inbox.iterdir()] == ["m.md"]
