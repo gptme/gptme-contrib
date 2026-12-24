@@ -63,7 +63,7 @@ from typing import Any
 
 from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import Gate, GateKind, OnTimeout, parse_gate, parse_github_ref, validate_gate
-from gptodo.gate_watch import _depends, _tasks_terminal, resolve_watch
+from gptodo.gate_watch import _depends, _deps_terminal, _is_url_dep, resolve_watch
 from gptodo.lifecycle import StaleTaskError, TransitionError, mutate_task
 from gptodo.utils import get_task_stores, parse_wait
 
@@ -342,6 +342,7 @@ def _evaluate(
     event_interval: timedelta,
     force: bool,
     ungated_interval: timedelta | None = None,
+    apply: bool = False,
 ) -> tuple[Receipt, Gate | None]:
     stamp = _iso(now)
 
@@ -394,7 +395,11 @@ def _evaluate(
                 eligible = min(eligible, last + cap)
             except OverflowError:
                 pass
-        if not force and eligible is not None and now < eligible:
+        # An --apply sweep must not sit behind the throttle of a sweep that only
+        # planned the action (dry run) or failed to apply it. Report-only sweeps
+        # keep the throttle, so a scheduled dry run does not re-probe every time.
+        unapplied = bool(prior and prior.get("action") and not prior.get("applied"))
+        if not force and not (apply and unapplied) and eligible is not None and now < eligible:
             return receipt(
                 "skipped", source, f"probe not eligible until {_iso(eligible)}", eligible
             )
@@ -573,6 +578,7 @@ def sweep(
             event_interval=event_interval,
             force=force,
             ungated_interval=ungated_interval,
+            apply=apply,
         )
         if gate is not None:
             if result.result == "resolved":
@@ -584,8 +590,32 @@ def sweep(
                 if result.action == "default" and deps:
                     # A default answer must not release work whose prerequisites
                     # are still open; the task would be picked up blocked.
-                    deps_done, deps_detail = _tasks_terminal(tasks_dir, deps)
+                    # URL dependencies cost a GitHub call, so a hold is only
+                    # rechecked once per event_interval. Task files are free.
+                    remote = any(_is_url_dep(d) for d in deps)
+                    prior = priors.get(name) or {}
+                    # Only a hold stamped by this block throttles the URL lookup; a
+                    # planned or applied action carries the probe throttle instead.
+                    recheck = (
+                        _parse_iso(prior.get("next_eligible"))
+                        if remote
+                        and not force
+                        and prior.get("result") == "timeout"
+                        and not prior.get("action")
+                        and "on_timeout default held" in str(prior.get("detail", ""))
+                        else None
+                    )
+                    if recheck is not None and now < recheck:
+                        deps_done = False
+                        deps_detail = f"URL dependencies not rechecked until {_iso(recheck)}"
+                    else:
+                        deps_done, deps_detail = _deps_terminal(tasks_dir, deps)
+                        recheck = now + event_interval if remote else None
                     if not deps_done:
+                        # Local-only deps have no recheck of their own: keep the probe
+                        # throttle run_watch stamped instead of clearing it.
+                        if recheck is not None:
+                            result.next_eligible = _iso(recheck)
                         result.detail += f"; on_timeout default held: {deps_detail}"
                         result.action = None
                         deps_held = True
