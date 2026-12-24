@@ -564,7 +564,11 @@ def apply_archive(plan: ArchivePlan, tasks_dir: Path, *, repo_root: Optional[Pat
     tracked = _tracked_names(tasks_dir)
     pending = archive_dir / PENDING_REBASE_NAME
     names = sorted({*_pending_names(pending), *(c.task.path.name for c in plan.selected)})
-    pending.write_text("".join(f"{name}\n" for name in names), encoding="utf-8")
+    error = _write_pending(pending, names)
+    if error is not None:
+        # Nothing moved yet, so nothing is stranded; do not start the run.
+        plan.errors.append({"id": "archive", "error": f"rebase-pending list not written: {error}"})
+        return
 
     moved: Dict[str, Tuple[ArchiveCandidate, Path, Dict[str, Any]]] = {}
     stayed: List[TaskInfo] = []
@@ -648,10 +652,35 @@ def apply_archive(plan: ArchivePlan, tasks_dir: Path, *, repo_root: Optional[Pat
     # the list so a rerun can finish it.
     still_pending = sorted({*unrebased, *repair_failed})
     if still_pending:
-        pending.write_text("".join(f"{n}\n" for n in still_pending), encoding="utf-8")
+        error = _write_pending(pending, still_pending)
+        if error is not None:
+            plan.errors.append(
+                {"id": "archive", "error": f"rebase-pending list not updated: {error}"}
+            )
     else:
         pending.unlink(missing_ok=True)
     _relink_archived(plan, tasks_dir, archive_dir, move_map, repo_root)
+
+
+def _write_pending(pending: Path, names: List[str]) -> Optional[str]:
+    """Replace the pending list atomically; return the error text on failure.
+
+    A plain ``write_text`` truncates first, so a full disk could leave the list
+    empty and lose the names a rerun needs.
+    """
+    try:
+        fd, tmp_name = tempfile.mkstemp(dir=pending.parent, prefix=f".{pending.name}.")
+    except OSError as exc:
+        return str(exc)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("".join(f"{n}\n" for n in names))
+        os.replace(tmp, pending)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        return str(exc)
+    return None
 
 
 def _pending_names(pending: Path) -> List[str]:

@@ -838,6 +838,29 @@ def test_failed_repair_survives_a_run_that_archives_more_tasks(
     assert "(../live.md#top)" in (tasks / "archive" / "mover.md").read_text()
 
 
+def test_unwritable_pending_list_moves_nothing(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the pending list cannot be written, no task moves and the error is reported."""
+    tasks = repo / "tasks"
+    _write(tasks, "live", "active")
+    _write(tasks, "mover", "done", f"completed: '{_ago(30)}'", "See [live](./live.md#top).\n")
+    _commit_all(repo)
+
+    real_replace = os.replace
+
+    def failing_replace(src, dst, *args, **kwargs):
+        if Path(dst).name == ".rebase-pending":
+            raise OSError(28, "No space left on device")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    result = json.loads(_run(repo, monkeypatch, "archive", "--older-than", "0", "--json").output)
+    assert result["archived"] == []
+    assert any("rebase-pending list not written" in e["error"] for e in result["errors"])
+    assert (tasks / "mover.md").exists()
+    assert not (tasks / "archive" / "mover.md").exists()
+    assert not list((tasks / "archive").glob(".rebase-pending*"))
+
+
 def test_repair_leaves_correct_and_broken_links_alone(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
