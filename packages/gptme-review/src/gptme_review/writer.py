@@ -109,10 +109,6 @@ from gptme_review.lockfile_diff import (
 )
 from gptme_review.logins import bare_login, login_matches
 from gptme_review.policy import carried_non_blocking_findings, non_blocking_finding_fps
-from gptme_review.publish_retry import (
-    POST_ANALYSIS_READ_DELAYS,
-    read_before_publish,
-)
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
     EXIT_DEFERRED,
@@ -925,7 +921,6 @@ def publish_review(
     stale_threads: Sequence[str] = (),
     dry_run: bool = False,
     host: DefaultWriterHost | None = None,
-    retry_reads: bool = False,
 ) -> bool:
     """Publish one durable summary and one verdict-free native review.
 
@@ -940,17 +935,12 @@ def publish_review(
     closed. ``served_through`` advances only in the final state supplied by the
     caller, never merely because the summary comment's ``updated_at`` moved.
 
-    ``retry_reads`` waits out a refused read before giving up. Set it when the
-    verdict cannot be reproduced without another model run; a refusal otherwise
-    drops it.
-
     ``host.append_advisories`` mirrors published advisories to an audit ledger;
     ``None`` means :class:`DefaultWriterHost`, which records nothing.
     """
     if host is None:
         host = _bound_host()
     head_sha = full_sha[:12]
-    read_delays = POST_ANALYSIS_READ_DELAYS if retry_reads else ()
     # A same-head re-review can omit a previously demoted finding. Preserve
     # that decision separately from the fresh findings; omission must not
     # turn a round-capped thread back into a blocker on unchanged lines.
@@ -961,9 +951,7 @@ def publish_review(
         for entry in advisories
     ):
         try:
-            threads = read_before_publish(
-                lambda: _io.fetch_review_threads(repo, number), read_delays
-            )
+            threads = _io.fetch_review_threads(repo, number)
         except ReviewError as exc:
             # Unreadable thread state would make the demotion aliases wrong;
             # refuse the run like the marker read below, keeping the bool
@@ -1062,9 +1050,7 @@ def publish_review(
         # the comment while this run was analysing, its result wins; overwriting
         # it would create duplicate native reviews or resurrect stale state.
         try:
-            current = read_before_publish(
-                lambda: _io.find_marker_comment(repo, number), read_delays
-            )
+            current = _io.find_marker_comment(repo, number)
         except ReviewError as exc:
             # Unreadable is not vanished, and on a first publish it is not
             # absent either: posting now could stack a duplicate marker.

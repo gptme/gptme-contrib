@@ -707,6 +707,72 @@ def test_e2e_moved_head_prints_the_superseded_marker(monkeypatch, capsys, tmp_pa
     assert outcome.failure_reason(rc, "", err).startswith("error: head moved")
 
 
+def _refuse_comment_reads(io, monkeypatch, refusals):
+    """Refuse the comment reads that follow the model run; return the waits."""
+    waits: list[float] = []
+    monkeypatch.setattr("gptme_review.review_main.time.sleep", waits.append)
+    left = [0]
+    analyse, original = io.llm_review_call, io.gh_json
+
+    def llm_review_call(*a, **kw):
+        left[0] = refusals
+        return analyse(*a, **kw)
+
+    def gh_json(cmd, *a, **kw):
+        if left[0] and "/comments" in str(cmd):
+            left[0] -= 1
+            return None
+        return original(cmd, *a, **kw)
+
+    io.llm_review_call = llm_review_call
+    io.gh_json = gh_json
+    return waits
+
+
+def _posted(calls):
+    return [c for c in calls if c[0] == "run" and "alice-ai-review {" in str(c[1])]
+
+
+@pytest.mark.parametrize(
+    ("refusals", "waited", "rc"),
+    [(0, [], 0), (2, [30, 60], 0), (99, [30, 60, 120, 240], 2)],
+)
+def test_e2e_refused_read_after_the_model_run_is_waited_out(
+    monkeypatch, capsys, tmp_path, refusals, waited, rc
+):
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    calls: list = []
+    io = _e2e_io(calls, findings=[])
+    waits = _refuse_comment_reads(io, monkeypatch, refusals)
+
+    assert writer.bind_io(io).review_main(["alice/repo", "7"]) == rc
+    assert waits == waited
+    assert bool(_posted(calls)) == (rc == 0), capsys.readouterr().err
+
+
+def test_e2e_push_while_waiting_refuses_the_stale_verdict(
+    monkeypatch, capsys, tmp_path
+):
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    calls: list = []
+    io = _e2e_io(calls, findings=[])
+    waits = _refuse_comment_reads(io, monkeypatch, 1)
+    original = io.gh_json
+
+    def gh_json(cmd, *a, **kw):
+        pr = original(cmd, *a, **kw)
+        if waits and cmd[:2] == ["pr", "view"]:
+            pr["headRefOid"] = "b" * 40
+        return pr
+
+    io.gh_json = gh_json
+
+    assert writer.bind_io(io).review_main(["alice/repo", "7"]) == 2
+    assert waits == [30]
+    assert outcome.is_superseded_review(capsys.readouterr().err)
+    assert not _posted(calls)
+
+
 def test_e2e_quota_error_prints_the_quota_marker(monkeypatch, capsys, tmp_path):
     monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
     error = ReviewError("OpenRouter HTTP 429: slow down")

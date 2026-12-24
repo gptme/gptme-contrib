@@ -298,6 +298,26 @@ def review_main(
         return _review_locked(args, ap)
 
 
+def _wait_until_readable(repo: str, number: int) -> None:
+    """Wait out a refused comment read, so a finished review is not dropped.
+
+    The usual cause is the REST quota breaker, which reopens with its window.
+    Runs before the head check: a push during the wait must still refuse the
+    verdict. After the last wait, publication itself reports the refusal.
+    """
+    for delay in (30.0, 60.0, 120.0, 240.0):
+        try:
+            _io.find_marker_comment(repo, number, cleanup=False)
+            return
+        except _io.ReviewError as exc:
+            print(
+                f"warning: {exc}; keeping the finished review, "
+                f"retrying in {delay:.0f}s",
+                file=sys.stderr,
+            )
+        time.sleep(delay)
+
+
 def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
     """Read current head/marker and execute while holding per-PR exclusion."""
     request_run = lifecycle.current_run()
@@ -1704,6 +1724,9 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
             # indexing it unconditionally aborts the preview with KeyError.
             print(f"  {c['path']}:{c.get('line', 'file-level')} — {c['body'][:100]}")
 
+    if not args.dry_run:
+        _wait_until_readable(args.repo, args.number)
+
     # The review above can run for tens of minutes (agent engine). Re-check the
     # PR's head right before publishing: if a fixup landed while we were
     # reviewing, this verdict describes a SHA that is no longer head and would
@@ -1753,6 +1776,5 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
         existing=existing,
         stale_threads=stale_threads,
         dry_run=args.dry_run,
-        retry_reads=True,
     )
     return 0 if published else 2
