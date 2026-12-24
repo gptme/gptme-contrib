@@ -1696,6 +1696,25 @@ def test_reply_that_cannot_be_stamped_says_it_was_sent(
     assert _peer_inbox_count(workspace) == 1
 
 
+def test_undelivered_reply_that_cannot_be_stamped_still_reports_the_failure(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = _seed_inbox(workspace)
+
+    def locked(path: Path) -> None:
+        raise TimeoutError("lock taken")
+
+    monkeypatch.setattr(agent_cli, "_mark_replied", locked)
+    monkeypatch.setattr(agent_cli, "reply_mailbox", lambda meta, mailbox: "session")
+    monkeypatch.setattr(agent_cli, "_delivery_failed", lambda *args, **kwargs: True)
+    monkeypatch.setattr(agent_cli, "_is_push_reachable", lambda *args: False)
+    result = CliRunner().invoke(agent, ["reply", name, "answer"])
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.exit_code == 1
+    assert "could not be marked replied (lock taken)" in result.output
+    assert "FAILED — saved to outbox" in result.output
+
+
 @pytest.mark.parametrize("command", ["send", "reply", "broadcast"])
 def test_forbidden_cli_output_never_delivered_or_marked_replied(
     workspace: Path, monkeypatch: pytest.MonkeyPatch, command: str

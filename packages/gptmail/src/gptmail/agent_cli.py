@@ -1685,7 +1685,12 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
         reply_id = outbound.send(recipient, subject, body, reply_to=parent_id, reply_fence=fence)
         if _delivery_failed(reply_id, mailbox=return_mailbox):
             if return_mailbox != mailbox_name and not _is_push_reachable(recipient, agents):
-                _mark_replied(msg_path)  # a pulled draft; this outbox scan cannot see it
+                try:
+                    _mark_replied(msg_path)  # a pulled draft; this outbox scan cannot see it
+                except OSError as exc:
+                    click.echo(
+                        f"Warning: {message_id} could not be marked replied ({exc}).", err=True
+                    )
             click.echo(
                 f"Delivery to {recipient} FAILED — saved to outbox (delivered: false). "
                 "It was NOT received.",

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from gptmail import agent_cli
+from gptmail.communication_utils.state.locks import FileLock
 from gptmail.transport import agent as transport_agent
 from gptmail.transport.agent import AgentTransport, meta_of
 
@@ -227,3 +228,19 @@ def test_a_held_stamp_lock_is_an_oserror(tmp_path: Path, monkeypatch: pytest.Mon
             transport_agent.stamp_inbox_flags(path, {"read": True})
         assert "body" in AgentTransport(tmp_path, "bob").read("m.md")
     assert "read: false" in path.read_text()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo"])
+def test_a_lock_file_swapped_after_the_check_is_refused(tmp_path: Path, kind: str) -> None:
+    """``FileLock`` opens the path again, so it must refuse what the check refuses."""
+    target = tmp_path / "target"
+    target.write_text("keep me")
+    lock = tmp_path / ".stamp.lock"
+    if kind == "symlink":
+        lock.symlink_to(target)
+    else:
+        os.mkfifo(lock)
+
+    with pytest.raises(OSError):
+        FileLock(lock, timeout=0).acquire()
+    assert target.read_text() == "keep me"
