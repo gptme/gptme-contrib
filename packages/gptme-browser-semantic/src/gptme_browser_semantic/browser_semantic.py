@@ -269,6 +269,9 @@ _ROLE_WORDS = frozenset(
 _FILLER_WORDS = frozenset(
     {"the", "a", "an", "on", "in", "into", "at", "of", "to", "for", "with"}
     | {"this", "that", "it", "my", "your", "box", "field", "element", "and"}
+    # Where on the page, not which element: "click cancel here" names Cancel.
+    | {"here", "there", "page", "screen", "form", "top", "bottom", "now"}
+    | {"very", "please", "then"}
 )
 
 
@@ -279,15 +282,22 @@ def _act_target_matches(
 
     The observe scorer boosts every button for "click" and every textbox for
     "type", so its top match can share no word with the request. Acting needs
-    more: a query word naming the element must appear in its accessible name,
-    or the query names only a role and exactly one element has that role.
+    more: the request and the accessible name must share an identifying word
+    and one side's identifying words must contain the other's ("save" for
+    "Save and publish", or "the blue Cancel button" for "Cancel"). Sharing one
+    word while each side adds its own ("cancel my account" vs "Delete
+    account") names a different element. Otherwise the query names only a role
+    and exactly one element has that role.
     """
     q_tokens = {t.lower() for t in re.findall(r"\w+", query)}
     name_tokens = {t.lower() for t in re.findall(r"\w+", element["name"])}
     descriptive = q_tokens - _FILLER_WORDS - _ROLE_WORDS
     content = descriptive - _ACTION_WORDS
     if content:
-        return bool(content & name_tokens)
+        name_content = name_tokens - _FILLER_WORDS - _ROLE_WORDS - _ACTION_WORDS
+        return bool(content & name_tokens) and (
+            name_content <= q_tokens or content <= name_tokens
+        )
     # Only action, role and filler words. An action word can itself be the
     # label ("submit" for a "Submit" button).
     if descriptive & name_tokens:
@@ -481,8 +491,9 @@ def browser_act(
     Two forms:
       1. `browser_act("click the submit button")` — runs the deterministic
          observe() scorer internally and dispatches the best match the
-         request names: a query word must appear in the element's accessible
-         name, or the query names only a role that one element has. Otherwise
+         request names: the query and the element's accessible name must share an
+         identifying word and one must cover the other's, or the query names
+         only a role that one element has. Otherwise
          nothing is dispatched and the result fails.
       2. `browser_act(observed)` — pass an ObserveResult from a prior
          browser_observe() call. Zero LLM calls; uses the cached selector.

@@ -720,6 +720,18 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
             '- button "Cancel" [ref=e1]\n- button "Delete" [ref=e2]\n',
             "click the button",
         ),
+        # One shared word is not a name: each side adds its own (review finding).
+        ('- button "Delete account" [ref=e1]\n', "cancel my account"),
+        ('- button "Delete account" [ref=e1]\n', "click the Delete project button"),
+        # A locative word ("here") is not identifying either.
+        (
+            '- button "Click here to delete" [ref=e1]\n',
+            "click cancel here",
+        ),
+        (
+            '- button "Delete account" [ref=e1]\n- link "Settings" [ref=e2]\n',
+            "click cancel account",
+        ),
     ],
 )
 def test_act_string_form_refuses_unnamed_element(
@@ -750,6 +762,32 @@ def test_act_string_form_refuses_unnamed_element(
         (
             '- button "Delete account" [ref=e1]\n- link "Cancel" [ref=e2]\n',
             "click cancel at the very bottom of the page here now",
+            "[ref=e2]",
+        ),
+        # A locative word shared with a boosted button must not pick the button.
+        (
+            '- button "Click here to delete" [ref=e1]\n- link "Cancel" [ref=e2]\n',
+            "click cancel here",
+            "[ref=e2]",
+        ),
+        # The query names only part of the name.
+        ('- button "Save and publish" [ref=e1]\n', "click save", "[ref=e1]"),
+        # Descriptive words the name lacks do not veto a name the query covers.
+        (
+            '- button "Cancel" [ref=e1]\n',
+            "click the big blue cancel button",
+            "[ref=e1]",
+        ),
+        # The docstring's own example: only locative words besides the label.
+        (
+            '- button "Submit" [ref=e1]\n',
+            "the submit button at the bottom of the form",
+            "[ref=e1]",
+        ),
+        # A boosted unrelated button that shares a noun loses to the named link.
+        (
+            '- button "Delete account" [ref=e1]\n- link "Cancel" [ref=e2]\n',
+            "click cancel account",
             "[ref=e2]",
         ),
     ],
