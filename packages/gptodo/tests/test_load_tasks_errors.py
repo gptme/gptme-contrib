@@ -208,6 +208,8 @@ def test_lint_skips_directory_readme_passed_as_explicit_path(tmp_path: Path, mon
     tasks_dir = tmp_path / "tasks"
     tasks_dir.mkdir()
     (tasks_dir / "README.md").write_text("# notes\n")
+    (tasks_dir / "archive").mkdir()
+    (tasks_dir / "archive" / "README.md").write_text("# archive notes\n")
     (tasks_dir / "valid.md").write_text(VALID_TASK)
     monkeypatch.chdir(tmp_path)
 
@@ -216,6 +218,7 @@ def test_lint_skips_directory_readme_passed_as_explicit_path(tmp_path: Path, mon
         ["lint", "./tasks/README.md"],
         ["lint", str(tasks_dir / "README.md")],
         ["lint", "tasks/README.md", "tasks/valid.md"],
+        ["lint", "tasks/archive/README.md"],
     ):
         result = CliRunner().invoke(cli, argv)
         assert result.exit_code == 0, (argv, result.output)
@@ -223,8 +226,8 @@ def test_lint_skips_directory_readme_passed_as_explicit_path(tmp_path: Path, mon
 
 
 def test_archived_dependency_does_not_resolve_to_archive_readme(tmp_path: Path) -> None:
-    """gptme/gptme-contrib#3807 review: the archive index must skip special
-    files too, so `requires: [README]` cannot resolve to tasks/archive/README.md."""
+    """gptme/gptme-contrib#3807 review: `requires: [README]` must not resolve to
+    tasks/archive/README.md through the lazy archive lookup `ready`/`check` use."""
     from gptodo.utils import _LazyArchiveTasks  # noqa: PLC0415
 
     archive = tmp_path / "tasks" / "archive"
@@ -233,9 +236,7 @@ def test_archived_dependency_does_not_resolve_to_archive_readme(tmp_path: Path) 
     (archive / "done.md").write_text(VALID_TASK)
 
     for preserve in (True, False):
-        lazy = _LazyArchiveTasks.__new__(_LazyArchiveTasks)
-        lazy._archive_dir = archive
-        lazy._preserve_load_order = preserve
-        lazy._archive_index = None
+        lazy = _LazyArchiveTasks({}, archive, preserve_load_order=preserve)
         assert not lazy.has_archived("README"), preserve
-        assert lazy.has_archived("done"), preserve
+        assert lazy.get("README") is None, preserve
+        assert lazy.get("done") is not None, preserve
