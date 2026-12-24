@@ -641,14 +641,18 @@ class TestFanInDoneGate:
         return result, frontmatter.load(tmp_path / "parent.md")
 
     def test_open_checkbox_keeps_parent_active(self, tmp_path):
-        result, post = self._fan_in(tmp_path, {}, "- [ ] write migration\n")
+        with pytest.warns(
+            UserWarning, match="Fan-in held for parent 'parent'.*unresolved checkbox"
+        ):
+            result, post = self._fan_in(tmp_path, {}, "- [ ] write migration\n")
         assert result is None
         assert post.metadata["state"] == "active"
 
     def test_unverified_success_criterion_keeps_parent_active(self, tmp_path):
-        result, post = self._fan_in(
-            tmp_path, {"success_criterion": "p99 below 200ms"}, "- [x] done\n"
-        )
+        with pytest.warns(UserWarning, match="success_criterion has no `verified` evidence"):
+            result, post = self._fan_in(
+                tmp_path, {"success_criterion": "p99 below 200ms"}, "- [x] done\n"
+            )
         assert result is None
         assert post.metadata["state"] == "active"
 

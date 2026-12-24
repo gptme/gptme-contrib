@@ -8,6 +8,7 @@ When a task is marked as done, automatically update dependent tasks:
 4. Report which tasks were unblocked
 """
 
+import warnings
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -237,6 +238,9 @@ def auto_unblock_tasks(
     return unblocked
 
 
+_FAN_IN_GATE_PREFIX = "Parent fails the done gate: "
+
+
 def check_fan_in_completion(
     completed_task: TaskInfo,
     all_tasks: list,
@@ -306,12 +310,21 @@ def check_fan_in_completion(
             detail = list(problems)
             if unverified:
                 detail.append("success_criterion has no `verified` evidence")
-            raise TransitionError("Parent fails the done gate: " + "; ".join(detail))
+            raise TransitionError(_FAN_IN_GATE_PREFIX + "; ".join(detail))
         return [("set", "state", "done")]
 
     try:
         result = mutate_task(parent_task.path, prepare=prepare, expected_state=parent_task.state)
-    except (TransitionError, OSError):
+    except TransitionError as exc:
+        # Nothing re-runs fan-in once the parent is fixed, so a gate hold must be visible.
+        if str(exc).startswith(_FAN_IN_GATE_PREFIX):
+            warnings.warn(
+                f"Fan-in held for parent '{parent_task.id}': {exc}. "
+                "Fix it, then close the parent with `edit --set state done`.",
+                stacklevel=2,
+            )
+        return None
+    except OSError:
         return None
     if result.effective_state != "done":
         return None
