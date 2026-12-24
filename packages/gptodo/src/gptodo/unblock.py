@@ -207,16 +207,20 @@ def auto_unblock_tasks(
                                 f"dependency {completed_id} resolved (still waiting)"
                             )
 
+                # Resolving the last blocker releases a waiting task to todo,
+                # even if waiting_for cleared on an earlier completion.
+                was_waiting = post.metadata.get("state") == "waiting"
+                released = release_if_unblocked(post.metadata, all_tasks_dict, issue_cache)
+
+                # A task left waiting (gate, probe, wait) is not ready.
                 if (
-                    dependencies_done(post.metadata, all_tasks_dict, issue_cache)
+                    (released or not was_waiting)
+                    and dependencies_done(post.metadata, all_tasks_dict, issue_cache)
                     and not post.metadata.get("waiting_for")
                     and "cleared waiting_for" not in changes_made
                 ):
                     changes_made.append("now ready")
-
-                # Resolving the last blocker releases a waiting task to todo,
-                # even if waiting_for cleared on an earlier completion.
-                if release_if_unblocked(post.metadata, all_tasks_dict, issue_cache):
+                if released:
                     changes_made.append("moved to todo")
 
                 return [

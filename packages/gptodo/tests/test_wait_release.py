@@ -40,9 +40,10 @@ def test_dependency_completion_respects_typed_gate(tasks: Path) -> None:
     _task(tasks, "prereq", "done")
     gated = _task(tasks, "gated", "waiting", f"depends:\n  - prereq\n{GATE}")
 
-    auto_unblock_tasks(["prereq"], load_tasks(tasks), tasks)
+    report = auto_unblock_tasks(["prereq"], load_tasks(tasks), tasks)
 
     assert frontmatter.load(gated).metadata["state"] == "waiting"
+    assert not any("now ready" in action for _, action in report)
 
 
 def test_clearing_the_last_condition_releases_the_task(tasks: Path) -> None:
