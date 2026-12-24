@@ -14,6 +14,11 @@ push by someone with write access, so the new head could merge through the merge
 queue unreviewed. The global ``pre-push`` hook passes its arguments and ref
 lines here, so a plain ``git push`` is covered too.
 
+With ``git config --global pre-push.redraftOwnPr true`` the pusher's own ready PR
+also goes back to draft. The test suite skips drafts, and a push to a ready PR
+cancels the run before it, so review fixes no longer cost one suite each. Mark
+the PR ready again once its review is clean.
+
 Exit codes:
   0  not a repo that gets armed, no open PR for the branch, unarmed, or disarmed
   1  refuse the push: the PR is queued or armed by someone else, or could not be
@@ -36,6 +41,12 @@ _QUEUE_ENTRY_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){"
     "repository(owner:$owner,name:$name){pullRequest(number:$number){"
     "mergeQueueEntry{id}}}}"
+)
+
+_OWN_READY_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!){"
+    "repository(owner:$owner,name:$name){pullRequest(number:$number){"
+    "isDraft viewerDidAuthor}}}"
 )
 
 _GITHUB_REMOTE = re.compile(
@@ -73,6 +84,60 @@ def _gh(*args: str) -> tuple[bool, str]:
     return True, proc.stdout
 
 
+def _graphql_pr(base: str, number: str, query: str, jq: str) -> tuple[bool, str]:
+    owner, name = base.split("/")
+    return _gh(
+        "api",
+        "graphql",
+        "-f",
+        f"query={query}",
+        "-f",
+        f"owner={owner}",
+        "-f",
+        f"name={name}",
+        "-F",
+        f"number={number}",
+        "--jq",
+        f".data.repository.pullRequest | {jq}",
+    )
+
+
+def _redraft_wanted() -> bool:
+    """The machine's own setting; never read from the pushed repository."""
+    proc = subprocess.run(
+        ["git", "config", "--global", "--type=bool", "pre-push.redraftOwnPr"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() == "true"
+
+
+def _redraft(base: str, number: str) -> None:
+    """Put the pusher's own ready PR back in draft. Only CI minutes are at
+    stake, so a failure is reported and the push goes on."""
+    ok, own_ready = _graphql_pr(
+        base, number, _OWN_READY_QUERY, ".viewerDidAuthor and (.isDraft | not)"
+    )
+    if ok and own_ready.strip() != "true":
+        return
+    detail = own_ready
+    if ok:
+        ok, detail = _gh("pr", "ready", number, "--undo", "--repo", base)
+    if ok:
+        print(
+            f"{base}#{number} is a draft again, so this push starts no test suite. "
+            "Once its review is clean and the affected tests pass here: "
+            f"gh pr ready {number} --repo {base}",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"WARNING: could not put {base}#{number} back in draft: {detail}",
+            file=sys.stderr,
+        )
+
+
 def _refuse(what: str, detail: str) -> int:
     print(f"ERROR: push refused, could not {what}: {detail}", file=sys.stderr)
     print(
@@ -83,12 +148,66 @@ def _refuse(what: str, detail: str) -> int:
     return 1
 
 
+def _disarm(base: str, number: str) -> int:
+    """Refuse a queued PR or one armed by someone else; disarm our own."""
+    ok, entry = _graphql_pr(base, number, _QUEUE_ENTRY_QUERY, ".mergeQueueEntry")
+    if not ok:
+        return _refuse(f"read merge-queue state of {base}#{number}", entry)
+    if entry.strip() not in ("", "null"):
+        print(
+            f"ERROR: push refused, {base}#{number} is in the merge queue. "
+            "Put the fix in a follow-up PR, or have it dequeued first.",
+            file=sys.stderr,
+        )
+        return 1
+    # Read the armed state first: `gh pr merge --disable-auto` fails on a PR
+    # that is not armed (notably a draft), which must not refuse a legitimate
+    # push.
+    ok, armed = _gh(
+        "pr",
+        "view",
+        number,
+        "--repo",
+        base,
+        "--json",
+        "autoMergeRequest",
+        "--jq",
+        # Empty when unarmed; "?" when armed with no readable actor.
+        'if .autoMergeRequest == null then "" '
+        'else .autoMergeRequest.enabledBy.login // "?" end',
+    )
+    if not ok:
+        return _refuse(f"read auto-merge state of {base}#{number}", armed)
+    armed_by = armed.strip()
+    if not armed_by:
+        return 0
+    ok, me = _gh("api", "user", "--jq", ".login")
+    if not ok:
+        return _refuse("read the pushing account's login", me)
+    if armed_by != me.strip():
+        print(
+            f"ERROR: push refused, {base}#{number} has auto-merge armed "
+            f"by {armed_by}. Do not disable it yourself: put the fix in "
+            "a follow-up PR, or ask them first.",
+            file=sys.stderr,
+        )
+        return 1
+    disable = ("pr", "merge", number, "--repo", base, "--disable-auto")
+    ok, detail = _gh(*disable)
+    if not ok:
+        ok, detail = _gh(*disable)
+    if not ok:
+        return _refuse(f"disable auto-merge on {base}#{number}", detail)
+    return 0
+
+
 def main(remote_url: str, ref_lines: Iterable[str]) -> int:
     match = _GITHUB_REMOTE.fullmatch(remote_url)
     if not match:
         return 0
     owner, name = match["owner"], match["name"].lower()
     branches = list(pushed_branches(ref_lines))
+    allowed: list[tuple[str, str]] = []
     for base in _QUEUE_ARM_REPOS:
         if name != base.split("/")[1]:
             continue
@@ -108,67 +227,12 @@ def main(remote_url: str, ref_lines: Iterable[str]) -> int:
             if not ok:
                 return _refuse(f"look up the {base} PR for {branch}", out)
             for number in out.split():
-                ok, entry = _gh(
-                    "api",
-                    "graphql",
-                    "-f",
-                    f"query={_QUEUE_ENTRY_QUERY}",
-                    "-f",
-                    f"owner={base.split('/')[0]}",
-                    "-f",
-                    f"name={base.split('/')[1]}",
-                    "-F",
-                    f"number={number}",
-                    "--jq",
-                    ".data.repository.pullRequest.mergeQueueEntry",
-                )
-                if not ok:
-                    return _refuse(f"read merge-queue state of {base}#{number}", entry)
-                if entry.strip() not in ("", "null"):
-                    print(
-                        f"ERROR: push refused, {base}#{number} is in the merge queue. "
-                        "Put the fix in a follow-up PR, or have it dequeued first.",
-                        file=sys.stderr,
-                    )
+                if _disarm(base, number):
                     return 1
-                # Read the armed state first: `gh pr merge --disable-auto` fails
-                # on a PR that is not armed (notably a draft), which must not
-                # refuse a legitimate push.
-                ok, armed = _gh(
-                    "pr",
-                    "view",
-                    number,
-                    "--repo",
-                    base,
-                    "--json",
-                    "autoMergeRequest",
-                    "--jq",
-                    # Empty when unarmed; "?" when armed with no readable actor.
-                    'if .autoMergeRequest == null then "" '
-                    'else .autoMergeRequest.enabledBy.login // "?" end',
-                )
-                if not ok:
-                    return _refuse(f"read auto-merge state of {base}#{number}", armed)
-                armed_by = armed.strip()
-                if not armed_by:
-                    continue
-                ok, me = _gh("api", "user", "--jq", ".login")
-                if not ok:
-                    return _refuse("read the pushing account's login", me)
-                if armed_by != me.strip():
-                    print(
-                        f"ERROR: push refused, {base}#{number} has auto-merge armed "
-                        f"by {armed_by}. Do not disable it yourself: put the fix in "
-                        "a follow-up PR, or ask them first.",
-                        file=sys.stderr,
-                    )
-                    return 1
-                disable = ("pr", "merge", number, "--repo", base, "--disable-auto")
-                ok, detail = _gh(*disable)
-                if not ok:
-                    ok, detail = _gh(*disable)
-                if not ok:
-                    return _refuse(f"disable auto-merge on {base}#{number}", detail)
+                allowed.append((base, number))
+    if allowed and _redraft_wanted():
+        for base, number in allowed:
+            _redraft(base, number)
     return 0
 
 
