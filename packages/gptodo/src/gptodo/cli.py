@@ -276,6 +276,14 @@ def cli(verbose, tasks_dir):
         click.get_current_context().call_on_close(_restore_tasks_dir_env)
 
 
+def _plain(value: object) -> str:
+    """Text from a task file, escaped so Rich prints it instead of parsing it.
+
+    Frontmatter values can be any YAML type, so convert first.
+    """
+    return markup_escape(str(value))
+
+
 def _gate_receipt_line(task: TaskInfo) -> str | None:
     """The last ``gate sweep`` receipt for *task*, or a never-checked note for a gate."""
     from gptodo.gate_sweep import task_receipt_line
@@ -401,11 +409,11 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
         else str(task.path)
     )
     table.add_row("File", file_display)
-    table.add_row("State", markup_escape(task.state or "unknown"))
+    table.add_row("State", _plain(task.state or "unknown"))
     table.add_row("Created", task.created_ago)
     table.add_row("Modified", task.modified_ago)
     if task.priority:
-        table.add_row("Priority", STATE_EMOJIS.get(task.priority) or markup_escape(task.priority))
+        table.add_row("Priority", STATE_EMOJIS.get(task.priority) or _plain(task.priority))
     if task.tags:
         table.add_row("Tags", markup_escape(", ".join(task.tags)))
     if task.requires:
@@ -419,7 +427,7 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
     if task.issues:
         table.add_row("Issues", markup_escape(", ".join(task.issues)))
     if task.success_criterion:
-        table.add_row("Success Criterion", markup_escape(task.success_criterion))
+        table.add_row("Success Criterion", _plain(task.success_criterion))
     _add_gate_rows(table, task)
     if task.state == "waiting":
         last_probe = last_probe_check(repo_root, task.name)
@@ -499,13 +507,13 @@ def effective(task_id: str):
     eff_style = eff_style_tuple[0] if eff_style_tuple else "white"
     actual_state = task.state or "unknown"
 
-    console.print(f"\n[bold]Actual State:[/]  [{actual_style}]{markup_escape(actual_state)}[/]")
-    console.print(f"[bold]Effective State:[/] [{eff_style}]{markup_escape(eff_state)}[/]")
+    console.print(f"\n[bold]Actual State:[/]  [{actual_style}]{_plain(actual_state)}[/]")
+    console.print(f"[bold]Effective State:[/] [{eff_style}]{_plain(eff_state or 'unknown')}[/]")
 
     if blocking_reasons:
         console.print("\n[bold yellow]Blocking Reasons:[/]")
         for reason in blocking_reasons:
-            console.print(f"  • {markup_escape(reason)}")
+            console.print(f"  • {_plain(reason)}")
     else:
         if task.requires:
             console.print(f"\n[green]✓ All {len(task.requires)} dependencies resolved[/]")
@@ -522,9 +530,9 @@ def effective(task_id: str):
                 if cached:
                     state = cached.get("state", "unknown")
                     style = "green" if state in ("CLOSED", "MERGED") else "yellow"
-                    console.print(f"  • [{style}]{markup_escape(req)}[/] ({state})")
+                    console.print(f"  • [{style}]{_plain(req)}[/] ({state})")
                 else:
-                    console.print(f"  • [dim]{markup_escape(req)}[/] (not cached)")
+                    console.print(f"  • [dim]{_plain(req)}[/] (not cached)")
             else:
                 # Task requirement
                 dep_task = all_tasks.get(req)
@@ -532,11 +540,9 @@ def effective(task_id: str):
                     dep_state = dep_task.state or "unknown"
                     dep_style_tuple = STATE_STYLES.get(dep_state)
                     dep_style = dep_style_tuple[0] if dep_style_tuple else "white"
-                    console.print(
-                        f"  • [{dep_style}]{markup_escape(req)}[/] ({markup_escape(dep_state)})"
-                    )
+                    console.print(f"  • [{dep_style}]{_plain(req)}[/] ({_plain(dep_state)})")
                 else:
-                    console.print(f"  • [red]{markup_escape(req)}[/] (missing)")
+                    console.print(f"  • [red]{_plain(req)}[/] (missing)")
 
 
 @cli.command("explain")
@@ -584,7 +590,7 @@ def explain_readiness(task_id: str) -> None:
 
     console.print(f"\n[bold]Task:[/] {task.name}")
     console.print(f"[bold]File:[/] {task.path.relative_to(repo_root)}")
-    console.print(f"[bold]State:[/] {markup_escape(task.state or 'unknown')}")
+    console.print(f"[bold]State:[/] {_plain(task.state or 'unknown')}")
     _receipt_line = _gate_receipt_line(task)
     if _receipt_line:
         console.print(f"[bold]Gate check:[/] {markup_escape(_receipt_line)}")
@@ -1965,25 +1971,25 @@ def check(fix: bool, done_unresolved: bool, task_files: list[str]):
         has_issues = True
         console.print("\n[bold red]Validation Issues:[/]")
         for issue in validation_issues:
-            console.print(f"  • {markup_escape(issue)}")
+            console.print(f"  • {_plain(issue)}")
 
     if dependency_issues:
         has_issues = True
         console.print("\n[bold red]Dependency Issues:[/]")
         for issue in dependency_issues:
-            console.print(f"  • {markup_escape(issue)}")
+            console.print(f"  • {_plain(issue)}")
 
     if cycle_issues:
         has_issues = True
         console.print("\n[bold red]Circular Dependencies:[/]")
         for issue in cycle_issues:
-            console.print(f"  • {markup_escape(issue)}")
+            console.print(f"  • {_plain(issue)}")
 
     if link_issues:
         has_issues = True
         console.print("\n[bold red]Broken Links:[/]")
         for issue in link_issues:
-            console.print(f"  • {markup_escape(issue)}")
+            console.print(f"  • {_plain(issue)}")
 
     if has_issues:
         if fix:
@@ -2106,7 +2112,7 @@ def check_waiting(fix: bool, verbose: bool):
     if gated:
         console.print("\n[bold]Gate receipts (gptodo gate sweep):[/]")
         for task in gated:
-            receipt = markup_escape(str(_gate_receipt_line(task)))
+            receipt = _plain(_gate_receipt_line(task))
             console.print(f"  {task_store_key(task)}: {receipt}")
 
     # Summary
@@ -3842,7 +3848,7 @@ def ready(
         table.add_row(
             str(enum_id),
             state_emoji,
-            priority_emoji or (task.priority or ""),
+            priority_emoji or _plain(task.priority or ""),
             task.name,
             subtasks_str,
             activity_str,
@@ -4076,7 +4082,9 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
         return
 
     # Show task using same format as show command
-    console.print(f"\n[bold blue]🏃 Next Task:[/] (Priority: {next_task.priority or 'none'})")
+    console.print(
+        f"\n[bold blue]🏃 Next Task:[/] (Priority: {_plain(next_task.priority or 'none')})"
+    )
     # Call show command directly instead of using callback. In multi-store mode
     # the name is the synthetic ``store:id``, so read the task's own store
     # directory and pass the bare file name.
@@ -4129,7 +4137,7 @@ def _render_next_sequence(
         table.add_row(
             f"#{step.position}",
             str(name_to_enum_id.get(task.name, "?")),
-            task.priority or "none",
+            _plain(task.priority or "none"),
             markup_escape(task.name),
             why,
         )
@@ -4331,7 +4339,7 @@ def stale(
             str(days_stale),
             task.name,
             progress_str,
-            priority_emoji or (task.priority or "-"),
+            priority_emoji or _plain(task.priority or "-"),
         )
 
     console.print(table)
@@ -5340,17 +5348,15 @@ def plan(task_id: str, output_json: bool):
     state_emoji = STATE_EMOJIS.get(task.state or "untracked", "•")
 
     console.print(f"\n[bold cyan]Impact Analysis: {task.name}[/] (#{target_id})")
-    console.print(f"State: {state_emoji} {markup_escape(task.state or 'unknown')}")
-    console.print(f"Priority: {markup_escape(task.priority or 'none')}")
+    console.print(f"State: {state_emoji} {_plain(task.state or 'unknown')}")
+    console.print(f"Priority: {_plain(task.priority or 'none')}")
 
     # Show unmet dependencies (blockers for this task)
     if unmet_dependencies:
         console.print(f"\n[bold red]⚠ Blocked by {len(unmet_dependencies)} unmet dependencies:[/]")
         for dep in unmet_dependencies:
             dep_emoji = STATE_EMOJIS.get(dep["state"], "•")
-            console.print(
-                f"  - {dep_emoji} {markup_escape(dep['task'])} ({markup_escape(str(dep['state']))})"
-            )
+            console.print(f"  - {dep_emoji} {_plain(dep['task'])} ({_plain(dep['state'])})")
 
     # Show what would be unblocked
     console.print(f"\n[bold green]Impact Score: {impact_score:.1f}[/]")
@@ -5369,9 +5375,9 @@ def plan(task_id: str, output_json: bool):
         for detail in impact_details:
             task_emoji = STATE_EMOJIS.get(str(detail["state"]), "•")
             table.add_row(
-                str(detail["task"]),
-                f"{task_emoji} {detail['state']}",
-                str(detail["priority"]),
+                _plain(detail["task"]),
+                f"{task_emoji} {_plain(detail['state'])}",
+                _plain(detail["priority"]),
                 f"+{detail['impact_contribution']:.1f}",
             )
 
@@ -6680,7 +6686,7 @@ def loop_cmd(
     if dry_run:
         console.print("\n[yellow]DRY RUN - would execute:[/]")
         for i, task in enumerate(tasks_to_run, 1):
-            console.print(f"  {i}. {task.name} (priority: {task.priority})")
+            console.print(f"  {i}. {task.name} (priority: {_plain(task.priority)})")
         return
 
     # Execute tasks
@@ -7636,8 +7642,8 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     for finding_path in sorted(by_path.keys()):
         console.print(f"\n[bold]{by_path[finding_path][0]['task']}[/] ({finding_path}):")
         for f in by_path[finding_path]:
-            message = markup_escape(str(f["message"]))
-            field = markup_escape(str(f["field"]))
+            message = _plain(f["message"])
+            field = _plain(f["field"])
             if f["severity"] == "error":
                 console.print(f"  [bold red]ERROR[/] {message}")
             elif f["severity"] == "warning":

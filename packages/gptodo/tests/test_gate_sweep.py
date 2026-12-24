@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1116,3 +1117,35 @@ def test_one_task_with_markup_does_not_break_store_commands(
     # check and lint exit 1 because they report the invalid task.
     assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
     assert "[/]x" in result.output.split("Content:")[0]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["ready"], ["next"], ["ready", "--state", "both"], ["stale", "--days", "1"], ["plan", "dep"]],
+    ids=" ".join,
+)
+def test_markup_in_a_workable_tasks_priority_does_not_break_the_queue(
+    tmp_path: Path, monkeypatch, args: list[str]
+) -> None:
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "dep", state="active", priority="pr[/]x")
+    _write(tmp_path / "tasks", "user", state="active", priority="pr[/]x", requires=["dep"])
+    for path in (tmp_path / "tasks").iterdir():
+        os.utime(path, (0, 0))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.exception
+    assert "pr[/]x" in result.output.split("Content:")[0]
+
+
+@pytest.mark.parametrize("command", ["effective", "show", "plan"])
+@pytest.mark.parametrize("meta", [{"state": None}, {"state": 5}, {"priority": 3}], ids=str)
+def test_non_string_state_or_priority_still_displays(
+    tmp_path: Path, monkeypatch, command: str, meta: dict[str, Any]
+) -> None:
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "odd-task", **{"state": "todo", **meta})
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli, [command, "odd-task"])
+    assert result.exit_code == 0, result.exception
