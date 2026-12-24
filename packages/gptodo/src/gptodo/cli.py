@@ -7121,16 +7121,21 @@ def subtask_cmd(
 def _subtask_filename(name: str) -> str:
     """Return the task file name for a ``subtask -n`` name, or raise a usage error.
 
-    The name must be a single path component, and the id must not start with ``-``
-    (the CLI would read it as an option) or ``.`` (a hidden file).
+    The name must be a single path component. The id must not start with ``-`` (the
+    CLI would read it as an option) or ``.`` (a hidden file), and must not be all
+    digits (``show 2`` means the second task, not the task named ``2``).
     """
     filename = name.lower().replace(" ", "-").replace("_", "-")
     if not filename.endswith(".md"):
         filename = f"{filename}.md"
-    if filename.startswith(("-", ".")) or any(char in filename for char in "/\\\0"):
+    if (
+        filename.startswith(("-", "."))
+        or filename.removesuffix(".md").isdigit()
+        or any(char in filename for char in "/\\\0")
+    ):
         raise click.UsageError(
-            f"Invalid subtask name {name!r}: it must not contain a slash or start with "
-            "'-', '_', '.' or a space. No subtasks were created."
+            f"Invalid subtask name {name!r}: it must not contain a slash, be a "
+            "number, or start with '-', '_', '.' or a space. No subtasks were created."
         )
     return filename
 

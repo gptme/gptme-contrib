@@ -22,7 +22,9 @@ def meta(path):
     return yaml.safe_load(path.read_text().split("---\n")[1])
 
 
-@pytest.mark.parametrize("bad", ["a/b", "../esc", "a\\b", ".hidden", "_x", "", " ", ".."])
+@pytest.mark.parametrize(
+    "bad", ["a/b", "../esc", "a\\b", ".hidden", "_x", "", " ", "..", "2", "0123.md"]
+)
 def test_invalid_subtask_name_writes_nothing(tasks, bad):
     parent = tasks / "parent.md"
     parent.write_text(TASK)
