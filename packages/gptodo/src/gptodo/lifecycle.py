@@ -347,12 +347,28 @@ def transform_post(
     # A manual release out of waiting (`--set state todo`) clears the human
     # blocker too: a leftover waiting_for keeps the released task hidden from
     # ready selection exactly like the recurrence case above. Fields this edit
-    # sets explicitly win; wait: and probe: stay (date and provenance).
+    # sets explicitly win; wait: and probe: stay (date and provenance). A typed
+    # gate: belongs to this waiting spell: left behind, a later park on something
+    # else would run its expired on_timeout again.
     if _prior_state == "waiting" and post.metadata.get("state") != "waiting":
         _explicit = {field for op, field, _value in changes if op == "set"}
-        for _blocker_field in ("waiting_for", "waiting_since", "wait_kind", "recheck_after"):
+        for _blocker_field in (
+            "waiting_for",
+            "waiting_since",
+            "wait_kind",
+            "recheck_after",
+        ):
             if _blocker_field not in _explicit:
                 post.metadata.pop(_blocker_field, None)
+        if "gate" not in _explicit:
+            _gate = post.metadata.pop("gate", None)
+            # An event gate is its probe:, so the two end together.
+            if (
+                isinstance(_gate, dict)
+                and _gate.get("kind") == "event"
+                and "probe" not in _explicit
+            ):
+                post.metadata.pop("probe", None)
     # Auto-set waiting_since only when THIS edit explicitly sets state to waiting
     # AND waiting_for is either already present or being set in the same edit.
     # Guarding on waiting_for prevents an injected waiting_since from triggering
