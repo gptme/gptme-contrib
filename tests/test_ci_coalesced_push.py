@@ -172,4 +172,5 @@ def test_discovery_retains_uncovered_changes(tmp_path, kind, scenario, expected)
         capture_output=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert json.loads(output.read_text().split("=", 1)[1]) == expected, result.stdout
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert json.loads(outputs[kind]) == expected, result.stdout
