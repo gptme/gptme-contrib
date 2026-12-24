@@ -230,6 +230,24 @@ def _waiting_for_check(metadata: dict[str, Any], tasks_dir: Path) -> Watch | Non
     return Watch(source="waiting_for", check=check)
 
 
+def _deps_terminal(tasks_dir: Path, deps: list[str]) -> CheckResult:
+    """Resolve task-file and URL dependencies, each by its own check.
+
+    ``requires`` may name GitHub/Linear URLs (``ready`` resolves those from the
+    issue cache); treating them as task ids would look for ``tasks/42.md`` and
+    never resolve.
+    """
+    task_deps = [d for d in deps if not _is_url_dep(d)]
+    url_deps = [d for d in deps if _is_url_dep(d)]
+    if task_deps:
+        ok, detail = _tasks_terminal(tasks_dir, task_deps)
+        if not ok:
+            return False, detail
+    if url_deps:
+        return _urls_closed(url_deps)
+    return True, "task(s) terminal: " + ", ".join(task_deps)
+
+
 def resolve_watch(task_path: Path, tasks_dir: Path) -> Watch | None:
     """Return the probe for *task_path*, or ``None`` if nothing is checkable."""
     metadata = frontmatter.load(task_path).metadata
@@ -254,23 +272,11 @@ def resolve_watch(task_path: Path, tasks_dir: Path) -> Watch | None:
                 and gate.ref not in deps
             ):
                 deps.append(gate.ref)
-            # ``requires`` may name GitHub/Linear URLs (``ready`` resolves those
-            # from the issue cache); treating them as task ids would look for
-            # ``tasks/42.md`` and never resolve.
-            task_deps = [d for d in deps if not _is_url_dep(d)]
-            url_deps = [d for d in deps if _is_url_dep(d)]
-            if task_deps or url_deps:
-
-                def check() -> CheckResult:
-                    if task_deps:
-                        ok, detail = _tasks_terminal(tasks_dir, task_deps)
-                        if not ok:
-                            return False, detail
-                    if url_deps:
-                        return _urls_closed(url_deps)
-                    return True, "task(s) terminal: " + ", ".join(task_deps)
-
-                return Watch(source="gate:task " + ", ".join(deps), check=check)
+            if deps:
+                return Watch(
+                    source="gate:task " + ", ".join(deps),
+                    check=lambda: _deps_terminal(tasks_dir, deps),
+                )
             # A task gate with no effective dependency has nothing to watch.
             # Returning None (exit 2) is deliberate: resolving immediately
             # would wake a session on a gate whose ref names no task file, and

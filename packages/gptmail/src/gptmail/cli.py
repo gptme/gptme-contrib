@@ -560,8 +560,9 @@ def thread(message_id: str, structure: bool = False, stats: bool = False) -> Non
                 sender = _display_sender_address(sender)
             senders.add(sender)
 
-            # Track date range
-            date_range.append(msg["timestamp"])
+            # Track date range (year 1 = missing or unparseable Date)
+            if msg["timestamp"].year > 1:
+                date_range.append(msg["timestamp"])
 
         date_range.sort()
 
@@ -569,9 +570,8 @@ def thread(message_id: str, structure: bool = False, stats: bool = False) -> Non
         click.echo(f"Total messages: {total_messages}")
         click.echo(f"Participants: {len(senders)}")
         click.echo(f"  - {', '.join(sorted(senders))}")
-        click.echo(
-            f"Date range: {date_range[0].strftime('%Y-%m-%d')} to {date_range[-1].strftime('%Y-%m-%d')}"
-        )
+        span = f"{date_range[0]:%Y-%m-%d} to {date_range[-1]:%Y-%m-%d}" if date_range else "unknown"
+        click.echo(f"Date range: {span}")
         click.echo(f"Folders: {dict(folders)}")
 
     elif structure:
@@ -586,11 +586,12 @@ def thread(message_id: str, structure: bool = False, stats: bool = False) -> Non
 
             date = headers.get("Date", "Unknown")
             if date != "Unknown":
-                try:
-                    parsed_date = email._parse_email_date(date)
+                parsed_date = email._parse_email_date(date)
+                # year 1 is the unparseable-date sentinel: show the header text
+                if parsed_date.year == 1:
+                    date = date[:16] or "Unknown"
+                else:
                     date = parsed_date.strftime("%Y-%m-%d %H:%M")
-                except Exception:
-                    date = date[:16]
 
             sender = headers.get("From", "Unknown")
             if "<" in sender and ">" in sender:
