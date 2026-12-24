@@ -1132,16 +1132,24 @@ def test_edit_reports_a_change_to_a_value_with_markup(tmp_path: Path, monkeypatc
     assert _meta(path)["success_criterion"] == "ls [a-z]"
 
 
-def test_sync_table_keeps_markup_from_task_files(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("tracking", ["ref[/]x", "o/r#1"], ids=["bad-ref", "out-of-sync"])
+def test_sync_table_keeps_markup_from_task_files(
+    tmp_path: Path, monkeypatch, tracking: str
+) -> None:
     (tmp_path / ".git").mkdir()
-    _write(tmp_path / "tasks", "t", state="st[/]x", tracking="ref[/]x")
+    _write(tmp_path / "tasks", "t", state="st[/]x", tracking=tracking, waiting_since="on[/]x")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("COLUMNS", "400")
+    monkeypatch.setattr("gptodo.cli.fetch_github_issue_state", lambda *a, **k: "OPEN")
+    monkeypatch.setattr("gptodo.cli.fetch_github_issue_details", lambda *a, **k: {})
 
     result = CliRunner().invoke(cli, ["sync"])
     assert result.exit_code == 0, result.exception
-    assert "ref[/]x" in result.output
+    assert tracking in result.output
     assert "st[/]x" in result.output
+    if tracking == "o/r#1":
+        assert "expected: st[/]x" in result.output
+        assert "since on[/]x" in result.output
 
 
 @pytest.mark.parametrize(

@@ -5179,15 +5179,14 @@ def sync(update, output_json, use_cache, light, full, changes_only):
         elif result.get("updated"):
             status = f"[blue]→ Updated to {result['new_state']}[/]"
         else:
-            status = (
-                f"[yellow]⚠ Out of sync (expected: {result.get('expected_state', 'unknown')})[/]"
-            )
+            expected = _plain(result.get("expected_state", "unknown"))
+            status = f"[yellow]⚠ Out of sync (expected: {expected})[/]"
 
         # Activity indicator - shows if there's new activity since waiting_since
         if result.get("new_activity"):
             activity = "[bold green]🔔 NEW[/]"
         elif result.get("waiting_since"):
-            activity = f"[dim]since {result['waiting_since']}[/]"
+            activity = f"[dim]since {_plain(result['waiting_since'])}[/]"
         else:
             activity = "[dim]—[/]"
 
