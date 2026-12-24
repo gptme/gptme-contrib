@@ -521,8 +521,8 @@ def execute(
         if len(lines) > 1:
             replies = [execute(line, None, None, confirm).content for line in lines]
             return Message("system", "\n\n".join(replies))
-        action, _, target = lines[0].partition(" ")
-        args = [action, *_split_target(action, target)]
+        body_action, _, body_target = lines[0].partition(" ")
+        args = [body_action, *_split_target(body_action, body_target)]
     if args is None or not args:
         return Message(
             "system",
