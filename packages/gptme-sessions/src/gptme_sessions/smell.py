@@ -27,7 +27,6 @@ texts of different lengths.
 
 from __future__ import annotations
 
-import bisect
 import math
 import re
 from pathlib import Path
@@ -347,6 +346,10 @@ def _count_pattern_hits(text: str) -> list[tuple[str, str, int, int]]:
     parallelism body is a separate smell, and stacked tells should score higher,
     not lower.
 
+    A prefix variant shares the match's start; a suffix variant shares its end.
+    Both reduce to a comparison of extreme ends, so the whole pass is the sort
+    plus one O(1) lookup per match — linear in matches after an O(M log M) sort.
+
     Returns (category, label, weight, count) tuples in `_COMPILED` order.
     """
     spans: list[tuple[int, int, int, int, str, str]] = []
@@ -357,40 +360,22 @@ def _count_pattern_hits(text: str) -> list[tuple[str, str, int, int]]:
                 continue
             spans.append((-weight, -(end - start), start, end, cat, label))
 
-    # Kept spans sorted by start, with the furthest end seen so far in the
-    # prefix, so "is this span nested?" is a bisect instead of a scan over every
-    # kept match (long repetitive journals used to cost O(M^2)).
-    starts: list[int] = []
-    ends: list[int] = []
-    prefix_max_end: list[int] = []
+    # A prefix variant shares this match's start and reaches further right; a
+    # suffix variant shares its end and starts further left. Both are exactly
+    # "same start with a kept end >= end" or "same end with a kept start <=
+    # start", so two extreme-end dicts answer the nesting question in O(1).
+    # Anything else that merely overlaps is an independent tell and is kept.
+    max_end_by_start: dict[int, int] = {}
+    min_start_by_end: dict[int, int] = {}
     counts: dict[tuple[str, str, int], int] = {}
-
-    def nested_in_kept(start: int, end: int) -> bool:
-        idx = bisect.bisect_right(starts, start)
-        if idx == 0 or prefix_max_end[idx - 1] < end:
-            return False
-        inner = text[start:end].lower()
-        # Containers are rare; walk back through the ones that span this match.
-        for j in range(idx - 1, -1, -1):
-            if ends[j] < end:
-                continue
-            outer = text[starts[j] : ends[j]].lower()
-            if outer.startswith(inner) or outer.endswith(inner):
-                return True
-        return False
 
     # Strongest first (higher weight, then longer span), so containment keeps the
     # strongest match even when the weaker one is the outer phrase.
     for neg_weight, _neg_len, start, end, cat, label in sorted(spans):
-        if nested_in_kept(start, end):
+        if max_end_by_start.get(start, -1) >= end or min_start_by_end.get(end, start + 1) <= start:
             continue  # same tell charged twice under a longer variant
-        pos = bisect.bisect_left(starts, start)
-        starts.insert(pos, start)
-        ends.insert(pos, end)
-        prefix_max_end.insert(pos, max(end, prefix_max_end[pos - 1] if pos else end))
-        # Later entries' prefix max may now be stale; repair the suffix.
-        for j in range(pos + 1, len(prefix_max_end)):
-            prefix_max_end[j] = max(prefix_max_end[j], prefix_max_end[j - 1])
+        max_end_by_start[start] = max(max_end_by_start.get(start, -1), end)
+        min_start_by_end[end] = min(min_start_by_end.get(end, end), start)
         key = (cat, label, -neg_weight)
         counts[key] = counts.get(key, 0) + 1
 

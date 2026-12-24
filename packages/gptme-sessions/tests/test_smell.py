@@ -291,6 +291,73 @@ def test_repeated_hits_are_all_counted():
     assert delve["count"] == 200
 
 
+def test_suffix_variant_charged_once(monkeypatch):
+    """A kept tell that extends a match to the left is the same tell.
+
+    No shipped pattern pair exercises the same-end branch (the real overlaps
+    are same-start), so pin it with synthetic patterns: "beta gamma" is a
+    suffix of "alpha beta gamma" and must not be charged separately.
+    """
+    import re
+
+    import gptme_sessions.smell as smell
+
+    monkeypatch.setattr(
+        smell,
+        "_COMPILED",
+        [
+            ("jargon", 2, re.compile(r"beta gamma"), "beta gamma"),
+            ("jargon", 2, re.compile(r"alpha beta gamma"), "alpha beta gamma"),
+        ],
+    )
+    assert [h[1] for h in smell._count_pattern_hits("alpha beta gamma")] == ["alpha beta gamma"]
+
+
+def test_middle_overlap_stays_charged(monkeypatch):
+    """A tell in the middle of a longer match is independent, not a variant."""
+    import re
+
+    import gptme_sessions.smell as smell
+
+    monkeypatch.setattr(
+        smell,
+        "_COMPILED",
+        [
+            ("vocab_soft", 1, re.compile(r"beta"), "beta"),
+            ("parallelism", 3, re.compile(r"alpha beta gamma"), "alpha X gamma"),
+        ],
+    )
+    labels = {h[1] for h in smell._count_pattern_hits("alpha beta gamma")}
+    assert labels == {"alpha X gamma", "beta"}
+
+
+def test_equal_start_variants_do_not_double_count(monkeypatch):
+    """Same-start spans keep the stronger one and drop the prefix variant."""
+    import re
+
+    import gptme_sessions.smell as smell
+
+    monkeypatch.setattr(
+        smell,
+        "_COMPILED",
+        [
+            ("opener", 1, re.compile(r"here's what"), "here's what"),
+            ("rhetorical", 3, re.compile(r"here's what I mean"), "here's what I mean"),
+        ],
+    )
+    assert [h[1] for h in smell._count_pattern_hits("here's what I mean")] == ["here's what I mean"]
+
+
+def test_overlapping_hits_scale_linearly():
+    """Many overlapping matches stay correct (and cheap) in one pass."""
+    text = "it's not just robust, it's seamless. " * 300
+    report = detect_smells(text)
+    counts = {h["label"]: h["count"] for h in report["hits"]}
+    assert counts["it's not just X, it's Y"] == 300
+    assert counts["robust"] == 300
+    assert counts["seamless"] == 300
+
+
 def test_raw_pattern_count_covers_bob_table():
     from gptme_sessions.smell import _RAW_PATTERNS
 
