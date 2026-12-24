@@ -51,6 +51,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from gptme_runloops.utils.execution import run_captured
+
 CODEX_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 CODEX_DEFAULT_SANDBOX = "workspace-write"
 
@@ -100,18 +102,17 @@ def clean_env(env: dict[str, str] | None = None) -> dict[str, str]:
 def _run(
     cmd: list[str], workspace: Path, timeout: int, env: dict[str, str] | None
 ) -> subprocess.CompletedProcess[str] | None:
-    """Run capturing output; ``None`` on timeout."""
+    """Run capturing output; ``None`` on timeout.
+
+    What the backend wrote before a timeout goes to stderr: it is not a parseable
+    result, and stdout belongs to the ``run`` CLI's JSON.
+    """
     try:
-        return subprocess.run(
-            cmd,
-            cwd=workspace,
-            env=clean_env(env),
-            timeout=timeout,
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-        )
-    except subprocess.TimeoutExpired:
+        return run_captured(cmd, cwd=workspace, env=clean_env(env), timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        for text in (e.stdout, e.stderr):
+            if text:
+                print(text, end="", file=sys.stderr)
         return None
 
 
