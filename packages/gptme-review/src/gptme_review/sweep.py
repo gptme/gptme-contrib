@@ -23,10 +23,15 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import NamedTuple, Protocol
 
-from gptme_review.core import blocking_shortfall, is_review_only_blocker
+from gptme_review.core import (
+    blocking_shortfall,
+    check_status_is_green,
+    is_review_only_blocker,
+)
+from gptme_review.logins import author_matches, bare_login
 from gptme_review.round_cap import adjudication_spent
 
 # Re-exported: one classifier for hosts that import it from either module.
@@ -55,6 +60,11 @@ _BENIGN_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 REACTION_QUEUED = "eyes"
 MAX_DEGRADED_CONSENSUS_ATTEMPTS = 2
+# After the attempts above, one more consensus run on the same head once this
+# much time has passed since the last one: a provider outage that took a pass
+# down has usually ended by then, and without it a clean PR parks until a human
+# reruns the review by hand.
+DEGRADED_CONSENSUS_LATE_RETRY_AFTER = timedelta(hours=24)
 DEFAULT_MIN_AGE_SECS = 180
 SUBSCRIPTION_DEFERS_LIMIT = 3
 _PATCH_PARSE_CAP = 200_000
@@ -200,6 +210,10 @@ def dispatch_reviews(
 class SweepIdentity(NamedTuple):
     """GitHub login the reviewer posts as, plus its marker namespace.
 
+    ``login`` may be a GitHub App's REST spelling, ``slug[bot]``. Comparisons go
+    through :mod:`gptme_review.logins`, which also accepts GraphQL's bare
+    ``slug`` when the author is typed as a bot.
+
     A ``NamedTuple`` so importlib-loaded hosts can construct it without a
     ``sys.modules`` entry. Factory :func:`sweep_identity` validates values.
     """
@@ -219,12 +233,15 @@ class SweepIdentity(NamedTuple):
         )
 
     def trigger_re(self) -> re.Pattern[str]:
-        return re.compile(rf"(?im)^\s*@{re.escape(self.login)}\s+review\s*$")
+        # People mention an App by its bare slug, never ``@slug[bot]``.
+        return re.compile(
+            rf"(?im)^\s*@{re.escape(bare_login(self.login))}\s+review\s*$"
+        )
 
 
 def sweep_identity(login: str, marker_prefix: str) -> SweepIdentity:
     """Build an identity, failing closed on a malformed login or namespace."""
-    if not _LOGIN_RE.match(login):
+    if not _LOGIN_RE.match(bare_login(login)):
         raise ValueError(f"login={login!r} is not a GitHub login")
     if not _NAMESPACE_RE.match(marker_prefix):
         raise ValueError(f"marker_prefix={marker_prefix!r} must be a lowercase slug")
@@ -277,6 +294,33 @@ class SweepHost(Protocol):
     def is_review_only_blocker(self, mergeability: Mapping[str, object]) -> bool: ...
 
 
+def round_cap_decline_reason(mergeability: Mapping[str, object]) -> str:
+    """Why a round-capped head was not adjudicated, for the sweep's log line."""
+    if not mergeability:
+        return "mergeability unavailable"
+    reasons: list[str] = []
+    mergeable = str(mergeability.get("mergeable") or "").upper()
+    if mergeable != "MERGEABLE":
+        reasons.append(f"mergeable={mergeable or 'missing'}")
+    checks = mergeability.get("statusCheckRollup")
+    if not isinstance(checks, list) or not checks:
+        # An empty rollup is only a reason on its own: a head GitHub has not
+        # finished computing also has no rollup yet.
+        return "; ".join(reasons) or "no checks"
+    not_green = [
+        str(c.get("name") or c.get("context") or "?")
+        for c in checks
+        if isinstance(c, dict) and not check_status_is_green(c)
+    ]
+    if not_green:
+        shown = ", ".join(not_green[:3])
+        more = f" (+{len(not_green) - 3} more)" if len(not_green) > 3 else ""
+        reasons.append(f"checks not green: {shown}{more}")
+    if reasons:
+        return "; ".join(reasons)
+    return "not a review-only blocker"
+
+
 def parse_ts(value: str) -> datetime | None:
     """Parse host timestamps, interpreting offset-free values as UTC."""
     try:
@@ -292,11 +336,7 @@ def _is_reviewer_comment(
     comment: Mapping[str, object], identity: SweepIdentity
 ) -> bool:
     """Marker namespaces are public; only the configured author owns state."""
-    user = comment.get("user")
-    return (
-        isinstance(user, Mapping)
-        and str(user.get("login") or "").casefold() == identity.login.casefold()
-    )
+    return author_matches(comment.get("user"), identity.login)
 
 
 def _newest_comments(
@@ -516,6 +556,7 @@ def needs_consensus_upgrade(
     *,
     allow_non_blocking_findings: bool = False,
     current_diff_matches: bool = False,
+    now: datetime | None = None,
 ) -> bool:
     """Whether a current first pass needs merge-gate evidence.
 
@@ -524,6 +565,12 @@ def needs_consensus_upgrade(
     a second pass there is the cheapest way to get the missing evidence.
     ``current_diff_matches`` lets a host-proven carry satisfy freshness without
     another API call. It does not alter the marker-SHA-scoped history budget.
+
+    A consensus run that lost passes is retried ``MAX_DEGRADED_CONSENSUS_ATTEMPTS``
+    times, then once more when ``now`` is at least
+    ``DEGRADED_CONSENSUS_LATE_RETRY_AFTER`` past the latest of those runs. The
+    late retry needs a readable ``at`` on that history row, so a record without
+    one stays exhausted, and it is not offered on a carried head.
     """
     marker_sha = str(marker.get("sha") or "")
     if not marker_sha or not (head_sha.startswith(marker_sha) or current_diff_matches):
@@ -555,14 +602,34 @@ def needs_consensus_upgrade(
         return False
     if not consensus.get("failures"):
         return False
-    attempts_on_head = 0
+    attempts: list[Mapping[str, object]] = []
     for entry in history_rows:
         if not isinstance(entry, dict) or entry.get("sha") != marker_sha:
             continue
         passes = entry.get("passes")
         if isinstance(passes, int) and passes >= 2:
-            attempts_on_head += 1
-    return max(1, attempts_on_head) < MAX_DEGRADED_CONSENSUS_ATTEMPTS
+            attempts.append(entry)
+    if max(1, len(attempts)) < MAX_DEGRADED_CONSENSUS_ATTEMPTS:
+        return True
+    if now is None or len(attempts) != MAX_DEGRADED_CONSENSUS_ATTEMPTS:
+        return False
+    if not head_sha.startswith(marker_sha):
+        # A carried head's next run is stamped with the *new* head, which starts
+        # a fresh budget, so the retry would not be bounded to once per head.
+        return False
+    last_at = _history_at(attempts[-1])
+    return last_at is not None and now - last_at >= DEGRADED_CONSENSUS_LATE_RETRY_AFTER
+
+
+def _history_at(entry: Mapping[str, object]) -> datetime | None:
+    """The ``at`` stamp ``review_main`` writes (``%Y-%m-%d %H:%M UTC``)."""
+    value = entry.get("at")
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d %H:%M UTC").replace(tzinfo=UTC)
+    except ValueError:
+        return None
 
 
 def self_merge_eligible_from_marker(marker: Mapping[str, object]) -> bool:
@@ -822,7 +889,7 @@ def select_candidates(
             and review_can_upgrade
         )
         consensus_upgrade = upgrade_allowed and needs_consensus_upgrade(
-            marker, head, current_diff_matches=review_carried
+            marker, head, current_diff_matches=review_carried, now=now
         )
         if (
             upgrade_allowed
@@ -832,6 +899,7 @@ def select_candidates(
                 head,
                 allow_non_blocking_findings=True,
                 current_diff_matches=review_carried,
+                now=now,
             )
         ):
             consensus_upgrade = host.is_review_only_blocker(
@@ -846,6 +914,7 @@ def select_candidates(
                 head,
                 allow_non_blocking_findings=True,
                 current_diff_matches=review_carried,
+                now=now,
             )
         )
         if (
@@ -891,16 +960,22 @@ def select_candidates(
             # blocking streak instead of waiting for a maintainer: review_main
             # lifts the cap on the same condition. Other unreviewable reasons
             # stay quarantined, and so does a streak that already had its one.
-            if (
-                unreviewable.get("reason") == "review_round_cap"
-                and not adjudication_spent(marker.get("history") or [], head)
-                and host.is_review_only_blocker(
-                    host.pr_mergeability(repo, int(pr["number"]))
-                )
-            ):
-                item["round_cap_adjudication"] = True
-            else:
+            declined: str | None = None
+            if unreviewable.get("reason") == "review_round_cap":
+                if adjudication_spent(marker.get("history") or [], head):
+                    declined = "adjudication already spent in this streak"
+                else:
+                    mergeability = host.pr_mergeability(repo, int(pr["number"]))
+                    if host.is_review_only_blocker(mergeability):
+                        item["round_cap_adjudication"] = True
+                    else:
+                        declined = round_cap_decline_reason(mergeability)
+            if not item.get("round_cap_adjudication"):
                 item["unreviewable"] = unreviewable
+                if declined:
+                    # Say why the cap was kept: a silent decline cannot tell a
+                    # red check from GitHub's lazy ``mergeable: UNKNOWN``.
+                    item["round_cap_declined"] = declined
         item["marker_comment_id"] = (marker_comment or {}).get("id")
         item["request_comment_id"] = (requested or {}).get("id")
         if not dry_run:
@@ -1159,6 +1234,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             flags.append("never_attempted")
         if pr.get("unreviewable"):
             flags.append("unreviewable")
+        if pr.get("round_cap_declined"):
+            flags.append(f"adjudication declined: {pr['round_cap_declined']}")
         extra = f" ({', '.join(flags)})" if flags else ""
         print(f"{pr['repo']}#{pr['number']} {pr.get('headRefOid', '')[:12]}{extra}")
     return 0

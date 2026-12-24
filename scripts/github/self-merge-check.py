@@ -176,6 +176,12 @@ if TYPE_CHECKING:
         non_blocking_finding_fps,
     )
     from gptme_review.release_notes_exemption import verbatim_release_notes
+    from gptme_review.reviewer_identity import (
+        ai_review_reviewer_login as _ai_review_reviewer_login,
+    )
+    from gptme_review.reviewer_identity import (
+        login_matches as _login_matches,
+    )
 else:
     blocking_shortfall = _load_review_module("policy").blocking_shortfall
     non_blocking_finding_fps = _load_review_module("policy").non_blocking_finding_fps
@@ -879,7 +885,7 @@ def _fetch_greptile_review_data(
                     totalCount
                     pageInfo {{ hasNextPage endCursor }}
                     nodes {{
-                      author {{ login }}
+                      author {{ __typename login }}
                       createdAt
                       body
                     }}
@@ -1194,6 +1200,10 @@ def _is_bot_author(author: str) -> bool:
 # a GitHub App, so `_is_bot_author` cannot see them — the login is a perfectly
 # ordinary human-looking one.
 _AI_REVIEW_FINDING_MARKER = "<!-- bob-ai-review-finding -->"
+if not TYPE_CHECKING:
+    _reviewer_identity = _load_review_module("reviewer_identity")
+    _ai_review_reviewer_login = _reviewer_identity.ai_review_reviewer_login
+    _login_matches = _reviewer_identity.login_matches
 
 
 def _is_ai_review_thread(
@@ -1208,7 +1218,12 @@ def _is_ai_review_thread(
     if not comments or not expected_author:
         return False
     root = comments[0]
-    if (root.get("author") or {}).get("login") != expected_author:
+    root_author = root.get("author") or {}
+    if not _login_matches(
+        root_author.get("login"),
+        expected_author,
+        author_type=root_author.get("__typename"),
+    ):
         return False
     return _AI_REVIEW_FINDING_MARKER in (root.get("body") or "")
 
@@ -1234,7 +1249,9 @@ _AI_REVIEW_DISPOSITION_FP_RE = re.compile(
 )
 
 
-def _ai_review_thread_disposed_fp(thread: dict[str, Any], fp: str) -> bool:
+def _ai_review_thread_disposed_fp(
+    thread: dict[str, Any], fp: str, *, disposition_author: str | None = None
+) -> bool:
     """Whether any reply on a thread carries a disposition stamp for ``fp``.
 
     ``ai-review-dispose.py`` stamps ``<!-- bob-ai-review-disposition {...} -->``
@@ -1243,13 +1260,15 @@ def _ai_review_thread_disposed_fp(thread: dict[str, Any], fp: str) -> bool:
     P1 the reviewer retired by omission (ErikBjare/bob#1810).
     """
     nodes = (thread.get("comments") or {}).get("nodes") or []
-    # The caller authenticates the root as our reviewer; only that identity
-    # may dispose it. An unrelated account can paste the same hidden marker.
-    reviewer = (nodes[0].get("author") or {}).get("login") if nodes else None
-    if not reviewer:
+    allowed_author = (
+        disposition_author
+        if disposition_author is not None
+        else ((nodes[0].get("author") or {}).get("login") if nodes else None)
+    )
+    if not allowed_author:
         return False
     for node in nodes[1:]:
-        if (node.get("author") or {}).get("login") != reviewer:
+        if (node.get("author") or {}).get("login") != allowed_author:
             continue
         for raw in _AI_REVIEW_DISPOSITION_FP_RE.findall(str(node.get("body") or "")):
             try:
@@ -1349,6 +1368,7 @@ def _ai_review_disposition_shortfall(
     marker: dict[str, Any] | None = None,
     score: int | None = None,
     expected_author: str | None = None,
+    actor_login: str | None = None,
     head_sha: str = "",
     marker_current: bool = False,
 ) -> str | None:
@@ -1457,8 +1477,12 @@ def _ai_review_disposition_shortfall(
         # query fetches, so the check costs nothing. A thread that fails it is
         # not "ignored" — it stays whatever it is to the rest of the gate,
         # including an unresolved human thread, which blocks on its own.
-        author = (nodes[0].get("author") or {}).get("login")
-        if expected_author and author != expected_author:
+        root_author = nodes[0].get("author") or {}
+        if expected_author and not _login_matches(
+            root_author.get("login"),
+            expected_author,
+            author_type=root_author.get("__typename"),
+        ):
             continue  # marker-shaped, but not written by our reviewer
         m = _AI_REVIEW_SEVERITY_RE.search(body)
         # A thread carrying our finding marker whose severity we cannot read is
@@ -1504,7 +1528,9 @@ def _ai_review_disposition_shortfall(
             # Retired on unchanged lines: any second comment used to count as
             # the disposition, so a bare "ack" cleared a P1 nobody answered.
             # Only the stamped reply from `ai-review-dispose.py` does.
-            replied = _ai_review_thread_disposed_fp(thread, fp)
+            replied = _ai_review_thread_disposed_fp(
+                thread, fp, disposition_author=actor_login
+            )
         policy_rows.append(
             {
                 "fp": fp or "",
@@ -1525,7 +1551,10 @@ def _ai_review_disposition_shortfall(
             fp
             and fp in auto_resolved
             and not (
-                thread.get("isResolved") and _ai_review_thread_disposed_fp(thread, fp)
+                thread.get("isResolved")
+                and _ai_review_thread_disposed_fp(
+                    thread, fp, disposition_author=actor_login
+                )
             )
         ):
             # Retirement alone is bookkeeping, not a disposition. A later
@@ -1829,7 +1858,9 @@ def _fetch_ai_review_marker_checked(
             comment = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(comment, dict) or comment.get("author") != expected_author:
+        if not isinstance(comment, dict) or not _login_matches(
+            comment.get("author"), expected_author
+        ):
             continue
         body = comment.get("body") or ""
         # Last match wins within a body, and the last qualifying comment wins
@@ -1887,6 +1918,7 @@ def fetch_ai_review_status(
     *,
     head_sha: str,
     expected_author: str,
+    actor_login: str | None = None,
     marker_result: dict[str, Any]
     | None
     | _MarkerLookupFailed
@@ -1961,6 +1993,7 @@ def fetch_ai_review_status(
             marker=marker,
             score=raw_score if type(raw_score) is int else None,
             expected_author=expected_author,
+            actor_login=actor_login,
             head_sha=head_sha,
             marker_current=marker_current,
         )
@@ -2041,6 +2074,7 @@ def fetch_ai_review_status(
         marker=marker,
         score=score,
         expected_author=expected_author,
+        actor_login=actor_login,
         head_sha=head_sha,
         marker_current=marker_current,
     )
@@ -3247,6 +3281,21 @@ def _contrib_is_human_doc(path: str) -> bool:
     return Path(name).stem.lower() in _CONTRIB_HUMAN_DOC_STEMS or "docs" in dirs
 
 
+# A license file names its copyright holder; that is attribution, not agent config.
+_CONTRIB_LICENSE_NAMES = frozenset({"license", "license.md", "license.txt"})
+_CONTRIB_COPYRIGHT_LINE_RE = re.compile(
+    r"Copyright \(c\) \d{4}(?:-\d{4})? Erik Bjäreholt"
+)
+
+
+def _contrib_is_license_copyright(path: str, line: str) -> bool:
+    """Whether a line is exactly this project's notice in a license file."""
+    name = path.rsplit("/", 1)[-1].lower()
+    return name in _CONTRIB_LICENSE_NAMES and bool(
+        _CONTRIB_COPYRIGHT_LINE_RE.fullmatch(line)
+    )
+
+
 def _contrib_repo_root() -> Path:
     """Repo root for the gptme-contrib checkout this script itself lives in.
 
@@ -3613,6 +3662,8 @@ def contrib_agent_literal_reasons(file_shapes: list[dict[str, Any]]) -> list[str
         if is_test_file(path) or _contrib_is_human_doc(path):
             continue
         for line in _contrib_added_lines(cast("str | None", entry.get("patch"))):
+            if _contrib_is_license_copyright(path, line):
+                continue
             # Scan source lines regardless of prefix: even '#' can be runtime
             # prompt content inside a multiline string, not a comment.
             for match in _CONTRIB_AGENT_LITERAL_RE.finditer(line):
@@ -4613,7 +4664,7 @@ def evaluate_pr(
     repo: str, number: int, *, workspace_repos: list[str] | None
 ) -> CheckResult:
     pr = fetch_pr(repo, number)
-    author = pr.get("author", {}).get("login", "")
+    author = (pr.get("author") or {}).get("login", "")
     title = pr.get("title", "")
     url = pr.get("url", f"https://github.com/{repo}/pull/{number}")
     files = [f.get("path", "") for f in pr.get("files", []) if f.get("path")]
@@ -4778,12 +4829,14 @@ def evaluate_pr(
         # Thread safety is independent of the machine-review kill switch.
         result.reasons.append("Could not verify review thread state (API failure)")
 
+    reviewer_login = _ai_review_reviewer_login(current_user)
+
     # One fetch, shared by both readers of the review marker: the Greptile-
     # substitute path below and the abstention blocker after it. They ask
     # different questions of the same comment, so fetching twice would double
     # the API cost of every evaluation for no extra information.
     shared_marker = _fetch_ai_review_marker_checked(
-        repo, number, expected_author=current_user
+        repo, number, expected_author=reviewer_login
     )
 
     # --- Greptile review: 3-branch staleness policy (Erik, 2026-09-07) ---
@@ -4881,7 +4934,8 @@ def evaluate_pr(
         repo,
         number,
         head_sha=result.head_sha,
-        expected_author=current_user,
+        expected_author=reviewer_login,
+        actor_login=current_user,
         marker_result=shared_marker,
         review_data=shared_review_data,
         base_ref=pr.get("baseRefName") or "",
@@ -5025,7 +5079,7 @@ def evaluate_pr(
                 # Refresh the AI summary before threads: unanchored findings
                 # exist only in that marker, not in the thread snapshot.
                 shared_marker = _fetch_ai_review_marker_checked(
-                    repo, number, expected_author=current_user
+                    repo, number, expected_author=reviewer_login
                 )
                 shared_review_data = _fetch_greptile_review_data(repo, number)
                 if shared_review_data is None:
@@ -5038,7 +5092,8 @@ def evaluate_pr(
                         repo,
                         number,
                         head_sha=result.head_sha,
-                        expected_author=current_user,
+                        expected_author=reviewer_login,
+                        actor_login=current_user,
                         marker_result=shared_marker,
                         review_data=shared_review_data,
                         base_ref=pr.get("baseRefName") or "",
@@ -5102,7 +5157,7 @@ def evaluate_pr(
                 result.reasons.append(reason)
 
     human_threads = fetch_unresolved_human_threads(
-        repo, number, review_data=shared_review_data, expected_author=current_user
+        repo, number, review_data=shared_review_data, expected_author=reviewer_login
     )
     if human_threads["unresolved"] > 0:
         authors = ", ".join(human_threads["authors"]) or "unknown"

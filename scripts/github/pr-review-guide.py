@@ -244,7 +244,7 @@ def fetch_greptile_status(repo: str, pr_number: int) -> dict[str, Any]:
         comments = thread.get("comments", {}).get("nodes", [])
         if not comments:
             continue
-        author = comments[0].get("author", {}).get("login", "")
+        author = (comments[0].get("author") or {}).get("login", "")
         if "greptile" not in author:
             continue
         total += 1

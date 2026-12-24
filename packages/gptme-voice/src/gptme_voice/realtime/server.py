@@ -61,6 +61,7 @@ from .conversation_link import (  # noqa: F401
     fetch_conversation_context,
 )
 from .latency import latency_trace_from_env
+from .live_client import GPTLiveClient
 from .missed_call_context import (
     CALLBACK_GREETING,
     CALLBACK_GUIDANCE,
@@ -78,10 +79,10 @@ from .openai_client import (
     _load_project_instructions,
 )
 from .planned_calls import (
-    LIVE_FEEDBACK_DEFERRAL,
     DeferOnce,
     fulfill_planned_call,
     fulfillment_tool_schema,
+    live_feedback_guidance,
     load_pending_planned_calls,
     planned_call_guidance,
     unasked_skip_question,
@@ -104,6 +105,30 @@ from .xai_client import XAIRealtimeClient, _get_xai_api_key
 # Teardown waits this long for typed messages still being delivered.
 _TYPED_DRAIN_TIMEOUT_SECONDS = 3.0
 _MAX_TYPED_MESSAGE_CHARS = 8000
+# Typed messages waiting on the in-order lock per call; further ones are
+# dropped. Each waiting task is delivered up to a couple of seconds late, so
+# an unbounded queue lets one caller pile up memory in the shared gateway.
+_MAX_PENDING_TYPED_MESSAGES = 8
+# Largest websocket frame accepted. uvicorn's default is 16 MiB per frame, far
+# beyond any audio chunk, typed message or JSON control frame. The biggest
+# legitimate frame is a /local vision_look_result: an image up to 4 MiB
+# (vision._MAX_IMAGE_BYTES) base64-encoded is ~5.4 MiB, so allow 6 MiB.
+_WS_MAX_FRAME_BYTES = 6 * 1024 * 1024
+
+
+def _drop_logged_query(record: logging.LogRecord) -> bool:
+    """Log filter: cut the query string from any URL path in the record.
+
+    uvicorn writes its "WebSocket /voice?ticket=..." [accepted] lines to
+    uvicorn.error, which access_log=False does not silence.
+    """
+    if isinstance(record.args, tuple):
+        record.args = tuple(
+            a.split("?", 1)[0] if isinstance(a, str) and a.startswith("/") else a
+            for a in record.args
+        )
+    return True
+
 
 # Header gptme-server's tunnel sets when this process is its voice sidecar.
 _BROWSER_SECRET_HEADER = "x-gptme-voice-secret"
@@ -526,7 +551,7 @@ def _build_callback_greeting_instructions(
     )
 
 
-def _build_standup_instructions_guidance() -> str:
+def _build_standup_instructions_guidance(*, post_call_configured: bool = False) -> str:
     """Return a guidance block prepended to the main instructions for standup calls.
 
     Unlike ``_build_standup_call_instructions`` (which only controls the model's
@@ -559,7 +584,7 @@ def _build_standup_instructions_guidance() -> str:
         "changed since generation. Frame pending items as 'as of ~30 minutes ago' "
         "rather than definitely pending. Do NOT volunteer stale queue state that "
         "is not mentioned in the brief.\n"
-        f"- {LIVE_FEEDBACK_DEFERRAL}\n"
+        f"- {live_feedback_guidance(post_call_configured=post_call_configured)}\n"
     )
 
 
@@ -844,7 +869,8 @@ def _build_resume_instructions(
 
 _PROVIDER_OPENAI = "openai"
 _PROVIDER_GROK = "grok"
-_VALID_PROVIDERS = (_PROVIDER_OPENAI, _PROVIDER_GROK)
+_PROVIDER_GPT_LIVE = "gpt-live"
+_VALID_PROVIDERS = (_PROVIDER_OPENAI, _PROVIDER_GROK, _PROVIDER_GPT_LIVE)
 _VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 
 # Friendly provider descriptions for truthful runtime self-reporting. The
@@ -854,6 +880,7 @@ _VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 _PROVIDER_DISPLAY = {
     _PROVIDER_OPENAI: "OpenAI's realtime voice API",
     _PROVIDER_GROK: "xAI's Grok realtime voice API",
+    _PROVIDER_GPT_LIVE: "OpenAI's GPT-Live voice API",
 }
 
 
@@ -918,7 +945,7 @@ class VoiceServer:
         self.openai_g711_passthrough = (
             (_get_config_env("GPTME_VOICE_OPENAI_G711_PASSTHROUGH") or "").lower()
             in ("1", "true", "yes")
-        ) and provider == _PROVIDER_OPENAI
+        ) and provider in (_PROVIDER_OPENAI, _PROVIDER_GPT_LIVE)
         if provider == _PROVIDER_GROK:
             self._api_key = _get_xai_api_key()
         else:
@@ -957,6 +984,17 @@ class VoiceServer:
         self.gateway_token = _get_config_env("GPTME_VOICE_GATEWAY_TOKEN") or ""
         # Where each reply's provider usage is reported for billing.
         self.gateway_usage_url = _get_config_env("GPTME_VOICE_GATEWAY_USAGE_URL") or ""
+        if (
+            self.gateway_usage_url or self.gateway_redeem_url
+        ) and provider == _PROVIDER_GPT_LIVE:
+            # Gateway billing reports usage per reply and the reply cap needs
+            # response.cancel; GPT-Live has neither.
+            raise ValueError(
+                "Gateway mode (GPTME_VOICE_GATEWAY_REDEEM_URL / "
+                "GPTME_VOICE_GATEWAY_USAGE_URL) is not supported with --provider "
+                "gpt-live: it reports no per-reply usage to bill and cannot "
+                "cancel a reply that exceeds the cap"
+            )
         # Where a call's credit hold is released when it ends (gateway.py).
         self.gateway_end_url = _gw.end_url_for(
             _get_config_env("GPTME_VOICE_GATEWAY_END_URL") or "",
@@ -1773,6 +1811,13 @@ class VoiceServer:
         self._pending_archive_records.pop(caller_id, None)
         return call_group_id
 
+    def _post_call_configured(self) -> bool:
+        """Whether hangup dispatches a post-call command (same test as the dispatcher)."""
+        try:
+            return bool(shlex.split(self.post_call_command or ""))
+        except ValueError:
+            return False
+
     def _build_post_call_unit_name(
         self, caller_id: str, record_paths: list[Path]
     ) -> str | None:
@@ -1956,7 +2001,9 @@ class VoiceServer:
         if standup_brief:
             return SessionBootstrap(
                 instructions=(
-                    _build_standup_instructions_guidance()
+                    _build_standup_instructions_guidance(
+                        post_call_configured=self._post_call_configured()
+                    )
                     + "\n\n"
                     + standup_brief
                     + "\n\n"
@@ -3037,10 +3084,30 @@ class VoiceServer:
                         return _on_speech_started
 
                     pending_plans: list[dict] = []
+                    fulfill_attempts: set[str] = set()
 
                     def _owed_skip_question() -> str | None:
                         return unasked_skip_question(
-                            self.workspace or "", pending_plans, transcript
+                            self.workspace or "",
+                            pending_plans,
+                            transcript,
+                            attempted=fulfill_attempts,
+                        )
+
+                    def _fulfill(arguments: dict) -> dict:
+                        plan_id = arguments.get("plan_id", "")
+                        fulfill_attempts.add(plan_id)
+                        return fulfill_planned_call(
+                            self.workspace or "",
+                            offered_plans=pending_plans,
+                            caller=granted_from or "",
+                            call_sid=call_sid,
+                            transcript=transcript,
+                            plan_id=plan_id,
+                            caller_confirmation=arguments.get(
+                                "caller_confirmation", ""
+                            ),
+                            summary=arguments.get("summary", ""),
                         )
 
                     on_audio = _make_on_audio(stream_sid)
@@ -3212,6 +3279,7 @@ class VoiceServer:
                                 planned_call_guidance(
                                     pending_plans,
                                     defer_live_feedback=not bool(callback_brief),
+                                    post_call_configured=self._post_call_configured(),
                                 )
                                 + "\n\n"
                                 + instructions
@@ -3267,22 +3335,7 @@ class VoiceServer:
                         on_hangup=_twilio_hangup,
                         on_handoff=self._make_handoff_callback([caller_id], transcript),
                         transcript_provider=lambda: transcript,
-                        on_fulfill_planned_call=(
-                            lambda arguments: fulfill_planned_call(
-                                self.workspace or "",
-                                offered_plans=pending_plans,
-                                caller=granted_from or "",
-                                call_sid=call_sid,
-                                transcript=transcript,
-                                plan_id=arguments.get("plan_id", ""),
-                                caller_confirmation=arguments.get(
-                                    "caller_confirmation", ""
-                                ),
-                                summary=arguments.get("summary", ""),
-                            )
-                        )
-                        if pending_plans
-                        else None,
+                        on_fulfill_planned_call=_fulfill if pending_plans else None,
                         pending_hangup_question=(
                             _owed_skip_question if pending_plans else None
                         ),
@@ -3465,6 +3518,15 @@ class VoiceServer:
             return XAIRealtimeClient(
                 api_key=self._api_key,
                 session_config=session_config,
+                hold_initial_response=hold_initial_response,
+                latency_trace=latency_trace,
+                **kwargs,
+            )
+        if self.provider == _PROVIDER_GPT_LIVE:
+            return GPTLiveClient(
+                api_key=self._api_key,
+                session_config=session_config,
+                delegate_model=_get_config_env("GPTME_VOICE_LIVE_DELEGATE_MODEL"),
                 hold_initial_response=hold_initial_response,
                 latency_trace=latency_trace,
                 **kwargs,
@@ -3924,7 +3986,16 @@ class VoiceServer:
 
     def run(self):
         """Run the server."""
-        uvicorn.run(self.app, host=self.host, port=self.port)
+        # The websocket URL carries ?ticket= and ?resume= credentials; the
+        # ingress already keeps them out of its logs, so uvicorn must too.
+        logging.getLogger("uvicorn.error").addFilter(_drop_logged_query)
+        uvicorn.run(
+            self.app,
+            host=self.host,
+            port=self.port,
+            ws_max_size=_WS_MAX_FRAME_BYTES,
+            access_log=False,
+        )
 
 
 @click.command()

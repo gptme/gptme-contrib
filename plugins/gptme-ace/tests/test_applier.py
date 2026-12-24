@@ -347,3 +347,24 @@ class TestDeltaOperations:
 
         assert "This is the MODIFIED rule section." in new_content
         assert "This is the rule section." not in new_content
+
+    def test_modify_by_pattern_with_backslashes(self, temp_workspace):
+        """Test MODIFY by pattern treats backslashes in replacement content literally"""
+        applier = DeltaApplier(
+            lessons_dir=temp_workspace["lessons_dir"],
+            delta_dir=temp_workspace["delta_dir"],
+        )
+
+        replacement = r"Use \1, \g<0>, \n, and C:\Users\new\d+ literally."
+        op = DeltaOperation(
+            type="modify",
+            section="Rule",
+            target={"pattern": r"This is the rule section\."},
+            content=replacement,
+        )
+
+        content = temp_workspace["lesson_path"].read_text()
+        new_content = applier._apply_operation(content, op, "test-lesson")
+
+        assert replacement in new_content
+        assert "This is the rule section." not in new_content

@@ -69,6 +69,7 @@ from gptmail.transport.agent import (
     Deliver,
     local_delivery_time,
     meta_of,
+    sanitize_single_line,
     split_frontmatter,
     stamp_frontmatter_flags,
     write_inbox_metadata,
@@ -215,7 +216,7 @@ def _selected_mailboxes(mailbox: str, all_mailboxes: bool) -> list[str]:
 
 
 def _format_mailbox_prefix(mailbox: str, *, show: bool) -> str:
-    return f"[{mailbox}] " if show else ""
+    return f"[{sanitize_single_line(mailbox)}] " if show else ""
 
 
 def _within(base: Path, *parts: str) -> Path | None:
@@ -873,6 +874,29 @@ def _pending_for_mailboxes(
     return pending
 
 
+def _partition_pending_for_mailboxes(
+    mailboxes: list[str],
+    *,
+    self_name: str,
+    window: int,
+    agents: dict[str, dict[str, str]],
+) -> tuple[list[dict], list[dict]]:
+    """Return ``(fresh, stale)`` unreplied messages from a single mailbox scan."""
+    all_pending = _pending_for_mailboxes(mailboxes, self_name=self_name, window=0, agents=agents)
+    if window <= 0:
+        return all_pending, []
+    now = datetime.now(timezone.utc)
+    fresh: list[dict] = []
+    stale: list[dict] = []
+    for m in all_pending:
+        age = _age_days(m, now)
+        if age is not None and age > window:
+            stale.append(m)
+        else:
+            fresh.append(m)
+    return fresh, stale
+
+
 def _stale_pending(
     mailboxes: list[str],
     *,
@@ -889,17 +913,9 @@ def _stale_pending(
     """
     if window <= 0:
         return []
-    fresh = {
-        (str(m.get("mailbox", "")), str(m.get("file", "")))
-        for m in _pending_for_mailboxes(
-            mailboxes, self_name=self_name, window=window, agents=agents
-        )
-    }
-    return [
-        m
-        for m in _pending_for_mailboxes(mailboxes, self_name=self_name, window=0, agents=agents)
-        if (str(m.get("mailbox", "")), str(m.get("file", ""))) not in fresh
-    ]
+    return _partition_pending_for_mailboxes(
+        mailboxes, self_name=self_name, window=window, agents=agents
+    )[1]
 
 
 def _stale_summary(stale: list[dict]) -> str:
@@ -1284,6 +1300,8 @@ def send(
     deliver = _ssh_deliver(agents, mailbox=session_mailbox_name(session) if session else mailbox)
     transport = _transport(deliver=deliver, mailbox=mailbox)
     recipient = to
+    # As the transport stores it, so the dedup below compares like with like.
+    subject = sanitize_single_line(subject)
     lock_key = f"{recipient}/{session}" if session else recipient  # plain key unchanged
     with _send_lock(transport, f"send:{lock_key}|{subject}"):
         duplicate = (
@@ -1372,6 +1390,7 @@ def broadcast(subject: str, content: str | None, mailbox: str, no_reply: bool) -
         click.echo("No other agents in registry.", err=True)
         return
     failures = []
+    subject = sanitize_single_line(subject)
     for name in recipients:
         message_id = transport.send(name, subject, body, reply_expected=not no_reply)
         _track_sent(transport, message_id, reply_to=None)
@@ -1495,18 +1514,31 @@ def doctor() -> None:
 @click.option("--all", "-a", "show_all", is_flag=True, help="Include already-read messages.")
 @click.option("--mailbox", default="default", show_default=True, help="Mailbox to inspect.")
 @click.option("--all-mailboxes", is_flag=True, help="Scan default plus every named mailbox.")
-def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool) -> None:
+@click.option(
+    "--limit",
+    "-n",
+    type=click.IntRange(min=0),
+    default=20,
+    show_default=True,
+    help="Show only the newest N matching messages; 0 shows all.",
+)
+def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool, limit: int) -> None:
     """List messages in a folder (default: inbox, unread only).
 
     Mirrors ``agent-msg.py list``: the inbox shows only unread messages by
     default (each line prefixed ``*``); pass ``--all`` to include read ones.
     Non-inbox folders (outbox/sent) always list everything. The line format
     ``  {marker} [{ts}] {sender}: {subject}  ({file})`` matches agent-msg.py so
-    the planned thin shim is a faithful drop-in.
+    the planned thin shim is a faithful drop-in. ``--limit`` keeps the newest
+    N matches (by timestamp) in listing order and reports how many it hid.
+
+    The "``... and N older``" footer goes to stderr, never stdout: it shares the
+    two-space indent of the message rows, so on stdout a line-oriented consumer
+    would read it as a malformed extra row. stdout stays exactly the rows.
     """
     mailboxes = _selected_mailboxes(mailbox, all_mailboxes)
     unread_only = folder == "inbox" and not show_all
-    shown = 0
+    lines: list[tuple[datetime, str]] = []
     show_prefix = all_mailboxes or any(name != "default" for name in mailboxes)
     for mailbox_name in mailboxes:
         folder_dir = _within(_mailbox_root(mailbox_name), folder)
@@ -1514,21 +1546,36 @@ def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool) -> 
             raise click.ClickException(f"Invalid folder name: {folder!r}")
         transport = _transport(mailbox=mailbox_name)
         rows = transport.list_inbox(folder)
-        for message_id, _subject, _ts in rows:
+        for message_id, _subject, sort_ts in rows:
             meta = meta_of(folder_dir / message_id) or {}
             is_read = bool(meta.get("read"))
             if unread_only and is_read:
                 continue
-            ts = meta.get("timestamp", "unknown")
-            sender = str(meta.get("from", "unknown"))
-            subject = str(meta.get("subject", "(no subject)"))
+            ts = sanitize_single_line(meta.get("timestamp", "unknown"))
+            sender = sanitize_single_line(meta.get("from", "unknown"))
+            subject = sanitize_single_line(meta.get("subject", "(no subject)"))
             marker = " " if is_read else "*"
             prefix = _format_mailbox_prefix(mailbox_name, show=show_prefix)
-            click.echo(f"  {marker} {prefix}[{ts}] {sender}: {subject}  ({message_id})")
-            shown += 1
-    if shown == 0:
+            lines.append(
+                (
+                    AgentTransport._parse_ts(sort_ts),
+                    f"  {marker} {prefix}[{ts}] {sender}: {subject}  ({message_id})",
+                )
+            )
+    if not lines:
         scope = "across mailboxes" if all_mailboxes else f"in {folder}"
         click.echo("No unread messages." if unread_only else f"No messages {scope}.")
+        return
+    hidden = len(lines) - limit if limit else 0
+    keep: list[int] = list(range(len(lines)))
+    if hidden > 0:
+        newest = sorted(keep, key=lambda i: lines[i][0])[-limit:]
+        keep = sorted(newest)
+    for i in keep:
+        click.echo(lines[i][1])
+    if hidden > 0:
+        # stderr: a row-shaped footer on stdout would parse as a message line.
+        click.echo(f"  ... and {hidden} older (pass --limit 0 for all)", err=True)
 
 
 @agent.command()
@@ -1631,7 +1678,7 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
             click.echo(f"Error: cannot determine sender of {message_id}", err=True)
             sys.exit(1)
         recipient = _resolve_alias(agents, recipient)
-        subject = str(original.get("subject", ""))
+        subject = sanitize_single_line(original.get("subject", ""))
         if not subject.lower().startswith("re:"):
             subject = f"Re: {subject}"
         # The inbox filename is local; receive-only peers retain the sender's
@@ -1725,11 +1772,11 @@ def pending(
         )
         for row in rows:
             prefix = _format_mailbox_prefix(str(row.get("mailbox", "default")), show=show_prefix)
-            timestamp = str(row.get("timestamp", "unknown"))
-            subject = str(row.get("subject", ""))
-            agent_name = str(row.get("agent", "unknown"))
-            file_name = str(row.get("file", ""))
-            workspace = str(row.get("workspace", ""))
+            timestamp = sanitize_single_line(row.get("timestamp", "unknown"))
+            subject = sanitize_single_line(row.get("subject", ""))
+            agent_name = sanitize_single_line(row.get("agent", "unknown"))
+            file_name = sanitize_single_line(row.get("file", ""))
+            workspace = sanitize_single_line(row.get("workspace", ""))
             click.echo(
                 f"  {agent_name} {prefix}[{timestamp}] {subject}  ({file_name} @ {workspace})"
             )
@@ -1741,19 +1788,20 @@ def pending(
     if local_only:
         raise click.BadParameter("--local-only requires --for", param_hint="--local-only")
     window = 0 if include_stale else _reply_window_days()
-    msgs = _pending_for_mailboxes(
+    msgs, stale = _partition_pending_for_mailboxes(
         mailboxes,
         self_name=self_name,
         window=window,
         agents=agents,
     )
-    stale = _stale_pending(mailboxes, self_name=self_name, window=window, agents=agents)
     show_prefix = all_mailboxes or any(name != "default" for name in mailboxes)
     if msgs:
         click.echo(f"{len(msgs)} message(s) awaiting reply:")
         for m in msgs:
             prefix = _format_mailbox_prefix(str(m.get("mailbox", "default")), show=show_prefix)
-            click.echo(f"  {prefix}{m['file']}  from {m.get('from')}: {m.get('subject', '')}")
+            sender = sanitize_single_line(m.get("from"))
+            subject = sanitize_single_line(m.get("subject", ""))
+            click.echo(f"  {prefix}{m['file']}  from {sender}: {subject}")
     else:
         click.echo("No messages awaiting reply.")
     if stale:
@@ -1859,7 +1907,7 @@ def _fetch_from_agent(
         if dest is None:
             if filename:
                 click.echo(
-                    f"Warning: refusing unsafe filename from {agent_name}: {filename}",
+                    f"Warning: refusing unsafe filename from {agent_name}: {sanitize_single_line(filename)}",
                     err=True,
                 )
             continue
@@ -2046,14 +2094,14 @@ def pull(
                 if dest is None:
                     if filename:
                         click.echo(
-                            f"Warning: refusing unsafe filename from {agent_name}: {filename}",
+                            f"Warning: refusing unsafe filename from {agent_name}: {sanitize_single_line(filename)}",
                             err=True,
                         )
                     continue
                 if not dest.exists():
                     new_files.append(dest)
                     if not json_output:
-                        subject = str(row.get("subject", "(no subject)"))
+                        subject = sanitize_single_line(row.get("subject", "(no subject)"))
                         click.echo(
                             f"[dry-run] candidate from {agent_name}: {subject}  ({filename})"
                         )
@@ -2089,15 +2137,16 @@ def pull(
             click.echo(f"{n} new message(s) fetched into inbox:")
             for f in new_files:
                 meta = meta_of(f) or {}
-                sender = str(meta.get("from", "unknown"))
-                subject = str(meta.get("subject", "(no subject)"))
-                ts = str(meta.get("timestamp", ""))
+                sender = sanitize_single_line(meta.get("from", "unknown"))
+                subject = sanitize_single_line(meta.get("subject", "(no subject)"))
+                ts = sanitize_single_line(meta.get("timestamp", ""))
                 ts_part = f" [{ts}]" if ts else ""
                 click.echo(f"  {sender}{ts_part}: {subject}  ({f.name})")
 
     if notify_cmd and n > 0 and not dry_run:
         subjects = "; ".join(
-            str((meta_of(f) or {}).get("subject", "(no subject)")) for f in new_files
+            sanitize_single_line((meta_of(f) or {}).get("subject", "(no subject)"))
+            for f in new_files
         )
         env = os.environ.copy()
         env["NEW_COUNT"] = str(n)
@@ -2139,13 +2188,12 @@ def status(mailbox: str, all_mailboxes: bool) -> None:
         inbox_count += len(transport.list_inbox("inbox"))
         outbox_count += len(transport.list_inbox("outbox"))
     window = _reply_window_days()
-    pend = _pending_for_mailboxes(
+    pend, stale = _partition_pending_for_mailboxes(
         mailboxes,
         self_name=_self_name(),
         window=window,
         agents=agents,
     )
-    stale = _stale_pending(mailboxes, self_name=_self_name(), window=window, agents=agents)
     click.echo(f"Agent:    {_self_name()}")
     click.echo(f"Registry: {', '.join(agents) or '(none)'}")
     click.echo(f"Mailbox:  {mailboxes[0] if len(mailboxes) == 1 else ', '.join(mailboxes)}")
@@ -2372,7 +2420,8 @@ def watch(
                 or not _addressed_to(meta, recipient)
             ):
                 continue
-            click.echo(f"NEW message from {sender}: {meta.get('subject', '')} ({path.name})")
+            subject = sanitize_single_line(meta.get("subject", ""))
+            click.echo(f"NEW message from {sender}: {subject} ({path.name})")
             if once:
                 return True
         return False
@@ -2412,6 +2461,8 @@ def watch(
                 if not row.get("file"):
                     continue
                 key = _thread_key(row["file"])
+                if sanitize_single_line(key) != key:
+                    continue  # Printed below as a reply ID; a real one is a plain filename.
                 parents.setdefault(key, _parent_keys(row))
                 candidates.append((key, row, agent_name, False))
         for key, meta, sender, is_local in candidates:
@@ -2454,7 +2505,8 @@ def watch(
             reported.add(report_key)
             now_str = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
             filename = f"{key}.md"
-            subject = str(meta.get("subject", "(no subject)"))
+            sender = sanitize_single_line(sender)
+            subject = sanitize_single_line(meta.get("subject", "(no subject)"))
             click.echo(f"{now_str} reply from {sender}: {subject} ({filename})", err=True)
             click.echo(filename)
             if once:
@@ -2519,8 +2571,8 @@ def watch(
                 new_count = len(current)
                 for row in new_rows:
                     _budget(60)
-                    subject = str(row.get("subject", "(no subject)"))
-                    filename = str(row.get("file", ""))
+                    subject = sanitize_single_line(row.get("subject", "(no subject)"))
+                    filename = sanitize_single_line(row.get("file", ""))
                     click.echo(
                         f"{now_str} NEW reply from {agent_name} "
                         f"({old_count} -> {new_count}): {subject} ({filename})"

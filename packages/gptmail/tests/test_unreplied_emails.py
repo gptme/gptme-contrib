@@ -330,7 +330,7 @@ def test_process_unreplied_emails_exposes_optional_metadata(agent: AgentEmail) -
     ]
 
 
-def test_list_messages_keeps_malformed_dates_last(agent: AgentEmail) -> None:
+def test_list_messages_ranks_malformed_dates_oldest(agent: AgentEmail) -> None:
     inbox = agent.email_dir / "inbox"
 
     _write_email(
@@ -353,12 +353,12 @@ def test_list_messages_keeps_malformed_dates_last(agent: AgentEmail) -> None:
     messages = agent.list_messages("inbox")
 
     assert [message_id for message_id, _, _ in messages] == [
-        "<valid@example.com>",
         "<malformed@example.com>",
+        "<valid@example.com>",
     ]
 
 
-def test_get_thread_messages_keeps_malformed_dates_last(agent: AgentEmail) -> None:
+def test_get_thread_messages_keeps_malformed_date_reply_after_parent(agent: AgentEmail) -> None:
     inbox = agent.email_dir / "inbox"
     sent = agent.email_dir / "sent"
 

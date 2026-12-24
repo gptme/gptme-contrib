@@ -95,14 +95,16 @@ def record_sub_reset_time(
         entry: dict[str, dict[str, str]] = {}
         if obs_file.exists():
             try:
-                raw = obs_file.read_text()
+                raw = obs_file.read_text(encoding="utf-8")
                 if raw.strip():
                     parsed = json.loads(raw)
                     if isinstance(parsed, dict):
                         entry = parsed
-            except (json.JSONDecodeError, OSError):
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 pass  # corrupt file — start fresh
-        entry.setdefault("track_resets", {})[metric_key] = (
+        if not isinstance(entry.get("track_resets"), dict):
+            entry["track_resets"] = {}
+        entry["track_resets"][metric_key] = (
             timestamp or datetime.now(timezone.utc).isoformat()
         )
         atomic_write_text(obs_file, json.dumps(entry, indent=2) + "\n")
@@ -126,18 +128,19 @@ def load_sub_observations(
         if f.suffix != ".json":
             continue
         try:
-            raw = f.read_text()
+            raw = f.read_text(encoding="utf-8")
             if not raw.strip():
                 continue
             data = json.loads(raw)
             if not isinstance(data, dict):
                 continue
             sub = f.stem
+            track_resets = data.get("track_resets")
             observations[sub] = SubscriptionObservation(
-                track_resets=data.get("track_resets", {}),
+                track_resets=track_resets if isinstance(track_resets, dict) else {},
                 metadata=data.get("metadata", {}),
             )
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
             continue
     return observations
 

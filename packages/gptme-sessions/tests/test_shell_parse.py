@@ -7,6 +7,7 @@ from gptme_sessions.shell_parse import (
     bash_heredoc_write_paths,
     has_git_commit_command,
     has_git_push_command,
+    shell_cwd_at,
 )
 
 # ---------------------------------------------------------------------------
@@ -258,12 +259,66 @@ class TestCommandRepoDir:
             ("git push origin HEAD", "/repo", "/repo"),
             ("echo hi", "/c", "/c"),
             ("cd rel && git commit -m x", None, "rel"),
+            # unknown cd target: a relative -C has no base, an absolute one still does
+            ("cd $WT && git -C sub commit -m x", "/w", None),
+            ('cd "$(mktemp -d)" && git -C sub commit -m x', "/w", None),
+            ("cd $WT && git -C /abs/sub commit -m x", "/w", "/abs/sub"),
+            ('git -C "$REPO" commit -m x', "/w", None),
+            ("git -C '$x' commit -m y", "/w", "/w/$x"),
+            ("cd $WT && git -C sub commit -m x", None, None),
+            ('git -C "$REPO" commit -m x', None, None),
+            ("git -C sub commit -m x", None, "sub"),
         ],
     )
     def test_command_repo_dir(self, cmd, cwd, expected):
         from gptme_sessions.shell_parse import command_repo_dir
 
         assert command_repo_dir(cmd, cwd) == expected
+
+
+class TestShellCwdAt:
+    """shell_cwd_at applies the cds that execute before a given offset."""
+
+    @pytest.mark.parametrize(
+        ("cmd", "end", "expected"),
+        [
+            ("cd repo && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/w/repo"),
+            # A cd after the offset has not run yet at the redirect.
+            ("cat > journal/a.md << 'EOF'\nx\nEOF\ncd repo", 30, "/w"),
+            # A subshell that already closed does not move the parent shell.
+            ("(cd sub && make) && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/w"),
+            # ... but a cd inside a still-open subshell does apply.
+            ("(cd sub && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/w/sub"),
+            ("cd a && cd b && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/w/a/b"),
+            ("cd /abs && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/abs"),
+            ("echo hi", None, "/w"),
+        ],
+    )
+    def test_shell_cwd_at(self, cmd, end, expected):
+        assert shell_cwd_at(cmd, "/w", end) == expected
+
+    def test_shell_cwd_at_without_cwd(self):
+        assert shell_cwd_at("cd a && echo x", None) == "a"
+
+    @pytest.mark.parametrize(
+        ("cmd", "expected"),
+        [
+            # The analyzer cannot expand these targets: the directory is unknown.
+            ('cd "$(git rev-parse --show-toplevel)" && echo x', None),
+            ("cd $WT && echo x", None),
+            ("cd ${WT}/sub && echo x", None),
+            ("cd `pwd` && echo x", None),
+            # Unquoted, the substitution is a span, but the cd is outside it.
+            ("cd $(pwd) && echo x", None),
+            ("cd $WT && cd sub && echo x", None),
+            # An absolute cd makes it known again.
+            ("cd $WT && cd /abs && cd sub && echo x", "/abs/sub"),
+            # Single quotes keep a dollar sign literal.
+            ("cd '$x' && echo x", "/w/$x"),
+        ],
+    )
+    def test_shell_cwd_at_unexpanded_target(self, cmd, expected):
+        assert shell_cwd_at(cmd, "/w") == expected
 
 
 class TestQuotedAndSubshellForms:

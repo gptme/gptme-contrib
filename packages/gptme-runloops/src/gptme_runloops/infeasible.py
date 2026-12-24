@@ -116,7 +116,8 @@ def _marker_reset_at(path: Path) -> datetime | None:
     existed.
     """
     token = path.stem.split(".")[-1]
-    for fmt in ("%Y%m%dT%H%MZ", "%Y%m%dT%HZ"):
+    # Hour form first: strptime reads "T15Z" as 01:05 under "%H%M".
+    for fmt in ("%Y%m%dT%HZ", "%Y%m%dT%H%MZ"):
         try:
             return datetime.strptime(token, fmt).replace(tzinfo=timezone.utc)
         except ValueError:

@@ -9,11 +9,18 @@ analytics modules (``signals``, ``judge``, ``store``); see
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime
 from pathlib import Path
 
-from .agy import is_agy_native, is_agy_records, restore_truncated_fields
+from .agy import (
+    is_agy_native,
+    is_agy_records,
+    is_agy_wrapper_meta,
+    restore_cut_commands,
+    restore_truncated_fields,
+)
 from .pi import (
     PiSessionFormatError,
     is_pi_session_header,
@@ -21,6 +28,8 @@ from .pi import (
     reject_nonfinite_json,
     validate_pi_records,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _codex_output_text(raw_output: object) -> str:
@@ -93,53 +102,179 @@ def _codex_output_metadata(
     return ("\n".join(nested_parts) if nested_parts else output, exit_code)
 
 
+# Record types that identify a harness by their header line alone. A header
+# that is itself undecodable must not let the file fall through to another
+# harness's parser: a lost Codex ``session_meta`` reads as Claude Code, and a
+# lost Pi header reads as gptme (manufacturing false NOOPs).
+_FORMAT_HEADER_TYPES = frozenset({"session_meta", "session.start", "available_commands"})
+
+
+def _lenient_json_object(raw_line: bytes) -> dict | None:
+    """Parse a line whose only damage is undecodable bytes.
+
+    Replacement decoding keeps the JSON structure, so a corrupt format header
+    can still be recognized by its shape. Callers use this to stay strict
+    instead of silently accepting the file as a different harness.
+    """
+    try:
+        record = json.loads(
+            raw_line.decode("utf-8", errors="replace"),
+            parse_constant=reject_nonfinite_json,
+            parse_float=parse_finite_json_float,
+        )
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _is_format_header(record: dict) -> bool:
+    """Return whether *record* is a harness-identifying header line."""
+    return is_pi_session_header(record) or record.get("type") in _FORMAT_HEADER_TYPES
+
+
+# A torn fragment is an incomplete record, so it cannot always be parsed to
+# identify a format header. Match its ``"type"`` instead, allowing scalar keys
+# before it (a Codex rollout line starts with ``"timestamp"``). Pi's header is
+# ``"type": "session"``; the other harnesses use the types in
+# ``_FORMAT_HEADER_TYPES``. A torn ``"type":"session"`` line is ambiguous
+# (Claude Code also emits one) and is deliberately treated as a possible Pi
+# header: failing closed there matches the behavior before this change, which
+# raised on every undecodable line, whereas guessing wrong would reclassify a
+# Pi file as gptme.
+_HEADER_PREFIX_RE = re.compile(
+    rb'^\s*\{\s*(?:"[A-Za-z_]+"\s*:\s*(?:"[^"\\]*"|[0-9.]+)\s*,\s*)*'
+    rb'"type"\s*:\s*"(?:session_meta|session\.start|available_commands|session)"'
+)
+
+
+def _torn_prefix_is_format_header(raw_line: bytes, end: int) -> bool:
+    """Return whether the torn bytes before *end* name a harness header.
+
+    A complete header that lost only its newline parses normally; a truncated
+    one is matched by its leading ``"type"``. Either way, a file whose header
+    was the undecodable line must not be reclassified as another harness.
+    """
+    prefix = raw_line[:end]
+    header = _lenient_json_object(prefix)
+    if header is not None:
+        return _is_format_header(header)
+    return bool(_HEADER_PREFIX_RE.match(prefix))
+
+
 def parse_trajectory(jsonl_path: Path) -> list[dict]:
-    """Parse a JSONL trajectory file into a list of records."""
+    """Parse a JSONL trajectory file into a list of records.
+
+    A line that is not valid UTF-8 is skipped like a malformed JSON line: a
+    process killed mid-append leaves a partial multi-byte sequence, and the
+    complete records around it are still worth keeping. A record the next
+    writer appended onto that same physical line is lost with the torn bytes:
+    telling it apart from a nested object inside the fragment is not possible
+    in general, and emitting a fabricated record is worse than losing one. The
+    loss is never silent. When records survive, the count is logged as a
+    warning, because the same symptom also covers a file that is not UTF-8 at
+    all (for example a Latin-1 log), where real non-ASCII records are lost.
+    """
     msgs: list[dict] = []
     pi_session = False
+    undecodable_header = False
+    decode_error: UnicodeDecodeError | None = None
+    # The error for the undecodable format header, kept apart from the last
+    # error so a header-triggered raise points at the header, not a later tail.
+    header_error: UnicodeDecodeError | None = None
+    undecodable_lines = 0
+    last_bad_line = 0
+    # A malformed line skipped before the format is known. If a Pi header turns
+    # up later, the file is Pi and that skip must surface instead of returning
+    # partial records.
+    skipped_malformed: tuple[int, str] | None = None
     with open(jsonl_path, "rb") as f:
         for line_number, raw_line in enumerate(f, start=1):
+            record: dict | None = None
             try:
                 line = raw_line.decode("utf-8").strip()
-            except UnicodeDecodeError:
-                # Native agy is a live append stream, including non-ASCII
-                # tool output. Keep complete events before a partial UTF-8 tail.
-                if is_agy_native(msgs):
+            except UnicodeDecodeError as exc:
+                # Keep the last error: for the common torn-tail case that is
+                # the line the caller needs to see, and re-raising the first
+                # one would point at an arbitrary earlier offset.
+                decode_error = exc
+                undecodable_lines += 1
+                last_bad_line = line_number
+                # The torn bytes may be a format header. Dropping it would
+                # silently reclassify the file as another harness, so recognize
+                # it and stay strict, as for any undecodable header before this
+                # change.
+                if _torn_prefix_is_format_header(raw_line, len(raw_line)):
+                    undecodable_header = True
+                    if header_error is None:
+                        header_error = exc
+                continue
+            if record is None:
+                if not line:
                     continue
-                raise
-            if not line:
-                continue
-            try:
-                record = json.loads(
-                    line,
-                    parse_constant=reject_nonfinite_json,
-                    parse_float=parse_finite_json_float,
-                )
-            except json.JSONDecodeError as exc:
-                if pi_session:
-                    raise PiSessionFormatError(
-                        f"invalid JSON in Pi session on line {line_number}: {exc.msg}"
-                    ) from exc
-                continue
-            except (ValueError, RecursionError) as exc:
-                if pi_session:
-                    raise PiSessionFormatError(
-                        f"invalid JSON in Pi session on line {line_number}: {exc}"
-                    ) from exc
-                continue
-            if not isinstance(record, dict):
-                # A bare array/string/number line is not a trajectory record;
-                # downstream format detection calls .get() on every record.
-                if pi_session:
-                    raise PiSessionFormatError(
-                        f"non-object record in Pi session on line {line_number}"
+                try:
+                    record = json.loads(
+                        line,
+                        parse_constant=reject_nonfinite_json,
+                        parse_float=parse_finite_json_float,
                     )
-                continue
+                except json.JSONDecodeError as exc:
+                    if pi_session:
+                        raise PiSessionFormatError(
+                            f"invalid JSON in Pi session on line {line_number}: {exc.msg}"
+                        ) from exc
+                    if skipped_malformed is None:
+                        skipped_malformed = (line_number, exc.msg)
+                    continue
+                except (ValueError, RecursionError) as exc:
+                    if pi_session:
+                        raise PiSessionFormatError(
+                            f"invalid JSON in Pi session on line {line_number}: {exc}"
+                        ) from exc
+                    if skipped_malformed is None:
+                        skipped_malformed = (line_number, str(exc))
+                    continue
+                if not isinstance(record, dict):
+                    # A bare array/string/number line is not a trajectory
+                    # record; downstream format detection calls .get() on
+                    # every record.
+                    if pi_session:
+                        raise PiSessionFormatError(
+                            f"non-object record in Pi session on line {line_number}"
+                        )
+                    if skipped_malformed is None:
+                        skipped_malformed = (line_number, "non-object record")
+                    continue
             msgs.append(record)
+            # Only the first parsed record can make the file Pi: _detect_format
+            # classifies Pi on msgs[0] alone, so a header further down is just
+            # another record in a gptme/Claude Code file and must not turn on
+            # Pi strictness for it. A torn or malformed first line is skipped
+            # before this point, so a header after it is still msgs[0].
             if len(msgs) == 1 and is_pi_session_header(record):
                 pi_session = True
+    # Still reject a file with no readable record, stay strict for Pi, and
+    # refuse a file whose format header was the undecodable line.
+    if decode_error and (not msgs or pi_session or undecodable_header):
+        if undecodable_header and header_error is not None:
+            raise header_error
+        raise decode_error
+    # A malformed line seen before the Pi header was parsed was skipped while
+    # the format was unknown. Now that the file is known to be Pi, surface it.
+    if pi_session and skipped_malformed is not None:
+        line_number, message = skipped_malformed
+        raise PiSessionFormatError(f"invalid JSON in Pi session on line {line_number}: {message}")
+    if undecodable_lines:
+        logger.warning(
+            "%s: skipped %d undecodable line(s) (last bad line %d); the file is "
+            "not valid UTF-8, so non-ASCII records may be missing",
+            jsonl_path,
+            undecodable_lines,
+            last_bad_line,
+        )
     if is_agy_native(msgs):
         msgs = restore_truncated_fields(msgs, jsonl_path)
+    elif msgs and is_agy_wrapper_meta(msgs[0]):
+        msgs = restore_cut_commands(msgs)
     return msgs
 
 

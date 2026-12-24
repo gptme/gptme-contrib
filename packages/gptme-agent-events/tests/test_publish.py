@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import http.client
+import io
 import json
+import urllib.error
+import urllib.request
 from email.message import Message
 
+import pytest
 from click.testing import CliRunner
 
 from gptme_agent_events import AgentEvent
@@ -382,3 +387,74 @@ def test_new_milestone_is_rechecked_even_within_the_same_clock_tick():
     pub.tick()  # same clock value: the periodic recheck already ran this tick
     assert rows[-1]["milestone_repo"] is None
     assert "deadbeef" not in json.dumps(rows)
+
+
+def _lookup_error(code: int):
+    def urlopen(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, code, "error", Message(), None)
+
+    return urlopen
+
+
+def _public_repo(req, timeout=None):
+    return io.BytesIO(json.dumps({"private": False, "visibility": "public"}).encode())
+
+
+def _timeout(req, timeout=None):
+    raise TimeoutError("timed out")
+
+
+def _truncated(req, timeout=None):
+    class Truncated(io.BytesIO):
+        def read(self, *args):
+            raise http.client.IncompleteRead(b'{"priv')
+
+    return Truncated()
+
+
+def _non_object(req, timeout=None):
+    return io.BytesIO(b"[]")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [_lookup_error(403), _lookup_error(502), _timeout, _truncated, _non_object],
+)
+def test_transient_lookup_failure_is_not_cached_for_the_ttl(monkeypatch, failure):
+    clock = Clock()
+    vis = RepoVisibility(token="", clock=clock)
+    monkeypatch.setattr(urllib.request, "urlopen", failure)
+    assert not vis.is_public("gptme/gptme", recheck=True)  # fails closed
+    monkeypatch.setattr(urllib.request, "urlopen", _public_repo)
+    clock.t += 30
+    assert not vis.is_public("gptme/gptme", recheck=True)  # no immediate retry
+    clock.t += 30
+    assert vis.is_public("gptme/gptme", recheck=True)
+
+
+def test_missing_repo_lookup_is_cached_for_the_ttl(monkeypatch):
+    clock = Clock()
+    vis = RepoVisibility(token="", clock=clock)
+    monkeypatch.setattr(urllib.request, "urlopen", _lookup_error(404))
+    assert not vis.is_public("ErikBjare/bob", recheck=True)
+    monkeypatch.setattr(urllib.request, "urlopen", _public_repo)
+    clock.t += vis.ttl - 1
+    assert not vis.is_public("ErikBjare/bob", recheck=True)
+    clock.t += 1
+    assert vis.is_public("ErikBjare/bob", recheck=True)
+
+
+def test_malformed_status_line_is_a_retryable_write_failure(monkeypatch, capsys):
+    import http.client
+
+    from gptme_agent_events.publish import SupabaseWriter
+
+    writer = SupabaseWriter("https://example.com", "anon", "unused")
+    writer._token, writer._token_at = "secret-token", 1e20
+
+    def garbled(*args, **kwargs):
+        raise http.client.BadStatusLine("secret-body")
+
+    monkeypatch.setattr("urllib.request.urlopen", garbled)
+    assert writer({}) is False
+    assert capsys.readouterr().err == "agent-status write failed: BadStatusLine\n"

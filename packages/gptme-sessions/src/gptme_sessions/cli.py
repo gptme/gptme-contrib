@@ -724,6 +724,21 @@ _RICHNESS_FIELDS: tuple[str, ...] = (
 _EMPTY_VALUES: tuple[object, ...] = (None, "", "unknown")
 
 
+def _parse_record_datetime(raw: str) -> datetime | None:
+    """Parse an ISO 8601 timestamp, normalising naive values to UTC.
+
+    Records reach dedup from two writers: ``sync`` stores a naive local
+    ``isoformat()`` while ``append``/``post_session`` store ``+00:00``.
+    Comparing the two raises TypeError. Interpret naive values in the host's
+    local timezone (like ``_record_timestamp_sort_key``), then convert to UTC.
+    """
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _record_interval(record: SessionRecord) -> tuple[datetime, datetime] | None:
     """Return ``(start, end)`` datetimes for a record, or ``None`` if unparseable.
 
@@ -733,18 +748,17 @@ def _record_interval(record: SessionRecord) -> tuple[datetime, datetime] | None:
     start_raw = record.start_time or record.timestamp
     if not start_raw:
         return None
-    try:
-        start = datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
-    except ValueError:
+    start = _parse_record_datetime(start_raw)
+    if start is None:
         return None
     end: datetime | None = None
     if record.end_time:
-        try:
-            end = datetime.fromisoformat(record.end_time.replace("Z", "+00:00"))
-        except ValueError:
-            end = None
+        end = _parse_record_datetime(record.end_time)
     if end is None:
-        end = start + timedelta(seconds=max(record.duration_seconds or 0, 0))
+        try:
+            end = start + timedelta(seconds=max(record.duration_seconds or 0, 0))
+        except OverflowError:
+            return None
     if end < start:
         end = start
     return start, end
@@ -951,9 +965,27 @@ def _filter_options(func):  # type: ignore[no-untyped-def,unused-ignore]
 # -- query -------------------------------------------------------------------
 
 
+def _subagent_count(record: SessionRecord) -> int:
+    value = (record.subagent_summary or {}).get("subagents_total")
+    return value if isinstance(value, int) else 0
+
+
 @cli.command()
 @_filter_options
 @click.option("--stats", "show_stats", is_flag=True, help="Show summary statistics")
+@click.option(
+    "--min-subagents",
+    type=click.IntRange(min=0),
+    default=None,
+    help="Only sessions that spawned at least N subagents",
+)
+@click.option(
+    "--sort",
+    "sort_by",
+    type=click.Choice(["subagents", "subagent_cost"], case_sensitive=False),
+    default=None,
+    help="Sort by subagent count or estimated subagent cost, descending",
+)
 @click.pass_context
 def query(
     ctx: click.Context,
@@ -966,27 +998,12 @@ def query(
     since: str | None,
     as_json: bool,
     show_stats: bool,
+    min_subagents: int | None,
+    sort_by: str | None,
 ) -> None:
     """Query session records."""
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
     since_days = _parse_since(since)
-
-    if show_stats:
-        records = store.query(
-            model=model,
-            run_type=run_type,
-            category=category,
-            harness=harness,
-            outcome=outcome,
-            since_days=since_days,
-            project=project,
-        )
-        s = store.stats(records)
-        if as_json:
-            click.echo(json.dumps(s, indent=2))
-        else:
-            format_stats(s)
-        return
 
     records = store.query(
         model=model,
@@ -997,6 +1014,21 @@ def query(
         since_days=since_days,
         project=project,
     )
+    if min_subagents is not None:
+        records = [r for r in records if _subagent_count(r) >= min_subagents]
+    if show_stats:
+        s = store.stats(records)
+        if as_json:
+            click.echo(json.dumps(s, indent=2))
+        else:
+            format_stats(s)
+        return
+    if sort_by == "subagents":
+        records = sorted(records, key=_subagent_count, reverse=True)
+    elif sort_by == "subagent_cost":
+        from .cost import subagent_cost_sort_key
+
+        records = sorted(records, key=subagent_cost_sort_key, reverse=True)
     if as_json:
         click.echo(json.dumps([r.to_dict() for r in records], indent=2))
     else:
@@ -3711,6 +3743,8 @@ def cost(
                     "session_count": summary.session_count,
                     "priced_count": summary.priced_count,
                     "total_cost": summary.total_cost,
+                    "own_cost": summary.own_cost,
+                    "subagent_cost": summary.subagent_cost,
                     "avg_cost": summary.avg_cost,
                     "extra_cost": summary.extra_cost,
                     "extra_by_key": summary.extra_by_key,

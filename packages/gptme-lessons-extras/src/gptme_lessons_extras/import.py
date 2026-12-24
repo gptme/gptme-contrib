@@ -41,6 +41,8 @@ def parse_network_lesson(content: str) -> tuple[dict | None, str]:
 
     try:
         frontmatter = yaml.safe_load(parts[1])
+        if not isinstance(frontmatter, dict):
+            return None, content
         markdown = parts[2].strip()
         return frontmatter, markdown
     except yaml.YAMLError:

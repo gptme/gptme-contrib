@@ -247,3 +247,21 @@ def test_ready_overdue_table_shows_gate_deadline(tmp_path: Path, monkeypatch) ->
     assert result.exit_code == 0, result.output
     assert "gate-passed" in result.output
     assert "gate:time" in result.output
+
+
+def test_ready_overdue_prints_markup_in_state_literally(tmp_path: Path, monkeypatch) -> None:
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    write_task(
+        tasks_dir,
+        "odd-state",
+        state="'st[/]x'",
+        wait=PAST,
+        waiting_for="Erik",
+        created="2026-03-28T00:00:00",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "200")
+    result = CliRunner().invoke(cli, ["ready", "--overdue"])
+    assert result.exit_code == 0, result.exception
+    assert "st[/]x" in result.output

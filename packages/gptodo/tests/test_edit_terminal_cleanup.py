@@ -317,3 +317,33 @@ def test_set_waiting_since_normalizes_the_value_it_accepts(tmp_path: Path, monke
     assert "2026-01-03 10:00" not in text
     # The stored value is the same ISO form `--set completed` writes.
     assert _meta(tasks_dir, "my-task")["waiting_since"] == "2026-01-03T10:00:00"
+
+
+WAITING_WITH_REVIEW_HANDLES = """\
+---
+state: waiting
+created: 2026-06-01T00:00:00+00:00
+waiting_for: some-dependency
+waiting_since: 2026-06-01T00:00:00+00:00
+review_by: 2026-06-15
+recheck_after: 2026-06-10T00:00:00+00:00
+---
+# Waiting Task With Review Handles
+"""
+
+
+@pytest.mark.parametrize("terminal", ["done", "cancelled"])
+def test_terminal_strips_review_handles(tmp_path: Path, monkeypatch, terminal: str) -> None:
+    """review_by/recheck_after are wait handles; a closed task keeps neither."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "my-task.md").write_text(WAITING_WITH_REVIEW_HANDLES)
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", "my-task", "--set", "state", terminal])
+    assert result.exit_code == 0, result.output
+
+    meta = _meta(tasks_dir, "my-task")
+    assert meta["state"] == terminal
+    assert "review_by" not in meta
+    assert "recheck_after" not in meta

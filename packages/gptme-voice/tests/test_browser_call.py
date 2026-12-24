@@ -1,10 +1,15 @@
 """Tests for browser (webui) calls: conversation binding, typed messages, probes."""
 
 import asyncio
+import base64
 import json
+import logging
+import socket
 from pathlib import Path
 
 import pytest
+import uvicorn
+import websockets
 from gptme_voice.realtime.server import (
     TranscriptTurn,
     VoiceServer,
@@ -203,6 +208,147 @@ def test_browser_audio_keeps_flowing_while_a_typed_message_waits(
     assert events == ["typed:start", "audio", "typed:sent"]
     # Teardown waited for the in-flight typed message to be delivered.
     assert [(t.role, t.text) for t in seen["transcript"]] == [("user", "stop")]
+
+
+def _typed_frames(texts: list[str]) -> list[dict[str, object]]:
+    frames: list[dict[str, object]] = [
+        {"type": "websocket.receive", "text": json.dumps({"type": "text", "text": t})}
+        for t in texts
+    ]
+    frames.append({"type": "websocket.disconnect"})
+    return frames
+
+
+def test_browser_typed_messages_queue_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller sending typed frames faster than they are delivered cannot pile
+    up waiting tasks: past the cap, extra messages are dropped."""
+    monkeypatch.setattr("gptme_voice.realtime.server._MAX_PENDING_TYPED_MESSAGES", 3)
+    server = VoiceServer(enable_browser_transport=True)
+    sent: list[str] = []
+
+    class _StuckTypedClient(_FakeRealtimeClient):
+        async def send_typed_message(
+            self, text: str, before_reply=None, on_delivered=None
+        ) -> bool:
+            sent.append(text)
+            await asyncio.sleep(0.05)
+            return await super().send_typed_message(text, before_reply, on_delivered)
+
+    websocket = _DummyBrowserWebSocket(_typed_frames([f"m{i}" for i in range(10)]))
+    seen = _run_browser_call(monkeypatch, server, websocket, _StuckTypedClient())
+
+    assert sent == ["m0", "m1", "m2"]
+    assert [t.text for t in seen["transcript"]] == ["m0", "m1", "m2"]
+
+
+def test_browser_typed_message_is_capped_before_it_is_queued(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The waiting task holds the capped text, not the whole oversized frame."""
+    server = VoiceServer(enable_browser_transport=True)
+    queued: list[dict] = []
+
+    async def _spy(server_, lock, *args) -> None:
+        queued.append(args[-2])  # the ``data`` argument
+
+    monkeypatch.setattr("gptme_voice.realtime.browser_call._typed_in_order", _spy)
+    huge = "x" * 5_000_000
+    websocket = _DummyBrowserWebSocket(
+        [
+            {
+                "type": "websocket.receive",
+                "text": json.dumps({"type": "text", "text": huge, "pad": huge}),
+            },
+            {"type": "websocket.disconnect"},
+        ]
+    )
+    _run_browser_call(monkeypatch, server, websocket, _FakeRealtimeClient())
+
+    assert queued == [{"text": "x" * 8000}]
+
+
+def test_voice_server_run_bounds_websocket_frame_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """uvicorn's default 16 MiB frame limit lets one caller hold the gateway's memory."""
+    captured: dict = {}
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server.uvicorn.run",
+        lambda app, **kwargs: captured.update(kwargs),
+    )
+    VoiceServer().run()
+    assert captured["ws_max_size"] == 6 * 1024 * 1024
+    assert captured["access_log"] is False
+
+
+def test_voice_server_run_keeps_websocket_credentials_out_of_logs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """uvicorn logs websocket URLs to uvicorn.error, whatever access_log says."""
+    # uvicorn.Config reconfigures these process-wide, as in production; the
+    # filter has to survive that, and later tests must not inherit it.
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        log = logging.getLogger(name)
+        monkeypatch.setattr(log, "handlers", list(log.handlers))
+        monkeypatch.setattr(log, "filters", list(log.filters))
+        monkeypatch.setattr(log, "propagate", log.propagate)
+        monkeypatch.setattr(log, "level", log.level)
+    uvicorn_log = logging.getLogger("uvicorn.error")
+    captured: dict = {}
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server.uvicorn.run",
+        lambda app, **kwargs: captured.update(kwargs, app=app),
+    )
+    voice = VoiceServer(enable_browser_transport=True)
+    voice.gateway_redeem_url = "http://127.0.0.1:1/redeem"  # nothing listens
+    voice.gateway_token = "svc"
+    voice.run()
+
+    async def _connect() -> None:
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        server = uvicorn.Server(uvicorn.Config(**{**captured, "lifespan": "off"}))
+        uvicorn_log.addHandler(caplog.handler)
+        task = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            while not server.started:
+                await asyncio.sleep(0.01)
+            url = f"ws://127.0.0.1:{sock.getsockname()[1]}/voice"
+            with pytest.raises(websockets.InvalidStatus):  # redeem fails: 403
+                await websockets.connect(f"{url}?ticket=SECRET&resumable=1")
+            ws = await websockets.connect(f"{url}?resume=SECRET")  # accepted first
+            with pytest.raises(websockets.ConnectionClosed):
+                await ws.recv()
+        finally:
+            uvicorn_log.removeHandler(caplog.handler)
+            server.should_exit = True
+            await task
+
+    asyncio.run(asyncio.wait_for(_connect(), 15))
+    lines = [m for m in caplog.messages if "WebSocket /voice" in m]
+    assert [line.split('"', 1)[1] for line in lines] == [
+        'WebSocket /voice" 403',
+        'WebSocket /voice" [accepted]',
+    ]
+    assert "SECRET" not in caplog.text
+
+
+def test_ws_frame_limit_admits_a_max_size_vision_frame() -> None:
+    """/local vision_look_result carries a base64 image of up to _MAX_IMAGE_BYTES."""
+    from gptme_voice.realtime.server import _WS_MAX_FRAME_BYTES
+    from gptme_voice.vision import _MAX_IMAGE_BYTES
+
+    frame = json.dumps(
+        {
+            "type": "vision_look_result",
+            "request_id": "r" * 16,
+            "media_type": "image/jpeg",
+            "image": base64.b64encode(b"\0" * _MAX_IMAGE_BYTES).decode(),
+        }
+    )
+    assert len(frame.encode()) <= _WS_MAX_FRAME_BYTES
 
 
 def test_probe_call_leaves_no_call_record(monkeypatch: pytest.MonkeyPatch) -> None:

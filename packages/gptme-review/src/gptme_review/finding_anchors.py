@@ -23,6 +23,8 @@ import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 
+from gptme_review.logins import author_matches
+
 
 def review_id_from_create_response(stdout: str) -> int | None:
     """The review id from a ``POST /pulls/{n}/reviews`` response, or ``None``.
@@ -80,17 +82,12 @@ def _reviewer_root_ids(
     }
     if not reviewer_login:
         return ours
-    authors: dict[object, object] = {}
-    for comment in comments:
-        user = comment.get("user")
-        if isinstance(user, Mapping):
-            login = user.get("login")
-            # GitHub logins compare case-insensitively.
-            authors[comment.get("id")] = (
-                login.casefold() if isinstance(login, str) else login
-            )
-    want = reviewer_login.casefold()
-    return {cid: entry for cid, entry in ours.items() if authors.get(cid) == want}
+    reviewer_ids = {
+        comment.get("id")
+        for comment in comments
+        if author_matches(comment.get("user"), reviewer_login)
+    }
+    return {cid: entry for cid, entry in ours.items() if cid in reviewer_ids}
 
 
 def published_finding_comment_ids(

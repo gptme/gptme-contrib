@@ -7,7 +7,14 @@
 #
 # Checks each worktree's branch against GitHub PRs to determine if the
 # associated PR has been merged or closed. Only deletes worktrees where
-# the PR is definitively merged/closed.
+# the PR is definitively merged/closed and
+# `git status --porcelain --untracked-files=normal` is empty.
+# --untracked-files=normal overrides status.showUntrackedFiles=no, which
+# otherwise hides untracked files. Ignored files (e.g. `.env`) are not
+# checked. Uncommitted or untracked files, a status that cannot be read,
+# and (for standalone clones) stashes, or commits on any local branch or tag that
+# are reachable from neither the PR head (`headRefOid`) nor a remote-tracking
+# ref, are kept.
 #
 # Environment variables:
 #   WORKTREE_DIR    Directory containing worktrees (default: /tmp/worktrees)
@@ -69,8 +76,8 @@ for dir in "$WORKTREE_DIR"/*/; do
 
     # Check for PR with this branch — try the repo first, then upstream if it's a fork
     pr_info=$(gh pr list --repo "$repo" --state all --head "$branch" \
-        --json number,state \
-        --jq 'if length > 0 then .[0] | "\(.number) \(.state)" else "" end' 2>/dev/null || echo "")
+        --json number,state,headRefOid \
+        --jq 'if length > 0 then .[0] | "\(.number) \(.state) \(.headRefOid // "")" else "" end' 2>/dev/null || echo "")
 
     # If no PR found and username is known, check upstream org repos with cross-fork syntax
     # UPSTREAM_ORGS: comma-separated list of orgs to check (default: gptme,ActivityWatch)
@@ -80,8 +87,8 @@ for dir in "$WORKTREE_DIR"/*/; do
         for org in "${upstream_orgs[@]}"; do
             pr_info=$(gh pr list --repo "$org/$upstream_name" --state all \
                 --head "$GH_USERNAME:$branch" \
-                --json number,state \
-                --jq 'if length > 0 then .[0] | "\(.number) \(.state)" else "" end' 2>/dev/null || echo "")
+                --json number,state,headRefOid \
+                --jq 'if length > 0 then .[0] | "\(.number) \(.state) \(.headRefOid // "")" else "" end' 2>/dev/null || echo "")
             [[ -n "$pr_info" ]] && repo="$org/$upstream_name" && break
         done
     fi
@@ -93,6 +100,7 @@ for dir in "$WORKTREE_DIR"/*/; do
 
     pr_number=$(echo "$pr_info" | awk '{print $1}')
     pr_state=$(echo "$pr_info" | awk '{print $2}')
+    pr_head_oid=$(echo "$pr_info" | awk '{print $3}')
 
     # Handle null/empty results from jq on empty arrays
     if [[ "$pr_number" == "null" || -z "$pr_state" || "$pr_state" == "null" ]]; then
@@ -103,8 +111,42 @@ for dir in "$WORKTREE_DIR"/*/; do
     dir_size=$(du -sh "$dir" 2>/dev/null | awk '{print $1}')
 
     if [[ "$pr_state" == "MERGED" || "$pr_state" == "CLOSED" ]]; then
-        SAFE_TO_DELETE+=("$name")
-        echo "✓ DELETE: $name (PR #$pr_number $pr_state, $dir_size)"
+        # Those files live only in this directory. worktree remove --force
+        # and the rm -rf fallback below both destroy them.
+        if ! dirty=$(git -C "$dir" status --porcelain --untracked-files=normal 2>/dev/null); then
+            KEEP+=("$name")
+            echo "  KEEP:   $name (PR #$pr_number $pr_state, cannot read status)"
+        elif [[ -n "$dirty" ]]; then
+            KEEP+=("$name")
+            echo "  KEEP:   $name (PR #$pr_number $pr_state, uncommitted changes)"
+        elif [[ -d "$dir/.git" ]]; then
+            # Standalone clone: rm -rf destroys its entire object store, so
+            # also keep if there are stashes, or commits on any branch or tag
+            # that neither the PR head nor a remote has.
+            if ! stashes=$(git -C "$dir" stash list 2>/dev/null); then
+                KEEP+=("$name")
+                echo "  KEEP:   $name (PR #$pr_number $pr_state, cannot read stashes)"
+            elif [[ -n "$stashes" ]]; then
+                KEEP+=("$name")
+                echo "  KEEP:   $name (PR #$pr_number $pr_state, stashed changes)"
+            elif [[ ! "$pr_head_oid" =~ ^[0-9a-f]{40}$ ]]; then
+                KEEP+=("$name")
+                echo "  KEEP:   $name (PR #$pr_number $pr_state, missing or invalid PR headRefOid)"
+            elif ! unpushed=$(git -C "$dir" rev-list --count --branches --tags \
+                --not "$pr_head_oid" --remotes 2>/dev/null); then
+                KEEP+=("$name")
+                echo "  KEEP:   $name (PR #$pr_number $pr_state, cannot verify local commits)"
+            elif [[ "$unpushed" != "0" ]]; then
+                KEEP+=("$name")
+                echo "  KEEP:   $name (PR #$pr_number $pr_state, $unpushed unpushed commit(s))"
+            else
+                SAFE_TO_DELETE+=("$name")
+                echo "✓ DELETE: $name (PR #$pr_number $pr_state, $dir_size)"
+            fi
+        else
+            SAFE_TO_DELETE+=("$name")
+            echo "✓ DELETE: $name (PR #$pr_number $pr_state, $dir_size)"
+        fi
     else
         KEEP+=("$name")
         echo "  KEEP:   $name (PR #$pr_number $pr_state)"
@@ -114,7 +156,7 @@ done
 echo ""
 echo "=== Summary ==="
 echo "Safe to delete: ${#SAFE_TO_DELETE[@]}"
-echo "Keep (open PRs): ${#KEEP[@]}"
+echo "Keep: ${#KEEP[@]}"
 echo "Unknown: ${#UNKNOWN[@]}"
 
 if [[ ${#UNKNOWN[@]} -gt 0 ]]; then

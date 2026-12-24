@@ -289,9 +289,22 @@ def test_slack_token_redacted_and_blocked():
     assert any(f.category == "slack_token" for f in result.findings)
 
 
+@pytest.mark.parametrize("prefix", ["xoxp-", "xoxe-", "xoxe.xoxp-"])
+def test_long_slack_token_redacted_without_tail_leak(prefix):
+    # Rotating user tokens (xoxe.xoxp-...) and refresh tokens (xoxe-...) run
+    # well past 100 body chars. A capped body left the tail in the output, and
+    # xoxe- was not matched at all (gptme/gptme-contrib#3567). Use prose, not
+    # an assignment: the secret_assignment rule would mask the value anyway.
+    token = prefix + "1-" + "K9mN1pQ3rS5tU7vW9xY2" * 7
+    result = redact(f"pasted {token} into chat")
+    assert result.redacted == "pasted [REDACTED:slack_token] into chat"
+    assert result.blocked is True
+    assert [f.category for f in result.findings] == ["slack_token"]
+
+
 def test_slack_app_token_redacted_and_blocked():
     # Socket Mode app-level tokens use the "xapp-" prefix, which the
-    # xox[baprs]- slack_token pattern deliberately does not match.
+    # xox[abeprs]- slack_token pattern deliberately does not match.
     token = "xapp-1-A01B2C3D4E5-1234567890123-" + "a" * 32
     result = redact(f"SLACK_APP_TOKEN={token}")
     assert token not in result.redacted
@@ -430,6 +443,12 @@ def test_huggingface_token_redacted_and_blocked():
     assert "[REDACTED:huggingface_token]" in result.redacted
     assert result.blocked is True
     assert any(f.category == "huggingface_token" for f in result.findings)
+
+
+def test_gitlab_token_sentence_period_is_not_consumed():
+    glpat = "glpat-" + "A" * 20
+    result = redact(f"Use {glpat}. Then rotate it.")
+    assert result.redacted == "Use [REDACTED:gitlab_token]. Then rotate it."
 
 
 def test_gitlab_token_redacted_and_blocked():
@@ -575,12 +594,175 @@ def test_postgres_connection_string_redacted_and_blocked():
     assert any(f.category == "connection_string" for f in result.findings)
 
 
+def test_connection_string_password_with_at_sign_is_fully_redacted():
+    # A hand-written DSN may carry an unencoded `@` in the password. Matching
+    # the userinfo only up to the first `@` left the rest of the password in
+    # the output whenever the host was undotted (`localhost`, docker service
+    # names), because the email pattern did not swallow the tail there.
+    result = redact("postgres://admin:p@ss@localhost/app")
+    assert "ss@localhost" not in result.redacted
+    assert "p@ss" not in result.redacted
+    assert result.redacted == "[REDACTED:connection_string]"
+    assert result.blocked is True
+    assert any(f.category == "connection_string" for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "text, tail",
+    [
+        # JSONL-serialized tool output: the newline is a literal backslash-n.
+        (
+            'postgres://u:pw@db/app\\n","OWNER":"ops@example.com"',
+            '\\n","OWNER":"',
+        ),
+        (
+            '{"DB":"postgres://u:pw@db/app","OWNER":"ops@example.com"}',
+            '","OWNER":"',
+        ),
+    ],
+)
+def test_connection_string_does_not_swallow_serialized_text(text, tail):
+    result = redact(text)
+    assert "[REDACTED:connection_string]" in result.redacted
+    assert tail in result.redacted
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "/app?owner=ops@example.com",
+        "?owner=ops@example.com",
+        "#owner=ops@example.com",
+        ",owner=ops@example.com",
+        ";owner=ops@example.com",
+        '"owner=ops@example.com',
+        "'owner=ops@example.com",
+        " owner=ops@example.com",
+        "/app,token=ghp_" + "b" * 36,
+    ],
+)
+def test_connection_string_preserves_same_line_url_boundary(tail):
+    text = "postgres://u:p@ss@localhost" + tail
+    result = redact(text)
+    # The existing URL pattern includes a simple database path, not its query
+    # or the next field. Only that path is part of the connection-string span.
+    expected_tail = redact(tail.removeprefix("/app"))
+    assert result.redacted == "[REDACTED:connection_string]" + expected_tail.redacted
+    assert result.blocked is True
+    assert {f.category for f in expected_tail.findings} <= {
+        f.category for f in result.findings
+    }
+
+
+@pytest.mark.parametrize("escape", [r"\n", r"\r"])
+def test_connection_string_literal_backslash_in_password(escape):
+    result = redact("postgres://u:p@a" + escape + "b@localhost/app")
+    assert result.redacted == "[REDACTED:connection_string]"
+    assert result.blocked is True
+
+
+def test_connection_string_long_password_is_redacted():
+    # Cloud IAM tokens used as DB passwords run well past 512 characters.
+    result = redact("postgres://u:" + "x" * 2000 + "@localhost/app")
+    assert result.redacted == "[REDACTED:connection_string]"
+    assert result.blocked is True
+
+
+def test_connection_string_long_password_with_several_at_signs():
+    password = "@".join(c * 600 for c in "ABC")
+    result = redact(f"postgres://u:{password}@localhost/app")
+    assert result.redacted == "[REDACTED:connection_string]"
+
+
 def test_postgres_passwordless_url_not_matched():
     # Passwordless connection strings should NOT be flagged.
     conn = "postgresql://user@host:5432/db"
     result = redact(f'DATABASE_URL = "{conn}"')
     assert conn in result.redacted  # unchanged
     assert not any(f.category == "connection_string" for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "conn",
+    [
+        "mongodb://u:abcdefghijklmnop@db.example/app",
+        "mongodb+srv://u:abcdefghijklmnop@cluster0.example/app",
+        "mysql://u:abcdefghijklmnop@db.example/app",
+        "mysql+pymysql://u:abcdefghijklmnop@db.example:3306/app",
+        "mariadb://u:abcdefghijklmnop@db.example/app",
+        "redis://:abcdefghijklmnop@db.example:6379/0",
+        "rediss://default:abcdefghijklmnop@db.example:6380/0",
+        "mssql://u:abcdefghijklmnop@db.example:1433/app",
+        "mssql+pyodbc://u:abcdefghijklmnop@db.example/app",
+        "amqp://u:abcdefghijklmnop@broker.example:5672/",
+        "amqps://u:abcdefghijklmnop@broker.example:5671/vhost",
+    ],
+)
+def test_db_connection_strings_redacted_and_blocked(conn):
+    result = redact(conn)
+    assert "abcdefghijklmnop" not in result.redacted
+    assert result.redacted == "[REDACTED:connection_string]"
+    assert result.blocked is True
+    assert any(f.category == "connection_string" for f in result.findings)
+    assert not any(f.category == "email" for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "conn",
+    [
+        "mongodb://user@host/app",
+        "mysql://user@host:3306/app",
+        "redis://host:6379/0",
+        "mssql://host:1433/app",
+        "amqp://broker.example:5672/",
+    ],
+)
+def test_db_passwordless_urls_not_matched(conn):
+    result = redact(conn)
+    assert conn in result.redacted
+    assert not any(f.category == "connection_string" for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"REDIS_URL":"redis://localhost:6379/0","ADMIN":"ops@example.com"}',
+        '{"REDIS_URL":"redis://localhost:6379","ADMIN":"ops@example.com"}',
+        '{"MYSQL_URL":"mysql://db.internal:3306?ssl=true","OWNER":"dev@example.com"}',
+        "redis://localhost:6379,ops@example.com",
+        "redis://localhost:6379;ops@example.com",
+        '{"MQ":"amqp://broker.example:5672/","OWNER":"ops@example.com"}',
+        '{"DB":"mssql://db.example:1433","OWNER":"ops@example.com"}',
+        "amqps://broker.example:5671,ops@example.com",
+    ],
+)
+def test_db_passwordless_url_followed_by_email_not_matched(text):
+    result = redact(text)
+    assert result.blocked is False
+    assert not any(f.category == "connection_string" for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "conn",
+    [
+        "postgres://u:Ab3/xY9+kLmN0pQr@db.example.com/app",
+        "postgres://u:Ab3#xY9+kLmN0pQr@db.example.com/app",
+        "postgres://u:Ab3?xY9+kLmN0pQr@db.example.com/app",
+        "postgres://u:Ab3'xY9+kLmN0pQr@db.example.com/app",
+        "redis://:q7Lm/Zp2@cache:6379/0",
+        # Digits followed by a delimiter are not necessarily a port.
+        "postgres://u:2024,Secret@db.example.com/app",
+        "redis://:1234/Zp2@cache:6379/0",
+        "redis://:6379/Zp2@cache:6379/0",
+        # Raw double-quote in a password must still be redacted as connection_string.
+        'postgres://u:Xk9"@db.example.com/app',
+        'postgres://u:ab"cd@db.example.com/app',
+    ],
+)
+def test_db_connection_string_unencoded_password_delimiters_redacted(conn):
+    result = redact(conn)
+    assert result.blocked is True
+    assert any(f.category == "connection_string" for f in result.findings)
 
 
 def test_discord_webhook_url_found_but_not_blocked_by_default():
@@ -1319,6 +1501,8 @@ _B62 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
             "phx_" + _B62[:32] + "_tail-Xy",
         ),
         ("gitlab_token", "glpat-" + _B62[:32] + "_tail-Xy"),
+        # Routable GitLab token: ".01.<base36 CRC>" tail (gptme/gptme-contrib#3562).
+        ("gitlab_token", "glpat-" + _B62[:27] + ".01.0abc1de2f"),
         ("pypi_token", "pypi-" + _B62[:24] + "_tail-Xy"),
         ("sendgrid_api_key", "SG." + _B62[:22] + "." + _B62[:43]),
     ],
@@ -1381,3 +1565,17 @@ def test_legacy_mixed_case_sk_key_not_partial_matched_by_hex_pattern():
     assert re.search(r"[A-Za-z0-9]{20,}", result.redacted) is None
     cats = {f.category for f in result.findings}
     assert cats == {"openai_key"}
+
+
+@pytest.mark.parametrize("subcommand", [[], ["sanitize-doc"]])
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+def test_cli_unreadable_path_is_blocked_report(tmp_path, capsys, subcommand, kind):
+    """An OSError on read is a refusal (exit 2, blocked JSON), not a traceback."""
+    path = tmp_path / "input.md"
+    if kind == "directory":
+        path.mkdir()
+
+    assert main([*subcommand, "--json", str(path)]) == 2
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["blocked"] is True
+    assert "cannot read" in captured.err

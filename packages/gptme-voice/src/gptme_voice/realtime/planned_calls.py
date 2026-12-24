@@ -11,7 +11,7 @@ import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Collection, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -202,7 +202,16 @@ def _is_combined_question(text: str, purpose: str) -> bool:
     )
 
 
-def _brief_delivered(plan: dict, transcript: Sequence[object]) -> bool:
+_DELIVERED_SHARE = 0.6
+# After a fulfillment attempt, a paraphrased brief is enough. The share still
+# has to be well above zero, so a reflexive attempt on an unrelated call does
+# not make the question owed.
+_DELIVERED_SHARE_AFTER_ATTEMPT = 0.3
+
+
+def _brief_delivered(
+    plan: dict, transcript: Sequence[object], share: float = _DELIVERED_SHARE
+) -> bool:
     """Whether the assistant has spoken most of the plan's prepared text.
 
     An unrelated early call must not end with a question about a brief the
@@ -210,22 +219,37 @@ def _brief_delivered(plan: dict, transcript: Sequence[object]) -> bool:
     """
     prepared = {word for word in _words(plan["context"]["text"]) if len(word) > 3}
     spoken = set(_words(" ".join(_turns(transcript, "assistant"))))
-    return bool(prepared) and len(prepared & spoken) / len(prepared) >= 0.6
+    return bool(prepared) and len(prepared & spoken) / len(prepared) >= share
 
 
 def unasked_skip_question(
-    workspace: str, plans: list[dict], transcript: Sequence[object]
+    workspace: str,
+    plans: list[dict],
+    transcript: Sequence[object],
+    attempted: Collection[str] = (),
 ) -> str | None:
     """The skip question still owed before hanging up, or None.
 
     The hangup rules tell the model to end the call on the caller's goodbye, so
     prompt guidance alone lost the question (2026-12-03): the brief was
     delivered, nobody asked, and the scheduled call rang anyway.
+
+    ``attempted`` holds plan IDs this call already tried to fulfill. A rejected
+    attempt shows the agent judged the purpose covered, so a paraphrased brief
+    counts as delivered at a lower share: on 2026-12-21 a paraphrased standup
+    matched 53% of the prepared words, the confirmation was rejected, nobody
+    asked again, and the scheduled call rang 25 minutes after the standup.
     """
     asked = _turns(transcript, "assistant")
     for plan in plans:
         if (
-            _brief_delivered(plan, transcript)
+            _brief_delivered(
+                plan,
+                transcript,
+                _DELIVERED_SHARE_AFTER_ATTEMPT
+                if plan["plan_id"] in attempted
+                else _DELIVERED_SHARE,
+            )
             and not is_planned_call_fulfilled(workspace, plan["plan_id"])
             and not any(_is_combined_question(t, plan["purpose"]) for t in asked)
         ):
@@ -257,21 +281,48 @@ class DeferOnce:
 
 
 # Shared by the outbound standup guidance and the early-inbound planned-call
-# guidance. Live call time is for the brief and decisions;
-# feedback and new investigations belong after the call. Automatic follow-up
-# depends on the deployment's post-call hook.
-LIVE_FEEDBACK_DEFERRAL = (
+# guidance. Live call time is for the brief and decisions; feedback and new
+# investigations belong after the call. Whether something acts on them then
+# depends on the deployment's post-call hook (GPTME_VOICE_POST_CALL_COMMAND).
+_LIVE_FEEDBACK_HEAD = (
     "If the caller gives feedback on the call or the brief, or asks for something "
     "to be investigated, fixed or changed, acknowledge it in one sentence, note "
-    "that it belongs after the call, ask the caller to record the request in their usual follow-up channel "
-    "afterwards, and move on. Do not promise automatic follow-up. Do not investigate it during "
-    "the call. Use the subagent tool for it only when a single quick lookup answers "
-    "a question the caller is waiting on."
+    "that it belongs after the call, "
+)
+_LIVE_FEEDBACK_TAIL = (
+    "Do not investigate it during the call. Use the subagent tool for it only when "
+    "a single quick lookup answers a question the caller is waiting on."
+)
+# No post-call hook: nothing acts on the request after hangup.
+LIVE_FEEDBACK_DEFERRAL = (
+    _LIVE_FEEDBACK_HEAD
+    + "ask the caller to record the request in their usual follow-up channel "
+    "afterwards, and move on. Do not promise automatic follow-up. "
+    + _LIVE_FEEDBACK_TAIL
+)
+# Post-call hook configured: the post-call session reads the transcript and owns
+# follow-through, so asking the caller to re-file a request or decision is wrong.
+LIVE_FEEDBACK_POST_CALL = (
+    _LIVE_FEEDBACK_HEAD
+    + "say the automatic post-call session will follow up on it, and move on. "
+    "That session reads this transcript after hangup and owns follow-through on "
+    "requests, commitments and decisions made in the call; the caller reviews "
+    "what it did afterwards. Never ask the caller to record, file, re-submit or "
+    "decide it again after the call. You may commit to things the post-call "
+    "session will do, but do not claim it has already started. " + _LIVE_FEEDBACK_TAIL
 )
 
 
+def live_feedback_guidance(*, post_call_configured: bool) -> str:
+    """The live-feedback deferral that matches the deployment's post-call hook."""
+    return LIVE_FEEDBACK_POST_CALL if post_call_configured else LIVE_FEEDBACK_DEFERRAL
+
+
 def planned_call_guidance(
-    plans: list[dict], *, defer_live_feedback: bool = True
+    plans: list[dict],
+    *,
+    defer_live_feedback: bool = True,
+    post_call_configured: bool = False,
 ) -> str:
     return (
         "PREPARED UPCOMING CALLS:\n"
@@ -279,7 +330,11 @@ def planned_call_guidance(
         "Answer brief-covered questions directly from it, at a high level focused on "
         "outcomes and decisions. Do not recite detailed in-progress PR status. "
         "Offer the relevant brief naturally and follow the caller's lead. "
-        + (LIVE_FEEDBACK_DEFERRAL + " " if defer_live_feedback else "")
+        + (
+            live_feedback_guidance(post_call_configured=post_call_configured) + " "
+            if defer_live_feedback
+            else ""
+        )
         + "These calls remain scheduled unless their purpose is actually completed. "
         "Once you have delivered a plan's brief and the caller is done with it, ask "
         "exactly one combined question, naming the purpose, such as: "

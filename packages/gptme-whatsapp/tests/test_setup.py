@@ -198,3 +198,13 @@ def test_cli_node_path_flows_to_execstart(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert _exec_start(result.output)[0] == str(bin_dir / "node")
     assert f'Environment="GPTME_CMD={gptme}"' in result.output
+
+
+def test_service_workspace_is_absolute(tmp_path, monkeypatch):
+    # gptme/gptme-contrib#3742: the unit's WorkingDirectory is the bridge's
+    # node/ directory, so a relative workspace must be resolved at generation.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "myagent").mkdir()
+    assert f'"AGENT_WORKSPACE={tmp_path}"' in generate_systemd_service("a", ".", [])
+    unit = generate_systemd_service("a", "./myagent", [])
+    assert f'"AGENT_WORKSPACE={tmp_path / "myagent"}"' in unit

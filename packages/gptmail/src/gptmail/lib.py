@@ -519,6 +519,10 @@ def _part_text(part: EmailMessage) -> str:
         return str(payload or "")
 
 
+class ReplyStateError(ValueError):
+    """The reply tracker could not be read, so no mail can be called handled."""
+
+
 class UnrepliedEmail(NamedTuple):
     """Typed representation of an unreplied email.
 
@@ -758,16 +762,44 @@ class AgentEmail:
 
         Returns:
             True if the message is completed (replied or no reply needed), False otherwise.
+
+        Raises:
+            ReplyStateError: If the tracker cannot be read (corrupt, locked, ...).
         """
         # Normalize message ID format
         normalized_id = message_id.strip("<>")
         conversation_id = "email"  # Single conversation for all emails
 
-        msg_info = self.tracker.get_message_state(conversation_id, normalized_id)
+        try:
+            msg_info = self.tracker.get_message_state(conversation_id, normalized_id)
+        except Exception as e:
+            state_file = self.locks_dir / f"{conversation_id}.json"
+            raise ReplyStateError(
+                f"Cannot read reply state for {message_id} from {state_file}: "
+                f"{type(e).__name__}: {e}"
+            ) from e
         return msg_info is not None and msg_info.state in (
             MessageState.COMPLETED,
             MessageState.NO_REPLY_NEEDED,
         )
+
+    def _has_sent_reply(self, message_id: str) -> bool:
+        """Whether the sent folder holds a reply to this message."""
+        for sent_file in (self.email_dir / "sent").glob("*.md"):
+            try:
+                if f"In-Reply-To: {message_id}" in sent_file.read_text():
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def is_handled(self, message_id: str) -> bool:
+        """Whether the message was replied to or marked as needing no reply.
+
+        Check this after taking a message's processing lock: another run may
+        have finished it since the unreplied list was built.
+        """
+        return self._is_completed(message_id) or self._has_sent_reply(message_id)
 
     def get_unreplied_emails(self, folders: list[str] | None = None) -> list[UnrepliedEmail]:
         """Get list of emails that haven't been replied to, sorted by date (oldest first).
@@ -778,6 +810,9 @@ class AgentEmail:
 
         Returns:
             List of UnrepliedEmail named tuples, sorted by date oldest-first.
+
+        Raises:
+            ReplyStateError: If the reply tracker cannot be read.
 
         Auto-reply candidates are To, Bcc, or envelope-delivered (stripped BCC)
         messages. Cc is visible via ``list_messages`` but never auto-replied.
@@ -865,23 +900,10 @@ class AgentEmail:
 
                     # Skip if we already replied to this email
                     # (check sent folder for In-Reply-To pointing to this message)
-                    sent_dir = self.email_dir / "sent"
-                    already_replied = False
-                    for sent_file in sent_dir.glob("*.md"):
-                        try:
-                            sent_content = sent_file.read_text()
-                            if f"In-Reply-To: {message_id}" in sent_content:
-                                already_replied = True
-                                break
-                        except Exception:
-                            continue
-                    if already_replied:
+                    if self._has_sent_reply(message_id):
                         continue
 
-                    sort_date = self._parse_email_date(
-                        date_header,
-                        invalid_default=datetime.min.replace(tzinfo=timezone.utc),
-                    )
+                    sort_date = self._parse_email_date(date_header)
                     unreplied_with_dates.append(
                         (
                             sort_date,
@@ -896,6 +918,9 @@ class AgentEmail:
                         )
                     )
 
+                except ReplyStateError:
+                    # Skipping would report pending mail as "nothing to do".
+                    raise
                 except Exception as e:
                     print(f"Error processing {email_file}: {e}")
                     continue
@@ -1090,6 +1115,9 @@ class AgentEmail:
             lock_file = self.locks_dir / f"{self._format_filename(email_item.message_id)}.lock"
             try:
                 with FileLock(lock_file, timeout=0):
+                    if self.is_handled(email_item.message_id):
+                        print(f"Skipping {email_item.message_id} (handled by another run)")
+                        continue
                     print(
                         f"Processing unreplied email from {email_item.sender}: {email_item.subject}"
                     )
@@ -1853,7 +1881,7 @@ class AgentEmail:
                 continue
 
             # A missing Subject or Date must not hide the message. An empty
-            # subject is listed as ""; a missing Date sorts first.
+            # subject is listed as ""; a missing or unparseable Date sorts first.
             subject = (headers.get("Subject") or "").strip()
             # Parse date, looks like: Fri, 07 Feb 2025 16:14:03 -0800
             date = self._parse_email_date((headers.get("Date") or "").strip())
@@ -1950,9 +1978,18 @@ class AgentEmail:
         return last_valid_id
 
     def _collect_thread_messages(
-        self, message_id: str, collected: list[dict], seen: set[str]
+        self,
+        message_id: str,
+        collected: list[dict],
+        seen: set[str],
+        parent_timestamp: datetime | None = None,
     ) -> None:
-        """Recursively collect all messages in a thread."""
+        """Recursively collect all messages in a thread.
+
+        A reply whose Date is unparseable inherits its parent's timestamp, so the
+        stable sort in ``get_thread_messages`` keeps it after the message it
+        answers instead of ranking it before it as the oldest mail.
+        """
         if message_id in seen:
             return
 
@@ -1964,6 +2001,9 @@ class AgentEmail:
 
             # Parse timestamp for sorting
             timestamp = self._parse_email_date(headers.get("Date", ""))
+            # year 1 is the unparseable-date sentinel
+            if timestamp.year == 1 and parent_timestamp is not None:
+                timestamp = parent_timestamp
 
             # Find which folder this message is in
             folder = self._find_message_folder(message_id)
@@ -1981,7 +2021,7 @@ class AgentEmail:
             # Find all replies to this message
             replies = self._find_replies_to(message_id)
             for reply_id in replies:
-                self._collect_thread_messages(reply_id, collected, seen)
+                self._collect_thread_messages(reply_id, collected, seen, timestamp)
 
         except ValueError:
             # Message not found, skip
@@ -2029,20 +2069,20 @@ class AgentEmail:
 
         return "unknown"
 
-    def _parse_email_date(
-        self, date_str: str, *, invalid_default: datetime | None = None
-    ) -> datetime:
-        """Parse email date string to datetime object."""
-        if not date_str:
-            return datetime.min.replace(tzinfo=timezone.utc)
+    def _parse_email_date(self, date_str: str) -> datetime:
+        """Parse email date string to datetime object.
 
-        if invalid_default is None:
-            invalid_default = datetime.now(timezone.utc)
+        A missing or unparseable date is ``datetime.min`` (UTC), so it ranks as
+        the oldest mail rather than as arriving now.
+        """
+        oldest = datetime.min.replace(tzinfo=timezone.utc)
+        if not date_str:
+            return oldest
 
         try:
             parsed = parsedate_to_datetime(date_str)
         except Exception:
-            return invalid_default
+            return oldest
         # A zone-less or "-0000" Date parses naive; RFC 5322 reads -0000 as
         # UTC, and every caller compares against aware datetimes.
         if parsed.tzinfo is None:
@@ -2479,17 +2519,24 @@ class AgentEmail:
         return self.email_dir / f".sync_state_{folder}.json"
 
     def _load_sync_state(self, folder: str) -> set[str]:
-        """Load set of already-processed maildir filenames."""
+        """Load set of already-processed maildir filenames.
+
+        A state file that cannot be parsed, or has the wrong shape, counts as
+        empty: the next save replaces it.
+        """
         state_path = self._get_sync_state_path(folder)
         if state_path.exists():
             import json
 
             try:
-                with open(state_path) as f:
-                    data = json.load(f)
-                    return set(data.get("processed_files", []))
-            except (json.JSONDecodeError, KeyError, OSError):
+                data = json.loads(state_path.read_text())
+            except (ValueError, OSError):
+                # ValueError covers JSONDecodeError and UnicodeDecodeError.
                 return set()
+            entries = data.get("processed_files", []) if isinstance(data, dict) else None
+            if isinstance(entries, list) and all(isinstance(e, str) for e in entries):
+                return set(entries)
+            print(f"Warning: Ignoring malformed sync state: {state_path}")
         return set()
 
     def _prune_sync_state(
@@ -2499,20 +2546,30 @@ class AgentEmail:
 
         Removes entries for maildir files that no longer exist, preventing
         unbounded state growth. Returns the pruned set.
+
+        A maildir that cannot be listed, or lists as empty, is more likely
+        unmounted or not populated yet than emptied. Pruning then would forget
+        every message and re-import archived mail when the maildir returns.
         """
         if not processed_files:
             return processed_files
 
         # Build set of currently existing maildir filenames (normalized)
         existing_maildir_files: set[str] = set()
-        for subdir in ["cur", "new"]:
-            subdir_path = maildir_folder / subdir
-            if subdir_path.exists():
-                for msg_path in subdir_path.glob("*"):
+        try:
+            for subdir in ["cur", "new"]:
+                # iterdir() raises on a missing or unreadable directory, where
+                # glob() can report it as empty.
+                for msg_path in (maildir_folder / subdir).iterdir():
                     if msg_path.name != ".gitkeep":
                         # Normalize filename by stripping flags
                         normalized = msg_path.name.split(":")[0]
                         existing_maildir_files.add(normalized)
+        except OSError as e:
+            print(f"Warning: Keeping sync state, cannot list maildir: {e}")
+            return processed_files
+        if not existing_maildir_files:
+            return processed_files
 
         # Remove entries that no longer exist
         stale_entries = processed_files - existing_maildir_files

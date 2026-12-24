@@ -1372,3 +1372,112 @@ def test_cross_file_call_graph_rust_path_qualified_no_collision(tmp_path: Path):
     assert "other::parse" in callees.get("main::run", set())
     assert "main::run" in callers.get("utils::parse", set())
     assert "main::run" in callers.get("other::parse", set())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            b"# coding: latin-1\ndef funci\xf3n():\n    pass\n", id="latin-1-cookie"
+        ),
+        pytest.param(b"def funci\xf3n():\n    pass\n", id="latin-1-no-cookie"),
+        pytest.param(
+            b"# \xf3\ndef funci\xc3\xb3n():\n    pass\n", id="stray-byte-in-utf-8"
+        ),
+    ],
+)
+def test_parse_file_non_utf8_identifier(tmp_path, source):
+    pytest.importorskip("tree_sitter_python")
+    path = tmp_path / "mod.py"
+    path.write_bytes(source)
+
+    assert [s.name for s in parse_file(path).symbols] == ["funci\xf3n"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "# coding: cp1251\ndef функция():\n    pass\n".encode("cp1251"),
+            id="plain-cookie",
+        ),
+        pytest.param(
+            "# -*- coding: cp1251 -*- Автор: Иван\ndef функция():\n    pass\n".encode(
+                "cp1251"
+            ),
+            id="non-ascii-on-cookie-line",
+        ),
+        pytest.param(
+            "# Автор: Иван\n# coding: cp1251\ndef функция():\n    pass\n".encode(
+                "cp1251"
+            ),
+            id="non-ascii-comment-before-cookie",
+        ),
+    ],
+)
+def test_parse_file_honors_python_coding_cookie(tmp_path, source):
+    pytest.importorskip("tree_sitter_python")
+    path = tmp_path / "mod.py"
+    path.write_bytes(source)
+
+    assert [s.name for s in parse_file(path).symbols] == ["функция"]
+
+
+@pytest.mark.parametrize(
+    ("source", "name"),
+    [
+        # Cookie-encoded bytes that also happen to be valid UTF-8.
+        pytest.param(
+            b"# coding: latin-1\ndef \xc3\xaat():\n    pass\n",
+            "\xc3\xaat",
+            id="latin-1-cookie-valid-utf-8",
+        ),
+        pytest.param(
+            b"# -*- coding: latin-1-unix -*-\ndef \xc3\xaat():\n    pass\n",
+            "\xc3\xaat",
+            id="emacs-latin-1-cookie-valid-utf-8",
+        ),
+        pytest.param(
+            "# coding: cp1251\ndef Рё():\n    pass\n".encode("cp1251"),
+            "Рё",
+            id="cp1251-cookie-valid-utf-8",
+        ),
+        # Cookies CPython rejects leave valid UTF-8 untouched.
+        pytest.param(
+            b"\xef\xbb\xbf# coding: latin-1\ndef funci\xc3\xb3n():\n    pass\n",
+            "funci\xf3n",
+            id="bom-with-latin-1-cookie",
+        ),
+        pytest.param(
+            b"# coding: utf-16\ndef funci\xc3\xb3n():\n    pass\n",
+            "funci\xf3n",
+            id="non-ascii-compatible-cookie",
+        ),
+    ],
+)
+def test_parse_file_coding_cookie_on_valid_utf8(tmp_path, source, name):
+    pytest.importorskip("tree_sitter_python")
+    path = tmp_path / "mod.py"
+    path.write_bytes(source)
+
+    assert [s.name for s in parse_file(path).symbols] == [name]
+
+
+def test_parse_file_cookie_independent_of_tokenize_bytes_pattern(tmp_path, monkeypatch):
+    """Python 3.15 changed tokenize.cookie_re from a str pattern to bytes."""
+    import re
+    import tokenize
+
+    pytest.importorskip("tree_sitter_python")
+    path = tmp_path / "mod.py"
+    path.write_bytes(b"def hello():\n    pass\n")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            tokenize,
+            "cookie_re",
+            re.compile(rb"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)"),
+        )
+        symbols = parse_file(path).symbols
+
+    assert [s.name for s in symbols] == ["hello"]

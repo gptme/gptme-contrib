@@ -20,6 +20,7 @@ can tell a live agent from a stopped publisher. An agent with no events for
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shlex
@@ -45,13 +46,16 @@ def _iso(epoch: float) -> str:
 class RepoVisibility:
     """Is ``owner/name`` a public GitHub repository? Cached; unknown counts as private."""
 
+    error_ttl = 60.0  # retry a failed (not definitive) lookup after this long
+
     def __init__(self, ttl: float = 24 * 3600, token: str | None = None, clock=time.time):
         self.ttl = ttl
         self.token = token if token is not None else os.environ.get("GITHUB_TOKEN")
         self.clock = clock
-        self._cache: dict[str, tuple[bool, float]] = {}
+        self._cache: dict[str, tuple[bool, float]] = {}  # slug -> (public, expiry)
 
-    def lookup(self, slug: str) -> bool:
+    def lookup(self, slug: str) -> bool | None:
+        """Ask GitHub; ``None`` means the request failed, so visibility is unknown."""
         req = urllib.request.Request(
             f"https://api.github.com/repos/{slug}",
             headers={"Accept": "application/vnd.github+json", "User-Agent": "gptme-agent-events"},
@@ -62,18 +66,22 @@ class RepoVisibility:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.load(resp)
             return data.get("private") is False and data.get("visibility", "public") == "public"
-        except (urllib.error.URLError, OSError, ValueError):
-            return False  # 404 (private or missing), rate limit, network: fail closed
+        except urllib.error.HTTPError as e:
+            return False if e.code == 404 else None  # 404: private or missing
+        except (OSError, ValueError, AttributeError, http.client.HTTPException):
+            return None  # network error or unreadable response
 
     def is_public(self, slug: str | None, *, recheck: bool = False) -> bool:
         if not slug or "/" not in slug:
             return False
         hit = self._cache.get(slug)
         now = self.clock()
-        if hit and now - hit[1] < self.ttl and not (recheck and hit[0]):
+        if hit and now < hit[1] and not (recheck and hit[0]):
             return hit[0]
-        public = self.lookup(slug)
-        self._cache[slug] = (public, now)
+        found = self.lookup(slug)
+        public = found is True  # unknown fails closed
+        ttl = self.ttl if found is not None else min(self.ttl, self.error_ttl)
+        self._cache[slug] = (public, now + ttl)
         return public
 
 
@@ -271,7 +279,12 @@ class SupabaseWriter:
                     continue  # expired token: refresh once
                 print(f"agent-status write failed: HTTP {e.code}", file=sys.stderr)
                 return False
-            except (OSError, subprocess.SubprocessError, ValueError) as e:
+            except (
+                http.client.HTTPException,
+                OSError,
+                subprocess.SubprocessError,
+                ValueError,
+            ) as e:
                 # Exception messages can include credentials, commands or response bodies.
                 print(f"agent-status write failed: {type(e).__name__}", file=sys.stderr)
                 return False

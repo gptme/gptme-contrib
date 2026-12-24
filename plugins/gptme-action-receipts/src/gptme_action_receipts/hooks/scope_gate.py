@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from gptme_action_receipts.hooks import merge_scan
 from gptme_action_receipts.hooks.shell_text import (  # noqa: F401
     _DIR_CHANGE_RE,
     _GH_SHORT_BOOL,
@@ -287,7 +288,7 @@ def _parse_repo_from_url(url: str) -> str | None:
 # ``*`` matches, so block mode denies rather than guessing.
 
 _WRAPPERS = {"command", "builtin", "exec", "nohup", "time", "env"}
-_RUN_THROUGH = {"git", "gh", "bash", "sh", "zsh"}  # found behind unknown prefixes
+_RUN_THROUGH = {"git", "gh", "gh-stack", "bash", "sh", "zsh"}
 _WALKED = _RUN_THROUGH | {"cd", "pushd", "popd", "export", "eval"}
 # Control flow and grouping: whether a ``cd`` inside them ran, and where a
 # function body runs, is not known from the text, so the walk does not model them.
@@ -492,9 +493,11 @@ _GH_FLAGS_WITH_VALUE = {
 }
 _GH_SCOPES = {
     ("pr", "merge"): "merge_repos",
+    ("stack", "merge"): "merge_repos",  # the gh-stack extension
     ("repo", "delete"): "repo_delete",
     ("release", "delete"): "release_delete",
 }
+_GH_EXTENSION_WORDS = {"extension", "extensions", "ext"}
 
 Cwd = Path | str | None  # a directory, an _UNRESOLVED marker, or unknown
 
@@ -687,11 +690,13 @@ def _push_ref_actions(
     forced = global_force or mirror or any(r.startswith("+") for r in refspecs)
     # Where HEAD, a missing refspec or push.default is read from.
     git_args: list[str] | None
+    # Independent of ``where``: an unknown directory must not mask a taint.
+    git_dir_tainted = bool(git_dir) and _git_dir_unknown(git_dir or "")
     unresolved = where if isinstance(where, str) else _UNRESOLVED.format("directory")
     if isinstance(where, str):
         git_args = None
     elif git_dir:
-        if _git_dir_unknown(git_dir):
+        if git_dir_tainted:
             git_args, unresolved = None, _unknown_git_dir(git_dir)
         else:
             gd = Path(git_dir).expanduser()
@@ -709,6 +714,28 @@ def _push_ref_actions(
         git_args and (not refspecs or bare) and _config_forces_push(git_args, remote)
     )
     if not (forced or config_forces):
+        # When a tainted ``GIT_DIR`` hides the checkout's config, a push
+        # without explicit ``src:dst`` refspecs could still be forced by
+        # ``remote.<name>.mirror`` or ``remote.<name>.push``. Other unresolved
+        # causes (a prefix such as ``then``/``echo``) stay allowed as before.
+        if (
+            git_dir_tainted
+            and (not refspecs or bare)
+            and not (not refspecs and flags & {"--tags"})
+        ):
+            # Name the way out: an explicit ``src:dst`` refspec is never
+            # rewritten by ``remote.<name>.mirror``/``push``, so it passes in
+            # the same tainted session. Without it the deny reads as a force
+            # push of an unknown branch and every retry is denied again.
+            return [
+                (
+                    _REFS_KEY,
+                    _UNRESOLVED.format(
+                        "GIT_DIR unknown, so git config may force this push; "
+                        "use an explicit refspec: git push <remote> HEAD:<branch>"
+                    ),
+                )
+            ]
         return []
     if _pushes_every_branch(flags):
         return [(_REFS_KEY, _UNRESOLVED.format("push --all/--branches/--mirror"))]
@@ -1168,7 +1195,8 @@ def _gh_action(
 ) -> tuple[str, str | None] | None:
     if len(words) > 1 and words[1] == "api":
         return _gh_api_action(words[2:], cwd, env)
-    flag_repo, positionals, flags, i = None, [], [], 1
+    flag_repo, global_repo, flags, i = None, None, [], 1
+    positionals: list[str] = []
     while i < len(words):
         word = words[i]
         opt, eq, value = word.partition("=")
@@ -1176,8 +1204,10 @@ def _gh_action(
             if not eq and i + 1 < len(words):
                 value, i = words[i + 1], i + 1
             flag_repo = value
+            global_repo = value if not positionals else global_repo
         elif word.startswith("-R") and len(word) > 2:
             flag_repo = word[2:]
+            global_repo = word[2:] if not positionals else global_repo
         elif re.match(r"-[A-Za-z]{2,}", word):
             group_repo, take_next = _short_group_repo(word)
             if take_next and i + 1 < len(words):
@@ -1195,18 +1225,27 @@ def _gh_action(
         else:
             flags.append(word)
         i += 1
+    if positionals[:1] and positionals[0] in _GH_EXTENSION_WORDS:
+        if positionals[1:2] == ["exec"]:
+            positionals = positionals[2:]  # ``gh ext exec stack merge 7``
     scope_key = _GH_SCOPES.get(tuple(positionals[:2]))  # type: ignore[arg-type]
     if scope_key is None:
         return None
     selector = positionals[2] if len(positionals) > 2 else ""
-    # The shell fills these in before gh runs, so the text names no repo
-    # (a PR URL held in a variable, passed as "$U"). Any argument does: an
-    # unquoted ``$ARGS`` or ``$(...)`` after the selector, or in a flag word
-    # (``--squash=$OPTS``, ``--$O``), can word-split into ``-R other/repo``.
-    # Values of the flags above are skipped.
-    for value in (*positionals[2:], *flags, flag_repo or ""):
-        if "$" in value or "`" in value:
-            return scope_key, _UNRESOLVED.format(f"{value} (shell expansion)")
+    if positionals[0] == "stack":
+        # No ``--repo``, only a number: an argument after the subcommand must
+        # not vouch, and an expansion cannot retarget it. A ``-R`` before it
+        # is gh's global flag and does name the target.
+        flag_repo, selector = global_repo, ""
+    else:
+        # The shell fills these in before gh runs, so the text names no repo
+        # (a PR URL held in a variable, passed as "$U"). Any argument does: an
+        # unquoted ``$ARGS`` or ``$(...)`` after the selector, or in a flag word
+        # (``--squash=$OPTS``, ``--$O``), can word-split into ``-R other/repo``.
+        # Values of the flags above are skipped.
+        for value in (*positionals[2:], *flags, flag_repo or ""):
+            if "$" in value or "`" in value:
+                return scope_key, _UNRESOLVED.format(f"{value} (shell expansion)")
     # A PR URL or gptme's ``OWNER/REPO#N`` shorthand names the repo itself.
     # gptme's gh tool lets it win over ``--repo``; the gh CLI does not parse the
     # shorthand at all (it is a branch name there). The executor is not known
@@ -1337,6 +1376,8 @@ def _sensitive_actions(
                         env = {}  # sudo resets the environment, not the directory
                     words = words[i:]
                     break
+        if words[0].rsplit("/", 1)[-1] == "gh-stack":  # after re-anchoring
+            words = ["gh", "stack", *words[1:]]
         name, args = words[0], [w for w in words[1:] if w not in ("--", "-L", "-P")]
         if name == "cd":
             cwd = _chdir(cwd, args[0] if args else None)
@@ -1546,9 +1587,9 @@ def _segment_and_words(
     return segment, words
 
 
-# Each entry: (pattern_re, scope_key, extractor_fn)
+# Each entry: (pattern_re, scope_key, extractor_fn); a leading expansion (``gh $X stack merge``) may hide a subcommand
 _SCOPE_CHECKS: list[tuple[str, str, Any]] = [
-    (r"gh\s+(?:\S+\s+)*?pr\s+merge\b", "merge_repos", _extract_gh_repo),
+    (merge_scan.MERGE_FALLBACK_PATTERN, "merge_repos", _extract_gh_repo),
     (
         r"git\s+(?:\S+\s+)*?push\b"
         # The force flag must be a word of this same command: not a ``-f``
@@ -1772,6 +1813,9 @@ def _check_scope_inner(
     # inside an ``awk`` program, is checked on its own command segment against
     # the base directory.
     for pattern, scope_key, extractor in _SCOPE_CHECKS:
+        if scope_key == "merge_repos" and (skip := merge_scan.skip(target)) is not None:
+            actions.extend(skip)
+            continue
         for m in re.finditer(pattern, target, re.IGNORECASE):
             # The pattern's lazy prefix can start at an earlier ``git status``
             # of the same line; the command it names starts at the last
@@ -1780,6 +1824,8 @@ def _check_scope_inner(
             start = starts[-1].start() if starts else m.start()
             _, ambient = _quote_walk(_strip_heredoc_bodies(target[:start]), cut=False)
             segment, words = _segment_and_words(target[start:], ambient)
+            if words and words[0] == "gh-stack":
+                words = ("gh", "stack", *words[1:])  # as the walk records it
             if words is not None and seen[words] > 0:
                 seen[words] -= 1
                 continue
@@ -1795,13 +1841,19 @@ def _check_scope_inner(
             )
             if scope_key == "merge_repos":
                 lowered = [w.lower() for w in words or ()]
-                if "gh" in lowered and ("pr", "merge") not in zip(lowered, lowered[1:]):
+                pairs = set(zip(lowered, lowered[1:]))
+                if "gh" in lowered and not pairs & {
+                    ("pr", "merge"),
+                    ("stack", "merge"),
+                }:
                     continue  # the words spell no merge: ``--body`` text, ``grep 'pr merge'``
                 # A merge the walk did not parse: never guess, never judge it
-                # against the current directory.
-                actions.append(
-                    (scope_key, _unparsed_merge_repo(segment, plain, extractor))
-                )
+                # against the current directory. No argument names a stack's repo.
+                if re.search(r"stack\s+merge$", m.group(0), re.IGNORECASE):
+                    repo = _UNRESOLVED.format("wrapped stack merge")
+                else:
+                    repo = _unparsed_merge_repo(segment, plain, extractor)
+                actions.append((scope_key, repo))
                 continue
             repo = extractor(segment, None)  # an explicit repo or URL
             if plain != segment:

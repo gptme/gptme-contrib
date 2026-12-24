@@ -69,12 +69,16 @@ JOURNALS_BY_MTIME=$(
         if [ -d "journal/${DATE}" ]; then
             find "journal/${DATE}" -maxdepth 1 -name "*.md" -type f 2>/dev/null
         fi
-    } | while read -r f; do python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime), sys.argv[1])" "$f" 2>/dev/null; done | sort -rn | cut -d' ' -f2
+    } | while read -r f; do python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime), sys.argv[1])" "$f" 2>/dev/null; done | sort -rn | cut -d' ' -f2-
 )
 
 # Header
-YESTERDAY=$(python3 -c "from datetime import date, timedelta; print((date.today() - timedelta(days=1)).isoformat())")
-if [ "$(date +%Y-%m-%d)" = "$DATE" ]; then
+# "Today" is the UTC date: runners reserve the session journal under
+# journal/$(date -u +%Y-%m-%d)/, so a local-time "today" disagrees with the
+# reserved path for hours every day outside UTC.
+TODAY=$(date -u +%Y-%m-%d)
+YESTERDAY=$(python3 -c "from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat())")
+if [ "$TODAY" = "$DATE" ]; then
     HEADER="Today's Journal Entry"
 elif [ "$YESTERDAY" = "$DATE" ]; then
     HEADER="Yesterday's Journal Entry"
@@ -95,9 +99,9 @@ else
 fi
 echo
 
-if [ "$(date +%Y-%m-%d)" != "$DATE" ]; then
-    echo "**IMPORTANT**: This journal is from $DATE (not today: $(date +%Y-%m-%d))."
-    echo "Create a NEW journal entry for today at: \`journal/$(date +%Y-%m-%d)/<description>.md\`"
+if [ "$TODAY" != "$DATE" ]; then
+    echo "**IMPORTANT**: This journal is from $DATE (not today: $TODAY)."
+    echo "Create a NEW journal entry for today at: \`journal/$TODAY/<description>.md\`"
     echo
 fi
 
@@ -105,10 +109,11 @@ fi
 MAX_FULL_ENTRIES=10
 
 # Get most recent N entries by mtime, then re-sort chronologically
-RECENT_JOURNALS=$(echo "$JOURNALS_BY_MTIME" | head -n $MAX_FULL_ENTRIES | while read -r f; do python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime), sys.argv[1])" "$f"; done | sort -n | cut -d' ' -f2)
+RECENT_JOURNALS=$(echo "$JOURNALS_BY_MTIME" | head -n $MAX_FULL_ENTRIES | while read -r f; do python3 -c "import os,sys; print(int(os.stat(sys.argv[1]).st_mtime), sys.argv[1])" "$f"; done | sort -n | cut -d' ' -f2-)
 OLDER_JOURNALS=$(echo "$JOURNALS_BY_MTIME" | tail -n +$((MAX_FULL_ENTRIES + 1)))
 
-for JOURNAL in $RECENT_JOURNALS; do
+while IFS= read -r JOURNAL; do
+    [ -n "$JOURNAL" ] || continue
     BASENAME=$(basename "$JOURNAL" .md)
     PARENT_DIR=$(basename "$(dirname "$JOURNAL")")
     DESCRIPTION=""
@@ -128,14 +133,14 @@ for JOURNAL in $RECENT_JOURNALS; do
     cat "$JOURNAL"
     echo "\`\`\`"
     echo
-done
+done <<< "$RECENT_JOURNALS"
 
 if [ -n "$OLDER_JOURNALS" ]; then
     echo "## Older Sessions (read with cat if relevant)"
     echo
-    for JOURNAL in $OLDER_JOURNALS; do
+    while IFS= read -r JOURNAL; do
         echo "- \`$JOURNAL\`"
-    done
+    done <<< "$OLDER_JOURNALS"
     echo
 fi
 

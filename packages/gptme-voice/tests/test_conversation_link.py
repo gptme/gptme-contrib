@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import time
 from dataclasses import dataclass
 
 import gptme_voice.realtime.tool_bridge as tool_bridge_module
@@ -803,6 +804,40 @@ def test_lookup_cancel_interrupts_the_step() -> None:
 
     asyncio.run(run())
     assert server.calls[-1] == ("interrupt", {"session_id": "s1"})
+
+
+def test_cancel_is_not_swallowed_when_the_next_event_arrives_at_once() -> None:
+    """A cancel that lands as the awaited event arrives still cancels.
+
+    Python 3.10/3.11 ``asyncio.wait_for`` returns the result instead of
+    raising when the inner read finishes in the same loop pass as the cancel,
+    so a cancelled lookup ran on to its full budget (CI: 62 s, "DID NOT
+    RAISE CancelledError").
+    """
+
+    async def run() -> None:
+        arrived: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
+
+        class _Events:
+            def __aiter__(self) -> "_Events":
+                return self
+
+            async def __anext__(self) -> dict:
+                return await arrived
+
+        task = asyncio.create_task(
+            conversation_link._next_event_of(
+                _Events(), {"step_complete"}, time.monotonic() + 30
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0)  # let the wait reach the pending read
+        arrived.set_result({"type": "step_complete"})
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
 
 
 def test_lookup_without_an_answer_fails() -> None:

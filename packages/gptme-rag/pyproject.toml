@@ -1,6 +1,6 @@
 [project]
 name = "gptme-rag"
-version = "0.5.1"
+version = "0.6.0"
 description = "ChromaDB-based RAG (Retrieval-Augmented Generation) for gptme agents"
 authors = [
     {name = "gptme contributors", email = "gptme@superuserlabs.org"}
@@ -64,7 +64,7 @@ test = [
 ]
 
 [project.scripts]
-gptme-rag = "gptme_rag.cli:main"
+gptme-rag = "gptme_rag._entry:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -93,5 +93,7 @@ markers = [
 ]
 
 [tool.gptme-contrib]
+# publish.yml smoke-tests the built wheel with these extras: the CLI needs [full].
+smoke_extras = ["full"]
 # This budget measures the base lesson-matcher install, not the dense full extra.
 max_install_mb = 20

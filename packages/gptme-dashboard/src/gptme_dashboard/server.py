@@ -228,7 +228,6 @@ def _scan_gptme_logs_basic(ws: Path, days: int = 30) -> list[dict[str, Any]]:
                     if not (
                         session_ws_path == workspace_resolved
                         or session_ws_path.is_relative_to(workspace_resolved)
-                        or workspace_resolved.is_relative_to(session_ws_path)
                     ):
                         continue
             except Exception:
@@ -249,8 +248,6 @@ def _scan_gptme_logs_basic(ws: Path, days: int = 30) -> list[dict[str, Any]]:
                 "duration_seconds": 0,
             }
         )
-        if len(sessions) >= 100:
-            break
 
     return sessions
 
@@ -469,7 +466,7 @@ def create_app(
             or _scan_cache["days"] != days
             or now >= _scan_cache["expires"]
         ):
-            result = list(_gen_mod.scan_recent_sessions(ws, days=days))
+            result = list(_gen_mod.scan_recent_sessions(ws, days=days, limit=None))
             if not result and not _store_importable:
                 # gptme-sessions not installed; fall back to lightweight log
                 # scan so the sessions panel isn't always empty for users

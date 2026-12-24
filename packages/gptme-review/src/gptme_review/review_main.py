@@ -21,9 +21,11 @@ from typing import cast
 
 from gptme_review import lifecycle
 from gptme_review.shard import Shard
+from gptme_review.suppressions import merge_suppressions
 from gptme_review.sweep_outcome import (
     SUPERSEDED_MARKER,
     TOO_LARGE_MARKER,
+    UNREADABLE_MARKER,
     print_error,
     single_line,
 )
@@ -311,8 +313,15 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
         ]
     )
     if not isinstance(pr, dict):
-        print(f"error: cannot read {args.repo}#{args.number}", file=sys.stderr)
-        return 2
+        # ``gh_json`` returns None for any refused read (quota, 403, timeout).
+        # Nothing was spent, so defer instead of charging the head a failure.
+        print(UNREADABLE_MARKER, file=sys.stderr)
+        print(
+            f"{_io.DEFERRED_SENTINEL} cannot read {args.repo}#{args.number} "
+            "(GitHub API refused or failed)",
+            file=sys.stderr,
+        )
+        return int(_io.EXIT_DEFERRED)
     if pr.get("state") != "OPEN":
         print(f"skip: {args.repo}#{args.number} is {pr.get('state')}")
         return 0
@@ -1190,22 +1199,22 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
     suppressed: list[dict] = [
         e for e in (state.get("suppressed") or []) if isinstance(e, dict)
     ]
-    known_fps = {e.get("fp") for e in suppressed}
     review_comments = _io.fetch_review_comments(args.repo, args.number)
-    for entry in _io.dismissed_findings(
-        args.repo,
-        args.number,
-        threads=threads,
-        auto_resolved=auto_resolved,
-        comments=review_comments,
-    ):
-        if entry["fp"] not in known_fps:
-            suppressed.append(entry)
-            known_fps.add(entry["fp"])
-            print(
-                f"  suppressing {entry.get('why') or 'dismissed'} finding "
-                f"{entry['fp']} ({entry['file']})"
-            )
+    suppressed, added = merge_suppressions(
+        suppressed,
+        _io.dismissed_findings(
+            args.repo,
+            args.number,
+            threads=threads,
+            auto_resolved=auto_resolved,
+            comments=review_comments,
+        ),
+    )
+    for entry in added:
+        print(
+            f"  suppressing {entry.get('why') or 'dismissed'} finding "
+            f"{entry['fp']} ({entry['file']})"
+        )
     suppressed = suppressed[-_io.MAX_SUPPRESSED :]
 
     if not args.no_suppression:

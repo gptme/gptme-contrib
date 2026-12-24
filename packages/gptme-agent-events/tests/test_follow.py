@@ -6,7 +6,9 @@ import json
 import os
 import shutil
 from pathlib import Path
+from unittest.mock import Mock
 
+import pytest
 from gptme_agent_events import Follower
 from gptme_agent_events.event import normalize_ts
 from gptme_agent_events.follow import _iso, claude_code_source, codex_source, gptme_source
@@ -43,6 +45,35 @@ def make(tmp_path: Path, clock: Clock, **kw) -> Follower:
         clock=clock,
         **kw,
     )
+
+
+def test_sources_expand_tilde_in_env_dirs(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "~/.claude-work")
+    monkeypatch.setenv("GPTME_LOGS_HOME", "~/logs/gptme")
+    monkeypatch.setenv("CODEX_HOME", "~/.codex-work")
+    assert claude_code_source().root == tmp_path / ".claude-work" / "projects"
+    assert gptme_source().root == tmp_path / "logs" / "gptme"
+    assert codex_source().root == tmp_path / ".codex-work" / "sessions"
+
+
+def test_sources_unresolvable_tilde_falls_back(tmp_path, monkeypatch):
+    from gptme_agent_events.follow import default_sources
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "~/.claude-work")
+    monkeypatch.setenv("GPTME_LOGS_HOME", "~/logs/gptme")
+    monkeypatch.setenv("CODEX_HOME", "~nosuchuser_gptme_test/.codex")
+
+    sources = {s.harness: s for s in default_sources()}
+    assert sources["claude-code"].root == tmp_path / ".claude-work" / "projects"
+    assert sources["gptme"].root == tmp_path / "logs" / "gptme"
+    assert sources["codex"].root == Path("~nosuchuser_gptme_test/.codex/sessions")
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "~nosuchuser_gptme_test/.claude")
+    monkeypatch.setenv("GPTME_LOGS_HOME", "~nosuchuser_gptme_test/logs")
+    assert claude_code_source().root == Path("~nosuchuser_gptme_test/.claude/projects")
+    assert gptme_source().root == Path("~nosuchuser_gptme_test/logs")
 
 
 def test_existing_files_followed_from_end(tmp_path):
@@ -554,6 +585,43 @@ def test_resumed_idle_codex_rollout_keeps_session_and_cwd(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("read_fails_once", [False, True])
+@pytest.mark.parametrize("age", [0, 1000], ids=["active-at-startup", "idle-at-startup"])
+def test_codex_rollout_from_before_startup_keeps_session_and_cwd(
+    tmp_path, monkeypatch, age, read_fails_once
+):
+    """The follower starts at the end of the file, past the only session_meta."""
+    clock = Clock()
+    day = tmp_path / "sessions" / "2026" / "12" / "07"
+    day.mkdir(parents=True)
+    t = day / "rollout-2026-12-07T10-00-00-0199aaaa-bbbb.jsonl"
+    old = clock.t - age
+    recs = [
+        {"type": "session_meta", "timestamp": _iso(old), "payload": {"id": "real-id"}},
+        {"type": "turn_context", "timestamp": _iso(old), "payload": {"cwd": "/first"}},
+        codex_call("old", old),
+        {"type": "turn_context", "timestamp": _iso(old), "payload": {"cwd": str(tmp_path)}},
+    ]
+    t.write_text("".join(json.dumps(r) + "\n" for r in recs) + '"session_meta" not json\n')
+    os.utime(t, (old, old))
+    f = Follower(
+        [codex_source(tmp_path / "sessions")], rescan_interval=0, full_scan_interval=60, clock=clock
+    )
+    assert f.poll() == []
+    clock.t += 61
+    with t.open("a") as fh:
+        fh.write(json.dumps(codex_call("new", clock.t)) + "\n")
+    touch(t, clock)
+    if read_fails_once:
+        with monkeypatch.context() as m:
+            m.setattr("builtins.open", Mock(side_effect=OSError("too many open files")))
+            assert f.poll() == []
+    # Only the new call is reported, under the identity from the skipped part.
+    assert [(e.kind, e.session, e.detail.get("cwd")) for e in f.poll()] == [
+        ("tool", "real-id", str(tmp_path))
+    ]
+
+
 def test_deleted_idle_file_drops_its_identity(tmp_path):
     clock = Clock()
     f, t = codex_rollout_gone_idle(tmp_path, clock)
@@ -691,3 +759,24 @@ def test_two_patterns_reaching_one_dir_do_not_rewarm_unchanged_subdirs(tmp_path)
     touch(proj, clock)
     f.poll()
     assert os.fspath(proj / "a") not in f._warm_str and os.fspath(proj / "b") not in f._warm_str
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "p/loop",  # where subdirectories are expected: is_dir() raises
+        "p/sess/subagents/loop.jsonl",  # a files-only directory: is_file() raises
+    ],
+)
+def test_symlink_loop_is_skipped(tmp_path, link):
+    clock = Clock()
+    loop = tmp_path / "projects" / link
+    loop.parent.mkdir(parents=True)
+    loop.symlink_to(loop.name)
+    healthy = loop.parent / "s.jsonl"
+    healthy.write_text(cc_line("a"))
+    touch(healthy, clock)
+
+    events = make(tmp_path, clock, from_start=True).poll()
+
+    assert [e.kind for e in events] == ["tool"]

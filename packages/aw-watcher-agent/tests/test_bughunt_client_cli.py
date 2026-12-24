@@ -24,6 +24,9 @@ class FakeAW:
         self.next_id = 1
         self.fail_heartbeat_after: int | None = None  # fail heartbeats once N succeeded
         self.heartbeats_ok = 0
+        self.disconnect_event_after: int | None = None
+        self.event_posts_ok = 0
+        self.truncate_event_response_after: int | None = None
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -32,6 +35,20 @@ class FakeAW:
 
             def _send(self, code, body=None):
                 raw = b"" if body is None else json.dumps(body).encode()
+                if (
+                    code == 200
+                    and urllib.parse.urlsplit(self.path).path.endswith(("/events", "/heartbeat"))
+                    and fake.truncate_event_response_after is not None
+                    and fake.event_posts_ok + fake.heartbeats_ok
+                    > fake.truncate_event_response_after
+                ):
+                    fake.truncate_event_response_after = None
+                    self.send_response(200)
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.write(b'{"id":')
+                    self.close_connection = True
+                    return
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
@@ -85,8 +102,17 @@ class FakeAW:
                     fake.events[bid].append(ev)
                     return self._send(200, ev)
                 if rest == ["events"]:
-                    evs = body if isinstance(body, list) else [body]
-                    for e in evs:
+                    # The real aw-server API accepts a list, even for one event.
+                    if not isinstance(body, list):
+                        return self._send(422, {"message": "expected a sequence"})
+                    if (
+                        fake.disconnect_event_after is not None
+                        and fake.event_posts_ok >= fake.disconnect_event_after
+                    ):
+                        self.close_connection = True
+                        return
+                    fake.event_posts_ok += 1
+                    for e in body:
                         fake.events[bid].append({"id": fake.next_id, **e})
                         fake.next_id += 1
                     return self._send(200, None)
@@ -135,6 +161,140 @@ def test_ae1_hostname_with_hash_goes_to_wrong_bucket(aw):
     # The session must land in the bucket named after the given hostname.
     assert expected in aw.buckets, f"buckets created: {list(aw.buckets)}"
     assert len(aw.events[expected]) == 1
+
+
+def test_claude_tailer_posts_event_list_and_does_not_replay(aw, tmp_path, capsys):
+    transcript = tmp_path / "s1.jsonl"
+    transcript.write_text(
+        "\n".join(
+            json.dumps(
+                {"type": "user", "timestamp": f"2026-01-01T10:{minute:02d}:00Z", "sessionId": "s1"}
+            )
+            for minute in [0, 10]
+        ),
+        encoding="utf-8",
+    )
+    args = [
+        "--strict",
+        "tail-claude-code",
+        "--server",
+        aw.url,
+        "--hostname",
+        "list-test",
+        "--file",
+        str(transcript),
+    ]
+    assert cli.main(args) == 0
+    events = aw.events[core.bucket_id("list-test")]
+    assert len(events) == 1
+    assert events[0]["duration"] == 600
+    assert events[0]["data"]["session_id"] == "s1"
+    assert cli.main(args) == 0
+    assert len(events) == 1
+    assert capsys.readouterr().err == ""
+
+
+def test_scan_disconnect_preserves_prefix_and_defers_remaining_transcripts(
+    aw, tmp_path, monkeypatch, capsys
+):
+    from aw_watcher_agent import cc_tailer
+
+    files = [tmp_path / "s1.jsonl", tmp_path / "s2.jsonl"]
+    for path in files:
+        path.write_text(
+            "\n".join(
+                json.dumps(
+                    {
+                        "type": "user",
+                        "timestamp": f"2026-01-01T{hour:02d}:00:00Z",
+                        "sessionId": path.stem,
+                    }
+                )
+                for hour in [10, 11]
+            ),
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(cc_tailer, "transcripts", lambda: files)
+    args = ["--strict", "tail-claude-code", "--server", aw.url, "--hostname", "disconnect"]
+    aw.disconnect_event_after = 1
+    assert cli.main(args) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert len(output.err.splitlines()) == 1
+    assert "Start ActivityWatch" in output.err
+    assert len([r for r in aw.requests if r[1].endswith("/events")]) == 2
+    events = aw.events[core.bucket_id("disconnect")]
+    assert len(events) == 1
+    assert events[0]["data"]["session_id"] == "s1"
+
+    aw.disconnect_event_after = None
+    assert cli.main(args) == 0
+    assert len(events) == 4
+    assert len({(e["data"]["session_id"], e["timestamp"]) for e in events}) == 4
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_codex_truncated_success_preserves_checkpoint(aw, tmp_path, capsys, strict):
+    path = tmp_path / "rollout-short.jsonl"
+    path.write_text(_rollout(3))
+    aw.truncate_event_response_after = 1
+    args = (["--strict"] if strict else []) + [
+        "tail-codex",
+        "--server",
+        aw.url,
+        "--hostname",
+        "short-codex",
+        "--file",
+        str(path),
+    ]
+    assert cli.main(args) == int(strict)
+    output = capsys.readouterr()
+    assert "HTTP 200" in output.err
+    assert "may already have been accepted" in output.err
+    assert "Start ActivityWatch" not in output.err
+    events = aw.events[core.activity_bucket_id("short-codex")]
+    assert [event["data"]["tool"] for event in events] == ["tool0", "tool1"]
+    assert cli.main(args) == 0
+    assert [event["data"]["tool"] for event in events] == ["tool0", "tool1", "tool1", "tool2"]
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_truncated_success_is_per_transcript_error(aw, tmp_path, monkeypatch, capsys, strict):
+    from aw_watcher_agent import cc_tailer
+
+    files = [tmp_path / f"s{i}.jsonl" for i in range(3)]
+    for path in files:
+        path.write_text(
+            json.dumps(
+                {"type": "user", "timestamp": "2026-01-01T10:00:00Z", "sessionId": path.stem}
+            )
+            + "\n"
+        )
+    monkeypatch.setattr(cc_tailer, "transcripts", lambda: files)
+    aw.truncate_event_response_after = 1
+    args = (["--strict"] if strict else []) + [
+        "tail-claude-code",
+        "--server",
+        aw.url,
+        "--hostname",
+        "short-success",
+    ]
+    assert cli.main(args) == int(strict)
+    output = capsys.readouterr()
+    assert "transcripts=3" in output.out
+    assert "HTTP 200" in output.err
+    assert "unreadable response body" in output.err
+    assert "may already have been accepted" in output.err
+    assert "Start ActivityWatch" not in output.err
+    events = aw.events[core.bucket_id("short-success")]
+    assert [event["data"]["session_id"] for event in events] == ["s0", "s1", "s2"]
+    # Confirmed writes are checkpointed; the ambiguous write is retried rather
+    # than silently skipped. Exactly-once delivery needs server-side support.
+    assert cli.main(args) == 0
+    assert [event["data"]["session_id"] for event in events] == ["s0", "s1", "s2", "s1"]
+    assert capsys.readouterr().err == ""
 
 
 # ---------------------------------------------------------------------------

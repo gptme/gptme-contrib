@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import MappingProxyType
 
 import pytest
@@ -94,3 +95,186 @@ def test_p2_reply_and_resolution_clear_without_a_stamp(alice_io):
     assert rows[0]["blocking"]
     thread["replyCount"] = 1
     assert not w.build_disposition_rows([thread], {})[0]["blocking"]
+
+
+@pytest.mark.parametrize(
+    ("published_root", "replies", "covered"),
+    [
+        (4990253174, 1, True),
+        (4990253174, 0, False),
+        (1111, 1, False),
+        (None, 1, False),
+    ],
+)
+def test_marker_own_outdated_resolved_thread_covers_its_finding(
+    alice_io, published_root, replies, covered
+):
+    """gptme/gptme-contrib#3485 (gptme/gptme#6548 at 00:31Z): the marker lists a
+    P2 the author then fixed. The push made its thread outdated, and a
+    disposition reply on that thread resolved it. That thread is the one this
+    marker published (`finding_comment_ids`), so it still covers the finding.
+    Before the fix the #3368 collision guard added an unanchored "not disposed"
+    row and the PR read "Not safe to merge — 1 P2 open".
+
+    Still not covered: a thread from an older pass that only collides on `fp`
+    (gptme/gptme-cloud#1712), and the own thread resolved with no reply, which
+    would otherwise borrow an older thread's fp-keyed stamp."""
+    w = writer.bind_io(alice_io)
+    fp = "36f8cde49e6e"
+    thread = _disposition_thread(w, fp, outdated=True)
+    thread["body"] = thread["body"].replace("**P1**", "**P2**")
+    thread["root_comment_id"] = 4990253174
+    thread["replyCount"] = replies
+    dispositions = {
+        fp: {
+            "fp": fp,
+            "reason": "fixed",
+            "sha": "9091514c3da3",
+            "root_comment_id": 4990253174,
+            "created_at": "2026-12-20T01:00:00Z",
+        }
+    }
+    rows = w.build_disposition_rows(
+        [thread],
+        dispositions,
+        [{"fp": fp, "severity": "P2"}],
+        finding_comment_ids=(
+            {fp: published_root} if published_root is not None else {}
+        ),
+        completed_at="2026-12-20T00:00:00Z",
+    )
+    unanchored = [r for r in rows if r.get("unanchored")]
+    assert bool(unanchored) is (not covered)
+    assert core.disposition_verdict(rows).startswith("Safe" if covered else "Not safe")
+
+
+@pytest.mark.parametrize("stamp_root", [110, 4990253174, None])
+def test_own_thread_requires_its_own_disposition_stamp(alice_io, stamp_root):
+    """An ordinary reply cannot borrow a colliding older thread's stamp."""
+    w = writer.bind_io(alice_io)
+    fp = "36f8cde49e6e"
+    own_root = 4990253174
+    thread = _disposition_thread(w, fp, outdated=True)
+    thread["root_comment_id"] = own_root
+    thread["replyCount"] = 1  # e.g. "will fix later", not a disposition
+    # REST review-comment input, including a misleading root id in the payload:
+    # provenance must come from the reply's actual parent, never stamp content.
+    comments = [
+        {
+            "in_reply_to_id": stamp_root,
+            "author_association": "OWNER",
+            "created_at": "2026-12-20T01:00:00Z",
+            "body": "<!-- alice-ai-review-disposition "
+            + json.dumps({"fp": fp, "reason": "fixed", "root_comment_id": own_root})
+            + " -->",
+        }
+    ]
+    dispositions = w.all_dispositions(comments)
+    rows = w.build_disposition_rows(
+        [thread],
+        dispositions,
+        [{"fp": fp, "severity": "P1"}],
+        finding_comment_ids={fp: own_root},
+        completed_at="2026-12-20T00:00:00Z",
+    )
+    covered = stamp_root == own_root
+    assert bool([row for row in rows if row.get("unanchored")]) is (not covered)
+    assert core.disposition_verdict(rows).startswith("Safe" if covered else "Not safe")
+
+
+@pytest.mark.parametrize("roots", [[110, 4990253174], [4990253174, 110]])
+def test_own_disposition_survives_later_colliding_stamp(alice_io, roots):
+    w = writer.bind_io(alice_io)
+    fp = "36f8cde49e6e"
+    thread = _disposition_thread(w, fp, outdated=True)
+    thread.update(root_comment_id=4990253174, replyCount=1)
+    comments = [
+        {
+            "in_reply_to_id": root,
+            "author_association": "OWNER",
+            "created_at": "2026-12-20T01:00:00Z",
+            "body": "<!-- alice-ai-review-disposition "
+            + json.dumps({"fp": fp, "reason": "fixed", "sha": str(root)})
+            + " -->",
+        }
+        for root in roots
+    ]
+    rows = w.build_disposition_rows(
+        [thread],
+        w.all_dispositions(comments),
+        [{"fp": fp, "severity": "P1"}],
+        finding_comment_ids={fp: 4990253174},
+        completed_at="2026-12-20T00:00:00Z",
+    )
+    assert not any(row.get("unanchored") for row in rows)
+    assert rows[0]["disposition"]["sha"] == "4990253174"
+    assert core.disposition_verdict(rows).startswith("Safe")
+
+
+def test_unresolved_own_thread_does_not_borrow_colliding_stamp(alice_io):
+    """An open own thread with an ordinary reply stays undisposed when only a
+    colliding older thread (a different root) carries the fp's stamp."""
+    w = writer.bind_io(alice_io)
+    fp = "36f8cde49e6e"
+    own_root = 4990253174
+    thread = _disposition_thread(w, fp, outdated=False)
+    thread.update(root_comment_id=own_root, replyCount=1, isResolved=False)
+    comments = [
+        {
+            "in_reply_to_id": 110,
+            "author_association": "OWNER",
+            "body": "<!-- alice-ai-review-disposition "
+            + json.dumps({"fp": fp, "reason": "fixed"})
+            + " -->",
+        }
+    ]
+    rows = w.build_disposition_rows(
+        [thread],
+        w.all_dispositions(comments),
+        [{"fp": fp, "severity": "P1"}],
+        finding_comment_ids={fp: own_root},
+    )
+    assert rows[0]["disposition"] is None
+    assert core.disposition_verdict(rows).startswith("Not safe")
+
+
+@pytest.mark.parametrize(
+    "reply_at,completed_at,covered",
+    [
+        ("2026-12-20T01:00:00Z", "2026-12-20T00:00:00Z", True),
+        ("2026-12-19T23:00:00Z", "2026-12-20T00:00:00Z", False),
+        ("2026-12-20T00:00:00Z", "2026-12-20T00:00:00Z", False),
+        (None, "2026-12-20T00:00:00Z", False),
+        ("invalid", "2026-12-20T00:00:00Z", False),
+        ("2026-12-20T01:00:00", "2026-12-20T00:00:00Z", False),
+        ("2026-12-20T01:00:00Z", None, False),
+    ],
+)
+def test_own_outdated_thread_requires_post_marker_rest_timestamp(
+    alice_io,
+    reply_at,
+    completed_at,
+    covered,
+):
+    w = writer.bind_io(alice_io)
+    thread = _disposition_thread(w, "abc123", outdated=True)
+    thread.update(root_comment_id=11, replyCount=1)
+    comments = [
+        {
+            "in_reply_to_id": 11,
+            "author_association": "OWNER",
+            "created_at": reply_at,
+            # A payload timestamp cannot substitute for REST provenance.
+            "body": '<!-- alice-ai-review-disposition {"fp":"abc123","reason":"fixed",'
+            '"created_at":"2099-01-01T00:00:00Z"} -->',
+        }
+    ]
+    rows = w.build_disposition_rows(
+        [thread],
+        w.all_dispositions(comments),
+        [{"fp": "abc123", "severity": "P1"}],
+        finding_comment_ids={"abc123": 11},
+        completed_at=completed_at,
+    )
+    assert bool([row for row in rows if row.get("unanchored")]) is (not covered)
+    assert core.disposition_verdict(rows).startswith("Safe" if covered else "Not safe")

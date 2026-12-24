@@ -61,7 +61,7 @@ def _parse_yaml_simple(text: str) -> dict:
     else:
         try:
             data = yaml.safe_load(text)
-        except yaml.YAMLError as e:
+        except (yaml.YAMLError, ValueError) as e:
             logger.debug("Failed to parse tweet YAML: %s", e)
             return {}
         # Non-mapping top level (list/scalar) has none of the keys we need.
@@ -114,7 +114,7 @@ def fetch_tweets(start: date, end: date, workspace: Path) -> list[PostedTweet]:
             continue
 
         try:
-            content = yml_path.read_text()
+            content = yml_path.read_text(encoding="utf-8", errors="replace")
             data = _parse_yaml_simple(content)
         except OSError as e:
             logger.debug("Failed to read %s: %s", yml_path, e)
@@ -168,7 +168,7 @@ def fetch_emails(start: date, end: date, workspace: Path) -> list[SentEmail]:
 
     for md_path in sorted(email_dir.glob("*.md")):
         try:
-            content = md_path.read_text()
+            content = md_path.read_text(encoding="utf-8", errors="replace")
         except OSError as e:
             logger.debug("Failed to read %s: %s", md_path, e)
             continue

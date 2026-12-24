@@ -8,6 +8,15 @@ Public API
 bash_heredoc_write_paths(cmd) -> list[str]
     Paths written via heredoc in a Bash command (cat/tee with <<).
 
+non_scratch_heredoc_write_paths(cmd) -> list[str]
+    bash_heredoc_write_paths minus device/proc and /tmp scratch (but /tmp/worktrees/).
+
+heredoc_write_offset(cmd, path) -> int
+    Offset of the redirect that writes ``path``, or -1.
+
+shell_cwd_at(cmd, cwd, end=None) -> str | None
+    Directory the shell is in at offset ``end`` of cmd, after applying its cds.
+
 has_git_commit_command(cmd) -> bool
     True when cmd contains a git commit or git-safe-commit invocation.
 
@@ -356,6 +365,47 @@ def _filter_paths(raw: list[str]) -> list[str]:
     return out
 
 
+def non_scratch_heredoc_write_paths(cmd: str) -> list[str]:
+    """Return non-scratch file paths written via heredoc in a Bash command.
+
+    Excludes /dev/* and /tmp scratch (except /tmp/worktrees/, where real
+    feature work happens). Journal paths are returned too; callers route them.
+    """
+    found = [
+        path
+        for path in bash_heredoc_write_paths(cmd)
+        if not path.startswith("/dev/")
+        and not path.startswith("/proc/")
+        and not (path.startswith("/tmp/") and not path.startswith("/tmp/worktrees/"))
+    ]
+    # Deterministic order independent of the extractor (tree-sitter vs regex):
+    # order by first appearance in the command.
+    return sorted(found, key=cmd.find)
+
+
+def heredoc_write_offset(cmd: str, path: str) -> int:
+    """Offset of the redirect that writes *path* in a heredoc command, or -1.
+
+    The first verbatim occurrence of a path is not necessarily the redirect:
+    ``echo journal/a.md > /dev/null; cd sub && cat > journal/a.md <<EOF``
+    mentions it in an earlier statement that also redirects. Only an occurrence
+    that is the redirect's *target* (immediately after ``>``/``>>``, or a
+    ``tee`` argument) is the write, so a ``cd`` between the earlier mention and
+    the write still applies.
+    """
+    start = 0
+    while True:
+        i = cmd.find(path, start)
+        if i < 0:
+            return -1
+        prefix = cmd[:i]
+        stmt_start = max(prefix.rfind(c) for c in ";&|\n") + 1
+        stmt = prefix[stmt_start:]
+        if re.search(r">\s*[\"']?$", prefix) or re.match(rf"\s*{_CMD_WRAPPERS}tee\b", stmt):
+            return i
+        start = i + len(path)
+
+
 def bash_heredoc_write_paths(cmd: str) -> list[str]:
     """Return file paths written via heredoc (cat/tee + <<) in a Bash command.
 
@@ -443,6 +493,43 @@ def _subshell_spans(cmd: str) -> list[tuple[int, int]]:
     return spans
 
 
+def shell_cwd_at(cmd: str, cwd: str | None, end: int | None = None) -> str | None:
+    """Working directory of the shell at offset ``end`` (default: end of cmd).
+
+    Starts at ``cwd`` and applies each top-level ``cd <dir>`` that executes
+    before ``end``, so relative steps resolve as the shell would. A ``cd``
+    inside a subshell that has already closed before ``end``, ``(cd x && make)``
+    or ``$(cd x; pwd)``, does not move the parent shell.
+
+    Returns ``None`` when the directory is unknown: after a ``cd`` whose target
+    needs expansion (``cd "$(git rev-parse --show-toplevel)"``, ``cd $WT``), until
+    a later absolute ``cd``. The analyzer cannot expand it the way the shell did.
+    """
+    end = len(cmd) if end is None else end
+    closed = [(a, b) for a, b in _subshell_spans(cmd) if b < end]
+    steps = [
+        m
+        for m in _CD_RE.finditer(cmd, 0, end)
+        # The cd itself must sit inside the subshell: in ``cd $(pwd)`` the span
+        # is only the cd's argument.
+        if not any(a <= m.start() and m.end() <= b for a, b in closed)
+    ]
+    here = cwd
+    unknown = False
+    for m in steps:
+        step = os.path.expanduser(_first_group(m))
+        if m.group(2) is None and ("$" in step or "`" in step):
+            here, unknown = None, True
+            continue
+        if unknown and not os.path.isabs(step):
+            continue
+        unknown = False
+        here = (
+            step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
+        )
+    return here
+
+
 def command_repo_dir(cmd: str, cwd: str | None = None) -> str | None:
     """Directory a command's ``git commit``/``git push`` runs in.
 
@@ -456,26 +543,18 @@ def command_repo_dir(cmd: str, cwd: str | None = None) -> str | None:
     line_start = cmd.rfind("\n", 0, git.start()) + 1 if git else 0
     stmt_start = max(cmd.rfind(c, line_start, end) for c in ";&|") + 1
     explicit = _GIT_C_RE.search(cmd, max(stmt_start, line_start), end)
-    git_start = git.start() if git else end
-    # A `cd` inside a subshell that closed before the git call, `(cd x && make)`
-    # or `$(cd x; pwd)`, does not move the parent shell.
-    closed = [(a, b) for a, b in _subshell_spans(cmd) if b < git_start]
-    steps = [
-        _first_group(m)
-        for m in _CD_RE.finditer(cmd, 0, git_start)
-        if not any(a < m.end() <= b for a, b in closed)
-    ]
-    if explicit:
-        steps.append(_first_group(explicit))
-    if not steps:
-        return cwd
-    here = cwd
-    for step in steps:
-        step = os.path.expanduser(step)
-        here = (
-            step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
-        )
-    return here
+    here = shell_cwd_at(cmd, cwd, git.start() if git else end)
+    if not explicit:
+        return here
+    step = os.path.expanduser(_first_group(explicit))
+    if explicit.group(2) is None and ("$" in step or "`" in step):
+        return None  # an unexpanded -C target (``git -C "$REPO"``) is unknown too
+    if here is None and shell_cwd_at(cmd, "/", git.start() if git else end) is None:
+        # An unknown ``cd`` (``cd $VAR``) left the directory unresolvable, so a
+        # relative ``-C`` has no base; keep it unknown, not a bare relative path.
+        # (Probing from a real base tells this apart from "no cwd supplied".)
+        return step if os.path.isabs(step) else None
+    return step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
 
 
 # ---------------------------------------------------------------------------

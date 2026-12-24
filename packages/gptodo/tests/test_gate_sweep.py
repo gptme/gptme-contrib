@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
+from gptodo import gate_sweep, gate_watch
 from gptodo.cli import cli
 from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import validate_value
@@ -785,3 +787,537 @@ def test_value_field_is_known_to_lint(tmp_path: Path) -> None:
         {"state": "todo", "value": {"kind": "revenue", "note": "renewal"}}
     )
     assert findings == []
+
+
+def test_ungated_interval_throttles_only_report_only_probes(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    legacy, event = tmp_path / "legacy", tmp_path / "event"
+    _write(tasks, "legacy", probe=f"echo x >> {legacy}; exit 1")
+    _write(
+        tasks,
+        "event",
+        gate={"kind": "event", "deadline": FUTURE},
+        probe=f"echo x >> {event}; exit 1",
+    )
+    hourly = timedelta(hours=1)
+    first = {r.task: r for r in sweep(tasks, now=NOW, ungated_interval=hourly)}
+    assert first["legacy"].next_eligible == (NOW + hourly).isoformat()
+    assert first["event"].next_eligible == (NOW + timedelta(minutes=15)).isoformat()
+    later = {
+        r.task: r for r in sweep(tasks, now=NOW + timedelta(minutes=16), ungated_interval=hourly)
+    }
+    assert later["legacy"].result == "skipped"
+    assert later["event"].result == "waiting"
+    assert legacy.read_text().count("x") == 1
+    assert event.read_text().count("x") == 2
+
+
+def test_sweep_cli_passes_ungated_interval(tmp_path: Path, monkeypatch) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: tmp_path)
+    result = CliRunner().invoke(cli, ["gate", "sweep", "--ungated-interval", "2h", "--json"])
+    assert result.exit_code == 0, result.output
+    [receipt] = json.loads(result.output)
+    checked = datetime.fromisoformat(receipt["last_checked"])
+    # Both stamps are truncated to whole seconds, so a second boundary between
+    # them can shave one second off the difference.
+    assert datetime.fromisoformat(receipt["next_eligible"]) - checked in (
+        timedelta(hours=2),
+        timedelta(hours=2) - timedelta(seconds=1),
+    )
+
+
+def test_gate_added_after_ungated_probe_is_not_held_by_long_interval(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    path = _write(tasks, "t", probe=f"echo x >> {marker}; exit 1")
+    sweep(tasks, now=NOW, ungated_interval=timedelta(days=1))
+    post = frontmatter.load(path)
+    post.metadata["gate"] = {"kind": "event", "deadline": FUTURE}
+    path.write_text(frontmatter.dumps(post))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=16), ungated_interval=timedelta(days=1))
+    assert r.result == "waiting", r
+    assert marker.read_text().count("x") == 2
+
+
+def test_gated_receipt_keeps_its_longer_next_eligible_across_callers(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    _write(
+        tasks,
+        "t",
+        gate={"kind": "event", "deadline": FUTURE},
+        probe=f"echo x >> {marker}; exit 1",
+    )
+    sweep(tasks, now=NOW, event_interval=timedelta(hours=1))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=20))  # default 15m caller
+    assert r.result == "skipped", r
+    assert marker.read_text().count("x") == 1
+
+
+def test_sweep_cli_rejects_empty_ungated_interval(tmp_path: Path, monkeypatch) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: tmp_path)
+    result = CliRunner().invoke(cli, ["gate", "sweep", "--ungated-interval", "", "--json"])
+    assert result.exit_code != 0
+    assert "invalid duration" in result.output
+
+
+def test_sweep_cli_rejects_overflowing_ungated_interval(tmp_path: Path, monkeypatch) -> None:
+    """``9999999d`` is a valid timedelta but ``now + interval`` overflows datetime."""
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: tmp_path)
+    result = CliRunner().invoke(cli, ["gate", "sweep", "--ungated-interval", "9999999d", "--json"])
+    assert result.exit_code != 0
+    assert "too large" in result.output
+    assert not isinstance(result.exception, OverflowError)
+
+
+def test_sweep_rejects_overflowing_intervals_at_the_library_boundary(tmp_path: Path) -> None:
+    """The CLI bound is not enough: ``sweep()`` callers pass timedeltas directly."""
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    huge = timedelta(days=9999999)  # valid timedelta; now + interval overflows
+    with pytest.raises(ValueError, match="ungated_interval"):
+        sweep(tasks, now=NOW, ungated_interval=huge)
+    with pytest.raises(ValueError, match="event_interval"):
+        sweep(tasks, now=NOW, event_interval=huge)
+    with pytest.raises(ValueError, match="event_interval"):
+        sweep(tasks, now=NOW, event_interval=timedelta(seconds=-1))
+    # Zero keeps its old meaning of "no throttle".
+    [r] = sweep(tasks, now=NOW, event_interval=timedelta(0))
+    assert r.result == "waiting", r
+
+
+def test_ungated_receipt_carries_a_structured_flag(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    sweep(tasks, now=NOW)
+    [receipt] = load_receipts(receipts_path(tasks)).values()
+    assert receipt["ungated"] is True
+
+
+def test_legacy_ungated_receipt_without_flag_still_caps_gated_probe(tmp_path: Path) -> None:
+    """Receipts written before the flag exist only with the note in ``detail``."""
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    path = _write(tasks, "t", probe=f"echo x >> {marker}; exit 1")
+    store = receipts_path(tasks)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text(
+        json.dumps(
+            {
+                "t": {
+                    "last_checked": NOW.isoformat(),
+                    "result": "resolved",
+                    "source": "probe",
+                    "detail": "probe exited 0 (no gate: report only)",
+                    "next_eligible": (NOW + timedelta(days=1)).isoformat(),
+                    "action": None,
+                    "applied": False,
+                }
+            }
+        )
+    )
+    post = frontmatter.load(path)
+    post.metadata["gate"] = {"kind": "event", "deadline": FUTURE}
+    path.write_text(frontmatter.dumps(post))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=16), ungated_interval=timedelta(days=1))
+    assert r.result == "waiting", r
+    assert marker.read_text().count("x") == 1
+
+
+def test_ungated_receipt_without_last_checked_keeps_stored_schedule(tmp_path: Path) -> None:
+    """No timestamp means no cap; a hand-edited receipt's schedule stands."""
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    path = _write(tasks, "t", probe=f"echo x >> {marker}; exit 1")
+    store = receipts_path(tasks)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text(
+        json.dumps(
+            {
+                "t": {
+                    "result": "resolved",
+                    "source": "probe",
+                    "detail": "probe exited 0 (no gate: report only)",
+                    "ungated": True,
+                    "next_eligible": (NOW + timedelta(days=1)).isoformat(),
+                }
+            }
+        )
+    )
+    post = frontmatter.load(path)
+    post.metadata["gate"] = {"kind": "event", "deadline": FUTURE}
+    path.write_text(frontmatter.dumps(post))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=16))
+    assert r.result == "skipped", r
+    assert not marker.exists()
+
+
+def test_force_ignores_the_ungated_interval_too(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    _write(tasks, "legacy", probe=f"echo x >> {marker}; exit 1")
+    sweep(tasks, now=NOW, ungated_interval=timedelta(hours=1))
+    later = NOW + timedelta(minutes=1)
+    [r] = sweep(tasks, now=later, ungated_interval=timedelta(hours=1), force=True)
+    assert r.result == "waiting", r
+    assert marker.read_text().count("x") == 2
+    # The forced probe recomputed the throttle from the new ``now``.
+    assert r.next_eligible == (later + timedelta(hours=1)).isoformat()
+
+
+def test_near_max_receipt_timestamp_does_not_abort_sweep(tmp_path: Path) -> None:
+    """A near-max ``last_checked`` in an ungated receipt must not overflow ``last + cap``."""
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a-corrupt", gate={"kind": "event", "deadline": FUTURE}, probe="exit 1")
+    _write(tasks, "b-valid", gate={"kind": "event", "deadline": FUTURE}, probe="exit 1")
+    store = receipts_path(tasks)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text(
+        json.dumps(
+            {
+                "a-corrupt": {
+                    "last_checked": "9999-12-31T23:59:00+00:00",
+                    "next_eligible": "9999-12-31T23:59:59+00:00",
+                    "ungated": True,
+                    "source": "probe",
+                    "result": "waiting",
+                }
+            }
+        )
+    )
+
+    results = sweep(tasks, now=NOW)
+    by_task = {r.task: r for r in results}
+    assert set(by_task) == {"a-corrupt", "b-valid"}
+    assert by_task["a-corrupt"].result == "skipped"
+    assert by_task["b-valid"].result == "waiting"
+
+    saved = load_receipts(store)
+    assert set(saved) == {"a-corrupt", "b-valid"}
+    assert saved["a-corrupt"]["result"] == "waiting"
+    assert saved["b-valid"]["result"] == "waiting"
+
+
+@pytest.mark.parametrize("field", ["next_eligible", "last_checked"])
+@pytest.mark.parametrize("value", ["9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"])
+def test_receipt_timestamp_past_the_utc_range_does_not_abort_sweep(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    """A stored offset can push a receipt timestamp out of datetime's range in UTC."""
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a-corrupt", gate={"kind": "event", "deadline": FUTURE}, probe="exit 1")
+    _write(tasks, "b-valid", gate={"kind": "event", "deadline": FUTURE}, probe="exit 1")
+    store = receipts_path(tasks)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    prior = {
+        "last_checked": NOW.isoformat(),
+        "next_eligible": FUTURE,
+        "ungated": False,
+        "source": "probe",
+        "result": "waiting",
+    }
+    store.write_text(json.dumps({"a-corrupt": {**prior, field: value}}))
+
+    by_task = {r.task: r.result for r in sweep(tasks, now=NOW)}
+    assert set(by_task) == {"a-corrupt", "b-valid"}
+    assert by_task["b-valid"] == "waiting"
+
+
+@pytest.mark.parametrize("kind", ["event", "time"])
+@pytest.mark.parametrize("value", ["9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"])
+def test_deadline_past_the_utc_range_does_not_abort_sweep(
+    tmp_path: Path, kind: str, value: str
+) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a-odd", gate={"kind": kind, "deadline": value})
+    _write(tasks, "b-valid", gate={"kind": "event", "deadline": FUTURE}, probe="exit 1")
+    by_task = {r.task: r.result for r in sweep(tasks, now=NOW)}
+    assert set(by_task) == {"a-odd", "b-valid"}
+    assert by_task["b-valid"] == "waiting"
+    # ``triage`` reports on the same deadlines.
+    triaged = CliRunner().invoke(cli, ["triage"], env={"GPTODO_TASKS_DIR": str(tasks)})
+    assert triaged.exit_code == 0, triaged.exception
+
+
+@pytest.mark.parametrize("args", [["show", "t"], ["explain", "t"], ["check-waiting"]])
+def test_receipt_display_keeps_markup_in_probe_text(
+    tmp_path: Path, monkeypatch, args: list[str]
+) -> None:
+    """Probe text is data: ``[/]`` must not crash Rich and ``[a-z]`` must not vanish."""
+    (tmp_path / ".git").mkdir()
+    tasks = tmp_path / "tasks"
+    _write(tasks, "t", gate={"kind": "event", "deadline": FUTURE}, probe="ls [/]x[a-z]; false")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+    sweep(tasks, now=NOW)
+
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.exception
+    assert "ls [/]x[a-z]; false" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "meta"),
+    [
+        (["show", "t"], {"success_criterion": "ls [/]x[a-z]"}),
+        (["show", "t"], {"tags": ["ls [/]x[a-z]"]}),
+        (["show", "t"], {"requires": ["ls [/]x[a-z]"]}),
+        (["show", "t"], {"gate": {"kind": "event", "ref": "ls [/]x[a-z]", "deadline": FUTURE}}),
+        (["explain", "t"], {"waiting_for": "ls [/]x[a-z]"}),
+        (["check-waiting"], {"waiting_for": {"type": "ls [/]x[a-z]", "ref": "o/r#1"}}),
+    ],
+)
+def test_task_metadata_display_keeps_markup(
+    tmp_path: Path, monkeypatch, args: list[str], meta: dict[str, Any]
+) -> None:
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "t", **meta)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.exception
+    # ``show`` also prints the raw body, so look at the metadata part only.
+    assert "ls [/]x[a-z]" in result.output.split("Content:")[0]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["status"], ["status", "--compact"], ["status", "--issues"], ["list"], ["check"]]
+    + [["lint"], ["tags"], ["effective", "odd-task"], ["plan", "odd-task"]]
+    + [["show", "odd-task"], ["explain", "odd-task"]],
+    ids=" ".join,
+)
+def test_one_task_with_markup_does_not_break_store_commands(
+    tmp_path: Path, monkeypatch, args: list[str]
+) -> None:
+    """``[/]`` in one task file must not take down every store-wide command."""
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "ok", state="todo")
+    _write(
+        tmp_path / "tasks",
+        "odd-task",
+        state="st[/]x",
+        priority="pr[/]x",
+        tags=["tag[/]x"],
+        requires=["req[/]x"],
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+
+    result = CliRunner().invoke(cli, args)
+    # check and lint exit 1 because they report the invalid task.
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    assert "[/]x" in result.output.split("Content:")[0]
+
+
+def test_edit_reports_a_change_to_a_value_with_markup(tmp_path: Path, monkeypatch) -> None:
+    """The file is already written here, so a crash would report a landed edit as failed."""
+    (tmp_path / ".git").mkdir()
+    path = _write(tmp_path / "tasks", "t", success_criterion="ls [/]x")
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", "t", "--set", "success_criterion", "ls [a-z]"])
+    assert result.exit_code == 0, result.exception
+    assert "ls [/]x -> ls [a-z]" in result.output
+    assert _meta(path)["success_criterion"] == "ls [a-z]"
+
+
+def test_edit_can_repair_a_state_with_markup(tmp_path: Path, monkeypatch) -> None:
+    """edit is how such a task gets fixed, so it must explain the refusal and accept --force."""
+    (tmp_path / ".git").mkdir()
+    path = _write(tmp_path / "tasks", "t", state="st[/]x")
+    monkeypatch.chdir(tmp_path)
+
+    refused = CliRunner().invoke(cli, ["edit", "t", "--set", "state", "todo"])
+    assert isinstance(refused.exception, SystemExit), refused.exception
+    assert "st[/]x → todo. Terminal states are sticky" in refused.output
+
+    forced = CliRunner().invoke(cli, ["edit", "t", "--set", "state", "todo", "--force"])
+    assert forced.exit_code == 0, forced.exception
+    assert _meta(path)["state"] == "todo"
+
+
+@pytest.mark.parametrize("tracking", ["ref[/]x", "o/r#1"], ids=["bad-ref", "out-of-sync"])
+def test_sync_table_keeps_markup_from_task_files(
+    tmp_path: Path, monkeypatch, tracking: str
+) -> None:
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "t", state="st[/]x", tracking=tracking, waiting_since="on[/]x")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+    monkeypatch.setattr("gptodo.cli.fetch_github_issue_state", lambda *a, **k: "OPEN")
+    monkeypatch.setattr("gptodo.cli.fetch_github_issue_details", lambda *a, **k: {})
+
+    result = CliRunner().invoke(cli, ["sync"])
+    assert result.exit_code == 0, result.exception
+    assert tracking in result.output
+    assert "st[/]x" in result.output
+    if tracking == "o/r#1":
+        assert "expected: st[/]x" in result.output
+        assert "since on[/]x" in result.output
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["ready"], ["next"], ["ready", "--state", "both"], ["stale", "--days", "1"], ["plan", "dep"]],
+    ids=" ".join,
+)
+def test_markup_in_a_workable_tasks_priority_does_not_break_the_queue(
+    tmp_path: Path, monkeypatch, args: list[str]
+) -> None:
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "dep", state="active", priority="pr[/]x")
+    _write(tmp_path / "tasks", "user", state="active", priority="pr[/]x", requires=["dep"])
+    for path in (tmp_path / "tasks").iterdir():
+        os.utime(path, (0, 0))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "400")
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.exception
+    assert "pr[/]x" in result.output.split("Content:")[0]
+
+
+@pytest.mark.parametrize("command", ["effective", "show", "plan"])
+@pytest.mark.parametrize("meta", [{"state": None}, {"state": 5}, {"priority": 3}], ids=str)
+def test_non_string_state_or_priority_still_displays(
+    tmp_path: Path, monkeypatch, command: str, meta: dict[str, Any]
+) -> None:
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "tasks", "odd-task", **{"state": "todo", **meta})
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli, [command, "odd-task"])
+    assert result.exit_code == 0, result.exception
+    assert "not found" not in result.output.lower()
+
+
+@pytest.mark.parametrize("apply_fails", [False, True], ids=["dry-run", "failed-apply"])
+def test_unapplied_release_does_not_throttle_the_next_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, apply_fails: bool
+) -> None:
+    """gptme/gptme-contrib#3759."""
+    tasks = tmp_path / "tasks"
+    path = _write(tasks, "t", gate={"kind": "event", "deadline": FUTURE}, probe="true")
+    with monkeypatch.context() as patch:
+        if apply_fails:
+
+            def stale(*args: Any, **kwargs: Any) -> None:
+                raise gate_sweep.StaleTaskError("edited during probe")
+
+            patch.setattr(gate_sweep, "_apply", stale)
+        sweep(tasks, apply=apply_fails, now=NOW)
+
+    [r] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=1))
+    assert r.applied
+    assert _meta(path)["state"] == "todo"
+
+
+def test_dry_run_sweeps_stay_throttled_and_apply_acts(tmp_path: Path) -> None:
+    """Report-only sweeps keep the probe throttle; the next --apply bypasses it."""
+    marker = tmp_path / "probe-runs"
+    tasks = tmp_path / "tasks"
+    path = _write(
+        tasks, "t", gate={"kind": "event", "deadline": FUTURE}, probe=f"echo x >> {marker}"
+    )
+
+    [first] = sweep(tasks, apply=False, now=NOW)
+    assert first.action == "release" and not first.applied
+    for minutes in (1, 2):
+        [r] = sweep(tasks, apply=False, now=NOW + timedelta(minutes=minutes))
+        assert r.result == "skipped"
+    assert len(marker.read_text().splitlines()) == 1
+
+    [r] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=3))
+    assert r.applied
+    assert _meta(path)["state"] == "todo"
+
+
+@pytest.mark.parametrize("url_state", ["CLOSED", "OPEN"])
+def test_timeout_default_checks_url_dependencies_as_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url_state: str
+) -> None:
+    """gptme/gptme-contrib#3760."""
+    monkeypatch.setattr(gate_watch, "fetch_url_state", lambda url: {"state": url_state})
+    tasks = tmp_path / "tasks"
+    _write(tasks, "prereq", state="done")
+    url = "https://github.com/o/r/issues/5"
+    path = _write(tasks, "d", gate=_decision(), depends=["prereq", url])
+
+    [r] = sweep(tasks, apply=True, now=NOW)
+
+    if url_state == "CLOSED":
+        assert r.action == "default" and r.applied
+    else:
+        assert r.action is None and f"waiting on URL(s): {url}=OPEN" in r.detail
+        assert _meta(path)["state"] == "waiting"
+
+
+def test_timeout_default_url_lookup_is_throttled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lookups: list[str] = []
+
+    def still_open(url: str) -> dict[str, str]:
+        lookups.append(url)
+        return {"state": "OPEN"}
+
+    monkeypatch.setattr(gate_watch, "fetch_url_state", still_open)
+    tasks = tmp_path / "tasks"
+    _write(tasks, "d", gate=_decision(), depends=["https://github.com/o/r/issues/5"])
+
+    for minutes in (0, 5, 10):
+        [r] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=minutes))
+        assert r.result == "timeout" and r.action is None and "default held" in r.detail
+    assert len(lookups) == 1
+
+    sweep(tasks, apply=True, now=NOW + timedelta(minutes=16))
+    assert len(lookups) == 2
+
+
+def test_timeout_default_hold_on_task_dep_keeps_the_probe_throttle(tmp_path: Path) -> None:
+    """A held default on a local task dependency must not re-run the probe every sweep."""
+    marker = tmp_path / "probe-runs"
+    tasks = tmp_path / "tasks"
+    _write(tasks, "prereq", state="active")
+    _write(
+        tasks,
+        "d",
+        gate=_decision(kind="event"),
+        probe=f"echo x >> {marker}; exit 1",
+        depends=["prereq"],
+    )
+
+    for minutes in (0, 1, 2, 3):
+        sweep(tasks, apply=True, now=NOW + timedelta(minutes=minutes))
+    assert len(marker.read_text().splitlines()) == 1
+
+
+def test_apply_after_a_planned_default_ignores_the_probe_throttle_for_url_deps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dry-run planned the default; the next --apply must look the URLs up, not skip them."""
+    monkeypatch.setattr(gate_watch, "fetch_url_state", lambda url: {"state": "CLOSED"})
+    tasks = tmp_path / "tasks"
+    path = _write(
+        tasks,
+        "d",
+        gate=_decision(kind="event"),
+        probe="exit 1",
+        depends=["https://github.com/o/r/issues/5"],
+    )
+
+    [planned] = sweep(tasks, apply=False, now=NOW)
+    assert planned.action == "default" and not planned.applied
+
+    [r] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=1))
+    assert r.action == "default" and r.applied
+    assert _meta(path)["state"] == "todo"

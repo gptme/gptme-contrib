@@ -109,7 +109,8 @@ def _discover_task_stores() -> list[tuple[str, Path]] | None:
     try:
         from gptodo.utils import get_task_stores as _gptodo_get_task_stores
 
-        return _gptodo_get_task_stores()
+        discovered: list[tuple[str, Path]] | None = _gptodo_get_task_stores()
+        return discovered
     except ImportError:
         pass
 

@@ -8,14 +8,16 @@ atomic replacement, so rejected edits leave the exact pre-image untouched.
 from __future__ import annotations
 
 import copy
+import errno
 import fcntl
 import hashlib
 import math
 import os
 import re
+import stat
 import tempfile
 import warnings
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -28,22 +30,60 @@ from gptodo.frontmatter_compat import frontmatter, render_update
 from gptodo.gate import check_gate_change, stamp_deadline_push
 from gptodo.utils import (
     advance_wait,
+    count_subtasks,
     find_repo_root,
     is_valid_recur_value,
     load_tasks,
     normalize_state,
-    parse_recur_interval,
     parse_wait,
+    resets_on_done,
+    skipped_subtask_items,
     validate_task_file,
 )
 
 Intent = Literal["normal", "operator_reopen", "sync_reopen", "requeue", "alert_refire"]
 CANONICAL_LIST_FIELDS = {"tags", "depends", "requires", "blocks", "related", "discovered-from"}
 Change = tuple[str, str, Any]
+LOCK_DIR_NAME = ".gptodo-locks"
 
 
 class TransitionError(ValueError):
     """Invalid or unauthorized lifecycle transition."""
+
+
+def done_gate_blockers(
+    meta: dict[str, Any],
+    content: str,
+    *,
+    final_verified: Any = None,
+    will_reset: bool = False,
+) -> tuple[list[str], bool]:
+    """Evaluate the done gate for one task.
+
+    Returns ``(problems, unverified)``: ``problems`` lists unresolved checkboxes
+    and skipped items with no owner; ``unverified`` is True when a
+    ``success_criterion`` has no ``verified`` evidence. ``final_verified`` is the
+    evidence as it will be on disk (defaults to the current ``verified``). A
+    ``will_reset`` task (recurring, reset to waiting instead of closing) is
+    exempt from the unverified check and keeps its skipped items.
+    """
+    pending = count_subtasks(content, checklist_only=True).pending
+    unowned = [] if will_reset else [t for t, ok in skipped_subtask_items(content) if not ok]
+    problems = []
+    if pending:
+        problems.append(f"{pending} unresolved checkbox(es)")
+    if unowned:
+        problems.append(
+            f"{len(unowned)} skipped item(s) with no follow-up link or 'declined:' "
+            f"({'; '.join(unowned)})"
+        )
+    verified = meta.get("verified") if final_verified is None else final_verified
+    unverified = (
+        not will_reset
+        and bool(str(meta.get("success_criterion") or "").strip())
+        and not str(verified or "").strip()
+    )
+    return problems, unverified
 
 
 class StaleTaskError(TransitionError):
@@ -307,12 +347,28 @@ def transform_post(
     # A manual release out of waiting (`--set state todo`) clears the human
     # blocker too: a leftover waiting_for keeps the released task hidden from
     # ready selection exactly like the recurrence case above. Fields this edit
-    # sets explicitly win; wait: and probe: stay (date and provenance).
+    # sets explicitly win; wait: and probe: stay (date and provenance). A typed
+    # gate: belongs to this waiting spell: left behind, a later park on something
+    # else would run its expired on_timeout again.
     if _prior_state == "waiting" and post.metadata.get("state") != "waiting":
         _explicit = {field for op, field, _value in changes if op == "set"}
-        for _blocker_field in ("waiting_for", "waiting_since", "wait_kind", "recheck_after"):
+        for _blocker_field in (
+            "waiting_for",
+            "waiting_since",
+            "wait_kind",
+            "recheck_after",
+        ):
             if _blocker_field not in _explicit:
                 post.metadata.pop(_blocker_field, None)
+        if "gate" not in _explicit:
+            _gate = post.metadata.pop("gate", None)
+            # An event gate is its probe:, so the two end together.
+            if (
+                isinstance(_gate, dict)
+                and _gate.get("kind") == "event"
+                and "probe" not in _explicit
+            ):
+                post.metadata.pop("probe", None)
     # Auto-set waiting_since only when THIS edit explicitly sets state to waiting
     # AND waiting_for is either already present or being set in the same edit.
     # Guarding on waiting_for prevents an injected waiting_since from triggering
@@ -373,7 +429,7 @@ def transform_post(
     # permanent traceability.
     # cancelled is terminal regardless of recur. A done task only escapes the
     # terminal path when the recurrence reset below actually fires, and that
-    # reset is gated on parse_recur_interval() — so gate the *completed stamp*
+    # reset is gated on resets_on_done() — so gate the *completed stamp*
     # on the same parse rather than on the truthiness of recur:. Values the
     # parser rejects (malformed strings, and cron expressions, which are
     # documented-valid but not yet computed) leave the task sitting in done, so
@@ -389,11 +445,7 @@ def transform_post(
     # values are not a recurrence at all, so they are cleaned like any terminal
     # task.
     recur = post.metadata.get("recur")
-    _will_recur = (
-        post.metadata.get("state") == "done"
-        and recur is not None
-        and parse_recur_interval(str(recur)) is not None
-    )
+    _will_recur = post.metadata.get("state") == "done" and resets_on_done(recur)
     _recur_is_valid = recur is not None and is_valid_recur_value(str(recur))
     _is_terminal_nonrecurring = post.metadata.get("state") == "cancelled" or (
         post.metadata.get("state") == "done" and not _will_recur
@@ -412,6 +464,11 @@ def transform_post(
             # really stuck?" and is meaningless once the task is closed.
             "first_waiting_since",
             "waiting_spell_count",
+            # Wait-review handles from a waiting spell: a terminal task has no
+            # wait left to review or recheck (TASKS.md: terminal tasks carry no
+            # wait fields).
+            "review_by",
+            "recheck_after",
         )
         # An explicit value for a field the strip is about to drop would be
         # reported as a successful edit while writing nothing. Refuse instead;
@@ -486,11 +543,7 @@ def transform_post(
 
     if any(op == "set" and field == "state" and value == "done" for op, field, value in changes):
         recur = post.metadata.get("recur")
-        if (
-            post.metadata.get("state") == "done"
-            and recur
-            and parse_recur_interval(str(recur)) is not None
-        ):
+        if post.metadata.get("state") == "done" and resets_on_done(recur):
             next_wait = advance_wait(parse_wait(post.metadata.get("wait")), str(recur), now=now)
             wait_iso = next_wait.isoformat()
             post.metadata.update(
@@ -628,16 +681,68 @@ def untick_checklist(content: str) -> str:
 def mutation_lock(path: Path) -> Iterator[None]:
     # A stable separate inode must survive os.replace. Locking the task inode
     # would allow a waiter and a new opener to lock different generations.
+    # The lock lives beside the task, not under $TMPDIR: sandboxed shells and
+    # PrivateTmp= services see different temp dirs, but every writer shares the
+    # task's own directory.
     canonical = path.resolve()
-    directory = Path(tempfile.gettempdir()) / f"gptodo-mutations-{os.getuid()}"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    lock_path = directory / (hashlib.sha256(os.fsencode(canonical)).hexdigest() + ".lock")
-    with lock_path.open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    if not os.access(canonical.parent, os.W_OK):
+        # Nobody can os.replace a task here as this user, so there is no write
+        # to serialize; keep dry runs working on read-only checkouts.
+        yield
+        return
+    # Whoever may write tasks here must be able to lock them, so the lock dir
+    # takes the task dir's group and mode instead of the creator's umask.
+    parent = canonical.parent.stat()
+    directory = canonical.parent / LOCK_DIR_NAME
+    try:
+        directory.mkdir()
+        created = True
+    except FileExistsError:
+        created = False
+    # The dir is group-writable without a sticky bit, so a group member may have
+    # swapped it, its .gitignore or the lock file for a symlink or FIFO. Pin the
+    # directory by fd (never follow it) and create everything through that fd.
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if created:
+            with suppress(OSError):  # not a member of that group
+                os.fchown(dir_fd, -1, parent.st_gid)
+            os.fchmod(dir_fd, parent.st_mode & 0o2777)
+        # Create-only: an existing .gitignore (or a planted symlink) is left alone.
+        with suppress(FileExistsError):
+            ignore_fd = os.open(
+                ".gitignore",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o666,
+                dir_fd=dir_fd,
+            )
+            with os.fdopen(ignore_fd, "w", encoding="utf-8") as handle:
+                handle.write("*\n")
+                os.fchmod(handle.fileno(), parent.st_mode & 0o666)
+        # Hashed so a name near NAME_MAX still fits. Lock files are never
+        # deleted: unlinking one would split its waiters across two inodes.
+        lock_name = hashlib.sha256(os.fsencode(canonical.name)).hexdigest() + ".lock"
+        # flock needs no write access, so another user's lock file works
+        # read-only. O_NOFOLLOW|O_NONBLOCK: never follow or block on a planted
+        # symlink or FIFO.
+        fd = os.open(
+            lock_name,
+            os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o666,
+            dir_fd=dir_fd,
+        )
+    finally:
+        os.close(dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "task lock is not a regular file", lock_name)
+        if info.st_uid == os.geteuid():
+            os.fchmod(fd, parent.st_mode & 0o666)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # releases the lock
 
 
 def _write_atomic(path: Path, text: str) -> None:

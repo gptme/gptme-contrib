@@ -345,7 +345,7 @@ def test_claude_code_executor_basic_execution():
     """Test basic Claude Code execution."""
     executor = ClaudeCodeExecutor()
 
-    with patch("subprocess.run") as mock_run:
+    with patch("gptme_runloops.utils.executor.run_captured") as mock_run:
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
         result = executor.execute(
@@ -370,7 +370,7 @@ def test_claude_code_executor_strips_claudecode_env():
     """Test that CLAUDECODE env vars are removed for nesting."""
     executor = ClaudeCodeExecutor()
 
-    with patch("subprocess.run") as mock_run:
+    with patch("gptme_runloops.utils.executor.run_captured") as mock_run:
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
         with patch.dict(
@@ -393,7 +393,7 @@ def test_claude_code_executor_model_override():
     """Test model override is passed to claude CLI."""
     executor = ClaudeCodeExecutor()
 
-    with patch("subprocess.run") as mock_run:
+    with patch("gptme_runloops.utils.executor.run_captured") as mock_run:
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
         executor.execute(
@@ -419,7 +419,7 @@ def test_claude_code_executor_system_prompt():
         tmp_path = f.name
 
     try:
-        with patch("subprocess.run") as mock_run:
+        with patch("gptme_runloops.utils.executor.run_captured") as mock_run:
             mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
             executor.execute(
@@ -439,7 +439,7 @@ def test_claude_code_executor_timeout():
     """Test timeout handling in Claude Code executor."""
     executor = ClaudeCodeExecutor()
 
-    with patch("subprocess.run") as mock_run:
+    with patch("gptme_runloops.utils.executor.run_captured") as mock_run:
         mock_run.side_effect = subprocess.TimeoutExpired(cmd="claude", timeout=60)
 
         result = executor.execute(
@@ -457,7 +457,7 @@ def test_claude_code_executor_failure():
     """Test non-zero exit code handling."""
     executor = ClaudeCodeExecutor()
 
-    with patch("subprocess.run") as mock_run:
+    with patch("gptme_runloops.utils.executor.run_captured") as mock_run:
         mock_run.return_value = MagicMock(
             returncode=1, stdout="error output", stderr=""
         )
@@ -470,23 +470,6 @@ def test_claude_code_executor_failure():
 
         assert not result.success
         assert result.exit_code == 1
-
-
-def test_claude_code_executor_uses_devnull_stdin():
-    """Test that stdin is /dev/null to prevent SIGSTOP in tmux."""
-    executor = ClaudeCodeExecutor()
-
-    with patch("subprocess.run") as mock_run:
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-
-        executor.execute(
-            prompt="test",
-            workspace=Path("/tmp"),
-            timeout=60,
-        )
-
-        call_kwargs = mock_run.call_args[1]
-        assert call_kwargs["stdin"] == subprocess.DEVNULL
 
 
 # --- Registry tests ---
@@ -653,7 +636,7 @@ def test_claude_code_executor_warns_on_tools():
     """Test that ClaudeCodeExecutor logs a warning when 'tools' is passed."""
     executor = ClaudeCodeExecutor()
 
-    with patch("subprocess.run") as mock_run:
+    with patch("gptme_runloops.utils.executor.run_captured") as mock_run:
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
         with patch("gptme_runloops.utils.executor.logger") as mock_logger:
@@ -674,7 +657,7 @@ def test_claude_code_executor_warns_on_tool_format():
     """Test that ClaudeCodeExecutor logs a warning when 'tool_format' is passed."""
     executor = ClaudeCodeExecutor()
 
-    with patch("subprocess.run") as mock_run:
+    with patch("gptme_runloops.utils.executor.run_captured") as mock_run:
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
         with patch("gptme_runloops.utils.executor.logger") as mock_logger:
@@ -694,7 +677,7 @@ def test_claude_code_executor_no_warn_without_tools():
     """Test that ClaudeCodeExecutor does NOT warn when tools/tool_format not passed."""
     executor = ClaudeCodeExecutor()
 
-    with patch("subprocess.run") as mock_run:
+    with patch("gptme_runloops.utils.executor.run_captured") as mock_run:
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
         with patch("gptme_runloops.utils.executor.logger") as mock_logger:
@@ -742,7 +725,7 @@ def test_grok_build_executor_is_available_from_home_fallback(monkeypatch, tmp_pa
 def test_grok_build_executor_basic_execution():
     executor = GrokBuildExecutor()
 
-    with patch("subprocess.run") as mock_run:
+    with patch("gptme_runloops.utils.executor.run_captured") as mock_run:
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
         with patch(
@@ -782,7 +765,7 @@ def test_grok_build_executor_system_prompt():
         tmp_path = f.name
 
     try:
-        with patch("subprocess.run") as mock_run:
+        with patch("gptme_runloops.utils.executor.run_captured") as mock_run:
             mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
             with patch(
@@ -805,7 +788,7 @@ def test_grok_build_executor_system_prompt():
 def test_grok_build_executor_timeout():
     executor = GrokBuildExecutor()
 
-    with patch("subprocess.run") as mock_run:
+    with patch("gptme_runloops.utils.executor.run_captured") as mock_run:
         mock_run.side_effect = subprocess.TimeoutExpired(cmd="grok", timeout=60)
 
         with patch(
@@ -821,26 +804,6 @@ def test_grok_build_executor_timeout():
         assert not result.success
         assert result.exit_code == 124
         assert result.timed_out
-
-
-def test_grok_build_executor_uses_devnull_stdin():
-    executor = GrokBuildExecutor()
-
-    with patch("subprocess.run") as mock_run:
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-
-        with patch(
-            "gptme_runloops.utils.executor._resolve_grok_build_binary"
-        ) as mock_bin:
-            mock_bin.return_value = "/usr/bin/grok"
-            executor.execute(
-                prompt="test",
-                workspace=Path("/tmp"),
-                timeout=60,
-            )
-
-        call_kwargs = mock_run.call_args[1]
-        assert call_kwargs["stdin"] == subprocess.DEVNULL
 
 
 def test_execute_gptme_timeout_kills_gptme_not_just_the_wrapper(tmp_path, monkeypatch):

@@ -30,6 +30,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, TypedDict
 
+from .record import SessionRecord
 from .store import SessionStore
 
 logger = logging.getLogger(__name__)
@@ -1177,6 +1178,12 @@ def _store_judge_meta(record: Any, meta: JudgeMetadata | None) -> None:
         legacy_fields["llm_judge_meta"] = normalized
 
 
+def _row_key(record: SessionRecord) -> tuple[str, str | None]:
+    """Identify a stored row; a timestamp invented on load differs every time."""
+    invented = "timestamp" in record._store_invented
+    return record.session_id, None if invented else record.timestamp
+
+
 def write_alignment_grade(
     *,
     session_id: str,
@@ -1213,13 +1220,21 @@ def write_alignment_grade(
             traj_ref_path = sessions_dir / f"{session_id}.trajectory_ref.json"
             if traj_ref_path.exists():
                 try:
-                    traj_ref = json.loads(traj_ref_path.read_text())
-                    if not record.trajectory_path and traj_ref.get("trajectory_path"):
-                        record.trajectory_path = traj_ref["trajectory_path"]
-                    backend = traj_ref.get("backend")
-                    if backend and (not record.harness or record.harness == "unknown"):
-                        record.harness = backend
-                except (json.JSONDecodeError, OSError):
+                    traj_ref = json.loads(traj_ref_path.read_text(encoding="utf-8"))
+                    if isinstance(traj_ref, dict):
+                        # Both fields are str on the record; a sidecar holding
+                        # another type (list, int) must not be persisted as-is.
+                        ref_path = traj_ref.get("trajectory_path")
+                        if not record.trajectory_path and ref_path and isinstance(ref_path, str):
+                            record.trajectory_path = ref_path
+                        backend = traj_ref.get("backend")
+                        if (
+                            backend
+                            and isinstance(backend, str)
+                            and (not record.harness or record.harness == "unknown")
+                        ):
+                            record.harness = backend
+                except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                     pass
 
         score = normalized.get("score")
@@ -1279,8 +1294,41 @@ def write_alignment_grade(
                 session_id,
                 exc,
             )
-        store.rewrite(records)
-        return True
+        # Rotation may have archived rows since load_all(), and rewrite()
+        # supersedes same-id rows it isn't given. So write only this session's
+        # rows that are still in the active file, and take that set from the
+        # file under the lock rather than from the pre-lock snapshot. Rotation
+        # goes by timestamp, so match on it.
+        with store.lock():
+            # A row appended for this id after load_all() is absent from the
+            # snapshot; passing the snapshot alone would drop it. Rows read here
+            # are unmodified, so rewrite() writes nothing for them.
+            rows = [r for r in store.iter_all() if r.session_id == session_id]
+            key = _row_key(record)
+            # ``_row_key`` is not unique: rows sharing a session ID and
+            # timestamp (or both missing a stored timestamp) collapse onto the
+            # same key. Only the graded row may be replaced, or the others
+            # would be overwritten with its content.
+            #
+            # The first match is the graded row: ``record`` comes from
+            # ``load_all()``, which grades the first record with this id, and
+            # ``iter_all()`` yields the same rows in the same file order. Two
+            # rows that share a key are also archived together — rotation cuts
+            # on the stored timestamp, and rows without one are kept active —
+            # so a key match cannot survive its graded row.
+            graded = next((i for i, r in enumerate(rows) if _row_key(r) == key), None)
+            if graded is not None:
+                store.rewrite([record if i == graded else r for i, r in enumerate(rows)])
+                return True
+        # The graded row is gone. Don't retry onto a sibling that shares the
+        # session ID: the verdict was computed from the archived row's
+        # trajectory, so stamping it on another row would grade the wrong
+        # record (and overwrite its own grade if it has one). Returning False
+        # matches the result for a session that isn't in the store. Reaching
+        # here proves the row was in load_all(), so warn even when no row for
+        # this id remains: that is the archived case, not "never stored".
+        logger.warning("Row for %s was archived while judging; grade not saved", session_id)
+        return False
     return False
 
 

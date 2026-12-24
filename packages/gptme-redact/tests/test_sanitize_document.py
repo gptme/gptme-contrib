@@ -357,3 +357,94 @@ def test_does_not_modify_input():
     snapshot = text
     scan_document(text)
     assert text == snapshot
+
+
+class TestSanitizeDocCliEncodingFailClosed:
+    """CLI sanitize-doc must refuse UTF-16 / NUL-byte inputs fail-closed (#3424)."""
+
+    def test_utf16le_formula_file_refused(self, tmp_path, capsys):
+        from redact.cli import main
+
+        payload = '=HYPERLINK("http://evil.example", "click")\n'
+        p_utf8 = tmp_path / "formula_utf8.md"
+        p_utf16 = tmp_path / "formula_utf16le.md"
+        p_utf8.write_bytes(payload.encode("utf-8"))
+        p_utf16.write_bytes(payload.encode("utf-16-le"))
+
+        assert main(["sanitize-doc", str(p_utf8)]) == 2
+        capsys.readouterr()
+
+        assert main(["sanitize-doc", str(p_utf16)]) == 2
+        err = capsys.readouterr().err
+        assert "NUL bytes" in err
+
+    def test_utf16le_formula_stdin_refused(self, monkeypatch, capsys):
+        import io
+
+        from redact.cli import main
+
+        payload = '=HYPERLINK("http://evil.example", "click")\n'.encode("utf-16-le")
+        fake_stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
+        monkeypatch.setattr("sys.stdin", fake_stdin)
+
+        assert main(["sanitize-doc", "-"]) == 2
+        err = capsys.readouterr().err
+        assert "NUL bytes" in err
+
+    def test_utf16_bom_file_refused(self, tmp_path, capsys):
+        from redact.cli import main
+
+        p_bom = tmp_path / "formula_utf16_bom.md"
+        p_bom.write_bytes('=HYPERLINK("http://evil.example", "x")\n'.encode("utf-16"))
+
+        assert main(["sanitize-doc", str(p_bom)]) == 2
+        err = capsys.readouterr().err
+        assert "not valid UTF-8" in err
+
+    def test_json_refusal_still_prints_blocked_report(self, tmp_path, capsys):
+        from redact.cli import main
+
+        p = tmp_path / "formula_utf16le.md"
+        p.write_bytes('=HYPERLINK("http://evil.example", "x")\n'.encode("utf-16-le"))
+
+        assert main(["sanitize-doc", "--json", str(p)]) == 2
+        out, err = capsys.readouterr()
+        assert "NUL bytes" in err
+        report = json.loads(out)
+        assert report["blocked"] is True
+        assert report["findings"] == []
+
+    def test_json_refusal_on_utf16_bom_file(self, tmp_path, capsys):
+        from redact.cli import main
+
+        p = tmp_path / "formula_utf16_bom.md"
+        p.write_bytes('=HYPERLINK("http://evil.example", "x")\n'.encode("utf-16"))
+
+        assert main(["sanitize-doc", "--json", str(p)]) == 2
+        assert json.loads(capsys.readouterr().out)["blocked"] is True
+
+
+class TestRedactCliJsonRefusal:
+    """`redact --json` must keep the stdout contract when input is refused."""
+
+    def test_json_refusal_on_utf16le_prints_blocked_report(self, tmp_path, capsys):
+        from redact.cli import main
+
+        p = tmp_path / "secret_utf16le.txt"
+        p.write_bytes("api_key = sk-test-1234567890abcdef\n".encode("utf-16-le"))
+
+        assert main(["--json", str(p)]) == 2
+        out, err = capsys.readouterr()
+        assert "NUL bytes" in err
+        report = json.loads(out)
+        assert report["blocked"] is True
+        assert report["findings"] == []
+
+    def test_json_refusal_on_utf16_bom_prints_blocked_report(self, tmp_path, capsys):
+        from redact.cli import main
+
+        p = tmp_path / "secret_utf16_bom.txt"
+        p.write_bytes("api_key = sk-test-1234567890abcdef\n".encode("utf-16"))
+
+        assert main(["--json", str(p)]) == 2
+        assert json.loads(capsys.readouterr().out)["blocked"] is True

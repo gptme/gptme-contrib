@@ -360,7 +360,9 @@ def _read_tail_lines(path: Path, max_bytes: int = _HISTORY_TAIL_BYTES) -> list[s
             data = data[first_nl + 1 :]
         else:
             return []
-    return data.decode("utf-8", errors="replace").splitlines()
+    # JSONL: split on "\n" only; str.splitlines() also breaks on U+2028 etc.,
+    # which the writer emits unescaped inside records.
+    return data.decode("utf-8", errors="replace").split("\n")
 
 
 def load_callback_candidate(

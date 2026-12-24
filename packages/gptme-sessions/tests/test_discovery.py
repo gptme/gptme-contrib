@@ -868,12 +868,15 @@ def test_discover_pi_sessions_uses_global_settings_session_dir(
 
 
 def test_discover_pi_sessions_isolates_recursive_settings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    recursive_json: str,
 ) -> None:
     agent = tmp_path / "agent"
     sessions = agent / "sessions"
     agent.mkdir()
-    (agent / "settings.json").write_text("[" * 10000 + "0" + "]" * 10000)
+    (agent / "settings.json").write_text(recursive_json)
     session = _make_pi_session(
         sessions,
         "default.jsonl",
@@ -1085,9 +1088,8 @@ def test_discover_pi_sessions_rejects_malformed_native_json(
     [
         "NaN",
         "1e400",
-        "[" * 10000 + "0" + "]" * 10000,
     ],
-    ids=["nonfinite-constant", "nonfinite-exponent", "recursive"],
+    ids=["nonfinite-constant", "nonfinite-exponent"],
 )
 def test_discover_pi_sessions_isolates_strict_json_failures(
     tmp_path: Path,
@@ -1109,6 +1111,42 @@ def test_discover_pi_sessions_isolates_strict_json_failures(
         + '{"type":"custom","id":"bad","parentId":null,'
         + '"timestamp":"2026-03-05T10:00:01Z","value":'
         + invalid_value
+        + "}\n"
+    )
+    valid = _make_pi_session(
+        tmp_path,
+        "valid.jsonl",
+        "2026-03-05T11:00:00Z",
+        "pi-valid",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = discover_pi_sessions(date(2026, 3, 5), date(2026, 3, 5), pi_dir=tmp_path)
+
+    assert result == [valid.resolve()]
+    assert "invalid JSON on line 2" in caplog.text
+
+
+def test_discover_pi_sessions_isolates_recursive_json_failure(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    recursive_json: str,
+) -> None:
+    malformed = tmp_path / "recursive-json-failure.jsonl"
+    malformed.write_text(
+        json.dumps(
+            {
+                "type": "session",
+                "version": 3,
+                "id": "recursive-json-failure",
+                "timestamp": "2026-03-05T10:00:00Z",
+                "cwd": "/workspace",
+            }
+        )
+        + "\n"
+        + '{"type":"custom","id":"bad","parentId":null,'
+        + '"timestamp":"2026-03-05T10:00:01Z","value":'
+        + recursive_json
         + "}\n"
     )
     valid = _make_pi_session(
@@ -1505,6 +1543,22 @@ class TestExtractProject:
         project_dir.mkdir()
         jsonl = project_dir / "session.jsonl"
         jsonl.touch()
+        assert extract_project("claude-code", jsonl) == "/Users/erb/myproject"
+
+    def test_cc_prefers_transcript_cwd(self, tmp_path: Path) -> None:
+        """claude-code: a hyphenated workspace can't be decoded from the dir name."""
+        project_dir = tmp_path / "-Users-erb-my-project"
+        project_dir.mkdir()
+        jsonl = project_dir / "session.jsonl"
+        jsonl.write_text(json.dumps({"type": "user", "cwd": "/Users/erb/my-project"}) + "\n")
+        assert extract_project("claude-code", jsonl) == "/Users/erb/my-project"
+
+    def test_cc_ignores_cwd_of_moved_session(self, tmp_path: Path) -> None:
+        """claude-code: a cwd that doesn't match the project dir is not its project."""
+        project_dir = tmp_path / "-Users-erb-myproject"
+        project_dir.mkdir()
+        jsonl = project_dir / "session.jsonl"
+        jsonl.write_text(json.dumps({"type": "user", "cwd": "/tmp/elsewhere"}) + "\n")
         assert extract_project("claude-code", jsonl) == "/Users/erb/myproject"
 
     def test_gptme_reads_workspace(self, tmp_path: Path) -> None:

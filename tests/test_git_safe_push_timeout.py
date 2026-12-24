@@ -141,6 +141,16 @@ def _run(repo, **overrides) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _assert_locks_free(repo) -> None:
+    for name in ("push.lock", "commit.lock"):
+        taken = subprocess.run(
+            ["flock", "--nonblock", str(repo["local"] / ".git" / name), "true"],
+            capture_output=True,
+            timeout=30,
+        )
+        assert taken.returncode == 0, f"{name} still held after the wrapper exited"
+
+
 def test_hung_push_times_out_and_reports_no_progress(repo):
     local_head = _git(repo["local"], "rev-parse", "HEAD", env=repo["env"]).strip()
     remote_head = _git(repo["remote"], "rev-parse", "main", env=repo["env"]).strip()
@@ -333,12 +343,7 @@ def test_term_resistant_push_is_killed_and_releases_lock(repo):
         except subprocess.TimeoutExpired:
             pytest.fail("TERM-resistant push exceeded timeout plus kill grace")
         assert rc == 2
-        lock = repo["local"] / ".git" / "commit.lock"
-        result = subprocess.run(
-            ["flock", "--nonblock", str(lock), "true"],
-            timeout=5,
-        )
-        assert result.returncode == 0, "push descendant retained the commit lock"
+        _assert_locks_free(repo)
     finally:
         if pid_file.exists():
             try:
@@ -350,23 +355,23 @@ def test_term_resistant_push_is_killed_and_releases_lock(repo):
         proc.wait(timeout=5)
 
 
-def test_push_does_not_inherit_commit_lock_fd(repo):
-    """A hook/transport must not retain the parent's flock if it outlives Git."""
+@pytest.mark.parametrize("command", ["fetch", "push"])
+def test_network_children_do_not_inherit_lock_fds(repo, command):
+    """A hook/transport must not retain the parent's flocks if it outlives Git."""
     shim = Path(repo["env"]["PATH"].split(os.pathsep)[0]) / "git"
+    leak = repo["local"].parent / "leaked"
     shim.write_text(
         "#!/bin/bash\n"
-        'if [ "${1:-}" = "push" ]; then\n'
-        "    if { true >&9; } 2>/dev/null; then\n"
-        "        echo inherited-lock-fd >&2\n"
-        "        exit 99\n"
+        f'if [ "${{1:-}}" = "{command}" ]; then\n'
+        "    if { true >&8; } 2>/dev/null || { true >&9; } 2>/dev/null; then\n"
+        f'        touch "{leak}"\n'
         "    fi\n"
-        "    exit 0\n"
         "fi\n"
         f'exec "{REAL_GIT}" "$@"\n'
     )
-    result = _run(repo)
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30")
     assert result.returncode == 0, result.stderr
-    assert "inherited-lock-fd" not in result.stderr
+    assert not leak.exists(), f"git {command} inherited a lock fd"
 
 
 def test_timeout_after_publication_reports_uncertainty(repo):
@@ -418,7 +423,7 @@ def _hang_on_fetch_shim(repo) -> Path:
 
 
 def test_hung_fetch_under_lock_times_out_before_any_push(repo):
-    """The fetch runs while the commit lock is held; a dead one must not freeze it."""
+    """The fetch runs while the push lock is held; a dead one must not freeze it."""
     _hang_on_fetch_shim(repo)
     local_head = _git(repo["local"], "rev-parse", "HEAD", env=repo["env"]).strip()
 
@@ -432,7 +437,7 @@ def test_hung_fetch_under_lock_times_out_before_any_push(repo):
         "git fetch origin main made no progress within 2s" in result.stderr
     ), diagnostic
     assert "local main and the working tree are unchanged" in result.stderr, diagnostic
-    assert "timed out waiting for commit lock" not in result.stderr, diagnostic
+    assert "timed out waiting for" not in result.stderr, diagnostic
     assert "git fetch origin main failed" not in result.stderr, diagnostic
     assert elapsed < 30, diagnostic
     invocations = repo["push_log"].read_text().split()
@@ -442,19 +447,63 @@ def test_hung_fetch_under_lock_times_out_before_any_push(repo):
     )
 
 
-def test_hung_fetch_releases_the_commit_lock(repo):
-    """After the abort a cooperating process can take the lock immediately."""
+def test_hung_fetch_releases_the_locks(repo):
+    """After the abort a cooperating process can take either lock immediately."""
     _hang_on_fetch_shim(repo)
     result = _run(repo, GIT_SAFE_FETCH_TIMEOUT="2")
     assert result.returncode == 2, result.stderr
 
-    lock = repo["local"] / ".git" / "commit.lock"
-    taken = subprocess.run(
-        ["flock", "--nonblock", str(lock), "true"],
-        capture_output=True,
-        timeout=30,
+    _assert_locks_free(repo)
+
+
+def test_fetch_that_loses_the_tracking_ref_lock_is_retried_once(repo):
+    """An unlocked fetch can race a dry-run or git-safe-pull on origin/main."""
+    shim = Path(repo["env"]["PATH"].split(os.pathsep)[0]) / "git"
+    shim.write_text(
+        "#!/bin/bash\n"
+        'if [ "${1:-}" = "fetch" ]; then\n'
+        '    echo "fetch" >> "$TEST_PUSH_LOG"\n'
+        '    if [ "$(grep -c fetch "$TEST_PUSH_LOG")" -eq 1 ]; then\n'
+        '        echo "fatal: cannot lock ref" >&2\n'
+        "        exit 1\n"
+        "    fi\n"
+        "fi\n"
+        f'exec "{REAL_GIT}" "$@"\n'
     )
-    assert taken.returncode == 0, "commit.lock still held after the fetch abort"
+    shim.chmod(0o755)
+
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30", GIT_SAFE_FETCH_RETRY_DELAY="0")
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic
+    assert repo["push_log"].read_text().split().count("fetch") == 2, diagnostic
+    assert _git(repo["local"], "rev-parse", "HEAD", env=repo["env"]) == _git(
+        repo["remote"], "rev-parse", "main", env=repo["env"]
+    )
+
+
+def test_checkout_leaving_trunk_during_the_unlocked_fetch_is_not_published(repo):
+    """The branch is rechecked under the commit lock, before HEAD is read."""
+    shim = Path(repo["env"]["PATH"].split(os.pathsep)[0]) / "git"
+    shim.write_text(
+        "#!/bin/bash\n"
+        'if [ "${1:-}" = "fetch" ]; then\n'
+        f'    "{REAL_GIT}" checkout -q -b feature\n'
+        "fi\n"
+        'if [ "${1:-}" = "push" ]; then\n'
+        '    echo "push" >> "$TEST_PUSH_LOG"\n'
+        "    exit 0\n"
+        "fi\n"
+        f'exec "{REAL_GIT}" "$@"\n'
+    )
+    shim.chmod(0o755)
+
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30")
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 2, diagnostic
+    assert "checkout left 'main' before the push" in result.stderr, diagnostic
+    assert not repo["push_log"].exists() or "push" not in repo["push_log"].read_text()
 
 
 def test_fetch_bound_defaults_to_push_bound(repo):
@@ -470,3 +519,167 @@ def test_invalid_fetch_timeout_is_rejected(repo):
     assert result.returncode == 2
     assert "GIT_SAFE_FETCH_TIMEOUT must be a non-negative integer" in result.stderr
     assert repo["push_log"].exists() is False
+
+
+def _push_shim(repo, body: str) -> None:
+    """Replace the hanging shim: run BODY on push, then delegate to the real git."""
+    shim = Path(repo["env"]["PATH"].split(os.pathsep)[0]) / "git"
+    shim.write_text(
+        "#!/bin/bash\n"
+        'if [ "${1:-}" = "push" ]; then\n'
+        '    echo "push" >> "$TEST_PUSH_LOG"\n'
+        f"{body}"
+        "fi\n"
+        f'exec "{REAL_GIT}" "$@"\n'
+    )
+    shim.chmod(0o755)
+
+
+# What git-safe-commit does while a push is in flight: take the lock, commit.
+COMMIT_DURING_PUSH = (
+    f'    flock --nonblock .git/commit.lock "{REAL_GIT}" commit -q --allow-empty '
+    "-m 'during push' || exit 97\n"
+)
+
+
+def test_commits_can_land_during_a_fast_forward_push(repo):
+    """The push publishes the commit it read; a commit made meanwhile stays local."""
+    before = _git(repo["local"], "rev-parse", "HEAD", env=repo["env"])
+    _push_shim(repo, COMMIT_DURING_PUSH)
+
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30")
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic
+    assert _git(repo["remote"], "rev-parse", "main", env=repo["env"]) == before
+    assert _git(repo["local"], "rev-parse", "HEAD^", env=repo["env"]) == before
+    assert "1 newer local commit(s) landed during the push" in result.stdout, diagnostic
+
+
+def test_fast_forward_push_publishes_the_commit_it_read_not_the_rewritten_tip(repo):
+    """Only the commit read under the lock goes out, never what the branch becomes.
+
+    Pins that the push names the SHA read under commit.lock (the remote ends at
+    `before`), so a commit the branch holds only transiently, such as the one
+    git-safe-commit reverts inside its own lock hold, cannot be published by a
+    push that resolved the branch name later.
+    """
+    before = _git(repo["local"], "rev-parse", "HEAD", env=repo["env"])
+    _push_shim(
+        repo,
+        f'    flock --nonblock .git/commit.lock "{REAL_GIT}" commit -q --amend '
+        "-m 'rewritten during push' || exit 97\n",
+    )
+
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30")
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic
+    assert _git(repo["remote"], "rev-parse", "main", env=repo["env"]) == before
+    assert _git(repo["local"], "rev-parse", "HEAD", env=repo["env"]) != before
+    assert "no longer contains the published commit" in result.stderr, diagnostic
+
+
+def test_checking_out_another_branch_during_a_fast_forward_push_is_not_reported(repo):
+    """The post-push report follows the trunk ref, not whatever HEAD is by then."""
+    before = _git(repo["local"], "rev-parse", "HEAD", env=repo["env"])
+    _push_shim(
+        repo,
+        f'    flock --nonblock .git/commit.lock "{REAL_GIT}" checkout -q --orphan other || exit 97\n'
+        f'    flock --nonblock .git/commit.lock "{REAL_GIT}" commit -q --allow-empty '
+        "-m 'unrelated' || exit 97\n",
+    )
+
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30")
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic
+    assert _git(repo["remote"], "rev-parse", "main", env=repo["env"]) == before
+    assert "newer local commit" not in result.stdout, diagnostic
+    assert "no longer contains" not in result.stderr, diagnostic
+
+
+def test_pre_push_hook_sees_the_commit_and_the_trunk_ref_on_the_fast_path(repo):
+    """Hooks key on remote_ref and local_sha; local_ref is a SHA, not a branch name."""
+    hooks = repo["local"].parent / "hooks"
+    hooks.mkdir()
+    hook = hooks / "pre-push"
+    hook.write_text("#!/bin/bash\n" 'cat >> "$TEST_HOOK_LOG"\n')
+    hook.chmod(0o755)
+    env = dict(repo["env"])
+    for key, value in list(env.items()):
+        if value == os.devnull and key.startswith("GIT_CONFIG_VALUE_"):
+            if env[key.replace("VALUE", "KEY")] == "core.hooksPath":
+                env[key] = str(hooks)
+    hook_log = repo["local"].parent / "hook.log"
+    env["TEST_HOOK_LOG"] = str(hook_log)
+    _push_shim(repo, "")
+    before = _git(repo["local"], "rev-parse", "HEAD", env=env).strip()
+
+    result = subprocess.run(
+        [str(SCRIPT)],
+        cwd=repo["local"],
+        env={**env, "GIT_SAFE_PUSH_TIMEOUT": "30"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic
+    local_ref, local_sha, remote_ref, _remote_sha = hook_log.read_text().split()
+    assert (local_ref, local_sha, remote_ref) == (before, before, "refs/heads/main")
+
+
+def test_lost_race_publishes_commits_made_during_the_push(repo):
+    """The fallback rereads trunk under the lock and keeps that lock to the end."""
+    upstream = repo["local"].parent / "upstream"
+    _git(upstream.parent, "clone", str(repo["remote"]), str(upstream), env=repo["env"])
+    (upstream / "remote.txt").write_text("remote\n")
+    _git(upstream, "add", "-A", env=repo["env"])
+    _git(upstream, "commit", "-m", "remote work", env=repo["env"])
+    _push_shim(
+        repo,
+        '    if [ "$(wc -l < "$TEST_PUSH_LOG")" -eq 1 ]; then\n'
+        f'        "{REAL_GIT}" -C "{upstream}" push -q origin main || exit 96\n'
+        "        echo during > during.txt\n"
+        f'        "{REAL_GIT}" add during.txt\n'
+        f"    {COMMIT_DURING_PUSH}"
+        "    elif flock --nonblock .git/commit.lock true; then\n"
+        "        exit 95\n"
+        "    fi\n",
+    )
+
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30")
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic
+    assert repo["push_log"].read_text().split().count("push") == 2, diagnostic
+    files = _git(repo["remote"], "ls-tree", "--name-only", "main", env=repo["env"])
+    assert {"local.txt", "remote.txt", "during.txt"} <= set(files.split()), diagnostic
+    assert _git(repo["local"], "rev-parse", "HEAD", env=repo["env"]) == _git(
+        repo["remote"], "rev-parse", "main", env=repo["env"]
+    )
+    assert not _git(repo["local"], "status", "--porcelain", env=repo["env"])
+
+
+def test_concurrent_publishers_are_serialized(repo):
+    """A second publisher waits on push.lock instead of racing the first."""
+    _push_shim(repo, "    sleep 1\n")
+    env = {**repo["env"], "GIT_SAFE_PUSH_TIMEOUT": "30"}
+    procs = [
+        subprocess.Popen(
+            [str(SCRIPT)],
+            cwd=repo["local"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for _ in range(2)
+    ]
+    outputs = [proc.communicate(timeout=60)[0] for proc in procs]
+
+    assert [proc.returncode for proc in procs] == [0, 0], outputs
+    assert repo["push_log"].read_text().split().count("push") == 1, outputs
+    assert any("Already in sync" in output for output in outputs), outputs

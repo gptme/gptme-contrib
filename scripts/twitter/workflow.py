@@ -98,6 +98,9 @@ from twitter.llm import (
     process_tweet,
     verify_draft,
 )
+from twitter.mentions_window import mentions_window
+from twitter.pm_mentions import pm_defers as _pm_defers
+from twitter.reply_coverage import find_replies_covering_message
 from twitter.twitter import (
     POST_DEDUP_TTL,
     DailyReadLimitReached,
@@ -197,16 +200,31 @@ def is_tweet_cached(tweet_id: str) -> bool:
 
 
 def save_to_cache(
-    tweet_id: str, eval_result, response=None, thread_context: list[dict] | None = None
+    tweet_id: str,
+    eval_result,
+    response=None,
+    thread_context: list[dict] | None = None,
+    context_backfilled: bool = False,
+    tweet: dict | None = None,
 ) -> None:
-    """Save tweet processing results and the context used to produce them."""
+    """Save results and context; ``context_backfilled``: fetched after the response.
+
+    ``tweet`` is the evaluated tweet's own record. A standalone post has no
+    ``thread_context``, so without it the cache holds no text or author at all.
+    """
     cache_path = get_cache_path(tweet_id)
     cache_data = {
         "tweet_id": tweet_id,
         "processed_at": datetime.now().isoformat(),
+        "tweet": (
+            {k: tweet.get(k) for k in ("id", "text", "author", "created_at")}
+            if tweet
+            else None
+        ),
         "evaluation": asdict(eval_result) if eval_result else None,
         "response": asdict(response) if response else None,
         "thread_context": thread_context,
+        "thread_context_backfilled": context_backfilled,
     }
 
     with open(cache_path, "w") as f:
@@ -233,6 +251,14 @@ def load_cached_thread_context(tweet_id: str) -> list[dict] | None:
     with open(cache_path) as f:
         thread_context = json.load(f).get("thread_context")
     return thread_context if isinstance(thread_context, list) else None
+
+
+def cached_context_was_backfilled(tweet_id: str) -> bool:
+    """Whether the cached thread context was fetched after the response."""
+    cache_path = get_cache_path(tweet_id)
+    if not cache_path.exists():
+        return False
+    return bool(json.loads(cache_path.read_text()).get("thread_context_backfilled"))
 
 
 def _list_draft_files(directory: Path) -> List[Path]:
@@ -1403,6 +1429,14 @@ def draft(
         raise
 
 
+def _find_replies_covering_message(
+    tweet_id: str, statuses: tuple[str, ...] = ("posted", "approved", "new", "review")
+) -> dict[str, list[Path]]:
+    return find_replies_covering_message(
+        TWEETS_DIR, tweet_id, _list_draft_files, TweetDraft.load, statuses
+    )
+
+
 def _check_for_duplicate_replies_internal(draft: TweetDraft) -> dict[str, list[Path]]:
     """Internal utility to check if we already have replies to the same tweet.
 
@@ -1435,6 +1469,13 @@ def _check_for_duplicate_replies_internal(draft: TweetDraft) -> dict[str, list[P
 
         if matching_drafts:
             duplicates[status] = matching_drafts
+
+    # A quote is published without in_reply_to, so no reply can cover it.
+    covering = (
+        {} if draft.quote_tweet_id else _find_replies_covering_message(str(tweet_id))
+    )
+    for status, paths in covering.items():
+        duplicates.setdefault(status, []).extend(paths)
 
     return duplicates
 
@@ -1480,7 +1521,7 @@ def _find_live_duplicate_reply_ids(client, tweet_id: str) -> list[str]:
 @cli.command()
 @click.argument("draft_path", type=click.Path(exists=True))
 def check_for_duplicate_replies(draft_path: str):
-    """Check if we already have replies to the same tweet (CLI command).
+    """Check for replies to the same tweet or message (CLI command).
 
     DRAFT_PATH: Path to the draft file to check for duplicates.
     """
@@ -1491,7 +1532,7 @@ def check_for_duplicate_replies(draft_path: str):
         click.echo("No duplicate replies found.")
         return
 
-    click.echo(f"Found duplicate replies to tweet {draft.in_reply_to}:")
+    click.echo(f"Found replies covering tweet {draft.in_reply_to}:")
     for status, paths in duplicates.items():
         click.echo(f"\n{status.upper()}:")
         for path in paths:
@@ -1571,7 +1612,7 @@ def review(
                     console.print("\n[yellow]⚠ Duplicate Detection:[/yellow]")
                     if "posted" in duplicates:
                         console.print(
-                            f"[red]Already posted {len(duplicates['posted'])} reply(ies) to this tweet"
+                            f"[red]Already posted {len(duplicates['posted'])} reply(ies) covering this tweet"
                         )
                         for dup_path in duplicates["posted"]:
                             dup_draft = TweetDraft.load(dup_path)
@@ -1828,8 +1869,9 @@ def _create_tweet_kwargs(
 
 
 SHARED_DUPLICATE_REASON = (
-    "Already posted: this account replied to/quoted the same target (or posted "
-    f"this exact text) within {POST_DEDUP_TTL // 3600}h, via another posting path"
+    "Already posted: this account replied to/quoted the same target, replied to "
+    "another part of the same message, or posted this exact text "
+    f"(within {POST_DEDUP_TTL // 3600}h), via another posting path"
 )
 
 
@@ -1842,12 +1884,22 @@ def _shared_post_gate(draft: TweetDraft):
     to the same tweet cannot both land, even when they race. Yields a
     ``mark_posted`` callback to call once the main tweet is confirmed created,
     or ``None`` when the target already has a fresh receipt.
+
+    A reply also takes one account-wide reply lock and re-checks message
+    coverage under it. Drafts carry private context, so a per-message key would
+    differ between workers answering halves of one message; replies are few and
+    this keeps them serialized.
     """
-    key = _post_dedup_key(
-        draft.text, draft.in_reply_to, draft.quote_tweet_id, current_account()
-    )
-    with _post_dedup_gate(key, False) as mark_posted:
-        yield mark_posted
+    account = current_account()
+    key = _post_dedup_key(draft.text, draft.in_reply_to, draft.quote_tweet_id, account)
+    with contextlib.ExitStack() as stack:
+        if draft.in_reply_to and not draft.quote_tweet_id:
+            lock = _post_dedup_key("\0reply-messages", None, None, account)
+            stack.enter_context(_post_dedup_gate(lock, True))
+            if _find_replies_covering_message(str(draft.in_reply_to), ("posted",)):
+                yield None
+                return
+        yield stack.enter_context(_post_dedup_gate(key, False))
 
 
 def _reject_shared_duplicate(path: Path, draft: TweetDraft) -> None:
@@ -2020,19 +2072,27 @@ def post(
 
             if "posted" in duplicates or live_duplicate_ids:
                 console.print(
-                    "\n[red]⚠ WARNING: Already posted reply to this tweet![/red]"
+                    "\n[red]⚠ WARNING: Already posted reply covering this tweet![/red]"
                 )
                 if "posted" in duplicates:
                     for dup_path in duplicates["posted"]:
                         dup_draft = TweetDraft.load(dup_path)
                         console.print(
-                            f"[red]  - Posted draft: {dup_draft.text[:80]}...[/red]"
+                            f"[red]  - Posted to {dup_draft.in_reply_to}: {dup_draft.text[:80]}...[/red]"
                         )
                 for live_tweet_id in live_duplicate_ids:
                     console.print(
                         f"[red]  - Live tweet on Twitter: {live_tweet_id}[/red]"
                     )
                 console.print("[red]Skipping duplicate reply.[/red]\n")
+                draft.reject_reason = (
+                    f"Already posted reply covering tweet {draft.in_reply_to}: "
+                    + ", ".join(
+                        [str(p) for p in duplicates.get("posted", [])]
+                        + live_duplicate_ids
+                    )
+                )
+                draft.save(path)
                 move_draft(path, "rejected")
                 continue
 
@@ -2382,6 +2442,19 @@ def process_timeline_tweets(
                     f"@{author_username}; evaluate and cache, skip drafting[/dim]"
                 )
 
+            # The PM mention pipeline answers session-routed mentions, and trusted
+            # mentions it has not classified yet (it runs less often than this loop
+            # polls). Replying here first blocks the session's reply (duplicate
+            # guard). Applied to every source: a followed user's mention of, or reply to,
+            # the account also reaches the home timeline (the same engagement test
+            # as is_reply_restricted).
+            if _pm_defers(
+                tweet_id_str,
+                not reply_blocked and is_trusted_user(author_username),
+            ):
+                console.print(f"[yellow]Skip: {tweet_id_str} is PM-owned or pending")
+                continue
+
             # Prepare tweet data for processing
             tweet_data = {
                 "id": tweet.id,
@@ -2464,6 +2537,7 @@ def process_timeline_tweets(
                     else None
                 )
                 cached_thread_context = load_cached_thread_context(tweet_id_str)
+                backfilled_now = False
                 if (
                     response
                     and cached_thread_context is None
@@ -2487,11 +2561,14 @@ def process_timeline_tweets(
                         )
                         if backfilled_thread_context:
                             cached_thread_context = backfilled_thread_context
+                            backfilled_now = True
                             save_to_cache(
                                 tweet_id_str,
                                 eval_result,
                                 response,
                                 cached_thread_context,
+                                context_backfilled=True,
+                                tweet=tweet_data,
                             )
                         else:
                             console.print(
@@ -2504,6 +2581,8 @@ def process_timeline_tweets(
                 if cached_thread_context:
                     tweet_data["thread_context"] = cached_thread_context
                     tweet_data["context"]["thread_context"] = cached_thread_context
+                    if backfilled_now or cached_context_was_backfilled(tweet_id_str):
+                        tweet_data["thread_context_backfilled"] = True
             else:
                 # Process tweet and cache results, including the exact context used
                 # to produce a response so later cache hits need no network read.
@@ -2516,6 +2595,7 @@ def process_timeline_tweets(
                     eval_result,
                     response,
                     tweet_data.get("thread_context"),
+                    tweet=tweet_data,
                 )
 
                 # Show evaluation result
@@ -2552,6 +2632,18 @@ def process_timeline_tweets(
                     },
                 )
 
+                # Only published replies suppress durable work for another half
+                # of a message. Even approved drafts can expire, be rejected or
+                # fail to post; posting-time deduplication handles queued copies.
+                if draft.in_reply_to is not None and _find_replies_covering_message(
+                    str(draft.in_reply_to), ("posted",)
+                ):
+                    console.print(
+                        f"[yellow]Skipping reply to {draft.in_reply_to}: an existing "
+                        "reply already covers this message"
+                    )
+                    continue
+
                 # Check draft limit before creating main draft
                 # Skip this check for trusted users (they get auto-posted, not drafted)
                 if not (response.type == "reply" and is_trusted_user(author_username)):
@@ -2574,7 +2666,7 @@ def process_timeline_tweets(
                         duplicates = _check_for_duplicate_replies_internal(draft)
                         if "posted" in duplicates:
                             console.print(
-                                f"[yellow]⚠ Skipping auto-post: already posted {len(duplicates['posted'])} reply(ies) to tweet {draft.in_reply_to}"
+                                f"[yellow]⚠ Skipping auto-post: already posted {len(duplicates['posted'])} reply(ies) covering tweet {draft.in_reply_to}"
                             )
                             continue
 
@@ -2950,6 +3042,7 @@ def auto(
             mentions = client.get_users_mentions(
                 me.data.id,
                 max_results=max_tweets,
+                **mentions_window(),
                 tweet_fields=[
                     "created_at",
                     "author_id",
@@ -3243,6 +3336,14 @@ def auto(
                             console.print(
                                 f"[red]  - Live tweet on Twitter: {live_tweet_id}[/red]"
                             )
+                        draft.reject_reason = (
+                            f"Already posted reply covering tweet {draft.in_reply_to}: "
+                            + ", ".join(
+                                [str(p) for p in duplicates.get("posted", [])]
+                                + live_duplicate_ids
+                            )
+                        )
+                        draft.save(path)
                         move_draft(path, "rejected")
                         continue
 

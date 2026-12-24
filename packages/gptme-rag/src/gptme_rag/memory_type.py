@@ -141,21 +141,23 @@ def _glob_match_path(path: str, pattern: str) -> bool:
 # Frontmatter helpers (inline — avoids cross-module dep on task_retrieval)
 # ---------------------------------------------------------------------------
 
+#: Closing fence: ``---`` with optional trailing blanks, then a newline or EOF.
+_FRONTMATTER_END_RE = re.compile(r"\n---[ \t]*(?:\n|\Z)")
+
 
 def _extract_frontmatter(content: str) -> dict[str, Any]:
     """Parse a YAML frontmatter block if present; returns {} on failure."""
-    content = content.replace("\r\n", "\n")
+    content = content.removeprefix("\ufeff").replace("\r\n", "\n")
     if not content.startswith("---\n"):
         return {}
-    end = content.find("\n---\n", 4)
-    if end == -1:
-        # Also accept frontmatter whose closing --- has no trailing newline
-        # (common when editors omit the final newline on save).
-        if content.endswith("\n---"):
-            end = len(content) - 4
-        else:
-            return {}
-    frontmatter_text = content[4:end]
+    # Accept a closing fence with trailing spaces/tabs and one at EOF with no
+    # trailing newline (common when editors omit the final newline on save).
+    # ``lesson_matcher`` and ``task_retrieval`` already allow both, so the
+    # parsers agree on the same file (gptme/gptme-contrib#3587).
+    match = _FRONTMATTER_END_RE.search(content, 4)
+    if match is None:
+        return {}
+    frontmatter_text = content[4 : match.start()]
     try:
         import yaml  # optional — yaml is available in gptme-rag's dependency set
 

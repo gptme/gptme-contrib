@@ -174,13 +174,20 @@ def _count_changes(lines: Sequence[str]) -> tuple[int, int]:
 def _unquote_path(path: str) -> str:
     """Decode Git's C-style quoting as bytes before interpreting UTF-8 octets."""
     if path.startswith('"') and path.endswith('"'):
-        decoded = codecs.escape_decode(path[1:-1].encode("utf-8"))[0]
+        try:
+            decoded = codecs.escape_decode(path[1:-1].encode("utf-8"))[0]
+        except ValueError:
+            # PR content can forge header-looking lines, so a malformed
+            # escape must not crash the review: keep the raw path.
+            return path
         assert isinstance(decoded, bytes)
+        if b"\0" in decoded:
+            return path  # a NUL is never a real path; Path.resolve() raises on it
         return decoded.decode("utf-8", errors="surrogateescape")
     return path
 
 
-def _section_path(lines: Sequence[str]) -> str | None:
+def section_path(lines: Sequence[str]) -> str | None:
     """Post-image path of a section (pre-image for a deletion)."""
     pre: str | None = None
     for line in lines:
@@ -235,7 +242,7 @@ def split_file_sections(diff: str) -> list[FileSection]:
     out: list[FileSection] = []
     for lines in sections:
         added, removed = _count_changes(lines)
-        path = _section_path(lines) if lines[0].startswith("diff --git") else None
+        path = section_path(lines) if lines[0].startswith("diff --git") else None
         out.append(FileSection(path, "".join(lines), added, removed))
     return out
 

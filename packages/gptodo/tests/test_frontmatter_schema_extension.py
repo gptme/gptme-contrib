@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from gptodo import cli as cli_mod
+from gptodo import lint_paths as lint_paths_mod
 from gptodo.cli import cli
 from gptodo.utils import load_tasks
 from gptodo.utils import (
@@ -168,7 +168,8 @@ def test_lint_resolves_schema_once_regardless_of_task_count(
     on every call. It was originally called inside the per-task loop and made
     cheap with an `lru_cache`; the cache was removed in favour of hoisting the
     call, so this pins the hoist. Without it the disk read silently returns to
-    O(tasks).
+    O(tasks). The call now lives in `gptodo.lint_paths`, where the CLI's path
+    resolution and per-repo context moved to keep `cli.py` under its size limit.
     """
     monkeypatch.delenv(EXTRA_FRONTMATTER_FIELDS_ENV, raising=False)
     tasks_dir = tmp_path / "tasks"
@@ -177,14 +178,14 @@ def test_lint_resolves_schema_once_regardless_of_task_count(
         (tasks_dir / f"task-{i}.md").write_text(CLEAN_TASK)
 
     calls = 0
-    real = cli_mod.resolve_known_frontmatter_fields
+    real = lint_paths_mod.resolve_known_frontmatter_fields
 
     def counting(*args, **kwargs):
         nonlocal calls
         calls += 1
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(cli_mod, "resolve_known_frontmatter_fields", counting)
+    monkeypatch.setattr(lint_paths_mod, "resolve_known_frontmatter_fields", counting)
     monkeypatch.chdir(tmp_path)
 
     result = CliRunner().invoke(cli, ["lint"])

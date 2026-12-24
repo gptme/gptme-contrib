@@ -15,7 +15,7 @@ import json
 import math
 import re
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -27,7 +27,8 @@ from .discovery import (
     parse_root_specs,
     session_date_from_path,
 )
-from .index_cli import index_commands
+from .active_cli import active
+from .index_cli import index_commands, records_missing
 
 HARNESS_CHOICES = ["gptme", "claude-code", "codex", "copilot-cli"]
 DISCOVERY_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi", "agy"]
@@ -80,16 +81,6 @@ _RECORD_COMMANDS: frozenset[str] = frozenset(
         "yield",
     }
 )
-
-
-def _is_missing_records_error(exc: ModuleNotFoundError) -> bool:
-    """True when *exc* indicates the optional records modules are absent."""
-    name = exc.name or ""
-    return (
-        name == "gptme_session_records"
-        or name.startswith("gptme_session_records.")
-        or name.startswith("gptme_sessions.")
-    )
 
 
 def _make_record_stub(cmd_name: str) -> click.Command:
@@ -151,6 +142,19 @@ _SINCE_UNIT_DAYS: dict[str, float] = {
 }  # fmt: skip
 
 _SINCE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([a-z]*)")
+# ISO calendar date, as advertised by the ``regrade --since`` help text.
+_SINCE_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _parse_since_date(since: str | None) -> date | None:
+    """Return the calendar date of an ISO-date ``--since``, or ``None`` for other forms."""
+    s = (since or "").strip()
+    if not _SINCE_DATE_RE.fullmatch(s):
+        return None
+    try:
+        return date.fromisoformat(s)
+    except ValueError as e:
+        raise click.BadParameter(f"invalid date {since!r}: {e}", param_hint="'--since'") from e
 
 
 def _parse_since(since: str | None) -> float | None:
@@ -158,8 +162,9 @@ def _parse_since(since: str | None) -> float | None:
 
     Accepts compact forms (``90s``, ``30m``, ``2h``, ``7d``, ``2w``), a bare
     number (interpreted as days for backward compatibility — ``30`` == ``30d``),
-    natural phrases (``"2 hours ago"``, ``"30 minutes"``, ``"1 week ago"``), and
-    ``all`` (no filter). Sub-day windows are returned as fractions of a day, so
+    natural phrases (``"2 hours ago"``, ``"30 minutes"``, ``"1 week ago"``),
+    ISO calendar dates (``2026-08-24``, starting at local midnight), and ``all`` (no
+    filter). Sub-day windows are returned as fractions of a day, so
     timestamp filters (``query``, ``runs``) get hour/minute precision rather than
     rounding up to a whole day. The unit ``m`` means *minutes*.
     """
@@ -168,6 +173,18 @@ def _parse_since(since: str | None) -> float | None:
     s = since.strip().lower()
     if s == "all":
         return None
+
+    day = _parse_since_date(s)
+    if day is not None:
+        try:
+            # Local midnight, with the offset in force on that date (DST may differ).
+            start = datetime(day.year, day.month, day.day).astimezone(timezone.utc)
+        except (OverflowError, ValueError) as e:
+            raise click.BadParameter(f"date out of range: {since!r}", param_hint="'--since'") from e
+        now = datetime.now(timezone.utc)
+        if start > now:
+            raise click.BadParameter("date must not be in the future", param_hint="'--since'")
+        return (now - start).total_seconds() / 86400
 
     match = _SINCE_RE.fullmatch(s)
     if not match and s.endswith("ago"):
@@ -182,7 +199,7 @@ def _parse_since(since: str | None) -> float | None:
         if unit in _SINCE_UNIT_DAYS:
             return value * _SINCE_UNIT_DAYS[unit]
     raise click.BadParameter(
-        f"invalid value {since!r} (expected e.g. 90s, 30m, 2h, 7d, 2w, '2 hours ago', or 'all')",
+        f"invalid value {since!r} (expected e.g. 90s, 30m, 2h, 7d, 2w, '2 hours ago', YYYY-MM-DD, or 'all')",
         param_hint="'--since'",
     )
 
@@ -220,7 +237,7 @@ class _SessionsGroup(click.Group):
             from .wake_summary import wake_signals_cmd
             from .workflow_cli import asks_cmd, cadence_cmd
         except ModuleNotFoundError as exc:
-            if not _is_missing_records_error(exc):
+            if not records_missing(exc):
                 raise
             self._records_state = "absent"
             return False
@@ -293,6 +310,20 @@ def cli(ctx: click.Context, sessions_dir: Path | None) -> None:
     help="Scan PATH (globs ok) instead of HARNESS's default log root; repeatable. "
     "Default roots follow env vars: " + ROOT_ENV_HELP,
 )
+@click.option(
+    "--cc-newest",
+    type=click.IntRange(min=1),
+    default=None,
+    metavar="N",
+    help="Report only the N most recently written Claude Code sessions in the window, "
+    "without opening the older transcripts. Other harnesses are not limited.",
+)
+@click.option(
+    "--cc-undated",
+    is_flag=True,
+    help="List Claude Code transcripts by file time without opening any: no session "
+    "date, and sessions that started before the window but were written in it are included.",
+)
 @click.pass_context
 def discover(
     ctx: click.Context,
@@ -302,6 +333,8 @@ def discover(
     unsynced: bool,
     as_json: bool,
     root_specs: tuple[str, ...],
+    cc_newest: int | None,
+    cc_undated: bool,
 ) -> None:
     """Discover trajectories from gptme, Claude Code, Codex, Copilot, and Pi.
 
@@ -310,27 +343,48 @@ def discover(
     [?] sync status unknown (reader-only install).
     Use --unsynced to list only sessions pending import.
     """
+    if cc_newest is not None and cc_undated:
+        raise click.UsageError("--cc-newest and --cc-undated cannot be combined")
     roots = _parse_roots(root_specs)
-    since_days = _parse_since(since) or 7
+    parsed_since = _parse_since(since)
     today = date.today()
-    # Discovery scans whole-day session dirs; round sub-day windows up to a day.
-    start = today - timedelta(days=math.ceil(since_days))
+    since_all = (since or "").strip().lower() == "all"
+    since_date = _parse_since_date(since)
+    if since_all:
+        # Discoverers compare dates against [start, end], so an unbounded start is cheap.
+        start = date.min
+        window = "across all time"
+    elif since_date is not None:
+        start = since_date
+        window = f"from {start} to {today}"
+    else:
+        since_days = parsed_since if parsed_since is not None else 7
+        # Discovery scans whole-day session dirs; round sub-day windows up to a day.
+        start = today - timedelta(days=math.ceil(since_days))
+        window = f"in the last {_fmt_since(since_days)}"
 
     discovered: list[dict[str, Any]] = []
     for name, date_key in _DISCOVER_DATE_KEYS:
         if harness not in (None, name):
             continue
-        for p in discover_harness_sessions(name, start, today, roots.get(name)):
+        start_dates: dict[Path, date] = {}
+        for p in discover_harness_sessions(
+            name,
+            start,
+            today,
+            roots.get(name),
+            cc_newest=cc_newest,
+            cc_undated=cc_undated,
+            start_dates=start_dates,
+        ):
             if name == "gptme":
                 jsonl = p / "conversation.jsonl"
                 p = jsonl if jsonl.exists() else p
-            discovered.append(
-                {
-                    "harness": name,
-                    "path": str(p),
-                    "session_date": session_date_from_path(date_key, p),
-                }
-            )
+            if name == "claude-code":
+                session_date = start_dates.get(p)
+            else:
+                session_date = session_date_from_path(date_key, p)
+            discovered.append({"harness": name, "path": str(p), "session_date": session_date})
 
     # Sort chronologically across all harnesses; entries without a date sort last.
     discovered.sort(key=lambda e: e.get("session_date") or date.max)
@@ -340,7 +394,7 @@ def discover(
     try:
         from .store import SessionStore
     except ModuleNotFoundError as exc:
-        if not _is_missing_records_error(exc):
+        if not records_missing(exc):
             raise
         if unsynced:
             raise click.ClickException(
@@ -374,7 +428,7 @@ def discover(
             try:
                 from .signals import extract_from_path as _extract_from_path
             except ModuleNotFoundError as exc:
-                if not _is_missing_records_error(exc):
+                if not records_missing(exc):
                     raise
                 raise click.ClickException(
                     f"'discover --signals' requires gptme-session-records. {_INSTALL_HINT}"
@@ -402,11 +456,9 @@ def discover(
     else:
         if not discovered:
             if unsynced and total_discovered > 0:
-                click.echo(
-                    f"All {total_discovered} session(s) in the last {_fmt_since(since_days)} are already synced."
-                )
+                click.echo(f"All {total_discovered} session(s) {window} are already synced.")
             else:
-                click.echo(f"No sessions found in the last {_fmt_since(since_days)}.")
+                click.echo(f"No sessions found {window}.")
             return
         harness_width = max(len(e["harness"]) for e in discovered)
         for entry in discovered:
@@ -445,7 +497,8 @@ def discover(
             unsynced_count = sum(1 for e in discovered if not e["synced"])
             synced_count = len(discovered) - unsynced_count
             footer = f", {synced_count} synced, {unsynced_count} pending"
-        click.echo(f"\n{len(discovered)} session(s) found ({start} to {today})" + footer)
+        span = "all time" if since_all else f"{start} to {today}"
+        click.echo(f"\n{len(discovered)} session(s) found ({span})" + footer)
 
 
 @cli.command()
@@ -675,6 +728,7 @@ def search(
 
 for _command in index_commands:
     cli.add_command(_command)
+cli.add_command(active)
 
 
 def main() -> int:

@@ -30,10 +30,13 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
+
+from redact.ansi import strip_ansi
+from redact.cli_flags import CLI_FLAG_REGEXES, caps_at_high
 
 
 class Severity(IntEnum):
@@ -63,6 +66,7 @@ class Pattern:
     # Rejects a match the regex cannot cheaply exclude. Anything that applies
     # ``regex`` directly must call this too.
     accept: Callable[[re.Match[str]], bool] | None = None
+    shell_word: bool = False
 
 
 _PYPI_SLUG = re.compile(r"pypi-[a-z0-9]+(?:-[a-z0-9]+)+")
@@ -81,12 +85,218 @@ def _is_pypi_token(m: re.Match[str]) -> bool:
     return not _PYPI_SLUG.fullmatch(matched) or bool(_PYPI_FLAT_TAIL.search(matched))
 
 
-# A secret-bearing assignment name: a secret keyword, optionally as the last
-# segment of a SNAKE_CASE name (``db_password``, ``OPENAI_API_KEY``).
-_SECRET_NAME = (
-    r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-    r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
+# Credential prefixes that disambiguate plural ``*_KEYS`` / ``*_TOKENS`` from
+# ordinary identifiers like ``max_tokens``, ``input_tokens``, or ``primary_keys``.
+_CRED_PLURAL_PREFIX = (
+    r"(?:API|SECRET|ACCESS|AUTH|REFRESH|BOT|GITHUB|OAUTH|SESSION|BEARER"
+    r"|PRIVATE|SIGNING|ENCRYPTION|MASTER|ADMIN|SERVICE|CLIENT|PERSONAL|PAT"
+    r"|SSH|GPG|PGP|TLS|SSL)"
 )
+# Service/auth prefixes that disambiguate ``*_PASS`` from non-credential names
+# like ``FIRST_PASS`` or ``render_pass``.
+_PASS_PREFIX = (
+    r"(?:DB|DATABASE|SQL|MYSQL|POSTGRES|PG|REDIS|MONGO|LDAP|SMTP|MAIL|EMAIL"
+    r"|IMAP|POP|FTP|SSH|SUDO|ADMIN|ROOT|USER|AUTH|API|APP|PROXY|VPN|WIFI"
+    r"|KEYSTORE|TRUSTSTORE|CERT|SSL|TLS|ENCRYPT|SECRET|MASTER|VAULT|LOGIN"
+    r"|ACCOUNT|SERVICE|CLIENT|BASIC|DOCKER|REGISTRY|GIT|GITHUB|SUPERUSER"
+    r"|DEFAULT|MONGODB|POSTGRESQL|MARIADB|RABBITMQ)"
+)
+# A secret-bearing assignment name:
+# - singular secret keyword, optionally as the last segment of a SNAKE_CASE name
+# - prefixed plural ``*_SECRETS`` / ``*_PASSWORDS`` / ``*_PASSWDS`` / ``*_CREDENTIALS``
+#   (bare ``secrets``/``credentials`` are excluded to avoid config/code false positives;
+#   bare ``passwords``/``passwds`` have no such common use and are included)
+# - credential-prefixed plural ``*_KEYS`` / ``*_TOKENS`` (e.g. ``OPENAI_API_KEYS``,
+#   ``GITHUB_TOKENS``; excludes ``max_tokens``, ``primary_keys``, ``cache_keys``)
+# - service/auth-prefixed ``*_PASS`` (e.g. ``DB_PASS``, ``MYSQL_ROOT_PASS``;
+#   excludes bare ``PASS``, ``FIRST_PASS``, ``render_pass``)
+# - glued or camelCase credential names (``APIKEY``, ``accessToken``,
+#   ``clientSecret``, ``PGPASSWORD``) and ``PASSPHRASE``; only a credential
+#   word may precede ``Key``/``Token``/``Secret``, so ``cacheKey`` and
+#   ``sortKey`` stay unflagged. ``PWD`` alone is the working directory, so
+#   only ``MYSQL_PWD`` is named.
+_GLUED_SECRET_NAME = (
+    r"(?:(?:ACCESS|REFRESH|AUTH|API|CLIENT|SECRET|PRIVATE)(?:TOKEN|KEY|SECRET)"
+    r"|PGPASSWORD|PASSPHRASE)"
+)
+_SECRET_NAME_BODY = (
+    r"(?:(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)"
+    r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL"
+    r"|SECRETS|PASSWORDS|PASSWDS|CREDENTIALS|MYSQL_PWD"
+    rf"|{_GLUED_SECRET_NAME}"
+    rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
+    rf"|{_PASS_PREFIX}_PASS)"
+    r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PASSWORDS|PASSWDS"
+    rf"|{_GLUED_SECRET_NAME}|MYSQL_PWD"
+    rf"|{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS)"
+    rf"|{_PASS_PREFIX}_PASS))"
+)
+# Where a name or header keyword may start and end. ``\b`` counts every Unicode
+# letter as part of the word, which hid ``请设置DB_PASSWORD=``; only ASCII ones
+# continue a name. A non-ASCII word joined by ``_`` (``clé_API_KEY``) does not
+# hide the ASCII tail either.
+_NAME_START = r"(?:(?<![A-Za-z0-9_])|(?<=[^\x00-\x7f]_))"
+_NAME_END = r"(?![A-Za-z0-9_])"
+# A numbered or environment-tagged secret is still a secret (``OPENAI_API_KEY_2``,
+# ``STRIPE_KEY_LIVE``, Rails' ``SECRET_KEY_BASE``). The set is closed: an open
+# suffix would also take names that hold no secret, such as ``AWS_ACCESS_KEY_ID``,
+# ``TOKEN_URL`` or ``PASSWORD_FILE``.
+_SECRET_NAME_SUFFIX = (
+    r"(?:_(?:[0-9]+|BASE|PROD|PRODUCTION|LIVE|TEST|DEV|DEVELOPMENT|STAGING|STAGE"
+    r"|LOCAL|NEW|OLD|PRIMARY|SECONDARY|BACKUP))*"
+)
+_SECRET_NAME = rf"{_NAME_START}{_SECRET_NAME_BODY}{_SECRET_NAME_SUFFIX}{_NAME_END}"
+
+# A plural name usually holds a list, which the scalar patterns cannot cover.
+_PLURAL_SECRET_NAME = (
+    rf"{_NAME_START}(?:"
+    r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_(?:SECRETS|PASSWORDS|PASSWDS|CREDENTIALS)"
+    r"|PASSWORDS|PASSWDS"
+    rf"|(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?{_CRED_PLURAL_PREFIX}_(?:KEYS|TOKENS))"
+    rf"{_SECRET_NAME_SUFFIX}{_NAME_END}"
+)
+_QUOTED_ITEM = r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*\"|'(?:\\[^\r\n]|[^'\\\r\n])*')"
+# A string cut off by tool output: no closing quote before the line or text ends.
+_CUT_ITEM = (
+    r"(?:\"(?:\\[^\r\n]|[^\"\\\r\n])*|'(?:\\[^\r\n]|[^'\\\r\n])*)\\?(?=[\r\n]|\Z)"
+)
+_UNQUOTED_FLOW_ITEM = r"[^\s'\"#,\]\[\{\}]+"
+_FLOW_ITEM = rf"(?:{_QUOTED_ITEM}|{_UNQUOTED_FLOW_ITEM})"
+# Possessive: nothing after it starts with whitespace or "#", and backtracking
+# would split a run of "#" into comments in exponentially many ways.
+_FLOW_WS = r"(?:\s|#[^\r\n]*+)*+"
+# A YAML plain scalar: may hold spaces and quotes, but no ``: `` (a mapping) and
+# no whitespace-preceded ``#`` (a comment).
+_UNQUOTED_YAML_ITEM = r"[^\s'\"#\[\{](?:[ \t]*(?:[^\s:#]|:(?!\s|\Z)|(?<![ \t])#))*"
+# A YAML sequence item: one scalar on its line (with optional trailing comment),
+# not a ``name: value`` mapping.
+_YAML_ITEM = (
+    rf"[ \t]*-[ \t]+(?:{_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_YAML_ITEM})"
+    r"[ \t]*(?:#[^\r\n]*)?(?=\r?\n|\Z)"
+)
+_YAML_SKIP_LINE = r"[ \t]*(?:#[^\r\n]*)?\r?\n"
+
+
+_BARE_PASSWORDS_RE = re.compile(r"PASSW(?:OR)?DS\b", re.IGNORECASE)
+
+
+def _is_secret_list(m: re.Match[str]) -> bool:
+    """True if a list has an item that is long enough and is not a variable name."""
+    val = m.group("value")
+    if val.startswith("["):
+        raw_items = [
+            item
+            for item in re.findall(
+                rf"#[^\r\n]*|({_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_FLOW_ITEM})", val
+            )
+            if item
+        ]
+    else:
+        raw_items = re.findall(
+            rf"(?m)^[ \t]*-[ \t]+({_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_YAML_ITEM})",
+            val,
+        )
+        # A bare ``passwords:`` above bullets is also a Markdown heading, so its
+        # unquoted multi-word items are prose ("- Use a password manager").
+        if _BARE_PASSWORDS_RE.match(m[0]):
+            raw_items = [
+                i for i in raw_items if i[0] in "'\"" or not re.search(r"\s", i)
+            ]
+    return _has_secret_item(raw_items)
+
+
+def _has_secret_item(raw_items: list[str]) -> bool:
+    items = (item.strip().strip("'\"") for item in raw_items)
+    return any(
+        len(item) >= _MIN_SECRET_LEN and not _SECRET_NAME_VALUE_RE.match(item)
+        for item in items
+    )
+
+
+_CLOSED_FLOW_LIST_RE = re.compile(
+    rf"\[{_FLOW_WS}(?:{_FLOW_ITEM}(?:{_FLOW_WS},{_FLOW_WS}{_FLOW_ITEM})*+)?"
+    rf"(?:{_FLOW_WS},)?{_FLOW_WS}\](?=[ \t]*(?:[,;)}}#\r\n]|\\[nr]|\Z))"
+)
+_SHELL_HEAD_RE = re.compile(_SECRET_NAME + r"[ \t]*=(?![ \t]*>)[ \t]*", re.IGNORECASE)
+_QUOTE_ESCAPE_OR_SPACE_RE = re.compile(r"['\"\\]|\s")
+
+
+def _shell_word_matches(regex: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """``regex.finditer(text)`` for the shell-word pattern, without its backtracking.
+
+    Its value needs a quote or a backslash. Trying it at every ``name=`` of a
+    long joined word without one rescans that word each time.
+    """
+    end = 0
+    stop = None
+    for head in _SHELL_HEAD_RE.finditer(text):
+        if head.start() < end:
+            continue
+        if stop is None or stop.start() < head.end():
+            stop = _QUOTE_ESCAPE_OR_SPACE_RE.search(text, head.end())
+        if stop is None:
+            return
+        if not stop[0].isspace() and (match := regex.match(text, head.start())):
+            yield match
+            end = match.end()
+
+
+_PLURAL_SECRET_NAME_RE = re.compile(_PLURAL_SECRET_NAME, re.IGNORECASE)
+# Accepts the same whitespace as the catch-all's ``sep``: a quoted key may put
+# its ':' on the next line.
+_PLURAL_SECRET_PREFIX_RE = re.compile(
+    _PLURAL_SECRET_NAME + r"(?:['\"][ \t\r\n]*:[ \t\r\n]*|['\"]?[ \t]*[:=][ \t]*)",
+    re.IGNORECASE,
+)
+# A character that can join one assignment to the next, right before a secret
+# name (maybe quoted) and its separator. A bare name, as in ``dict[str,Token]``,
+# starts no assignment.
+_ASSIGNMENT_JOINER_RE = re.compile(
+    rf"[:,;&|)}}\]>](?=['\"]?{_SECRET_NAME}"
+    r"(?:['\"][ \t\r\n]*:|['\"]?[ \t]*(?::=|[:=](?!>))))",
+    re.IGNORECASE,
+)
+
+
+def _is_not_name_list(m: re.Match[str]) -> bool:
+    """False if a scalar match is the start of a plural name's harmless list."""
+    if m.group("quote") or not m.group("value").startswith("["):
+        return True
+    if not _PLURAL_SECRET_NAME_RE.match(m.string, m.start()):
+        return True
+    closed = _CLOSED_FLOW_LIST_RE.match(m.string, m.start("value"))
+    return closed is None or _has_secret_item(
+        re.findall(rf"#[^\r\n]*|({_QUOTED_ITEM}|{_UNQUOTED_FLOW_ITEM})", closed[0])
+    )
+
+
+def _escaped_json_list(level: int) -> Pattern:
+    """A list under a plural secret name inside a JSON string (see below)."""
+    bs = 2**level - 1
+    quote = rf"\\{{{bs}}}\""
+    body = (
+        r"(?:[^\\\"\r\n]|\\++(?![\\\"])"
+        rf"|(?!(?:\\{{{2 * (bs + 1)}}})*{quote})\\++\""
+        rf"|(?:\\{{{2 * (bs + 1)}}})+(?={quote}))*+"
+    )
+    item = rf"(?:{quote}{body}(?:{quote}|(?=\"|[\r\n]|\Z))|[A-Za-z0-9_.+-]+)"
+    ws = r"(?:\s|\\++[nrt])*+"
+
+    def accept(m: re.Match[str]) -> bool:
+        return _has_secret_item(re.findall(rf"{quote}({body})(?:{quote})?", m["value"]))
+
+    return Pattern(
+        re.compile(
+            _PLURAL_SECRET_NAME
+            + rf"{quote}[ \t]*:{ws}"
+            + rf"(?P<value>\[{ws}{item}(?:{ws},{ws}{item})*+(?:{ws},)?(?:{ws}\])?)",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "secret_assignment",
+        value_only=True,
+        accept=accept,
+    )
 
 
 def _escaped_json_assignment(level: int) -> Pattern:
@@ -130,7 +340,15 @@ def _escaped_json_assignment(level: int) -> Pattern:
 
 # One and two levels of nesting: tool output in a transcript, and that
 # transcript quoted again in another JSON document.
-_ESCAPED_JSON_ASSIGNMENT_PATTERNS = [_escaped_json_assignment(n) for n in (1, 2)]
+_ESCAPED_JSON_ASSIGNMENT_PATTERNS = [
+    make(n) for make in (_escaped_json_assignment, _escaped_json_list) for n in (1, 2)
+]
+
+# Space-separated CLI flag secrets live in ``redact.cli_flags``.
+_CLI_FLAG_PATTERNS = [
+    Pattern(regex, Severity.CRITICAL, "cli_flag_secret", value_only=True)
+    for regex in CLI_FLAG_REGEXES
+]
 
 # --- Layer 2 deny-list -------------------------------------------------------
 # Ordering matters: specific high-severity patterns run before generic
@@ -289,13 +507,17 @@ _PATTERNS: list[Pattern] = [
         "aws_secret_key",
         value_only=True,
     ),
+    # Slack tokens: bot/user/app-config/legacy (xox[baprs]-), refresh tokens
+    # (xoxe-) and rotating user tokens (xoxe.xoxp-...). Rotated tokens run well
+    # past 100 body chars, so the body is unbounded: an {..,80} cap redacted an
+    # 80-char window and left the rest of the token in the output.
     Pattern(
-        re.compile(r"xox[baprs]-[A-Za-z0-9-]{24,80}"),
+        re.compile(r"(?:xoxe\.)?xox[abeprs]-[A-Za-z0-9-]{24,}"),
         Severity.CRITICAL,
         "slack_token",
     ),
     # Slack app-level tokens (Socket Mode) carry the "xapp-" prefix, which the
-    # xox[baprs]- pattern above deliberately does NOT match. They grant
+    # xox[abeprs]- pattern above deliberately does NOT match. They grant
     # connections:write across a workspace, so a leak is a real takeover vector.
     Pattern(
         re.compile(r"xapp-\d-[A-Za-z0-9_-]{20,}"),
@@ -337,8 +559,10 @@ _PATTERNS: list[Pattern] = [
         "huggingface_token",
     ),
     # GitLab personal/project/group access tokens (glpat- + >=20 chars).
+    # Routable tokens append ".<2-char version>.<base36 CRC>" (e.g. ".01.0abc1de2f");
+    # without the optional tail the match stops at the first "." and leaks it.
     Pattern(
-        re.compile(r"glpat-[A-Za-z0-9_-]{20,}"),
+        re.compile(r"glpat-[A-Za-z0-9_-]{20,}(?:\.[0-9a-z]{2}\.[0-9a-z]+)?"),
         Severity.CRITICAL,
         "gitlab_token",
     ),
@@ -445,14 +669,31 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "stripe_webhook_secret",
     ),
-    # PostgreSQL connection strings — the password is embedded in the URL between
-    # the username and the @host. Leak grants full database access. The
-    # `postgres(ql)?://` prefix is distinctive (an optional SQLAlchemy driver
-    # suffix such as `+psycopg2` is allowed); the pattern requires a password
-    # segment (`:password@`) so passwordless URLs are not matched.
+    # Database connection strings — the password is embedded in the URL between
+    # the (optional) username and the @host. Leak grants full database access.
+    # The scheme prefix is distinctive (an optional driver suffix such as
+    # `+psycopg2`, `+pymysql`, or `+srv` is allowed); the pattern requires a
+    # password segment (`:password@`, with username optional for Redis URIs like
+    # `redis://:password@host`) so passwordless URLs are not matched.
+    # `host:port` is told apart from `user:password` only for the schemes'
+    # default ports; any other digits may start a real password.
+    # A hand-written DSN may carry an unencoded `@` in the password, and
+    # stopping at the first one left the rest of it in the output for undotted
+    # hosts (`localhost`, docker service names). So the userinfo runs to the
+    # first `@` (uncapped, so long token passwords still match) and then through
+    # later `@`s, stopping at URL or surrounding-text delimiters. This keeps a
+    # later email in a path/query/fragment or adjacent CSV/JSON field outside
+    # the connection-string span. Literal backslash-n/r are password bytes,
+    # not necessarily serialized newlines. After an unencoded `@`, passwords
+    # containing these ambiguous delimiters must percent-encode them; before
+    # the first `@`, the existing permissive password matching is unchanged.
     Pattern(
         re.compile(
-            r"postgres(?:ql)?(?:\+[A-Za-z0-9_]+)?://[A-Za-z0-9._~!$&'()*+,;=%-]+:[^@\s]+@"
+            r"(?:postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|mssql|amqps?)"
+            r"(?:\+[A-Za-z0-9_]+)?://"
+            r"(?::|[A-Za-z0-9._~!$&'()*+,;=%-]+:(?!(?:1433|3306|5432|5672|5671|6379|6380|27017)[/?#\"',;}\]]))"
+            r"[^@\s]+@"
+            r"""(?:[^@\s/?#"',;{}\[\]]*@)*"""
             r"(?:\[[A-Za-z0-9:.%_-]+\]|[a-zA-Z0-9_.-]+)?"
             r"(?::[0-9]+)?(?:/[a-zA-Z0-9_-]*)?"
         ),
@@ -479,7 +720,7 @@ _PATTERNS: list[Pattern] = [
     # A digit lookbehind (not ``\b``) so the Bot API URL form
     # ``https://api.telegram.org/bot<id>:<hash>/`` is caught too.
     Pattern(
-        re.compile(r"(?<!\d)\d{8,10}:[A-Za-z0-9_-]{30,40}\b"),
+        re.compile(r"(?<!\d)\d{8,10}:[A-Za-z0-9_-]{30,40}(?![A-Za-z0-9_])"),
         Severity.CRITICAL,
         "telegram_bot_token",
     ),
@@ -496,7 +737,7 @@ _PATTERNS: list[Pattern] = [
     ),
     Pattern(
         re.compile(
-            r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}",
+            rf"{_NAME_START}Bearer\s+[A-Za-z0-9._~+/=-]{{20,}}",
             re.IGNORECASE,
         ),
         Severity.CRITICAL,
@@ -511,7 +752,7 @@ _PATTERNS: list[Pattern] = [
     # level; `\\?` only covered one.
     Pattern(
         re.compile(
-            r"\bAuthorization\\*['\"]?\s*[:=]\s*\\*['\"]?Basic\s+(?:[A-Za-z0-9+]|\\?/){4,}={0,2}",
+            rf"{_NAME_START}Authorization\\*['\"]?\s*[:=]\s*\\*['\"]?Basic\s+(?:[A-Za-z0-9+]|\\?/){{4,}}={{0,2}}",
             re.IGNORECASE,
         ),
         Severity.CRITICAL,
@@ -595,6 +836,7 @@ _PATTERNS: list[Pattern] = [
         Severity.MEDIUM,
         "ethereum_address",
     ),
+    *_CLI_FLAG_PATTERNS,
     # Shell NAME=VALUE words can concatenate quoted and unquoted fragments.
     # Discover the entire word, including quote bytes, when multiple fragments
     # occur. The ordinary fallback below preserves quotes for a single quoted
@@ -606,9 +848,7 @@ _PATTERNS: list[Pattern] = [
     # fail-closed block (gptme/gptme-contrib#2619).
     Pattern(
         re.compile(
-            r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
-            r"[ \t]*=(?![ \t]*>)[ \t]*"
+            _SECRET_NAME + r"[ \t]*=(?![ \t]*>)[ \t]*"
             r"(?!\"\"\"|''')"
             r"(?P<value>(?:[^\s'\"\\]++|\\[^\r\n]"
             r"|'(?:\\[\s\S]|[^'\\])*'|\"(?:\\[\s\S]|[^\"\\])*\"){2,})"
@@ -618,6 +858,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        shell_word=True,
     ),
     *_ESCAPED_JSON_ASSIGNMENT_PATTERNS,
     # YAML block scalar: ``password: |`` (or ``>``, ``|-``, ``>+2`` ...) puts the
@@ -657,8 +898,7 @@ _PATTERNS: list[Pattern] = [
     # are downgraded to HIGH in ``redact`` (see _assignment_severity, #2202).
     Pattern(
         re.compile(
-            r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
+            _SECRET_NAME
             # A closing mapping-key quote followed by ':' permits JSON's
             # multiline whitespace. Line-based assignments keep horizontal
             # padding so an empty value cannot consume the next setting.
@@ -666,7 +906,7 @@ _PATTERNS: list[Pattern] = [
             # short HIGH value and the secret leaked. `=>` is deliberately not
             # included: it makes ordinary arrow functions and PHP foreach loops
             # (``key => key.trim()``) a CRITICAL fail-closed block.
-            r"(?P<sep>['\"][ \t\r\n]*:[ \t\r\n]*|['\"]?[ \t]*(?::=|[:=](?!>))[ \t]*)"
+            + r"(?P<sep>['\"][ \t\r\n]*:[ \t\r\n]*|['\"]?[ \t]*(?::=|[:=](?!>))[ \t]*)"
             # Quoted values include punctuation/spaces and escaped delimiters.
             # Prefer a complete quoted value, including embedded newlines.
             # Truncated snippets end at a line boundary or EOF instead of a
@@ -695,6 +935,34 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        accept=_is_not_name_list,
+    ),
+    # A list under a plural secret name: an inline or multi-line array of quoted
+    # or unquoted scalars (possibly truncated), or a YAML sequence. The whole
+    # list is masked.
+    Pattern(
+        re.compile(
+            _PLURAL_SECRET_NAME + r"['\"]?[ \t]*[:=][ \t\r\n]*"
+            rf"(?P<value>\[{_FLOW_WS}(?:{_FLOW_ITEM}(?:{_FLOW_WS},{_FLOW_WS}{_FLOW_ITEM})*"
+            rf"(?:{_FLOW_WS},(?:{_FLOW_WS}{_CUT_ITEM})?)?(?:{_FLOW_WS}\])?|{_CUT_ITEM}))",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "secret_assignment",
+        value_only=True,
+        accept=_is_secret_list,
+    ),
+    Pattern(
+        re.compile(
+            _PLURAL_SECRET_NAME + r"['\"]?:[ \t]*(?:#[^\r\n]*)?\r?\n"
+            rf"(?:{_YAML_SKIP_LINE})*"
+            rf"(?P<value>{_YAML_ITEM}(?:\r?\n(?:{_YAML_SKIP_LINE})*{_YAML_ITEM})*)",
+            re.IGNORECASE,
+        ),
+        Severity.CRITICAL,
+        "secret_assignment",
+        value_only=True,
+        accept=_is_secret_list,
     ),
     # PHP/Ruby hash-rocket assignment: a QUOTED key (PHP ``'password' =>``) or a
     # Ruby symbol key (``:password =>``) followed by ``=>`` and a QUOTED value.
@@ -727,12 +995,8 @@ _PATTERNS: list[Pattern] = [
     Pattern(
         re.compile(
             r"(?P<key>"
-            r"['\"](?!keys?['\"])"
-            r"(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)['\"]"
-            r"|:(?!keys?\b)"
-            r"(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b)"
+            rf"['\"](?!keys?['\"]){_SECRET_NAME_BODY}{_SECRET_NAME_SUFFIX}['\"]"
+            rf"|:(?!keys?\b){_SECRET_NAME_BODY}{_SECRET_NAME_SUFFIX}{_NAME_END})"
             # Like the JSON ``"key":`` separator, ``=>`` may be wrapped onto
             # its own line or have the value wrapped below it: PHP and Ruby
             # formatters (Pint, php-cs-fixer, RuboCop) break long entries as
@@ -772,8 +1036,17 @@ _PATTERNS: list[Pattern] = [
 
 # Regex matching env var names that look like secrets — catches common naming
 # patterns (KEY, TOKEN, SECRET, etc.) without needing an exhaustive explicit list.
+# PASSPHRASE and MYSQL_PWD are anchored to a name segment so the layer-1
+# collector agrees with the layer-2 glued/camelCase pattern (#3560): without
+# them ``export GPG_PASSPHRASE=…`` / ``MYSQL_PWD=…`` were masked in free text
+# but invisible as env literals, so the two layers disagreed. Anchoring keeps
+# ``PASSPHRASE_FILE`` (a path) out of the set.
 _SECRET_ENV_RE = re.compile(
-    r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API)", re.IGNORECASE
+    rf"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API"
+    rf"|(?:^|_)PASSPHRASE$"
+    rf"|(?:^|_)MYSQL_PWD$"
+    rf"|(?:^|_){_PASS_PREFIX}_PASS(?:_|$))",
+    re.IGNORECASE,
 )
 _MIN_SECRET_LEN = 8  # don't redact trivially-short env values (e.g. "true", "1")
 
@@ -837,10 +1110,98 @@ _STATUS_WORD_RE = re.compile(
     r"[.,;:!?)]*\Z"
 )
 _SECRET_NAME_VALUE_RE = re.compile(
-    r"(?:(?:[A-Z][A-Z0-9]*_)+(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?"
+    r"(?:(?:(?:[A-Z][A-Z0-9]*_)+(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?"
     r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?(?=_))"
-    r"(?:_[A-Z0-9]+)*[.,;:!?)]*\Z"
+    r"(?:_[A-Z0-9]+)*"
+    # ``PASS`` only with a known prefix and no tail: ``SUPER_PASS_2024`` is a password.
+    rf"|(?:[A-Z][A-Z0-9]*_)*{_PASS_PREFIX}_PASS)"
+    r"[.,;:!?)]*\Z"
 )
+# Collection/generic type annotations after a prose ``:`` separator, e.g.
+# ``def load(api_keys: list[str]) -> None:``, ``api_keys: dict[str, str]``
+# (captured up to the first space as ``dict[str,``), ``api_keys: string[]``,
+# ``api_keys: Array<string>``. Tight ``NAME=value`` and quoted values stay CRITICAL.
+_TYPE_ANNOTATION_VALUE_RE = re.compile(
+    r"(?:(?:list|dict|set|tuple|frozenset|type|List|Dict|Set|Tuple|FrozenSet"
+    r"|Sequence|MutableSequence|Iterable|Iterator|Mapping|MutableMapping"
+    r"|Collection|Optional|Union|Annotated|Callable|Final|ClassVar|Literal"
+    r"|AbstractSet|Deque|DefaultDict|OrderedDict|Counter)"
+    r"\[[A-Za-z0-9_.|,\[\]]+(?:\](?:\|[A-Za-z0-9_.\[\]]+)*|,)"
+    r"|(?:Array|ReadonlyArray|ReadonlySet|ReadonlyMap|Record|Map|Set|Partial"
+    r"|Required|Readonly|Pick|Omit|Promise|Vec|HashMap|HashSet|BTreeMap"
+    r"|BTreeSet|Option|Result|List|Dictionary|IEnumerable|IReadOnlyList"
+    r"|Collection)<[A-Za-z0-9_.|,<>[\]]+(?:>(?:\[\])*|,)"
+    r"|(?:string|number|boolean|unknown|any|object|bigint|symbol|never|void"
+    r"|String|Object|Integer|Boolean|Byte|Char)(?:\[\])+"
+    r"|\[\](?:string|byte|rune|int\d*|uint\d*|any|interface\{\})"
+    r"|map\[[A-Za-z0-9_]+\][A-Za-z0-9_\[\]*]*)"
+    r"[.,;:!?)}]*\Z"
+)
+# A value that is a CODE EXPRESSION, never a credential literal. Source excerpts
+# assign credential-named variables from other code: ``const accessToken =
+# response.data.accessToken;``, ``apiKey: process.env.OPENAI_API_KEY``,
+# ``refreshToken = localStorage.getItem('refreshToken')``, ``password =
+# getUserPassword()``. Glued/camelCase names (#3560) made these ordinary
+# assignments match, and every assignment pattern is IGNORECASE, so a quoted
+# source line fail-closed the whole export. A real credential carries no call
+# or index punctuation and no known code receiver's dotted prefix; a dotted
+# path only counts when it ends a statement (``…accessToken;``), which keeps a
+# dotted JWT (base64 segments, not identifiers) CRITICAL. Such hits are
+# downgraded to HIGH like other prose shapes: still masked, not a block.
+_CALL_ARGS = r"\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)[;,]?\Z"
+_MEMBER_CALL = r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+"
+
+
+def _code_expression_re(*, bare_call: bool) -> re.Pattern[str]:
+    """Build the code-expression matcher; ``bare_call`` admits ``name()``."""
+    # A call/subscript must END the value with its closer. A credential can
+    # contain ``(`` or ``[`` (``PASSWORD = Zq8xK2mP(v)Lw4RtY7nBc`` is a real
+    # password, not a call), so only a value that finishes like a balanced
+    # expression counts. A bare ``name(args)`` has no member prefix to tell it
+    # from a password that ends in a paren group (``DB_PASSWORD=Zq8xK2mP(v)``,
+    # padded or not), so a bare call only counts with EMPTY arguments
+    # (``getUserPassword()``), and only after a spaced or ``:`` separator.
+    call = (
+        rf"(?:{_MEMBER_CALL}{_CALL_ARGS}|[A-Za-z_$][\w$]*\(\)[;,]?\Z)"
+        if bare_call
+        else rf"{_MEMBER_CALL}{_CALL_ARGS}"
+    )
+    return re.compile(
+        r"(?:(?i:await|new)\s+)?"
+        rf"(?:{call}"
+        # A value cut at its own quote delimiter: another assignment pattern stops
+        # at the closing quote, so the captured value is ``…getItem('refreshToken``.
+        r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\(['\"][^\n]*"
+        r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[[^\[\]\n]*\][;,]?\Z"
+        r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\[['\"][^\n]*"
+        r"|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+;\Z"
+        # A known code receiver needs a multi-segment tail (``process.env.OPENAI_API_KEY``,
+        # ``response.data.accessToken``). A two-word dotted value such as
+        # ``APIKEY=client.secret`` is a credential, not a member path.
+        r"|(?:this|self|window|document|globalThis|process|os|sys|localStorage"
+        r"|sessionStorage|req|res|request|response|config|settings|options|opts"
+        r"|ctx|context|params|props|state|env|environ|headers|client|api)"
+        r"\.[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)"
+        r"(?:\.[A-Za-z_$][\w$]*)*[;,]?)\Z"
+    )
+
+
+_CODE_EXPRESSION_VALUE_RE = _code_expression_re(bare_call=True)
+# Tight ``NAME=value`` (and patterns with no separator group) is where env
+# files and shell put real credentials, so a bare call-shaped value stays
+# CRITICAL there; only member-path expressions downgrade.
+_TIGHT_CODE_EXPRESSION_VALUE_RE = _code_expression_re(bare_call=False)
+
+
+def _cli_flag_severity(match: re.Match[str], severity: Severity) -> Severity:
+    """Cap a cli_flag_secret hit at HIGH unless it is a direct literal.
+
+    See ``redact.cli_flags.caps_at_high``; a literal gets the same prose-shape
+    check as ``key: value``.
+    """
+    if caps_at_high(match):
+        return min(severity, Severity.HIGH)
+    return _assignment_severity(match, severity)
 
 
 def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
@@ -851,16 +1212,43 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
     ``key: the`` or ``token= (<a``. A value wholly wrapped in an inline-code
     span is judged by its inner text, and after a spaced or ``:`` separator a
     wrapped lowercase snake_case identifier (``key: <code>sleep_score</code>``)
-    is prose too, as is a bare status word (``key: confirmed``) or the name of
-    another secret variable (``Key: OPENROUTER_API_KEY is not set``). Tight
-    ``NAME=value`` stays CRITICAL either way.
+    is prose too, as is a bare status word (``key: confirmed``), the name of
+    another secret variable (``Key: OPENROUTER_API_KEY is not set``), or a
+    collection/generic type annotation (``api_keys: list[str]``), or a code
+    expression (``response.data.accessToken;``, ``process.env.OPENAI_API_KEY``,
+    ``getUserPassword()``). Tight ``NAME=value`` stays CRITICAL either way,
+    except for a member-path code expression (``response.data.accessToken;``).
     """
+    value = match.group("value")
     groups = match.re.groupindex
+    # An explicitly quoted value is a string literal, never source code: the
+    # quotes are the strongest signal, and ``(``/``[`` are valid password
+    # characters (``PASSWORD="Zq8xK2mP(v)"`` is a credential, not a call).
+    # Check this before the code-expression shape test, which would otherwise
+    # read the quoted value's parens as a call and downgrade it to HIGH.
+    if "quote" in groups and match.group("quote") is not None:
+        return severity
+    # Patterns without a ``quote`` group (escaped JSON strings, YAML block
+    # scalars) still carry the value's quotes in the separator or just after the
+    # value: that is a literal too. A value cut at its own quote delimiter
+    # leaves the quote unconsumed.
+    if "sep" in groups and match.group("sep").rstrip().endswith(('"', "'")):
+        return severity
+    if any(c in "\"'" for c in match.string[match.end("value") : match.end()]):
+        return severity
+    # A code expression is never a credential literal, whatever the pattern,
+    # separator or quoting: ``localStorage.getItem('refreshToken')`` wraps a
+    # quoted string inside a call, and some secret_assignment patterns capture
+    # the value without ``sep``/``quote`` groups. Tight ``NAME=value`` (or no
+    # separator group) only downgrades member-path expressions: a bare
+    # ``name(...)`` there is indistinguishable from a password ending in a
+    # paren group.
+    tight = "sep" not in groups or match.group("sep").lstrip("'\"") == "="
+    code_re = _TIGHT_CODE_EXPRESSION_VALUE_RE if tight else _CODE_EXPRESSION_VALUE_RE
+    if code_re.match(value):
+        return min(severity, Severity.HIGH)
     if "sep" not in groups or "quote" not in groups:
         return severity
-    if match.group("quote") is not None:
-        return severity
-    value = match.group("value")
     prose_separator = match.group("sep").lstrip("'\"") != "="
     if _NON_CREDENTIAL_VALUE_RE.match(value) or (
         prose_separator
@@ -868,6 +1256,7 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
             len(value) < _MIN_SECRET_LEN
             or _STATUS_WORD_RE.match(value)
             or _SECRET_NAME_VALUE_RE.match(value)
+            or _TYPE_ANNOTATION_VALUE_RE.match(value)
         )
     ):
         return min(severity, Severity.HIGH)
@@ -967,7 +1356,7 @@ def _mask_preview(
     """
     if severity >= Severity.CRITICAL:
         return "****"
-    if category in ("private_key", "secret_assignment"):
+    if category in ("private_key", "secret_assignment", "cli_flag_secret"):
         return "****"
     if category.startswith("trufflehog:"):
         return "****"
@@ -1035,46 +1424,10 @@ def collect_secret_literals(extra: list[str] | None = None) -> list[str]:
     return SecretLiterals(sorted(set(literals), key=len, reverse=True))
 
 
-def redact(
-    text: str,
-    literals: list[str] | None = None,
-    allowlist: list[str] | None = None,
-    block_severity: Severity = Severity.CRITICAL,
-) -> Result:
-    """Run the full deterministic+pattern redaction pipeline (layers 1-2, lite 5).
-
-    Returns a ``Result`` with redacted text, categorized findings, and whether
-    the artifact is blocked. Findings at or above ``block_severity`` block.
-
-    ``allowlist`` holds exact literals known to be public. A layer-2 match
-    equal to an allowlisted literal is left untouched and not recorded as a
-    finding — but **only** when its severity is below ``CRITICAL``. This keeps
-    the fail-closed invariant absolute.
-    """
-    allow = set(allowlist or ())
-    result = Result(input_chars=len(text), redacted=text)
-    findings: dict[str, Finding] = {}
-
-    def record(category: str, severity: Severity, sample: str) -> None:
-        f = findings.get(category)
-        if f is None:
-            findings[category] = Finding(
-                category=category,
-                severity=severity,
-                count=1,
-                preview=_mask_preview(category, sample, severity),
-            )
-        else:
-            f.count += 1
-            # Aggregate at the highest severity seen: a downgraded (HIGH) hit
-            # recorded first must not hide a later CRITICAL one of the same
-            # category from the fail-closed gate.
-            if severity > f.severity:
-                f.severity = severity
-                f.preview = _mask_preview(category, sample, severity)
-
-    # Discover every layer against the original text. Replacing any layer first
-    # can destroy the context another detector needs (even an assignment key).
+def _discover_spans(
+    text: str, literals: list[str] | None, allow: set[str]
+) -> list[tuple[int, int, int, str, Severity]]:
+    """Layers 1-2 over ``text``: ``(start, end, priority, category, severity)``."""
     spans: list[tuple[int, int, int, str, Severity]] = []
 
     # Layer 1: find intervals in the original text before replacing anything.
@@ -1116,6 +1469,8 @@ def redact(
                 severity = _p.severity
                 if _p.category == "secret_assignment":
                     severity = _assignment_severity(m, severity)
+                elif _p.category == "cli_flag_secret":
+                    severity = _cli_flag_severity(m, severity)
                 spans.append((*m.span("value"), priority, _p.category, severity))
                 return True
             matched = m.group(0)
@@ -1147,8 +1502,81 @@ def redact(
                 accepted = discover(match)
                 search_from = match.end() if accepted else match.start() + 1
         else:
-            for match in pat.regex.finditer(text):
+            matches = (
+                _shell_word_matches(pat.regex, text)
+                if pat.shell_word
+                else pat.regex.finditer(text)
+            )
+            for match in matches:
                 discover(match)
+            if pat.accept is _is_not_name_list:
+                # A plural name's list or type value can be joined to the next
+                # assignment (``api_keys=[],token=...``) and swallow its name.
+                # Scan two more copies, one without the plural names and one with
+                # a newline at each joiner. Both keep the offsets, and unlike
+                # restarting inside a value they stay linear.
+                if _PLURAL_SECRET_NAME_RE.search(text):
+                    for unjoined in (
+                        _PLURAL_SECRET_PREFIX_RE.sub(lambda m: "\n" * len(m[0]), text),
+                        _ASSIGNMENT_JOINER_RE.sub("\n", text),
+                    ):
+                        for match in pat.regex.finditer(unjoined):
+                            discover(match)
+    return spans
+
+
+def redact(
+    text: str,
+    literals: list[str] | None = None,
+    allowlist: list[str] | None = None,
+    block_severity: Severity = Severity.CRITICAL,
+) -> Result:
+    """Run the full deterministic+pattern redaction pipeline (layers 1-2, lite 5).
+
+    Returns a ``Result`` with redacted text, categorized findings, and whether
+    the artifact is blocked. Findings at or above ``block_severity`` block.
+
+    ``allowlist`` holds exact literals known to be public. A layer-2 match
+    equal to an allowlisted literal is left untouched and not recorded as a
+    finding — but **only** when its severity is below ``CRITICAL``. This keeps
+    the fail-closed invariant absolute.
+    """
+    allow = set(allowlist or ())
+    result = Result(input_chars=len(text), redacted=text)
+    findings: dict[str, Finding] = {}
+
+    def record(category: str, severity: Severity, sample: str) -> None:
+        f = findings.get(category)
+        if f is None:
+            findings[category] = Finding(
+                category=category,
+                severity=severity,
+                count=1,
+                preview=_mask_preview(category, sample, severity),
+            )
+        else:
+            f.count += 1
+            # Aggregate at the highest severity seen: a downgraded (HIGH) hit
+            # recorded first must not hide a later CRITICAL one of the same
+            # category from the fail-closed gate.
+            if severity > f.severity:
+                f.severity = severity
+                f.preview = _mask_preview(category, sample, severity)
+
+    # Discover every layer against the original text. Replacing any layer first
+    # can destroy the context another detector needs (even an assignment key).
+    spans = _discover_spans(text, literals, allow)
+    # Escape codes glued to or inside a secret hide it from the scan above, so
+    # also scan what a terminal would show. Added to the first scan, never
+    # instead of it: a secret inside an OSC hyperlink is only in the original.
+    if view := strip_ansi(text):
+        stripped, original_span = view
+        spans.extend(
+            (*original_span(start, end), priority, category, severity)
+            for start, end, priority, category, severity in _discover_spans(
+                stripped, literals, allow
+            )
+        )
 
     # Mask the union of crossing spans, retaining the highest-priority detector's
     # category (literal, specific credential, assignment, PII). Adjacent spans

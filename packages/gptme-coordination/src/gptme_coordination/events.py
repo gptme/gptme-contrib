@@ -227,24 +227,38 @@ class EventQueue:
         return self.get(event_id)
 
     def complete(
-        self, event_id: int, *, result: str = "success", detail: str | None = None
+        self,
+        event_id: int,
+        *,
+        result: str = "success",
+        detail: str | None = None,
+        claim: Event | None = None,
     ) -> bool:
-        """Mark an event as completed."""
+        """Mark an event as completed.
+
+        Pass ``claim`` (the Event as claimed) to complete it only while that
+        claim still holds; see ``_claim_fence``.
+        """
+        fence, fence_args = _claim_fence(claim)
         rows = self.db.conn.execute(
-            """UPDATE events
+            f"""UPDATE events
             SET state = 'completed', result = ?, result_detail = ?,
                 completed_at = datetime('now')
-            WHERE id = ? AND state IN ('claimed', 'processing')""",
-            (result, detail, event_id),
+            WHERE id = ? AND state IN ('claimed', 'processing'){fence}""",
+            (result, detail, event_id, *fence_args),
         )
         return bool(rows.rowcount > 0)
 
-    def fail(self, event_id: int, *, detail: str | None = None) -> bool:
+    def fail(
+        self, event_id: int, *, detail: str | None = None, claim: Event | None = None
+    ) -> bool:
         """Mark an event as failed, scheduling retry or dead-letter.
 
         If retry_count < max_retries, resets to 'pending' with incremented retry_count.
-        Otherwise moves to 'dead_letter'.
+        Otherwise moves to 'dead_letter'. Pass ``claim`` to fail it only while
+        that claim still holds; see ``_claim_fence``.
         """
+        fence, fence_args = _claim_fence(claim)
         conn = self.db.conn
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -262,21 +276,21 @@ class EventQueue:
             if retry_count < max_retries:
                 # Schedule retry with exponential backoff (tracked via created_at reset)
                 conn.execute(
-                    """UPDATE events
+                    f"""UPDATE events
                     SET state = 'pending', retry_count = retry_count + 1,
                         result = 'failure', result_detail = ?,
                         claimed_by = NULL, claimed_at = NULL
-                    WHERE id = ? AND state IN ('claimed', 'processing')""",
-                    (detail, event_id),
+                    WHERE id = ? AND state IN ('claimed', 'processing'){fence}""",
+                    (detail, event_id, *fence_args),
                 )
             else:
                 conn.execute(
-                    """UPDATE events
+                    f"""UPDATE events
                     SET state = 'dead_letter', retry_count = retry_count + 1,
                         result = 'failure', result_detail = ?,
                         completed_at = datetime('now')
-                    WHERE id = ? AND state IN ('claimed', 'processing')""",
-                    (detail, event_id),
+                    WHERE id = ? AND state IN ('claimed', 'processing'){fence}""",
+                    (detail, event_id, *fence_args),
                 )
 
             ok = bool(conn.execute("SELECT changes()").fetchone()[0] > 0)
@@ -387,6 +401,30 @@ class EventQueue:
             (str(-older_than_minutes),),
         )
         return rows.rowcount
+
+
+def _claim_fence(claim: Event | None) -> tuple[str, tuple[int | str | None, ...]]:
+    """SQL condition that matches only the row still holding ``claim``.
+
+    ``release_stale_claims`` can hand a slow processor's event to another
+    processor, often under the same agent id. The claim time tells the two
+    claims apart: both claim paths write it with ``datetime('now')``, in
+    ``YYYY-MM-DD HH:MM:SS``. A claim with no claimer or claim time matches
+    nothing, so a caller can't finish an event it never held
+    (gptme/gptme-contrib#3508). Claim times have one-second resolution, so the
+    claim's id and ``retry_count`` are bound too: the id rejects a claim taken
+    on another event in the same second, and ``retry_count`` (bumped by every
+    ``fail()`` and stale release) rejects an earlier claim of the same event
+    by the same agent in the same second.
+    """
+    if claim is None:
+        return "", ()
+    claimed_at = claim.claimed_at.isoformat(sep=" ") if claim.claimed_at else None
+    return (
+        " AND id IS ? AND retry_count = ? AND claimed_by IS ? AND claimed_at IS ?"
+        " AND claimed_by IS NOT NULL",
+        (claim.id, claim.retry_count, claim.claimed_by, claimed_at),
+    )
 
 
 def _parse_dt(value: str | None) -> datetime | None:
