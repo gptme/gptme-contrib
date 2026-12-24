@@ -80,6 +80,7 @@ jobs:
       actions: read
     outputs:
       packages: ${{ steps.discover.outputs.packages }}
+      typecheck_packages: ${{ steps.discover.outputs.typecheck_packages }}
       shards: ${{ steps.shard.outputs.shards }}
       coverage_shards: ${{ steps.coverage-shard.outputs.coverage_shards }}
     steps:
@@ -131,6 +132,9 @@ jobs:
           # new branch or a force-push past the old head) test everything.
           changed=""
           full=1
+          # "all", or the changed packages. Unlike the test list, this keeps
+          # packages that have no tests/ directory.
+          typecheck_packages=all
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             changed=$(git diff --name-only "origin/${BASE_REF}...HEAD")
             full=0
@@ -162,6 +166,7 @@ jobs:
                 echo "Shared config changed, adding PR smoke packages"
                 affected+=$'\ngptme-contrib-lib\ngptodo\ngptme-rag'
               fi
+              typecheck_packages=$(sort -u <<< "$affected" | xargs)
               # Keep Makefile ordering; set membership deduplicates packages
               # selected both through their paths and through the smoke set.
               packages=$(echo "$affected" | python3 -c "import json,sys; all_pkgs=json.load(open('/tmp/all_packages.json')); affected=set(sys.stdin.read().splitlines()); print(json.dumps([p for p in all_pkgs if p in affected]))")
@@ -171,6 +176,7 @@ jobs:
           fi
 
           echo "packages=$packages" >> $GITHUB_OUTPUT
+          echo "typecheck_packages=$typecheck_packages" >> $GITHUB_OUTPUT
           echo "Discovered packages: $packages"
 
       # Bundle the packages into a few shards for the test matrix. A package's
@@ -537,15 +543,15 @@ jobs:
       - name: Run typecheck
         env:
           EVENT_NAME: ${{ github.event_name }}
-          DISCOVERED_PACKAGES: ${{ needs.discover.outputs.packages }}
+          CHANGED_PACKAGES: ${{ needs.discover.outputs.typecheck_packages }}
         run: |
-          if [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "merge_group" ]]; then
-            pkgs=$(python3 -c 'import json, os; print(" ".join(json.loads(os.environ.get("DISCOVERED_PACKAGES") or "[]")))')
-            if [[ -n "$pkgs" ]]; then
+          if [[ "$CHANGED_PACKAGES" != "all" ]] \
+              && [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "merge_group" ]]; then
+            if [[ -n "$CHANGED_PACKAGES" ]]; then
               # A changed signature breaks the packages that import it, so
               # check those too, not only the packages the PR touched.
               # shellcheck disable=SC2086
-              pkgs=$(python3 scripts/typecheck_dependents.py $pkgs)
+              pkgs=$(python3 scripts/typecheck_dependents.py $CHANGED_PACKAGES)
               make typecheck-packages PACKAGES="$pkgs"
             else
               echo "No packages affected; skipping package typecheck"

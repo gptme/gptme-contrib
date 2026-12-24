@@ -9,11 +9,19 @@ because optional imports are not always declared as dependencies.
 Usage: typecheck_dependents.py PACKAGE...
 """
 
-import re
+import ast
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
-IMPORT = re.compile(r"^\s*(?:from|import)\s+(\w+)", re.MULTILINE)
+
+def imported_modules(source: str) -> Iterator[str]:
+    """Top-level names of the modules a file imports, at any nesting depth."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            yield from (alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            yield node.module.split(".")[0]
 
 
 def importers(packages_dir: Path) -> dict[str, set[str]]:
@@ -32,7 +40,7 @@ def importers(packages_dir: Path) -> dict[str, set[str]]:
     result: dict[str, set[str]] = {name: set() for name in sources}
     for name, src in sources.items():
         for path in src.rglob("*.py"):
-            for module in IMPORT.findall(path.read_text(encoding="utf-8")):
+            for module in imported_modules(path.read_text(encoding="utf-8")):
                 if owner.get(module, name) != name:
                     result[owner[module]].add(name)
     return result
