@@ -359,7 +359,7 @@ def test_mutation_lock_files_are_invisible_to_git_and_task_loading(tmp_path):
     assert [task.name for task in load_tasks(path.parent)] == ["task"]
 
 
-def test_mutation_lock_is_usable_by_everyone_who_can_write_the_task_dir(tmp_path):
+def test_mutation_lock_is_usable_by_everyone_who_can_write_the_task_dir(tmp_path, monkeypatch):
     import os
 
     path = write_task(tmp_path)
@@ -374,9 +374,12 @@ def test_mutation_lock_is_usable_by_everyone_who_can_write_the_task_dir(tmp_path
     [lock] = lock_dir.glob("*.lock")
     assert lock.stat().st_mode & 0o777 == 0o664
 
-    # A lock file this user can only read (another user's) still locks.
+    # A lock file this user can only read (another user's) still locks, and is
+    # not chmod'ed because we do not own it.
     lock.chmod(0o444)
+    monkeypatch.setattr("gptodo.lifecycle.os.geteuid", lambda: os.stat(lock).st_uid + 1)
     assert mutate_task(path, patch={"priority": "low"}).written
+    assert lock.stat().st_mode & 0o777 == 0o444
 
 
 def test_mutation_lock_never_follows_or_blocks_on_a_planted_lock_file(tmp_path):
@@ -401,6 +404,19 @@ def test_mutation_lock_never_follows_or_blocks_on_a_planted_lock_file(tmp_path):
     os.mkfifo(lock)
     with pytest.raises(OSError):
         mutate_task(path, patch={"priority": "low"})
+
+    # A planted lock *directory* symlink must not redirect where we create files.
+    elsewhere = tmp_path / "victim_dir"
+    elsewhere.mkdir()
+    lock_dir = lock.parent
+    lock.unlink()
+    for entry in lock_dir.iterdir():
+        entry.unlink()
+    lock_dir.rmdir()
+    lock_dir.symlink_to(elsewhere)
+    with pytest.raises(OSError):
+        mutate_task(path, patch={"priority": "low"})
+    assert list(elsewhere.iterdir()) == []
 
 
 def test_dry_run_works_in_read_only_task_dir(tmp_path, monkeypatch):
