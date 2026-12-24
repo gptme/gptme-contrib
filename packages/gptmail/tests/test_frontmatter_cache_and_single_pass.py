@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from click.testing import CliRunner
 
 from gptmail import agent_cli
@@ -16,6 +17,27 @@ from gptmail.transport.agent import (
     meta_of,
     write_inbox_metadata,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_frontmatter_cache_globals():
+    """Reset the module-level cache state around every test.
+
+    ``_CACHE_FLUSH_DISABLED`` is process-global, so without this a test that
+    disables the cache leaks into whichever test runs next (under
+    ``pytest-randomly`` that silently turns the cache off, or fails
+    ``cache_file.exists()``).
+    """
+
+    def _reset() -> None:
+        agent_transport._CACHE_DIR_ROWS.clear()
+        agent_transport._CACHE_PENDING_WRITES.clear()
+        agent_transport._CACHE_LOADED_PATH = None
+        agent_transport._CACHE_FLUSH_DISABLED = False
+
+    _reset()
+    yield
+    _reset()
 
 
 def _write_msg(path: Path, frontmatter: str, body: str = "hello\n") -> Path:
@@ -307,6 +329,10 @@ def test_failed_flush_does_not_pretend_persistence_succeeded(tmp_path: Path, mon
     blocker.write_text("x")
     monkeypatch.setenv("GPTMAIL_FRONTMATTER_CACHE", str(blocker / "cache.sqlite"))
     _reset_cache(monkeypatch)
+    # Caching is enabled before the flush: the disable below is caused by the
+    # failed write, not by an already-unusable cache path.
+    assert agent_transport._frontmatter_cache_path() is not None
+    assert agent_transport._CACHE_FLUSH_DISABLED is False
 
     msg = _write_msg(
         tmp_path / "inbox" / "20261224-000003-alice-hi.md",
@@ -345,3 +371,37 @@ def test_pending_writes_are_flushed_at_threshold(tmp_path: Path, monkeypatch) ->
     with agent_transport.sqlite3.connect(str(cache_file)) as conn:
         rows = conn.execute("SELECT COUNT(*) FROM frontmatter_cache").fetchone()[0]
     assert rows == 5
+
+
+def test_recreated_wal_siblings_stay_owner_only(tmp_path: Path, monkeypatch) -> None:
+    """Opening a cache whose -wal/-shm were removed must not leak them.
+
+    The schema setup is a write: it recreates the siblings, so it has to run
+    under the restrictive umask rather than after it is restored. A permissive
+    umask here would otherwise leave them 0644 on a multi-user host.
+    """
+    cache_file = tmp_path / "cache.sqlite"
+    monkeypatch.setenv("GPTMAIL_FRONTMATTER_CACHE", str(cache_file))
+    _reset_cache(monkeypatch)
+
+    msg = _write_msg(
+        tmp_path / "inbox" / "20261224-000004-alice-hi.md",
+        "from: alice\nto: bob\nsubject: Private\nread: false\n",
+    )
+    assert meta_of(msg) is not None
+    flush_frontmatter_cache()
+    for suffix in ("-wal", "-shm"):
+        Path(str(cache_file) + suffix).unlink(missing_ok=True)
+
+    previous_umask = os.umask(0o022)
+    try:
+        conn = agent_transport._open_cache_db(cache_file)
+        conn.close()
+    finally:
+        os.umask(previous_umask)
+
+    assert cache_file.stat().st_mode & 0o777 == 0o600
+    for suffix in ("-wal", "-shm"):
+        path = Path(str(cache_file) + suffix)
+        if path.exists():
+            assert path.stat().st_mode & 0o777 == 0o600, f"{suffix} leaked"

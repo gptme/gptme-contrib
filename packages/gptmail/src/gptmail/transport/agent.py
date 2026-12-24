@@ -244,26 +244,29 @@ def _open_cache_db(cache_path: Path) -> sqlite3.Connection:
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            # Schema setup is a write too: on a cache whose -wal/-shm siblings
+            # were removed it recreates them, so it must stay inside the umask
+            # window rather than run after it is restored.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS frontmatter_cache (
+                    dir TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    ino INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    has_meta INTEGER NOT NULL,
+                    meta_json TEXT,
+                    PRIMARY KEY (dir, name)
+                )
+                """
+            )
         except sqlite3.Error:
             conn.close()
             raise
+        _tighten_cache_files(cache_path)
     finally:
         os.umask(previous_umask)
-    _tighten_cache_files(cache_path)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS frontmatter_cache (
-            dir TEXT NOT NULL,
-            name TEXT NOT NULL,
-            ino INTEGER NOT NULL,
-            mtime_ns INTEGER NOT NULL,
-            size INTEGER NOT NULL,
-            has_meta INTEGER NOT NULL,
-            meta_json TEXT,
-            PRIMARY KEY (dir, name)
-        )
-        """
-    )
     return conn
 
 
