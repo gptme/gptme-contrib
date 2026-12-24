@@ -169,3 +169,34 @@ def test_out_of_scope_unloadable_dependency_does_not_poison_target(
     assert result.exit_code == 0, result.output
     assert "Out-of-scope unloadable task files" in result.output
     assert "Dependency 'broken' not found" not in result.output
+
+
+def test_load_tasks_skips_directory_readme(tmp_path: Path) -> None:
+    """gptme/gptme-contrib#3769: tasks/README.md is not a task, at any depth."""
+    (tmp_path / "README.md").write_text("# notes\n")
+    (tmp_path / "archive").mkdir()
+    (tmp_path / "archive" / "README.md").write_text("# archive notes\n")
+    (tmp_path / "real.md").write_text("---\nstate: todo\ncreated: 2026-12-01\n---\n# real\n")
+
+    for recursive in (False, True):
+        errors: list[tuple[Path, str]] = []
+        tasks = load_tasks(tmp_path, recursive, errors_out=errors)
+        assert [t.path.name for t in tasks] == ["real.md"]
+        assert errors == []
+
+
+def test_ready_and_lint_ignore_directory_readme(tmp_path: Path, monkeypatch) -> None:
+    """gptme/gptme-contrib#3769: `ready` must not hand out tasks/README.md and
+    `lint` must not report it as a schema error."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "README.md").write_text("# notes\n")
+    (tasks_dir / "valid.md").write_text(VALID_TASK)
+
+    monkeypatch.chdir(tmp_path)
+    ready = CliRunner().invoke(cli, ["ready"])
+    lint = CliRunner().invoke(cli, ["lint"])
+
+    assert ready.exit_code == 0, ready.output
+    assert "README" not in ready.output
+    assert "README" not in lint.output

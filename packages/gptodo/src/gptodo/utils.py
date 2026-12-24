@@ -1528,7 +1528,9 @@ def load_tasks(
         files = [
             f
             for f in tasks_dir.glob(pattern)
-            if not recursive or not any(d in f.parts for d in excluded_dirs)
+            # README.md and friends document the directory; they are not tasks
+            if f.name not in CONFIGS["tasks"].special_files
+            and (not recursive or not any(d in f.parts for d in excluded_dirs))
         ]
 
     # Directory order changes when a file is rewritten on some filesystems.

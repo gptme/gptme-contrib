@@ -7564,7 +7564,13 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     # Validate paths directly: load_tasks drops unparseable files, which would
     # silently turn a malformed staged task into a successful pre-commit check.
     resolver = LintPathResolver(repo_root, tasks_dir, explicit=bool(task_files))
-    paths = resolver.resolve_all(task_files) if task_files else sorted(tasks_dir.glob("*.md"))
+    paths = (
+        resolver.resolve_all(task_files)
+        if task_files
+        else sorted(
+            p for p in tasks_dir.glob("*.md") if p.name not in CONFIGS["tasks"].special_files
+        )
+    )
 
     if not paths:
         if output_json:
