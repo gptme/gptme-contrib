@@ -22,6 +22,7 @@ between the two.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -563,8 +564,14 @@ def _brain_shell_commands(conversation_id: str) -> dict[int, list[str]]:
     tell which planner step directly precedes a tool step.
     """
     commands: dict[int, list[str]] = {}
+    # Same override as discovery.
+    override = os.environ.get("AGY_BRAIN_DIR")
     try:
-        brain_dir = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+        brain_dir = (
+            Path(override).expanduser()
+            if override
+            else Path.home() / ".gemini" / "antigravity-cli" / "brain"
+        )
     except RuntimeError:  # no HOME and no passwd entry
         return commands
     log = brain_dir / conversation_id / ".system_generated" / "logs" / AGY_FULL_COMPANION

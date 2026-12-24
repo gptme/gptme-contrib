@@ -615,6 +615,7 @@ def _cut(command: str) -> str:
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "home"
     monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.delenv("AGY_BRAIN_DIR", raising=False)
     return home
 
 
@@ -665,4 +666,14 @@ def test_cut_command_without_a_home_directory_is_left_alone(
         raise RuntimeError("Could not determine home directory.")
 
     monkeypatch.setattr(Path, "home", no_home)
+    monkeypatch.delenv("AGY_BRAIN_DIR", raising=False)
     assert _extract(tmp_path, _cut(PR_COMMAND), PR_URL)["deliverables"] == []
+
+
+def test_brain_dir_override_is_used(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = tmp_path / "other"
+    _write_brain(other, _planner(0, PR_COMMAND))
+    monkeypatch.setenv("AGY_BRAIN_DIR", str(other / ".gemini/antigravity-cli/brain"))
+    assert _extract(tmp_path, _cut(PR_COMMAND), PR_URL)["deliverables"] == [PR_URL]
