@@ -16,6 +16,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -591,9 +592,25 @@ def msg_list(
     files = sorted(msg_root.rglob("*.md"), reverse=True)
     import yaml
 
+    def names(value: Any) -> list[str]:
+        # A hand-written or foreign file may hold a list, a number or nothing.
+        if value is None or value == "":
+            return []
+        if isinstance(value, list):
+            return [str(v) for v in value]
+        return [str(value)]
+
+    def matches(value: Any, wanted: str) -> bool:
+        # Agent names are case-insensitive elsewhere (detection, @mentions).
+        return wanted.casefold() in (n.casefold() for n in names(value))
+
     shown = 0
     for f in files:
-        text = f.read_text()
+        try:
+            text = f.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            click.echo(f"skipping unreadable message {f}: {e}", err=True)
+            continue
         if not text.startswith("---"):
             continue
         end = text.find("\n---", 3)
@@ -603,14 +620,19 @@ def msg_list(
             meta = load_yaml(text[3:end]) or {}
         except (yaml.YAMLError, ValueError):
             continue
-        if to_agent and meta.get("to") != to_agent:
+        if not isinstance(meta, dict):
+            click.echo(f"skipping message without frontmatter fields: {f}", err=True)
             continue
-        if from_agent and meta.get("from") != from_agent:
+        if to_agent and not matches(meta.get("to"), to_agent):
             continue
-        click.echo(
-            f"{meta.get('date', '?')}  from:{meta.get('from', '?'):<12}  "
-            f"to:{meta.get('to', '?'):<12}  {meta.get('subject', f.name)}"
-        )
+        if from_agent and not matches(meta.get("from"), from_agent):
+            continue
+        sender = ",".join(names(meta.get("from"))) or "?"
+        recipient = ",".join(names(meta.get("to"))) or "?"
+        # `date:` / `subject:` with no value parse to None, not a missing key.
+        date = meta.get("date") or "?"
+        subject = meta.get("subject") or f.name
+        click.echo(f"{date}  from:{sender:<12}  to:{recipient:<12}  {subject}")
         shown += 1
         if not show_all and shown >= 20:
             click.echo("... (use --all to see more)")
