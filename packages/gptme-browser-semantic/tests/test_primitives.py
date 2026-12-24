@@ -698,3 +698,147 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
     assert "arguments" in result.message.lower()
     assert "AssertionError" not in result.message
     assert browser_stub.fills == []
+
+
+# ---------------------------------------------------------------------------
+# browser_act — string form must not dispatch an element the request never named
+# (gptme/gptme-contrib#3738)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "instruction"),
+    [
+        ('- button "Delete account" [ref=e1]\n', "click Cancel"),
+        ('- button "Delete account" [ref=e1]\n', "click the Cancel button"),
+        ('- button "Delete project" [ref=e1]\n', "click the Checkout link"),
+        ('- button "Click here to delete" [ref=e1]\n', "click Cancel"),
+        ('- textbox "Password" [ref=e1]\n', "type into the email field"),
+        ('- button "Sign in" [ref=e1]\n', "click Log in"),
+        # Role-only request, but two buttons: which one is meant is unknown.
+        (
+            '- button "Cancel" [ref=e1]\n- button "Delete" [ref=e2]\n',
+            "click the button",
+        ),
+        # One shared word is not a name: each side adds its own (review finding).
+        ('- button "Delete account" [ref=e1]\n', "cancel my account"),
+        ('- button "Delete account" [ref=e1]\n', "click the Delete project button"),
+        # An action word is a label only when it is the whole label.
+        ('- button "Click here to delete" [ref=e1]\n', "click"),
+        # A locative word ("here") is not identifying either.
+        (
+            '- button "Click here to delete" [ref=e1]\n',
+            "click cancel here",
+        ),
+        (
+            '- button "Delete account" [ref=e1]\n- link "Settings" [ref=e2]\n',
+            "click cancel account",
+        ),
+    ],
+)
+def test_act_string_form_refuses_unnamed_element(
+    monkeypatch: pytest.MonkeyPatch, snapshot: str, instruction: str
+) -> None:
+    stub = BrowserStub([snapshot])
+    _wire_stub(stub, monkeypatch)
+    result = browser_act(instruction, arguments=["x"], retry_on_stale=False)
+    assert not result.success
+    assert "no elements matched" in result.message
+    assert stub.clicks == []
+    assert stub.fills == []
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "instruction", "selector"),
+    [
+        # A role-only request naming the page's only button.
+        (
+            '- link "Home" [ref=e1]\n- button "Delete account" [ref=e2]\n',
+            "click the button",
+            "[ref=e2]",
+        ),
+        # The action word is itself the label.
+        ('- button "Submit" [ref=e1]\n', "submit", "[ref=e1]"),
+        # The role boost ranks the unrelated button first; act skips to the
+        # element the request names.
+        (
+            '- button "Delete account" [ref=e1]\n- link "Cancel" [ref=e2]\n',
+            "click cancel at the very bottom of the page here now",
+            "[ref=e2]",
+        ),
+        # A locative word shared with a boosted button must not pick the button.
+        (
+            '- button "Click here to delete" [ref=e1]\n- link "Cancel" [ref=e2]\n',
+            "click cancel here",
+            "[ref=e2]",
+        ),
+        # The query names only part of the name.
+        ('- button "Save and publish" [ref=e1]\n', "click save", "[ref=e1]"),
+        # Descriptive words the name lacks do not veto a name the query covers.
+        (
+            '- button "Cancel" [ref=e1]\n',
+            "click the big blue cancel button",
+            "[ref=e1]",
+        ),
+        # The docstring's own example: only locative words besides the label.
+        (
+            '- button "Submit" [ref=e1]\n',
+            "the submit button at the bottom of the form",
+            "[ref=e1]",
+        ),
+        # A boosted unrelated button that shares a noun loses to the named link.
+        (
+            '- button "Delete account" [ref=e1]\n- link "Cancel" [ref=e2]\n',
+            "click cancel account",
+            "[ref=e2]",
+        ),
+    ],
+)
+def test_act_string_form_dispatches_named_element(
+    monkeypatch: pytest.MonkeyPatch, snapshot: str, instruction: str, selector: str
+) -> None:
+    stub = BrowserStub([snapshot])
+    _wire_stub(stub, monkeypatch)
+    result = browser_act(instruction, retry_on_stale=False)
+    assert result.success, result.message
+    assert stub.clicks == [selector]
+
+
+def test_observe_still_surfaces_zero_overlap_role_boost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # observe() is a ranking for the caller to inspect, so the role boost stays.
+    stub = BrowserStub(['- button "Delete account" [ref=e1]\n'])
+    _wire_stub(stub, monkeypatch)
+    assert [r.selector for r in browser_observe("click Cancel")] == ["[ref=e1]"]
+
+
+# ---------------------------------------------------------------------------
+# Ranking ties: an exact name beats a longer one (gptme/gptme-contrib#3739)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "instruction", "selector"),
+    [
+        (
+            '- button "Save and publish" [ref=e1]\n- button "Save" [ref=e2]\n',
+            "Save",
+            "[ref=e2]",
+        ),
+        (
+            '- button "Sign in with Google" [ref=e1]\n- button "Sign in" [ref=e2]\n',
+            "click the Sign in button",
+            "[ref=e2]",
+        ),
+    ],
+)
+def test_exact_name_beats_longer_name(
+    monkeypatch: pytest.MonkeyPatch, snapshot: str, instruction: str, selector: str
+) -> None:
+    stub = BrowserStub([snapshot])
+    _wire_stub(stub, monkeypatch)
+    assert browser_observe(instruction, top_k=1)[0].selector == selector
+    result = browser_act(instruction, retry_on_stale=False)
+    assert result.success, result.message
+    assert stub.clicks == [selector]

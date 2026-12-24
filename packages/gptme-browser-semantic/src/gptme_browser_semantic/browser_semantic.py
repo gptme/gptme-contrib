@@ -255,6 +255,90 @@ def _score_match(query: str, element: dict[str, Any]) -> float:
     return min(1.0, len(overlap) / len(q_tokens) + role_boost)
 
 
+# Words that say how to act, not which element to act on. A name match on one
+# of these alone ("click Cancel" vs a "Click here" button) is not evidence.
+_ACTION_WORDS = frozenset(
+    {"click", "press", "tap", "submit", "type", "enter", "fill", "input"}
+    | {"go", "open", "navigate", "select", "choose", "hover", "check"}
+)
+# Role words and filler: they never identify a specific element by name.
+_ROLE_WORDS = frozenset(
+    {"button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio"}
+    | {"tab", "menuitem", "option", "listbox", "heading", "img", "image"}
+)
+_FILLER_WORDS = frozenset(
+    {"the", "a", "an", "on", "in", "into", "at", "of", "to", "for", "with"}
+    | {"this", "that", "it", "my", "your", "box", "field", "element", "and"}
+    # Where on the page, not which element: "click cancel here" names Cancel.
+    | {"here", "there", "page", "screen", "form", "top", "bottom", "now"}
+    | {"very", "please", "then"}
+)
+
+
+def _act_target_matches(
+    query: str, element: dict[str, Any], elements: list[dict[str, Any]]
+) -> bool:
+    """True when a string-form act may dispatch to ``element``.
+
+    The observe scorer boosts every button for "click" and every textbox for
+    "type", so its top match can share no word with the request. Acting needs
+    more: the request and the accessible name must share an identifying word
+    and one side's identifying words must contain the other's ("save" for
+    "Save and publish", or "the blue Cancel button" for "Cancel"). Sharing one
+    word while each side adds its own ("cancel my account" vs "Delete
+    account") names a different element. Otherwise the query names only a role
+    and exactly one element has that role.
+    """
+    q_tokens = {t.lower() for t in re.findall(r"\w+", query)}
+    name_tokens = {t.lower() for t in re.findall(r"\w+", element["name"])}
+    descriptive = q_tokens - _FILLER_WORDS - _ROLE_WORDS
+    content = descriptive - _ACTION_WORDS
+    if content:
+        name_content = name_tokens - _FILLER_WORDS - _ROLE_WORDS - _ACTION_WORDS
+        return bool(content & name_tokens) and (
+            name_content <= q_tokens or content <= name_tokens
+        )
+    # Only action, role and filler words. An action word can itself be the
+    # label ("submit" for a "Submit" button), but only when it is all the name
+    # says: "click" must not pick "Click here to delete".
+    label = name_tokens - _FILLER_WORDS - _ROLE_WORDS
+    if descriptive & name_tokens and label <= descriptive:
+        return True
+    role = element["role"].lower()
+    return role in q_tokens and sum(e["role"].lower() == role for e in elements) == 1
+
+
+def _ranked_elements(instruction: str) -> list[tuple[float, dict[str, Any]]]:
+    """Score the current page's elements; best first, zero scores dropped.
+
+    The score only measures how much of the instruction a name covers, so
+    "Save" ties between "Save" and "Save and publish". Ties go to the name with
+    the fewest words the instruction does not mention, then to page order.
+    """
+    snapshot = _aria_snapshot()
+    elements = _parse_aria_to_elements(snapshot)
+    q_tokens = {t.lower() for t in re.findall(r"\w+", instruction)}
+
+    def extra_words(e: dict[str, Any]) -> int:
+        return len({t.lower() for t in re.findall(r"\w+", e["name"])} - q_tokens)
+
+    scored = sorted(
+        ((_score_match(instruction, e), e) for e in elements),
+        key=lambda x: (-x[0], extra_words(x[1])),
+    )
+    return [(s, e) for s, e in scored if s > 0.0]
+
+
+def _to_observation(instruction: str, e: dict[str, Any]) -> ObserveResult:
+    return ObserveResult(
+        description=f"{e['role']} {e['name']!r}",
+        selector=e["selector"],
+        method=_method_for_role(e["role"]),
+        instruction=instruction,
+        ambiguous=bool(e["ambiguous"]),
+    )
+
+
 def browser_observe(
     instruction: str,
     *,
@@ -283,28 +367,10 @@ def browser_observe(
             "llm_rerank is a Path-B feature; not available in Path A"
         )
     try:
-        snapshot = _aria_snapshot()
+        scored = _ranked_elements(instruction)
     except Exception:
         return []
-    elements = _parse_aria_to_elements(snapshot)
-    scored = sorted(
-        ((_score_match(instruction, e), e) for e in elements),
-        key=lambda x: x[0],
-        reverse=True,
-    )
-    scored = [(s, e) for s, e in scored if s > 0.0][:top_k]
-    if not scored:
-        return []
-    return [
-        ObserveResult(
-            description=f"{e['role']} {e['name']!r}",
-            selector=e["selector"],
-            method=_method_for_role(e["role"]),
-            instruction=instruction,
-            ambiguous=bool(e["ambiguous"]),
-        )
-        for _, e in scored
-    ]
+    return [_to_observation(instruction, e) for _, e in scored[:top_k]]
 
 
 def _find_same_element(
@@ -426,7 +492,11 @@ def browser_act(
 
     Two forms:
       1. `browser_act("click the submit button")` — runs the deterministic
-         observe() scorer internally and dispatches the top match.
+         observe() scorer internally and dispatches the best match the
+         request names: the query and the element's accessible name must share an
+         identifying word and one must cover the other's, or the query names
+         only a role that one element has. Otherwise
+         nothing is dispatched and the result fails.
       2. `browser_act(observed)` — pass an ObserveResult from a prior
          browser_observe() call. Zero LLM calls; uses the cached selector.
 
@@ -450,14 +520,24 @@ def browser_act(
         reobserve_query = best.instruction or best.description
     else:
         reobserve_query = action_or_observed
-        observed = browser_observe(action_or_observed, top_k=1)
-        if not observed:
+        try:
+            scored = _ranked_elements(action_or_observed)
+        except Exception:
+            scored = []
+        elements = [e for _, e in scored]
+        # Dispatch the best-ranked element the request actually names. The top
+        # score alone can be a role boost on an unrelated element.
+        named = next(
+            (e for e in elements if _act_target_matches(reobserve_query, e, elements)),
+            None,
+        )
+        if named is None:
             return ActResult(
                 success=False,
                 message=f"no elements matched: {action_or_observed!r}",
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
             )
-        best = observed[0]
+        best = _to_observation(action_or_observed, named)
 
     sel = best.selector
     method = method or best.method
