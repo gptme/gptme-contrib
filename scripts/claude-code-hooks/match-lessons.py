@@ -2652,7 +2652,12 @@ def _match_and_emit(
     lesson_dirs = load_lesson_dirs(workspace)
     lessons = scan_lessons(lesson_dirs)
     lessons = filter_by_harness(lessons, harness)
-    lessons = filter_by_session_category(lessons, session_cat)
+    # Agents whose launcher sets no category can opt out of dropping gated lessons.
+    unknown_category = (
+        os.environ.get("MATCH_LESSONS_UNKNOWN_CATEGORY", "").strip().lower()
+    )
+    if session_cat is not None or unknown_category != "include":
+        lessons = filter_by_session_category(lessons, session_cat)
     lessons = filter_by_repo(lessons, current_repo)
 
     score_kwargs: dict = {"skill_bm25_min_z": SKILL_BM25_MIN_Z}
