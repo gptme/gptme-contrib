@@ -1753,5 +1753,6 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
         existing=existing,
         stale_threads=stale_threads,
         dry_run=args.dry_run,
+        retry_reads=True,
     )
     return 0 if published else 2
