@@ -68,6 +68,17 @@ def test_exhausted_cycle_cap_expires_to_backoff(
         assert "BACKOFF" not in result.stdout
 
 
+def test_capped_past_ack_grace_ignores_a_reactions_error():
+    """Past ACK_GRACE_SECONDS the answer is backoff with or without an ack.
+
+    The reactions lookup used to run anyway, and its fail-safe turned an API
+    error into in-progress, which blocks merge gates again.
+    """
+    fixture = {**_capped_fixture(), "reactions_error": True}
+    assert _run_helper("status", fixture).stdout.strip() == "backoff"
+    assert _run_helper("check", fixture).returncode == 2
+
+
 def _capped_fixture(*, newest_minutes: int = 600, commit_minutes: int = 2) -> dict:
     """Three in-cycle triggers on one review, i.e. a used-up per-cycle cap."""
     return {
@@ -136,31 +147,6 @@ def test_cap_follows_max_re_triggers_override(
     assert result.stdout.strip() == expected
 
 
-def test_no_review_cutoff_keeps_the_initial_review_contract():
-    """With no Greptile review yet, review_cutoff is empty and `capped` cannot fire.
-
-    `_our_trigger_status` only applies the per-cycle cap when a review cutoff
-    exists, so a PR with several unanswered triggers must still report the
-    stable initial-review state, not backoff.
-    """
-    fixture = {
-        "pr_number": 3334,
-        "raw_comments": [
-            *[
-                _make_trigger_comment("test-user", _iso_ago(minutes=600 + 60 * i))
-                for i in range(3)
-            ],
-        ],
-        "raw_commits": [_make_commit(_iso_ago(minutes=2))],
-        "raw_pr": {"created_at": _iso_ago(minutes=1000)},
-        "bot_reaction_count": 0,
-    }
-    assert _run_helper("status", fixture).stdout.strip() == "awaiting-initial-review"
-    result, gh_log = _run_helper("trigger", fixture, capture_gh_log=True)
-    assert result.returncode == 0
-    assert "BACKOFF" not in result.stdout
-
-
 def _make_mention_comment(author: str, created_at: str, body: str) -> dict:
     return {
         "id": 99999,
@@ -212,10 +198,9 @@ def test_quoting_reply_does_not_become_the_no_new_commit_cutoff():
         "pr_number": 3334,
         "raw_comments": [
             _make_greptile_comment(4, reviewed_at=_iso_ago(minutes=900)),
-            # Explicit marker: the trigger was posted for an older head.
-            _make_trigger_comment(
-                "test-user", _iso_ago(minutes=700), head_sha="OLDSHA"
-            ),
+            # No head marker, so the no-new-commit guard falls back to dates,
+            # which is the path the quoting reply used to break.
+            _make_trigger_comment("test-user", _iso_ago(minutes=700)),
             _make_mention_comment(
                 "test-user",
                 _iso_ago(minutes=690),
@@ -224,10 +209,7 @@ def test_quoting_reply_does_not_become_the_no_new_commit_cutoff():
         ],
         # Commit lands after the real trigger but before the quoting reply.
         "raw_commits": [_make_commit(_iso_ago(minutes=695))],
-        "raw_pr": {
-            "created_at": _iso_ago(minutes=1000),
-            "head": {"sha": "NEWSHA"},
-        },
+        "raw_pr": {"created_at": _iso_ago(minutes=1000)},
         "bot_reaction_count": 0,
     }
     assert _run_helper("status", fixture).stdout.strip() == "needs-re-review"

@@ -817,6 +817,14 @@ _our_trigger_status() {
         fi
     fi
 
+    # Past ACK_GRACE_SECONDS a used-up cap is "capped" whether or not Greptile
+    # acked, so skip the reactions lookup: an API error there would otherwise
+    # report "in-progress" and block callers again.
+    if [ "$capped" -eq 1 ] && [ "${comment_age_seconds:-9999}" -ge "$ACK_GRACE_SECONDS" ]; then
+        echo "capped"
+        return 0
+    fi
+
     # Comment is older — check for any Greptile bot acknowledgement.
     # Greptile has used different reactions over time ("eyes", "+1"); match the bot, not the emoji.
     local bot_ack_count
@@ -830,8 +838,6 @@ _our_trigger_status() {
         if [ "${comment_age_seconds:-9999}" -lt "$ACK_GRACE_SECONDS" ]; then
             # Greptile acked and review is still in progress (within 2h grace window).
             echo "in-progress"
-        elif [ "$capped" -eq 1 ]; then
-            echo "capped"
         else
             # Greptile acked our trigger (👀/+1) but never posted a review after a long
             # wait — truly stuck. Return "stale-acked" so callers can bypass the
@@ -1222,26 +1228,26 @@ status)
                 reviewed_at=$(_greptile_review_info | _json_field "reviewed_at") || reviewed_at=""
                 # Check trigger status BEFORE the no-new-commit guard (mirrors check/trigger ordering).
                 trigger_status=$(_our_trigger_status "$reviewed_at" || echo "in-progress")
-                if [ "$trigger_status" = "in-progress" ]; then
-                    echo "in-progress"
-                elif [ "$trigger_status" = "capped" ]; then
-                    echo "backoff"
-                # Root guard: no new commit since our last in-cycle trigger → report as up-to-date.
-                # Exception: stale-acked means Greptile acked but never reviewed → needs-re-review.
-                # "stale-acked" is the internal name; the status command normalizes it to "stale"
-                # for callers (pr-greptile-trigger.py checks for ACTIONABLE_STATES = {"stale", ...}).
-                elif [ "$trigger_status" != "stale-acked" ] && _no_new_commit_since_our_last_trigger "$reviewed_at"; then
-                    echo "already-reviewed"
-                elif [ "$trigger_status" = "stale-acked" ]; then
-                    echo "stale"
-                elif [ "$trigger_status" = "none" ] || [ "$trigger_status" = "stale" ]; then
-                    echo "needs-re-review"
-                else
-                    # Closed set is none | in-progress | stale | stale-acked | capped
-                    # (capped handled by the earlier branch). An unrecognized value must
-                    # not read as actionable; report an error state so callers skip.
-                    echo "error"
-                fi
+                # Closed set: none | in-progress | stale | stale-acked | capped, as in
+                # check/trigger. An unrecognized value must not read as actionable or as
+                # already-reviewed; report an error state so callers skip.
+                case "$trigger_status" in
+                    in-progress) echo "in-progress" ;;
+                    capped) echo "backoff" ;;
+                    # Greptile acked but never reviewed: actionable even with no new commit.
+                    # "stale-acked" is internal; callers see "stale" (ACTIONABLE_STATES in
+                    # pr-greptile-trigger.py).
+                    stale-acked) echo "stale" ;;
+                    none|stale)
+                        # Root guard: no new commit since our last in-cycle trigger.
+                        if _no_new_commit_since_our_last_trigger "$reviewed_at"; then
+                            echo "already-reviewed"
+                        else
+                            echo "needs-re-review"
+                        fi
+                        ;;
+                    *) echo "error" ;;
+                esac
             fi
         else
             echo "already-reviewed"
