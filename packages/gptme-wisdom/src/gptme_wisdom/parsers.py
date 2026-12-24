@@ -30,9 +30,25 @@ class BookDocument:
 # English prose averages ~0.75 words per token, so tokens ≈ words / 0.75.
 _WORDS_PER_TOKEN = 0.75
 
-# Headings that introduce retrieval noise — skip their bodies.
+# Headings that introduce retrieval noise — skip their bodies. "Index" and
+# "References" also open ordinary content headings ("Indexing", "Index
+# Structures", "References and Borrowing"), so those two must be the whole
+# heading, apart from a few back-matter forms. When in doubt, index: a dropped
+# section cannot be searched and leaves no trace.
 _BOOK_NOISE_RE = re.compile(
-    r"^\s*(exercises?|bibliography|references|index|acknowledg)", re.IGNORECASE
+    r"""^\s*(?:
+        exercises?\b
+        | bibliography\b
+        | acknowledge?ments?\b
+        | references
+          (?:\s+(?:and|&)\s+(?:further\s+reading|notes|bibliography))?
+          (?:\s+(?:for|to)\s+(?:this\s+)?(?:chapter|part|section)\b.*)?
+          [\W\d]*$
+        | index
+          (?:\s+of\s+(?:terms|names|authors|subjects|symbols))?
+          [\W\d]*$
+    )""",
+    re.IGNORECASE | re.VERBOSE,
 )
 # Markdown ATX headers: capture level + text. CommonMark allows up to three
 # leading spaces; four or more is an indented code block, where a leading "#"
