@@ -596,3 +596,27 @@ def test_manifests_are_read_under_the_writer_lock(
     monkeypatch.setattr(session_index, "load_sealed", probe)
     build_index(index, paths=env["paths"], archives=[env["bundles"]])
     assert seen == [True]
+
+
+def test_a_reparse_the_parser_fails_on_keeps_the_rows_and_is_retried(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    real = session_index.render_turn
+
+    def broken(msg):
+        raise ValueError("parser regression")
+
+    monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
+    monkeypatch.setattr(session_index, "render_turn", broken)
+    assert build_index(index, paths=[], archives=[env["bundles"]]).reparsed == 0
+    archived = "SELECT f.error FROM files f JOIN sessions s USING (path) WHERE s.archived_at > ''"
+    assert _rows(index, archived) == [(None,)]
+    assert _citations(index, "find the zebra")
+
+    monkeypatch.setattr(session_index, "render_turn", lambda msg: "v2 " + real(msg))
+    assert build_index(index, paths=[], archives=[env["bundles"]]).reparsed == 1
+    assert _citations(index, "v2 find the zebra")

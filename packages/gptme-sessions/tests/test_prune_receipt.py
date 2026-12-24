@@ -531,3 +531,21 @@ def test_no_hard_link_goes_when_one_directory_is_not_writable(
     assert (result.sessions, result.files, result.freed_bytes) == (0, 0, 0)
     assert "not writable" in result.kept[str(paths[0])]
     assert paths[0].exists() and link.exists()
+
+
+def test_an_agy_companion_that_appeared_after_indexing_blocks_a_bundle_prune(
+    tmp_path: Path,
+) -> None:
+    files, index = _agy_pair(tmp_path)
+    full = files[1].read_bytes()
+    files[1].unlink()
+    build_index(index, paths=files[:1])
+    files[1].write_bytes(full)
+    os.utime(files[1], (time.time() - 30 * DAY,) * 2)
+    (bundle,) = archive.seal(files, tmp_path / "bundles", older_than_days=7).bundles
+
+    result = prune.prune_local_bundles([bundle], index=index, apply=True)
+
+    assert result.sessions == 0
+    assert "since it was indexed" in result.kept[str(files[0])]
+    assert all(f.exists() for f in files)

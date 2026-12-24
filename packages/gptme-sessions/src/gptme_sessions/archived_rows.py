@@ -302,7 +302,7 @@ def reparse(
     parser only reads from disk.
 
     With *only*, just those sessions. Returns the number re-read and the sessions
-    whose member was found but did not verify, so the caller can retry them
+    whose member did not verify or did not parse, so the caller can retry them
     later; a session this function never asks for (the agy case) is not one.
     """
     wanted: dict[Path, dict[str, str]] = {}
@@ -326,6 +326,9 @@ def reparse(
             path, archived_at, entry = by_member[(bundle, arcname)]
             size, token, file_id = known[path]
             context = _live_context(conn, path)
+            errors = conn.execute(
+                "SELECT error, refs_error FROM files WHERE path = ?", (path,)
+            ).fetchone()
             if session_index._index_file(
                 conn,
                 Path(path),
@@ -340,6 +343,13 @@ def reparse(
                 )
                 _restore_context(conn, path, context)
                 done += 1
+            else:
+                # The parser failed and the carried rows stay, so the session is
+                # still indexed: drop the error mark and retry on a later run.
+                conn.execute(
+                    "UPDATE files SET error = ?, refs_error = ? WHERE path = ?", (*errors, path)
+                )
+                unreadable.add(path)
         unreadable.update(by_member[(bundle, name)][0] for name in set(expected) - read)
     return done, unreadable
 

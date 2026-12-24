@@ -170,10 +170,13 @@ def _sealed_units(
             st = _is_member(m.path, m)
             if st is not None and _sha256(m.path) == m.sha256:
                 files[m.path] = st
-        if len(files) == len(match):
-            units.append(_Unit(path, files))
-        else:
+        if len(files) != len(match):
             result.kept[path] = "changed since it was sealed"
+        elif not _index_is_current(path, known[path]):
+            # Such as an agy companion that appeared after the index read the log.
+            result.kept[path] = "changed since it was indexed; run 'gptme-sessions index' first"
+        else:
+            units.append(_Unit(path, files))
     for path in sealed:
         if path in covered:
             continue
