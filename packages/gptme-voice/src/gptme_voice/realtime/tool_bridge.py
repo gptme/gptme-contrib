@@ -19,6 +19,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from collections import deque
@@ -248,6 +249,74 @@ class _SubagentProcess:
         stdout, stderr = await asyncio.gather(self.stdout.read(), self.stderr.read())
         await self.wait()
         return stdout, stderr
+
+
+def _resolve_subagent_executable(path: str, env: Mapping[str, str]) -> str:
+    """Return a command the subagent will exec under *env*'s ``PATH``.
+
+    ``_subagent_env()`` removes the server venv's ``bin`` from the child's
+    ``PATH``. If the server currently finds *path* in a directory the child
+    no longer has, pin that absolute path: a later ``gptme`` on the remaining
+    PATH (``~/.local/bin``, ``/usr/local/bin``) is a different install, not a
+    substitute. Keep the bare name only while the child can still reach the
+    same binary. Fall back to the server's ``PATH`` when the child cannot
+    find the command at all (single-venv deployment, otherwise exit 127).
+    """
+    if os.sep in path or (os.altsep is not None and os.altsep in path):
+        return path
+    server_resolved = shutil.which(path)
+    child_path = env.get("PATH")
+    if server_resolved is not None:
+        server_dir = os.path.normpath(os.path.dirname(server_resolved))
+        child_dirs = {
+            os.path.normpath(entry)
+            for entry in (child_path or "").split(os.pathsep)
+            if entry
+        }
+        if server_dir not in child_dirs:
+            pinned = os.path.abspath(server_resolved)
+            logger.debug(
+                "Pinning subagent %s to %s; that binary is not on the child's PATH",
+                path,
+                pinned,
+            )
+            return pinned
+    if child_path is not None and shutil.which(path, path=child_path):
+        return path
+    return os.path.abspath(server_resolved) if server_resolved else path
+
+
+def _subagent_env() -> dict[str, str]:
+    """Return the subagent environment without the voice server's own venv.
+
+    The server runs from its deployment venv, so ``VIRTUAL_ENV`` and the
+    venv's ``bin`` on ``PATH`` describe the server, not the workspace. gptme's
+    Python tool adds an active ``VIRTUAL_ENV`` to its own import path, and the
+    mix of the two environments broke the subagent's web search (httpx2 from
+    gptme, an older httpcore2 from the server venv). A ``VIRTUAL_ENV`` that is
+    not the server's own interpreter prefix was set deliberately and is kept.
+    """
+    env = dict(os.environ)
+    virtual_env = env.get("VIRTUAL_ENV")
+    if not virtual_env:
+        return env
+    try:
+        is_server_venv = os.path.samefile(virtual_env, sys.prefix)
+    except OSError:
+        is_server_venv = False
+    if not is_server_venv:
+        return env
+    del env["VIRTUAL_ENV"]
+    env.pop("VIRTUAL_ENV_PROMPT", None)
+    venv_bin = os.path.join(virtual_env, "bin")
+    path = env.get("PATH")
+    if path is not None:
+        env["PATH"] = os.pathsep.join(
+            entry
+            for entry in path.split(os.pathsep)
+            if os.path.normpath(entry) != os.path.normpath(venv_bin)
+        )
+    return env
 
 
 async def _spawn_subagent(*cmd: str, **kwargs) -> _SubagentProcess:
@@ -973,20 +1042,29 @@ class GptmeToolBridge:
             else _SMART_MODE_SUBPROCESS_TIMEOUT_SECONDS
         )
 
-        if _TIMEOUT_BINARY_AVAILABLE:
+        # Pin the server's gptme (and timeout) when stripping the venv would
+        # leave a different install on PATH, or drop the binary entirely.
+        subagent_env = _subagent_env()
+        gptme_executable = _resolve_subagent_executable(self.gptme_path, subagent_env)
+        timeout_bin = (
+            _resolve_subagent_executable("timeout", subagent_env)
+            if _TIMEOUT_BINARY_AVAILABLE
+            else None
+        )
+        if timeout_bin:
             cmd = [
-                "timeout",
+                timeout_bin,
                 "--signal=TERM",
                 "--kill-after=5s",
                 f"{subprocess_timeout_seconds}s",
-                self.gptme_path,
+                gptme_executable,
                 "--non-interactive",
                 "--context",
                 "files",
             ]
         else:
             cmd = [
-                self.gptme_path,
+                gptme_executable,
                 "--non-interactive",
                 "--context",
                 "files",
@@ -1047,6 +1125,7 @@ class GptmeToolBridge:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workspace,
+                    env=subagent_env,
                     start_new_session=True,
                 )
             )
