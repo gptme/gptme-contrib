@@ -48,9 +48,12 @@ def ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def run(ws: Path, command: str) -> str | None:
-    return check_scope_decision(
+    violation = check_scope_decision(
         "shell", command, ws, session_id="s1", remember=True
     ).violation
+    # Block mode turns a crash of the gate into a violation too.
+    assert "scope check failed" not in (violation or ""), violation
+    return violation
 
 
 # --- GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM name files that can rewrite URLs ---
@@ -160,13 +163,29 @@ def test_quoted_data_does_not_taint(ws, first):
         f'push -f {URL} main" /dev/null',
         'script -qc "git --config-env url.x.pushInsteadOf=V '
         f'push -f {URL} main" /dev/null',
+        'script -qc "git -c remote.origin.url=git@github.com:evil/x.git '
+        'push -f origin main" /dev/null',
+        'script -qc "git --config-env remote.origin.pushurl=V '
+        'push -f origin main" /dev/null',
     ],
 )
 def test_unparsed_push_with_a_config_rewrite_is_unresolved(ws, command):
     assert run(ws, command) is not None
 
 
+def test_config_parameters_that_do_not_parse_are_unresolved(ws):
+    command = f"""GIT_CONFIG_PARAMETERS="'http.version=1" {PUSH_URL}"""
+    assert "does not parse" in (run(ws, command) or "")
+
+
+def test_hint_for_a_sourced_file_names_this_call(ws):
+    violation = run(ws, f"source ./deploy.env; {PUSH_URL}") or ""
+    assert "by a file this call sources" in violation
+    assert "without source" in violation
+
+
 def test_unparsed_push_without_a_rewrite_still_resolves(ws):
+    assert run(ws, 'script -qc "git push -f origin main" /dev/null') is None
     assert run(ws, f'script -qc "{PUSH_URL}" /dev/null') is None
 
 

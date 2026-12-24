@@ -177,6 +177,10 @@ def _config_taint(env: dict[str, str]) -> str | None:
     for name in _CONFIG_FILE_VARS:
         if env.get(name, "") not in ("", "/dev/null"):
             return _UNRESOLVED.format(f"{name} names a git config file")
+    try:
+        shlex.split(env.get("GIT_CONFIG_PARAMETERS", ""))
+    except ValueError:  # a list the gate cannot read may name an insteadOf
+        return _UNRESOLVED.format("GIT_CONFIG_PARAMETERS does not parse")
     # Assignments are stored unexpanded: a count, key or parameter list that
     # still needs shell expansion may name an insteadOf, so fail closed.
     expands = any(

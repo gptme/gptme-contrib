@@ -25,7 +25,7 @@ INHERITED_ENV = ("GH_REPO", "GIT_DIR", "GIT_CONFIG")
 
 # session id -> the variables an earlier call of that session mentioned
 TAINTED_SESSIONS: dict[str, set[str]] = {}
-TAINT_MARKER = "{} was mentioned in an earlier shell call"
+TAINT_MARKER = "{} may be set by an earlier shell call or by unread text in this one"
 # No word boundary: ``printf -vGH_REPO``, ``read -aGH_REPO`` attach the name to
 # the flag. A longer name that contains one (``MY_GH_REPO``) taints too.
 _MENTION_RE = re.compile("|".join(INHERITED_ENV))
@@ -88,14 +88,16 @@ def inherited_env_mentions(target: str) -> set[str]:
     return names
 
 
-_INSTEADOF_WORD_RE = re.compile(r"\.(?:push)?insteadof\b", re.IGNORECASE)
+_URL_SETTING_RE = re.compile(
+    r"\.(?:push)?insteadof\b|\bremote\.[^=\n]*\.(?:push)?url\b", re.IGNORECASE
+)
 
 
 def names_url_rewrite(target: str) -> bool:
     """Whether the text names a ``GIT_CONFIG*`` variable or a ``url.*.insteadOf``
-    setting. For a push the shell walk did not read (``script -c "..."``)."""
+    or ``remote.*.url`` setting. For a push the shell walk did not read (``script -c "..."``)."""
     return "GIT_CONFIG" in inherited_env_mentions(target) or bool(
-        _INSTEADOF_WORD_RE.search(target)
+        _URL_SETTING_RE.search(target)
     )
 
 
@@ -104,17 +106,20 @@ def names_url_rewrite(target: str) -> bool:
 GIT_RETARGET = frozenset({"GIT_DIR", "GIT_CONFIG"})
 _TAINT_HINT = (
     ". Pass --repo OWNER/REPO or a PR URL (an explicit target still resolves);"
-    " GH_REPO/GIT_DIR/GIT_CONFIG named earlier in this session leave a bare command unresolved"
+    " GH_REPO/GIT_DIR/GIT_CONFIG set earlier in this session or by a file this call"
+    " sources leave a bare command unresolved"
 )
 # A push is not resolved by ``--repo`` or a PR URL, and ``GIT_CONFIG`` rewrites
 # even an explicit remote URL.
 _PUSH_TAINT_HINT = (
     ". Push to an explicit remote URL (git@github.com:OWNER/REPO.git);"
-    " GIT_DIR named earlier in this session leaves a bare push unresolved"
+    " GIT_DIR set earlier in this session or by a file this call sources leaves a"
+    " bare push unresolved"
 )
 _PUSH_CONFIG_TAINT_HINT = (
-    ". GIT_CONFIG named earlier in this session may rewrite any push URL"
-    " (insteadOf), so a force push does not resolve; run it from a fresh session"
+    ". GIT_CONFIG set earlier in this session or by a file this call sources may"
+    " rewrite any push URL (insteadOf), so a force push does not resolve; run it as"
+    " its own call, without source/eval/set -a, from a fresh session"
 )
 
 
