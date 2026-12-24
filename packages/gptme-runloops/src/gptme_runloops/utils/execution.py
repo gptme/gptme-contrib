@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -75,16 +75,31 @@ def _kill_process_group(proc: subprocess.Popen, grace: float = 5.0) -> None:
 
 
 @contextmanager
-def _sigterm_raises() -> Iterator[None]:
+def _sigterm_raises() -> Iterator[Callable[[], None]]:
     """Turn a default-action SIGTERM/SIGHUP into ``SystemExit`` inside the block.
 
     A child in its own session no longer gets a signal sent to our process group
     (``timeout 600 gptme-runloops run ...``), so we must live long enough to kill
     it. Handlers installed by the caller are left alone, and only the main thread
     can install one.
+
+    Yields ``hold``: call it before cleaning up, so a signal waits for the end of
+    the block instead of interrupting the kill. The first signal also holds later
+    ones, because it starts the cleanup itself.
     """
+    held = False
+    pending: int | None = None
+
+    def _hold() -> None:
+        nonlocal held
+        held = True
 
     def _exit(signum: int, _frame: object) -> None:
+        nonlocal pending
+        if held:
+            pending = signum
+            return
+        _hold()
         raise SystemExit(128 + signum)
 
     installed = []
@@ -94,10 +109,12 @@ def _sigterm_raises() -> Iterator[None]:
                 signal.signal(sig, _exit)
                 installed.append(sig)
     try:
-        yield
+        yield _hold
     finally:
         for sig in installed:
             signal.signal(sig, signal.SIG_DFL)
+        if pending is not None:
+            raise SystemExit(128 + pending)
 
 
 def _drain(proc: subprocess.Popen[str], grace: float = 5.0) -> tuple[str, str]:
@@ -127,7 +144,7 @@ def run_captured(
     process group is killed. The raised ``TimeoutExpired`` carries the text
     captured so far in ``output`` and ``stderr``.
     """
-    with _sigterm_raises():
+    with _sigterm_raises() as hold_signals:
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,
@@ -143,6 +160,7 @@ def run_captured(
         try:
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            hold_signals()
             _kill_process_group(proc)
             out, err = _drain(proc)
             raise subprocess.TimeoutExpired(cmd, timeout, out, err) from None

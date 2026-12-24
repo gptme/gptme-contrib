@@ -95,15 +95,51 @@ def test_run_captured_restores_signal_handlers(tmp_path):
     assert signal.getsignal(signal.SIGTERM) is before
 
 
-def test_run_captured_returns_output_and_gives_no_stdin(tmp_path):
-    # `cat` ends at once only because stdin is /dev/null (a tty would stop it).
+def test_sigterm_during_the_timeout_cleanup_does_not_stop_the_kill(workspace):
+    """A tool that ignores SIGTERM still gets SIGKILL when a signal lands meanwhile."""
+    agent = (
+        "trap 'touch got-term' TERM; touch started\n"
+        "( trap '' TERM; sleep 6; touch late-edit ) &\n"
+        "while :; do sleep 0.1; done\n"
+    )
+    code = (
+        "import os, sys; from pathlib import Path\n"
+        "from gptme_runloops.utils import execution as e\n"
+        "e._kill_process_group.__defaults__ = (2.0,)\n"
+        "e.run_captured(['bash', '-c', sys.argv[2]], cwd=Path(sys.argv[1]),"
+        " env=dict(os.environ), timeout=1)\n"
+    )
+    loop = subprocess.Popen([sys.executable, "-c", code, str(workspace), agent])
+    try:
+        _wait_for(workspace / "got-term")
+        loop.send_signal(signal.SIGTERM)
+        assert loop.wait(timeout=20) == 128 + signal.SIGTERM
+    finally:
+        loop.kill()
+        loop.wait()
+    time.sleep(6)
+    assert not (workspace / "late-edit").exists(), "the interrupted kill left a tool"
+
+
+def test_run_captured_returns_output(tmp_path):
     r = run_captured(
-        ["bash", "-c", "cat; echo out; echo err >&2; exit 3"],
+        ["bash", "-c", "echo out; echo err >&2; exit 3"],
         cwd=tmp_path,
         env=dict(os.environ),
         timeout=20,
     )
     assert (r.returncode, r.stdout, r.stderr) == (3, "out\n", "err\n")
+
+
+def test_run_captured_gives_no_stdin():
+    """The caller's stdin is a pipe held open here, so inheriting it would block."""
+    code = (
+        "import os; from pathlib import Path\n"
+        "from gptme_runloops.utils.execution import run_captured\n"
+        "run_captured(['cat'], cwd=Path('/'), env=dict(os.environ), timeout=5)\n"
+    )
+    with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE) as loop:
+        assert loop.wait(timeout=30) == 0
 
 
 def test_timeout_is_bounded_when_a_detached_process_holds_the_pipe(tmp_path):
