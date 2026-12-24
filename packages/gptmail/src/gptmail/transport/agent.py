@@ -23,19 +23,26 @@ Two deliberate design choices, both resolved with Bob (see task
 
 from __future__ import annotations
 
+import atexit
+import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import tempfile
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import yaml
 
-from gptmail.communication_utils.private_io import ensure_private_dir, write_private_text
+from gptmail.communication_utils.private_io import (
+    PRIVATE_FILE_MODE,
+    ensure_private_dir,
+    write_private_text,
+)
 from gptmail.communication_utils.outbound_redact import (
     SecretScannerUnavailable,
     guard_outbound,
@@ -131,17 +138,263 @@ def split_frontmatter(content: str) -> tuple[dict | None, str]:
     return meta, parts[2].strip()
 
 
+_DT_TAG = "__gptmail_dt__"
+_DATE_TAG = "__gptmail_date__"
+_CACHE_DIR_ROWS: dict[str, dict[str, tuple[int, int, int, int, str | None]]] = {}
+_CACHE_PENDING_WRITES: list[tuple[str, str, int, int, int, int, str | None]] = []
+_CACHE_LOADED_PATH: str | None = None
+_CACHE_ATEXIT_REGISTERED = False
+_CACHE_FLUSH_DISABLED = False
+# Flush buffered rows once this many are queued, so a long-lived process (the
+# ``agent watch`` loop) neither grows the buffer without bound nor holds every
+# parsed row in memory until exit.
+_CACHE_FLUSH_THRESHOLD = 512
+
+
+def _frontmatter_cache_path() -> Path | None:
+    if _CACHE_FLUSH_DISABLED:
+        return None
+    raw = os.environ.get("GPTMAIL_FRONTMATTER_CACHE")
+    if raw is not None:
+        val = raw.strip()
+        if not val or val.lower() in {"0", "false", "off", "none"}:
+            return None
+        return Path(val)
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        base = Path(xdg)
+    else:
+        try:
+            base = Path.home() / ".cache"
+        except RuntimeError:
+            # No HOME and no passwd entry (e.g. a bare container): the cache is
+            # best-effort, so disable it instead of aborting the whole scan.
+            return None
+    return base / "gptmail" / "frontmatter-cache-v1.sqlite"
+
+
+def _to_json_safe(obj: object) -> object:
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, datetime):
+        return {_DT_TAG: obj.isoformat()}
+    if isinstance(obj, date):
+        return {_DATE_TAG: obj.isoformat()}
+    if isinstance(obj, list):
+        return [_to_json_safe(item) for item in obj]
+    if isinstance(obj, dict):
+        out: dict[str, object] = {}
+        for k, v in obj.items():
+            if not isinstance(k, str) or k in {_DT_TAG, _DATE_TAG}:
+                raise TypeError(f"Unsupported cache key: {k!r}")
+            out[k] = _to_json_safe(v)
+        return out
+    raise TypeError(f"Unsupported cache value type: {type(obj).__name__}")
+
+
+def _from_json_safe(obj: object) -> object:
+    if isinstance(obj, list):
+        return [_from_json_safe(item) for item in obj]
+    if isinstance(obj, dict):
+        if len(obj) == 1:
+            if _DT_TAG in obj and isinstance(obj[_DT_TAG], str):
+                return datetime.fromisoformat(obj[_DT_TAG])
+            if _DATE_TAG in obj and isinstance(obj[_DATE_TAG], str):
+                return date.fromisoformat(obj[_DATE_TAG])
+        return {k: _from_json_safe(v) for k, v in obj.items()}
+    return obj
+
+
+def _encode_meta(meta: dict) -> str:
+    return json.dumps(_to_json_safe(meta), separators=(",", ":"), allow_nan=False)
+
+
+def _decode_meta(raw: str) -> dict | None:
+    val = _from_json_safe(json.loads(raw))
+    return val if isinstance(val, dict) else None
+
+
+def _tighten_cache_files(cache_path: Path) -> None:
+    """Make the cache db and its WAL/SHM siblings owner-only.
+
+    The cached rows hold parsed message metadata (senders, subjects, flags), so
+    a world-readable cache leaks the same private correspondence the message
+    files protect with ``write_private_text``.
+    """
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.chmod(str(cache_path) + suffix, PRIVATE_FILE_MODE)
+        except OSError:
+            pass
+
+
+def _open_cache_db(cache_path: Path) -> sqlite3.Connection:
+    ensure_private_dir(cache_path.parent)
+    # Pre-create the db owner-only so it never exists world-readable, and hold a
+    # restrictive umask while SQLite creates its own WAL/SHM siblings — those
+    # are made by the library, so chmod-after-open always leaves a window where
+    # they carry the caller's umask.
+    try:
+        os.close(os.open(str(cache_path), os.O_RDWR | os.O_CREAT, PRIVATE_FILE_MODE))
+    except OSError:
+        pass
+    previous_umask = os.umask(0o077)
+    try:
+        conn = sqlite3.connect(str(cache_path), timeout=2.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            # Schema setup is a write too: on a cache whose -wal/-shm siblings
+            # were removed it recreates them, so it must stay inside the umask
+            # window rather than run after it is restored.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS frontmatter_cache (
+                    dir TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    ino INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    has_meta INTEGER NOT NULL,
+                    meta_json TEXT,
+                    PRIMARY KEY (dir, name)
+                )
+                """
+            )
+        except sqlite3.Error:
+            conn.close()
+            raise
+        _tighten_cache_files(cache_path)
+    finally:
+        os.umask(previous_umask)
+    return conn
+
+
+def flush_frontmatter_cache() -> None:
+    """Persist buffered frontmatter cache entries to SQLite (best-effort)."""
+    if not _CACHE_PENDING_WRITES:
+        return
+    cache_path = _frontmatter_cache_path()
+    if cache_path is None:
+        _CACHE_PENDING_WRITES.clear()
+        return
+    batch = list(_CACHE_PENDING_WRITES)
+    _CACHE_PENDING_WRITES.clear()
+    try:
+        conn = _open_cache_db(cache_path)
+        try:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO frontmatter_cache
+                    (dir, name, ino, mtime_ns, size, has_meta, meta_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                batch,
+            )
+            conn.commit()
+            _tighten_cache_files(cache_path)
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        # A failed write must not leave the process behaving as if persistence
+        # succeeded: drop the buffered and in-memory rows (reads then re-parse
+        # the real files) and stop retrying — a broken or locked cache db should
+        # not cost a connect attempt per message.
+        global _CACHE_FLUSH_DISABLED
+        _CACHE_FLUSH_DISABLED = True
+        _CACHE_PENDING_WRITES.clear()
+        _CACHE_DIR_ROWS.clear()
+
+
+def _load_dir_cache(
+    dir_str: str, cache_path: Path
+) -> dict[str, tuple[int, int, int, int, str | None]]:
+    global _CACHE_LOADED_PATH
+    cache_path_str = str(cache_path)
+    if _CACHE_LOADED_PATH != cache_path_str:
+        _CACHE_DIR_ROWS.clear()
+        _CACHE_PENDING_WRITES.clear()
+        _CACHE_LOADED_PATH = cache_path_str
+    rows = _CACHE_DIR_ROWS.get(dir_str)
+    if rows is not None:
+        return rows
+    rows = {}
+    try:
+        if cache_path.exists():
+            conn = _open_cache_db(cache_path)
+            try:
+                cur = conn.execute(
+                    "SELECT name, ino, mtime_ns, size, has_meta, meta_json "
+                    "FROM frontmatter_cache WHERE dir = ?",
+                    (dir_str,),
+                )
+                for name, ino, mtime_ns, size, has_meta, meta_json in cur:
+                    rows[name] = (ino, mtime_ns, size, has_meta, meta_json)
+            finally:
+                conn.close()
+    except (sqlite3.Error, OSError):
+        pass
+    _CACHE_DIR_ROWS[dir_str] = rows
+    return rows
+
+
 def meta_of(path: Path) -> dict | None:
     """Parse the YAML frontmatter of a message file (``None`` if absent/invalid).
 
     Shared by ``AgentTransport`` and the ``gptmail agent`` CLI so the two never
     diverge. Email-stack-free, preserving the agent transport's isolation.
+
+    Caches parsed frontmatter per file by ``(ino, mtime_ns, size)`` so repeated
+    scans over immutable message history avoid re-running YAML parsing.
     """
+    global _CACHE_ATEXIT_REGISTERED
+    cache_path = _frontmatter_cache_path()
+    st: os.stat_result | None = None
+    dir_str: str | None = None
+    dir_rows: dict[str, tuple[int, int, int, int, str | None]] | None = None
+    if cache_path is not None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        dir_str = str(path.parent)
+        dir_rows = _load_dir_cache(dir_str, cache_path)
+        cached = dir_rows.get(path.name)
+        if cached is not None:
+            c_ino, c_mtime_ns, c_size, has_meta, meta_json = cached
+            if c_ino == st.st_ino and c_mtime_ns == st.st_mtime_ns and c_size == st.st_size:
+                if not has_meta:
+                    return None
+                if meta_json is not None:
+                    try:
+                        return _decode_meta(meta_json)
+                    except (ValueError, TypeError):
+                        pass
+
     try:
         content = path.read_text()
     except (OSError, UnicodeDecodeError):  # one bad file must not abort a scan
         return None
-    return split_frontmatter(content)[0]
+    meta = split_frontmatter(content)[0]
+
+    if cache_path is not None and st is not None and dir_str is not None and dir_rows is not None:
+        try:
+            entry: tuple[int, int, int, int, str | None]
+            if meta is None:
+                entry = (st.st_ino, st.st_mtime_ns, st.st_size, 0, None)
+            else:
+                entry = (st.st_ino, st.st_mtime_ns, st.st_size, 1, _encode_meta(meta))
+            dir_rows[path.name] = entry
+            _CACHE_PENDING_WRITES.append((dir_str, path.name, *entry))
+            if not _CACHE_ATEXIT_REGISTERED:
+                atexit.register(flush_frontmatter_cache)
+                _CACHE_ATEXIT_REGISTERED = True
+            if len(_CACHE_PENDING_WRITES) >= _CACHE_FLUSH_THRESHOLD:
+                flush_frontmatter_cache()
+        except (TypeError, ValueError):
+            pass
+
+    return meta
 
 
 def local_delivery_time(path: Path) -> float:
