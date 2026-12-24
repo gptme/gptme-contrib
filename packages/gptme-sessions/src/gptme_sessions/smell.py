@@ -215,6 +215,24 @@ _ABBREVIATIONS = frozenset(
 _NON_PROSE_LINE = re.compile(r"^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\|)")
 # The subset of those that can hold further paragraphs after a blank line.
 _LIST_ITEM = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s)")
+# Marker and the spaces after it: their width puts the item's content column.
+_LIST_MARKER = re.compile(r"^\s*([-*+]|\d+[.)])( +)")
+
+
+def _list_content_col(expanded: str, indent: int) -> int:
+    """Column where a list item's text starts (tabs already expanded).
+
+    A paragraph after a blank line stays in the item only when indented to this
+    column. CommonMark counts 1-4 spaces after the marker; 5 or more (or none)
+    is an indented code block / empty item, so the content starts 1 after it.
+    """
+    m = _LIST_MARKER.match(expanded)
+    if not m:
+        return indent + 2
+    spaces = len(m.group(2))
+    return indent + len(m.group(1)) + (spaces if spaces <= 4 else 1)
+
+
 # A fence opens with 3+ backticks or tildes and only closes with the same
 # character and at least the same length, so tilde fences and four-backtick
 # examples are honoured (a shorter inner fence does not end the outer block).
@@ -270,9 +288,10 @@ def _prose_blocks(text: str) -> list[list[str]]:
     fence: tuple[str, int] | None = None
     # Indented lines right after a list item, quote, heading or table continue
     # it, up to a blank line. A list item also owns later paragraphs that are
-    # indented further than its marker.
+    # indented to its content column.
     in_block = False
     item_col: int | None = None  # marker column of the outermost open item
+    content_col = 0  # column where that item's text starts
     for line in text.splitlines():
         stripped = line.strip()
         if fence is not None:
@@ -283,7 +302,7 @@ def _prose_blocks(text: str) -> list[list[str]]:
         fence_match = _FENCE.match(line)
         expanded = line.expandtabs(4)  # Markdown counts a tab as 4 columns
         indent = len(expanded) - len(expanded.lstrip(" "))
-        outside_item = item_col is not None and indent <= item_col
+        outside_item = item_col is not None and indent < content_col
         if fence_match:
             fence = (fence_match.group(1)[0], len(fence_match.group(1)))
             if current:
@@ -300,7 +319,9 @@ def _prose_blocks(text: str) -> list[list[str]]:
                 current = []
             in_block = bool(stripped)
             if _LIST_ITEM.match(line):
-                item_col = indent if item_col is None else min(item_col, indent)
+                if item_col is None or indent <= item_col:
+                    item_col = indent
+                    content_col = _list_content_col(expanded, indent)
             elif stripped and outside_item:
                 item_col = None
             continue

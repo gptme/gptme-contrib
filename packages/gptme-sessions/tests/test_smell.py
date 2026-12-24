@@ -453,12 +453,33 @@ def test_paragraph_at_the_marker_column_is_outside_the_list_item():
     assert _prose_blocks("- a\n  - b\n\n  Still inside a.") == []
 
 
-def test_tab_indented_paragraph_belongs_to_a_space_indented_list_item():
-    """A tab is 4 columns, so it sits past a 3-space marker like Markdown renders it."""
+def test_paragraph_short_of_the_content_column_is_outside_the_list_item():
+    """After a blank line, a paragraph must reach the item's text column to stay in it."""
     from gptme_sessions.smell import _prose_blocks
 
-    text = "   1. Fixed the cursor.\n\n\tTests pass. CI is green. Merged the PR."
+    para = "Tests pass. CI is green. Merged the PR."
+    # These are the reviewer's exact inputs: indent 2 < content column 3, and 1 < 2.
+    assert _prose_blocks(f"1. Fixed the cursor.\n\n  {para}") == [[para]]
+    assert _prose_blocks(f"- a\n\n {para}") == [[para]]
+    # Reaching the content column keeps it inside the item.
+    assert _prose_blocks(f"1. Fixed the cursor.\n\n   {para}") == []
+    assert _prose_blocks(f"- a\n\n  {para}") == []
+    # A wide marker gap moves the content column ("-   a" -> 4); 5+ spaces reset to 2.
+    assert _prose_blocks(f"-   a\n\n  {para}") == [[para]]
+    assert _prose_blocks(f"-      a\n\n  {para}") == []
+    assert _prose_blocks(f"10. a\n\n   {para}") == [[para]]
+    assert _prose_blocks(f"10. a\n\n    {para}") == []
+
+
+def test_tab_indented_paragraph_belongs_to_a_space_indented_list_item():
+    """A tab is 4 columns, so it reaches the text column of a 2-space-indented item."""
+    from gptme_sessions.smell import _prose_blocks
+
+    text = "  - Fixed the cursor.\n\n\tTests pass. CI is green. Merged the PR."
     assert _prose_blocks(text) == []
+    # Four columns do not reach the text column (6) of a 3-space-indented "1. ".
+    short = "   1. Fixed the cursor.\n\n\tTests pass. CI is green. Merged the PR."
+    assert _prose_blocks(short) == [["Tests pass. CI is green. Merged the PR."]]
     # A paragraph at a tab-indented marker's own column is outside the item.
     assert _prose_blocks("\t- item\n\n\tPlain paragraph.") == [["Plain paragraph."]]
 
