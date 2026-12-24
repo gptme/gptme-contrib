@@ -403,12 +403,15 @@ def clear_resolved_conditions(task_path: Path, expected_waiting_for: object) -> 
     """Drop resolved external conditions after every one of them resolved.
 
     Unresolved ``type: task`` entries (handled by unblock.py) are kept, and so
-    is waiting_since while any remain. The write goes through ``mutate_task``
+    is waiting_since while any remain. With none left, a waiting task that
+    nothing else blocks moves to todo. The write goes through ``mutate_task``
     (per-path lock, fresh read, atomic replace). If waiting_for differs from
     the snapshot that was checked, leave the file untouched and return False;
     the caller must recheck the new conditions before clearing them.
     """
     from gptodo.lifecycle import mutate_task
+    from gptodo.unblock import release_if_unblocked
+    from gptodo.utils import build_dependency_universe, load_tasks
 
     def prepare(post: Any) -> list:
         if post.metadata.get("waiting_for") != expected_waiting_for:
@@ -416,7 +419,17 @@ def clear_resolved_conditions(task_path: Path, expected_waiting_for: object) -> 
         remaining = _pending_task_entries(post.metadata.get("waiting_for"))
         if remaining:
             return [("set", "waiting_for", remaining)]
-        return [("set", "waiting_for", None), ("set", "waiting_since", None)]
+        changes = [("set", "waiting_for", None), ("set", "waiting_since", None)]
+        released = {**post.metadata, "waiting_for": None}
+        tasks: dict = {}
+        if released.get("requires") or released.get("depends"):
+            live = {task.name: task for task in load_tasks(task_path.parent)}
+            tasks = build_dependency_universe(live, task_path.parent)
+        if release_if_unblocked(released, tasks):
+            changes += [
+                ("set", key, released.get(key)) for key in ("state", "wait_kind", "recheck_after")
+            ]
+        return changes
 
     result = mutate_task(task_path, prepare=prepare, completion_effects=False)
     return result.written
