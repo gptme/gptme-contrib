@@ -423,6 +423,7 @@ def test_json_contract(repo: Path, monkeypatch) -> None:
         "skipped",
         "errors",
         "relinked",
+        "repaired",
         "older_than_days",
         "states",
         "limit",
@@ -731,3 +732,91 @@ def test_batched_commit_times_merge_resolution_and_nested_names(
     # A change against either parent may conservatively delay archiving.
     assert times["other.md"] >= int(_git(tasks, "log", "-1", "--format=%ct", "--", "other.md"))
     assert times["same.md"] > times["archive/same.md"]
+
+
+# ---------- Interrupted run (gptme/gptme-contrib#3789) -------------------------
+
+
+def test_rerun_repairs_links_an_interrupted_run_left_unrebased(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gptodo.archive as archive_mod
+
+    tasks = repo / "tasks"
+    _write(tasks, "live", "active")
+    for name in ("a", "b"):
+        _write(tasks, name, "done", f"completed: '{_ago(30)}'", "See [live](./live.md#top).\n")
+    _commit_all(repo)
+
+    real_replace = archive_mod._replace_text
+    calls = [0]
+
+    def killed_on_second_rebase(path: Path, text: str) -> None:
+        calls[0] += 1
+        if calls[0] == 2:
+            raise KeyboardInterrupt
+        real_replace(path, text)
+
+    monkeypatch.setattr(archive_mod, "_replace_text", killed_on_second_rebase)
+    first = _run(repo, monkeypatch, "archive", "--older-than", "0")
+    assert "Aborted!" in first.output  # click turns the interrupt into an abort
+    stranded = [
+        n for n in ("a", "b") if "(./live.md#top)" in (tasks / "archive" / f"{n}.md").read_text()
+    ]
+    assert len(stranded) == 1
+
+    monkeypatch.setattr(archive_mod, "_replace_text", real_replace)
+    again = _archive_json(repo, monkeypatch, "--older-than", "0")
+    assert again["archived"] == []
+    assert again["errors"] == []
+    assert again["repaired"] == [f"archive/{stranded[0]}.md"]
+    assert not (tasks / "archive" / ".rebase-pending").exists()
+    for name in ("a", "b"):
+        assert "(../live.md#top)" in (tasks / "archive" / f"{name}.md").read_text()
+    staged = _git(repo, "diff", "--cached", "--name-only")
+    assert f"tasks/archive/{stranded[0]}.md" in staged
+
+
+def test_repair_leaves_correct_and_broken_links_alone(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tasks = repo / "tasks"
+    archive = tasks / "archive"
+    archive.mkdir()
+    _write(tasks, "live", "active")
+    _write(archive, "peer", "done")
+    body = (
+        "[up](../live.md) [peer](./peer.md) [gone](./missing.md) "
+        "[root](tasks/live.md) [web](https://example.com/live.md)\n"
+        "`[code](./live.md)`\n"
+    )
+    old = _write(archive, "old", "done", f"completed: '{_ago(30)}'", body)
+    (archive / ".rebase-pending").write_text("old.md\n")
+    before = old.read_text()
+    again = _archive_json(repo, monkeypatch, "--older-than", "0")
+    assert again["repaired"] == []
+    assert old.read_text() == before
+    assert not (archive / ".rebase-pending").exists()
+
+
+def test_repair_ignores_archived_files_this_tool_did_not_strand(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale link in a file archived by hand is not this run's to rewrite."""
+    tasks = repo / "tasks"
+    (tasks / "archive").mkdir()
+    _write(tasks, "live", "active")
+    old = _write(tasks / "archive", "old", "done", f"completed: '{_ago(30)}'", "[l](./live.md)\n")
+    again = _archive_json(repo, monkeypatch, "--older-than", "0")
+    assert again["repaired"] == []
+    assert "(./live.md)" in old.read_text()
+
+
+def test_dry_run_does_not_repair(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tasks = repo / "tasks"
+    (tasks / "archive").mkdir()
+    _write(tasks, "live", "active")
+    old = _write(tasks / "archive", "old", "done", f"completed: '{_ago(30)}'", "[l](./live.md)\n")
+    (tasks / "archive" / ".rebase-pending").write_text("old.md\n")
+    _archive_json(repo, monkeypatch, "--dry-run")
+    assert "(./live.md)" in old.read_text()

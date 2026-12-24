@@ -4718,6 +4718,7 @@ def archive_cmd(
                     "skipped": plan.skipped,
                     "errors": plan.errors,
                     "relinked": plan.relinked,
+                    "repaired": plan.repaired,
                     "older_than_days": days,
                     "states": selected_states,
                     "limit": limit,
@@ -4754,6 +4755,10 @@ def archive_cmd(
     if plan.relinked:
         console.print(
             f"\n[dim]Repointed links to moved tasks in {len(plan.relinked)} archived file(s).[/]"
+        )
+    if plan.repaired:
+        console.print(
+            f"\n[dim]Rebased links an interrupted run left in {len(plan.repaired)} archived file(s).[/]"
         )
     if plan.errors:
         console.print(f"\n[red]Errors ({len(plan.errors)}):[/]")

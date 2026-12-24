@@ -64,6 +64,11 @@ _REF_DEF_RE = re.compile(r"^[ ]{0,3}\[[^\]\n]+\]:[ \t]*(\S[^\n]*)$", re.MULTILIN
 _FENCE_RE = re.compile(r"^(`{3,}|~{3,}).*?\n.*?^\1[ \t]*$", re.MULTILINE | re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _URL_PREFIXES = ("http://", "https://", "ftp://", "mailto:", "#")
+
+#: Lists the files an archive run is moving, until their links are rebased. A
+#: run killed in between leaves it behind, and the next run finishes the rebase
+#: for exactly those files.
+PENDING_REBASE_NAME = ".rebase-pending"
 # Code is blanked with this character (newlines kept) so positions still line
 # up with the original text. Links are found in the blanked copy: a code span
 # in a link's label does not hide the link, a link inside code is not a link.
@@ -89,6 +94,9 @@ class ArchivePlan:
     # Files already under tasks/archive/ whose links were repointed at a task
     # moved in this run (paths relative to tasks/).
     relinked: List[str] = field(default_factory=list)
+    # Files already under tasks/archive/ whose links an interrupted earlier run
+    # moved but never rebased (paths relative to tasks/).
+    repaired: List[str] = field(default_factory=list)
     total_eligible: int = 0
 
 
@@ -547,12 +555,16 @@ def apply_archive(plan: ArchivePlan, tasks_dir: Path, *, repo_root: Optional[Pat
     stayed needs a moved task. Links inside the moved files are rebased
     afterwards against the moves that remain.
     """
-    if not plan.selected:
-        return
     repo_root = repo_root if repo_root is not None else tasks_dir.parent
     archive_dir = tasks_dir / "archive"
+    _repair_unrebased(plan, tasks_dir, archive_dir, repo_root)
+    if not plan.selected:
+        return
     archive_dir.mkdir(exist_ok=True)
     tracked = _tracked_names(tasks_dir)
+    pending = archive_dir / PENDING_REBASE_NAME
+    names = sorted({*_pending_names(pending), *(c.task.path.name for c in plan.selected)})
+    pending.write_text("".join(f"{name}\n" for name in names), encoding="utf-8")
 
     moved: Dict[str, Tuple[ArchiveCandidate, Path, Dict[str, Any]]] = {}
     stayed: List[TaskInfo] = []
@@ -630,7 +642,102 @@ def apply_archive(plan: ArchivePlan, tasks_dir: Path, *, repo_root: Optional[Pat
         if record["method"] == "git mv":
             _git(tasks_dir, "add", "--", record["to"])
 
+    pending.unlink(missing_ok=True)
     _relink_archived(plan, tasks_dir, archive_dir, move_map, repo_root)
+
+
+def _pending_names(pending: Path) -> List[str]:
+    try:
+        lines = pending.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    return [n for n in lines if n.endswith(".md") and "/" not in n and n not in (".", "..")]
+
+
+def repair_unrebased_links(text: str, tasks_dir: Path, archive_dir: Path, repo_root: Path) -> str:
+    """Rebase the links an interrupted archive run moved but never rewrote.
+
+    The file sits directly under ``archive/`` and came from ``tasks/``. A relative link
+    that resolves neither from ``archive/`` nor from the repository root, but
+    does resolve from ``tasks/``, is still written for its old place, so it is
+    rewritten relative to ``archive/``. A link that is broken from both places
+    is left alone, as are links inside code, absolute paths and URLs.
+    """
+
+    def new_dest(target: str) -> Optional[str]:
+        if target.startswith((*_URL_PREFIXES, "/")):
+            return None
+        cut = len(target)
+        for sep in ("#", "?"):
+            idx = target.find(sep)
+            if idx != -1:
+                cut = min(cut, idx)
+        file_part, suffix = target[:cut], target[cut:]
+        if not file_part:
+            return None
+        if (archive_dir / file_part).exists() or (repo_root / file_part).exists():
+            return None
+        old_target = (tasks_dir / file_part).resolve()
+        if not old_target.exists():
+            return None
+        rel = os.path.relpath(old_target, archive_dir.resolve()).replace(os.sep, "/")
+        if file_part.endswith("/") and not rel.endswith("/"):
+            rel += "/"
+        return rel + suffix
+
+    out: List[str] = []
+    pos = 0
+    for start, end in _link_dests(text):
+        replacement = new_dest(text[start:end])
+        if replacement is None:
+            continue
+        out.append(text[pos:start])
+        out.append(replacement)
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _repair_unrebased(
+    plan: ArchivePlan, tasks_dir: Path, archive_dir: Path, repo_root: Path
+) -> None:
+    """Finish the link rebase of files a killed earlier run left in ``archive/``.
+
+    Runs on every real archive run, including one with nothing new to move.
+    Only the files listed in the pending file are touched; archived files from
+    other runs or tools are left as they are.
+    """
+    pending = archive_dir / PENDING_REBASE_NAME
+    if not pending.exists():
+        return
+    failed = False
+    for name in _pending_names(pending):
+        path = archive_dir / name
+        if not path.is_file():
+            continue  # never moved, or moved back
+        rel = path.relative_to(tasks_dir).as_posix()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue  # never rebased by an archive run either; nothing to finish
+        except OSError as exc:
+            plan.errors.append({"id": path.stem, "error": f"links not repaired in {rel}: {exc}"})
+            failed = True
+            continue
+        try:
+            new_text = repair_unrebased_links(text, tasks_dir, archive_dir, repo_root)
+            if new_text == text:
+                continue
+            _replace_text(path, new_text)
+        except OSError as exc:
+            plan.errors.append({"id": path.stem, "error": f"links not repaired in {rel}: {exc}"})
+            failed = True
+            continue
+        plan.repaired.append(rel)
+        if _git(tasks_dir, "ls-files", "--error-unmatch", "--", rel) is not None:
+            _git(tasks_dir, "add", "--", rel)
+    if not failed:
+        pending.unlink(missing_ok=True)
 
 
 def _relink_archived(
