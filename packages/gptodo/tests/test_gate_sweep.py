@@ -1146,3 +1146,25 @@ def test_timeout_default_hold_on_task_dep_keeps_the_probe_throttle(tmp_path: Pat
     for minutes in (0, 1, 2, 3):
         sweep(tasks, apply=True, now=NOW + timedelta(minutes=minutes))
     assert len(marker.read_text().splitlines()) == 1
+
+
+def test_apply_after_a_planned_default_ignores_the_probe_throttle_for_url_deps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dry-run planned the default; the next --apply must look the URLs up, not skip them."""
+    monkeypatch.setattr(gate_watch, "fetch_url_state", lambda url: {"state": "CLOSED"})
+    tasks = tmp_path / "tasks"
+    path = _write(
+        tasks,
+        "d",
+        gate=_decision(kind="event"),
+        probe="exit 1",
+        depends=["https://github.com/o/r/issues/5"],
+    )
+
+    [planned] = sweep(tasks, apply=False, now=NOW)
+    assert planned.action == "default" and not planned.applied
+
+    [r] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=1))
+    assert r.action == "default" and r.applied
+    assert _meta(path)["state"] == "todo"

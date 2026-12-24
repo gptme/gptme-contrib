@@ -594,9 +594,15 @@ def sweep(
                     # rechecked once per event_interval. Task files are free.
                     remote = any(_is_url_dep(d) for d in deps)
                     prior = priors.get(name) or {}
+                    # Only a hold stamped by this block throttles the URL lookup; a
+                    # planned or applied action carries the probe throttle instead.
                     recheck = (
                         _parse_iso(prior.get("next_eligible"))
-                        if remote and not force and prior.get("result") == "timeout"
+                        if remote
+                        and not force
+                        and prior.get("result") == "timeout"
+                        and not prior.get("action")
+                        and "on_timeout default held" in str(prior.get("detail", ""))
                         else None
                     )
                     if recheck is not None and now < recheck:
