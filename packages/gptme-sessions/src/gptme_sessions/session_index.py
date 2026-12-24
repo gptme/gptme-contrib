@@ -871,8 +871,21 @@ def build_index(
             conn.execute("DELETE FROM files WHERE path = ?", (known_path,))
             stats.removed += 1
         stats.archived, stats.unverified = len(kept.newly), len(kept.unverified)
-        if carried and sealed:
-            stats.reparsed = archived_rows.reparse(conn, known, sealed)
+        # A version bump on a plain ``index`` run carries the archived rows
+        # without a bundle to re-read them from, and the next ``--archive`` run
+        # no longer sees a carry. Remember it, so the parser change still
+        # reaches them.
+        pending_reparse = archived_rows.take_reparse_pending(conn)
+        if sealed and (carried or pending_reparse):
+            stats.reparsed, unreadable = archived_rows.reparse(conn, known, sealed)
+            if unreadable:
+                # A bundle that does not verify right now must not lose the
+                # pending re-read: keep it for the build that can read it.
+                archived_rows.mark_reparse_pending(conn)
+                conn.commit()
+        elif carried or pending_reparse:
+            archived_rows.mark_reparse_pending(conn)
+            conn.commit()
         pending = 0
         for i, source in enumerate(found):
             try:

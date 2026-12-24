@@ -473,6 +473,62 @@ def test_version_bump_with_archives_reparses_from_the_bundle(
         ).fetchone() == (1,)
 
 
+def test_version_bump_without_archives_reparses_on_the_next_archive_run(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cron ``index`` bump carries the rows; the later ``--archive`` run re-reads them."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    real = session_index.render_turn
+    monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
+    monkeypatch.setattr(session_index, "render_turn", lambda msg: "v2 " + real(msg))
+    # The version bump lands on a plain index run, with no bundle to re-read from.
+    assert build_index(index, paths=env["paths"][1:]).reparsed == 0
+    assert not _citations(index, "v2 find the zebra")
+
+    # The next --archive run sees the current version, so no carry is left to
+    # trigger a re-read: the pending mark has to.
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert stats.reparsed == 1
+    assert _citations(index, "v2 find the zebra")
+    assert _rows(index, "SELECT count(*) FROM sessions WHERE archived_at IS NOT NULL") == [(1,)]
+
+
+def test_pending_reparse_survives_a_damaged_bundle(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bundle unreadable on the retry run keeps the pending mark for the next one."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    good = {
+        bundle: bundle.read_bytes() for bundle in env["bundles"].glob(f"*{archive.BUNDLE_SUFFIX}")
+    }
+    real = session_index.render_turn
+    monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
+    monkeypatch.setattr(session_index, "render_turn", lambda msg: "v2 " + real(msg))
+    # Version bump on a plain index run: rows carried, no bundle to re-read from.
+    assert build_index(index, paths=env["paths"][1:]).reparsed == 0
+    for bundle, data in good.items():
+        bundle.chmod(0o644)
+        bundle.write_bytes(b"damaged")
+
+    # The retry run cannot read the bundle: nothing re-read, mark kept.
+    assert build_index(index, paths=env["paths"][1:], archives=[env["bundles"]]).reparsed == 0
+    for bundle, data in good.items():
+        bundle.write_bytes(data)
+
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert stats.reparsed == 1
+    assert _citations(index, "v2 find the zebra")
+
+
 def test_version_bump_keeps_carried_rows_when_the_bundle_is_damaged(
     env: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:

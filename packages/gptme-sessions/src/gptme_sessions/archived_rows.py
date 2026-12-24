@@ -24,6 +24,10 @@ from .archive import SealedMember, iter_verified, verify_members
 logger = logging.getLogger(__name__)
 
 CARRY_SUFFIX = ".carry"
+# Set when rows were carried into a fresh index without any bundle to re-read
+# them from (a version bump on a plain ``index`` run). The next build that is
+# given archives re-renders them, even though it no longer sees a carry.
+REPARSE_PENDING = "reparse_pending"
 _CARRIED = ("sessions", "turn_rows", "session_refs", "files")
 
 # ``(size, metadata token, file_id)`` of a ``files`` row.
@@ -154,6 +158,19 @@ def carry_over(conn: sqlite3.Connection, carry: Path) -> int:
     return carried
 
 
+def mark_reparse_pending(conn: sqlite3.Connection) -> None:
+    """Remember that carried rows still need a parser re-read from their bundle."""
+    conn.execute("INSERT OR REPLACE INTO meta VALUES (?, '1')", (REPARSE_PENDING,))
+
+
+def take_reparse_pending(conn: sqlite3.Connection) -> bool:
+    """Return and clear the pending mark, so a re-read does not repeat every run."""
+    if conn.execute("SELECT 1 FROM meta WHERE key = ?", (REPARSE_PENDING,)).fetchone() is None:
+        return False
+    conn.execute("DELETE FROM meta WHERE key = ?", (REPARSE_PENDING,))
+    return True
+
+
 def sealed_as(path: str, stored: Fingerprint, sealed: Sealed) -> tuple[SealedMember, ...] | None:
     """The sealed members holding exactly the bytes a ``files`` row describes.
 
@@ -265,11 +282,17 @@ def archive_gone(
     return kept
 
 
-def reparse(conn: sqlite3.Connection, known: Mapping[str, Fingerprint], sealed: Sealed) -> int:
+def reparse(
+    conn: sqlite3.Connection, known: Mapping[str, Fingerprint], sealed: Sealed
+) -> tuple[int, int]:
     """Re-read carried archived sessions from their bundles, so they follow the
     current parser. A session whose member no longer verifies keeps its carried
     rows, and so does an agy session with a companion, whose two files the
     parser only reads from disk.
+
+    Returns ``(re-read, unreadable)``. A member that was found but did not
+    verify counts as unreadable, so the caller can retry it later; a session
+    this function never asks for (the agy case) does not.
     """
     wanted: dict[Path, dict[str, str]] = {}
     by_member: dict[tuple[Path, str], tuple[str, str, SealedMember]] = {}
@@ -282,8 +305,11 @@ def reparse(conn: sqlite3.Connection, known: Mapping[str, Fingerprint], sealed: 
             wanted.setdefault(entry.bundle, {})[entry.member.arcname] = entry.member.sha256
             by_member[(entry.bundle, entry.member.arcname)] = (path, archived_at, entry)
     done = 0
+    unreadable = 0
     for bundle, expected in wanted.items():
+        read: set[str] = set()
         for arcname, data in iter_verified(bundle, expected):
+            read.add(arcname)
             path, archived_at, entry = by_member[(bundle, arcname)]
             size, token, file_id = known[path]
             context = _live_context(conn, path)
@@ -301,7 +327,8 @@ def reparse(conn: sqlite3.Connection, known: Mapping[str, Fingerprint], sealed: 
                 )
                 _restore_context(conn, path, context)
                 done += 1
-    return done
+        unreadable += len(set(expected) - read)
+    return done, unreadable
 
 
 _RefKey = tuple[object, ...]

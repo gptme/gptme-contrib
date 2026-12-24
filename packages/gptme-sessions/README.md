@@ -336,7 +336,9 @@ gptme-sessions sql "SELECT harness, count(*) FROM sessions GROUP BY 1"
 ```
 
 `index` puts every discovered transcript (gptme, Claude Code, Codex, Copilot, Pi, agy) into a SQLite
-FTS5 database, one row per turn. It is a cache: delete it, or pass `--rebuild`, at any time.
+FTS5 database, one row per turn. It is a cache of the transcripts on disk: delete it, or pass
+`--rebuild`, at any time. The exception is a session whose transcript has been pruned: once its bundle
+is gone too, its rows in the index are the last local copy, so a rebuild cannot bring them back.
 Subagent transcripts that discovery does not list are not indexed.
 
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
