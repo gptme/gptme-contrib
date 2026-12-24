@@ -418,6 +418,8 @@ workspace can put one command on a timer instead of writing its own evaluator:
 - Applying an action compares the evaluated metadata with the fresh file under
   the mutation lock. A concurrent edit aborts the action with an error receipt;
   the next sweep must evaluate the changed task. Body-only edits are preserved.
+- Sweeps run one at a time. A second one waits for the first, then works from the
+  tasks and receipts it left, so a due probe is not run twice.
 
 Every evaluation writes a receipt (`last_checked`, `result`, `source`,
 `next_eligible`, planned/applied action) to `state/gate-receipts.json` next to

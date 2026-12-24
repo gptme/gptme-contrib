@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,7 @@ from gptodo.cli import cli
 from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import validate_value
 from gptodo.gate_sweep import (
+    _locked,
     build_graphql_query,
     fetch_github_states,
     load_receipts,
@@ -1044,3 +1047,39 @@ def test_deadline_past_the_utc_range_does_not_abort_sweep(
     # ``triage`` reports on the same deadlines.
     triaged = CliRunner().invoke(cli, ["triage"], env={"GPTODO_TASKS_DIR": str(tasks)})
     assert triaged.exit_code == 0, triaged.exception
+
+
+def test_overlapping_sweeps_probe_once_and_keep_the_applied_receipt(tmp_path: Path) -> None:
+    """gptme/gptme-contrib#3765: the loser's error receipt replaced the winner's."""
+    tasks = tmp_path / "tasks"
+    ran = tmp_path / "ran"
+    _write(
+        tasks,
+        "a",
+        gate={"kind": "event", "deadline": "2099-01-01"},
+        probe=f"echo x >> {ran}; sleep 1",
+    )
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(sweep, tasks, apply=True) for _ in range(2)]
+        results = [r for f in futures for r in f.result()]
+
+    assert ran.read_text().splitlines() == ["x"]
+    assert [(r.result, r.applied) for r in results] == [("resolved", True)]
+    assert _meta(tasks / "a.md")["state"] == "todo"
+    stored = load_receipts(receipts_path(tasks))["a"]
+    assert (stored["result"], stored["applied"]) == ("resolved", True)
+
+
+def test_sweep_that_waited_uses_the_current_time(tmp_path: Path) -> None:
+    """The clock is read once the sweep's turn comes, not when it was started."""
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a", gate={"kind": "event", "deadline": "2099-01-01"}, probe="false")
+    store = receipts_path(tasks)
+    with ThreadPoolExecutor(1) as pool:
+        with _locked(store):
+            waiting = pool.submit(sweep, tasks)
+            time.sleep(1.1)  # receipts have one-second resolution
+            assert not waiting.done()
+            released = datetime.now(timezone.utc).replace(microsecond=0)
+        [receipt] = waiting.result()
+    assert datetime.fromisoformat(receipt.last_checked) >= released

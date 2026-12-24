@@ -55,7 +55,7 @@ import os
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -236,22 +236,21 @@ def _locked(path: Path) -> Iterator[None]:
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def store_receipts(path: Path, receipts: list[Receipt]) -> None:
-    """Merge *receipts* into the file (fresh read under a lock, atomic replace)."""
+def _store_receipts(path: Path, receipts: list[Receipt]) -> None:
+    """Merge *receipts* into the file (atomic replace). The caller holds ``_locked(path)``."""
     if not receipts:
         return
-    with _locked(path):
-        data = load_receipts(path)
-        for receipt in receipts:
-            data[receipt.task] = {k: v for k, v in asdict(receipt).items() if k != "task"}
-        fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, indent=2, sort_keys=True)
-                handle.write("\n")
-            os.replace(name, path)
-        finally:
-            Path(name).unlink(missing_ok=True)
+    data = load_receipts(path)
+    for receipt in receipts:
+        data[receipt.task] = {k: v for k, v in asdict(receipt).items() if k != "task"}
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 # --- GitHub ------------------------------------------------------------------
@@ -527,8 +526,12 @@ def sweep(
     ``escalate``, ``drop``) this sweep may plan; ``None`` allows all. A held
     action is reported in the receipt detail and left to the agent's own
     policy, so an agent can adopt the sweep before it trusts every action.
+
+    Sweeps that write receipts run one at a time: a second one waits, then
+    reads the tasks and receipts the first one left. Otherwise both would run
+    every probe, and the later writer could replace an applied receipt with
+    its own failed attempt.
     """
-    now = now or datetime.now(timezone.utc)
     for label, interval in (
         ("event_interval", event_interval),
         ("ungated_interval", ungated_interval),
@@ -536,6 +539,37 @@ def sweep(
         if interval is not None and not (timedelta(0) <= interval <= MAX_INTERVAL):
             raise ValueError(f"{label} must be between zero and 100 years, got {interval!r}")
     store = receipts_path(tasks_dir)
+    with _locked(store) if write_receipts else nullcontext():
+        receipts = _evaluate_all(
+            tasks_dir,
+            store,
+            apply=apply,
+            # Read after the lock, so a sweep that had to wait is not in the past.
+            now=now or datetime.now(timezone.utc),
+            event_interval=event_interval,
+            force=force,
+            ungated_interval=ungated_interval,
+            github_fetcher=github_fetcher,
+            timeout_actions=timeout_actions,
+        )
+        if write_receipts:
+            _store_receipts(store, [r for r in receipts if r.result != "skipped"])
+    return receipts
+
+
+def _evaluate_all(
+    tasks_dir: Path,
+    store: Path,
+    *,
+    apply: bool,
+    now: datetime,
+    event_interval: timedelta,
+    force: bool,
+    ungated_interval: timedelta | None,
+    github_fetcher: GithubFetcher | None,
+    timeout_actions: frozenset[str] | None,
+) -> list[Receipt]:
+    """The body of :func:`sweep`: evaluate, and act when *apply*. Stores nothing."""
     priors = load_receipts(store)
 
     waiting: list[tuple[str, Path, dict[str, Any]]] = []
@@ -612,7 +646,4 @@ def sweep(
                     result.result = "error"
                     result.detail += f"; {result.action} failed: {exc}"
         receipts.append(result)
-
-    if write_receipts:
-        store_receipts(store, [r for r in receipts if r.result != "skipped"])
     return receipts
