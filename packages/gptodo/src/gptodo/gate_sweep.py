@@ -502,6 +502,18 @@ def _apply(action: str, path: Path, gate: Gate, now: datetime, metadata: dict[st
     mutate_task(path, prepare=prepare, expected_state="waiting", now=now)
 
 
+def _waiting_tasks(tasks_dir: Path) -> list[tuple[str, Path, dict[str, Any]]]:
+    waiting: list[tuple[str, Path, dict[str, Any]]] = []
+    for path in sorted(tasks_dir.glob("*.md")):
+        try:
+            metadata = frontmatter.load(path).metadata
+        except Exception:
+            continue
+        if metadata.get("state") == "waiting":
+            waiting.append((path.stem, path, metadata))
+    return waiting
+
+
 def sweep(
     tasks_dir: Path,
     *,
@@ -538,6 +550,8 @@ def sweep(
     ):
         if interval is not None and not (timedelta(0) <= interval <= MAX_INTERVAL):
             raise ValueError(f"{label} must be between zero and 100 years, got {interval!r}")
+    if not _waiting_tasks(tasks_dir):
+        return []  # nothing to check, so don't create the receipts directory or lock
     store = receipts_path(tasks_dir)
     with _locked(store) if write_receipts else nullcontext():
         receipts = _evaluate_all(
@@ -571,15 +585,7 @@ def _evaluate_all(
 ) -> list[Receipt]:
     """The body of :func:`sweep`: evaluate, and act when *apply*. Stores nothing."""
     priors = load_receipts(store)
-
-    waiting: list[tuple[str, Path, dict[str, Any]]] = []
-    for path in sorted(tasks_dir.glob("*.md")):
-        try:
-            metadata = frontmatter.load(path).metadata
-        except Exception:
-            continue
-        if metadata.get("state") == "waiting":
-            waiting.append((path.stem, path, metadata))
+    waiting = _waiting_tasks(tasks_dir)
 
     keys = []
     for _name, _path, metadata in waiting:

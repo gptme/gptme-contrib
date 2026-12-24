@@ -1083,3 +1083,10 @@ def test_sweep_that_waited_uses_the_current_time(tmp_path: Path) -> None:
             released = datetime.now(timezone.utc).replace(microsecond=0)
         [receipt] = waiting.result()
     assert datetime.fromisoformat(receipt.last_checked) >= released
+
+
+def test_sweep_without_waiting_tasks_creates_nothing(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a", state="todo")
+    assert sweep(tasks) == []
+    assert not receipts_path(tasks).parent.exists()
