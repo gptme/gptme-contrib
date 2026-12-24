@@ -71,6 +71,8 @@ def test_running_session_is_filled_by_a_later_sync(tmp_path: Path, monkeypatch, 
     traj, calls = _setup(tmp_path, monkeypatch, age_seconds=0)
     assert _sync(tmp_path, monkeypatch).outcome == "unknown"
     assert "1 session(s) written in the last 10 minutes" in capsys.readouterr().out
+    _sync(tmp_path, monkeypatch)  # already imported, still running
+    assert "1 session(s) written in the last 10 minutes" in capsys.readouterr().out
 
     settled = time.time() - 3600
     os.utime(traj, (settled, settled))

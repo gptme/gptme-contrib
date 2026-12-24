@@ -2603,16 +2603,15 @@ def sync(
             )
 
             extract = _wants_signals(with_signals, traj_path)
-            if (
-                extract
-                and traj_path.is_file()
-                and (
-                    existing.outcome == "unknown"
-                    or usage_backfill_needed
-                    or wake_backfill_needed
-                    or resumable_source_changed
-                )
-            ):
+            extraction_due = traj_path.is_file() and (
+                existing.outcome == "unknown"
+                or usage_backfill_needed
+                or wake_backfill_needed
+                or resumable_source_changed
+            )
+            if with_signals is None and not extract and extraction_due:
+                still_writing += 1
+            if extract and extraction_due:
                 if not dry_run:
                     try:
                         result = extract_from_path(traj_path)
