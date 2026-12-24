@@ -62,6 +62,17 @@ def test_fan_in_completes_a_parent_with_a_date_id(tasks):
     assert meta(parent)["state"] == "done"
 
 
+def test_spawned_tasks_records_the_real_id_of_a_name_containing_dot_md(tasks):
+    parent = tasks / "parent.md"
+    parent.write_text(TASK)
+
+    result = CliRunner().invoke(cli, ["subtask", "parent", "-n", "v1.md-notes"])
+
+    assert result.exit_code == 0, result.output
+    assert (tasks / "v1.md-notes.md").exists()
+    assert meta(parent)["spawned_tasks"] == ["v1.md-notes"]
+
+
 @pytest.mark.parametrize("title", ["日本語のバグ", "!!!", ""])
 def test_import_filename_without_ascii_title_is_addressable(title):
     assert generate_task_filename(title, 12, "github") == "task-12.md"

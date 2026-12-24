@@ -7092,7 +7092,7 @@ def subtask_cmd(
         content += "## Acceptance Criteria\n\n- [ ] [TODO]\n"
 
         subtask_path.write_text(content)
-        created_tasks.append(filename.replace(".md", ""))
+        created_tasks.append(filename.removesuffix(".md"))
         console.print(f"[green]Created subtask: {filename}[/]")
 
     if not created_tasks:
