@@ -241,6 +241,23 @@ def test_lint_skips_readme_with_relative_tasks_dir_env(tmp_path: Path, monkeypat
         assert "README" not in result.output, (argv, result.output)
 
 
+def test_lint_skips_readme_of_another_repo(tmp_path: Path, monkeypatch) -> None:
+    """gptme/gptme-contrib#3807 review: lint accepts paths into another repo's
+    tasks tree, and load_tasks(single_file=) skips README.md there too."""
+    here = tmp_path / "here"
+    (here / "tasks").mkdir(parents=True)
+    (here / ".git").mkdir()
+    other_tasks = tmp_path / "other" / "tasks"
+    other_tasks.mkdir(parents=True)
+    (other_tasks / "README.md").write_text("# notes\n")
+    monkeypatch.chdir(here)
+
+    for argv in (["lint", "../other/tasks/README.md"], ["lint", str(other_tasks / "README.md")]):
+        result = CliRunner().invoke(cli, argv)
+        assert result.exit_code == 0, (argv, result.output)
+        assert "README" not in result.output, (argv, result.output)
+
+
 def test_archived_dependency_does_not_resolve_to_archive_readme(tmp_path: Path) -> None:
     """gptme/gptme-contrib#3807 review: `requires: [README]` must not resolve to
     tasks/archive/README.md through the lazy archive lookup `ready`/`check` use."""

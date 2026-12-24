@@ -7564,17 +7564,15 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     # Validate paths directly: load_tasks drops unparseable files, which would
     # silently turn a malformed staged task into a successful pre-commit check.
     resolver = LintPathResolver(repo_root, tasks_dir, explicit=bool(task_files))
-    # README.md is not a task at any depth under tasks/, whether swept or passed
-    # by pre-commit as a staged path, so the hook agrees with load_tasks.
+    # README.md is not a task wherever it lives, swept or passed by pre-commit
+    # as a staged path, in this repo or another one: load_tasks(single_file=)
+    # skips it by name too, so the hook and the loader agree.
     paths = [
         p
         for p in (
             resolver.resolve_all(task_files) if task_files else sorted(tasks_dir.glob("*.md"))
         )
-        if not (
-            p.name in CONFIGS["tasks"].special_files
-            and tasks_dir in (parent := Path(os.path.normpath(p.parent)), *parent.parents)
-        )
+        if p.name not in CONFIGS["tasks"].special_files
     ]
 
     if not paths:
