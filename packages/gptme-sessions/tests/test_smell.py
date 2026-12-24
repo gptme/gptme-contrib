@@ -246,6 +246,30 @@ def test_sentence_ending_in_no_still_splits():
     assert _count_staccato_runs(text) == 1
 
 
+def test_sentence_ending_in_number_or_pronoun_still_splits():
+    """A digit, the pronoun 'I' or a unit after a number is not an initial.
+
+    Engineering journals end sentences in numbers and units constantly; gluing
+    the next sentence on would hide the staccato run that follows.
+    """
+    from gptme_sessions.smell import _count_staccato_runs, _split_sentences
+
+    assert _split_sentences("Fixed bug 3. Tests pass. CI green.") == [
+        "Fixed bug 3.",
+        "Tests pass.",
+        "CI green.",
+    ]
+    assert _split_sentences("So did I. It broke.") == ["So did I.", "It broke."]
+    assert _split_sentences("Latency fell to 12 ms. Tests pass.") == [
+        "Latency fell to 12 ms.",
+        "Tests pass.",
+    ]
+    # A real initial still keeps the following word in the same sentence.
+    assert len(_split_sentences("J. Smith wrote it. It shipped.")) == 2
+    # And the run is counted rather than swallowed by a merged sentence.
+    assert _count_staccato_runs("Fixed bug 3. Tests pass. CI green.") == 1
+
+
 def test_hard_wrapped_list_item_continuation_is_not_prose():
     """Indented continuation lines of a bullet/numbered item are list content."""
     from gptme_sessions.smell import _count_staccato_runs, _prose_blocks

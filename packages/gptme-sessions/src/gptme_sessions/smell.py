@@ -225,8 +225,17 @@ def _ends_with_abbreviation(sentence: str) -> bool:
     match = re.search(r"(\S+)$", sentence)
     if not match:
         return False
-    token = match.group(1).lower().rstrip(".")
-    return token in _ABBREVIATIONS or len(token) == 1
+    raw = match.group(1).rstrip(".")
+    token = raw.lower()
+    if token in _ABBREVIATIONS:
+        # "12 ms." ends a sentence: a unit after a number is not the title "Ms".
+        if token == "ms" and re.search(r"\d+\s+ms\.?$", sentence):
+            return False
+        return True
+    # Only a capital letter is an initial ("J. Smith"). A digit ("bug 3."), the
+    # pronoun "I" ("So did I.") or a lowercase word ending in a letter are not,
+    # and gluing the next sentence on would hide a staccato run.
+    return len(raw) == 1 and raw.isalpha() and raw.isupper() and raw != "I"
 
 
 def _split_sentences(prose: str) -> list[str]:
