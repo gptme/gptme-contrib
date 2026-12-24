@@ -119,12 +119,13 @@ def text_excerpt(
     words: list[str] = []
     size = 0
     after_text = False  # the line above is text of the same block
-    numbers: set[int] = set()  # list numbers seen in this block
+    after_blank = False
+    numbers: set[int] = set()  # list numbers seen in this list
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
             after_text = False
-            numbers.clear()
+            after_blank = True
             if first_paragraph and words:
                 break
             continue
@@ -140,7 +141,11 @@ def text_excerpt(
                     break
                 continue
             line = re.sub(r"^\[!\w+\]\s*", "", quoted)  # GitHub admonition tag
-            if marker := _list_marker(line, after_text, numbers):
+            marker = _list_marker(line, after_text, numbers)
+            if after_blank and not marker and not raw.startswith(("  ", "\t")):
+                numbers.clear()  # a paragraph at the margin ends the list
+            after_blank = False
+            if marker:
                 line = line[marker.end() :]
                 if marker[1]:
                     numbers.add(int(marker[1]))
