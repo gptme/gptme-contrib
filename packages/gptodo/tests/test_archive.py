@@ -569,7 +569,7 @@ def test_failed_link_rewrite_keeps_the_task_and_is_reported(repo: Path, monkeypa
     assert data["errors"] and "links not rebased" in data["errors"][0]["error"]
     # The moved file is intact and no temporary file is left behind.
     assert (tasks / "archive" / "mover.md").read_text() == original
-    assert sorted(p.name for p in (tasks / "archive").iterdir()) == ["mover.md"]
+    assert sorted(p.name for p in (tasks / "archive").iterdir()) == [".rebase-pending", "mover.md"]
 
 
 def test_code_formatted_link_label_is_rebased(repo: Path, monkeypatch) -> None:
@@ -775,6 +775,34 @@ def test_rerun_repairs_links_an_interrupted_run_left_unrebased(
         assert "(../live.md#top)" in (tasks / "archive" / f"{name}.md").read_text()
     staged = _git(repo, "diff", "--cached", "--name-only")
     assert f"tasks/archive/{stranded[0]}.md" in staged
+
+
+def test_rerun_repairs_a_file_whose_link_rewrite_failed(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed rewrite (disk full) keeps the file on the pending list for the rerun."""
+    tasks = repo / "tasks"
+    _write(tasks, "live", "active")
+    _write(tasks, "mover", "done", f"completed: '{_ago(30)}'", "See [live](./live.md#top).\n")
+    _commit_all(repo)
+
+    real_replace = os.replace
+
+    def failing_replace(src, dst, *args, **kwargs):
+        if Path(dst).name == "mover.md":
+            raise OSError(28, "No space left on device")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    first = _run(repo, monkeypatch, "archive", "--older-than", "0", "--json")
+    assert any("links not rebased" in e["error"] for e in json.loads(first.output)["errors"])
+    assert "(./live.md#top)" in (tasks / "archive" / "mover.md").read_text()
+
+    monkeypatch.setattr(os, "replace", real_replace)
+    again = _archive_json(repo, monkeypatch, "--older-than", "0")
+    assert again["repaired"] == ["archive/mover.md"]
+    assert not (tasks / "archive" / ".rebase-pending").exists()
+    assert "(../live.md#top)" in (tasks / "archive" / "mover.md").read_text()
 
 
 def test_repair_leaves_correct_and_broken_links_alone(

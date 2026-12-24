@@ -627,6 +627,7 @@ def apply_archive(plan: ArchivePlan, tasks_dir: Path, *, repo_root: Optional[Pat
             stayed.extend(load_tasks(tasks_dir, single_file=src))
 
     move_map = {cand.task.path.resolve(): dest.resolve() for cand, dest, _ in moved.values()}
+    unrebased: List[str] = []
     for cand, dest, record in moved.values():
         plan.moved.append(record)
         try:
@@ -637,12 +638,17 @@ def apply_archive(plan: ArchivePlan, tasks_dir: Path, *, repo_root: Optional[Pat
             _replace_text(dest, new_text)
         except OSError as exc:
             plan.errors.append({"id": record["id"], "error": f"moved, links not rebased: {exc}"})
+            unrebased.append(dest.name)
             continue
         record["links_rebased"] = True
         if record["method"] == "git mv":
             _git(tasks_dir, "add", "--", record["to"])
 
-    pending.unlink(missing_ok=True)
+    # Keep a file whose rewrite failed on the list, so a rerun can finish it.
+    if unrebased:
+        pending.write_text("".join(f"{n}\n" for n in sorted(unrebased)), encoding="utf-8")
+    else:
+        pending.unlink(missing_ok=True)
     _relink_archived(plan, tasks_dir, archive_dir, move_map, repo_root)
 
 
