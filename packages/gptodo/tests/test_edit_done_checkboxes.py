@@ -393,7 +393,7 @@ def test_same_edit_subtask_todo_counts_as_pending(tmp_path, monkeypatch):
     assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize("bullet", ["*", "+", "1.", "2)", "> *", "  +"])
+@pytest.mark.parametrize("bullet", ["*", "+", "1.", "2)", "> *", "  +", "2. -"])
 @pytest.mark.parametrize("box", ["[ ]", "[-]"])
 def test_set_subtask_ticks_every_bullet_the_gate_counts(tmp_path, monkeypatch, bullet, box):
     """The done gate refuses these items, so ``--set-subtask`` must be able to tick them."""
@@ -425,3 +425,13 @@ def test_fenced_example_is_not_a_subtask_anywhere(tmp_path, monkeypatch):
     assert "1/2" not in unresolved.output
     listed = CliRunner().invoke(cli, ["list", "--json"])
     assert '"total": 1' in listed.output, listed.output
+
+
+def test_checkbox_nested_in_a_numbered_item_blocks_completion(tmp_path, monkeypatch):
+    """GitHub renders ``2. - [ ] step`` as a checkbox, so an open one is open work."""
+    make_tasks(tmp_path, monkeypatch, {"task": "1. - [x] first\n2. - [ ] second"})
+    listed = CliRunner().invoke(cli, ["list", "--json"])
+    assert '"total": 2' in listed.output, listed.output
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code != 0
+    assert "1 unresolved checkbox" in result.output

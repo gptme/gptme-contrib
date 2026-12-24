@@ -29,7 +29,7 @@ import yaml
 from gptodo.frontmatter_compat import frontmatter, render_update
 from gptodo.gate import check_gate_change, stamp_deadline_push
 from gptodo.utils import (
-    _BULLET_OR_NUMBER,
+    _ITEM_PREFIX,
     advance_wait,
     count_subtasks,
     find_repo_root,
@@ -162,7 +162,7 @@ def _list_item_matches(item: Any, value: Any) -> bool:
 
 # The checkbox items the done gate counts (see ``count_subtasks``): any bullet or
 # number, optionally blockquoted. Groups: everything before the box, its marker.
-_CHECKBOX_LINE = re.compile(rf"^(\s*(?:>\s*)?{_BULLET_OR_NUMBER} )\[([ x-])\]")
+_CHECKBOX_LINE = re.compile(rf"^(\s*(?:>\s*)?{_ITEM_PREFIX} )\[([ x-])\]")
 
 
 def resolve_subtask_lines(content: str, edits: list[tuple[str, str]]) -> dict[str, int]:

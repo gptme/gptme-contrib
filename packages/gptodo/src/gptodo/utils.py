@@ -1149,6 +1149,8 @@ def check_links(content: str, task_path: Path, repo_root: Path) -> List[str]:
 # markers (``3.``/``3)``) must start their line, so prose such as
 # "version 2. [x]" or "a + [ ] b" never counts.
 _BULLET_OR_NUMBER = r"(?:[-*+]|\d+[.)])"
+# A checkbox may sit in a nested item on the same line: ``2. - [ ] step``.
+_ITEM_PREFIX = rf"(?:{_BULLET_OR_NUMBER}[ \t]+)*{_BULLET_OR_NUMBER}"
 _ITEM_MARKER = r"(?:-|(?m:^)[ \t]*(?:>[ \t]*)?(?:[*+]|\d+[.)]))"
 
 
@@ -1223,7 +1225,7 @@ def count_subtasks(content: str, *, checklist_only: bool = False) -> SubtaskCoun
             if opening:
                 fence = opening.group(1)
                 continue
-            item = re.match(rf"{_BULLET_OR_NUMBER} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
+            item = re.match(rf"{_ITEM_PREFIX} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
             if item:
                 marker, title = item.groups()
                 title = "~~skipped~~" if re.match(r"~~.+?~~", title) else "item"
@@ -1300,7 +1302,7 @@ def skipped_subtask_items(content: str) -> list[tuple[str, bool]]:
                 fence = ""
             continue
         opening = _fence_opening(line)
-        item = re.match(rf"{_BULLET_OR_NUMBER} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
+        item = re.match(rf"{_ITEM_PREFIX} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
         list_start = re.match(r"(?:[-+*]|\d+[.)])(?:\s|$)", line)
         if current is not None and line and not opening and not list_start and indent > current[2]:
             current[1].append(line)
