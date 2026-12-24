@@ -57,10 +57,13 @@ _CMD_START = (
     rf"(?:^|[;&|(\n{{]|{_RUNS_STRING})\s*"
     r"(?:(?:then|do|else|elif|if|while|until|time|builtin|command|!)\s+)*"
 )
+# What follows ``.`` in a jq program (``| . + {a: 1}``, ``select(. > 1)``,
+# ``. as $x``) and cannot start the file name the ``.`` builtin takes.
+_JQ_AFTER_DOT = r"(?:[|,;&)\]}]|(?:[-+*/%<>]|//|[<>=!]=|and|or)(?:\s|$)|as\s+[$\[{])"
 _UNKNOWN_EXPORT_RE = re.compile(
     rf"(?:^|[\s;&|(]|{_RUNS_STRING})(?:set\s+(?:-[a-zA-Z]*a[a-zA-Z]*|-o\s+allexport)"
     rf"|(?:export|declare|typeset)\s+(?:{_WORD}\s+)*?[\"']?(?:\$|`))"
-    rf"|{_CMD_START}(?:(?:source|\.)\s+\S|eval\s+[^;&|\n]*[$`])"
+    rf"|{_CMD_START}(?:(?:source\s+|\.\s+(?!\s|{_JQ_AFTER_DOT}))\S|eval\s+[^;&|\n]*[$`])"
 )
 
 

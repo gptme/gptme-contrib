@@ -130,6 +130,11 @@ def test_quoted_source_taints_its_own_call(ws, command):
         "jq '. | length' a.json",
         "jq -c '. | length' a.json",
         "bash x.sh | jq -c '. + {a: 1}'",
+        "jq '.items[] | . + {a: 1}' a.json",
+        "jq 'map(select(. > 1))' a.json",
+        "jq 'map(select(.  > 1))' a.json",
+        "jq '.a | . as $x | $x' a.json",
+        "jq '(. // 0) | . == 1' a.json",
         'python3 -c \'print("a. b".split(". "))\'',
         "git commit -m 'source the env first'",
         "find . -name 'source'",
@@ -223,3 +228,21 @@ def test_expanded_config_setting_is_unresolved(ws, option):
 
 def test_literal_config_setting_still_resolves(ws):
     assert run(ws, f"git -c http.version=HTTP/1.1 push -f {URL} main") is None
+
+
+# The ``.`` builtin still counts where a jq filter does not.
+@pytest.mark.parametrize(
+    "first",
+    [
+        "true; . ./deploy.env",
+        "(. /etc/profile)",
+        "true && . <(cat env)",
+        "true; . $F",
+        "true; .  .env",
+        "true; . order.env",
+        "true; . -- deploy.env",
+    ],
+)
+def test_dot_builtin_still_taints(ws, first):
+    run(ws, first)
+    assert run(ws, "gh pr merge 5 --squash") is not None
