@@ -1469,6 +1469,12 @@ def _as_list(value: Any, dep_field: bool = False) -> list:
     return [str(value)]
 
 
+def _task_path_order(path: Path) -> Tuple[Tuple[int, str], ...]:
+    """Sort key: files before subdirectories at each level, then by name."""
+    *dirs, name = path.parts
+    return (*((1, d) for d in dirs), (0, name))
+
+
 def load_tasks(
     tasks_dir: Path,
     recursive: bool = False,
@@ -1517,7 +1523,9 @@ def load_tasks(
 
     # Directory order changes when a file is rewritten on some filesystems.
     # Callers sort by date and number the rows, so ties need a fixed order.
-    for file in sorted(files):
+    # A directory's own files come before its subdirectories (what `**` yields),
+    # so a live task still beats an archived copy of the same stem.
+    for file in sorted(files, key=_task_path_order):
         try:
             # Read frontmatter and content
             post = frontmatter.load(file)
@@ -1895,7 +1903,7 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
                 # every time. Mirror its exclusion list, otherwise a file under
                 # archive/templates/ could resolve a dependency here that
                 # `gptodo check` (which uses load_tasks) reports as missing.
-                for path in sorted(self._archive_dir.glob("**/*.md")):
+                for path in sorted(self._archive_dir.glob("**/*.md"), key=_task_path_order):
                     if any(d in path.parts for d in EXCLUDED_TASK_DIRS):
                         continue
                     # Both modes walk the same sorted order; they differ only in

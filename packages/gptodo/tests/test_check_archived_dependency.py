@@ -12,6 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 from gptodo.cli import cli
+from gptodo.utils import _task_path_order
 
 
 DEPENDENT_TASK = """\
@@ -93,23 +94,29 @@ def test_check_unparseable_archived_dependency_still_exists(tmp_path: Path, monk
 
 @pytest.mark.parametrize("scoped", [False, True])
 @pytest.mark.parametrize("first_malformed", [False, True])
-@pytest.mark.parametrize("nested_first", [False, True])
+@pytest.mark.parametrize("sibling_dirs", [False, True])
 def test_check_duplicate_archive_stem_uses_first_parseable(
-    tmp_path: Path, monkeypatch, scoped: bool, first_malformed: bool, nested_first: bool
+    tmp_path: Path, monkeypatch, scoped: bool, first_malformed: bool, sibling_dirs: bool
 ) -> None:
-    """Cycle checks take the first archived match, in path order, that parses."""
+    """Cycle checks take the first archived match, in path order, that parses.
+
+    Path order: a directory's own files first, then its subdirectories by name.
+    """
     _write_fixtures(tmp_path)
     archive_dir = tmp_path / "tasks/archive"
-    nested = archive_dir / ("2025" if nested_first else "subdir")
+    nested = archive_dir / "subdir"
     nested.mkdir()
     cyclic = ARCHIVED_DEP_TASK.replace("state: done", "state: done\nrequires: [foo]")
     first = archive_dir / "archived-dep.md"
     second = nested / "archived-dep.md"
-    if nested_first:
-        first, second = second, first
+    if sibling_dirs:
+        # "2025" sorts before "subdir"; both are subdirectories.
+        first = archive_dir / "2025" / "archived-dep.md"
+        first.parent.mkdir()
+        (archive_dir / "archived-dep.md").unlink()  # the fixture's top-level copy
     first.write_text("---\nstate: [unclosed\n---\n" if first_malformed else cyclic)
     second.write_text(cyclic if first_malformed else ARCHIVED_DEP_TASK)
-    assert first < second
+    assert _task_path_order(first) < _task_path_order(second)
 
     monkeypatch.chdir(tmp_path)
     args = ["check", "tasks/foo.md"] if scoped else ["check"]

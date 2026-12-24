@@ -60,3 +60,18 @@ def test_check_resolves_a_duplicate_archived_stem_in_path_order(tmp_path, monkey
     universe = build_dependency_universe({}, tasks, preserve_load_order=True)
 
     assert universe["x"].path == tasks / "archive" / "a" / "x.md"
+
+
+def test_recursive_load_lists_a_directorys_files_before_its_subdirectories(tmp_path):
+    """A live task beats an archived copy of the same stem, whatever the names sort like."""
+    from gptodo.utils import load_tasks
+
+    tasks = tmp_path / "tasks"
+    (tasks / "archive" / "2025").mkdir(parents=True)
+    body = "---\nstate: todo\ncreated: 2026-12-01\n---\n# t\n"
+    for rel in ["alpha.md", "zeta.md", "archive/alpha.md", "archive/2025/alpha.md"]:
+        (tasks / rel).write_text(body)
+
+    loaded = [t.path.relative_to(tasks).as_posix() for t in load_tasks(tasks, recursive=True)]
+
+    assert loaded == ["alpha.md", "zeta.md", "archive/alpha.md", "archive/2025/alpha.md"]
