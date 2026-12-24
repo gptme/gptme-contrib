@@ -303,6 +303,8 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
                 value > current if record.harness in ("pi", "agy", "gptme") else value != current
             ):
                 setattr(record, record_key, value)
+                if record_key == "cost_usd":
+                    record.cost_estimated = False  # the source now reports the charge
                 changed = True
 
     if estimated and before != [getattr(record, k) for k in _TOKEN_FIELDS]:

@@ -1589,6 +1589,7 @@ def post_session(
             estimated = None
         if estimated is not None:
             record.cost_usd = estimated
+            record.cost_estimated = True
             cost_usd = estimated
     if grade is not None:
         record.set_productivity_grade(grade)

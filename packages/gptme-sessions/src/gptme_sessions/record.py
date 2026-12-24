@@ -646,6 +646,11 @@ class SessionRecord:
     # Persisted so a later ``sync`` refresh cannot re-add a sibling session's
     # work from the raw trajectory, which carries no trailer data of its own.
     foreign_deliverables: list[str] = field(default_factory=list)
+    # True when ``cost_usd`` is an estimate derived from token totals (stored by
+    # ``post_session``), not a harness-reported or caller-reported charge. Lets a
+    # refresh re-price a derived cost after the totals change without guessing
+    # provenance from the value. Cleared when a source reports a real cost.
+    cost_estimated: bool = False
 
     def __setattr__(self, name: str, value: Any) -> None:
         # An explicit assignment, including None -> None, supersedes an opaque

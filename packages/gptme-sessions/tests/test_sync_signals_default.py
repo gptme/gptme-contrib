@@ -600,6 +600,7 @@ def test_sync_refresh_reprices_estimated_cost_of_token_only_session(tmp_path: Pa
         model="m",
         outcome="noop",
         cost_usd=0.10,
+        cost_estimated=True,
         input_tokens=1000,
         trajectory_path=str(fake_file),
         trajectory_revision="dev:0:0:0",
@@ -630,6 +631,7 @@ def test_sync_refresh_reprices_cost_when_tokens_were_backfilled(tmp_path: Path, 
         model="m",
         outcome="noop",
         cost_usd=0.10,
+        cost_estimated=True,
         input_tokens=1000,
         trajectory_path=str(fake_file),
         trajectory_revision="dev:0:0:0",
@@ -677,6 +679,64 @@ def test_sync_refresh_keeps_observed_cost_of_token_only_refresh(tmp_path: Path, 
     }
     after, _ = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
     assert (after.input_tokens, after.cost_usd) == (10000, 0.40)
+
+
+def test_sync_refresh_keeps_observed_cost_equal_to_the_estimate(tmp_path: Path, monkeypatch):
+    """Consensus P1 on #3334: provenance, not value equality, decides re-pricing. A
+    reported charge that equals the estimator's output for the old totals stays."""
+    from gptme_sessions.record import SessionRecord
+
+    fake_file = tmp_path / "session.jsonl"
+    fake_file.write_text("{}\n{}\n")
+    record = SessionRecord(
+        session_id="c9d0",
+        harness="claude-code",
+        model="m",
+        outcome="noop",
+        cost_usd=0.10,  # equals the estimate for 1000 tokens, but was reported
+        input_tokens=1000,
+        trajectory_path=str(fake_file),
+        trajectory_revision="dev:0:0:0",
+    )
+    monkeypatch.setattr(
+        "gptme_sessions.cost.estimate_record_cost",
+        lambda rec: 0.01 * rec.input_tokens / 100 if rec.cost_usd is None else rec.cost_usd,
+    )
+    extracted = {
+        "productive": False,
+        "deliverables": [],
+        "usage": {"model": "m", "input_tokens": 10000},
+    }
+    after, _ = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
+    assert (after.input_tokens, after.cost_usd, after.cost_estimated) == (10000, 0.10, False)
+
+
+def test_sync_refresh_source_cost_replaces_estimate_and_clears_the_flag(
+    tmp_path: Path, monkeypatch
+):
+    """Once a source reports the charge, the stored value is no longer an estimate."""
+    from gptme_sessions.record import SessionRecord
+
+    fake_file = tmp_path / "session.jsonl"
+    fake_file.write_text("{}\n{}\n")
+    record = SessionRecord(
+        session_id="e1f2",
+        harness="claude-code",
+        model="m",
+        outcome="noop",
+        cost_usd=0.10,
+        cost_estimated=True,
+        input_tokens=1000,
+        trajectory_path=str(fake_file),
+        trajectory_revision="dev:0:0:0",
+    )
+    extracted = {
+        "productive": False,
+        "deliverables": [],
+        "usage": {"model": "m", "input_tokens": 1000, "cost": 0.37},
+    }
+    after, _ = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
+    assert (after.cost_usd, after.cost_estimated) == (0.37, False)
 
 
 def test_sync_refresh_keeps_observed_zero_cost_of_token_only_refresh(tmp_path: Path, monkeypatch):

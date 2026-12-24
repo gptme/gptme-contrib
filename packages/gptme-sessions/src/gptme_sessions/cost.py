@@ -7,7 +7,6 @@ Token-based estimates require ``gptme-usage`` (optional dependency):
 from __future__ import annotations
 
 import inspect
-import math
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -193,21 +192,18 @@ def format_cost_summary(summary: CostSummary, daily: bool = False, by_model: boo
 
 
 def is_estimated_cost(record: "SessionRecord") -> bool:
-    """True when the stored cost is what the estimator yields for the stored tokens.
+    """True when ``cost_usd`` was derived from token totals rather than observed.
 
-    Records carry no cost provenance, so a match is the only evidence that the
-    value was derived; anything else (incl. a real 0.0 or an annotated value) is
-    treated as observed. Pi/agy always report their own cost.
+    Provenance is persisted (``SessionRecord.cost_estimated``, set where an
+    estimate is stored), so a reported charge that happens to equal the
+    estimator's output is never mistaken for a derived value. Records written
+    before the flag existed count as observed and are not re-priced.
     """
-    stored = record.cost_usd
-    if not stored or "cost_usd" in record.annotated_fields or record.harness in {"pi", "agy"}:
-        return False
-    record.cost_usd = None
-    try:
-        estimate = estimate_record_cost(record)
-    finally:
-        record.cost_usd = stored
-    return estimate is not None and math.isclose(estimate, stored)
+    return (
+        record.cost_estimated
+        and record.cost_usd is not None
+        and "cost_usd" not in record.annotated_fields
+    )
 
 
 def reprice_estimated_cost(record: "SessionRecord", usage: dict) -> bool:
