@@ -158,3 +158,41 @@ def test_continuations_stay_linear(text: str) -> None:
     start = time.monotonic()
     redact(text)
     assert time.monotonic() - start < 5
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        # The shell deletes the backslash and the newline, so a break inside the
+        # secret joins it into one word (gptme/gptme-contrib#3711).
+        "docker login -p {head}\\{nl}{tail} ghcr.io",
+        "curl -u admin:{head}\\{nl}{tail} https://x",
+        "gh auth login --token {head}\\{nl}{tail}",
+        "mysql -u root -p{head}\\{nl}{tail} db",
+        "sshpass -p {head}\\{nl}{tail} ssh host",
+        # A continuation between two options joins the value too.
+        "sshpass -f pw\\{nl}  -p {V} ssh host",
+    ],
+)
+def test_break_inside_the_secret_is_masked(template: str, newline: str) -> None:
+    command = template.format(head=V[:4], tail=V[4:], nl=newline, V=V)
+    result = redact(command)
+    assert MASK in result.redacted
+    assert V[4:] not in result.redacted
+    assert V not in result.redacted
+
+
+def test_single_quoted_multiline_argument_before_the_flag() -> None:
+    # A single-quoted argument keeps literal newlines, so a multi-line JSON body
+    # sits between the command and the flag (gptme/gptme-contrib#3711).
+    text = "curl -d '{\n  \"a\": 1\n}' \\\n  -u admin:" + V + " https://x"
+    result = redact(text)
+    assert V not in result.redacted
+    assert MASK in result.redacted
+
+
+def test_unclosed_single_quote_still_ends_the_gap() -> None:
+    text = "curl -d 'unclosed\nid -u admin:" + V
+    result = redact(text)
+    assert result.redacted == text or V in result.redacted

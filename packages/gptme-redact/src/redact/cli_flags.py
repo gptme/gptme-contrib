@@ -34,7 +34,10 @@ _SEP = rf"(?:{_CONTINUATION})*+{_WS}{_BLANK}*+"
 # escapes the next byte, including a space (``FirstHalf9\ SecondHalf7``).
 # ``$(...)`` with one level of nested parentheses (``$(cat $(echo x))``).
 _SUBST = r"\$\((?:[^()\r\n]|\([^()\r\n]*\))*\)"
-_CLI_UNQUOTED = r"(?:\\[^\r\n]|[^\s'\"`;|&<>()\\])"
+# A continuation inside an unquoted word joins it (``-p Zq8x\`` + LF +
+# ``K2mp`` is one password), so it is a value byte, not a word end
+# (gptme/gptme-contrib#3711).
+_CLI_UNQUOTED = rf"(?:{_CONTINUATION}|\\[^\r\n]|[^\s'\"`;|&<>()\\])"
 # A JSON-escaped quote (``\"``, the transcript form of a command inside a JSON
 # string) opens and closes a quoted value like a plain one
 # (gptme/gptme-contrib#3709).
@@ -51,7 +54,11 @@ _CLI_VALUE = (
     r"(?P<value>(?(quote)(?(jq)" + _JQ_BODY + r"++"
     r"|(?:(?!(?P=quote))(?:\\[^\r\n]|[^\\\r\n]))+)"
     r"|(?:(?:\$\{\{[^{}\r\n]*\}\}|" + _SUBST + r"|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
-    r"|(?!\$\()(?:\\[^\r\n]|[^\s'\"`;|&<>()\\\-])" + _CLI_UNQUOTED + r"*)))"
+    r"|(?!\$\()(?:"
+    + _CONTINUATION
+    + r"|\\[^\r\n]|[^\s'\"`;|&<>()\\\-])"
+    + _CLI_UNQUOTED
+    + r"*)))"
     r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)|(?(jq)(?=\")|(?!))))"
 )
 # Shell joins adjacent fragments into one word (``"$PREFIX"'tail'``,
@@ -138,6 +145,11 @@ def _same_command(name: str, *, escapes: bool = False) -> str:
     continuation = _CONT_PLAIN if escapes else rf"(?<!\\)(?:\\\\)*+{_CONTINUATION}"
     return (
         rf"(?:(?!{name})(?:'(?:(?!{name})[^'\r\n])*'"
+        # A single-quoted argument may hold literal newlines (a multi-line
+        # JSON body between the command and its flag). Bounded so an
+        # unclosed quote cannot scan the rest of the transcript
+        # (gptme/gptme-contrib#3711).
+        rf"|'(?:(?!{name})[^']){{0,200}}+'"
         rf"|{double_quoted}"
         rf"|(?!{double_quoted})['\"](?![^'\"\r\n]*['\"])"
         rf"{escape}|{continuation}"
@@ -184,7 +196,9 @@ _LONG_FLAG = (
 # it so ``_SEP`` can consume it, and a tab-indented ``-p`` after ``sshpass -f pw``
 # stays maskable (gptme/gptme-contrib#3711). Without this the value swallowed the
 # ``\n``/``\t`` escapes and the ``-p`` that follows.
-_OPTION_VALUE = rf"(?!-)(?:(?!{_CONT_JSON})\\[^\r\n]|[^\s\\])++"
+# A plain continuation joins the word (``-f pw\`` + LF + ``K2mp`` is one
+# password), so it belongs to the value. The JSON form stays out, as above.
+_OPTION_VALUE = rf"(?!-)(?:{_CONT_PLAIN}|(?!{_CONT_JSON})\\[^\r\n]|[^\s\\])++"
 
 
 def _short_flag(*, escapes: bool = False) -> str:
