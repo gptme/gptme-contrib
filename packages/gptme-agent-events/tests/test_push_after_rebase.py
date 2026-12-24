@@ -146,3 +146,23 @@ def test_released_reflog_push_still_counts_as_a_rival(repo):  # noqa: F811
         ("sess-B", ""),
         ("sess-D", "origin/other"),
     ]
+
+
+@pytest.mark.parametrize("rebased_first", [False, True])
+def test_push_paired_with_its_own_session_is_no_rival(repo, rebased_first):  # noqa: F811
+    """C's own push is settled by session, which leaves B's as the only candidate."""
+    now = [100.0]
+    follower = _follower(repo, now)
+    pushes = [("main", "sess-A"), ("other", "sess-C")]
+    for branch, author in pushes if rebased_first else pushes[::-1]:
+        git("checkout", "-q", "-B", branch, cwd=repo)
+        commit(repo, author, author)
+        git("push", "-q", "origin", branch, cwd=repo)
+    # C's result arrives last, when both reflog pushes have waited long enough.
+    events = follower._with_git([_shell(repo, "sess-B")], True)
+    now[0] += 5
+    events += follower._with_git([_shell(repo, "sess-C")], True)
+    for _ in range(3):
+        now[0] += 6
+        events += follower._with_git([], True)
+    assert _pushes(events) == [("sess-B", "origin/main"), ("sess-C", "origin/other")]

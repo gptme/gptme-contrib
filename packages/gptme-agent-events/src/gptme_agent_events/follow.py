@@ -850,7 +850,8 @@ class Follower:
         # Count from the original batch, not the shrinking list as matches are
         # consumed: proximity alone must be unique in both directions.
         batch = list(self._git_pending)
-        for seen, common, e in batch:
+        queue = list(batch)
+        for turn, (seen, common, e) in enumerate(queue):
             if self._emitted(common, e):
                 continue  # already reported from shell evidence alone
             matches = []
@@ -898,6 +899,10 @@ class Follower:
                 matches.append(item)
             if not matches and e.kind == "push" and e.session and now - seen >= hold:
                 # Its own session's result had its chance; e would be released now.
+                # Take these last, so that every push has met its own session first.
+                if turn < len(batch):
+                    queue.append((seen, common, e))
+                    continue
                 matches = self._push_by_other_session(seen, common, e)
             if len(matches) == 1:
                 item = matches[0]
@@ -908,6 +913,8 @@ class Follower:
                     e.session, e.harness = shell.session, shell.harness
                     e.tool, e.subagent = shell.tool, shell.subagent
                 self._git_shell.remove(item)
+                # Settled, so no longer a rival for the remaining shell pushes.
+                self._git_pending = [p for p in self._git_pending if p[2] is not e]
             elif now - seen < hold:
                 pending.append((seen, common, e))
                 continue
