@@ -21,7 +21,9 @@ from .voice_fakes import (
 )
 
 
-@pytest.mark.parametrize("transport", ["local", "browser", "twilio", "twilio-prewarm"])
+@pytest.mark.parametrize(
+    "transport", ["local", "browser", "browser-resumable", "twilio", "twilio-prewarm"]
+)
 @pytest.mark.parametrize("enabled", [True, False])
 def test_web_search_without_rag_on_trusted_call_handlers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, transport: str, enabled: bool
@@ -67,13 +69,21 @@ def test_web_search_without_rag_on_trusted_call_handlers(
         monkeypatch.setattr(server, "_make_client", make_client)
         if transport == "local":
             await server.handle_local_websocket(_PeerWebSocket("127.0.0.1"))
-        elif transport == "browser":
+        elif transport in ("browser", "browser-resumable"):
             websocket = _DummyBrowserWebSocket([])
             websocket.client = type("Peer", (), {"host": "127.0.0.1"})()
+            if transport == "browser-resumable":
+                # The resumable wrapper hides the peer: it must be read first.
+                monkeypatch.setenv("GPTME_VOICE_LOOKUP_MODE", "call_scoped")
+                server.browser_secret = "s3cret"
+                websocket.headers = {"x-gptme-voice-secret": "s3cret"}
+                websocket.query_params = {"resumable": "1"}
             await server.handle_browser_websocket(websocket)
         else:
             if transport == "twilio-prewarm":
-                await server._prewarm_for_inbound("+15551212")
+                await server._prewarm_for_inbound(
+                    "+15551212", include_web_search=enabled
+                )
             token = server._mint_twilio_body_grant("+15551212", "CA123")
             websocket = _DummyTwilioWebSocket(
                 [
@@ -136,13 +146,16 @@ def test_prewarm_registered_when_it_advertises_nothing_privileged(
     async def exercise():
         server = VoiceServer(workspace=str(tmp_path))
         registered = []
-        monkeypatch.setattr(server, "_register_prewarm_task", registered.append)
+        monkeypatch.setattr(
+            server,
+            "_register_prewarm_task",
+            lambda num, **kw: registered.append((num, kw)),
+        )
         response = await server.handle_incoming_call(Request())
         assert response.status_code == 200
         # No body or RAG, and unsigned inbound omits web_search (no grant to
         # dispatch it), so this prewarm advertises no caller-scoped tool.
-        assert registered == ["+15551212"]
-        assert server._prewarm_web_search["+15551212"] is False
+        assert registered == [("+15551212", {"include_web_search": False})]
 
     asyncio.run(exercise())
 
@@ -241,7 +254,11 @@ def test_unsigned_allowlisted_incoming_does_not_consume_resume_in_prewarm(
             )
         )
         registered = []
-        monkeypatch.setattr(server, "_register_prewarm_task", registered.append)
+        monkeypatch.setattr(
+            server,
+            "_register_prewarm_task",
+            lambda num, **kw: registered.append((num, kw)),
+        )
         response = await server.handle_incoming_call(Request())
         assert response.status_code == 200
         assert not registered
@@ -262,7 +279,6 @@ def test_unsigned_prewarm_omits_web_search(
 
     async def exercise():
         server = VoiceServer(workspace=str(tmp_path))
-        server._prewarm_web_search["+15551212"] = False
         monkeypatch.setattr(server, "_on_call_end", AsyncMock())
         monkeypatch.setattr(
             server,
@@ -285,51 +301,128 @@ def test_unsigned_prewarm_omits_web_search(
     )
 
 
-def test_stale_eviction_keeps_a_replacement_web_search_flag(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def _twilio_start_without_grant() -> _DummyTwilioWebSocket:
+    return _DummyTwilioWebSocket(
+        [
+            {
+                "event": "start",
+                "start": {
+                    "streamSid": "MZ123",
+                    "callSid": "CA123",
+                    "customParameters": {"from_number": "+15551212"},
+                },
+            },
+            {"event": "stop"},
+        ]
+    )
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_stream_without_grant_never_gets_a_prewarm_that_offers_web_search(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored: bool
 ) -> None:
-    """Evicting a stale prewarm must not drop the flag the replacement just set."""
+    """The prewarm's own tool list decides, not a flag a later /incoming rewrote.
+
+    Review of gptme/gptme-contrib#3629: a grantless /incoming set the caller's
+    flag to False after a signed one had prepared a web_search session, so a
+    grantless start claimed that session with a bridge that refuses the tool.
+    ``stored`` covers a prewarm already stored and one still connecting.
+    """
     import time
 
+    monkeypatch.setenv("GPTME_VOICE_RAG", "0")
+    monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
     _hermetic_web_search_config(monkeypatch, enabled=True)
     _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
+    monkeypatch.setattr(
+        "gptme_voice.realtime.web_search.web_search_backend_available", lambda: True
+    )
+    cold_configs: list = []
+    permissions: list = []
 
-    async def exercise() -> None:
+    class CapturingBridge(_DummyToolBridge):
+        def __init__(self, *args, **kwargs):
+            permissions.append(kwargs.get("web_search_allowed", False))
+
+    async def exercise() -> _FakeRealtimeClient:
         server = VoiceServer(workspace=str(tmp_path))
-        server._prewarm_sessions["+15551212"] = (
-            _FakeRealtimeClient(),
-            time.monotonic() - 100,
-        )
-        server._prewarm_web_search["+15551212"] = False
-        server._prewarm_tasks["+15551212"] = object()  # type: ignore[assignment]
-        server._evict_stale_prewarms()
-        assert server._prewarm_web_search["+15551212"] is False
-
-    asyncio.run(exercise())
-
-
-def test_failed_prewarm_does_not_drop_a_replacement_web_search_flag(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A failed older prewarm must leave the replacement's flag in place."""
-    _hermetic_web_search_config(monkeypatch, enabled=True)
-    _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
-
-    async def exercise() -> None:
-        server = VoiceServer(workspace=str(tmp_path))
-        server._prewarm_web_search["+15551212"] = False
-        replacement = object()
-        server._prewarm_tasks["+15551212"] = replacement  # type: ignore[assignment]
+        monkeypatch.setattr(server, "_on_call_end", AsyncMock())
         monkeypatch.setattr(
             server,
             "_build_session_bootstrap",
-            AsyncMock(side_effect=RuntimeError("connect failed")),
+            AsyncMock(return_value=SessionBootstrap("Test")),
         )
+        monkeypatch.setattr(
+            "gptme_voice.realtime.server.GptmeToolBridge", CapturingBridge
+        )
+        prepared = _FakeRealtimeClient()
+        prepared.session_config = server._build_session_config(  # type: ignore[attr-defined]
+            "Test", include_body_tools=False, include_web_search=True
+        )
+        assert "web_search" in [t["name"] for t in prepared.session_config.extra_tools]  # type: ignore[attr-defined]
+        # The old side flag, as a later grantless /incoming left it.
+        server.__dict__["_prewarm_web_search"] = {"+15551212": False}
+        if stored:
+            server._prewarm_sessions["+15551212"] = (prepared, time.monotonic())
+        else:
+            monkeypatch.setattr(
+                server, "_claim_prewarm", AsyncMock(return_value=prepared)
+            )
+        cold = _FakeRealtimeClient()
+
+        def make_client(config, **kwargs):
+            cold_configs.append(config)
+            return cold
+
+        monkeypatch.setattr(server, "_make_client", make_client)
+        await server.handle_twilio_websocket(_twilio_start_without_grant())
+        return prepared
+
+    prepared = asyncio.run(exercise())
+    assert prepared.activate_session_count == 0, "the web_search prewarm was used"
+    assert cold_configs, "expected a cold session"
+    assert all(
+        "web_search" not in [t["name"] for t in cfg.extra_tools] for cfg in cold_configs
+    )
+    assert permissions == [False]
+
+
+def test_prewarm_offers_web_search_only_when_asked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A prewarm started without the flag never falls back to the caller check."""
+    monkeypatch.setenv("GPTME_VOICE_RAG", "0")
+    monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
+    _hermetic_web_search_config(monkeypatch, enabled=True)
+    _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
+    monkeypatch.setattr(
+        "gptme_voice.realtime.web_search.web_search_backend_available", lambda: True
+    )
+    configs: list = []
+
+    async def exercise() -> None:
+        server = VoiceServer(workspace=str(tmp_path))
+        monkeypatch.setattr(
+            server,
+            "_build_session_bootstrap",
+            AsyncMock(return_value=SessionBootstrap("Test")),
+        )
+
+        def make_client(config, **kwargs):
+            configs.append(config)
+            return _FakeRealtimeClient()
+
+        monkeypatch.setattr(server, "_make_client", make_client)
+        # A missing per-number flag (popped by another call's claim) used to
+        # default to the allowlist check, so this prewarm advertised the tool.
         await server._prewarm_for_inbound("+15551212")
-        assert server._prewarm_web_search["+15551212"] is False
-        assert server._prewarm_tasks["+15551212"] is replacement
+        await server._prewarm_for_inbound("+15551212", include_web_search=True)
 
     asyncio.run(exercise())
+    assert [("web_search" in [t["name"] for t in c.extra_tools]) for c in configs] == [
+        False,
+        True,
+    ]
 
 
 def test_no_backend_session_advertises_no_web_search(monkeypatch) -> None:

@@ -225,6 +225,27 @@ def _search_sync(query: str, backend: str) -> str:
     return search(query, engine=backend)  # type: ignore[arg-type]
 
 
+def _busy_result(started: float) -> dict[str, Any]:
+    wait_s = round(time.monotonic() - started, 2)
+    logger.warning("web_search() status=failed elapsed_s=%s reason=busy", wait_s)
+    return {
+        "status": "failed",
+        "error": (
+            "Web search is busy: no search worker was free and no backend "
+            "was contacted. Tell the caller it is busy and to ask again "
+            "in a moment."
+        ),
+        "elapsed_seconds": wait_s,
+        "attempts": [
+            {
+                "status": "busy",
+                "detail": "no search worker was free before the deadline",
+                "seconds": wait_s,
+            }
+        ],
+    }
+
+
 async def run_web_search(
     query: str,
     *,
@@ -245,26 +266,7 @@ async def run_web_search(
     gate = _LookupGate()
     try:
         if not await _wait_for_slot(gate, deadline):
-            wait_s = round(time.monotonic() - started, 2)
-            logger.warning(
-                "web_search() status=failed elapsed_s=%s reason=busy", wait_s
-            )
-            return {
-                "status": "failed",
-                "error": (
-                    "Web search is busy: no search worker was free and no backend "
-                    "was contacted. Tell the caller it is busy and to ask again "
-                    "in a moment."
-                ),
-                "elapsed_seconds": wait_s,
-                "attempts": [
-                    {
-                        "status": "busy",
-                        "detail": "no search worker was free before the deadline",
-                        "seconds": wait_s,
-                    }
-                ],
-            }
+            return _busy_result(started)
         for backend in backends:
             remaining = total_timeout - (time.monotonic() - started)
             if remaining <= 0:
@@ -310,6 +312,9 @@ async def run_web_search(
                     "seconds": round(time.monotonic() - attempt_started, 2),
                 }
             )
+        if not attempts:
+            # The slot came free only as the deadline passed: no backend ran.
+            return _busy_result(started)
     finally:
         gate.close()
     elapsed = round(time.monotonic() - started, 2)

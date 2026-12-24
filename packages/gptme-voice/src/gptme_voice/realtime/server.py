@@ -143,6 +143,21 @@ def _drop_logged_query(record: logging.LogRecord) -> bool:
 _BROWSER_SECRET_HEADER = "x-gptme-voice-secret"
 
 
+def _advertises_web_search(session_config) -> bool:
+    """Whether a session config offers the web_search tool."""
+    return any(
+        tool.get("name") == "web_search"
+        for tool in getattr(session_config, "extra_tools", None) or []
+    )
+
+
+def _stored_prewarm_web_search(entry) -> bool:
+    """Whether a stored prewarm entry advertises web_search."""
+    return entry is not None and _advertises_web_search(
+        getattr(entry[0], "session_config", None)
+    )
+
+
 def _websocket_has_vision(websocket) -> bool:
     """Whether a local client advertised an attached camera bridge."""
     query_params = getattr(websocket, "query_params", {})
@@ -1101,8 +1116,6 @@ class VoiceServer:
         # Pre-warmed realtime connections: from_number -> (client, created_at)
         # Keyed by from_number, claimed and discarded when the Twilio stream starts.
         self._prewarm_sessions: dict[str, tuple[OpenAIRealtimeClient, float]] = {}
-        # Unsigned prewarm omits web_search (no grant to dispatch).
-        self._prewarm_web_search: dict[str, bool] = {}
         # CallSids whose first /twilio start carried a valid stream token.
         self._authenticated_stream_calls: set[str] = set()
         # Idle-eviction tasks for stream-auth bypass entries.
@@ -2067,7 +2080,9 @@ class VoiceServer:
             logger.info("Evicting stale pre-warm for %s", num)
             self._reap_prewarm_entry(num)
 
-    async def _prewarm_for_inbound(self, from_number: str) -> None:
+    async def _prewarm_for_inbound(
+        self, from_number: str, include_web_search: bool = False
+    ) -> None:
         """Pre-connect to the realtime API while Twilio is setting up the media stream.
 
         Called as a background task from handle_incoming_call so the provider
@@ -2098,9 +2113,7 @@ class VoiceServer:
                 ),
                 include_body_tools=self._twilio_body_caller_allowed(from_number),
                 include_rag_tools=self._twilio_body_caller_allowed(from_number),
-                include_web_search=self._prewarm_web_search.get(
-                    from_number, self._web_search_for_caller(from_number)
-                ),
+                include_web_search=include_web_search,
                 context_sources=bootstrap.context_sources,
             )
             client = self._make_client(session_cfg, hold_initial_response=True)
@@ -2141,12 +2154,14 @@ class VoiceServer:
             # prior_leg timings for a later fresh call that is not a resume.
             if not stored:
                 self._drop_prior_subagent_status(from_number)
-                if self._prewarm_tasks.get(from_number) is asyncio.current_task():
-                    self._prewarm_web_search.pop(from_number, None)
 
-    def _register_prewarm_task(self, from_number: str) -> None:
+    def _register_prewarm_task(
+        self, from_number: str, *, include_web_search: bool = False
+    ) -> None:
         """Start a pre-warm task for from_number and track it for claiming."""
-        task = asyncio.create_task(self._prewarm_for_inbound(from_number))
+        task = asyncio.create_task(
+            self._prewarm_for_inbound(from_number, include_web_search)
+        )
         self._prewarm_tasks[from_number] = task
 
         def _cleanup(done: asyncio.Task, num: str = from_number) -> None:
@@ -2193,7 +2208,6 @@ class VoiceServer:
                             "Pre-warm for %s completed at the timeout boundary — claiming it",
                             from_number,
                         )
-                        self._prewarm_web_search.pop(from_number, None)
                         return entry[0]
                     if from_number in self._prewarm_connected:
                         # Connected and finalizing (consuming resume state —
@@ -2229,7 +2243,6 @@ class VoiceServer:
                                 "Claimed pre-warm for %s after finalize wait",
                                 from_number,
                             )
-                            self._prewarm_web_search.pop(from_number, None)
                             return entry[0]
                         return None  # finalize failed — cold path
                     logger.info(
@@ -2258,10 +2271,8 @@ class VoiceServer:
                 "Discarding stale pre-warm for %s (%.1fs old)", from_number, age
             )
             asyncio.create_task(self._disconnect_realtime_client(client))
-            self._prewarm_web_search.pop(from_number, None)
             return None
         logger.info("Claimed pre-warm for %s (%.1fs old)", from_number, age)
-        self._prewarm_web_search.pop(from_number, None)
         return client
 
     def _reap_prewarm_entry(self, from_number: str) -> None:
@@ -2270,8 +2281,6 @@ class VoiceServer:
         if entry is not None:
             client, _ = entry
             asyncio.create_task(self._disconnect_realtime_client(client))
-        if from_number not in self._prewarm_tasks:
-            self._prewarm_web_search.pop(from_number, None)
         # The unused connection owned this caller's prior-leg stash. Drop it
         # so a later inbound does not report those tasks as prior_leg.
         self._drop_prior_subagent_status(from_number)
@@ -2960,8 +2969,9 @@ class VoiceServer:
             and not callback_candidate
             and not planned_candidate
         ):
-            self._prewarm_web_search[from_number] = prewarm_web_search
-            self._register_prewarm_task(from_number)
+            self._register_prewarm_task(
+                from_number, include_web_search=prewarm_web_search
+            )
 
         # Forward caller number to WebSocket handler via TwiML custom parameters.
         custom_params: dict[str, str] = {}
@@ -3249,8 +3259,8 @@ class VoiceServer:
                         and self._twilio_body_caller_allowed(from_number)
                         and granted_from is None
                         and self._prewarm_advertises_privileged_tools(
-                            include_web_search=self._prewarm_web_search.get(
-                                from_number, web_search_enabled()
+                            include_web_search=_stored_prewarm_web_search(
+                                self._prewarm_sessions.get(from_number)
                             )
                         )
                     ):
@@ -3260,6 +3270,26 @@ class VoiceServer:
                         if prewarm_eligible
                         else None
                     )
+                    # Whether a prewarm advertises web_search is read from the
+                    # claimed session itself, never from a per-number flag a
+                    # later /incoming can overwrite. A session that offers a
+                    # tool this stream may not use is dropped, not handed over.
+                    if (
+                        prewarm_client is not None
+                        and _advertises_web_search(
+                            getattr(prewarm_client, "session_config", None)
+                        )
+                        and not self._web_search_for_caller(granted_from)
+                    ):
+                        logger.warning(
+                            "Pre-warm for %s advertises web_search but this "
+                            "stream may not use it; starting cold",
+                            from_number,
+                        )
+                        asyncio.create_task(
+                            self._disconnect_realtime_client(prewarm_client)
+                        )
+                        prewarm_client = None
 
                     if prewarm_client is not None:
                         realtime_client = prewarm_client

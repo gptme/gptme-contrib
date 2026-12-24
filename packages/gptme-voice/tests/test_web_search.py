@@ -538,3 +538,23 @@ def test_no_backend_means_not_enabled_even_with_the_switch_on(monkeypatch) -> No
         "gptme_voice.realtime.web_search.web_search_backend_available", lambda: False
     )
     assert not web_search_enabled()
+
+
+@pytest.mark.asyncio
+async def test_slot_won_at_the_deadline_reports_busy_not_backend_failure() -> None:
+    """No backend ran, so the result must not say every backend failed."""
+    calls: list[str] = []
+
+    def search(query: str, engine: str) -> str:
+        calls.append(engine)
+        return "answer"
+
+    result = await run_web_search("q", search=search, total_timeout=0)
+    assert not calls
+    assert result["attempts"] == [
+        {
+            "status": "busy",
+            "detail": "no search worker was free before the deadline",
+            "seconds": result["elapsed_seconds"],
+        }
+    ]

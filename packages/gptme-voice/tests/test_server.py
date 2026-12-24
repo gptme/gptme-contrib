@@ -603,7 +603,7 @@ def test_incoming_does_not_mint_body_grant_without_auth_token(
     async def _run() -> tuple[str, dict]:
         server = VoiceServer()
 
-        async def _noop(_from_number: str) -> None:
+        async def _noop(_from_number: str, *_args) -> None:
             return None
 
         monkeypatch.setattr(server, "_prewarm_for_inbound", _noop)
@@ -662,7 +662,7 @@ def test_incoming_mints_body_grant_only_when_signature_valid(
     async def _run(signature: str) -> tuple[int, str, int]:
         server = VoiceServer()
 
-        async def _noop(_from_number: str) -> None:
+        async def _noop(_from_number: str, *_args) -> None:
             return None
 
         monkeypatch.setattr(server, "_prewarm_for_inbound", _noop)
@@ -731,7 +731,7 @@ def test_incoming_does_not_mint_body_grant_without_call_sid(
     async def _run() -> tuple[str, dict]:
         server = VoiceServer()
 
-        async def _noop(_from_number: str) -> None:
+        async def _noop(_from_number: str, *_args) -> None:
             return None
 
         monkeypatch.setattr(server, "_prewarm_for_inbound", _noop)
@@ -4156,7 +4156,7 @@ def test_register_prewarm_task_cleans_up_after_completion() -> None:
     async def _exercise() -> None:
         server = VoiceServer()
 
-        async def _noop_prewarm(_from_number: str) -> None:
+        async def _noop_prewarm(_from_number: str, *_args) -> None:
             return None
 
         server._prewarm_for_inbound = _noop_prewarm  # type: ignore[method-assign]

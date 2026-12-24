@@ -356,7 +356,9 @@ def test_signed_webhook_preserves_callback_evidence_before_stream(
     if not candidate:
         (state / "standup-brief.json").unlink()
     prewarms = []
-    monkeypatch.setattr(server, "_register_prewarm_task", prewarms.append)
+    monkeypatch.setattr(
+        server, "_register_prewarm_task", lambda num, **kw: prewarms.append(num)
+    )
     params = {"From": PHONE, "CallSid": "CAinbound"}
     signature = RequestValidator("test-token").compute_signature(
         "https://voice.example/incoming", params
@@ -665,7 +667,9 @@ def test_signed_webhook_with_pending_plan_does_not_start_generic_prewarm(
         )
     )
     prewarms = []
-    monkeypatch.setattr(server, "_register_prewarm_task", prewarms.append)
+    monkeypatch.setattr(
+        server, "_register_prewarm_task", lambda num, **kw: prewarms.append(num)
+    )
     params = {"From": PHONE, "CallSid": "CAinbound"}
     signature = RequestValidator("test-token").compute_signature(
         "https://voice.example/incoming", params
