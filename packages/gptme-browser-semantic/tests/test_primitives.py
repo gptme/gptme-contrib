@@ -829,6 +829,13 @@ def test_act_string_form_refuses_unnamed_element(
             "to click the button",
             "[ref=e2]",
         ),
+        # The verb gets no head start over a named label: "click the submit
+        # button" names Submit, not the button called "Click".
+        (
+            '- button "Click" [ref=e1]\n- button "Submit" [ref=e2]\n',
+            "click the submit button",
+            "[ref=e2]",
+        ),
         # The same word as verb and label is still a name: "click" twice
         # must pick the button named "Click", not fall through to role-only.
         (

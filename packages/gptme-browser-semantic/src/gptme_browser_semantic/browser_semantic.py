@@ -316,24 +316,21 @@ def _act_target_matches(
         and first not in _ACTION_WORDS - {"submit"}
     ):
         first = ""
-    # The same word used as verb and label ("click the click button")
-    # collapses in the set, so require it once in the request.
-    verb_only = (
-        bool(q_tokens & _ROLE_WORDS)
-        and descriptive == {first}
-        and words.count(first) == 1
-    )
-    if not verb_only and descriptive & name_tokens and label <= descriptive:
+    # With a role word present the opener is the request's verb: drop one
+    # occurrence of it, and what is left is what the request names. Count
+    # words, not the set, so a repeated verb ("click the click button") is a
+    # label too. Without a role word the lone action word may be the label.
+    rest = [w for w in words if w in descriptive]
+    has_verb = bool(first) and first in rest and bool(q_tokens & _ROLE_WORDS)
+    if has_verb:
+        rest.remove(first)
+    named = set(rest) if has_verb else descriptive
+    if named & name_tokens and label <= named:
         return True
     # The role-only rule needs a query that names no label: an action word
     # past the verb is one, so "press the submit button" must not pick a
     # page's only button when it is "Delete account".
-    # Count words, not the set: the verb is one occurrence, so a repeat of it
-    # ("submit the submit button") is a label too.
-    names_label = [w for w in words if w in descriptive]
-    if first in names_label:
-        names_label.remove(first)
-    if names_label:
+    if rest:
         return False
     role = element["role"].lower()
     return role in q_tokens and sum(e["role"].lower() == role for e in elements) == 1
