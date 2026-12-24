@@ -769,6 +769,24 @@ class AgentEmail:
             MessageState.NO_REPLY_NEEDED,
         )
 
+    def _has_sent_reply(self, message_id: str) -> bool:
+        """Whether the sent folder holds a reply to this message."""
+        for sent_file in (self.email_dir / "sent").glob("*.md"):
+            try:
+                if f"In-Reply-To: {message_id}" in sent_file.read_text():
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def is_handled(self, message_id: str) -> bool:
+        """Whether the message was replied to or marked as needing no reply.
+
+        Check this after taking a message's processing lock: another run may
+        have finished it since the unreplied list was built.
+        """
+        return self._is_completed(message_id) or self._has_sent_reply(message_id)
+
     def get_unreplied_emails(self, folders: list[str] | None = None) -> list[UnrepliedEmail]:
         """Get list of emails that haven't been replied to, sorted by date (oldest first).
 
@@ -865,17 +883,7 @@ class AgentEmail:
 
                     # Skip if we already replied to this email
                     # (check sent folder for In-Reply-To pointing to this message)
-                    sent_dir = self.email_dir / "sent"
-                    already_replied = False
-                    for sent_file in sent_dir.glob("*.md"):
-                        try:
-                            sent_content = sent_file.read_text()
-                            if f"In-Reply-To: {message_id}" in sent_content:
-                                already_replied = True
-                                break
-                        except Exception:
-                            continue
-                    if already_replied:
+                    if self._has_sent_reply(message_id):
                         continue
 
                     sort_date = self._parse_email_date(
@@ -1090,6 +1098,9 @@ class AgentEmail:
             lock_file = self.locks_dir / f"{self._format_filename(email_item.message_id)}.lock"
             try:
                 with FileLock(lock_file, timeout=0):
+                    if self.is_handled(email_item.message_id):
+                        print(f"Skipping {email_item.message_id} (handled by another run)")
+                        continue
                     print(
                         f"Processing unreplied email from {email_item.sender}: {email_item.subject}"
                     )

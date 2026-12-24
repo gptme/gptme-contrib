@@ -212,6 +212,9 @@ def process_unreplied_emails(limit: int | None = None):
             lock_file = email.locks_dir / f"{email._format_filename(first.message_id)}.lock"
             try:
                 with FileLock(lock_file, timeout=0):
+                    if email.is_handled(first.message_id):
+                        logging.info(f"Email {first.message_id} was handled by another run")
+                        return False
                     process_single_email(first.message_id, first.subject, first.sender)
                     logging.info("Processed 1 unreplied email")
                     return True
