@@ -16,6 +16,7 @@ GARBAGE = "Wed, 99 Foo 2026 10:00:00 +0000"
 
 def _setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AgentEmail:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AGENT_EMAIL", "bob@example.com")
     workspace = tmp_path / "workspace"
     for folder in ("inbox", "sent", "archive", "drafts", "filters"):
         (workspace / "email" / folder).mkdir(parents=True)
