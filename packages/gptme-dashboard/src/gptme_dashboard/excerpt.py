@@ -4,30 +4,63 @@ import re
 
 from gptme_agent_utils.frontmatter import split_frontmatter
 
+# Comments and fenced code are not prose. A comment that starts its line is a block
+# and ends the paragraph; one inside a line just disappears.
 _EXCERPT_DROP_RE = re.compile(
-    r"<!--.*?-->|```.*?```|~~~.*?~~~",  # comments and fenced code are not prose
-    re.DOTALL,
+    r"(?P<block>^[ \t]*<!--.*?-->|```.*?```|~~~.*?~~~)|<!--.*?-->",
+    re.DOTALL | re.MULTILINE,
 )
 # A setext heading is a paragraph over a `===`/`---` underline: drop both, as for `#`.
 _SETEXT_UNDERLINE_RE = re.compile(r" {0,3}(?:=+|-+)[ \t]*")
-_SETEXT_TEXT_RE = re.compile(r"^(?![ \t]*(?:[#|<>]|[-*+][ \t]|\d+\.[ \t]))(?=[^\n]*\S)")
+_THEMATIC_BREAK_RE = re.compile(r"[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*")
+_LIST_MARKER_RE = re.compile(r"(?:[-*+]|(\d{1,9})[.)])[ \t]+")
+_NOT_PARAGRAPH = ("#", "|", "<")
+
+
+def _list_marker(line: str, in_paragraph: bool) -> re.Match[str] | None:
+    """Match a list marker; only a list starting at 1 can interrupt a paragraph.
+
+    So a wrapped sentence whose next line starts with ``2024.`` keeps its year.
+    """
+    marker = _LIST_MARKER_RE.match(line)
+    if marker and in_paragraph and marker[1] and int(marker[1]) != 1:
+        return None
+    return marker
 
 
 def _without_setext_headings(text: str) -> str:
-    """Drop heading paragraphs once, without retrying every paragraph suffix."""
+    """Drop heading paragraphs once, without retrying every paragraph suffix.
+
+    Text that continues a list item or blockquote is not a heading: an underline at
+    the margin below it is a thematic break.
+    """
     lines: list[str] = []
     paragraph_start: int | None = None
+    in_container = False  # inside a list item or quote, up to the next blank line
+    in_list = False  # indented text still belongs to the list after a blank line
     for line in text.splitlines():
         if paragraph_start is not None and _SETEXT_UNDERLINE_RE.fullmatch(line):
             del lines[paragraph_start:]
             lines.append("")
             paragraph_start = None
             continue
-        if _SETEXT_TEXT_RE.match(line):
-            if paragraph_start is None:
-                paragraph_start = len(lines)
-        else:
+        stripped = line.strip()
+        if not stripped:
             paragraph_start = None
+            in_container = False
+        elif _THEMATIC_BREAK_RE.fullmatch(line) or stripped.startswith(_NOT_PARAGRAPH):
+            paragraph_start = None
+            in_container = in_list = False
+        elif stripped.startswith(">") or _list_marker(stripped, paragraph_start is not None):
+            paragraph_start = None
+            in_container = True
+            in_list = not stripped.startswith(">")
+        elif not in_container and paragraph_start is None:
+            if in_list and line.startswith(("  ", "\t")):
+                in_container = True
+            else:
+                in_list = False
+                paragraph_start = len(lines)
         lines.append(line)
     return "\n".join(lines)
 
@@ -74,24 +107,33 @@ def text_excerpt(
             _, text = split_frontmatter(text)
         except ValueError:
             pass
-        text = _EXCERPT_DROP_RE.sub("\n", text)
+        text = _EXCERPT_DROP_RE.sub(lambda m: "\n" if m["block"] else "", text)
         text = _without_setext_headings(text)
     words: list[str] = []
     size = 0
+    in_paragraph = in_list = False
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
+            in_paragraph = in_list = False
             if first_paragraph and words:
                 break
             continue
         if markdown:
-            if line.startswith(("#", "|", "<", "---", "===")):
+            line = re.sub(r"[ \t]+", " ", line)  # a dropped comment leaves its spaces
+            quoted = re.sub(r"^(>\s*)+", "", line)  # blockquote markers
+            if line.startswith(("#", "|", "<", "---", "===")) or (
+                quoted in ("-", "*", "+") or _THEMATIC_BREAK_RE.fullmatch(quoted)
+            ):
+                in_paragraph = in_list = False
                 if first_paragraph and words:
                     break
                 continue
-            line = re.sub(r"^(>\s*)+", "", line)  # blockquote markers
-            line = re.sub(r"^\[!\w+\]\s*", "", line)  # GitHub admonition tag
-            line = re.sub(r"^([-*+]|\d+\.)\s+", "", line)
+            line = re.sub(r"^\[!\w+\]\s*", "", quoted)  # GitHub admonition tag
+            if marker := _list_marker(line, in_paragraph):
+                line = line[marker.end() :]
+                in_list = True
+            in_paragraph = not in_list
             line = markdown_plain(line)
             if not line:
                 continue
