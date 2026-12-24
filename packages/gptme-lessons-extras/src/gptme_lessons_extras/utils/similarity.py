@@ -121,9 +121,9 @@ def find_similar_lessons(lesson_dir: Path, threshold: float = 0.7) -> List[List[
                 cluster_j = cluster_id
 
         if cluster_i is None and cluster_j is None:
-            # Create new cluster
-            new_id = len(clusters)
-            clusters[new_id] = [i, j]
+            # Create new cluster. Keyed by a member, so the id cannot collide
+            # with a live cluster after a merge has deleted one.
+            clusters[i] = [i, j]
         elif cluster_i is not None and cluster_j is None:
             # Add j to i's cluster
             clusters[cluster_i].append(j)
@@ -337,6 +337,7 @@ def deduplicate_lessons(
 
     lessons_kept = []
     lessons_archived = []
+    cluster_reports = []
 
     for cluster in clusters:
         # Select best lesson
@@ -344,27 +345,24 @@ def deduplicate_lessons(
         lessons_kept.append(best)
 
         # Archive the rest
+        archived_names = []
         for lesson in cluster:
             if lesson["filepath"] != best["filepath"]:
+                archived_name = lesson["filepath"].name
                 if not dry_run:
                     archive_dir.mkdir(parents=True, exist_ok=True)
                     dest = _free_archive_path(archive_dir, lesson["filepath"])
                     lesson["filepath"].rename(dest)
+                    archived_name = dest.name
                 lessons_archived.append(lesson)
+                archived_names.append(archived_name)
+        cluster_reports.append(
+            {"kept": best["filepath"].name, "archived": archived_names}
+        )
 
     return {
         "clusters_found": len(clusters),
         "lessons_kept": len(lessons_kept),
         "lessons_archived": len(lessons_archived),
-        "clusters": [
-            {
-                "kept": best["filepath"].name,
-                "archived": [
-                    lesson["filepath"].name
-                    for lesson in cluster
-                    if lesson["filepath"] != best["filepath"]
-                ],
-            }
-            for cluster, best in zip(clusters, lessons_kept)
-        ],
+        "clusters": cluster_reports,
     }
