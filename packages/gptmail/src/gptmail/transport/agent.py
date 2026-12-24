@@ -498,7 +498,11 @@ def _stamp_lock_file(inbox: Path) -> Path:
     would lock out everyone but the first one to stamp a message.
     """
     lock = inbox / ".stamp.lock"
-    mode = stat.S_IMODE(inbox.stat().st_mode) & 0o666
+    # Write bits only: ``flock`` works on a read-only descriptor, so a read bit
+    # would let any local user who can read the file hold the lock forever. Whoever
+    # may replace a message (write on the inbox) gets read and write on the lock.
+    writers = stat.S_IMODE(inbox.stat().st_mode) & 0o222
+    mode = writers | (writers << 1)
     # Build the file with its final mode first and link it into place, so a
     # stamper from another uid never opens a lock that is still 0600.
     fd, tmp_name = tempfile.mkstemp(dir=inbox, prefix=".stamp.lock.")

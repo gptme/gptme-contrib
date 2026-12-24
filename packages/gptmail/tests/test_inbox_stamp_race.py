@@ -87,7 +87,9 @@ def test_reading_an_already_read_message_writes_nothing(tmp_path: Path) -> None:
     assert [p.name for p in inbox.iterdir()] == ["m.md"]
 
 
-@pytest.mark.parametrize(("inbox_mode", "lock_mode"), [(0o700, 0o600), (0o2775, 0o664)])
+@pytest.mark.parametrize(
+    ("inbox_mode", "lock_mode"), [(0o700, 0o600), (0o755, 0o600), (0o2775, 0o660)]
+)
 def test_stamp_lock_has_the_access_of_its_inbox(
     tmp_path: Path, inbox_mode: int, lock_mode: int
 ) -> None:
@@ -123,7 +125,7 @@ def test_stamp_lock_made_while_private_is_widened_when_the_inbox_is_shared(
     inbox.chmod(0o2775)
     transport_agent.stamp_inbox_flags(path, {"replied": True})
 
-    assert stat.S_IMODE((inbox / ".stamp.lock").stat().st_mode) == 0o664
+    assert stat.S_IMODE((inbox / ".stamp.lock").stat().st_mode) == 0o660
     assert sorted(p.name for p in inbox.iterdir()) == [".stamp.lock", "m.md"]
 
 
