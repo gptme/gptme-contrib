@@ -1,5 +1,7 @@
 """Concurrent inbox stamps must not erase each other (gptme/gptme-contrib#3782)."""
 
+import os
+import stat
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -82,3 +84,24 @@ def test_reading_an_already_read_message_writes_nothing(tmp_path: Path) -> None:
     path.write_text(MESSAGE.replace("read: false", "read: true"))
     assert "body" in transport_agent.stamp_inbox_flags(path, {"read": True})
     assert [p.name for p in inbox.iterdir()] == ["m.md"]
+
+
+@pytest.mark.parametrize(("inbox_mode", "lock_mode"), [(0o700, 0o600), (0o2775, 0o664)])
+def test_stamp_lock_has_the_access_of_its_inbox(
+    tmp_path: Path, inbox_mode: int, lock_mode: int
+) -> None:
+    """Everyone who can replace a message in a shared inbox can take its lock."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    inbox.chmod(inbox_mode)
+    path = inbox / "m.md"
+    path.write_text(MESSAGE)
+
+    umask = os.umask(0o077)
+    try:
+        transport_agent.stamp_inbox_flags(path, {"read": True})
+    finally:
+        os.umask(umask)
+
+    assert stat.S_IMODE((inbox / ".stamp.lock").stat().st_mode) == lock_mode
+    assert "read: true" in path.read_text()

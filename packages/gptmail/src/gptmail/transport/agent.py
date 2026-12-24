@@ -235,6 +235,25 @@ def write_inbox_metadata(path: Path, content: str) -> None:
 STAMP_LOCK_TIMEOUT = 30.0
 
 
+def _stamp_lock_file(inbox: Path) -> Path:
+    """Return the inbox's stamp lock file, created with the inbox's own access.
+
+    ``FileLock`` creates files as 0600. In an inbox shared by several users, that
+    would lock out everyone but the first one to stamp a message.
+    """
+    lock = inbox / ".stamp.lock"
+    mode = stat.S_IMODE(inbox.stat().st_mode) & 0o666
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+    except FileExistsError:
+        return lock
+    try:
+        os.fchmod(fd, mode)  # os.open applied the umask
+    finally:
+        os.close(fd)
+    return lock
+
+
 def stamp_inbox_flags(path: Path, flags: dict[str, bool]) -> str:
     """Set frontmatter ``flags`` on an inbox message and return its content.
 
@@ -247,7 +266,7 @@ def stamp_inbox_flags(path: Path, flags: dict[str, bool]) -> str:
     content = path.read_text()
     if stamp_frontmatter_flags(content, flags) in (None, content):
         return content  # nothing to write, so a read-only inbox stays readable
-    with FileLock(path.parent / ".stamp.lock", timeout=STAMP_LOCK_TIMEOUT):
+    with FileLock(_stamp_lock_file(path.parent), timeout=STAMP_LOCK_TIMEOUT):
         content = path.read_text()
         stamped = stamp_frontmatter_flags(content, flags)
         if stamped is None or stamped == content:
