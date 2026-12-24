@@ -556,14 +556,18 @@ def restore_truncated_fields(msgs: list[dict], path: Path) -> list[dict]:
 _AGY_CUT_MARK = "\u2026"
 
 
-def _brain_shell_commands(brain_dir: Path, conversation_id: str) -> dict[int, list[str]]:
+def _brain_shell_commands(conversation_id: str) -> dict[int, list[str]]:
     """Return the shell commands of each planner step in a conversation's full log.
 
     Every planner step is a key, also one without shell calls, so a caller can
     tell which planner step directly precedes a tool step.
     """
-    log = brain_dir / conversation_id / ".system_generated" / "logs" / AGY_FULL_COMPANION
     commands: dict[int, list[str]] = {}
+    try:
+        brain_dir = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+    except RuntimeError:  # no HOME and no passwd entry
+        return commands
+    log = brain_dir / conversation_id / ".system_generated" / "logs" / AGY_FULL_COMPANION
     for record in _read_jsonl_tolerant(log):
         if not is_agy_native_record(record) or record["type"] != "PLANNER_RESPONSE":
             continue
@@ -579,7 +583,7 @@ def _brain_shell_commands(brain_dir: Path, conversation_id: str) -> dict[int, li
     return commands
 
 
-def restore_cut_commands(msgs: list[dict], brain_dir: Path | None = None) -> list[dict]:
+def restore_cut_commands(msgs: list[dict]) -> list[dict]:
     """Restore shell commands the runner stream cut, from agy's own full log.
 
     The stream keeps the first 512 characters of ``CommandLine``, often ending
@@ -588,8 +592,6 @@ def restore_cut_commands(msgs: list[dict], brain_dir: Path | None = None) -> lis
     step that directly precedes the tool step. A command stays cut when that log
     is missing or that planner step holds no single command it is the start of.
     """
-    if brain_dir is None:
-        brain_dir = Path.home() / ".gemini" / "antigravity-cli" / "brain"
     logs: dict[str, dict[int, list[str]]] = {}
     restored: list[dict] = []
     for record in msgs:
@@ -618,13 +620,13 @@ def restore_cut_commands(msgs: list[dict], brain_dir: Path | None = None) -> lis
         ):
             continue
         if conversation_id not in logs:
-            logs[conversation_id] = _brain_shell_commands(brain_dir, conversation_id)
+            logs[conversation_id] = _brain_shell_commands(conversation_id)
         by_step = logs[conversation_id]
         planner_step = max((i for i in by_step if i < step_index), default=None)
         if planner_step is None:
             continue
         start = cut[: -len(_AGY_CUT_MARK)]
-        full = {c for c in by_step[planner_step] if len(c) > len(cut) and c.startswith(start)}
+        full = {c for c in by_step[planner_step] if len(c) > len(start) and c.startswith(start)}
         if len(full) != 1:
             continue
         params = {**params, "CommandLine": full.pop()}

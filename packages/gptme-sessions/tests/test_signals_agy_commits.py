@@ -650,3 +650,19 @@ def test_cut_command_stays_cut_without_one_exact_source(
 
 def test_cut_command_without_a_brain_log_is_left_alone(tmp_path: Path, home: Path) -> None:
     assert _extract(tmp_path, _cut(PR_COMMAND), PR_URL)["deliverables"] == []
+
+
+def test_command_one_character_over_the_limit_is_restored(tmp_path: Path, home: Path) -> None:
+    command = PR_COMMAND[:512] + "'"
+    _write_brain(home, _planner(0, command))
+    assert _extract(tmp_path, _cut(command), PR_URL)["deliverables"] == [PR_URL]
+
+
+def test_cut_command_without_a_home_directory_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_home() -> Path:
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", no_home)
+    assert _extract(tmp_path, _cut(PR_COMMAND), PR_URL)["deliverables"] == []
