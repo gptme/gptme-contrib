@@ -174,7 +174,7 @@ gptme-runloops select --lane autonomous [--class C] [--work-item ID] \
 | `pools.<p>.provider` | Usage reader: `claude-usage` (default) or `none` |
 | `pools.<p>.usage_cache` | `claude-usage`: cache file of `scripts/check-claude-usage.sh` (default `/tmp/claude-usage-cache.json`) |
 | `pools.<p>.usage_command` | `claude-usage`: run this instead (list or string), e.g. `["bash", "/path/check-claude-usage.sh", "--json"]`. It runs on the launch path (a fresh scrape can take ~25 s); reading the cache is the cheap route. The reading's age is still the `usage_cache` file's mtime (missing cache = age 0), so point both keys at the same cache |
-| `pools.<p>.usage_max_age_s` / `usage_timeout_s` | Older readings count as unknown (default 1800; a value that is not a number uses the default, and `--validate` warns) / command timeout (default 15; a timeout reads as unknown) |
+| `pools.<p>.usage_max_age_s` / `usage_timeout_s` | Older readings count as unknown (default 1800; a value that is not a positive finite number, such as `0`, `-5`, a bool or a string, uses the default, and `--validate` warns; under the auth-recovery explicit-cache path the same value fails open instead) / command timeout (default 15; a timeout reads as unknown) |
 | `pools.<p>.no_capacity_at` | Weekly use at or above this: rule `no_capacity` unless a fallback applies |
 | `pools.<p>.owner_reserve` | Share kept for the owner; sets the ceiling to `1 - owner_reserve` when `no_capacity_at` is unset |
 | `pools.<p>.effort_steps` | `{at, down = n}` or `{at, to = effort}`; the highest reached step applies (no stacking); `--validate` warns when a later step resolves to a higher effort than an earlier one |
