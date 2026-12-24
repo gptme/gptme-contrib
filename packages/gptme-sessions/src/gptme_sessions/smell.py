@@ -224,7 +224,9 @@ def _ends_with_abbreviation(sentence: str) -> bool:
     match = re.search(r"(\S+)$", sentence)
     if not match:
         return False
-    raw = match.group(1).rstrip(".")
+    # A leading bracket or quote stays attached to the last token, so "(e.g."
+    # must be read as "e.g" — parenthesised abbreviations are the common form.
+    raw = match.group(1).lstrip("([{'\"`").rstrip(".")
     token = raw.lower()
     if token in _ABBREVIATIONS:
         # "12 ms." ends a sentence: a unit after a number is not the title "Ms".

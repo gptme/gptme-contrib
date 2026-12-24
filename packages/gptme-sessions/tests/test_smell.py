@@ -237,6 +237,26 @@ def test_abbreviations_do_not_split_sentences():
     assert len(_split_sentences("Dr. Smith wrote it. It shipped.")) == 2
 
 
+def test_parenthesised_abbreviation_does_not_split():
+    """'(e.g.' keeps its bracket attached to the token, so strip it before lookup.
+
+    A sentence ending in a bracketed abbreviation is the most common form in
+    engineering prose; reading the token as '(e.g' would manufacture a short
+    fragment and inflate the staccato count.
+    """
+    from gptme_sessions.smell import _count_staccato_runs, _split_sentences
+
+    text = "Use the offset map (e.g. the cached one) on every request. It is faster."
+    assert _split_sentences(text) == [
+        "Use the offset map (e.g. the cached one) on every request.",
+        "It is faster.",
+    ]
+    assert _count_staccato_runs(text) == 0
+    # A quoted abbreviation is the same shape.
+    quoted = 'He wrote "i.e. the same map" once. It shipped.'
+    assert len(_split_sentences(quoted)) == 2
+
+
 def test_sentence_ending_in_no_still_splits():
     """'no.' is an ordinary word, not an abbreviation that swallows the next sentence."""
     from gptme_sessions.smell import _count_staccato_runs, _split_sentences
