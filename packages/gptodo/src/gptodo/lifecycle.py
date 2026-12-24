@@ -8,11 +8,13 @@ atomic replacement, so rejected edits leave the exact pre-image untouched.
 from __future__ import annotations
 
 import copy
+import errno
 import fcntl
 import hashlib
 import math
 import os
 import re
+import stat
 import tempfile
 import warnings
 from contextlib import contextmanager, suppress
@@ -663,9 +665,19 @@ def mutation_lock(path: Path) -> Iterator[None]:
     # unlinking one would split its waiters across two inodes.
     lock_path = directory / (hashlib.sha256(os.fsencode(canonical.name)).hexdigest() + ".lock")
     # flock needs no write access, so another user's lock file works read-only.
-    fd = os.open(lock_path, os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o666)
+    # The dir is group-writable without a sticky bit, so a group member may have
+    # swapped the lock file for a symlink or FIFO: never follow or block on it,
+    # and never fchmod anything but a regular file.
+    fd = os.open(
+        lock_path,
+        os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+        0o666,
+    )
     try:
-        if os.fstat(fd).st_uid == os.geteuid():
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "task lock is not a regular file", str(lock_path))
+        if info.st_uid == os.geteuid():
             os.fchmod(fd, parent.st_mode & 0o666)
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield

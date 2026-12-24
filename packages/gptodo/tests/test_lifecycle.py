@@ -379,6 +379,30 @@ def test_mutation_lock_is_usable_by_everyone_who_can_write_the_task_dir(tmp_path
     assert mutate_task(path, patch={"priority": "low"}).written
 
 
+def test_mutation_lock_never_follows_or_blocks_on_a_planted_lock_file(tmp_path):
+    import os
+
+    path = write_task(tmp_path)
+    mutate_task(path, patch={"priority": "high"})
+    [lock] = (path.parent / ".gptodo-locks").glob("*.lock")
+
+    # Another group member replaces the lock with a symlink to a private file.
+    private = tmp_path / "private_key"
+    private.write_text("secret")
+    private.chmod(0o600)
+    lock.unlink()
+    lock.symlink_to(private)
+    with pytest.raises(OSError):
+        mutate_task(path, patch={"priority": "low"})
+    assert private.stat().st_mode & 0o777 == 0o600
+
+    # ... or with a FIFO nobody writes to: refuse, do not hang.
+    lock.unlink()
+    os.mkfifo(lock)
+    with pytest.raises(OSError):
+        mutate_task(path, patch={"priority": "low"})
+
+
 def test_dry_run_works_in_read_only_task_dir(tmp_path, monkeypatch):
     path = write_task(tmp_path)
     monkeypatch.setattr("gptodo.lifecycle.os.access", lambda *args: False)
