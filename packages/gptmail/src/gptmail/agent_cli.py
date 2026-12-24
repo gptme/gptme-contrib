@@ -71,8 +71,7 @@ from gptmail.transport.agent import (
     meta_of,
     sanitize_single_line,
     split_frontmatter,
-    stamp_frontmatter_flags,
-    write_inbox_metadata,
+    stamp_inbox_flags,
 )
 from gptmail.transport.receive import (
     MAX_MESSAGE_BYTES,
@@ -730,12 +729,8 @@ def _mark_replied(path: Path) -> None:
 
 
 def _stamp_inbox(path: Path, flags: dict[str, bool]) -> None:
-    if not path.exists():
-        return
-    content = path.read_text()
-    stamped = stamp_frontmatter_flags(content, flags)
-    if stamped is not None and stamped != content:
-        write_inbox_metadata(path, stamped)
+    if path.exists():
+        stamp_inbox_flags(path, flags)
 
 
 def _message_id_candidates(message_id: str) -> list[str]:

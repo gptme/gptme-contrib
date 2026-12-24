@@ -23,6 +23,7 @@ Two deliberate design choices, both resolved with Bob (see task
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import shutil
@@ -228,6 +229,28 @@ def write_inbox_metadata(path: Path, content: str) -> None:
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def stamp_inbox_flags(path: Path, flags: dict[str, bool]) -> str:
+    """Set frontmatter ``flags`` on an inbox message and return its content.
+
+    Every stamper must go through here. The read and the replace happen under
+    one lock, so a ``read`` stamp computed from older text cannot overwrite a
+    concurrent ``replied`` stamp. The lock is on the inbox directory because
+    each stamp replaces the message file, and with it the inode a lock on the
+    file would hold.
+    """
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        content = path.read_text()
+        stamped = stamp_frontmatter_flags(content, flags)
+        if stamped is None or stamped == content:
+            return content
+        write_inbox_metadata(path, stamped)
+        return stamped
+    finally:
+        os.close(fd)  # releases the lock
 
 
 class AgentTransport:
@@ -504,19 +527,11 @@ class AgentTransport:
         path = self._resolve_in_inbox(message_id)
         if path is None:
             raise FileNotFoundError(f"Message not found: {message_id}")
-        content = self._mark_read(path)
+        content = stamp_inbox_flags(path, {"read": True})
         if not include_thread:
             return content
         chain = self._thread_chain(message_id)
         return "\n\n---\n\n".join(chain + [content]) if chain else content
-
-    def _mark_read(self, path: Path) -> str:
-        content = path.read_text()
-        stamped = stamp_frontmatter_flags(content, {"read": True})
-        if stamped is not None and stamped != content:
-            write_inbox_metadata(path, stamped)
-            return stamped
-        return content
 
     def _lookup_path(self, message_id: str) -> Path | None:
         for folder in (self.inbox, self.outbox):
