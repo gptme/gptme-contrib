@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import time
 from datetime import date, datetime, timedelta, timezone
 from fnmatch import fnmatch
 from pathlib import Path
@@ -53,12 +54,6 @@ from .record import (
 )
 from .pi import PI_EXTRACTION_SCHEMA_VERSION, PiSessionFormatError
 from .session_rows import class_share, load_session_rows_all, report_rows
-from .repo_commits import (
-    lift_foreign_exclusions,
-    prune_excluded_deliverables,
-    strip_excluded_deliverables,
-)
-from .cost import is_estimated_cost, reprice_estimated_cost
 from .signals import extract_from_path
 from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
 from .accepted_yield import (
@@ -104,7 +99,6 @@ _USAGE_FIELD_MAP: dict[str, str] = {
     "served_model": "served_model",
     "served_models": "served_models",
 }
-_TOKEN_FIELDS = tuple(v for v in _USAGE_FIELD_MAP.values() if v != "cost_usd")
 
 # Fields whose absence should trigger ``sync --signals`` re-extraction.
 # Missing fields that a harness never emits must not keep backfill true forever.
@@ -187,9 +181,7 @@ def _assign_extracted_if_missing(record: SessionRecord, field: str, value: objec
 
 def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool:
     """Backfill missing fields on an existing record from ``extract_from_path`` output."""
-    result = strip_excluded_deliverables(record.foreign_deliverables, result)
-    # Backfill only fills gaps, so prune values credited before the exclusion.
-    changed = prune_excluded_deliverables(record)
+    changed = False
 
     if record.outcome == "unknown" and "outcome" not in record.annotated_fields:
         record.outcome = "productive" if result.get("productive") else "noop"
@@ -227,21 +219,20 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
 
 
 def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bool:
-    """Refresh source-derived fields on a session whose file changed since import.
+    """Monotonically refresh source-derived fields on a resumed Pi/agy session.
 
-    Pi/agy counters only grow; other harnesses' counters follow the source
-    (a final total can be lower than a running estimate). Annotations are kept.
+    A file whose latest assistant turn stopped normally can be resumed later.
+    Preserve caller/manual annotations, while promoting trajectory outcomes,
+    counters, and discovered deliverables as the append-only history grows.
     """
-    result = strip_excluded_deliverables(record.foreign_deliverables, result)
-    before, estimated = [getattr(record, k) for k in _TOKEN_FIELDS], is_estimated_cost(record)
     changed = _apply_extract_result_to_record(record, result)
 
     usage = result.get("usage")
-    # Older Pi/agy extraction coerced absent cost to 0.0, which has no source
-    # evidence. For other harnesses an observed 0.0 is real data: keep it.
+    # Older extraction semantics coerced absent cost to 0.0. If the current
+    # extractor has no cost key, that zero has no source evidence and must not
+    # become permanent when we stamp the new extraction schema version.
     if (
-        record.harness in {"pi", "agy"}
-        and record.cost_usd == 0.0
+        record.cost_usd == 0.0
         and "cost_usd" not in record.annotated_fields
         and (not isinstance(usage, dict) or "cost" not in usage)
     ):
@@ -262,9 +253,7 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         record.duration_seconds = duration
         changed = True
 
-    # post_session stores resolved, trailer-reconciled commits for the other
-    # harnesses; appending raw extractor values would list a commit twice.
-    for field in ("deliverables", "deliverable_details") if record.harness in {"pi", "agy"} else ():
+    for field in ("deliverables", "deliverable_details"):
         values = result.get(field)
         if not isinstance(values, list):
             continue
@@ -281,7 +270,6 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         return changed
 
     latest_fields = {"model", "provider", "stop_reason", "reasoning_effort"}
-    latest_fields |= {"served_model", "served_models"}
     for usage_key, record_key in _USAGE_FIELD_MAP.items():
         if record_key in record.annotated_fields:
             continue
@@ -289,28 +277,14 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         if value is None:
             continue
         current = getattr(record, record_key)
-        if (
-            record_key == "model"
-            and record.harness not in {"pi", "agy"}
-            and current not in (None, "", "unknown")
-        ):
-            continue  # ``model`` is the caller's requested route; served_* tracks the rest
         if record_key in latest_fields:
             if current != value:
                 setattr(record, record_key, value)
                 changed = True
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
-            # gptme undo/edit rewrites its log, so totals only shrink falsely: keep max
-            if current is None or (
-                value > current if record.harness in ("pi", "agy", "gptme") else value != current
-            ):
+            if current is None or value > current:
                 setattr(record, record_key, value)
-                if record_key == "cost_usd":
-                    record.cost_estimated = False  # the source now reports the charge
                 changed = True
-
-    if estimated and before != [getattr(record, k) for k in _TOKEN_FIELDS]:
-        changed |= reprice_estimated_cost(record, usage)
 
     return changed
 
@@ -354,7 +328,6 @@ def _merge_concurrent_record_updates(
                 setattr(record, field, latest_value)
             else:
                 record._legacy_fields[field] = latest_value
-        prune_excluded_deliverables(record)  # the merge can restore pruned commits
 
 
 def _apply_extract_result_to_kwargs(record_kwargs: dict, result: dict) -> None:
@@ -1927,7 +1900,6 @@ def annotate(
                 if d not in existing:
                     existing.append(d)
             record.deliverables = existing
-            lift_foreign_exclusions(record, add_deliverable)
 
         store.rewrite(records)
 
@@ -2638,6 +2610,16 @@ def replay(
 # -- sync --------------------------------------------------------------------
 
 
+def _wants_signals(with_signals: bool | None, path: Path) -> bool:
+    """Whether ``sync`` should extract; the default leaves running sessions alone."""
+    if with_signals is not None:
+        return with_signals
+    try:
+        return time.time() - path.stat().st_mtime >= 600
+    except OSError:
+        return True
+
+
 @cli.command()
 @click.option(
     "--harness",
@@ -2649,11 +2631,12 @@ def replay(
 @click.option(
     "--signals/--no-signals",
     "with_signals",
-    default=True,
-    show_default=True,
-    help="Extract duration, tokens, model, cost and outcome from each trajectory. "
-    "--no-signals is faster but writes placeholder records (duration 0, no tokens) "
-    "that stats and cost cannot use; a later sync backfills them.",
+    default=None,
+    help=(
+        "Extract signals (duration, tokens, model, outcome) from each trajectory. "
+        "On by default, except for files written in the last 10 minutes; "
+        "--signals includes those, --no-signals only indexes (faster)."
+    ),
 )
 @click.option("--dry-run", is_flag=True, help="Show what would be imported without writing")
 @click.option(
@@ -2685,7 +2668,7 @@ def sync(
     ctx: click.Context,
     harness: str | None,
     since: str,
-    with_signals: bool,
+    with_signals: bool | None,
     dry_run: bool,
     projects: tuple[str, ...],
     fix_timestamps: bool,
@@ -2698,15 +2681,15 @@ def sync(
     :class:`~gptme_sessions.record.SessionRecord` for each one not already in
     the store.
 
-    By default each trajectory is read for its signals (outcome, duration,
-    tokens, model, cost, deliverables), so records are ready for ``stats``,
-    ``cost`` and ``runs``.  ``--no-signals`` skips that for a fast index-only
-    import; those records carry placeholder values until a later ``sync``.
+    Productivity signals (outcome, duration, tokens, deliverables) are
+    extracted from each trajectory by default.  Files written in the last 10
+    minutes are left for a later run, because a record filled from a running
+    session keeps those partial numbers.  ``--signals`` extracts them anyway;
+    ``--no-signals`` skips extraction (records keep placeholder values).
 
     Re-running ``sync`` is safe: sessions already in the store (matched by
-    trajectory path) are skipped, except that records missing signals (e.g.
-    ``outcome=unknown`` from an earlier ``--no-signals`` sync) are backfilled
-    in place.
+    trajectory path) are skipped, and existing records that have
+    ``outcome=unknown`` (no signals yet) are updated in-place.
 
     Source trajectories are never copied, moved, rewritten, or deleted. Pi
     native sessions are historical artifacts; retain or back up the source
@@ -2817,6 +2800,7 @@ def sync(
     skipped = 0
     duplicates = 0
     signal_failures = 0
+    still_writing = 0
 
     # Warn when a large number of new sessions would be imported.
     # This catches accidental wide-window syncs (e.g. --since 90d) that inflate stats.
@@ -2894,17 +2878,21 @@ def sync(
             ):
                 existing.trajectory_revision = source_revision
                 needs_update = True
-            # Any harness's file may still be growing: re-extract on a new revision.
-            resumable_source_changed = source_revision is not None and (
-                source_revision != existing.trajectory_revision
-                or (
-                    existing.harness == "pi"
-                    and existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
+            resumable_source_changed = (
+                existing.harness in {"pi", "agy"}
+                and source_revision is not None
+                and (
+                    source_revision != existing.trajectory_revision
+                    or (
+                        existing.harness == "pi"
+                        and existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
+                    )
                 )
             )
 
+            extract = _wants_signals(with_signals, traj_path)
             if (
-                with_signals
+                extract
                 and traj_path.is_file()
                 and (
                     existing.outcome == "unknown"
@@ -2916,24 +2904,23 @@ def sync(
                 if not dry_run:
                     try:
                         result = extract_from_path(traj_path)
-                        if resumable_source_changed or existing.harness in {"pi", "agy"}:
+                        if existing.harness in {"pi", "agy"}:
                             needs_update |= _refresh_resumable_extract_result(existing, result)
+                            # Persist the revision captured before extraction.
+                            # If the source appends concurrently, the next sync sees a
+                            # different revision and re-extracts the unseen tail.
+                            if existing.trajectory_revision != source_revision:
+                                existing.trajectory_revision = source_revision
+                                needs_update = True
+                            if (
+                                existing.harness == "pi"
+                                and existing.trajectory_extract_version
+                                != PI_EXTRACTION_SCHEMA_VERSION
+                            ):
+                                existing.trajectory_extract_version = PI_EXTRACTION_SCHEMA_VERSION
+                                needs_update = True
                         else:
                             needs_update |= _apply_extract_result_to_record(existing, result)
-                        # Persist the revision captured before extraction.
-                        # If the source appends concurrently, the next sync sees a
-                        # different revision and re-extracts the unseen tail.
-                        if source_revision is not None and (
-                            existing.trajectory_revision != source_revision
-                        ):
-                            existing.trajectory_revision = source_revision
-                            needs_update = True
-                        if (
-                            existing.harness == "pi"
-                            and existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
-                        ):
-                            existing.trajectory_extract_version = PI_EXTRACTION_SCHEMA_VERSION
-                            needs_update = True
                     except Exception as exc:
                         signal_failures += 1
                         signal_extraction_failed = True
@@ -2944,7 +2931,7 @@ def sync(
                 else:
                     needs_update = True  # mark for dry-run reporting
             elif (
-                with_signals
+                extract
                 and not traj_path.is_file()
                 and (existing.outcome == "unknown" or usage_backfill_needed)
             ):
@@ -2953,6 +2940,8 @@ def sync(
                     err=True,
                 )
 
+            if not extract and with_signals is None and existing.outcome == "unknown":
+                still_writing += 1
             if needs_update:
                 if dry_run:
                     click.echo(f"  would update: {entry['harness']:14s}  {path_str}")
@@ -2998,7 +2987,10 @@ def sync(
         if entry.get("project"):
             record_kwargs["project"] = entry["project"]
 
-        if with_signals and traj_path.is_file() and not dry_run:
+        extract = _wants_signals(with_signals, traj_path)
+        if with_signals is None and not extract:
+            still_writing += 1
+        if extract and traj_path.is_file() and not dry_run:
             try:
                 source_revision = _trajectory_revision(traj_path)
                 result = extract_from_path(traj_path)
@@ -3055,6 +3047,11 @@ def sync(
             suffix = "" if signal_failures == 1 else "s"
             parts.append(f"{signal_failures} signal extraction failure{suffix}.")
         click.echo(", ".join(parts))
+    if still_writing:
+        click.echo(
+            f"{still_writing} session(s) written in the last 10 minutes have no signals yet; "
+            "sync again later, or pass --signals."
+        )
 
 
 # Process-level outcomes that trajectory extraction cannot reconstruct.
@@ -3184,8 +3181,6 @@ def regrade(
             errors += 1
             continue
 
-        # Don't flip a post_session noop back: raw extraction still sees the sibling's commit.
-        result = strip_excluded_deliverables(rec.foreign_deliverables, result)
         new_outcome = _regrade_outcome(
             rec.outcome,
             bool(result.get("productive")),

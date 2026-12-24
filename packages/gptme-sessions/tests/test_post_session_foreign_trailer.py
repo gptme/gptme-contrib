@@ -61,8 +61,6 @@ def test_post_session_foreign_trailer_beats_trajectory_observed(tmp_path: Path):
     assert own in result.record.deliverables
     assert untagged in result.record.deliverables
     assert foreign not in [d["value"] for d in result.record.deliverable_details]
-    # Persisted so a later sync, which sees no trailer data, cannot re-add it.
-    assert foreign in result.record.foreign_deliverables
 
 
 @pytest.mark.parametrize("other_evidence", [None, "owned", "untagged", "url"])

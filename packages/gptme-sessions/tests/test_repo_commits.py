@@ -781,23 +781,3 @@ def test_grade_counts_one_object_across_checkouts(tmp_path: Path, length, checko
     assert result.signals["git_commits"] == [value]
     if checkout != "org/source":
         assert result.record.deliverables == [value, sha]
-
-
-def test_strip_excluded_deliverables_rederives_category():
-    """AI-review P2 on #3334: the category must not survive the commits it was voted on."""
-    from gptme_sessions.repo_commits import strip_excluded_deliverables
-
-    commit = "feat(sessions): add thing (abc1234)"
-    result = {
-        "git_commits": [commit, "fix(sessions): other thing (abc1234)"],
-        "deliverables": ["abc1234"],
-        "deliverable_details": [],
-        "file_writes": [],
-        "error_count": 0,
-        "retry_count": 0,
-        "tool_calls": {},
-        "inferred_category": "code",
-    }
-    stripped = strip_excluded_deliverables(["abc1234"], result)
-    assert stripped["git_commits"] == []
-    assert stripped["inferred_category"] is None

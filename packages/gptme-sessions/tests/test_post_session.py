@@ -417,8 +417,6 @@ def test_post_session_estimates_cost_when_harness_omits_it(tmp_path: Path):
     assert result.cost_usd == pytest.approx(0.0105)
     assert result.record.cost_usd == pytest.approx(0.0105)
     assert SessionStore(sessions_dir=tmp_path).load_all()[0].cost_usd == pytest.approx(0.0105)
-    # Provenance survives the store round trip so a later sync may re-price it.
-    assert SessionStore(sessions_dir=tmp_path).load_all()[0].cost_estimated is True
 
 
 def test_post_session_does_not_estimate_cost_without_tokens(tmp_path: Path):

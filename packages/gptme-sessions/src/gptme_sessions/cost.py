@@ -189,32 +189,3 @@ def format_cost_summary(summary: CostSummary, daily: bool = False, by_model: boo
             lines.append(f"{day:<12} {dstats.count:>8} ${dstats.total_cost:>9.4f}")
 
     return "\n".join(lines)
-
-
-def is_estimated_cost(record: "SessionRecord") -> bool:
-    """True when ``cost_usd`` was derived from token totals rather than observed.
-
-    Provenance is persisted (``SessionRecord.cost_estimated``, set where an
-    estimate is stored), so a reported charge that happens to equal the
-    estimator's output is never mistaken for a derived value. Records written
-    before the flag existed count as observed and are not re-priced.
-    """
-    return (
-        record.cost_estimated
-        and record.cost_usd is not None
-        and "cost_usd" not in record.annotated_fields
-    )
-
-
-def reprice_estimated_cost(record: "SessionRecord", usage: dict) -> bool:
-    """Re-estimate a derived cost after the token totals changed; True if it moved.
-
-    Call only when :func:`is_estimated_cost` held before the totals changed.
-    A source that reports ``cost`` is authoritative and is left alone.
-    """
-    if "cost" in usage:
-        return False
-    stale, record.cost_usd = record.cost_usd, None
-    fresh = estimate_record_cost(record)
-    record.cost_usd = stale if fresh is None else fresh
-    return record.cost_usd != stale
