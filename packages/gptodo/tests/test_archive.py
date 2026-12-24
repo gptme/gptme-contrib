@@ -731,3 +731,17 @@ def test_batched_commit_times_merge_resolution_and_nested_names(
     # A change against either parent may conservatively delay archiving.
     assert times["other.md"] >= int(_git(tasks, "log", "-1", "--format=%ct", "--", "other.md"))
     assert times["same.md"] > times["archive/same.md"]
+
+
+def test_rebasing_links_keeps_crlf(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (repo / "docs").mkdir()
+    (repo / "docs" / "a.md").write_text("# A\n")
+    tasks = repo / "tasks"
+    path = _write(tasks, "mover", "done", f"completed: {_ago(60)}\n", "See [doc](../docs/a.md).\n")
+    path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    _commit_all(repo)
+    data = _archive_json(repo, monkeypatch)
+    assert data["archived"][0]["links_rebased"] is True
+    written = (tasks / "archive" / "mover.md").read_bytes()
+    assert b"](../../docs/a.md)" in written
+    assert written.count(b"\n") == written.count(b"\r\n")

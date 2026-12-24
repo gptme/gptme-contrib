@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterator, Literal
 
 import yaml
 
-from gptodo.frontmatter_compat import frontmatter, render_update
+from gptodo.frontmatter_compat import frontmatter, read_text_newline, render_update
 from gptodo.fences import unfenced_lines
 from gptodo.gate import check_gate_change, stamp_deadline_push
 from gptodo.utils import (
@@ -657,11 +657,11 @@ def mutation_lock(path: Path) -> Iterator[None]:
         os.close(fd)  # releases the lock
 
 
-def _write_atomic(path: Path, text: str) -> None:
+def _write_atomic(path: Path, text: str, newline: str) -> None:
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
@@ -694,7 +694,7 @@ def mutate_task(
     """
     path = Path(path).resolve()
     with mutation_lock(path):
-        raw_text = path.read_text(encoding="utf-8")
+        raw_text, newline = read_text_newline(path)
         prior = frontmatter.loads(raw_text)
         old = normalize_state(str(prior.metadata.get("state") or "backlog"), warn=False)
         if expected_state is not None and old != normalize_state(expected_state, warn=False):
@@ -727,7 +727,7 @@ def mutate_task(
         effective = normalize_state(str(post.metadata.get("state") or old), warn=False)
         result = MutationResult(old, requested, effective, fields, post, changed and not dry_run)
         if result.written:
-            _write_atomic(path, render_update(raw_text, prior, post))
+            _write_atomic(path, render_update(raw_text, prior, post), newline)
     if (
         not dry_run
         and completion_effects

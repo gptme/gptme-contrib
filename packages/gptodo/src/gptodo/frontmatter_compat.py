@@ -156,13 +156,44 @@ def _same(a: Any, b: Any) -> bool:
     return type(a) is type(b) and repr(a) == repr(b)
 
 
+def read_text_newline(path: Path) -> tuple[str, str]:
+    """Return ``path``'s text with ``\n`` line endings, and the ending to write back.
+
+    Text mode drops the file's own ending, so writing the text back would turn a
+    CRLF file into LF on every line. A file with mixed endings gets its dominant one.
+    """
+    raw = path.read_bytes().decode("utf-8")
+    crlf = raw.count("\r\n")
+    newline = "\r\n" if crlf > raw.count("\n") - crlf else "\n"
+    return raw.replace("\r\n", "\n").replace("\r", "\n"), newline
+
+
+def _splice_body(raw_body: str, old: str, new: str) -> str:
+    """Put ``new`` where the whitespace-stripped ``old`` sits in ``raw_body``.
+
+    Loading strips the body, so its leading blank lines, first-line indent and
+    trailing whitespace exist only in ``raw_body``. They are kept for an in-place
+    edit (same number of lines) and next to a first or last line that is unchanged.
+    """
+    lead, trail = ("\n" if new.startswith("\n") else "\n\n"), ("" if new.endswith("\n") else "\n")
+    if old and raw_body.strip() == old:
+        start = raw_body.index(old)
+        old_lines, new_lines = old.split("\n"), new.split("\n")
+        in_place = len(old_lines) == len(new_lines)
+        if in_place or old_lines[0] == new_lines[0]:
+            lead = raw_body[:start]
+        if in_place or old_lines[-1] == new_lines[-1]:
+            trail = raw_body[start + len(old) :]
+    return lead + new + trail
+
+
 def render_update(raw_text: str, old: Any, new: Any) -> str:
     """Render ``new`` as a task file, preserving ``raw_text`` wherever unchanged.
 
     Unchanged keys keep their original lines (comments and quoting included),
     keys keep their order, and an unchanged body is reproduced byte-for-byte,
-    trailing whitespace and final newline included. A changed key is dumped
-    fresh. If the result does not load back to exactly ``new``'s metadata,
+    trailing whitespace and final newline included. An edited body keeps the
+    whitespace around it (see ``_splice_body``). A changed key is dumped fresh. If the result does not load back to exactly ``new``'s metadata,
     fall back to a plain dump that still keeps key order.
     """
     raw_text = raw_text.removeprefix(_BOM)
@@ -175,8 +206,8 @@ def render_update(raw_text: str, old: Any, new: Any) -> str:
     elif not new.content:
         body = "\n"
     else:
-        content = new.content if new.content.startswith("\n") else "\n" + new.content
-        body = "\n" + content if content.endswith("\n") else "\n" + content + "\n"
+        raw_body = raw_text[closing + len(_DELIM) :] if closing is not None else ""
+        body = _splice_body(raw_body, old.content, new.content)
 
     rendered: str | None = None
     parsed = None

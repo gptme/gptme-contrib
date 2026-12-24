@@ -3,6 +3,7 @@
 from datetime import datetime
 from pathlib import Path
 
+import pytest
 from gptodo.frontmatter_compat import frontmatter, render_update
 from gptodo.lifecycle import mutate_task
 
@@ -83,3 +84,41 @@ def test_new_datetime_value_uses_iso_separator() -> None:
     new = frontmatter.loads(raw)
     new.metadata["waiting_since"] = datetime.fromisoformat("2026-11-25T04:00:00+00:00")
     assert "waiting_since: 2026-11-25T04:00:00+00:00" in render_update(raw, old, new)
+
+
+HEAD = "---\nstate: todo\ncreated: 2026-01-01T00:00:00+00:00\n---"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "\n    indented code\n\n- [ ] first step\n",
+        "\n\t- [ ] first step\n",
+        "\n\n\n# T\n\n- [ ] first step  \n\n\n",
+        "\n# T\n- [ ] first step",
+    ],
+    ids=["indented-code", "tab-item", "trailing-blank-lines", "no-final-newline"],
+)
+def test_subtask_edit_changes_only_its_line(tmp_path: Path, body: str) -> None:
+    path = _write(tmp_path, HEAD + body)
+    mutate_task(path, [("set_subtask", "first step", "done")])
+    assert path.read_text(encoding="utf-8") == HEAD + body.replace("[ ]", "[x]")
+
+
+def test_replaced_body_does_not_inherit_the_old_edges(tmp_path: Path) -> None:
+    path = _write(tmp_path, HEAD + "\n    indented code\n\nlast line   \n\n")
+    mutate_task(path, [("set_body", "", "# New")])
+    assert path.read_text(encoding="utf-8") == HEAD + "\n\n# New\n"
+
+
+@pytest.mark.parametrize(
+    "change", [("set", "priority", "high"), ("set_subtask", "first step", "done")]
+)
+def test_edit_keeps_crlf(tmp_path: Path, change: tuple[str, str, str]) -> None:
+    raw = (HEAD + "\n\n- [ ] first step\n").replace("\n", "\r\n").encode()
+    path = tmp_path / "task.md"
+    path.write_bytes(raw)
+    mutate_task(path, [change])
+    written = path.read_bytes()
+    assert written != raw
+    assert written.count(b"\n") == written.count(b"\r\n") > 0
