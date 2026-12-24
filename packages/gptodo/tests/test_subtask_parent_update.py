@@ -85,6 +85,7 @@ def test_parent_update_failure_reports_retained_children(tmp_path, monkeypatch, 
     assert result.exit_code == 1, result.output
     assert "Could not update parent parent" in result.output
     assert "retained" in result.output
+    assert "--mode parallel" in result.output
     assert "child-c" in result.output and "child-d" in result.output
     assert "Traceback" not in result.output
     assert "Created 2 subtasks from" not in result.output

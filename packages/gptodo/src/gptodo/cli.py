@@ -7122,7 +7122,8 @@ def subtask_cmd(
         raise click.ClickException(
             f"Could not update parent {parent_task.id}: {exc}. "
             f"Child files retained: {', '.join([*relinked_tasks, *created_tasks])}. "
-            "Repair the parent, then rerun the same command to add them to spawned_tasks."
+            "Repair the parent, then rerun with the same names and "
+            f"--mode {mode} to add them to spawned_tasks."
         ) from exc
 
     if relinked_tasks:
