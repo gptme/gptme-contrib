@@ -14,7 +14,13 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from .agy import is_agy_native, is_agy_records, restore_truncated_fields
+from .agy import (
+    is_agy_native,
+    is_agy_records,
+    is_agy_wrapper_meta,
+    restore_cut_commands,
+    restore_truncated_fields,
+)
 from .pi import (
     PiSessionFormatError,
     is_pi_session_header,
@@ -267,6 +273,8 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
         )
     if is_agy_native(msgs):
         msgs = restore_truncated_fields(msgs, jsonl_path)
+    elif msgs and is_agy_wrapper_meta(msgs[0]):
+        msgs = restore_cut_commands(msgs)
     return msgs
 
 
