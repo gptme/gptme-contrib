@@ -139,8 +139,15 @@ LISTING = json.dumps([{"html_url": COMMENT_URL}, {"html_url": REVIEW_URL}])
         ("gh pr comment 7 -b x && gh pr view 7 --comments", COMMENT_URL + "\n"),
         # edits print an existing comment's permalink
         ("gh pr comment 7 --edit-last -b x", COMMENT_URL + "\n"),
+        # non-POST writes to an endpoint that does match a creating path: only
+        # the method gate rejects these (issues/comments/N would be rejected by
+        # the endpoint pattern first and so never reach it)
         (
-            "gh api -X PATCH repos/o/r/issues/comments/123 -f body=x",
+            "gh api -X PUT repos/o/r/pulls/7/reviews/99/events -f event=COMMENT",
+            json.dumps({"id": 99, "html_url": REVIEW_URL}),
+        ),
+        (
+            "gh api --method PATCH repos/o/r/issues/7/comments -f body=x",
             json.dumps({"html_url": COMMENT_URL}),
         ),
         # GET with -f is a query that lists existing comments, not a creation
@@ -190,8 +197,10 @@ LISTING = json.dumps([{"html_url": COMMENT_URL}, {"html_url": REVIEW_URL}])
             "gh api repos/o/r/pulls/7/reviews -f body=x -f event=PENDING",
             json.dumps({"id": 99, "html_url": REVIEW_URL}),
         ),
-        # two creating posts in one command: undercount rather than guess
-        ("gh pr comment 7 -b a && gh pr comment 8 -b b", COMMENT_URL + "\n" + COMMENT_URL + "\n"),
+        # two creating posts in one command: undercount rather than guess. One
+        # permalink only (the second post failed), so the url-count check cannot
+        # reject it and only the command gate's `posts == 1` rule can
+        ("gh pr comment 7 -b a && gh pr comment 8 -b b", COMMENT_URL + "\n"),
         # a write wrapper that is not a recognised creating post
         ("comment-from-stdin.sh o/r 7", COMMENT_URL + "\n"),
     ],
