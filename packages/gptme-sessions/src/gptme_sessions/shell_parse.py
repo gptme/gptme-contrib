@@ -844,7 +844,7 @@ _GIT_NO_URL_LINE = frozenset(
     {"add", "branch", "checkout", "commit", "fetch", "push", "rebase", "rm", "status"}
 )
 # ...unless an option runs a command or prints text of the caller's choice.
-_GIT_ARBITRARY_OUTPUT = ("-x", "--exec", "--format", "--receive-pack", "--upload-pack")
+_GIT_ARBITRARY_OUTPUT = ("--exec", "--format", "--receive-pack", "--upload-pack")
 # Pipes that only trim the creation output (`... 2>&1 | tail -3`).
 _OUTPUT_TRIMMERS = ("tail", "head", "cat")
 _TRIMMER_VALUE_OPTS = {
@@ -927,6 +927,8 @@ def _is_silent_step(step: list[str]) -> bool:
         args = args[2:]
     if args == ["remote", "-v"]:  # "name<TAB>url (fetch)"; get-url prints a bare URL
         return True
+    if args[:1] == ["rebase"] and any(arg.startswith("-") for arg in args):
+        return False  # -x/--exec, also clustered as -fx, runs a command
     return (
         bool(args)
         and args[0] in _GIT_NO_URL_LINE

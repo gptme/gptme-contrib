@@ -515,6 +515,7 @@ class TestHasPrCreateCommandAfterGitSteps:
             "git log -1 --format=%b && gh pr create --fill",
             "git -C /tmp/w show HEAD:url.txt && gh pr create --fill",
             "git rebase -x 'gh pr view 5 --json url -q .url' HEAD~1 && gh pr create --web",
+            "git rebase -fx 'gh pr view 5 --json url -q .url' HEAD~1 && gh pr create --web",
             "git fetch --upload-pack=/tmp/print-url /tmp/repo && gh pr create --fill",
             "git branch --format='%(contents)' && gh pr create --fill",
             "git remote get-url p && gh pr create --fill",
