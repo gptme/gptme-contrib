@@ -7,7 +7,7 @@ Uses text-based similarity (title + context) for fast comparison.
 
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Dict, List, Tuple, TypeGuard
+from typing import Dict, List, Set, Tuple, TypeGuard
 
 
 def extract_lesson_info(filepath: Path) -> Dict:
@@ -294,17 +294,23 @@ def check_against_existing_lessons(
     return similar_lessons
 
 
-def _free_archive_path(archive_dir: Path, filepath: Path) -> Path:
+def _free_archive_path(
+    archive_dir: Path, filepath: Path, reserved: Set[Path] | None = None
+) -> Path:
     """Return an unused path in the flat archive for ``filepath``.
 
     Lessons in different categories can share a file name, and ``Path.rename``
     silently replaces an existing file, so a taken name gets a numeric suffix.
+    ``reserved`` holds paths already handed out in this run, so a dry run (which
+    moves nothing) picks the same names the real run would.
     """
+    reserved = reserved if reserved is not None else set()
     dest = archive_dir / filepath.name
     n = 2
-    while dest.exists():
+    while dest.exists() or dest in reserved:
         dest = archive_dir / f"{filepath.stem}-{n}{filepath.suffix}"
         n += 1
+    reserved.add(dest)
     return dest
 
 
@@ -338,6 +344,7 @@ def deduplicate_lessons(
     lessons_kept = []
     lessons_archived = []
     cluster_reports = []
+    reserved_paths: Set[Path] = set()
 
     for cluster in clusters:
         # Select best lesson
@@ -348,14 +355,14 @@ def deduplicate_lessons(
         archived_names = []
         for lesson in cluster:
             if lesson["filepath"] != best["filepath"]:
-                archived_name = lesson["filepath"].name
+                dest = _free_archive_path(
+                    archive_dir, lesson["filepath"], reserved_paths
+                )
                 if not dry_run:
                     archive_dir.mkdir(parents=True, exist_ok=True)
-                    dest = _free_archive_path(archive_dir, lesson["filepath"])
                     lesson["filepath"].rename(dest)
-                    archived_name = dest.name
                 lessons_archived.append(lesson)
-                archived_names.append(archived_name)
+                archived_names.append(dest.name)
         cluster_reports.append(
             {"kept": best["filepath"].name, "archived": archived_names}
         )

@@ -38,6 +38,24 @@ def test_same_named_duplicates_are_all_archived(tmp_path: Path) -> None:
     assert (lessons / "best" / "best.md").exists()
 
 
+def test_dry_run_reports_the_names_the_real_run_uses(tmp_path: Path) -> None:
+    lessons, archive = tmp_path / "lessons", tmp_path / "archive"
+    _write_scored(lessons, "best", "best.md", 9)
+    _write_scored(lessons, "patterns", "same.md", 1)
+    _write_scored(lessons, "tools", "same.md", 1)
+    archive.mkdir()
+    (archive / "same.md").write_text("earlier run\n")
+
+    preview = deduplicate_lessons(lessons, archive, dry_run=True)
+
+    assert sorted(preview["clusters"][0]["archived"]) == ["same-2.md", "same-3.md"]
+    assert sorted(p.name for p in archive.iterdir()) == ["same.md"]  # nothing moved
+    real = deduplicate_lessons(lessons, archive)
+    assert sorted(real["clusters"][0]["archived"]) == sorted(
+        preview["clusters"][0]["archived"]
+    )
+
+
 def test_later_run_keeps_previously_archived_lesson(tmp_path: Path) -> None:
     lessons, archive = tmp_path / "lessons", tmp_path / "archive"
     _write_scored(lessons, "best", "best.md", 9)
