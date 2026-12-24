@@ -7037,14 +7037,12 @@ def subtask_cmd(
         console.print(f"[red]Parent task not found: {parent_id}[/]")
         return
 
+    # Check every name before writing any file, so a bad one leaves nothing behind.
+    filenames = [_subtask_filename(name) for name in subtask_names]
+
     # Create subtask files
     created_tasks = []
-    for subtask_name in subtask_names:
-        # Sanitize subtask name to filename
-        filename = subtask_name.lower().replace(" ", "-").replace("_", "-")
-        if not filename.endswith(".md"):
-            filename = f"{filename}.md"
-
+    for subtask_name, filename in zip(subtask_names, filenames):
         subtask_path = tasks_dir / filename
 
         if subtask_path.exists():
@@ -7056,7 +7054,8 @@ def subtask_cmd(
         fm = {
             "state": "todo",
             "created": now.isoformat(),
-            "spawned_from": parent_task.id,
+            # Quoted: an id like 2026-12-24 or "a: b" must load back as this string.
+            "spawned_from": yaml_inline(parent_task.id),
             "parallelizable": mode == "parallel",
         }
 
@@ -7080,7 +7079,7 @@ def subtask_cmd(
         content += "## Acceptance Criteria\n\n- [ ] [TODO]\n"
 
         subtask_path.write_text(content)
-        created_tasks.append(filename.replace(".md", ""))
+        created_tasks.append(filename.removesuffix(".md"))
         console.print(f"[green]Created subtask: {filename}[/]")
 
     if not created_tasks:
@@ -7104,6 +7103,28 @@ def subtask_cmd(
     console.print(f"\n[bold green]Created {len(created_tasks)} subtasks from {parent_task.id}[/]")
     console.print(f"  Coordination mode: {mode}")
     console.print(f"  Isolation: {isolation}")
+
+
+def _subtask_filename(name: str) -> str:
+    """Return the task file name for a ``subtask -n`` name, or raise a usage error.
+
+    The name must be a single path component. The id must not start with ``-`` (the
+    CLI would read it as an option) or ``.`` (a hidden file), and must not be all
+    digits (``show 2`` means the second task, not the task named ``2``).
+    """
+    filename = name.lower().replace(" ", "-").replace("_", "-")
+    if not filename.endswith(".md"):
+        filename = f"{filename}.md"
+    if (
+        filename.startswith(("-", "."))
+        or filename.removesuffix(".md").isdigit()
+        or any(char in filename for char in "/\\\0")
+    ):
+        raise click.UsageError(
+            f"Invalid subtask name {name!r}: it must not contain a slash, be a "
+            "number, or start with '-', '_', '.' or a space. No subtasks were created."
+        )
+    return filename
 
 
 def _update_parent_task(parent_path: Path, new_subtasks: list[str], coordination_mode: str):
