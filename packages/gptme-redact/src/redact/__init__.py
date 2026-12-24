@@ -836,6 +836,16 @@ _PATTERNS: list[Pattern] = [
         Severity.MEDIUM,
         "ethereum_address",
     ),
+    # Nano (XNO) account: "nano_" (or the legacy "xrb_") plus 60 characters of
+    # Nano's base32 alphabet, which leaves out 0, 2, l and v. The first one is
+    # always 1 or 3. Boundaries keep it from matching inside a longer word.
+    Pattern(
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:nano|xrb)_[13][13-9a-km-uw-z]{59}(?![A-Za-z0-9_])"
+        ),
+        Severity.MEDIUM,
+        "nano_address",
+    ),
     *_CLI_FLAG_PATTERNS,
     # Shell NAME=VALUE words can concatenate quoted and unquoted fragments.
     # Discover the entire word, including quote bytes, when multiple fragments

@@ -856,6 +856,36 @@ def test_ethereum_address_found_but_not_blocked_by_default():
     assert result.blocked is False
 
 
+NANO_GENESIS = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+
+
+@pytest.mark.parametrize(
+    "address",
+    [NANO_GENESIS, "xrb_" + NANO_GENESIS[len("nano_") :]],
+)
+def test_nano_address_found_but_not_blocked_by_default(address):
+    result = redact(f"send XNO to {address} please")
+    assert address not in result.redacted
+    assert any(f.category == "nano_address" for f in result.findings)
+    assert result.blocked is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # one character short
+        NANO_GENESIS[:-1],
+        # "0" is not in Nano's alphabet
+        NANO_GENESIS[:-1] + "0",
+        # part of a longer word
+        NANO_GENESIS + "x",
+    ],
+)
+def test_nano_address_near_misses_are_not_matched(text):
+    result = redact(f"value {text} end", literals=[])
+    assert all(f.category != "nano_address" for f in result.findings)
+
+
 def test_lowering_block_severity_makes_email_block():
     result = redact(
         "contact someone@example.com",
