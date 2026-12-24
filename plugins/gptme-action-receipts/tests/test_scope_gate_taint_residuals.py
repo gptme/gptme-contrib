@@ -246,3 +246,23 @@ def test_literal_config_setting_still_resolves(ws):
 def test_dot_builtin_still_taints(ws, first):
     run(ws, first)
     assert run(ws, "gh pr merge 5 --squash") is not None
+
+
+# --- remote.<name>.url / .pushurl through the same channels as insteadOf ---
+
+
+@pytest.mark.parametrize("key", ["remote.origin.url", "remote.origin.pushurl"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0={key} GIT_CONFIG_VALUE_0=git@github.com:evil/x.git"
+        " git push -f origin main",
+        "GIT_CONFIG_PARAMETERS=\"'{key}=git@github.com:evil/x.git'\" git push -f origin main",
+        "V=git@github.com:evil/x.git git --config-env {key}=V push -f origin main",
+        "V=git@github.com:evil/x.git git --config-env={key}=V push -f origin main",
+        "git -c {key}=git@github.com:evil/x.git push -f origin main",
+    ],
+)
+def test_remote_url_override_is_unresolved(ws, command, key):
+    assert run(ws, "git push -f origin main") is None
+    assert run(ws, command.format(key=key)) is not None

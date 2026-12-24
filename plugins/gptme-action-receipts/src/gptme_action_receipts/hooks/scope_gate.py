@@ -56,6 +56,7 @@ from .git_config import (  # noqa: F401
     _EXTRACT_TIMEOUT,
     _GLOB_CHARS,
     _INSTEADOF_CONFIG_RE,
+    _REMOTE_URL_CONFIG_RE,
     _branch_name,
     _config_forces_push,
     _config_taint,
@@ -595,10 +596,6 @@ def _gh_default_repo(where: Path) -> str | None:
     return None
 
 
-_REMOTE_URL_CONFIG_RE = re.compile(r"remote\.[^=]*\.(?:push)?url=", re.IGNORECASE)
-# ``url.<base>.insteadOf`` rewrites every URL that starts with ``<base>``.
-
-
 def _repo_option(args: list[str]) -> str | None:
     """The value of git push's ``--repo`` option, if given."""
     for i, arg in enumerate(args):
@@ -935,14 +932,10 @@ def _git_repo_action(
     i = 1
     while i < len(words) and words[i].startswith("-"):
         opt, _, value = words[i].partition("=")
-        if (
-            opt == "-c"
-            and i + 1 < len(words)
-            and _REMOTE_URL_CONFIG_RE.match(words[i + 1])
-        ):
-            url_override = True
         # ``-c name=value`` and ``--config-env name=VAR`` set the same key.
         setting = value or (words[i + 1] if i + 1 < len(words) else "")
+        if opt in ("-c", "--config-env") and _REMOTE_URL_CONFIG_RE.match(setting):
+            url_override = True
         # Text the shell still expands (``-c "$R"``) can hold such a rewrite.
         if opt in ("-c", "--config-env") and (
             _INSTEADOF_CONFIG_RE.match(setting) or set("$`") & set(setting)

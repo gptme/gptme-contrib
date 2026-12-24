@@ -226,7 +226,7 @@ warn → block transition and log interpretation in detail.
   not use them.
 - **Git config settings fail closed.** A `GIT_CONFIG_GLOBAL` or
   `GIT_CONFIG_SYSTEM` naming a file (not empty or `/dev/null`), or a
-  `url.*.insteadOf` rewrite in `-c`, `--config-env` or `GIT_CONFIG_*`, leaves a
+  `url.*.insteadOf` rewrite or a `remote.*.url` in `-c`, `--config-env` or `GIT_CONFIG_*`, leaves a
   force push unresolved. A force push inside text the gate does not parse
   (`script -c "..."`) is unresolved when the call names any `GIT_CONFIG*`
   variable or such a rewrite. An earlier call that named `GIT_CONFIG*`, or ran

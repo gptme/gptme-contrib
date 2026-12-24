@@ -13,6 +13,7 @@ from gptme_action_receipts.hooks.shell_text import _UNRESOLVED
 _EXTRACT_TIMEOUT = 2.0
 _GLOB_CHARS = "$`*?[{~\\"
 _INSTEADOF_CONFIG_RE = re.compile(r"url\..*\.(?:push)?insteadof=", re.IGNORECASE)
+_REMOTE_URL_CONFIG_RE = re.compile(r"remote\.[^=]*\.(?:push)?url=", re.IGNORECASE)
 # Files git reads in place of ``~/.gitconfig`` and ``/etc/gitconfig``.
 _CONFIG_FILE_VARS = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM")
 _CONFIG_KEY_VAR_RE = re.compile(r"GIT_CONFIG_KEY_(0|[1-9]\d{0,9})")
@@ -166,7 +167,8 @@ def _config_taint(env: dict[str, str]) -> str | None:
     """The taint pin of the ``GIT_CONFIG`` family, if an earlier call named it,
     or an unresolved marker when this call's environment names a config file
     (``GIT_CONFIG_GLOBAL``/``_SYSTEM``) or ``GIT_CONFIG_*`` holds a
-    ``url.*.insteadOf`` rewrite. A literal ``GIT_CONFIG`` value is not a git
+    ``url.*.insteadOf`` rewrite or a ``remote.*.url``. A literal ``GIT_CONFIG``
+    value is not a git
     setting."""
     taint = env.get("GIT_CONFIG", "")
     if taint.startswith("<unresolved"):
@@ -182,9 +184,10 @@ def _config_taint(env: dict[str, str]) -> str | None:
         for k, v in env.items()
     )
     if expands or any(
-        _INSTEADOF_CONFIG_RE.match(a) for a in _env_config_args(env)[1::2]
+        _INSTEADOF_CONFIG_RE.match(a) or _REMOTE_URL_CONFIG_RE.match(a)
+        for a in _env_config_args(env)[1::2]
     ):
-        return _UNRESOLVED.format("GIT_CONFIG_* sets a url insteadOf rewrite")
+        return _UNRESOLVED.format("GIT_CONFIG_* sets a remote url or insteadOf rewrite")
     return None
 
 
