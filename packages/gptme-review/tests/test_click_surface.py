@@ -1,0 +1,94 @@
+"""Which changed Click decorators add CLI surface (gptme_review.click_surface)."""
+
+from __future__ import annotations
+
+import pytest
+from gptme_review.click_surface import adds_click_surface
+
+
+def _patch(*lines: str) -> str:
+    return "\n".join(["@@ -1,9 +1,9 @@", *lines])
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # gptme/gptme#7093
+        ['-@click.command("stats")', '+@click.command("stats", cls=X)'],
+        ['-@click.option("--days", help="a")', '+@click.option("--days", help="b")'],
+        # one line reformatted to several
+        [
+            '-@click.option("-d", "--days", type=int)',
+            "+@click.option(",
+            '+    "-d",',
+            '+    "--days",',
+            "+    type=int,",
+            '+    help="Days (0 = all)",',
+            "+)",
+        ],
+        # the changed first line, with the rest of the call as context
+        ["-@click.option(  # old", "+@click.option(", '     "--days",', " )"],
+        # an alias or a whole option taken away
+        ['-@click.option("-d", "--days")', '+@click.option("--days")'],
+        ['-@click.option("--a")', '-@click.option("--b")', '+@click.option("--b")'],
+        # no name in the call: the function names the command
+        [
+            "-@click.command()",
+            "+@click.command(cls=X)",
+            ' @click.option("--fix")',
+            " def main(fix):",
+        ],
+        ['-@click.option("--gone")', " def main():"],
+        ["+    x = 1"],
+    ],
+)
+def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
+    assert not adds_click_surface(_patch(*lines))
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ['+@click.option("--no-verify", is_flag=True)'],
+        ['-@click.command("stats")', '+@click.command("usage")'],
+        ['-@click.option("--days")', '+@click.option("--weeks")'],
+        ['-@click.option("--days")', '+@click.option("-d", "--days")'],
+        ['-@click.option("--color")', '+@click.option("--color/--no-color")'],
+        # one removal accounts for one addition
+        ['-@click.option("--json")', '+@click.option("--json")']
+        + ['+@click.option("--json")'],
+        # moved to another command
+        [
+            '-@click.option("--json")',
+            " def a(): ...",
+            '+@click.option("--json")',
+            " def b(json): ...",
+        ],
+        # a hidden option shown to users
+        [
+            '-@click.option("--debug", hidden=True)',
+            '+@click.option("--debug")',
+        ],
+        # a command is not an option
+        ['-@click.option("stats")', '+@click.command("stats")'],
+        # the function that names the command is renamed, or not in the hunk
+        ["-@click.command()", "-def a():", "+@click.command()", "+def b():"],
+        ["-@click.command()", "+@click.command(cls=X)"],
+        # the name can't be read
+        ["-@click.option(NAME)", "+@click.option(NAME, is_flag=True)"],
+        ['-@click.option("--a", *X)', '+@click.option("--a", *Y)'],
+        ["-@click.option(", "+@click.option(  # x"],
+    ],
+)
+def test_new_renamed_moved_or_unreadable_is_new(lines: list[str]) -> None:
+    assert adds_click_surface(_patch(*lines))
+
+
+def test_hunks_are_separate() -> None:
+    patch = _patch('-@click.option("--a")') + "\n" + _patch('+@click.option("--a")')
+    assert adds_click_surface(patch)
+
+
+@pytest.mark.parametrize("patch", [None, ""])
+def test_no_patch_adds_nothing(patch: str | None) -> None:
+    assert not adds_click_surface(patch)

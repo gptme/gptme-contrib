@@ -2785,6 +2785,21 @@ def test_gptme_core_new_click_option_routes() -> None:
     assert any("New CLI surface" in r for r in reasons)
 
 
+def test_gptme_core_edited_click_command_does_not_route() -> None:
+    """gptme#7093 changed a decorator line and added no command."""
+    shape = {
+        "path": "gptme/cli/cmd_stats.py",
+        "status": "modified",
+        "patch": (
+            '@@ -233,3 +235,3 @@\n-@click.command("stats")\n'
+            '+@click.command("stats", cls=ReportLogsDirError)\n @click.option(\n'
+        ),
+    }
+    assert not self_merge_check.gptme_core_route_to_erik_reasons(
+        "fix(cli): one error line for a bad logs directory", "", [shape]
+    )
+
+
 def test_gptme_core_click_command_in_a_test_file_does_not_route() -> None:
     """A throwaway Click command in a test is not new CLI surface (#5392)."""
     file_shapes = [
