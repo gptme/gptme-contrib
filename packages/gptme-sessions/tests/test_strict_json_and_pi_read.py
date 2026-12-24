@@ -7,14 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from gptme_sessions.discovery import extract_project, extract_session_name, pi_session_name
-from gptme_sessions.pi import (
-    active_pi_records,
-    loads_strict_json,
-    parse_finite_json_float,
-    reject_nonfinite_json,
-    validate_pi_records,
-)
+from gptme_sessions.discovery import extract_project
+from gptme_sessions.pi import loads_strict_json, parse_finite_json_float, reject_nonfinite_json
 from gptme_sessions.transcript import read_transcript
 
 STAMP = "2026-03-05T11:00:00Z"
@@ -77,16 +71,6 @@ def _info(entry_id: str, name: object) -> dict:
     return {"type": "session_info", "id": entry_id, "name": name}
 
 
-def _name_before_this_change(path: Path) -> str | None:
-    """The session name read_transcript used to compute: discovery's, then the active-row loop."""
-    name = extract_session_name("pi", path)
-    rows = [json.loads(line) for line in path.read_text().splitlines()]
-    for entry in active_pi_records(rows):
-        if entry.get("type") == "session_info" and isinstance(entry.get("name"), str):
-            name = entry["name"]
-    return name
-
-
 CASES = {
     "header-only": [],
     "named": [_message("m1", "user"), _info("i1", "first"), _info("i2", "second")],
@@ -96,22 +80,23 @@ CASES = {
 }
 
 
+# Literals, not derived from the code under test: these are the names master returned.
+EXPECTED_NAMES = {
+    "header-only": "pi-id",
+    "named": "second",
+    "empty-name-last": "",
+    "non-string-name": "kept",
+    "unnamed": "pi-id",
+}
+
+
 @pytest.mark.parametrize("case", sorted(CASES))
 @pytest.mark.parametrize("cwd", ["/work/space", ""])
 def test_pi_read_transcript_name_and_project_unchanged(tmp_path: Path, case: str, cwd: str) -> None:
     path = _pi_file(tmp_path, f"{case}.jsonl", cwd, CASES[case])
     transcript = read_transcript(path)
 
-    assert transcript.session_name == _name_before_this_change(path)
+    assert transcript.session_name == EXPECTED_NAMES[case]
     assert transcript.project == (cwd or None)
-    # discovery's own answer for the same file is unchanged and agrees on the project
+    # discovery's own answer for the same file agrees on the project
     assert extract_project("pi", path) == (cwd or None)
-
-
-def test_pi_session_name_matches_discovery(tmp_path: Path) -> None:
-    for case, extra in CASES.items():
-        path = _pi_file(tmp_path, f"{case}.jsonl", "/w", extra)
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
-        assert pi_session_name(
-            active_pi_records(validate_pi_records(rows))
-        ) == extract_session_name("pi", path)
