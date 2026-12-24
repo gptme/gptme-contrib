@@ -197,8 +197,8 @@ warn → block transition and log interpretation in detail.
   is not denied; only a query that is entirely a variable is. Write the
   mutation out in the command.
 - **State from an earlier call is mostly invisible.** gptme's shell is one
-  persistent bash, but the gate sees one call at a time. The exception is
-  `GH_REPO` and `GIT_DIR`. Once a call that ran contains either name, other than
+  persistent bash, but the gate sees one call at a time. The exceptions are
+  `GH_REPO`, `GIT_DIR` and `GIT_CONFIG*`. Once a call that ran contains one of these names, other than
   as a plain `$VAR` / `${VAR}` read, that variable is tainted for the rest of the
   session (`GH_REPO` retargets `gh`; `GIT_DIR` retargets `git` and the checkout
   `gh` reads). The gate does not model which command wrote it, so `export`,
@@ -209,6 +209,8 @@ warn → block transition and log interpretation in detail.
   `<unresolved>`; only an explicit `--repo`, PR URL or remote URL resolves it
   (while `GIT_DIR` is tainted, an unforced push is resolved only by an explicit
   `src:dst` refspec or a tags-only form; a remote URL alone does not resolve it).
+  A `GIT_CONFIG*` taint can rewrite any push URL, so there not even an explicit
+  remote URL resolves a force push; run it from a fresh session.
   Assigning the variable again in the same call does not make it known: whether
   that assignment reaches the shell depends on subshells, pipeline stages and
   background jobs. A push with no force flag is also judged
@@ -220,10 +222,12 @@ warn → block transition and log interpretation in detail.
   through. gptme's native `gh` tool runs outside the persistent shell, so it
   neither reads nor adds to that taint. The
   per-session table is not bounded: forgetting a session would make the gate
-  trust a checkout the live shell no longer matches. A `source`d file, a function
-  or alias defined earlier, or a name built at runtime that sets them is still
-  not known. Set such things in the same call as the command they affect, or do
-  not use them.
+  trust a checkout the live shell no longer matches. `source`, `.`, `set -a` and
+  an `eval`/`export` of an expansion taint all three, because the gate cannot see
+  what they set. That includes `source .venv/bin/activate` and
+  `eval "$(ssh-agent -s)"`: after either, force pushes in that session are
+  denied in block mode. A function or alias defined earlier, or a name built at
+  runtime that sets them, is still not known.
 - **Git config settings fail closed.** A `GIT_CONFIG_GLOBAL` or
   `GIT_CONFIG_SYSTEM` naming a file (not empty or `/dev/null`), or a
   `url.*.insteadOf` rewrite or a `remote.*.url` in `-c`, `--config-env` or `GIT_CONFIG_*`, leaves a
@@ -231,7 +235,9 @@ warn → block transition and log interpretation in detail.
   (`script -c "..."`) is unresolved when the call names any `GIT_CONFIG*`
   variable or such a rewrite. An earlier call that named `GIT_CONFIG*`, or ran
   `source`, `.`, `set -a` or an `eval`/`export` of an expansion (also inside
-  `eval '...'` or `bash -c '...'`), taints these variables too.
+  `eval '...'` or `bash -c '...'`), taints these variables too. A rewrite already
+  saved in `.git/config` or `~/.gitconfig` (`git config url.X.insteadOf Y`) is a
+  known gap for an explicit push URL: the gate judges the URL as written.
 - **A quoted command name is data only for print/search commands.**
   `rg "<command>" dir/` is allowed; the same text after `ssh`, `xargs` or a pipe
   to a shell is not.
@@ -242,7 +248,8 @@ warn → block transition and log interpretation in detail.
 - **Decoded or downloaded commands are unresolved.** `eval "$(… | base64 -d)"`,
   a bare `$(… | base64 -d)` and `bash -c "$(curl …)"` count as an unresolved
   merge, because the gate cannot see what they run. `eval "$(ssh-agent -s)"` is
-  not affected.
+  not judged a merge, but it does taint the session (see "State from an earlier
+  call").
 - **A shell expansion among a gh command's arguments is unresolved.** An
   unquoted `$ARGS` or `$(...)` can expand to `-R other/repo`, so it gets the
   same treatment as a `$PR` selector. Values of `--body`, `--subject` and the
