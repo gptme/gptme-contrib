@@ -698,3 +698,76 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
     assert "arguments" in result.message.lower()
     assert "AssertionError" not in result.message
     assert browser_stub.fills == []
+
+
+# ---------------------------------------------------------------------------
+# browser_act — string form must not dispatch an element the request never named
+# (gptme/gptme-contrib#3738)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "instruction"),
+    [
+        ('- button "Delete account" [ref=e1]\n', "click Cancel"),
+        ('- button "Delete account" [ref=e1]\n', "click the Cancel button"),
+        ('- button "Delete project" [ref=e1]\n', "click the Checkout link"),
+        ('- button "Click here to delete" [ref=e1]\n', "click Cancel"),
+        ('- textbox "Password" [ref=e1]\n', "type into the email field"),
+        ('- button "Sign in" [ref=e1]\n', "click Log in"),
+        # Role-only request, but two buttons: which one is meant is unknown.
+        (
+            '- button "Cancel" [ref=e1]\n- button "Delete" [ref=e2]\n',
+            "click the button",
+        ),
+    ],
+)
+def test_act_string_form_refuses_unnamed_element(
+    monkeypatch: pytest.MonkeyPatch, snapshot: str, instruction: str
+) -> None:
+    stub = BrowserStub([snapshot])
+    _wire_stub(stub, monkeypatch)
+    result = browser_act(instruction, arguments=["x"], retry_on_stale=False)
+    assert not result.success
+    assert "no elements matched" in result.message
+    assert stub.clicks == []
+    assert stub.fills == []
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "instruction", "selector"),
+    [
+        # A role-only request naming the page's only button.
+        (
+            '- link "Home" [ref=e1]\n- button "Delete account" [ref=e2]\n',
+            "click the button",
+            "[ref=e2]",
+        ),
+        # The action word is itself the label.
+        ('- button "Submit" [ref=e1]\n', "submit", "[ref=e1]"),
+        # The role boost ranks the unrelated button first; act skips to the
+        # element the request names.
+        (
+            '- button "Delete account" [ref=e1]\n- link "Cancel" [ref=e2]\n',
+            "click cancel at the very bottom of the page here now",
+            "[ref=e2]",
+        ),
+    ],
+)
+def test_act_string_form_dispatches_named_element(
+    monkeypatch: pytest.MonkeyPatch, snapshot: str, instruction: str, selector: str
+) -> None:
+    stub = BrowserStub([snapshot])
+    _wire_stub(stub, monkeypatch)
+    result = browser_act(instruction, retry_on_stale=False)
+    assert result.success, result.message
+    assert stub.clicks == [selector]
+
+
+def test_observe_still_surfaces_zero_overlap_role_boost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # observe() is a ranking for the caller to inspect, so the role boost stays.
+    stub = BrowserStub(['- button "Delete account" [ref=e1]\n'])
+    _wire_stub(stub, monkeypatch)
+    assert [r.selector for r in browser_observe("click Cancel")] == ["[ref=e1]"]

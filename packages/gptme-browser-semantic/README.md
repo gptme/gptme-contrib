@@ -66,7 +66,7 @@ from gptme_browser_semantic import browser_observe, browser_act, browser_extract
 
 obs = browser_observe("the search box")
 browser_act(obs[0], arguments=["rust async"])   # textbox -> fill
-browser_act("click the Search button")          # observe + dispatch top match
+browser_act("click the Search button")          # observe + dispatch the named match
 state = browser_extract()                       # ExtractResult; .data is the ARIA snapshot
 ```
 
@@ -95,7 +95,9 @@ state = browser_extract()                       # ExtractResult; .data is the AR
 - **`browser_act(action_or_observed, *, method=None, arguments=None, retry_on_stale=True) -> ActResult`**
   Two forms:
   1. `browser_act("click the submit button")` — observes internally and
-     dispatches the top match.
+     dispatches the best match the request names (a query word in the
+     element's name, or a role-only query with one element of that role).
+     It fails rather than act on an unrelated element.
   2. `browser_act(observed)` — dispatches a previously observed selector.
 
   `method` overrides the inferred action: `click`, `fill`, `select`, `hover`,
