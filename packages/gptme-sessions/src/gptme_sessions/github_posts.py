@@ -112,6 +112,11 @@ _JQ_OBJECT_RE = re.compile(r"(?:[^{}|#]*\|)*\s*\{[^{}]*\}\s*")
 # Filters read stdin only while they have no file operand (``tail -3``, not
 # ``tail notes.md``).
 _FILTER_PROGRAMS = frozenset({"tail", "head", "wc"})
+# With stdout in a file only stderr reaches the result, and these put no
+# permalink there. Scripts, shells, ``jq`` and ``tee`` can write one on purpose.
+_QUIET_STDERR_PROGRAMS = (
+    _SILENT_PROGRAMS | _FILTER_PROGRAMS | {"cat", "echo", "printf", "grep", "gh"}
+)
 
 
 def _gh_verb(words: list[str]) -> list[str]:
@@ -150,6 +155,19 @@ def _stdout_goes_to_file(segment: str) -> bool:
         t == "/dev/null" or not (t.startswith(("/dev/", "/proc/")) or "$" in t or "`" in t)
         for t in targets
     )
+
+
+def _stderr_prints_no_permalink(segment: str) -> bool:
+    """Whether a segment whose stdout goes to a file is also safe on stderr."""
+    if _mask_substitutions(segment) != segment:
+        return False  # the inner command's stderr still reaches the result
+    words = _command_words(segment, keep_interpreter=True)
+    if not words:
+        return True
+    program = os.path.basename(words[0])
+    if program == "coordination":
+        return words[1:2] != [] and words[1] in _CLAIM_VERBS
+    return program in _QUIET_STDERR_PROGRAMS
 
 
 def _is_projected_read(api_args: list[str]) -> bool:
@@ -196,10 +214,12 @@ def is_single_creating_post(cmd: str) -> bool:
         api_args = _gh_api_args(segment)
         words = _command_words(segment) if api_args is None else []
         if _stdout_goes_to_file(segment):
-            # Nothing from this segment reaches the result. A post hidden this
-            # way leaves no permalink of its own, so credit nothing at all.
+            # A post hidden this way leaves no permalink of its own, so credit
+            # nothing at all.
             is_comment = words[:1] == ["gh"] and _gh_verb(words)[1:] == ["comment"]
             if is_comment or (api_args is not None and _gh_api_writes(api_args)):
+                return False
+            if not _stderr_prints_no_permalink(segment):
                 return False
             continue
         if api_args is not None:
