@@ -411,7 +411,12 @@ def clear_resolved_conditions(task_path: Path, expected_waiting_for: object) -> 
     """
     from gptodo.lifecycle import mutate_task
     from gptodo.unblock import release_if_unblocked
-    from gptodo.utils import build_dependency_universe, load_tasks
+    from gptodo.utils import (
+        build_dependency_universe,
+        find_repo_root,
+        load_cache,
+        load_tasks,
+    )
 
     def prepare(post: Any) -> list:
         if post.metadata.get("waiting_for") != expected_waiting_for:
@@ -425,7 +430,10 @@ def clear_resolved_conditions(task_path: Path, expected_waiting_for: object) -> 
         if released.get("requires") or released.get("depends"):
             live = {task.name: task for task in load_tasks(task_path.parent)}
             tasks = build_dependency_universe(live, task_path.parent)
-        if release_if_unblocked(released, tasks):
+        # URL requires are known closed only through the issue cache, the same
+        # one `ready` reads; without it a closed issue would block forever.
+        cache = load_cache(find_repo_root(task_path.parent) / "state" / "issue-cache.json")
+        if release_if_unblocked(released, tasks, cache):
             changes += [
                 ("set", key, released.get(key)) for key in ("state", "wait_kind", "recheck_after")
             ]

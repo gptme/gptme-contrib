@@ -94,3 +94,27 @@ def test_string_list_entries_clear_as_task_dependencies(tasks: Path) -> None:
     metadata = frontmatter.load(task).metadata
     assert metadata["state"] == "todo"
     assert "waiting_for" not in metadata
+
+
+def test_clearing_conditions_releases_when_url_requirement_is_closed(
+    tasks: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    url = "https://github.com/o/r/issues/1"
+    monkeypatch.setenv("GPTODO_TASKS_DIR", str(tasks))
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "issue-cache.json").write_text(json.dumps({url: {"state": "CLOSED"}}))
+    path = _task(tasks, "url-gated", "waiting", f"requires:\n  - {url}\n{TIME}")
+
+    assert _clear(path)["state"] == "todo"
+
+
+def test_clearing_conditions_keeps_waiting_when_url_requirement_is_not_cached(
+    tasks: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GPTODO_TASKS_DIR", str(tasks))
+    url = "https://github.com/o/r/issues/1"
+    path = _task(tasks, "url-gated", "waiting", f"requires:\n  - {url}\n{TIME}")
+
+    assert _clear(path)["state"] == "waiting"
