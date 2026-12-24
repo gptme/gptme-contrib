@@ -1003,3 +1003,44 @@ def test_near_max_receipt_timestamp_does_not_abort_sweep(tmp_path: Path) -> None
     assert set(saved) == {"a-corrupt", "b-valid"}
     assert saved["a-corrupt"]["result"] == "waiting"
     assert saved["b-valid"]["result"] == "waiting"
+
+
+@pytest.mark.parametrize("field", ["next_eligible", "last_checked"])
+@pytest.mark.parametrize("value", ["9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"])
+def test_receipt_timestamp_past_the_utc_range_does_not_abort_sweep(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    """A stored offset can push a receipt timestamp out of datetime's range in UTC."""
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a-corrupt", gate={"kind": "event", "deadline": FUTURE}, probe="exit 1")
+    _write(tasks, "b-valid", gate={"kind": "event", "deadline": FUTURE}, probe="exit 1")
+    store = receipts_path(tasks)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    prior = {
+        "last_checked": NOW.isoformat(),
+        "next_eligible": FUTURE,
+        "ungated": False,
+        "source": "probe",
+        "result": "waiting",
+    }
+    store.write_text(json.dumps({"a-corrupt": {**prior, field: value}}))
+
+    by_task = {r.task: r.result for r in sweep(tasks, now=NOW)}
+    assert set(by_task) == {"a-corrupt", "b-valid"}
+    assert by_task["b-valid"] == "waiting"
+
+
+@pytest.mark.parametrize("kind", ["event", "time"])
+@pytest.mark.parametrize("value", ["9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"])
+def test_deadline_past_the_utc_range_does_not_abort_sweep(
+    tmp_path: Path, kind: str, value: str
+) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a-odd", gate={"kind": kind, "deadline": value})
+    _write(tasks, "b-valid", gate={"kind": "event", "deadline": FUTURE}, probe="exit 1")
+    by_task = {r.task: r.result for r in sweep(tasks, now=NOW)}
+    assert set(by_task) == {"a-odd", "b-valid"}
+    assert by_task["b-valid"] == "waiting"
+    # ``triage`` reports on the same deadlines.
+    triaged = CliRunner().invoke(cli, ["triage"], env={"GPTODO_TASKS_DIR": str(tasks)})
+    assert triaged.exit_code == 0, triaged.exception
