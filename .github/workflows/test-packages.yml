@@ -542,6 +542,10 @@ jobs:
           if [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "merge_group" ]]; then
             pkgs=$(python3 -c 'import json, os; print(" ".join(json.loads(os.environ.get("DISCOVERED_PACKAGES") or "[]")))')
             if [[ -n "$pkgs" ]]; then
+              # A changed signature breaks the packages that import it, so
+              # check those too, not only the packages the PR touched.
+              # shellcheck disable=SC2086
+              pkgs=$(python3 scripts/typecheck_dependents.py $pkgs)
               make typecheck-packages PACKAGES="$pkgs"
             else
               echo "No packages affected; skipping package typecheck"
