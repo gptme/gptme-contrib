@@ -129,6 +129,30 @@ def test_stamp_lock_made_while_private_is_widened_when_the_inbox_is_shared(
     assert sorted(p.name for p in inbox.iterdir()) == [".stamp.lock", "m.md"]
 
 
+@pytest.mark.parametrize("private_first", [False, True])
+def test_stamp_lock_gets_the_group_of_an_inbox_without_setgid(
+    tmp_path: Path, private_first: bool
+) -> None:
+    """Otherwise only the first stamper's own group could open the lock."""
+    shared = next((g for g in os.getgroups() if g != os.getegid()), None)
+    if shared is None:
+        pytest.skip("needs a supplementary group")
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    path = inbox / "m.md"
+    path.write_text(MESSAGE)
+    if private_first:
+        inbox.chmod(0o700)
+        transport_agent.stamp_inbox_flags(path, {"read": True})
+    os.chown(inbox, -1, shared)
+    inbox.chmod(0o775)
+
+    transport_agent.stamp_inbox_flags(path, {"replied": True})
+
+    lock = (inbox / ".stamp.lock").stat()
+    assert (lock.st_gid, stat.S_IMODE(lock.st_mode)) == (shared, 0o660)
+
+
 def test_stamp_lock_that_is_a_symlink_is_refused_and_its_target_untouched(
     tmp_path: Path,
 ) -> None:

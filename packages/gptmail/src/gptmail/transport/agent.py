@@ -24,6 +24,7 @@ Two deliberate design choices, both resolved with Bob (see task
 from __future__ import annotations
 
 import atexit
+import contextlib
 import json
 import os
 import logging
@@ -491,6 +492,16 @@ def write_inbox_metadata(path: Path, content: str) -> None:
 STAMP_LOCK_TIMEOUT = 5.0
 
 
+def _share_lock(fd: int, gid: int, mode: int) -> None:
+    """Give an open lock file the inbox's group, then its mode."""
+    # Without setgid on the inbox, a new file has its creator's own group, and the
+    # inbox group could not open the lock. An owner outside that group cannot set it.
+    if os.fstat(fd).st_gid != gid:
+        with contextlib.suppress(PermissionError):
+            os.fchown(fd, -1, gid)
+    os.fchmod(fd, mode)
+
+
 def _stamp_lock_file(inbox: Path) -> Path:
     """Return the inbox's stamp lock file, created with the inbox's own access.
 
@@ -501,14 +512,17 @@ def _stamp_lock_file(inbox: Path) -> Path:
     # Write bits only: ``flock`` works on a read-only descriptor, so a read bit
     # would let any local user who can read the file hold the lock forever. Whoever
     # may replace a message (write on the inbox) gets read and write on the lock.
-    writers = stat.S_IMODE(inbox.stat().st_mode) & 0o222
+    access = inbox.stat()
+    writers = stat.S_IMODE(access.st_mode) & 0o222
     mode = writers | (writers << 1)
     # Build the file with its final mode first and link it into place, so a
     # stamper from another uid never opens a lock that is still 0600.
     fd, tmp_name = tempfile.mkstemp(dir=inbox, prefix=".stamp.lock.")
     try:
-        os.fchmod(fd, mode)
-        os.close(fd)
+        try:
+            _share_lock(fd, access.st_gid, mode)
+        finally:
+            os.close(fd)
         try:
             os.link(tmp_name, lock)
         except FileExistsError:
@@ -522,8 +536,10 @@ def _stamp_lock_file(inbox: Path) -> Path:
                 st = os.fstat(lock_fd)
                 if not stat.S_ISREG(st.st_mode):
                     raise OSError(f"{lock} is not a regular file")
-                if st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) != mode:
-                    os.fchmod(lock_fd, mode)
+                if st.st_uid == os.getuid() and (
+                    stat.S_IMODE(st.st_mode) != mode or st.st_gid != access.st_gid
+                ):
+                    _share_lock(lock_fd, access.st_gid, mode)
             finally:
                 os.close(lock_fd)
     finally:
