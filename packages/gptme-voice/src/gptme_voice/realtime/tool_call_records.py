@@ -20,3 +20,19 @@ def close_call_record(bridge: Any, task_id: str, status: str, pending: Any) -> N
             item["duration_s"] = round(time.monotonic() - pending.started_at, 3)
             bridge._tool_calls_changed()
             return
+
+
+def track_call_record(bridge: Any, item: dict[str, Any], pending: Any) -> None:
+    """Mark a dispatch's record ``in_progress`` until its task ends, however it ends.
+
+    ``_run_subagent`` closes the record when it reports an outcome. The done
+    callback covers the ends it never reports: a runner that raises, or a task
+    cancelled before it started.
+    """
+    item["status"] = "in_progress"
+
+    def _close(task: Any) -> None:
+        status = "cancelled" if task.cancelled() else "error"
+        close_call_record(bridge, item["task_id"], status, pending)
+
+    pending.task.add_done_callback(_close)

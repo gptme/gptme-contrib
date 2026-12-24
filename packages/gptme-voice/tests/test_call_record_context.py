@@ -817,3 +817,31 @@ def test_cancelled_subagent_record_reads_cancelled():
 
     item = asyncio.run(_dispatch_and_finish(execute, cancel=True))
     assert item["status"] == "cancelled"
+
+
+def test_record_of_a_raising_lookup_runner_reads_error():
+    async def runner(*args, **kwargs):
+        raise RuntimeError("conversation is gone")
+
+    async def scenario():
+        bridge = GptmeToolBridge(lookup_runner=runner)
+        result = await bridge.handle_function_call("subagent", {"task": "q"})
+        task = bridge._pending_tasks[result["task_id"]].task
+        with pytest.raises(RuntimeError):
+            await task
+        return bridge.get_tool_calls()[0]
+
+    assert asyncio.run(scenario())["status"] == "error"
+
+
+def test_record_of_a_subagent_cancelled_before_it_starts_reads_cancelled():
+    async def scenario():
+        bridge = GptmeToolBridge()
+        result = await bridge.handle_function_call("subagent", {"task": "q"})
+        task = bridge._pending_tasks[result["task_id"]].task
+        task.cancel()  # its coroutine has not run yet
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return bridge.get_tool_calls()[0]
+
+    assert asyncio.run(scenario())["status"] == "cancelled"
