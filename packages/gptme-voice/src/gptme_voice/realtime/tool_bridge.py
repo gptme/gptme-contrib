@@ -44,6 +44,7 @@ from .subagent_progress import (
     is_meaningful_progress,
     seed_completions_from_timings,
 )
+from .tool_call_records import close_call_record, track_call_record
 
 if TYPE_CHECKING:
     from ..body import BodyAdapter
@@ -906,6 +907,7 @@ class GptmeToolBridge:
                         "output": None,
                     }
                 )
+                close_call_record(self, task_id, "cancelled", pending)
             if self.on_result:
                 try:
                     # Bound this delivery too: an unbounded await here would
@@ -976,6 +978,8 @@ class GptmeToolBridge:
                 else None,
             }
         )
+
+        close_call_record(self, task_id, completion_status, pending)
 
         # Announce the same outcome reported by subagent_status exactly once,
         # before result delivery. Explicit cancellation has its own receipt.
@@ -1450,6 +1454,7 @@ class GptmeToolBridge:
                         item["log"] = self.subagent_log_name(task_id)
                     pending = self._pending_tasks.get(task_id)
                     if pending is not None:
+                        track_call_record(self, item, pending)
                         item["mode"] = pending.mode
                         if pending.model is not None:
                             item["model"] = pending.model
