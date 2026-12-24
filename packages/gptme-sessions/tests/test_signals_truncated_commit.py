@@ -470,3 +470,20 @@ def test_has_pr_create_command_accepts_wrapper_for_gptme_and_codex(cmd):
 )
 def test_has_pr_create_command_rejects_non_creating_wrapper_mentions(cmd):
     assert not _has_pr_create_command(cmd)
+
+
+def test_grep_filtered_create_does_not_credit_an_existing_pr_url():
+    # grep dropped gh's "already exists" line and kept the existing PR's URL.
+    cmd = "cd /tmp/w || exit 1; bash /h/safe-pr-create.sh --repo a/b --title x 2>&1 | grep https"
+    signals = extract_signals_cc(_bash("pr123456", cmd, "https://github.com/a/b/pull/5"))
+    assert signals["prs_submitted"] == []
+
+
+def test_pr_create_followed_by_date_credits_the_printed_url():
+    cmd = (
+        "cd /tmp/w || exit 1; timeout 110 bash /h/safe-pr-create.sh --repo a/b --title x"
+        " 2>&1 | tail -8; date -u +%H:%M"
+    )
+    out = "✅ pr-overlap-guard: no conflicting open PR (7 checked)\nhttps://github.com/a/b/pull/12\n13:05"
+    signals = extract_signals_cc(_bash("pr123456", cmd, out))
+    assert signals["prs_submitted"] == ["PR #12"]

@@ -557,3 +557,79 @@ class TestHasPrCreateCommandAfterGitSteps:
         from gptme_sessions.shell_parse import has_pr_create_command
 
         assert has_pr_create_command(cmd) is False
+
+
+class TestHasPrCreateCommandSilentNeighbours:
+    """Commands around the create that cannot print a PR URL of their own.
+
+    Shapes from Claude Code sessions, 2026-12-17 to 12-24: the create was real,
+    but a ``cd ... || exit 1``, a ``timeout`` wrapper, a ``grep`` filter or a
+    trailing ``date`` hid it, so the session got no PR credit.
+    """
+
+    S = "bash /h/safe-pr-create.sh --repo a/b --title x --body-file /tmp/p.md"
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            f"cd /tmp/w || exit 1; {S}",
+            f"cd /tmp/w || exit\n{S}",
+            f"cd /tmp/w && timeout 110 {S}",
+            "timeout 60s gh pr create --fill",
+            f"{S} 2>&1 | tail -8; date -u +%H:%M",
+            f"{S} 2>&1 | tail -5\ndate -u +%T",
+            f"{S} 2>&1 | tail -8 | head -5; date",
+            f"{S} 2>&1; echo rc=$?",
+            f"{S} >/dev/null 2>&1; echo -n rc=$?",
+            f"{S} 2>&1 | tail -3 || echo failed",
+            f"cd /tmp/w || exit 1; timeout 300 {S} 2>&1 | tail -4; date -u +%H:%M",
+        ],
+    )
+    def test_credited(self, cmd):
+        from gptme_sessions.shell_parse import has_pr_create_command
+
+        assert has_pr_create_command(cmd) is True
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            # A lookup after the create can print an existing PR's URL
+            f"{S} 2>&1 | tail -3; gh pr view 1 --json url --jq .url",
+            f"{S}; date; gh pr list",
+            f"{S}; date | gh pr view 1 --json url -q .url",
+            f"{S} || echo x | cat saved.txt",
+            # echo can expand a variable or a substitution to a URL
+            f"{S}; echo $URL",
+            f'{S}; echo "$(gh pr view 1 --json url -q .url)"',
+            f"{S}; echo `cat saved.txt`",
+            f"{S}; echo https://github.com/a/b/pull/1",
+            f"{S}; date +https://github.com/a/b/pull/%d",
+            # grep can drop the "already exists" line and keep the old PR's URL
+            f"{S} 2>&1 | grep -e https -e overlap",
+            f"{S} 2>&1 | grep -v '^\\s*$' | head -30",
+            # A trailer that may print nothing or change only the exit status
+            # would let a failed create read as swallowed output (AI review)
+            f"{S} >/dev/null 2>&1 || true",
+            f"{S} >/dev/null 2>&1; exit 0",
+            f"{S} >/dev/null 2>&1; echo",
+            f"{S} >/dev/null 2>&1; echo -n",
+            f"{S} >/dev/null 2>&1; echo -e -E",
+            f'{S} >/dev/null 2>&1; echo -n ""',
+            f"{S} >/dev/null 2>&1; echo ''",
+            f"{S} >/dev/null 2>&1; echo done > /tmp/f",
+            # A backgrounded create has not finished when the result is captured
+            f"{S} &",
+            f"{S} >/tmp/o 2>&1 & date",
+            # The command before the create is not a bare cd
+            f"cd /tmp/w || gh pr list; {S}",
+            f"cd /tmp/w || exit 1 && gh pr list; {S}",
+            f"timeout 110 gh pr view 1; {S}",
+            f"timeout {S}",
+            # Still refuses a dry run
+            f"cd /tmp/w || exit 1; timeout 60 {S} --dry-run; date",
+        ],
+    )
+    def test_not_credited(self, cmd):
+        from gptme_sessions.shell_parse import has_pr_create_command
+
+        assert has_pr_create_command(cmd) is False

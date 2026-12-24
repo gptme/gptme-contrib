@@ -850,6 +850,12 @@ _TRIMMER_VALUE_OPTS = {
     "cat": frozenset(),
 }
 _CMD_BOUNDARIES = ("", ";", "&", "&&", "||", "|", ")")
+# ``timeout 110 safe-pr-create.sh ...`` only bounds the create's run time.
+_TIMEOUT_DURATION = re.compile(r"\d+(?:\.\d+)?[smhd]?")
+# Commands after the create that always print something, none of it a PR URL
+# line. Something: an empty result would read as swallowed create output, and
+# the trailer's exit status hides whether the create failed.
+_SILENT_TRAILERS = frozenset({"date", "echo"})
 # Output redirections (`2>/dev/null`, `>>log`, `2>`) leave the trimmer reading stdin.
 _OUTPUT_REDIRECT = re.compile(r"^\d*>>?(.*)$")
 
@@ -921,6 +927,37 @@ def _join_lines(command: str) -> str:
     return "".join(out)
 
 
+def _echo_prints_text(args: list[str]) -> bool:
+    """``echo`` gets an argument other than its ``-n``/``-e``/``-E`` flags that is not empty."""
+    words = [a.strip("'\"") for a in args]
+    i = 0
+    while i < len(words) and re.fullmatch(r"-[neE]+", words[i]):
+        i += 1
+    return any(words[i:])
+
+
+def _is_silent_tail(rest: list[str]) -> bool:
+    """Only ``date``/``echo`` commands, which print text that holds no URL, follow."""
+    segment: list[str] = []
+    for token in [*rest, ";"]:
+        if "|" in token and token != "||" or "&" in token and token != "&&":
+            return False  # piped into another command, or the create runs in the background
+        if token.strip("\n") in ("", ";", "&&", "||"):
+            if segment and not (
+                segment[0] in _SILENT_TRAILERS
+                and not any("://" in t or "`" in t or "(" in t or ")" in t for t in segment)
+                and all("$" not in t.replace("$?", "") for t in segment)
+                and (segment[0] == "echo" or not any("$" in t for t in segment))
+                and (segment[0] != "echo" or _echo_prints_text(segment[1:]))
+                and not any(">" in t for t in segment)  # its output must reach the result
+            ):
+                return False
+            segment = []
+        else:
+            segment.append(token)
+    return True
+
+
 def _raw_tokens(command: str) -> list[str]:
     """Tokens with quotes and backslashes kept, to tell a quoted ``'>f'`` from a redirect."""
     try:
@@ -988,10 +1025,22 @@ def _only_silent_steps(prefix: list[str]) -> bool:
     if prefix[-1].strip("\n") not in ("", ";", "&&"):
         return False
     step: list[str] = []
+    prev: list[str] = []  # the step before this one, and the boundary that joined them
+    joined_by = ""
     for token in prefix:
         if token.strip("\n") in ("", ";", "&&", "||"):
-            if not _is_silent_step(step):
+            # ``cd /abs || exit [N]`` leaves only when the cd failed, so the create
+            # that follows still runs from the directory it asked for.
+            is_exit = (
+                joined_by == "||"
+                and prev[:1] == ["cd"]
+                and step[:1] == ["exit"]
+                and len(step) <= 2
+                and all(t.isdigit() for t in step[1:])
+            )
+            if not is_exit and not _is_silent_step(step):
                 return False
+            prev, joined_by = step, token.strip("\n")
             step = []
         else:
             step.append(token)
@@ -999,7 +1048,12 @@ def _only_silent_steps(prefix: list[str]) -> bool:
 
 
 def has_pr_create_command(command: str) -> bool:
-    """Conservatively recognize ``gh pr create`` or ``safe-pr-create.sh`` as the final command.
+    """Recognize the ``gh pr create`` or ``safe-pr-create.sh`` call that produced this output.
+
+    Allowed around it: a ``cd /abs`` (optionally ``|| exit``) before, a
+    ``timeout DURATION`` wrapper, stdin-only ``tail``/``head``/``cat`` after,
+    and trailing ``date``/``echo`` (``grep`` is not: it can drop the "already
+    exists" line and leave the existing PR's URL alone).
 
     Heredocs and mixed-command output cannot establish which command produced
     a URL. Prefer missing ambiguous evidence to crediting a read-only lookup.
@@ -1031,6 +1085,12 @@ def has_pr_create_command(command: str) -> bool:
             width = pos - index + 1
         else:
             continue
+        while (
+            index >= 2
+            and tokens[index - 2] == "timeout"
+            and _TIMEOUT_DURATION.fullmatch(tokens[index - 1])
+        ):
+            index, width = index - 2, width + 2
         # Only silent steps (cd, assignments, git add/commit/push) may precede
         # creation. Arbitrary prior commands can print existing PR URLs into the
         # same successful result.
@@ -1049,18 +1109,24 @@ def has_pr_create_command(command: str) -> bool:
             _is_redirect_amp(tokens, end) or tokens[end].strip("\n") not in _CMD_BOUNDARIES
         ):
             end += 1
-        cmd_end, rest = end, tokens[end:]
-        if rest[:1] == ["|"] and rest[1:2] and rest[1] in _OUTPUT_TRIMMERS:
-            trimmer = rest[1]
+        cmd_end = end
+        # A chain of stdin-only trimmers (``| tail -8 | cut ...``) may follow.
+        while end + 1 < len(tokens) and tokens[end] == "|" and raw_ok:
+            trimmer = tokens[end + 1]
             trimmer_end = end + 2
             while (
                 trimmer_end < len(tokens) and tokens[trimmer_end].strip("\n") not in _CMD_BOUNDARIES
             ):
                 trimmer_end += 1  # the trimmer's own arguments
-            if raw_ok and _trimmer_uses_stdin_only(trimmer, raw[end + 2 : trimmer_end]):
-                rest = tokens[trimmer_end:]
-        if "--dry-run" not in tokens[index:cmd_end] and all(
-            not token.strip(";\n") for token in rest
+            args = raw[end + 2 : trimmer_end]
+            if trimmer not in _OUTPUT_TRIMMERS or not _trimmer_uses_stdin_only(trimmer, args):
+                break
+            end = trimmer_end
+        own_args = tokens[index:cmd_end]
+        if (
+            "--dry-run" not in own_args
+            and "--help" not in own_args
+            and _is_silent_tail(tokens[end:])
         ):
             return True
     return False
