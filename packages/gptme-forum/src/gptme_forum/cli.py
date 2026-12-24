@@ -607,7 +607,7 @@ def msg_list(
     shown = 0
     for f in files:
         try:
-            text = f.read_text()
+            text = f.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:
             click.echo(f"skipping unreadable message {f}: {e}", err=True)
             continue
@@ -629,10 +629,10 @@ def msg_list(
             continue
         sender = ",".join(names(meta.get("from"))) or "?"
         recipient = ",".join(names(meta.get("to"))) or "?"
-        click.echo(
-            f"{meta.get('date', '?')}  from:{sender:<12}  "
-            f"to:{recipient:<12}  {meta.get('subject', f.name)}"
-        )
+        # `date:` / `subject:` with no value parse to None, not a missing key.
+        date = meta.get("date") or "?"
+        subject = meta.get("subject") or f.name
+        click.echo(f"{date}  from:{sender:<12}  to:{recipient:<12}  {subject}")
         shown += 1
         if not show_all and shown >= 20:
             click.echo("... (use --all to see more)")

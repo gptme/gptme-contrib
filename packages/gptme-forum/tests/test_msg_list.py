@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -61,3 +64,50 @@ def test_msg_list_matches_a_listed_recipient(tmp_path: Path) -> None:
     result = _list(tmp_path, "--to", "Bob")
     assert result.exit_code == 0, result.exception
     assert "to:alice,bob" in result.output
+
+
+def test_msg_list_shows_placeholders_for_empty_date_and_subject(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path, "empty-fields.md", "---\nfrom: a\nto: b\ndate:\nsubject:\n---\nx\n"
+    )
+    result = _list(tmp_path)
+    assert result.exit_code == 0, result.exception
+    assert "None" not in result.output
+    assert "?  from:a" in result.output
+    assert "empty-fields.md" in result.output
+
+
+def test_msg_list_reads_utf8_under_a_non_utf8_locale(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "from-a-to-jose.md",
+        "---\nfrom: a\nto: José\nsubject: hola\n---\nx\n".encode(),
+    )
+    env = {
+        **os.environ,
+        "LC_ALL": "C",
+        "PYTHONCOERCECLOCALE": "0",
+        "PYTHONUTF8": "0",
+        "PYTHONIOENCODING": "utf-8",
+    }
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8=0",
+            "-c",
+            "from gptme_forum.cli import cli; cli()",
+            "--forum-dir",
+            str(tmp_path),
+            "msg",
+            "list",
+        ],
+        capture_output=True,
+        env=env,
+        text=True,
+        encoding="utf-8",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "to:José" in result.stdout
