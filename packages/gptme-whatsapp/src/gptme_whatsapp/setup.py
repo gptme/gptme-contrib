@@ -120,6 +120,9 @@ def generate_systemd_service(
     reachable only through ``GPTME_CMD``.
     """
     allowed = ",".join(allowed_contacts)
+    # The unit runs in the bridge's node/ directory, so a relative workspace
+    # would point there instead of where the user ran the command.
+    workspace = str(Path(workspace).expanduser().absolute())
     env_lines = [
         _env_line("GPTME_AGENT", agent_name),
         _env_line("AGENT_WORKSPACE", workspace),
