@@ -460,7 +460,7 @@ def effective(task_id: str):
     tasks_dir = repo_root / "tasks"
 
     # Load all tasks
-    tasks = load_tasks(tasks_dir)
+    tasks = load_tasks(tasks_dir, include_subtasks=False)
     if not tasks:
         console.print("[red]No tasks found[/]")
         return
@@ -556,7 +556,7 @@ def explain_readiness(task_id: str) -> None:
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
 
-    tasks = load_tasks(tasks_dir)
+    tasks = load_tasks(tasks_dir, include_subtasks=False)
     if not tasks:
         console.print("[red]No tasks found[/]")
         sys.exit(1)
@@ -1783,7 +1783,13 @@ def check(fix: bool, done_unresolved: bool, task_files: list[str]):
     # fail to parse, e.g. broken YAML frontmatter, are otherwise silently dropped
     # by load_tasks and the user sees a misleading "All N tasks verified" report).
     global_load_errors: list[tuple[Path, str]] = []
-    all_tasks = load_tasks(tasks_dir, errors_out=global_load_errors)
+    all_tasks = load_tasks(
+        tasks_dir,
+        errors_out=global_load_errors,
+        # Only the full check and --done-unresolved read the subtask counts of
+        # this set; a scoped check counts its own files when it loads them.
+        include_subtasks=done_unresolved or not task_files,
+    )
     if not all_tasks and not global_load_errors:
         console.print("[yellow]No tasks found in tasks directory![/]")
         return
@@ -2615,7 +2621,7 @@ def edit(
     tasks_dir = repo_root / "tasks"
 
     # Load all tasks
-    tasks = load_tasks(tasks_dir)
+    tasks = load_tasks(tasks_dir, include_subtasks=False)
     if not tasks:
         refuse("No tasks found", click_error=bool(set_subtask))
 
@@ -3260,7 +3266,7 @@ def claim(task_id: str, agent_override: str | None, force: bool):
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
 
-    tasks = load_tasks(tasks_dir)
+    tasks = load_tasks(tasks_dir, include_subtasks=False)
     if not tasks:
         console.print("[red]No tasks found[/]")
         sys.exit(1)
