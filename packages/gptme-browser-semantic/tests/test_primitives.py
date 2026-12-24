@@ -755,8 +755,8 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
             '- button "Click" [ref=e1]\n- button "Delete" [ref=e2]\n',
             "to click the button",
         ),
-        # A descriptive word naming something else refuses even a page's only
-        # button: the role-only fallback needs a query with no such word.
+        # "wrong" is a content word, so this refuses on the name-overlap
+        # branch, not the role-only fallback. "click it" has no role word.
         ('- button "Delete account" [ref=e1]\n', "click the wrong button"),
         ('- button "Delete account" [ref=e1]\n', "click it"),
         # An action word past the verb is a label, and it names neither the
@@ -824,6 +824,18 @@ def test_act_string_form_refuses_unnamed_element(
         (
             '- link "Home" [ref=e1]\n- button "Delete account" [ref=e2]\n',
             "to click the button",
+            "[ref=e2]",
+        ),
+        # The same word as verb and label is still a name: "click" twice
+        # must pick the button named "Click", not fall through to role-only.
+        (
+            '- button "Click" [ref=e1]\n- button "Delete" [ref=e2]\n',
+            "click the click button",
+            "[ref=e1]",
+        ),
+        (
+            '- button "Cancel" [ref=e1]\n- button "Submit" [ref=e2]\n',
+            "submit the submit button",
             "[ref=e2]",
         ),
         # The action word is itself the label.

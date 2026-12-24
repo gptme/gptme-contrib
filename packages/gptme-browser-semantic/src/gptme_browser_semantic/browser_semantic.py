@@ -316,7 +316,13 @@ def _act_target_matches(
         and first not in _ACTION_WORDS - {"submit"}
     ):
         first = ""
-    verb_only = bool(q_tokens & _ROLE_WORDS) and descriptive == {first}
+    # The same word used as verb and label ("click the click button")
+    # collapses in the set, so require it once in the request.
+    verb_only = (
+        bool(q_tokens & _ROLE_WORDS)
+        and descriptive == {first}
+        and words.count(first) == 1
+    )
     if not verb_only and descriptive & name_tokens and label <= descriptive:
         return True
     # The role-only rule needs a query that names no label: an action word
