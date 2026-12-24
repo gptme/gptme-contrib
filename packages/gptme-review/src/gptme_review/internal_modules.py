@@ -23,6 +23,9 @@ _SURFACE_RE = re.compile(
     r"@click\.|\bimport click\b|\bBlueprint\(|@\w+\.(?:route|get|post|put|delete)\(|"
     r"\benviron\b|\bgetenv\b|\bget_env\w*\("
 )
+_NAMED_ENV_READ_RE = re.compile(
+    r"\b(?:environ(?:\.get\(|\[)|getenv\(|get_env\w*\()\s*([\"'])\w+\1"
+)
 
 
 def _lines(patch: str | None, sign: str) -> list[str]:
@@ -38,8 +41,10 @@ def new_modules_are_internal(
 ) -> bool:
     """True when no added module gives users anything new to meet.
 
-    A line that the same PR removes elsewhere is moved, not new. Fails closed: a
-    file with added lines (or an unknown number) and no patch counts as visible.
+    An environment read that the same PR removes elsewhere is moved, not new, if
+    the line names the variable. A registration never is: `tool = ToolSpec(` looks
+    the same in every tool. Fails closed: a file with added lines (or an unknown
+    number) and no patch counts as visible.
     """
     if not _INTERNAL_TITLE_RE.match(title.strip()):
         return False
@@ -64,6 +69,8 @@ def new_modules_are_internal(
         for line in added:
             if not _SURFACE_RE.search(line):
                 continue
+            if _SURFACE_RE.search(_NAMED_ENV_READ_RE.sub("", line)):
+                return False
             if removed[line.strip()] < 1:
                 return False
             removed[line.strip()] -= 1
