@@ -99,6 +99,23 @@ def test_apply_frees_the_files_and_keeps_every_citation(env: Env) -> None:
     assert (again.sessions, again.already_gone, again.freed_bytes) == (0, 2, 0)
 
 
+def test_a_deleted_index_cannot_get_pruned_rows_back(env: Env) -> None:
+    """The docs say the index is the only home of a pruned session's rows
+    (gptme/gptme-contrib#3853): ``index`` reads transcripts on disk, not bundles,
+    so only ``--rebuild`` (which carries them) keeps them, not a fresh file."""
+    bundle = env.seal()
+    env.build()
+    prune_local_bundles([bundle], index=env.index, apply=True)
+    assert len(env.rows(TURNS)) == 4
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{env.index}{suffix}").unlink(missing_ok=True)
+
+    env.build(archives=[env.out])
+
+    assert bundle.exists()
+    assert env.rows(TURNS) == []
+
+
 def test_one_bad_member_removes_nothing(env: Env) -> None:
     good = env.seal()
     env.build()

@@ -1,8 +1,12 @@
 """SQLite/FTS5 index over normalized session transcripts.
 
-The index is a cache. The trajectories stay the source of truth, every row is
-derived from :func:`~gptme_sessions.transcript.read_transcript`, and deleting
-the file loses nothing that ``gptme-sessions index`` cannot rebuild.
+The index is a cache. The trajectories stay the source of truth and every row
+is derived from :func:`~gptme_sessions.transcript.read_transcript`. Not every
+row can be rebuilt, though. ``gptme-sessions index`` reads only transcripts on
+disk, so once ``prune`` has removed a transcript its rows live only here:
+deleting the file loses them, even when a bundle still holds the bytes, and
+after ``prune --receipt`` there may be no local copy at all. ``--rebuild`` and
+a version change carry those rows across (see :mod:`.archived_rows`).
 
 A turn is cited as ``<session_id>:<seq>``, where ``seq`` is the turn's position
 in the normalized transcript. Trajectories are append-only in normal use, so a
@@ -834,8 +838,10 @@ def build_index(
     ``archives`` lists directories of sealed bundles (``seal --out``). A session
     whose transcript is gone but whose exact bytes sit in a verified bundle is
     marked ``archived_at`` and keeps its rows, across rebuilds too. If the
-    bundle cannot be verified the rows stay, unmarked. A session that was never
-    sealed is dropped as before.
+    bundle cannot be verified the rows stay, marked ``unverified:<timestamp>``,
+    so later builds keep them even without ``archives`` and the first build that
+    can read the bundle verifies them. A session that was never sealed is
+    dropped as before.
     """
     began = time.monotonic()
     # Use the same target for validation, locking, deletion and creation.

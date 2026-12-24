@@ -337,8 +337,9 @@ gptme-sessions sql "SELECT harness, count(*) FROM sessions GROUP BY 1"
 
 `index` puts every discovered transcript (gptme, Claude Code, Codex, Copilot, Pi, agy) into a SQLite
 FTS5 database, one row per turn. It is a cache of the transcripts on disk: delete it, or pass
-`--rebuild`, at any time. The exception is a session whose transcript has been pruned: once its bundle
-is gone too, its rows in the index are the last local copy, so a rebuild cannot bring them back.
+`--rebuild`, at any time, until you `prune`. `index` reads only transcripts on disk, so a pruned
+session's rows live only in the index. `--rebuild` carries them across, but deleting the file loses
+them, even when a bundle still holds the bytes. After `prune --receipt` there may be no local copy at all.
 Subagent transcripts that discovery does not list are not indexed.
 
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
@@ -681,20 +682,26 @@ gptme-sessions yield --since 14d --outcomes outcomes.jsonl [--outcomes more.json
 The package has two sides. Only the first is a dependency of gptme core and the session
 adapters:
 
-- **Transcript layer (read-only).** Finds harness session files and reads them:
+- **Transcript layer (no session-records).** Finds harness session files and reads them:
   `discovery`, `trajectory` (`parse_trajectory`, `detect_format`), `transcript`
   (`read_transcript`), `transcript_source`, `session_tree`, `search`, `session_index`,
   `github_refs`, `shell_parse`, the per-harness readers
   `agy`/`agy_transcript`/`pi`, and the `atif`/`letta` exporters. It never writes a
   session-record, and it imports nothing from the other side. `session_index` keeps a
-  derived SQLite cache of transcripts that `gptme-sessions index` can rebuild.
+  SQLite index of transcripts that `gptme-sessions index` can rebuild from disk, except the
+  rows of pruned sessions, which only the index holds. `archive` and `archived_rows`
+  (sealed bundles, and the rows kept for sessions that left the disk) belong here too.
+  The layer does write files: `seal` writes bundles and their manifests, and `prune` deletes
+  raw transcripts and bundles once a verified bundle or a receipt holds a copy. Both are
+  reader CLI commands.
 - **Records, analytics and run-loop ops (write).** The session-record ledger (`record`,
   `store`), grading and analysis (`signals`, `judge`, `classification`, `harm_detect`, `spans`,
   `cost`, `attribution`, `blame`) and agent run-loop helpers (`post_session`, `journal_path`,
   `dispatch_cause`, `thompson_sampling`, `lesson_events`). Every command that writes lives
-  here: `post-session`, `sync`, `annotate`, `append`, `regrade`, `repair-grades`,
-  `rotate`, `dedup`, `stamp-attempt-kind`, `auto-tag`, `judge --update-store` and
-  `classify --update-store`. Commands that only write an output file (`export --output`,
+  here except the transcript layer's `index`, `seal` and `prune`, which only touch the index,
+  bundles and transcripts. The ledger writers are `post-session`, `sync`, `annotate`,
+  `append`, `regrade`, `repair-grades`, `rotate`, `dedup`, `stamp-attempt-kind`, `auto-tag`,
+  `judge --update-store` and `classify --update-store`. Commands that only write an output file (`export --output`,
   `cost-attribution --output-jsonl/--output-markdown`) are reports, not ledger writers.
 
 `tests/test_transcript_layer_imports.py` enforces the boundary. `import gptme_sessions`
