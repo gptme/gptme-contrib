@@ -835,6 +835,10 @@ def _is_redirect_amp(tokens: list[str], i: int) -> bool:
 
 
 _PR_CREATE_WRAPPER = "safe-pr-create.sh"
+# A backslash-newline outside single quotes joins lines; an even run of
+# backslashes before the newline is escaped backslashes, and the newline stays.
+_LINE_CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # Pipes that only trim the creation output (`... 2>&1 | tail -3`).
 _OUTPUT_TRIMMERS = ("tail", "head", "cat")
 _TRIMMER_VALUE_OPTS = {
@@ -900,6 +904,7 @@ def has_pr_create_command(command: str) -> bool:
     Heredocs and mixed-command output cannot establish which command produced
     a URL. Prefer missing ambiguous evidence to crediting a read-only lookup.
     """
+    command = _LINE_CONTINUATION.sub(r"\1", command)
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
         lexer.whitespace = " \t\r"
@@ -927,7 +932,11 @@ def has_pr_create_command(command: str) -> bool:
             continue
         # Only a silent directory change may precede creation. Arbitrary prior
         # commands can print existing PR URLs into the same successful result.
-        prefix = tokens[:index]
+        # ``NAME=value`` words before the command only set its environment.
+        start = index
+        while start and _ASSIGNMENT.match(tokens[start - 1]):
+            start -= 1
+        prefix = tokens[:start]
         if prefix and not (
             len(prefix) == 3
             and prefix[0] == "cd"

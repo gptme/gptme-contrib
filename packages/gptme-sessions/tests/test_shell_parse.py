@@ -457,3 +457,30 @@ class TestHasPrCreateCommandTrimmerFileOperands:
         from gptme_sessions.shell_parse import has_pr_create_command
 
         assert has_pr_create_command(cmd) is expected
+
+
+class TestHasPrCreateCommandContinuationsAndEnv:
+    """Line continuations and ``NAME=value`` prefixes are still the final command."""
+
+    @pytest.mark.parametrize(
+        ("cmd", "expected"),
+        [
+            ("bash /h/safe-pr-create.sh \\\n  --repo a/b --title x", True),
+            ("gh pr create \\\n  --title x \\\n  --body y", True),
+            ("SKIP=1 /h/safe-pr-create.sh --repo a/b", True),
+            ("SKIP=1 GH_TOKEN=t bash /h/safe-pr-create.sh --repo a/b", True),
+            ("cd /tmp/w && SKIP=1 gh pr create --fill", True),
+            # Still rejected: a quoted mention followed by a lookup
+            ("rg 'gh pr create' x ; gh pr list", False),
+            # An escaped backslash before the newline leaves a real boundary
+            ("echo a\\\\\ngh pr create --fill", False),
+            # A substitution in the assignment is a prior command
+            ("X=$(gh pr list) gh pr create --fill", False),
+            ("SKIP=1 gh pr create --dry-run", False),
+            ("gh pr list \\\n; gh pr create --fill", False),
+        ],
+    )
+    def test_shapes(self, cmd, expected):
+        from gptme_sessions.shell_parse import has_pr_create_command
+
+        assert has_pr_create_command(cmd) is expected
