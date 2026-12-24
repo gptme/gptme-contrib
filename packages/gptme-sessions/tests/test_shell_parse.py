@@ -477,6 +477,8 @@ class TestHasPrCreateCommandContinuationsAndEnv:
             ("git add a\\\\\ngh pr create --fill", True),
             # A substitution in the assignment is a prior command
             ("X=$(gh pr list) gh pr create --fill", False),
+            ('X="$(gh pr view 5 --json url -q .url >&2)" gh pr create --fill', False),
+            ('SKIP=1 X="`cat url.txt >&2`" Y=2 gh pr create --fill', False),
             ("SKIP=1 gh pr create --dry-run", False),
             ("gh pr list \\\n; gh pr create --fill", False),
         ],
@@ -500,6 +502,7 @@ class TestHasPrCreateCommandAfterGitSteps:
             'WT=/tmp/w; git -C "$WT" push 2>&1; gh pr create --fill',
             "cd /tmp/w && git branch --unset-upstream 2>/dev/null || true && git push && gh pr create",
             "cd /tmp/w && git remote -v && git push && gh pr create --fill",
+            "git add -- a.py && git push --force-with-lease && gh pr create --fill",
         ],
     )
     def test_credited(self, cmd):
@@ -518,6 +521,11 @@ class TestHasPrCreateCommandAfterGitSteps:
             "git rebase -fx 'gh pr view 5 --json url -q .url' HEAD~1 && gh pr create --web",
             "git fetch --upload-pack=/tmp/print-url /tmp/repo && gh pr create --fill",
             "git branch --format='%(contents)' && gh pr create --fill",
+            # git accepts any unambiguous abbreviation of a long option
+            "git branch --form='%(contents)' && gh pr create --fill",
+            "git fetch --upload=/tmp/print-url /tmp/repo && gh pr create --fill",
+            "git push --rec /tmp/print-url /tmp/repo && gh pr create --fill",
+            "GIT_SSH_COMMAND=/tmp/print-url git fetch && gh pr create --fill",
             "git remote get-url p && gh pr create --fill",
             'X="$(gh pr view 5 --json url -q .url >&2)"; gh pr create --fill',
             'git commit -m "$(cat url.txt >&2)" && gh pr create --fill',

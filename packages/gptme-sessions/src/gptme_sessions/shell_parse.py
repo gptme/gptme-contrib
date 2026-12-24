@@ -904,6 +904,17 @@ def _raw_tokens(command: str) -> list[str]:
         return []
 
 
+def _has_substitution(token: str) -> bool:
+    """A substitution runs a command of its own, which can write to stderr."""
+    return "$(" in token or "`" in token
+
+
+def _is_arbitrary_output_option(arg: str) -> bool:
+    """True for these options and every abbreviation git accepts (``--form=...``)."""
+    name = arg.split("=", 1)[0]
+    return len(name) > 2 and any(opt.startswith(name) for opt in _GIT_ARBITRARY_OUTPUT)
+
+
 def _is_silent_step(step: list[str]) -> bool:
     """True when one simple command cannot print a line that is only a PR URL."""
     if any(
@@ -911,10 +922,11 @@ def _is_silent_step(step: list[str]) -> bool:
         for i, token in enumerate(step)
     ) or any(token in ("(", ")") or _paren_delta(token) for token in step):
         return False
-    # A substitution runs a command of its own, which can write to stderr.
-    if any("$(" in token or "`" in token for token in step):
+    if any(_has_substitution(token) for token in step):
         return False
     while step and _ASSIGNMENT.match(step[0]):
+        if step[0].startswith("GIT_"):
+            return False  # GIT_SSH_COMMAND and others name a program to run
         step = step[1:]
     if not step or step == ["true"]:
         return True
@@ -932,7 +944,7 @@ def _is_silent_step(step: list[str]) -> bool:
     return (
         bool(args)
         and args[0] in _GIT_NO_URL_LINE
-        and not any(arg.startswith(_GIT_ARBITRARY_OUTPUT) for arg in args[1:])
+        and not any(_is_arbitrary_output_option(arg) for arg in args[1:])
     )
 
 
@@ -994,7 +1006,11 @@ def has_pr_create_command(command: str) -> bool:
         # same successful result.
         # ``NAME=value`` words before the command only set its environment.
         start = index
-        while start and _ASSIGNMENT.match(tokens[start - 1]):
+        while (
+            start
+            and _ASSIGNMENT.match(tokens[start - 1])
+            and not _has_substitution(tokens[start - 1])
+        ):
             start -= 1
         if not _only_silent_steps(tokens[:start]):
             continue
