@@ -98,3 +98,48 @@ def test_new_parent_records_each_created_child_once(tmp_path, monkeypatch):
     spawned = meta(parent)["spawned_tasks"]
     assert len(spawned) == 2
     assert all((tmp_path / "tasks" / f"{name}.md").exists() for name in spawned)
+
+
+def test_rerun_links_children_left_by_an_interrupted_run(tmp_path, monkeypatch):
+    from gptodo import lifecycle
+
+    parent = setup(tmp_path, monkeypatch, "", children=())
+    with monkeypatch.context() as patch:
+
+        def killed(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        patch.setattr(lifecycle, "mutate_task", killed)
+        assert subtask("one", "two").exit_code != 0
+    assert "spawned_tasks" not in meta(parent)
+    child = (parent.parent / "one.md").read_text()
+
+    result = subtask("one", "two", "three")
+
+    assert result.exit_code == 0, result.output
+    assert "Added existing subtasks to parent: one, two" in result.output
+    assert meta(parent)["spawned_tasks"] == ["one", "two", "three"]
+    assert (parent.parent / "one.md").read_text() == child
+
+
+def test_rerun_with_nothing_to_repair_leaves_the_parent_alone(tmp_path, monkeypatch):
+    spawned = "spawned_tasks: [child-a, child-b]\ncoordination_mode: sequential\n"
+    parent = setup(tmp_path, monkeypatch, spawned)
+    before = parent.read_text()
+
+    result = subtask("child-a", "child-b")
+
+    assert "No subtasks created" in result.output
+    assert parent.read_text() == before
+
+
+@pytest.mark.parametrize("owner", ["", "spawned_from: other\n"])
+def test_existing_task_of_another_parent_is_not_linked(tmp_path, monkeypatch, owner):
+    parent = setup(tmp_path, monkeypatch, "", children=())
+    (parent.parent / "taken.md").write_text(f"---\nstate: todo\n{owner}---\n# taken\n")
+    before = parent.read_text()
+
+    result = subtask("taken")
+
+    assert "No subtasks created" in result.output
+    assert parent.read_text() == before

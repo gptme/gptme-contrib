@@ -7050,8 +7050,18 @@ def subtask_cmd(
         console.print(f"[red]Parent task not found: {parent_id}[/]")
         return
 
+    # A run that died before the parent update left children the parent does not list.
+    listed = parent_task.metadata.get("spawned_tasks") or []
+    listed = [str(t) for t in listed] if isinstance(listed, list) else [str(listed)]
+    unlisted_children = {
+        task.path.name
+        for task in tasks
+        if str(task.spawned_from) == parent_task.id and task.id not in listed
+    }
+
     # Create subtask files
     created_tasks = []
+    relinked_tasks = []
     for subtask_name in subtask_names:
         # Sanitize subtask name to filename
         filename = subtask_name.lower().replace(" ", "-").replace("_", "-")
@@ -7062,6 +7072,8 @@ def subtask_cmd(
 
         if subtask_path.exists():
             console.print(f"[yellow]Subtask already exists: {filename}[/]")
+            if filename in unlisted_children:
+                relinked_tasks.append(filename.removesuffix(".md"))
             continue
 
         # Create frontmatter for new subtask
@@ -7096,7 +7108,7 @@ def subtask_cmd(
         created_tasks.append(filename.replace(".md", ""))
         console.print(f"[green]Created subtask: {filename}[/]")
 
-    if not created_tasks:
+    if not created_tasks and not relinked_tasks:
         console.print("[yellow]No subtasks created[/]")
         return
 
@@ -7105,16 +7117,22 @@ def subtask_cmd(
     from yaml import YAMLError
 
     try:
-        _update_parent_task(parent_task.path, created_tasks, mode)
+        _update_parent_task(parent_task.path, [*relinked_tasks, *created_tasks], mode)
     except (TransitionError, OSError, YAMLError) as exc:
         raise click.ClickException(
             f"Could not update parent {parent_task.id}: {exc}. "
-            f"Created child files retained: {', '.join(created_tasks)}. "
-            "Repair the parent and add these IDs to spawned_tasks manually; "
-            "rerunning subtask skips existing child files."
+            f"Child files retained: {', '.join([*relinked_tasks, *created_tasks])}. "
+            "Repair the parent, then rerun the same command to add them to spawned_tasks."
         ) from exc
 
-    console.print(f"\n[bold green]Created {len(created_tasks)} subtasks from {parent_task.id}[/]")
+    if relinked_tasks:
+        console.print(
+            f"[green]Added existing subtasks to {parent_task.id}: {', '.join(relinked_tasks)}[/]"
+        )
+    if created_tasks:
+        console.print(
+            f"\n[bold green]Created {len(created_tasks)} subtasks from {parent_task.id}[/]"
+        )
     console.print(f"  Coordination mode: {mode}")
     console.print(f"  Isolation: {isolation}")
 
