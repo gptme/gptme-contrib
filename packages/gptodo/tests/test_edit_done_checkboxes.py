@@ -445,6 +445,15 @@ def test_fenced_example_is_not_a_subtask_anywhere(tmp_path, monkeypatch):
     assert '"total": 1' in listed.output, listed.output
 
 
+def test_unicode_line_separator_does_not_create_a_checkbox(tmp_path, monkeypatch):
+    """``\\u2028`` (pasted from a browser) is not a newline to ``--set-subtask``, so the gate must not count it."""
+    make_tasks(tmp_path, monkeypatch, {"task": "- [x] real\nnotes\u2028- [ ] ship release"})
+    listed = CliRunner().invoke(cli, ["list", "--json"])
+    assert '"total": 1' in listed.output, listed.output
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code == 0, result.output
+
+
 def test_checkbox_nested_in_a_numbered_item_blocks_completion(tmp_path, monkeypatch):
     """GitHub renders ``2. - [ ] step`` as a checkbox, so an open one is open work."""
     make_tasks(tmp_path, monkeypatch, {"task": "1. - [x] first\n2. - [ ] second"})

@@ -1232,7 +1232,9 @@ def count_subtasks(content: str, *, checklist_only: bool = False) -> SubtaskCoun
         # Completion gates count actual list entries, excluding prose and fenced
         # examples. Normalize titles so embedded checkbox examples do not count.
         entries = []
-        for _, line in unfenced_lines(content.splitlines()):
+        # split("\n") like resolve_subtask_lines: splitlines() also breaks on \u2028 etc.,
+        # which would count a checkbox the --set-subtask selector cannot find.
+        for _, line in unfenced_lines(content.split("\n")):
             item = re.match(rf"{_ITEM_PREFIX} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
             if item:
                 marker, title = item.groups()
