@@ -297,13 +297,22 @@ def _act_target_matches(
 
 
 def _ranked_elements(instruction: str) -> list[tuple[float, dict[str, Any]]]:
-    """Score the current page's elements; best first, zero scores dropped."""
+    """Score the current page's elements; best first, zero scores dropped.
+
+    The score only measures how much of the instruction a name covers, so
+    "Save" ties between "Save" and "Save and publish". Ties go to the name with
+    the fewest words the instruction does not mention, then to page order.
+    """
     snapshot = _aria_snapshot()
     elements = _parse_aria_to_elements(snapshot)
+    q_tokens = {t.lower() for t in re.findall(r"\w+", instruction)}
+
+    def extra_words(e: dict[str, Any]) -> int:
+        return len({t.lower() for t in re.findall(r"\w+", e["name"])} - q_tokens)
+
     scored = sorted(
         ((_score_match(instruction, e), e) for e in elements),
-        key=lambda x: x[0],
-        reverse=True,
+        key=lambda x: (-x[0], extra_words(x[1])),
     )
     return [(s, e) for s, e in scored if s > 0.0]
 

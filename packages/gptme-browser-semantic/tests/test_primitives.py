@@ -771,3 +771,34 @@ def test_observe_still_surfaces_zero_overlap_role_boost(
     stub = BrowserStub(['- button "Delete account" [ref=e1]\n'])
     _wire_stub(stub, monkeypatch)
     assert [r.selector for r in browser_observe("click Cancel")] == ["[ref=e1]"]
+
+
+# ---------------------------------------------------------------------------
+# Ranking ties: an exact name beats a longer one (gptme/gptme-contrib#3739)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "instruction", "selector"),
+    [
+        (
+            '- button "Save and publish" [ref=e1]\n- button "Save" [ref=e2]\n',
+            "Save",
+            "[ref=e2]",
+        ),
+        (
+            '- button "Sign in with Google" [ref=e1]\n- button "Sign in" [ref=e2]\n',
+            "click the Sign in button",
+            "[ref=e2]",
+        ),
+    ],
+)
+def test_exact_name_beats_longer_name(
+    monkeypatch: pytest.MonkeyPatch, snapshot: str, instruction: str, selector: str
+) -> None:
+    stub = BrowserStub([snapshot])
+    _wire_stub(stub, monkeypatch)
+    assert browser_observe(instruction, top_k=1)[0].selector == selector
+    result = browser_act(instruction, retry_on_stale=False)
+    assert result.success, result.message
+    assert stub.clicks == [selector]
