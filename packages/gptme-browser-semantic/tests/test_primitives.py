@@ -731,6 +731,20 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
             '- button "Click" [ref=e1]\n- button "Delete" [ref=e2]\n',
             "click the button",
         ),
+        # Dropping the article reopens the same hole unless the opener stays
+        # the verb: "click button" / "press button" on Click + Delete.
+        (
+            '- button "Click" [ref=e1]\n- button "Delete" [ref=e2]\n',
+            "click button",
+        ),
+        (
+            '- button "Click" [ref=e1]\n- button "Delete" [ref=e2]\n',
+            "press button",
+        ),
+        (
+            '- link "Home" [ref=e1]\n- link "About" [ref=e2]\n',
+            "open link",
+        ),
         # A descriptive word naming something else refuses even a page's only
         # button: the role-only fallback needs a query with no such word.
         ('- button "Delete account" [ref=e1]\n', "click the wrong button"),
@@ -775,6 +789,21 @@ def test_act_string_form_refuses_unnamed_element(
         (
             '- link "Home" [ref=e1]\n- button "Delete account" [ref=e2]\n',
             "click the button",
+            "[ref=e2]",
+        ),
+        (
+            '- link "Home" [ref=e1]\n- button "Delete account" [ref=e2]\n',
+            "click button",
+            "[ref=e2]",
+        ),
+        (
+            '- link "Home" [ref=e1]\n- button "Delete account" [ref=e2]\n',
+            "press button",
+            "[ref=e2]",
+        ),
+        (
+            '- button "Submit" [ref=e1]\n- link "Home" [ref=e2]\n',
+            "open link",
             "[ref=e2]",
         ),
         # The action word is itself the label.

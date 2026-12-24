@@ -306,14 +306,18 @@ def _act_target_matches(
     # label ("submit" for a "Submit" button), but only when it is all the name
     # says: "click" must not pick "Click here to delete".
     label = name_tokens - _FILLER_WORDS - _ROLE_WORDS
-    # "click the button": the lone action word is the verb, not a label, so a
-    # button named "Click" gets no head start over the page's other buttons.
-    # Only a word that opens the request is the verb: in "the submit button"
-    # or "submit button" it is the label, and the role-only rule must not
-    # pick a page's only button for it.
+    # "click the button" / "click button": the opening action word is the
+    # verb, not a label, so a button named "Click" gets no head start.
+    # "submit button" / "the submit button": submit is the label. A role
+    # word right after the opener blanks first only when that opener is
+    # not a request verb.
     words = [w for w in re.findall(r"\w+", query.lower()) if w not in _LEADING_WORDS]
     first = words[0] if words else ""
-    if len(words) > 1 and words[1] in _ROLE_WORDS:
+    if (
+        len(words) > 1
+        and words[1] in _ROLE_WORDS
+        and first not in _ACTION_WORDS - {"submit"}
+    ):
         first = ""
     verb_only = bool(q_tokens & _ROLE_WORDS) and descriptive == {first}
     if not verb_only and descriptive & name_tokens and label <= descriptive:
