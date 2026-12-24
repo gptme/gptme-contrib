@@ -144,3 +144,9 @@ def test_real_reply():
     }
     assert not bob.is_rejection(body.split("<!--")[0])
     assert [e["fp"] for e in bob.rejected_findings([root, reply])] == [fp]
+
+
+def test_other_stamp_keeps_an_earlier_rejection(w):
+    """``other`` states no decision, so it does not reopen a rejected finding."""
+    replies = ("This is a false positive.", f"Noted.\n\n{stamp('other')}")
+    assert len(w.rejected_findings(thread(*replies))) == 1

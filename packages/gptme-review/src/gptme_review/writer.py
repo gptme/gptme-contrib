@@ -1463,7 +1463,8 @@ def thread_rejects_finding(replies: Sequence[str], fp: str) -> bool:
         stamp = _closing_stamp(body)
         reason = stamp.get("reason")
         if str(stamp.get("fp")) == fp and reason in _DISPOSITION_REASONS:
-            rejected = reason in _SUPPRESSING_REASON_TUPLE
+            if reason != "other":  # no decision: keep what was decided before
+                rejected = reason in _SUPPRESSING_REASON_TUPLE
         elif is_rejection(_disposition_re().sub("", body)):
             rejected = True
     return rejected
