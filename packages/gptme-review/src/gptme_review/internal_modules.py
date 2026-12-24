@@ -20,8 +20,12 @@ _INTERNAL_TITLE_RE = re.compile(
 )
 _SURFACE_RE = re.compile(
     r"\bToolSpec\(|\bHookSpec\b|\bregister\w*\(|\bdef register\b|@command\(|"
-    r"@click\.|\bimport click\b|\bBlueprint\(|@\w+\.(?:route|get|post|put|delete)\(|"
+    r"@click\.|\b(?:import|from) (?:click|argparse|typer)\b|\bBlueprint\(|"
+    r"@\w+\.(?:route|get|post|put|delete)\(|"
     r"\benviron\b|\bgetenv\b|\bget_env\w*\("
+)
+_ENTRY_POINT_RE = re.compile(
+    r"^\s*[\"']?[\w.-]+[\"']?\s*=\s*[\"'][\w.]+:\w+|\bscripts\]|entry-points|plugins"
 )
 _NAMED_ENV_READ_RE = re.compile(
     r"\b(?:environ(?:\.get\(|\[)|getenv\(|get_env\w*\()\s*([\"'])\w+\1"
@@ -41,7 +45,10 @@ def _path(entry: Mapping[str, Any]) -> str:
 
 
 def _is_product(path: str) -> bool:
-    return path.startswith("gptme/") and path.endswith(".py")
+    # pyproject.toml registers console scripts and plugins.
+    return path == "pyproject.toml" or (
+        path.startswith("gptme/") and path.endswith(".py")
+    )
 
 
 def new_modules_are_internal(
@@ -79,6 +86,8 @@ def new_modules_are_internal(
         if path not in new_modules and not _is_product(path):
             continue
         for line in added:
+            if path == "pyproject.toml" and _ENTRY_POINT_RE.search(line):
+                return False
             if not _SURFACE_RE.search(line):
                 continue
             if _SURFACE_RE.search(_NAMED_ENV_READ_RE.sub("", line)):

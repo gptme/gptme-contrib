@@ -34,6 +34,8 @@ def test_feature_and_breaking_titles_are_not(title: str) -> None:
         "tool = ToolSpec(",
         '@api.route("/avatar")',
         "import click",
+        "from click import option, command as cmd",
+        "import argparse",
         'os.environ.get("GPTME_BASH")',
         'config.get_env_bool("GPTME_X")',
     ],
@@ -89,9 +91,12 @@ def _edit(path: str, line: str, sign: str) -> dict:
 @pytest.mark.parametrize(
     ("path", "line", "internal"),
     [
-        ("gptme/hooks/__init__.py", 'register_hook("x", HookType.STEP, x)', False),
+        ("gptme/hooks/__init__.py", 'register_hook("x", kind, x)', False),
         ("gptme/commands/__init__.py", 'register_command("x", cmd_x)', False),
         ("gptme/chat.py", 'os.environ["GPTME_NEW"]', False),
+        ("pyproject.toml", 'gptme-foo = "gptme.foo:main"', False),
+        ("pyproject.toml", "[project.scripts]", False),
+        ("pyproject.toml", 'foo = "^1.2"', True),
         ("gptme/hooks/__init__.py", "from ._new import check", True),
         ("tests/test_new.py", 'monkeypatch.setenv("X", os.environ["Y"])', True),
     ],
