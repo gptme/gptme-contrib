@@ -1132,6 +1132,21 @@ def test_edit_reports_a_change_to_a_value_with_markup(tmp_path: Path, monkeypatc
     assert _meta(path)["success_criterion"] == "ls [a-z]"
 
 
+def test_edit_can_repair_a_state_with_markup(tmp_path: Path, monkeypatch) -> None:
+    """edit is how such a task gets fixed, so it must explain the refusal and accept --force."""
+    (tmp_path / ".git").mkdir()
+    path = _write(tmp_path / "tasks", "t", state="st[/]x")
+    monkeypatch.chdir(tmp_path)
+
+    refused = CliRunner().invoke(cli, ["edit", "t", "--set", "state", "todo"])
+    assert isinstance(refused.exception, SystemExit), refused.exception
+    assert "st[/]x → todo. Terminal states are sticky" in refused.output
+
+    forced = CliRunner().invoke(cli, ["edit", "t", "--set", "state", "todo", "--force"])
+    assert forced.exit_code == 0, forced.exception
+    assert _meta(path)["state"] == "todo"
+
+
 @pytest.mark.parametrize("tracking", ["ref[/]x", "o/r#1"], ids=["bad-ref", "out-of-sync"])
 def test_sync_table_keeps_markup_from_task_files(
     tmp_path: Path, monkeypatch, tracking: str
@@ -1182,6 +1197,7 @@ def test_non_string_state_or_priority_still_displays(
     monkeypatch.chdir(tmp_path)
     result = CliRunner().invoke(cli, [command, "odd-task"])
     assert result.exit_code == 0, result.exception
+    assert "not found" not in result.output.lower()
 
 
 @pytest.mark.parametrize("apply_fails", [False, True], ids=["dry-run", "failed-apply"])

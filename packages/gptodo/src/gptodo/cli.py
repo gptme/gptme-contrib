@@ -2620,7 +2620,7 @@ def edit(
         elif click_error:
             raise click.ClickException(message)
         else:
-            console.print(f"[red]{message}[/]")
+            console.print(f"[red]{_plain(message)}[/]")
         raise SystemExit(1)
 
     repo_root = find_repo_root(Path.cwd())
@@ -2785,7 +2785,7 @@ def edit(
                     console.print("[red]Refusing to reopen terminal state(s) without --force:[/]")
                     for tname, cur, target in terminal_reopens:
                         console.print(
-                            f"  {tname}: {cur} → {target}. Terminal states are sticky "
+                            f"  {tname}: {_plain(cur)} → {target}. Terminal states are sticky "
                             "by design; use --force if you really mean it."
                         )
                     refuse(
@@ -2833,7 +2833,7 @@ def edit(
                 if (terminal_reopens or other_illegal) and force:
                     console.print("[yellow]--force: proceeding with illegal transition(s):[/]")
                     for tname, cur, target in terminal_reopens + other_illegal:
-                        console.print(f"  {tname}: {cur} → {target} (forced)")
+                        console.print(f"  {tname}: {_plain(cur)} → {target} (forced)")
         elif field_spec["type"] == "date":
             # wait: accepts YYYY-MM-DD or YYYY-MM-DDTHH:MM; other date fields store full ISO datetime
             if field == "wait":
