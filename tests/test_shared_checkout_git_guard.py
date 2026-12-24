@@ -1075,3 +1075,67 @@ def test_not_yet_created_directory_uses_its_parent_repo(tmp_path):
         ["git", "-C", str(repo), "config", "safety.sharedCheckout", "true"], check=True
     )
     assert guard.is_shared_checkout(repo / "sub" / "deeper") is True
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "cd {wt} || exit 1\ngit reset --hard",
+        "cd {wt} || exit\ngit reset --hard",
+        "cd {wt} || exit 1; git reset --hard",
+        "cd {wt} || exit 1 && git reset --hard",
+        "cd {wt} &&\ngit reset --hard",
+        "pushd {wt} || exit 1\ngit reset --hard",
+        "cd {wt} 2>/dev/null || exit 1\nexport A=b\ngit reset --hard",
+    ],
+)
+def test_cd_or_exit_means_later_commands_run_in_the_target(tmp_path, template):
+    shared, other = tmp_path / "shared", tmp_path / "other"
+    shared.mkdir()
+    other.mkdir()
+
+    reason = guard.detect(
+        template.format(wt=other),
+        shared,
+        shared_checkout=lambda p: p == shared,
+        stash_stack_shared=lambda p: False,
+        autostash=lambda p, sub: False,
+    )
+
+    assert reason is None
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        # The failure branch doesn't leave the shell.
+        "cd {wt} || echo no\ngit reset --hard",
+        "cd {wt} || return 1\ngit reset --hard",
+        "cd {wt} || exit 1 | cat\ngit reset --hard",
+        "cd {wt} || exit 1 &\ngit reset --hard",
+        "cd {wt} || exit 1 && true &\ngit reset --hard",
+        "cd {wt} || exit 1 && true || git reset --hard",
+        # The `cd` itself may not run here.
+        "true || cd {wt} || exit 1\ngit reset --hard",
+        "true ||\ncd {wt} || exit 1\ngit reset --hard",
+        "(true) || cd {wt} || exit 1\ngit reset --hard",
+        "true | cd {wt} || exit 1\ngit reset --hard",
+        "if false; then\ncd {wt} || exit 1\nfi\ngit reset --hard",
+        "f() {{\ncd {wt} || exit 1\n}}\ngit reset --hard",
+        "(cd {wt} || exit 1)\ngit reset --hard",
+    ],
+)
+def test_cd_or_exit_exception_stays_narrow(tmp_path, template):
+    shared, other = tmp_path / "shared", tmp_path / "other"
+    shared.mkdir()
+    other.mkdir()
+
+    reason = guard.detect(
+        template.format(wt=other),
+        shared,
+        shared_checkout=lambda p: p == shared,
+        stash_stack_shared=lambda p: False,
+        autostash=lambda p, sub: False,
+    )
+
+    assert reason is not None
