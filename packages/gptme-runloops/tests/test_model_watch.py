@@ -281,8 +281,9 @@ def test_a_bad_publish_time_does_not_stop_the_dispatch(tmp_path: Path, created) 
     assert calls[0][-1] == "New model listed: claude-opus-5.6 (publish time unknown)"
 
 
-def test_a_catalog_row_with_a_non_string_id_is_skipped(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("row", [{"id": 7}, {"created": 1}, None, "a/c"])
+def test_a_malformed_catalog_row_is_skipped(tmp_path, monkeypatch, row) -> None:
     catalog = tmp_path / "models.json"
-    catalog.write_text(json.dumps({"data": [{"id": 7}, {"id": "a/b", "created": 1}]}))
+    catalog.write_text(json.dumps({"data": [row, {"id": "a/b", "created": 1}]}))
     monkeypatch.setattr(model_watch, "CATALOG_URL", catalog.as_uri())
     assert model_watch.fetch_catalog() == {"a/b": 1}

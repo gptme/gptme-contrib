@@ -61,7 +61,11 @@ def fetch_catalog() -> dict[str, int | None]:
         with urllib.request.urlopen(request, timeout=30) as response:
             entries = json.load(response)["data"]
         # Skip an entry without a usable id: one bad row must not stop the poll.
-        return {e["id"]: e.get("created") for e in entries if isinstance(e["id"], str)}
+        return {
+            e["id"]: e.get("created")
+            for e in entries
+            if isinstance(e, dict) and isinstance(e.get("id"), str)
+        }
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise WatchError(f"cannot read catalog {url}: {exc!r}") from exc
 
