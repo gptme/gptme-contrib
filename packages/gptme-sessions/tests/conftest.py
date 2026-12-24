@@ -155,7 +155,7 @@ def isolate_session_index(
 
 @pytest.fixture
 def recursive_json(monkeypatch: pytest.MonkeyPatch) -> str:
-    """A JSON payload that makes ``json.loads`` raise ``RecursionError``.
+    """A JSON payload that makes ``json.loads`` and ``JSONDecoder.decode`` raise ``RecursionError``.
 
     A fixed nesting depth cannot reliably overflow the decoder: from 3.15 on the
     limit follows the available C stack, so 100k levels still parse under a
@@ -174,4 +174,14 @@ def recursive_json(monkeypatch: pytest.MonkeyPatch) -> str:
         return real_loads(s, *args, **kwargs)
 
     monkeypatch.setattr(json, "loads", loads)
+
+    # Loaders that keep one strict decoder call ``decode`` and never reach ``json.loads``.
+    real_decode = json.JSONDecoder.decode
+
+    def decode(self, s, *args, **kwargs):
+        if isinstance(s, str) and payload in s:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_decode(self, s, *args, **kwargs)
+
+    monkeypatch.setattr(json.JSONDecoder, "decode", decode)
     return payload

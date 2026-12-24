@@ -18,8 +18,7 @@ from .agy import is_agy_native, is_agy_records, restore_truncated_fields
 from .pi import (
     PiSessionFormatError,
     is_pi_session_header,
-    parse_finite_json_float,
-    reject_nonfinite_json,
+    loads_strict_json,
     validate_pi_records,
 )
 
@@ -111,11 +110,7 @@ def _lenient_json_object(raw_line: bytes) -> dict | None:
     instead of silently accepting the file as a different harness.
     """
     try:
-        record = json.loads(
-            raw_line.decode("utf-8", errors="replace"),
-            parse_constant=reject_nonfinite_json,
-            parse_float=parse_finite_json_float,
-        )
+        record = loads_strict_json(raw_line.decode("utf-8", errors="replace"))
     except (json.JSONDecodeError, ValueError, RecursionError):
         return None
     return record if isinstance(record, dict) else None
@@ -206,11 +201,7 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
                 if not line:
                     continue
                 try:
-                    record = json.loads(
-                        line,
-                        parse_constant=reject_nonfinite_json,
-                        parse_float=parse_finite_json_float,
-                    )
+                    record = loads_strict_json(line)
                 except json.JSONDecodeError as exc:
                     if pi_session:
                         raise PiSessionFormatError(

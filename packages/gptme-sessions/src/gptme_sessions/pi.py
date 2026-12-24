@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Iterable
+from typing import Any
 
 from .cc_usage import _served_model_fields, _served_model_value
 from .cc_usage import token_counter as _as_int
@@ -44,6 +46,24 @@ def parse_finite_json_float(value: str) -> float:
     if not math.isfinite(parsed):
         raise ValueError(f"JSON number is not finite: {value}")
     return parsed
+
+
+_STRICT_JSON_DECODER = json.JSONDecoder(
+    parse_constant=reject_nonfinite_json, parse_float=parse_finite_json_float
+)
+
+
+def loads_strict_json(text: str) -> Any:
+    """``json.loads(text)`` with NaN, infinities and out-of-range floats rejected.
+
+    Same result and errors as ``json.loads(text, parse_constant=reject_nonfinite_json,
+    parse_float=parse_finite_json_float)``, but the decoder is built once: the
+    keyword form makes ``json.loads`` allocate a new one for every line.
+    """
+    if text.startswith("\ufeff"):
+        # json.loads rejects a BOM before decoding; JSONDecoder.decode does not.
+        raise json.JSONDecodeError("Unexpected UTF-8 BOM (decode using utf-8-sig)", text, 0)
+    return _STRICT_JSON_DECODER.decode(text)
 
 
 def is_pi_session_header(record: object) -> bool:

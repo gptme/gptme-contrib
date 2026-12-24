@@ -27,8 +27,7 @@ from .pi import (
     PiSessionFormatError,
     active_pi_records,
     is_pi_session_header,
-    parse_finite_json_float,
-    reject_nonfinite_json,
+    loads_strict_json,
     validate_pi_records,
 )
 
@@ -230,11 +229,7 @@ def _get_pi_sessions_dir() -> Path:
         ("project", Path.cwd() / ".pi" / "settings.json"),
     ):
         try:
-            settings = json.loads(
-                settings_path.read_text(encoding="utf-8-sig"),
-                parse_constant=reject_nonfinite_json,
-                parse_float=parse_finite_json_float,
-            )
+            settings = loads_strict_json(settings_path.read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
             continue
         except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
@@ -324,11 +319,7 @@ def _quick_pi_header(jsonl_path: Path) -> dict | None:
             first_line = session_file.readline(8192).strip()
         if not first_line:
             return None
-        header = json.loads(
-            first_line,
-            parse_constant=reject_nonfinite_json,
-            parse_float=parse_finite_json_float,
-        )
+        header = loads_strict_json(first_line)
         return header if is_pi_session_header(header) else None
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
@@ -843,11 +834,7 @@ def _load_pi_native_records(jsonl_path: Path) -> list[dict] | None:
         if not line:
             continue
         try:
-            record = json.loads(
-                line,
-                parse_constant=reject_nonfinite_json,
-                parse_float=parse_finite_json_float,
-            )
+            record = loads_strict_json(line)
         except json.JSONDecodeError as exc:
             if pi_session and incomplete_tail and line_number == len(lines):
                 logger.warning(
@@ -1046,6 +1033,19 @@ def _codex_session_name(stem: str) -> str | None:
     return stem[:8] if stem else None
 
 
+def pi_session_name(active_records: list[dict]) -> str | None:
+    """Name a Pi session from its active branch (header first): the latest
+    non-empty ``session_info`` name, else the header ID."""
+    for entry in reversed(active_records[1:]):
+        if entry.get("type") != "session_info":
+            continue
+        name = entry.get("name")
+        if isinstance(name, str) and name:
+            return name
+    session_id = active_records[0].get("id")
+    return session_id if isinstance(session_id, str) and session_id else None
+
+
 def extract_session_name(harness: str, path: Path) -> str | None:
     """Extract a human-readable session name from a discovered session path.
 
@@ -1088,14 +1088,7 @@ def extract_session_name(harness: str, path: Path) -> str | None:
         records = _load_pi_native_records(path)
         if records is None:
             return None
-        for entry in reversed(active_pi_records(records)[1:]):
-            if entry.get("type") != "session_info":
-                continue
-            name = entry.get("name")
-            if isinstance(name, str) and name:
-                return name
-        session_id = records[0].get("id")
-        return session_id if isinstance(session_id, str) and session_id else None
+        return pi_session_name(active_pi_records(records))
     return None
 
 

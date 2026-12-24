@@ -22,6 +22,7 @@ from .agy import agy_model, agy_session_id
 from .discovery import (
     extract_project,
     extract_session_name,
+    pi_session_name,
 )
 from .pi import active_pi_records, pi_content_text
 from .pi import extract_usage_pi
@@ -1635,8 +1636,14 @@ def read_transcript(path: Path, *, include_reasoning: bool = False) -> SessionTr
         file_modified_at = _ts_str(datetime.fromtimestamp(path.stat().st_mtime, timezone.utc))
 
     # Extract session metadata from path
-    session_name = extract_session_name(harness, path)
-    project = extract_project(harness, path)
+    # Pi's name and project come from the rows already read; asking discovery
+    # would re-read and re-validate the whole file.
+    if fmt == "pi":
+        session_name = pi_session_name(source.active_rows)
+        project = None
+    else:
+        session_name = extract_session_name(harness, path)
+        project = extract_project(harness, path)
 
     pi_usage: dict[str, object] | None = None
     pi_active_records: list[dict] | None = None
