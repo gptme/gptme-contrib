@@ -230,6 +230,108 @@ if frontmatter is None:
     frontmatter = _CompatModule()
 
 
+_YAML_SPECIAL_WORDS = frozenset({"true", "false", "yes", "no", "on", "off", "null", "y", "n"})
+_FAST_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+
+
+def _fast_parse_scalar(raw: str) -> str | None:
+    """Parse a simple YAML string scalar without invoking PyYAML, or return None."""
+    if not raw:
+        return None
+    first = raw[0]
+    if first == "'":
+        if len(raw) >= 2 and raw[-1] == "'" and "'" not in raw[1:-1]:
+            return raw[1:-1]
+        return None
+    if first == '"':
+        if len(raw) >= 2 and raw[-1] == '"' and "\\" not in raw[1:-1] and '"' not in raw[1:-1]:
+            return raw[1:-1]
+        return None
+    if not (first.isascii() and (first.isalpha() or first == "_")):
+        return None
+    if raw.lower() in _YAML_SPECIAL_WORDS:
+        return None
+    if ": " in raw or " #" in raw or raw.endswith(":"):
+        return None
+    return raw
+
+
+def _fast_parse_frontmatter(text: str) -> tuple[dict[str, Any], str] | None:
+    """Fast-path parser for flat key/value and simple list YAML frontmatter.
+
+    Returns ``(metadata, body)`` matching ``python-frontmatter.loads`` when the
+    frontmatter uses only simple string scalars and flat string lists, or
+    ``None`` to fall back to the full PyYAML parser.
+    """
+    if not text.startswith("---\n"):
+        return None
+    end = text.find("\n---", 3)
+    if end == -1:
+        return None
+    after = end + 4
+    if after < len(text) and text[after] != "\n":
+        return None
+
+    raw_meta = text[4:end]
+    if "\r" in raw_meta:
+        return None
+
+    metadata: dict[str, Any] = {}
+    current_list: list[str] | None = None
+    pending_key: str | None = None
+
+    for line in raw_meta.split("\n"):
+        if not line:
+            continue
+        first = line[0]
+        if first in ("#", "\t"):
+            return None
+        if line.startswith("  - ") or line.startswith("- "):
+            if pending_key is not None:
+                current_list = []
+                metadata[pending_key] = current_list
+                pending_key = None
+            if current_list is None:
+                return None
+            item_raw = line[4:].strip() if first == " " else line[2:].strip()
+            item_val = _fast_parse_scalar(item_raw)
+            if item_val is None:
+                return None
+            current_list.append(item_val)
+            continue
+        if first == " ":
+            return None
+        if pending_key is not None:
+            # Key with empty value followed by another key -> let PyYAML handle null
+            return None
+        current_list = None
+        colon = line.find(":")
+        if colon <= 0:
+            return None
+        key = line[:colon]
+        if not _FAST_KEY_RE.match(key) or key in metadata:
+            return None
+        rest = line[colon + 1 :]
+        if not rest or not rest.strip():
+            pending_key = key
+            continue
+        if rest[0] != " ":
+            return None
+        val_raw = rest.strip()
+        if val_raw == "[]":
+            metadata[key] = []
+        else:
+            val = _fast_parse_scalar(val_raw)
+            if val is None:
+                return None
+            metadata[key] = val
+
+    if pending_key is not None:
+        return None
+
+    return metadata, text[after:].strip()
+
+
 class _BomTolerant:
     """Strip a leading UTF-8 BOM before parsing.
 
@@ -247,6 +349,11 @@ class _BomTolerant:
     def loads(self, text: Any, **kwargs: Any) -> Any:
         if isinstance(text, str):
             text = text.removeprefix(_BOM)
+            if not kwargs and hasattr(self._module, "YAMLHandler"):
+                fast = _fast_parse_frontmatter(text)
+                if fast is not None:
+                    metadata, body = fast
+                    return self._module.Post(body, **metadata)
         return self._module.loads(text, **kwargs)
 
     def load(self, fd: Any, encoding: str = "utf-8", **kwargs: Any) -> Any:

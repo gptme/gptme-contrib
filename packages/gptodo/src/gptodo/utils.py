@@ -1150,6 +1150,13 @@ def check_links(content: str, task_path: Path, repo_root: Path) -> List[str]:
 # "version 2. [x]" or "a + [ ] b" never counts.
 _BULLET_OR_NUMBER = r"(?:[-*+]|\d+[.)])"
 _ITEM_MARKER = r"(?:-|(?m:^)[ \t]*(?:>[ \t]*)?(?:[*+]|\d+[.)]))"
+_SUBTASK_SINGLE_PASS_RE = re.compile(
+    rf"(?P<skip_line>^[ \t]*(?:>[ \t]*)?{_BULLET_OR_NUMBER} \[(?:-|SKIP)\][^\n]*)"
+    rf"|(?P<struck>{_ITEM_MARKER} \[[ x]\]\s*~~.+?~~)"
+    rf"|(?P<done>{_ITEM_MARKER} (?:\[x\]|✅))"
+    rf"|(?P<pending>{_ITEM_MARKER} (?:\[ \]|🏃))",
+    re.MULTILINE,
+)
 
 
 def _fence_opening(line: str) -> re.Match[str] | None:
@@ -1230,29 +1237,17 @@ def count_subtasks(content: str, *, checklist_only: bool = False) -> SubtaskCoun
                 entries.append(f"- {marker} {title}")
         content = "\n".join(entries)
 
-    # Strip bare-skip and [SKIP] lines before scanning for completed/pending
-    # markers so a title like "- [-] Use - [ ] thing (deferred: X)" does not
-    # produce a spurious pending count from the "- [ ]" inside the title.
-    content_without_skips = re.sub(
-        rf"^\s*(?:>\s*)?{_BULLET_OR_NUMBER} \[(?:-|SKIP)\].*$",
-        "",
-        content,
-        flags=re.MULTILINE,
-    )
-    completed = len(re.findall(rf"{_ITEM_MARKER} (\[x\]|✅)", content_without_skips))
-    pending = len(re.findall(rf"{_ITEM_MARKER} (\[ \]|🏃)", content_without_skips))
-    # Strikethrough-form skips are already counted above (they use [x] / [ ]),
-    # so move them out of completed/pending rather than double-counting.
-    struck_done = len(re.findall(rf"{_ITEM_MARKER} \[x\]\s*~~.+?~~", content_without_skips))
-    struck_pending = len(re.findall(rf"{_ITEM_MARKER} \[ \]\s*~~.+?~~", content_without_skips))
-    completed -= struck_done
-    pending -= struck_pending
-    skipped = (
-        len(re.findall(rf"^\s*(?:>\s*)?{_BULLET_OR_NUMBER} \[-\]", content, re.MULTILINE))
-        + len(re.findall(rf"^\s*(?:>\s*)?{_BULLET_OR_NUMBER} \[SKIP\]", content, re.MULTILINE))
-        + struck_done
-        + struck_pending
-    )
+    completed = 0
+    pending = 0
+    skipped = 0
+    for match in _SUBTASK_SINGLE_PASS_RE.finditer(content):
+        kind = match.lastgroup
+        if kind == "done":
+            completed += 1
+        elif kind == "pending":
+            pending += 1
+        else:
+            skipped += 1
     return SubtaskCount(completed, completed + pending + skipped, skipped)
 
 
