@@ -213,10 +213,34 @@ _ABBREVIATIONS = frozenset(
 # Markdown structure dropped before prose sentence analysis so bullet lists,
 # headings, blockquotes, and table rows don't masquerade as clipped sentences.
 _NON_PROSE_LINE = re.compile(r"^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\|)")
+# The subset of those that can hold further paragraphs after a blank line.
+_LIST_ITEM = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s)")
+# Marker and the spaces after it: their width puts the item's content column.
+_LIST_MARKER = re.compile(r"^\s*([-*+]|\d+[.)])( +)")
+
+
+def _list_content_col(expanded: str, indent: int) -> int:
+    """Column where a list item's text starts (tabs already expanded).
+
+    A paragraph after a blank line stays in the item only when indented to this
+    column. CommonMark counts 1-4 spaces after the marker; 5 or more (or none)
+    is an indented code block / empty item, so the content starts 1 after it.
+    """
+    m = _LIST_MARKER.match(expanded)
+    if not m:
+        return indent + 2
+    spaces = len(m.group(2))
+    return indent + len(m.group(1)) + (spaces if spaces <= 4 else 1)
+
+
 # A fence opens with 3+ backticks or tildes and only closes with the same
 # character and at least the same length, so tilde fences and four-backtick
 # examples are honoured (a shorter inner fence does not end the outer block).
-_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+# The closing line must be the marker alone: "```python" inside a ```text block
+# is content, not a close. A backtick fence's info string cannot contain
+# backticks, so a line starting with an inline ```span``` opens nothing.
+_FENCE = re.compile(r"^\s*(`{3,}(?=[^`]*$)|~{3,})")
+_FENCE_CLOSE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
 
 
 def _ends_with_abbreviation(sentence: str) -> bool:
@@ -254,41 +278,57 @@ def _prose_blocks(text: str) -> list[list[str]]:
     """Split text into blocks of contiguous prose lines.
 
     Code fences (backtick or tilde, any length), headings, list items (with
-    their indented continuation lines), blockquotes, tables and blank lines end
-    a block. Cadence streaks do not
-    cross a block boundary: a heading-separated journal where every section is
-    one sentence must not read as one run of clipped sentences.
+    their indented continuation lines and paragraphs), blockquotes, tables and
+    blank lines end a block. Cadence streaks do not cross a block boundary: a
+    heading-separated journal where every section is one sentence must not read
+    as one run of clipped sentences.
     """
     blocks: list[list[str]] = []
     current: list[str] = []
     fence: tuple[str, int] | None = None
-    in_item = False  # inside a list item / quote: indented lines continue it
+    # Indented lines right after a list item, quote, heading or table continue
+    # it, up to a blank line. A list item also owns later paragraphs that are
+    # indented to its content column.
+    in_block = False
+    item_col: int | None = None  # marker column of the outermost open item
+    content_col = 0  # column where that item's text starts
     for line in text.splitlines():
         stripped = line.strip()
-        fence_match = _FENCE.match(line)
         if fence is not None:
-            if (
-                fence_match
-                and fence_match.group(1)[0] == fence[0]
-                and len(fence_match.group(1)) >= fence[1]
-            ):
+            close = _FENCE_CLOSE.match(line)
+            if close and close.group(1)[0] == fence[0] and len(close.group(1)) >= fence[1]:
                 fence = None
             continue
+        fence_match = _FENCE.match(line)
+        expanded = line.expandtabs(4)  # Markdown counts a tab as 4 columns
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        outside_item = item_col is not None and indent < content_col
         if fence_match:
             fence = (fence_match.group(1)[0], len(fence_match.group(1)))
             if current:
                 blocks.append(current)
                 current = []
+            if not indent:
+                in_block = False
+            if outside_item:
+                item_col = None
             continue
         if not stripped or _NON_PROSE_LINE.match(line):
             if current:
                 blocks.append(current)
                 current = []
-            in_item = bool(stripped)
+            in_block = bool(stripped)
+            if _LIST_ITEM.match(line):
+                if item_col is None or indent <= item_col:
+                    item_col = indent
+                    content_col = _list_content_col(expanded, indent)
+            elif stripped and outside_item:
+                item_col = None
             continue
-        if in_item and line[0] in " \t":
-            continue  # hard-wrapped continuation of the previous list item
-        in_item = False
+        if indent and (in_block or (item_col is not None and not outside_item)):
+            continue  # continuation of the previous list item or quote
+        in_block = False
+        item_col = None
         current.append(stripped)
     if current:
         blocks.append(current)
