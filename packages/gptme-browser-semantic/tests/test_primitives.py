@@ -723,6 +723,8 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         # One shared word is not a name: each side adds its own (review finding).
         ('- button "Delete account" [ref=e1]\n', "cancel my account"),
         ('- button "Delete account" [ref=e1]\n', "click the Delete project button"),
+        # An action word is a label only when it is the whole label.
+        ('- button "Click here to delete" [ref=e1]\n', "click"),
         # A locative word ("here") is not identifying either.
         (
             '- button "Click here to delete" [ref=e1]\n',

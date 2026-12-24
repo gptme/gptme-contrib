@@ -299,8 +299,10 @@ def _act_target_matches(
             name_content <= q_tokens or content <= name_tokens
         )
     # Only action, role and filler words. An action word can itself be the
-    # label ("submit" for a "Submit" button).
-    if descriptive & name_tokens:
+    # label ("submit" for a "Submit" button), but only when it is all the name
+    # says: "click" must not pick "Click here to delete".
+    label = name_tokens - _FILLER_WORDS - _ROLE_WORDS
+    if descriptive & name_tokens and label <= descriptive:
         return True
     role = element["role"].lower()
     return role in q_tokens and sum(e["role"].lower() == role for e in elements) == 1
