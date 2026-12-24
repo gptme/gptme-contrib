@@ -240,3 +240,15 @@ def test_archived_dependency_does_not_resolve_to_archive_readme(tmp_path: Path) 
         assert not lazy.has_archived("README"), preserve
         assert lazy.get("README") is None, preserve
         assert lazy.get("done") is not None, preserve
+
+
+def test_load_tasks_single_file_readme_is_not_a_task(tmp_path: Path) -> None:
+    """gptme/gptme-contrib#3807 review: `gptodo check tasks/README.md` loads the
+    path via single_file=, which must agree with the directory sweep."""
+    (tmp_path / "README.md").write_text("# notes\n")
+    (tmp_path / "real.md").write_text("---\nstate: todo\ncreated: 2026-12-01\n---\n# real\n")
+
+    errors: list[tuple[Path, str]] = []
+    assert load_tasks(tmp_path, single_file=tmp_path / "README.md", errors_out=errors) == []
+    assert errors == []
+    assert [t.name for t in load_tasks(tmp_path, single_file=tmp_path / "real.md")] == ["real"]

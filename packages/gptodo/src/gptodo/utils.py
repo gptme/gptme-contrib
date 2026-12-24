@@ -1521,6 +1521,9 @@ def load_tasks(
         if not single_file.exists():
             logging.error(f"File not found: {single_file}")
             return []
+        # An explicit README.md is still not a task (`gptodo check tasks/README.md`)
+        if single_file.name in CONFIGS["tasks"].special_files:
+            return []
         files = [single_file]
     else:
         # Determine glob pattern based on recursive flag
