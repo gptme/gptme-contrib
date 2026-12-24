@@ -201,6 +201,54 @@ LISTING = json.dumps([{"html_url": COMMENT_URL}, {"html_url": REVIEW_URL}])
         # permalink only (the second post failed), so the url-count check cannot
         # reject it and only the command gate's `posts == 1` rule can
         ("gh pr comment 7 -b a && gh pr comment 8 -b b", COMMENT_URL + "\n"),
+        # a failed post beside something that can still print a foreign permalink
+        ("gh pr comment 7 -b x 2>/dev/null; grep '>' notes.md", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; cat notes.md 2>/dev/null", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; cat notes.md >&2", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; cat notes.md > /dev/stderr", REVIEW_URL + "\n"),
+        ('gh pr comment 7 -b x; echo "$LAST_URL"', REVIEW_URL + "\n"),
+        (f"gh pr comment 7 -b x; echo {REVIEW_URL}", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; coordination work-list", REVIEW_URL + "\n"),
+        (
+            "gh pr comment 7 -b x; gh api repos/o/r/issues/comments/1 --jq '{body}|.body'",
+            REVIEW_URL + "\n",
+        ),
+        (
+            "gh pr comment 7 -b x; gh api repos/o/r/issues/comments/1 --jq '{html_url}'",
+            json.dumps({"html_url": REVIEW_URL}),
+        ),
+        (
+            "gh pr comment 7 -b x; gh api repos/o/r/issues/comments/1",
+            json.dumps({"html_url": REVIEW_URL}),
+        ),
+        ("gh pr comment 7 -b x; cat notes.md > /dev/fd/1", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; cat notes.md >/tmp/f >&2", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; cat notes.md > /tmp/f 1>&2", REVIEW_URL + "\n"),
+        ('gh pr comment 7 -b x; cat notes.md > "$OUT"', REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; bash -c 'cat notes.md >&2' >/dev/null", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; cat notes.md > '/proc/self/fd/1'", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; bash -c 'cat notes.md 1>/dev/stderr' >/tmp/f", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; python3 show.py >/tmp/f", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; ./tool.sh >/tmp/log", REVIEW_URL + "\n"),
+        ('gh pr comment 7 -b x; echo "$(cat notes.md > /dev/stderr)" >/tmp/f', REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; cat notes.md >/tmp/f >& 2", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; cat notes.md >/tmp/f >&/dev/stdout", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; cat notes.md >/tmp/f >/dev/stderr", REVIEW_URL + "\n"),
+        (
+            "gh pr comment 7 -b x; gh api repos/o/r/issues/7/comments "
+            "--jq '.[] | {b: .body} | .b, {}'",
+            REVIEW_URL + "\n",
+        ),
+        (
+            "gh pr comment 7 -b x; gh api repos/o/r/issues/7/comments --jq '{b: .body} | .b // {}'",
+            REVIEW_URL + "\n",
+        ),
+        # the post's own output is hidden, so the permalink is not from it
+        ("gh pr comment 7 -b x > posted.txt; gh pr checks 7", REVIEW_URL + "\n"),
+        (
+            "gh api repos/o/r/issues/7/comments -f body=x --silent",
+            json.dumps({"html_url": COMMENT_URL}),
+        ),
         # a write wrapper that is not a recognised creating post
         ("comment-from-stdin.sh o/r 7", COMMENT_URL + "\n"),
     ],
@@ -219,3 +267,21 @@ def test_ambiguous_or_non_creating_commands_record_nothing(cmd, output):
 )
 def test_single_post_in_a_pipeline_or_heredoc_still_counts(cmd):
     assert _posts(extract_signals_cc(_session(cmd, COMMENT_URL + "\n"))) == [COMMENT_URL]
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cd /repo || exit 1; gh pr comment 7 -b hi",
+        # claim, read the thread, write the body, post, release
+        'cd /repo || exit 1; A=me; uv run --no-sync coordination work-claim "$A" k --ttl 30 && '
+        "gh api repos/o/r/issues/7/comments --jq '.[-1] | {user:.user.login,created_at}'; "
+        "cat > /tmp/reply.md <<'EOF'\nDone.\nEOF\n"
+        'gh pr comment 7 --body-file /tmp/reply.md 2>&1 | tail -1; echo "rc=$?"; '
+        'uv run coordination work-complete "$A" k 2>&1 | tail -1',
+        "mkdir -p /tmp/x; if true; then gh pr comment 7 -b hi; fi; rm -f /tmp/x/f",
+    ],
+)
+def test_post_inside_a_compound_of_quiet_commands_counts(cmd):
+    output = f"claimed github:o/r#7\n{COMMENT_URL}\nrc=0\n"
+    assert _posts(extract_signals_cc(_session(cmd, output))) == [COMMENT_URL]
