@@ -82,7 +82,7 @@ def test_sigterm_to_the_loop_stops_the_agent(workspace):
     try:
         _wait_for(workspace / "started")
         loop.send_signal(signal.SIGTERM)
-        assert loop.wait(timeout=20) == 128 + signal.SIGTERM
+        assert loop.wait(timeout=20) == -signal.SIGTERM
     finally:
         loop.kill()
         loop.wait()
@@ -113,7 +113,35 @@ def test_sigterm_during_the_timeout_cleanup_does_not_stop_the_kill(workspace):
     try:
         _wait_for(workspace / "got-term")
         loop.send_signal(signal.SIGTERM)
-        assert loop.wait(timeout=20) == 128 + signal.SIGTERM
+        assert loop.wait(timeout=20) == -signal.SIGTERM
+    finally:
+        loop.kill()
+        loop.wait()
+    time.sleep(6)
+    assert not (workspace / "late-edit").exists(), "the interrupted kill left a tool"
+
+
+def test_sigterm_after_ctrl_c_does_not_stop_the_kill(workspace):
+    """Ctrl-C starts the cleanup; a SIGTERM during it must wait for the SIGKILL."""
+    agent = (
+        "trap 'touch got-term' TERM; touch started\n"
+        "( trap '' TERM; sleep 6; touch late-edit ) &\n"
+        "while :; do sleep 0.1; done\n"
+    )
+    code = (
+        "import os, sys; from pathlib import Path\n"
+        "from gptme_runloops.utils import execution as e\n"
+        "e._kill_process_group.__defaults__ = (2.0,)\n"
+        "e.run_captured(['bash', '-c', sys.argv[2]], cwd=Path(sys.argv[1]),"
+        " env=dict(os.environ), timeout=60)\n"
+    )
+    loop = subprocess.Popen([sys.executable, "-c", code, str(workspace), agent])
+    try:
+        _wait_for(workspace / "started")
+        loop.send_signal(signal.SIGINT)
+        _wait_for(workspace / "got-term")
+        loop.send_signal(signal.SIGTERM)
+        assert loop.wait(timeout=20) == -signal.SIGTERM
     finally:
         loop.kill()
         loop.wait()

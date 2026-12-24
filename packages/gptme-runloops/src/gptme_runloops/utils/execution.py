@@ -88,16 +88,16 @@ def _sigterm_raises() -> Iterator[Callable[[], None]]:
     ones, because it starts the cleanup itself.
     """
     held = False
-    pending: int | None = None
+    received: int | None = None
 
     def _hold() -> None:
         nonlocal held
         held = True
 
     def _exit(signum: int, _frame: object) -> None:
-        nonlocal pending
+        nonlocal received
+        received = received or signum
         if held:
-            pending = signum
             return
         _hold()
         raise SystemExit(128 + signum)
@@ -113,8 +113,10 @@ def _sigterm_raises() -> Iterator[Callable[[], None]]:
     finally:
         for sig in installed:
             signal.signal(sig, signal.SIG_DFL)
-        if pending is not None:
-            raise SystemExit(128 + pending)
+        if received is not None:
+            # Die by the signal, as the default action would have: a supervisor
+            # sees a stop, not exit status 128 + signum.
+            os.kill(os.getpid(), received)
 
 
 def _drain(proc: subprocess.Popen[str], grace: float = 5.0) -> tuple[str, str]:
@@ -165,6 +167,9 @@ def run_captured(
             out, err = _drain(proc)
             raise subprocess.TimeoutExpired(cmd, timeout, out, err) from None
         except BaseException:
+            # Also for Ctrl-C: a SIGTERM during the SIGTERM->SIGKILL wait must
+            # not cut the kill short.
+            hold_signals()
             _kill_process_group(proc)
             raise
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
