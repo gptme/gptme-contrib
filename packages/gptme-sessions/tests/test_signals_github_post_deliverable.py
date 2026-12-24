@@ -221,6 +221,17 @@ LISTING = json.dumps([{"html_url": COMMENT_URL}, {"html_url": REVIEW_URL}])
             "gh pr comment 7 -b x; gh api repos/o/r/issues/comments/1",
             json.dumps({"html_url": REVIEW_URL}),
         ),
+        ("gh pr comment 7 -b x; cat notes.md > /dev/fd/1", REVIEW_URL + "\n"),
+        ("gh pr comment 7 -b x; cat notes.md > '/proc/self/fd/1'", REVIEW_URL + "\n"),
+        (
+            "gh pr comment 7 -b x; gh api repos/o/r/issues/7/comments "
+            "--jq '.[] | {b: .body} | .b, {}'",
+            REVIEW_URL + "\n",
+        ),
+        (
+            "gh pr comment 7 -b x; gh api repos/o/r/issues/7/comments --jq '{b: .body} | .b // {}'",
+            REVIEW_URL + "\n",
+        ),
         # the post's own output is hidden, so the permalink is not from it
         ("gh pr comment 7 -b x > posted.txt; gh pr checks 7", REVIEW_URL + "\n"),
         (

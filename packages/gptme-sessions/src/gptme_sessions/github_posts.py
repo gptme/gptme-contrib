@@ -102,9 +102,10 @@ _CLAIM_VERBS = frozenset({"work-claim", "work-complete", "work-abandon"})
 # Stdout redirected to a file: ``>f``, ``>>f``, ``1>f``, ``&>f``; not ``2>f`` or ``>&2``.
 _STDOUT_REDIRECT_RE = re.compile(r"(?<![\d<>&])(?:1|&)?>{1,2}\|?(?!&)\s*([^\s>|&]+)")
 _QUOTED_RE = re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*"''', re.DOTALL)
-# A jq program whose last stage builds an object: gh prints it as one JSON
-# line, with any multi-line body escaped, so no output line is a bare URL.
-_JQ_OBJECT_RE = re.compile(r"(?:[^{}|]*\|)*\s*\{.*\}\s*", re.DOTALL)
+# A jq program that ends in one flat object: gh prints it as one JSON line,
+# with any multi-line body escaped, so no output line is a bare URL. No braces
+# inside, so nothing can follow the object's closing brace.
+_JQ_OBJECT_RE = re.compile(r"(?:[^{}|#]*\|)*\s*\{[^{}]*\}\s*")
 # Filters read stdin only while they have no file operand (``tail -3``, not
 # ``tail notes.md``).
 _FILTER_PROGRAMS = frozenset({"tail", "head", "wc"})
@@ -132,9 +133,14 @@ def _gh_verb(words: list[str]) -> list[str]:
 
 def _stdout_goes_to_file(segment: str) -> bool:
     """Whether the segment's stdout is redirected away from the tool result."""
-    # Quoted text stays a word (``> "$F"``) but loses its ``>`` (``grep '>' f``).
-    bare = _QUOTED_RE.sub("Q", _mask_substitutions(segment))
-    return any(not m[1].startswith("/dev/std") for m in _STDOUT_REDIRECT_RE.finditer(bare))
+    # A quoted ``>`` is text (``grep '>' f``), a quoted target still a path.
+    bare = _QUOTED_RE.sub(lambda m: m[0].replace(">", "_"), _mask_substitutions(segment))
+    for match in _STDOUT_REDIRECT_RE.finditer(bare):
+        target = match[1].strip("\"'")
+        # /dev/fd/1, /proc/self/fd/1 and friends lead back to the result.
+        if target == "/dev/null" or not target.startswith(("/dev/", "/proc/")):
+            return True
+    return False
 
 
 def _is_projected_read(api_args: list[str]) -> bool:
