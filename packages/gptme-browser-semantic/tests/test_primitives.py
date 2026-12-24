@@ -759,6 +759,9 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         # branch, not the role-only fallback. "click it" has no role word.
         ('- button "Delete account" [ref=e1]\n', "click the wrong button"),
         ('- button "Delete account" [ref=e1]\n', "click it"),
+        # A verb repeated as a label is a label, so a lone other button is not it.
+        ('- button "Delete account" [ref=e1]\n', "submit the submit button"),
+        ('- button "Delete account" [ref=e1]\n', "click the click button"),
         # An action word past the verb is a label, and it names neither the
         # page's only button nor any other element.
         ('- button "Delete account" [ref=e1]\n', "press the submit button"),
