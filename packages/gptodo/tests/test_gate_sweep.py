@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
+from gptodo import gate_sweep, gate_watch
 from gptodo.cli import cli
 from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import validate_value
@@ -1044,3 +1045,44 @@ def test_deadline_past_the_utc_range_does_not_abort_sweep(
     # ``triage`` reports on the same deadlines.
     triaged = CliRunner().invoke(cli, ["triage"], env={"GPTODO_TASKS_DIR": str(tasks)})
     assert triaged.exit_code == 0, triaged.exception
+
+
+@pytest.mark.parametrize("apply_fails", [False, True], ids=["dry-run", "failed-apply"])
+def test_unapplied_release_does_not_throttle_the_next_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, apply_fails: bool
+) -> None:
+    """gptme/gptme-contrib#3759."""
+    tasks = tmp_path / "tasks"
+    path = _write(tasks, "t", gate={"kind": "event", "deadline": FUTURE}, probe="true")
+    with monkeypatch.context() as patch:
+        if apply_fails:
+
+            def stale(*args: Any, **kwargs: Any) -> None:
+                raise gate_sweep.StaleTaskError("edited during probe")
+
+            patch.setattr(gate_sweep, "_apply", stale)
+        sweep(tasks, apply=apply_fails, now=NOW)
+
+    [r] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=1))
+    assert r.applied
+    assert _meta(path)["state"] == "todo"
+
+
+@pytest.mark.parametrize("url_state", ["CLOSED", "OPEN"])
+def test_timeout_default_checks_url_dependencies_as_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url_state: str
+) -> None:
+    """gptme/gptme-contrib#3760."""
+    monkeypatch.setattr(gate_watch, "fetch_url_state", lambda url: {"state": url_state})
+    tasks = tmp_path / "tasks"
+    _write(tasks, "prereq", state="done")
+    url = "https://github.com/o/r/issues/5"
+    path = _write(tasks, "d", gate=_decision(), depends=["prereq", url])
+
+    [r] = sweep(tasks, apply=True, now=NOW)
+
+    if url_state == "CLOSED":
+        assert r.action == "default" and r.applied
+    else:
+        assert r.action is None and f"waiting on URL(s): {url}=OPEN" in r.detail
+        assert _meta(path)["state"] == "waiting"

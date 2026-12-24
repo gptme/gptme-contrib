@@ -63,7 +63,7 @@ from typing import Any
 
 from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import Gate, GateKind, OnTimeout, parse_gate, parse_github_ref, validate_gate
-from gptodo.gate_watch import _depends, _tasks_terminal, resolve_watch
+from gptodo.gate_watch import _depends, _deps_terminal, resolve_watch
 from gptodo.lifecycle import StaleTaskError, TransitionError, mutate_task
 from gptodo.utils import get_task_stores, parse_wait
 
@@ -584,7 +584,7 @@ def sweep(
                 if result.action == "default" and deps:
                     # A default answer must not release work whose prerequisites
                     # are still open; the task would be picked up blocked.
-                    deps_done, deps_detail = _tasks_terminal(tasks_dir, deps)
+                    deps_done, deps_detail = _deps_terminal(tasks_dir, deps)
                     if not deps_done:
                         result.detail += f"; on_timeout default held: {deps_detail}"
                         result.action = None
@@ -611,6 +611,10 @@ def sweep(
                 except (StaleTaskError, TransitionError, OSError) as exc:
                     result.result = "error"
                     result.detail += f"; {result.action} failed: {exc}"
+            if result.action and not result.applied:
+                # Dry run or failed apply: nothing changed, so don't throttle
+                # the sweep that will act on it.
+                result.next_eligible = None
         receipts.append(result)
 
     if write_receipts:
