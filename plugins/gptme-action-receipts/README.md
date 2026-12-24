@@ -223,19 +223,20 @@ warn → block transition and log interpretation in detail.
   neither reads nor adds to that taint. The
   per-session table is not bounded: forgetting a session would make the gate
   trust a checkout the live shell no longer matches. `source`, `.`, `set -a` and
-  an `eval`/`export` of an expansion taint all three, because the gate cannot see
-  what they set. That includes `source .venv/bin/activate` and
-  `eval "$(ssh-agent -s)"`: after either, force pushes in that session are
-  denied in block mode. A function or alias defined earlier, or a name built at
+  an `eval`/`export` of an expansion taint `GH_REPO` and `GIT_DIR`, because the
+  gate cannot see what they set. That includes `source .venv/bin/activate` and
+  `eval "$(ssh-agent -s)"`: afterwards, name the target (`--repo`, or a remote
+  URL for a force push). An unforced push is not affected. They do not taint `GIT_CONFIG*`, which would leave no
+  way to force push in that session, so a sourced file that sets an `insteadOf`
+  rewrite is a known gap. A function or alias defined earlier, or a name built at
   runtime that sets them, is still not known.
 - **Git config settings fail closed.** A `GIT_CONFIG_GLOBAL` or
   `GIT_CONFIG_SYSTEM` naming a file (not empty or `/dev/null`), or a
   `url.*.insteadOf` rewrite or a `remote.*.url` in `-c`, `--config-env` or `GIT_CONFIG_*`, leaves a
   force push unresolved. A force push inside text the gate does not parse
   (`script -c "..."`) is unresolved when the call names any `GIT_CONFIG*`
-  variable or such a rewrite. An earlier call that named `GIT_CONFIG*`, or ran
-  `source`, `.`, `set -a` or an `eval`/`export` of an expansion (also inside
-  `eval '...'` or `bash -c '...'`), taints these variables too. A rewrite already
+  variable or such a rewrite. An earlier call that named `GIT_CONFIG*`
+  taints these variables too. A rewrite already
   saved in `.git/config` or `~/.gitconfig` (`git config url.X.insteadOf Y`) is a
   known gap for an explicit push URL: the gate judges the URL as written.
 - **A quoted command name is data only for print/search commands.**

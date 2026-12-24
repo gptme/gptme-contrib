@@ -71,6 +71,7 @@ from .git_config import (  # noqa: F401
     _GitConfigExpansion,
     _GitUnknown,
     _remote_mirrors,
+    _repo_option,
     _unknown_git_dir,
     _upstream_destinations,
 )
@@ -79,10 +80,12 @@ from .session_taint import (
     INHERITED_ENV,
     TAINT_MARKER,
     TAINTED_SESSIONS,
+    UNSEEN_GIT_DIR,
     call_unnamed_writes,
     inherited_env_mentions,
     names_url_rewrite,
     taint_hint,
+    taint_pins,
 )
 
 logger = logging.getLogger(__name__)
@@ -596,16 +599,6 @@ def _gh_default_repo(where: Path) -> str | None:
     return None
 
 
-def _repo_option(args: list[str]) -> str | None:
-    """The value of git push's ``--repo`` option, if given."""
-    for i, arg in enumerate(args):
-        if arg == "--repo" and i + 1 < len(args):
-            return args[i + 1]
-        if arg.startswith("--repo="):
-            return arg[len("--repo=") :]
-    return None
-
-
 _PUSH_OPTS_WITH_VALUE = {
     "--receive-pack",
     "--exec",
@@ -717,6 +710,7 @@ def _push_ref_actions(
         # causes (a prefix such as ``then``/``echo``) stay allowed as before.
         if (
             git_dir_tainted
+            and UNSEEN_GIT_DIR not in (git_dir or "")
             and (not refspecs or bare)
             and not (not refspecs and flags & {"--tags"})
         ):
@@ -1293,7 +1287,7 @@ def _sensitive_actions(
     # What the persistent shell holds is unknown, and whether a later assignment
     # in this call reaches it depends on subshells, pipeline stages and
     # background jobs. So a tainted variable stays unresolved for the whole call.
-    pin = {n: _UNRESOLVED.format(TAINT_MARKER.format(n)) for n in tainted}
+    pin = taint_pins(tainted)
     if exported is None:  # outermost command: start from the inherited environment
         exported = {k: os.environ[k] for k in INHERITED_ENV if os.environ.get(k)}
     else:  # ``bash -c``/``eval``: start from the caller's exports

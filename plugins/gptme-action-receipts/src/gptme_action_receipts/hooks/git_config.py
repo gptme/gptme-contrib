@@ -97,6 +97,16 @@ def _remote_mirrors(git_args: list[str], remote: str) -> bool:
     return bool(value) and value[0].lower() in ("true", "yes", "on", "1")
 
 
+def _repo_option(args: list[str]) -> str | None:
+    """The value of git push's ``--repo`` option, if given."""
+    for i, arg in enumerate(args):
+        if arg == "--repo" and i + 1 < len(args):
+            return args[i + 1]
+        if arg.startswith("--repo="):
+            return arg[len("--repo=") :]
+    return None
+
+
 def _config_forces_push(git_args: list[str], remote: str | None) -> bool:
     """A refspec-less push that ``remote.<name>.push`` or ``.mirror`` forces."""
     remote = remote or _default_push_remote(git_args, _current_branch(git_args))

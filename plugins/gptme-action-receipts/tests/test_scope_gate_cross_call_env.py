@@ -643,7 +643,7 @@ def test_git_config_env_mentioned_earlier_makes_bare_calls_unresolved(ws, first)
         "while source ./deploy.env; do break; done",
     ],
 )
-def test_exports_with_unnamed_targets_taint_every_inherited_variable(ws, first):
+def test_exports_with_unnamed_targets_taint_bare_commands(ws, first):
     assert run(ws, first).violation is None
     for command in (MERGE, PUSH):
         decision = run(ws, command)

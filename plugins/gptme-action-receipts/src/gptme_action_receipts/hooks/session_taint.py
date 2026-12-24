@@ -16,12 +16,23 @@ make the gate trust a checkout the live shell no longer matches (a fail-open).
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
+
+from gptme_action_receipts.hooks.shell_text import _UNRESOLVED
 
 # Variables the shell inherits from gptme's own environment that retarget
 # ``gh``/``git`` without appearing in the command text. ``GIT_CONFIG`` stands for
 # the family (``GIT_CONFIG_COUNT``/``_KEY_n``/``_VALUE_n``/``_PARAMETERS``): an
 # ``insteadOf`` rewrite there redirects the remotes a bare command resolves from.
 INHERITED_ENV = ("GH_REPO", "GIT_DIR", "GIT_CONFIG")
+# What a write whose targets the call does not show (``source f``, ``eval
+# "$(cmd)"``) taints. Not ``GIT_CONFIG``: its taint has no way out (it rewrites
+# even an explicit URL), so ``source .venv/bin/activate`` would deny every later
+# force push of the session. The other two still yield to an explicit target. ``GIT_DIR``
+# gets its own name: a possible unseen write does not make an *unforced* push
+# suspect, or a plain ``git push`` would be denied after activating a venv.
+UNSEEN_GIT_DIR = "unseen GIT_DIR"
+UNNAMED_WRITE_ENV = ("GH_REPO", UNSEEN_GIT_DIR)
 
 # session id -> the variables an earlier call of that session mentioned
 TAINTED_SESSIONS: dict[str, set[str]] = {}
@@ -42,8 +53,8 @@ _READ_RE = re.compile(
 # ``export``/``declare -x`` with a word that starts with an expansion
 # (``export $(cat env)``, ``export -- $names``, ``export A=1 $(cmd)``) export
 # whatever it yields; ``source``/``.`` run a file whose lines the call does not
-# show, and ``eval`` with an expansion runs text it does not show. Any of the
-# variables may be set, so all of them taint. The last three only count at the
+# show, and ``eval`` with an expansion runs text it does not show. These taint
+# ``UNNAMED_WRITE_ENV``. The last three only count at the
 # start of a command, so prose such as ``find . -name x`` does not taint.
 _WORD = r"(?:\"[^\"]*\"|'[^']*'|[^\s;&|\"'])+"
 # What runs a string as shell text: ``eval`` and ``trap`` (in this shell) and a
@@ -76,7 +87,7 @@ def call_unnamed_writes(target: str) -> tuple[str, ...]:
     """The variables an unnamed write in *this* call may set (``source f``,
     ``set -a``): the call's own later commands lean on them, so they count as
     tainted for it, not only for the calls after it."""
-    return INHERITED_ENV if _UNKNOWN_EXPORT_RE.search(target) else ()
+    return UNNAMED_WRITE_ENV if _UNKNOWN_EXPORT_RE.search(target) else ()
 
 
 def inherited_env_mentions(target: str) -> set[str]:
@@ -84,7 +95,7 @@ def inherited_env_mentions(target: str) -> set[str]:
     named, not how it is written: that would be a model of every write syntax."""
     names = set(_MENTION_RE.findall(_READ_RE.sub(" ", target)))
     if _UNKNOWN_EXPORT_RE.search(target):
-        names.update(INHERITED_ENV)
+        names.update(UNNAMED_WRITE_ENV)
     return names
 
 
@@ -103,7 +114,18 @@ def names_url_rewrite(target: str) -> bool:
 
 # ``GH_REPO`` retargets only ``gh``; these retarget what git (and so gh's
 # checkout lookup) resolves.
-GIT_RETARGET = frozenset({"GIT_DIR", "GIT_CONFIG"})
+GIT_RETARGET = frozenset({"GIT_DIR", UNSEEN_GIT_DIR, "GIT_CONFIG"})
+
+
+def taint_pins(tainted: Collection[str]) -> dict[str, str]:
+    """The unresolved environment values the taints stand for. A ``GIT_DIR`` a
+    call named wins over one that unread text may have set."""
+    names = {
+        ("GIT_DIR" if n == UNSEEN_GIT_DIR else n): n for n in sorted(tainted)[::-1]
+    }
+    return {var: _UNRESOLVED.format(TAINT_MARKER.format(n)) for var, n in names.items()}
+
+
 _TAINT_HINT = (
     ". Pass --repo OWNER/REPO or a PR URL (an explicit target still resolves);"
     " GH_REPO/GIT_DIR/GIT_CONFIG set earlier in this session or by a file this call"
@@ -117,9 +139,8 @@ _PUSH_TAINT_HINT = (
     " bare push unresolved"
 )
 _PUSH_CONFIG_TAINT_HINT = (
-    ". GIT_CONFIG set earlier in this session or by a file this call sources may"
-    " rewrite any push URL (insteadOf), so a force push does not resolve; run it as"
-    " its own call, without source/eval/set -a, from a fresh session"
+    ". GIT_CONFIG named earlier in this session may rewrite any push URL"
+    " (insteadOf), so a force push does not resolve; run it from a fresh session"
 )
 
 
