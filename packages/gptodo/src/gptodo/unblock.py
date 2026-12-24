@@ -284,7 +284,7 @@ def check_fan_in_completion(
         return None
 
     from gptodo.lifecycle import mutate_task, TransitionError, done_gate_blockers
-    from gptodo.utils import parse_recur_interval
+    from gptodo.utils import resets_on_done
 
     def prepare(post):
         if post.metadata.get("state") in ("done", "cancelled"):
@@ -304,11 +304,10 @@ def check_fan_in_completion(
                 raise TransitionError(f"Unfinished or missing child: {child_id}")
         # Same done gate as `edit --set state done`: a parent with open
         # checkboxes or an unverified success_criterion stays active.
-        recur = post.metadata.get("recur")
         problems, unverified = done_gate_blockers(
             post.metadata,
             str(post.content),
-            will_reset=bool(recur) and parse_recur_interval(str(recur)) is not None,
+            will_reset=resets_on_done(post.metadata.get("recur")),
         )
         if problems or unverified:
             detail = list(problems)
