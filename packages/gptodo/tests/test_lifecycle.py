@@ -359,6 +359,26 @@ def test_mutation_lock_files_are_invisible_to_git_and_task_loading(tmp_path):
     assert [task.name for task in load_tasks(path.parent)] == ["task"]
 
 
+def test_mutation_lock_is_usable_by_everyone_who_can_write_the_task_dir(tmp_path):
+    import os
+
+    path = write_task(tmp_path)
+    path.parent.chmod(0o2775)
+    old_umask = os.umask(0o077)
+    try:
+        mutate_task(path, patch={"priority": "high"})
+    finally:
+        os.umask(old_umask)
+    lock_dir = path.parent / ".gptodo-locks"
+    assert lock_dir.stat().st_mode & 0o7777 == path.parent.stat().st_mode & 0o7777
+    [lock] = lock_dir.glob("*.lock")
+    assert lock.stat().st_mode & 0o777 == 0o664
+
+    # A lock file this user can only read (another user's) still locks.
+    lock.chmod(0o444)
+    assert mutate_task(path, patch={"priority": "low"}).written
+
+
 def test_dry_run_works_in_read_only_task_dir(tmp_path, monkeypatch):
     path = write_task(tmp_path)
     monkeypatch.setattr("gptodo.lifecycle.os.access", lambda *args: False)

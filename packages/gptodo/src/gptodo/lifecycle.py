@@ -15,7 +15,7 @@ import os
 import re
 import tempfile
 import warnings
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -643,20 +643,34 @@ def mutation_lock(path: Path) -> Iterator[None]:
         # to serialize; keep dry runs working on read-only checkouts.
         yield
         return
+    # Whoever may write tasks here must be able to lock them, so the lock dir
+    # takes the task dir's group and mode instead of the creator's umask.
+    parent = canonical.parent.stat()
     directory = canonical.parent / LOCK_DIR_NAME
-    directory.mkdir(exist_ok=True)
+    try:
+        directory.mkdir()
+    except FileExistsError:
+        pass
+    else:
+        with suppress(OSError):  # not a member of that group
+            os.chown(directory, -1, parent.st_gid)
+        directory.chmod(parent.st_mode & 0o2777)
     ignore = directory / ".gitignore"
     if not ignore.exists():
         ignore.write_text("*\n", encoding="utf-8")
+        ignore.chmod(parent.st_mode & 0o666)
     # Hashed so a name near NAME_MAX still fits. Lock files are never deleted:
     # unlinking one would split its waiters across two inodes.
     lock_path = directory / (hashlib.sha256(os.fsencode(canonical.name)).hexdigest() + ".lock")
-    with lock_path.open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    # flock needs no write access, so another user's lock file works read-only.
+    fd = os.open(lock_path, os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o666)
+    try:
+        if os.fstat(fd).st_uid == os.geteuid():
+            os.fchmod(fd, parent.st_mode & 0o666)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # releases the lock
 
 
 def _write_atomic(path: Path, text: str) -> None:
