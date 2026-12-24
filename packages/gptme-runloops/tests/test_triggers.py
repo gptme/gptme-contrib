@@ -113,6 +113,17 @@ def test_save_then_load_is_identity(tmp_path):
     assert load_state(p) == state
 
 
+def test_save_state_creates_missing_nested_parents_and_keeps_existing_mode(tmp_path):
+    p = tmp_path / "a" / "b" / "state.json"  # neither directory exists yet
+    save_state(p, TriggerState(last_session_ts=1.0))
+    assert load_state(p) == TriggerState(last_session_ts=1.0)
+    assert p.stat().st_mode & 0o777 == 0o600  # new file: private by default
+
+    p.chmod(0o640)
+    save_state(p, TriggerState(last_session_ts=2.0))
+    assert p.stat().st_mode & 0o777 == 0o640  # existing file keeps its mode
+
+
 def test_concurrent_saves_do_not_fail_or_tear(tmp_path):
     path = tmp_path / "state.json"
     states = [
