@@ -144,6 +144,7 @@ from gptodo.utils import (
     build_dependency_universe,
     check_links,
     skipped_subtask_items,
+    fill_subtask_counts,
     find_repo_root,
     get_task_stores,
     load_store_tasks,
@@ -1157,9 +1158,17 @@ def browse(show_all, project, filter_state, no_fzf):
 
 
 def print_status_section(
-    console: Console, title: str, items: List[TaskInfo], show_state: bool = False
+    console: Console,
+    title: str,
+    items: List[TaskInfo],
+    show_state: bool = False,
+    count_subtasks: bool = False,
 ):
-    """Print a section of the status output."""
+    """Print a section of the status output.
+
+    ``count_subtasks`` counts the checkboxes of the listed tasks first, for tasks
+    loaded without counts.
+    """
     if not items:
         return
 
@@ -1185,6 +1194,9 @@ def print_status_section(
     # Print header with count and emoji
     emoji = STATE_EMOJIS.get(state_name, "•")
     console.print(f"\n{emoji} {title.upper()} ({len(items)}):")
+
+    if count_subtasks:
+        fill_subtask_counts(display_items)
 
     # Print items
     for task in display_items:
@@ -1364,7 +1376,9 @@ def check_directory(
     second time.
     """
     config = CONFIGS[dir_type]
-    results = check_all_stores(repo_root, config)
+    # The short views list few of the tasks: count checkboxes only for those.
+    count_all = not (compact or summary_only)
+    results = check_all_stores(repo_root, config, include_subtasks=count_all)
     results = _filter_status_results_by_pool(
         results,
         pool_filter=pool_filter,
@@ -1390,6 +1404,7 @@ def check_directory(
                     "Issues Found",
                     results["issues"],
                     show_state=True,
+                    count_subtasks=compact,
                 )
 
             if results["untracked"]:
@@ -1397,6 +1412,7 @@ def check_directory(
                     console,
                     "Untracked Files",
                     results["untracked"],
+                    count_subtasks=compact,
                 )
 
             # Determine which states to show based on compact mode.
@@ -1416,6 +1432,7 @@ def check_directory(
                         console,
                         state,
                         results[state],
+                        count_subtasks=compact,
                     )
 
     # Print summary; if filtering resulted in all empty buckets, show explicit message
@@ -3648,7 +3665,8 @@ def ready(
         # GPTODO_TASKS_PATH: one queue over every store, as in ``next``.
         all_tasks, dep_dict = load_store_keyed_tasks(stores)
     else:
-        all_tasks = load_tasks(tasks_dir)
+        # Checkboxes are counted below, for the ready tasks only.
+        all_tasks = load_tasks(tasks_dir, include_subtasks=overdue)
     if overdue:
         if skip_claimed:
             claimed = _get_claimed_task_ids(repo_root)
@@ -3779,6 +3797,9 @@ def ready(
                 return
             console.print("[yellow]No ready tasks found (all claimed by concurrent sessions)![/]")
             return
+
+    if not stores:
+        fill_subtask_counts(ready_tasks)
 
     # JSONL output - one task per line (compact for LLM consumption)
     if output_jsonl:

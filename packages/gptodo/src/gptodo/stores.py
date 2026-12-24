@@ -238,7 +238,9 @@ def use_named_store(name: str | None) -> str | None:
     return selected
 
 
-def check_all_stores(repo_root: Path, config: DirectoryConfig) -> Dict[str, List[TaskInfo]]:
+def check_all_stores(
+    repo_root: Path, config: DirectoryConfig, *, include_subtasks: bool = True
+) -> Dict[str, List[TaskInfo]]:
     """Categorize tasks by state; with GPTODO_TASKS_PATH, across every store.
 
     Each store is checked on its own and the per-state lists are concatenated,
@@ -249,10 +251,11 @@ def check_all_stores(repo_root: Path, config: DirectoryConfig) -> Dict[str, List
     except ValueError as e:
         raise click.UsageError(str(e)) from e
     if not stores or config.type_name != "tasks":
-        return StateChecker(repo_root, config).check_all()
+        return StateChecker(repo_root, config).check_all(include_subtasks=include_subtasks)
     merged: Dict[str, List[TaskInfo]] = {}
     for name, directory in stores:
-        for state, tasks in StateChecker(repo_root, config, base_dir=directory).check_all().items():
+        checker = StateChecker(repo_root, config, base_dir=directory)
+        for state, tasks in checker.check_all(include_subtasks=include_subtasks).items():
             for task in tasks:
                 task.store = name
             merged.setdefault(state, []).extend(tasks)
