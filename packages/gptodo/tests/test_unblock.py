@@ -615,3 +615,48 @@ class TestFanInCompletion:
         result = check_fan_in_completion(task, [task], tasks_dir)
 
         assert result is None
+
+
+class TestFanInDoneGate:
+    """Fan-in must apply the same done gate as `edit --set state done` (#3767)."""
+
+    @staticmethod
+    def _fan_in(tmp_path, parent_meta, parent_body):
+        from gptodo.unblock import check_fan_in_completion
+
+        create_task_file(
+            tmp_path,
+            "parent",
+            {"state": "active", "spawned_tasks": ["child"], **parent_meta},
+            parent_body,
+        )
+        create_task_file(tmp_path, "child", {"state": "done", "spawned_from": "parent"})
+        parent = create_task_info(
+            "parent", tmp_path / "parent.md", metadata={"spawned_tasks": ["child"]}
+        )
+        parent.spawned_tasks = ["child"]
+        child = create_task_info("child", tmp_path / "child.md", state="done")
+        child.spawned_from = "parent"
+        result = check_fan_in_completion(child, [parent, child], tmp_path)
+        return result, frontmatter.load(tmp_path / "parent.md")
+
+    def test_open_checkbox_keeps_parent_active(self, tmp_path):
+        result, post = self._fan_in(tmp_path, {}, "- [ ] write migration\n")
+        assert result is None
+        assert post.metadata["state"] == "active"
+
+    def test_unverified_success_criterion_keeps_parent_active(self, tmp_path):
+        result, post = self._fan_in(
+            tmp_path, {"success_criterion": "p99 below 200ms"}, "- [x] done\n"
+        )
+        assert result is None
+        assert post.metadata["state"] == "active"
+
+    def test_verified_and_ticked_parent_completes(self, tmp_path):
+        result, post = self._fan_in(
+            tmp_path,
+            {"success_criterion": "p99 below 200ms", "verified": "p99 140ms on 2026-12-24"},
+            "- [x] done\n",
+        )
+        assert result is not None
+        assert post.metadata["state"] == "done"

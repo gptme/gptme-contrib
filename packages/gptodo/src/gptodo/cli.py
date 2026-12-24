@@ -143,7 +143,6 @@ from gptodo.utils import (
     # Core utilities
     build_dependency_universe,
     check_links,
-    count_subtasks,
     skipped_subtask_items,
     find_repo_root,
     get_task_stores,
@@ -2943,6 +2942,7 @@ def edit(
 
     from gptodo.lifecycle import (
         TransitionError,
+        done_gate_blockers,
         mutate_task,
         resolve_subtask_lines,
         set_subtask_line_state,
@@ -3003,24 +3003,11 @@ def edit(
             op == "set" and field == "state" and value == "done" for op, field, value in changes
         ):
             continue
-        projected = _projected_content(post)
-        pending = count_subtasks(projected, checklist_only=True).pending
-        # A recurring task keeps its skipped items across the reset, so the
-        # dropped work does not vanish with the cycle; only one-shot tasks must
-        # account for it.
-        unowned = (
-            []
-            if _will_reset_to_waiting(post.metadata, changes)
-            else [title for title, ok in skipped_subtask_items(projected) if not ok]
+        problems, _ = done_gate_blockers(
+            post.metadata,
+            _projected_content(post),
+            will_reset=_will_reset_to_waiting(post.metadata, changes),
         )
-        problems = []
-        if pending:
-            problems.append(f"{pending} unresolved checkbox(es)")
-        if unowned:
-            problems.append(
-                f"{len(unowned)} skipped item(s) with no follow-up link or 'declined:' "
-                f"({'; '.join(unowned)})"
-            )
         if problems:
             pending_done.append(f"{task.name}: {', '.join(problems)}")
             pending_ids.append(task.name)
@@ -3044,10 +3031,10 @@ def edit(
             for op, field, value in changes:
                 if op == "set" and field == "verified":
                     final_verified = value
-            if (
-                str(meta.get("success_criterion") or "").strip()
-                and not str(final_verified or "").strip()
-            ):
+            _, is_unverified = done_gate_blockers(
+                meta, "", final_verified=final_verified or "", will_reset=False
+            )
+            if is_unverified:
                 unverified.append(task.name)
     if unverified:
         names = ", ".join(unverified)
