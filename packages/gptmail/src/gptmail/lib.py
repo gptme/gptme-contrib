@@ -903,10 +903,7 @@ class AgentEmail:
                     if self._has_sent_reply(message_id):
                         continue
 
-                    sort_date = self._parse_email_date(
-                        date_header,
-                        invalid_default=datetime.min.replace(tzinfo=timezone.utc),
-                    )
+                    sort_date = self._parse_email_date(date_header)
                     unreplied_with_dates.append(
                         (
                             sort_date,
@@ -1884,7 +1881,7 @@ class AgentEmail:
                 continue
 
             # A missing Subject or Date must not hide the message. An empty
-            # subject is listed as ""; a missing Date sorts first.
+            # subject is listed as ""; a missing or unparseable Date sorts first.
             subject = (headers.get("Subject") or "").strip()
             # Parse date, looks like: Fri, 07 Feb 2025 16:14:03 -0800
             date = self._parse_email_date((headers.get("Date") or "").strip())
@@ -1981,9 +1978,18 @@ class AgentEmail:
         return last_valid_id
 
     def _collect_thread_messages(
-        self, message_id: str, collected: list[dict], seen: set[str]
+        self,
+        message_id: str,
+        collected: list[dict],
+        seen: set[str],
+        parent_timestamp: datetime | None = None,
     ) -> None:
-        """Recursively collect all messages in a thread."""
+        """Recursively collect all messages in a thread.
+
+        A reply whose Date is unparseable inherits its parent's timestamp, so the
+        stable sort in ``get_thread_messages`` keeps it after the message it
+        answers instead of ranking it before it as the oldest mail.
+        """
         if message_id in seen:
             return
 
@@ -1995,6 +2001,9 @@ class AgentEmail:
 
             # Parse timestamp for sorting
             timestamp = self._parse_email_date(headers.get("Date", ""))
+            # year 1 is the unparseable-date sentinel
+            if timestamp.year == 1 and parent_timestamp is not None:
+                timestamp = parent_timestamp
 
             # Find which folder this message is in
             folder = self._find_message_folder(message_id)
@@ -2012,7 +2021,7 @@ class AgentEmail:
             # Find all replies to this message
             replies = self._find_replies_to(message_id)
             for reply_id in replies:
-                self._collect_thread_messages(reply_id, collected, seen)
+                self._collect_thread_messages(reply_id, collected, seen, timestamp)
 
         except ValueError:
             # Message not found, skip
@@ -2060,20 +2069,20 @@ class AgentEmail:
 
         return "unknown"
 
-    def _parse_email_date(
-        self, date_str: str, *, invalid_default: datetime | None = None
-    ) -> datetime:
-        """Parse email date string to datetime object."""
-        if not date_str:
-            return datetime.min.replace(tzinfo=timezone.utc)
+    def _parse_email_date(self, date_str: str) -> datetime:
+        """Parse email date string to datetime object.
 
-        if invalid_default is None:
-            invalid_default = datetime.now(timezone.utc)
+        A missing or unparseable date is ``datetime.min`` (UTC), so it ranks as
+        the oldest mail rather than as arriving now.
+        """
+        oldest = datetime.min.replace(tzinfo=timezone.utc)
+        if not date_str:
+            return oldest
 
         try:
             parsed = parsedate_to_datetime(date_str)
         except Exception:
-            return invalid_default
+            return oldest
         # A zone-less or "-0000" Date parses naive; RFC 5322 reads -0000 as
         # UTC, and every caller compares against aware datetimes.
         if parsed.tzinfo is None:
