@@ -844,6 +844,19 @@ def test_record_shadow_bandit_outcome_skips_unknown_effect(tmp_path) -> None:
     assert bandit.summary() == {}
 
 
+def test_record_shadow_bandit_outcome_skips_fetch_failed(tmp_path) -> None:
+    """A gh outage says nothing about the model that ran."""
+    bandit = PmModelBandit(state_dir=str(tmp_path / "pm-dispatch"))
+    _record_shadow_bandit_outcome(
+        bandit,
+        item_types=["pr_update"],
+        repo="gptme/gptme-contrib",
+        model="claude-sonnet-4-6",
+        item_effect="fetch_failed",
+    )
+    assert bandit.summary() == {}
+
+
 def test_record_shadow_bandit_outcome_records_observed(tmp_path) -> None:
     bandit = PmModelBandit(state_dir=str(tmp_path / "pm-dispatch"))
     _record_shadow_bandit_outcome(

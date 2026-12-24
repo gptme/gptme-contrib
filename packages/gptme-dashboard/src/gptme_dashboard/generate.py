@@ -46,6 +46,7 @@ from .embed import (
     scan_extra_pages,
     write_assets,
 )
+from .excerpt import markdown_plain, text_excerpt
 from .task_stores import (
     build_dependency_maps,
     get_task_stores as _get_task_stores,
@@ -1467,8 +1468,9 @@ def scan_readme(workspace: Path) -> dict:
     if not body:
         return {}
 
-    # First prose of the README (badges, headings, comments and code skipped).
-    preview = text_excerpt(body, limit=300)
+    # First prose paragraph of the README (badges, headings, comments and code
+    # skipped before it starts).
+    preview = text_excerpt(body, limit=300, first_paragraph=True)
 
     return {"body": body, "preview": preview}
 
@@ -1503,59 +1505,6 @@ def read_workspace_config(workspace: Path, _data: dict | None = None) -> dict:
         config["dashboard"] = dashboard
 
     return config
-
-
-_EXCERPT_DROP_RE = re.compile(
-    r"<!--.*?-->|```.*?```|~~~.*?~~~",  # comments and fenced code are not prose
-    re.DOTALL,
-)
-_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
-_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
-
-
-def markdown_plain(text: str) -> str:
-    """Flatten inline markdown to text: images dropped, links to their label."""
-    text = _MD_IMAGE_RE.sub("", text)
-    text = _MD_LINK_RE.sub(r"\1", text)
-    return re.sub(r"[*_`]{1,3}", "", text).strip()
-
-
-def text_excerpt(text: str, limit: int = 220, markdown: bool = True) -> str:
-    """First prose of a file as one plain-text line, at most *limit* characters.
-
-    Markdown: frontmatter, headings, fenced code, HTML comments, images/badges and
-    tables are skipped and inline markup is flattened. Other text files: comment
-    and blank lines are skipped.
-    """
-    if markdown:
-        try:
-            _, text = split_frontmatter(text)
-        except ValueError:
-            pass
-        text = _EXCERPT_DROP_RE.sub("\n", text)
-    words: list[str] = []
-    size = 0
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if markdown:
-            if line.startswith(("#", "|", "<", "---", "===")):
-                continue
-            line = re.sub(r"^(>\s*)+", "", line)  # blockquote markers
-            line = re.sub(r"^\[!\w+\]\s*", "", line)  # GitHub admonition tag
-            line = re.sub(r"^([-*+]|\d+\.)\s+", "", line)
-            line = markdown_plain(line)
-            if not line:
-                continue
-        elif line.startswith(("#", ";", "//")):
-            continue
-        words.append(line)
-        size += len(line) + 1
-        if size > limit:
-            break
-    out = " ".join(words)
-    return out if len(out) <= limit else out[: limit - 1].rstrip() + "…"
 
 
 def scan_core_file_excerpts(workspace: Path, files: list) -> dict[str, str]:

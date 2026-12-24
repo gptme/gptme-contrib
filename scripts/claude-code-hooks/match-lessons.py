@@ -678,6 +678,12 @@ def detect_session_category() -> str | None:
     return None
 
 
+def includes_gated_lessons(category: str | None) -> bool:
+    """Whether lessons with ``session_categories`` may match without a category."""
+    setting = os.environ.get("MATCH_LESSONS_UNKNOWN_CATEGORY", "")
+    return category is None and setting.strip().lower() == "include"
+
+
 # --- Thompson sampling ---
 
 
@@ -2589,7 +2595,8 @@ def main():
         # Keep project_workspace unchanged for project-local lesson discovery.
         str(_window_workspace(project_workspace).resolve()),
         current_repo,
-        session_cat,
+        # Like HOLDOUT_LESSONS, this setting changes which documents can be emitted.
+        "*" if includes_gated_lessons(session_cat) else session_cat,
         harness,
         tuple(sorted(holdout_lessons)),
     )
@@ -2652,7 +2659,9 @@ def _match_and_emit(
     lesson_dirs = load_lesson_dirs(workspace)
     lessons = scan_lessons(lesson_dirs)
     lessons = filter_by_harness(lessons, harness)
-    lessons = filter_by_session_category(lessons, session_cat)
+    # Agents whose launcher sets no category can opt out of dropping gated lessons.
+    if not includes_gated_lessons(session_cat):
+        lessons = filter_by_session_category(lessons, session_cat)
     lessons = filter_by_repo(lessons, current_repo)
 
     score_kwargs: dict = {"skill_bm25_min_z": SKILL_BM25_MIN_Z}

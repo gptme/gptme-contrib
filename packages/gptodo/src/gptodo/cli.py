@@ -107,6 +107,7 @@ from gptodo.browse import (
 )
 from gptodo.gate import parse_gate
 from gptodo.gate_sweep import MAX_INTERVAL
+from gptodo.lint_paths import LintPathResolver
 from gptodo.probe_receipts import last_probe_check
 
 # Import utilities directly from utils
@@ -142,7 +143,6 @@ from gptodo.utils import (
     # Core utilities
     build_dependency_universe,
     check_links,
-    count_subtasks,
     skipped_subtask_items,
     find_repo_root,
     get_task_stores,
@@ -154,7 +154,7 @@ from gptodo.utils import (
     has_new_activity,
     is_task_ready,
     is_valid_recur_value,
-    parse_recur_interval,
+    resets_on_done,
     KNOWN_FRONTMATTER_FIELDS,
     lint_frontmatter_fields,
     resolve_known_frontmatter_fields,
@@ -275,6 +275,14 @@ def cli(verbose, tasks_dir):
         click.get_current_context().call_on_close(_restore_tasks_dir_env)
 
 
+def _plain(value: object) -> str:
+    """Text from a task file, escaped so Rich prints it instead of parsing it.
+
+    Frontmatter values can be any YAML type, so convert first.
+    """
+    return markup_escape(str(value))
+
+
 def _gate_receipt_line(task: TaskInfo) -> str | None:
     """The last ``gate sweep`` receipt for *task*, or a never-checked note for a gate."""
     from gptodo.gate_sweep import task_receipt_line
@@ -289,10 +297,10 @@ def _add_gate_rows(table: Table, task: TaskInfo) -> None:
         for field in ("ref", "actor", "deadline", "on_timeout", "escalated"):
             if raw.get(field) is not None:
                 parts.append(f"{field}={raw[field]}")
-        table.add_row("Gate", " ".join(parts))
+        table.add_row("Gate", markup_escape(" ".join(parts)))
     receipt = _gate_receipt_line(task)
     if receipt:
-        table.add_row("Gate check", receipt)
+        table.add_row("Gate check", markup_escape(receipt))
 
 
 @cli.command("show")
@@ -400,15 +408,15 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
         else str(task.path)
     )
     table.add_row("File", file_display)
-    table.add_row("State", task.state or "unknown")
+    table.add_row("State", _plain(task.state or "unknown"))
     table.add_row("Created", task.created_ago)
     table.add_row("Modified", task.modified_ago)
     if task.priority:
-        table.add_row("Priority", STATE_EMOJIS.get(task.priority) or task.priority)
+        table.add_row("Priority", STATE_EMOJIS.get(task.priority) or _plain(task.priority))
     if task.tags:
-        table.add_row("Tags", ", ".join(task.tags))
+        table.add_row("Tags", markup_escape(", ".join(task.tags)))
     if task.requires:
-        table.add_row("Requires", ", ".join(task.requires))
+        table.add_row("Requires", markup_escape(", ".join(task.requires)))
     if task.subtasks.total > 0:
         skipped_note = f", {task.subtasks.skipped} skipped" if task.subtasks.skipped else ""
         table.add_row(
@@ -416,9 +424,9 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
             f"{task.subtasks.completed}/{task.subtasks.total} completed{skipped_note}",
         )
     if task.issues:
-        table.add_row("Issues", ", ".join(task.issues))
+        table.add_row("Issues", markup_escape(", ".join(task.issues)))
     if task.success_criterion:
-        table.add_row("Success Criterion", task.success_criterion)
+        table.add_row("Success Criterion", _plain(task.success_criterion))
     _add_gate_rows(table, task)
     if task.state == "waiting":
         last_probe = last_probe_check(repo_root, task.name)
@@ -498,13 +506,13 @@ def effective(task_id: str):
     eff_style = eff_style_tuple[0] if eff_style_tuple else "white"
     actual_state = task.state or "unknown"
 
-    console.print(f"\n[bold]Actual State:[/]  [{actual_style}]{actual_state}[/]")
-    console.print(f"[bold]Effective State:[/] [{eff_style}]{eff_state}[/]")
+    console.print(f"\n[bold]Actual State:[/]  [{actual_style}]{_plain(actual_state)}[/]")
+    console.print(f"[bold]Effective State:[/] [{eff_style}]{_plain(eff_state or 'unknown')}[/]")
 
     if blocking_reasons:
         console.print("\n[bold yellow]Blocking Reasons:[/]")
         for reason in blocking_reasons:
-            console.print(f"  • {reason}")
+            console.print(f"  • {_plain(reason)}")
     else:
         if task.requires:
             console.print(f"\n[green]✓ All {len(task.requires)} dependencies resolved[/]")
@@ -521,9 +529,9 @@ def effective(task_id: str):
                 if cached:
                     state = cached.get("state", "unknown")
                     style = "green" if state in ("CLOSED", "MERGED") else "yellow"
-                    console.print(f"  • [{style}]{req}[/] ({state})")
+                    console.print(f"  • [{style}]{_plain(req)}[/] ({state})")
                 else:
-                    console.print(f"  • [dim]{req}[/] (not cached)")
+                    console.print(f"  • [dim]{_plain(req)}[/] (not cached)")
             else:
                 # Task requirement
                 dep_task = all_tasks.get(req)
@@ -531,9 +539,9 @@ def effective(task_id: str):
                     dep_state = dep_task.state or "unknown"
                     dep_style_tuple = STATE_STYLES.get(dep_state)
                     dep_style = dep_style_tuple[0] if dep_style_tuple else "white"
-                    console.print(f"  • [{dep_style}]{req}[/] ({dep_state})")
+                    console.print(f"  • [{dep_style}]{_plain(req)}[/] ({_plain(dep_state)})")
                 else:
-                    console.print(f"  • [red]{req}[/] (missing)")
+                    console.print(f"  • [red]{_plain(req)}[/] (missing)")
 
 
 @cli.command("explain")
@@ -581,10 +589,10 @@ def explain_readiness(task_id: str) -> None:
 
     console.print(f"\n[bold]Task:[/] {task.name}")
     console.print(f"[bold]File:[/] {task.path.relative_to(repo_root)}")
-    console.print(f"[bold]State:[/] {task.state or 'unknown'}")
+    console.print(f"[bold]State:[/] {_plain(task.state or 'unknown')}")
     _receipt_line = _gate_receipt_line(task)
     if _receipt_line:
-        console.print(f"[bold]Gate check:[/] {_receipt_line}")
+        console.print(f"[bold]Gate check:[/] {markup_escape(_receipt_line)}")
     console.print()
     console.print("[bold]Readiness filters:[/]")
 
@@ -594,7 +602,7 @@ def explain_readiness(task_id: str) -> None:
     def check(label: str, passed: bool, detail: str = "") -> None:
         nonlocal all_pass
         icon = "[green]✓[/]" if passed else "[red]✗[/]"
-        suffix = f" — {detail}" if detail else ""
+        suffix = f" — {markup_escape(detail)}" if detail else ""
         console.print(f"  {icon} {label}{suffix}")
         if not passed:
             all_pass = False
@@ -1001,12 +1009,14 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
 
     console.print(
         "\n"
-        + tabulate(
-            display_rows,
-            headers=headers,
-            tablefmt="simple",
-            maxcolwidths=colwidths,
-            colalign=colaligns,
+        + markup_escape(
+            tabulate(
+                display_rows,
+                headers=headers,
+                tablefmt="simple",
+                maxcolwidths=colwidths,
+                colalign=colaligns,
+            )
         )
     )
 
@@ -1033,7 +1043,7 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
                     else:
                         dep_strs.append(f"{dep} (missing)")
                 dep_str = ", ".join(dep_strs)
-                console.print(f"  {task_store_key(task)} ({enum_id}) -> {dep_str}")
+                console.print(f"  {task_store_key(task)} ({enum_id}) -> {markup_escape(dep_str)}")
 
     # Print summary over the whole filtered set, not just the displayed page.
     state_counts: Dict[str, int] = {}
@@ -1180,7 +1190,7 @@ def print_status_section(
     for task in display_items:
         # Format display string
         subtask_str = f" {task.subtasks}" if task.subtasks.total > 0 else ""
-        priority_str = f" [{task.priority}]" if task.priority else ""
+        priority_str = markup_escape(f" [{task.priority}]") if task.priority else ""
 
         # Get state info if needed
         state_info = ""
@@ -1197,7 +1207,7 @@ def print_status_section(
 
         # Show issues inline
         if task.issues:
-            console.print(f"    ! {', '.join(task.issues)}")
+            console.print(f"    ! {markup_escape(', '.join(task.issues))}")
 
     # Show remaining count for new tasks
     if remaining > 0:
@@ -1742,7 +1752,8 @@ def status(
                 config = CONFIGS[dir_type]
                 console.print(f"\n{config.emoji} {dir_type.title()} Issues:")
                 for item in issue_items:
-                    console.print(f"  • {task_store_key(item)}: {', '.join(item.issues)}")
+                    issue_text = markup_escape(", ".join(item.issues))
+                    console.print(f"  • {task_store_key(item)}: {issue_text}")
 
         if not has_issues:
             console.print("\n[green]No issues found![/]")
@@ -1959,25 +1970,25 @@ def check(fix: bool, done_unresolved: bool, task_files: list[str]):
         has_issues = True
         console.print("\n[bold red]Validation Issues:[/]")
         for issue in validation_issues:
-            console.print(f"  • {issue}")
+            console.print(f"  • {_plain(issue)}")
 
     if dependency_issues:
         has_issues = True
         console.print("\n[bold red]Dependency Issues:[/]")
         for issue in dependency_issues:
-            console.print(f"  • {issue}")
+            console.print(f"  • {_plain(issue)}")
 
     if cycle_issues:
         has_issues = True
         console.print("\n[bold red]Circular Dependencies:[/]")
         for issue in cycle_issues:
-            console.print(f"  • {issue}")
+            console.print(f"  • {_plain(issue)}")
 
     if link_issues:
         has_issues = True
         console.print("\n[bold red]Broken Links:[/]")
         for issue in link_issues:
-            console.print(f"  • {issue}")
+            console.print(f"  • {_plain(issue)}")
 
     if has_issues:
         if fix:
@@ -2074,7 +2085,7 @@ def check_waiting(fix: bool, verbose: bool):
             else:
                 all_resolved = False
                 err = checked.error or "pending"
-                status_parts.append(f"[yellow]⏳ {checked.type.value}: {err}[/]")
+                status_parts.append(f"[yellow]⏳ {checked.type.value}: {markup_escape(err)}[/]")
 
         # Report status
         status_str = ", ".join(status_parts)
@@ -2100,7 +2111,8 @@ def check_waiting(fix: bool, verbose: bool):
     if gated:
         console.print("\n[bold]Gate receipts (gptodo gate sweep):[/]")
         for task in gated:
-            console.print(f"  {task_store_key(task)}: {_gate_receipt_line(task)}")
+            receipt = _plain(_gate_receipt_line(task))
+            console.print(f"  {task_store_key(task)}: {receipt}")
 
     # Summary
     console.print("\n[bold]Summary:[/]")
@@ -2608,7 +2620,7 @@ def edit(
         elif click_error:
             raise click.ClickException(message)
         else:
-            console.print(f"[red]{message}[/]")
+            console.print(f"[red]{_plain(message)}[/]")
         raise SystemExit(1)
 
     repo_root = find_repo_root(Path.cwd())
@@ -2773,7 +2785,7 @@ def edit(
                     console.print("[red]Refusing to reopen terminal state(s) without --force:[/]")
                     for tname, cur, target in terminal_reopens:
                         console.print(
-                            f"  {tname}: {cur} → {target}. Terminal states are sticky "
+                            f"  {tname}: {_plain(cur)} → {target}. Terminal states are sticky "
                             "by design; use --force if you really mean it."
                         )
                     refuse(
@@ -2821,7 +2833,7 @@ def edit(
                 if (terminal_reopens or other_illegal) and force:
                     console.print("[yellow]--force: proceeding with illegal transition(s):[/]")
                     for tname, cur, target in terminal_reopens + other_illegal:
-                        console.print(f"  {tname}: {cur} → {target} (forced)")
+                        console.print(f"  {tname}: {_plain(cur)} → {target} (forced)")
         elif field_spec["type"] == "date":
             # wait: accepts YYYY-MM-DD or YYYY-MM-DDTHH:MM; other date fields store full ISO datetime
             if field == "wait":
@@ -2942,6 +2954,7 @@ def edit(
 
     from gptodo.lifecycle import (
         TransitionError,
+        done_gate_blockers,
         mutate_task,
         resolve_subtask_lines,
         set_subtask_line_state,
@@ -2989,7 +3002,7 @@ def edit(
         for op, field, value in changes:
             if op == "set" and field == "recur":
                 recur = value
-        return bool(recur) and parse_recur_interval(str(recur)) is not None
+        return resets_on_done(recur)
 
     pending_done = []
     pending_ids = []
@@ -3002,24 +3015,11 @@ def edit(
             op == "set" and field == "state" and value == "done" for op, field, value in changes
         ):
             continue
-        projected = _projected_content(post)
-        pending = count_subtasks(projected, checklist_only=True).pending
-        # A recurring task keeps its skipped items across the reset, so the
-        # dropped work does not vanish with the cycle; only one-shot tasks must
-        # account for it.
-        unowned = (
-            []
-            if _will_reset_to_waiting(post.metadata, changes)
-            else [title for title, ok in skipped_subtask_items(projected) if not ok]
+        problems, _ = done_gate_blockers(
+            post.metadata,
+            _projected_content(post),
+            will_reset=_will_reset_to_waiting(post.metadata, changes),
         )
-        problems = []
-        if pending:
-            problems.append(f"{pending} unresolved checkbox(es)")
-        if unowned:
-            problems.append(
-                f"{len(unowned)} skipped item(s) with no follow-up link or 'declined:' "
-                f"({'; '.join(unowned)})"
-            )
         if problems:
             pending_done.append(f"{task.name}: {', '.join(problems)}")
             pending_ids.append(task.name)
@@ -3043,10 +3043,10 @@ def edit(
             for op, field, value in changes:
                 if op == "set" and field == "verified":
                     final_verified = value
-            if (
-                str(meta.get("success_criterion") or "").strip()
-                and not str(final_verified or "").strip()
-            ):
+            _, is_unverified = done_gate_blockers(
+                meta, "", final_verified=final_verified or "", will_reset=False
+            )
+            if is_unverified:
                 unverified.append(task.name)
     if unverified:
         names = ", ".join(unverified)
@@ -3135,7 +3135,7 @@ def edit(
             else:
                 console.print(f"\nChanges to apply:\n  {task.name}:")
                 for field, (current, new) in sorted(result.changed_fields.items()):
-                    console.print(f"    {field}: {current} -> {new}")
+                    console.print(f"    {field}: {_plain(current)} -> {_plain(new)}")
                 if result.requested_state == "done" and result.effective_state == "waiting":
                     console.print(
                         f"[cyan]↩ {task.name} recurring — reset to waiting, next wait: {result.post.metadata['wait']}[/]"
@@ -3416,7 +3416,7 @@ def tags(state: str | None, show_tasks: bool, filter_tags: tuple[str, ...]):
 
     # Print table using tabulate with simple format
     headers = ["Tag", "Count", "Tasks"] if (show_tasks or filter_tags) else ["Tag", "Count"]
-    console.print(tabulate(rows, headers=headers, tablefmt="plain"))
+    console.print(markup_escape(tabulate(rows, headers=headers, tablefmt="plain")))
 
     # Print summary
     total_tags = len(sorted_tags)
@@ -3535,7 +3535,7 @@ def _print_overdue_waiting(all_tasks, output_json, output_jsonl, pool_filter, ex
     for task in overdue_tasks:
         table.add_row(
             task.name,
-            task.state or "",
+            _plain(task.state or ""),
             _gate_cell(task),
             markup_escape(str(task.metadata.get("waiting_for") or ("state: waiting"))),
         )
@@ -3835,7 +3835,7 @@ def ready(
         table.add_row(
             str(enum_id),
             state_emoji,
-            priority_emoji or (task.priority or ""),
+            priority_emoji or _plain(task.priority or ""),
             task.name,
             subtasks_str,
             activity_str,
@@ -4069,7 +4069,9 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
         return
 
     # Show task using same format as show command
-    console.print(f"\n[bold blue]🏃 Next Task:[/] (Priority: {next_task.priority or 'none'})")
+    console.print(
+        f"\n[bold blue]🏃 Next Task:[/] (Priority: {_plain(next_task.priority or 'none')})"
+    )
     # Call show command directly instead of using callback. In multi-store mode
     # the name is the synthetic ``store:id``, so read the task's own store
     # directory and pass the bare file name.
@@ -4122,7 +4124,7 @@ def _render_next_sequence(
         table.add_row(
             f"#{step.position}",
             str(name_to_enum_id.get(task.name, "?")),
-            task.priority or "none",
+            _plain(task.priority or "none"),
             markup_escape(task.name),
             why,
         )
@@ -4324,7 +4326,7 @@ def stale(
             str(days_stale),
             task.name,
             progress_str,
-            priority_emoji or (task.priority or "-"),
+            priority_emoji or _plain(task.priority or "-"),
         )
 
     console.print(table)
@@ -5171,28 +5173,27 @@ def sync(update, output_json, use_cache, light, full, changes_only):
 
     for result in results:
         if result.get("error"):
-            status = f"[red]Error: {result['error']}[/]"
+            status = f"[red]Error: {_plain(result['error'])}[/]"
         elif result.get("in_sync"):
             status = "[green]✓ In sync[/]"
         elif result.get("updated"):
             status = f"[blue]→ Updated to {result['new_state']}[/]"
         else:
-            status = (
-                f"[yellow]⚠ Out of sync (expected: {result.get('expected_state', 'unknown')})[/]"
-            )
+            expected = _plain(result.get("expected_state", "unknown"))
+            status = f"[yellow]⚠ Out of sync (expected: {expected})[/]"
 
         # Activity indicator - shows if there's new activity since waiting_since
         if result.get("new_activity"):
             activity = "[bold green]🔔 NEW[/]"
         elif result.get("waiting_since"):
-            activity = f"[dim]since {result['waiting_since']}[/]"
+            activity = f"[dim]since {_plain(result['waiting_since'])}[/]"
         else:
             activity = "[dim]—[/]"
 
         table.add_row(
             result["task"][:30],
-            result.get("tracking", "")[:25],
-            result.get("task_state", ""),
+            _plain(result.get("tracking", "")[:25]),
+            _plain(result.get("task_state") or ""),
             result.get("issue_state", "N/A"),
             activity,
             status,
@@ -5333,15 +5334,15 @@ def plan(task_id: str, output_json: bool):
     state_emoji = STATE_EMOJIS.get(task.state or "untracked", "•")
 
     console.print(f"\n[bold cyan]Impact Analysis: {task.name}[/] (#{target_id})")
-    console.print(f"State: {state_emoji} {task.state or 'unknown'}")
-    console.print(f"Priority: {task.priority or 'none'}")
+    console.print(f"State: {state_emoji} {_plain(task.state or 'unknown')}")
+    console.print(f"Priority: {_plain(task.priority or 'none')}")
 
     # Show unmet dependencies (blockers for this task)
     if unmet_dependencies:
         console.print(f"\n[bold red]⚠ Blocked by {len(unmet_dependencies)} unmet dependencies:[/]")
         for dep in unmet_dependencies:
             dep_emoji = STATE_EMOJIS.get(dep["state"], "•")
-            console.print(f"  - {dep_emoji} {dep['task']} ({dep['state']})")
+            console.print(f"  - {dep_emoji} {_plain(dep['task'])} ({_plain(dep['state'])})")
 
     # Show what would be unblocked
     console.print(f"\n[bold green]Impact Score: {impact_score:.1f}[/]")
@@ -5360,9 +5361,9 @@ def plan(task_id: str, output_json: bool):
         for detail in impact_details:
             task_emoji = STATE_EMOJIS.get(str(detail["state"]), "•")
             table.add_row(
-                str(detail["task"]),
-                f"{task_emoji} {detail['state']}",
-                str(detail["priority"]),
+                _plain(detail["task"]),
+                f"{task_emoji} {_plain(detail['state'])}",
+                _plain(detail["priority"]),
                 f"+{detail['impact_contribution']:.1f}",
             )
 
@@ -6671,7 +6672,7 @@ def loop_cmd(
     if dry_run:
         console.print("\n[yellow]DRY RUN - would execute:[/]")
         for i, task in enumerate(tasks_to_run, 1):
-            console.print(f"  {i}. {task.name} (priority: {task.priority})")
+            console.print(f"  {i}. {task.name} (priority: {_plain(task.priority)})")
         return
 
     # Execute tasks
@@ -7049,18 +7050,28 @@ def subtask_cmd(
         console.print(f"[red]Parent task not found: {parent_id}[/]")
         return
 
+    # A run that died before the parent update left children the parent does not list.
+    listed = parent_task.metadata.get("spawned_tasks") or []
+    listed = [str(t) for t in listed] if isinstance(listed, list) else [str(listed)]
+    unlisted_children = {
+        task.path.name
+        for task in tasks
+        if str(task.spawned_from) == parent_task.id and task.id not in listed
+    }
+
+    # Check every name before writing any file, so a bad one leaves nothing behind.
+    filenames = [_subtask_filename(name) for name in subtask_names]
+
     # Create subtask files
     created_tasks = []
-    for subtask_name in subtask_names:
-        # Sanitize subtask name to filename
-        filename = subtask_name.lower().replace(" ", "-").replace("_", "-")
-        if not filename.endswith(".md"):
-            filename = f"{filename}.md"
-
+    relinked_tasks = []
+    for subtask_name, filename in zip(subtask_names, filenames):
         subtask_path = tasks_dir / filename
 
         if subtask_path.exists():
             console.print(f"[yellow]Subtask already exists: {filename}[/]")
+            if filename in unlisted_children:
+                relinked_tasks.append(filename.removesuffix(".md"))
             continue
 
         # Create frontmatter for new subtask
@@ -7068,7 +7079,8 @@ def subtask_cmd(
         fm = {
             "state": "todo",
             "created": now.isoformat(),
-            "spawned_from": parent_task.id,
+            # Quoted: an id like 2026-12-24 or "a: b" must load back as this string.
+            "spawned_from": yaml_inline(parent_task.id),
             "parallelizable": mode == "parallel",
         }
 
@@ -7092,10 +7104,10 @@ def subtask_cmd(
         content += "## Acceptance Criteria\n\n- [ ] [TODO]\n"
 
         subtask_path.write_text(content)
-        created_tasks.append(filename.replace(".md", ""))
+        created_tasks.append(filename.removesuffix(".md"))
         console.print(f"[green]Created subtask: {filename}[/]")
 
-    if not created_tasks:
+    if not created_tasks and not relinked_tasks:
         console.print("[yellow]No subtasks created[/]")
         return
 
@@ -7104,18 +7116,47 @@ def subtask_cmd(
     from yaml import YAMLError
 
     try:
-        _update_parent_task(parent_task.path, created_tasks, mode)
+        _update_parent_task(parent_task.path, [*relinked_tasks, *created_tasks], mode)
     except (TransitionError, OSError, YAMLError) as exc:
         raise click.ClickException(
             f"Could not update parent {parent_task.id}: {exc}. "
-            f"Created child files retained: {', '.join(created_tasks)}. "
-            "Repair the parent and add these IDs to spawned_tasks manually; "
-            "rerunning subtask skips existing child files."
+            f"Child files retained: {', '.join([*relinked_tasks, *created_tasks])}. "
+            "Repair the parent, then rerun with the same names and "
+            f"--mode {mode} to add them to spawned_tasks."
         ) from exc
 
-    console.print(f"\n[bold green]Created {len(created_tasks)} subtasks from {parent_task.id}[/]")
+    if relinked_tasks:
+        console.print(
+            f"[green]Added existing subtasks to {parent_task.id}: {', '.join(relinked_tasks)}[/]"
+        )
+    if created_tasks:
+        console.print(
+            f"\n[bold green]Created {len(created_tasks)} subtasks from {parent_task.id}[/]"
+        )
     console.print(f"  Coordination mode: {mode}")
     console.print(f"  Isolation: {isolation}")
+
+
+def _subtask_filename(name: str) -> str:
+    """Return the task file name for a ``subtask -n`` name, or raise a usage error.
+
+    The name must be a single path component. The id must not start with ``-`` (the
+    CLI would read it as an option) or ``.`` (a hidden file), and must not be all
+    digits (``show 2`` means the second task, not the task named ``2``).
+    """
+    filename = name.lower().replace(" ", "-").replace("_", "-")
+    if not filename.endswith(".md"):
+        filename = f"{filename}.md"
+    if (
+        filename.startswith(("-", "."))
+        or filename.removesuffix(".md").isdigit()
+        or any(char in filename for char in "/\\\0")
+    ):
+        raise click.UsageError(
+            f"Invalid subtask name {name!r}: it must not contain a slash, be a "
+            "number, or start with '-', '_', '.' or a space. No subtasks were created."
+        )
+    return filename
 
 
 def _update_parent_task(parent_path: Path, new_subtasks: list[str], coordination_mode: str):
@@ -7522,18 +7563,8 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
 
     # Validate paths directly: load_tasks drops unparseable files, which would
     # silently turn a malformed staged task into a successful pre-commit check.
-    paths: list[Path] = []
-    if task_files:
-        for file in task_files:
-            path = Path(file)
-            if not path.is_absolute():
-                if str(path).startswith("tasks/"):
-                    path = repo_root / path
-                else:
-                    path = tasks_dir / path
-            paths.append(path)
-    else:
-        paths = sorted(tasks_dir.glob("*.md"))
+    resolver = LintPathResolver(repo_root, tasks_dir, explicit=bool(task_files))
+    paths = resolver.resolve_all(task_files) if task_files else sorted(tasks_dir.glob("*.md"))
 
     if not paths:
         if output_json:
@@ -7542,26 +7573,22 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             console.print("[yellow]No tasks found[/]")
         return
 
-    # Resolved once, not per task: the workspace pyproject is read from disk on
-    # every call, and this loop runs over every task in the repo.
-    known_fields = resolve_known_frontmatter_fields(repo_root)
-
-    from gptodo.gate_watch import task_exists_lookup
-
-    # The same lookup ``gate sweep`` uses for a bare ``waiting_for`` id, with
-    # the tree scanned once for the whole run instead of once per waiting task.
-    task_exists = task_exists_lookup(tasks_dir)
+    # Explicit paths are reported the way the user named them (relative to
+    # cwd), which also keeps same-stem files from two repos distinguishable.
+    # A no-argument sweep still reports paths relative to the workspace root.
+    display_base = resolver.display_base
 
     # Collect findings across all tasks
     all_findings: list[dict] = []
     for path in paths:
+        known_fields, task_exists = resolver.repo_context(path)
         # Schema errors — always fatal.
         schema_warnings: list[str] = []
         for error_msg in validate_schema(path, collect_warnings=schema_warnings):
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, display_base),
                     "severity": "error",
                     "field": "-",
                     "message": error_msg,
@@ -7572,7 +7599,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, display_base),
                     "severity": "warning",
                     "field": "-",
                     "message": warning_msg,
@@ -7590,7 +7617,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
             all_findings.append(
                 {
                     "task": path.stem,
-                    "path": os.path.relpath(path, repo_root),
+                    "path": os.path.relpath(path, display_base),
                     "severity": severity,
                     "field": field,
                     "message": message,
@@ -7619,7 +7646,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
 
     console.print(
         f"\n[bold]Frontmatter lint — {len(all_findings)} finding(s) across "
-        f"{len({f['task'] for f in all_findings})} task(s):[/]"
+        f"{len({f['path'] for f in all_findings})} task(s):[/]"
     )
     if error_count:
         console.print(f"  [bold red]{error_count}[/] schema error(s)")
@@ -7632,28 +7659,27 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     if waiting_count:
         console.print(f"  [yellow]{waiting_count}[/] waiting-stock warning(s) (gate sweep)")
 
-    # Group findings by task for readable output
-    by_task: Dict[str, list] = {}
+    # Group by path, not stem: one run may cover two repos holding same-named
+    # files, and grouping by stem would merge their findings under one heading.
+    by_path: Dict[str, list] = {}
     for f in all_findings:
-        by_task.setdefault(f["task"], []).append(f)
+        by_path.setdefault(f["path"], []).append(f)
 
-    for task_name in sorted(by_task.keys()):
-        console.print(f"\n[bold]{task_name}[/] ({by_task[task_name][0]['path']}):")
-        for f in by_task[task_name]:
+    for finding_path in sorted(by_path.keys()):
+        console.print(f"\n[bold]{by_path[finding_path][0]['task']}[/] ({finding_path}):")
+        for f in by_path[finding_path]:
+            message = _plain(f["message"])
+            field = _plain(f["field"])
             if f["severity"] == "error":
-                console.print(f"  [bold red]ERROR[/] {f['message']}")
+                console.print(f"  [bold red]ERROR[/] {message}")
             elif f["severity"] == "warning":
-                console.print(f"  [yellow]WARN[/] schema warning: {f['message']}")
+                console.print(f"  [yellow]WARN[/] schema warning: {message}")
             elif f["severity"] in ("warn-waiting", "warn-unread"):
-                console.print(f"  [yellow]WARN[/] [bold]{f['field']}[/]: {f['message']}")
+                console.print(f"  [yellow]WARN[/] [bold]{field}[/]: {message}")
             elif f["severity"] == "warn-deprecated":
-                console.print(
-                    f"  [red]WARN[/] deprecated field [bold]{f['field']}[/]: {f['message']}"
-                )
+                console.print(f"  [red]WARN[/] deprecated field [bold]{field}[/]: {message}")
             else:
-                console.print(
-                    f"  [yellow]WARN[/] unknown field [bold]{f['field']}[/]: {f['message']}"
-                )
+                console.print(f"  [yellow]WARN[/] unknown field [bold]{field}[/]: {message}")
 
     if has_errors or (strict and has_warnings):
         sys.exit(1)

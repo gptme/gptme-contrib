@@ -89,6 +89,13 @@ def test_already_escalated_accepts_legacy_minute_precision_marker(tmp_path: Path
     assert already_escalated(tmp_path, "alice", RESET + timedelta(hours=6)) is False
 
 
+def test_already_escalated_accepts_marker_from_the_neighbouring_hour(tmp_path: Path):
+    """Reads of one reset instant can straddle an hour boundary."""
+    marker_path(tmp_path, "alice", RESET).write_text("{}")
+    assert already_escalated(tmp_path, "alice", RESET + timedelta(minutes=3)) is True
+    assert already_escalated(tmp_path, "alice", RESET - timedelta(hours=1)) is True
+
+
 def test_dedup_key_distinguishes_accounts_that_sanitize_alike():
     """Sanitization is not injective; a shared reset must not merge accounts."""
     keys = {

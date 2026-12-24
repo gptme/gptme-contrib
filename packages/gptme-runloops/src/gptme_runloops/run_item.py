@@ -127,6 +127,7 @@ from gptme_runloops.runner_env import (
 )
 from gptme_runloops.utils.state import atomic_write_text, locked_state_file
 from gptme_runloops.worker_records import (
+    EFFECT_FETCH_FAILED,
     KNOWN_DELIVERY_OUTCOMES,
     append_wait_merge_gate_log,
     append_worker_latency_records,
@@ -3670,12 +3671,13 @@ def _record_shadow_bandit_outcome(
 
     Skip ``EFFECT_UNKNOWN``: a biased zero is worse than no signal for work
     types (e.g. master_ci_failure) where observability is structurally absent.
+    Skip ``EFFECT_FETCH_FAILED`` too: a ``gh`` outage is not the model's failure.
     """
     try:
         work_type = classify_item_work_type(list(item_types))
-        if item_effect == EFFECT_UNKNOWN:
+        if item_effect in (EFFECT_UNKNOWN, EFFECT_FETCH_FAILED):
             _log(
-                "AGENT_PM_BANDIT_SHADOW: outcome skipped (unknown effect): "
+                f"AGENT_PM_BANDIT_SHADOW: outcome skipped ({item_effect} effect): "
                 f"work_type={work_type}, model={model}"
             )
             return

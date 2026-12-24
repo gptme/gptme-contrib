@@ -176,8 +176,8 @@ def test_execute_uses_legacy_env_override_for_smart_model() -> None:
             "--kill-after=5s",
             f"{_SMART_MODE_SUBPROCESS_TIMEOUT_SECONDS}s",
         )
-        assert args[4:11] == (
-            "gptme",
+        assert os.path.basename(args[4]) == "gptme"
+        assert args[5:11] == (
             "--non-interactive",
             "--context",
             "files",
@@ -245,8 +245,8 @@ def test_execute_uses_smart_model_override_without_touching_fast() -> None:
             "--kill-after=5s",
             f"{_SMART_MODE_SUBPROCESS_TIMEOUT_SECONDS}s",
         )
-        assert args[4:11] == (
-            "gptme",
+        assert os.path.basename(args[4]) == "gptme"
+        assert args[5:11] == (
             "--non-interactive",
             "--context",
             "files",
@@ -334,16 +334,14 @@ def test_execute_smart_mode_keeps_context_loading() -> None:
             await bridge._execute("detailed analysis", mode="smart")
 
         args = tuple(captured["args"])
-        assert args[:8] == (
+        assert args[:4] == (
             "timeout",
             "--signal=TERM",
             "--kill-after=5s",
             f"{_SMART_MODE_SUBPROCESS_TIMEOUT_SECONDS}s",
-            "gptme",
-            "--non-interactive",
-            "--context",
-            "files",
         )
+        assert os.path.basename(args[4]) == "gptme"
+        assert args[5:8] == ("--non-interactive", "--context", "files")
 
     asyncio.run(_exercise())
 
@@ -371,7 +369,7 @@ def test_execute_fast_mode_uses_subprocess_timeout_wrapper() -> None:
                 f"{_FAST_MODE_SUBPROCESS_TIMEOUT_SECONDS}s",
             )
         else:
-            assert args[0] == bridge.gptme_path
+            assert os.path.basename(args[0]) == os.path.basename(bridge.gptme_path)
 
     asyncio.run(_exercise())
 
@@ -409,7 +407,7 @@ def test_execute_smart_mode_uses_subprocess_timeout_wrapper() -> None:
                 f"{_SMART_MODE_SUBPROCESS_TIMEOUT_SECONDS}s",
             )
         else:
-            assert args[0] == bridge.gptme_path
+            assert os.path.basename(args[0]) == os.path.basename(bridge.gptme_path)
 
     asyncio.run(_exercise())
 

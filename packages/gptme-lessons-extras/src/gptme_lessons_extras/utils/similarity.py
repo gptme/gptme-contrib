@@ -7,7 +7,7 @@ Uses text-based similarity (title + context) for fast comparison.
 
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Dict, List, Tuple, TypeGuard
+from typing import Dict, List, Set, Tuple, TypeGuard
 
 
 def extract_lesson_info(filepath: Path) -> Dict:
@@ -121,9 +121,9 @@ def find_similar_lessons(lesson_dir: Path, threshold: float = 0.7) -> List[List[
                 cluster_j = cluster_id
 
         if cluster_i is None and cluster_j is None:
-            # Create new cluster
-            new_id = len(clusters)
-            clusters[new_id] = [i, j]
+            # Create new cluster. Keyed by a member, so the id cannot collide
+            # with a live cluster after a merge has deleted one.
+            clusters[i] = [i, j]
         elif cluster_i is not None and cluster_j is None:
             # Add j to i's cluster
             clusters[cluster_i].append(j)
@@ -294,6 +294,26 @@ def check_against_existing_lessons(
     return similar_lessons
 
 
+def _free_archive_path(
+    archive_dir: Path, filepath: Path, reserved: Set[Path] | None = None
+) -> Path:
+    """Return an unused path in the flat archive for ``filepath``.
+
+    Lessons in different categories can share a file name, and ``Path.rename``
+    silently replaces an existing file, so a taken name gets a numeric suffix.
+    ``reserved`` holds paths already handed out in this run, so a dry run (which
+    moves nothing) picks the same names the real run would.
+    """
+    reserved = reserved if reserved is not None else set()
+    dest = archive_dir / filepath.name
+    n = 2
+    while dest.exists() or dest in reserved:
+        dest = archive_dir / f"{filepath.stem}-{n}{filepath.suffix}"
+        n += 1
+    reserved.add(dest)
+    return dest
+
+
 def deduplicate_lessons(
     lesson_dir: Path,
     archive_dir: Path,
@@ -323,6 +343,8 @@ def deduplicate_lessons(
 
     lessons_kept = []
     lessons_archived = []
+    cluster_reports = []
+    reserved_paths: Set[Path] = set()
 
     for cluster in clusters:
         # Select best lesson
@@ -330,27 +352,24 @@ def deduplicate_lessons(
         lessons_kept.append(best)
 
         # Archive the rest
+        archived_names = []
         for lesson in cluster:
             if lesson["filepath"] != best["filepath"]:
+                dest = _free_archive_path(
+                    archive_dir, lesson["filepath"], reserved_paths
+                )
                 if not dry_run:
                     archive_dir.mkdir(parents=True, exist_ok=True)
-                    dest = archive_dir / lesson["filepath"].name
                     lesson["filepath"].rename(dest)
                 lessons_archived.append(lesson)
+                archived_names.append(dest.name)
+        cluster_reports.append(
+            {"kept": best["filepath"].name, "archived": archived_names}
+        )
 
     return {
         "clusters_found": len(clusters),
         "lessons_kept": len(lessons_kept),
         "lessons_archived": len(lessons_archived),
-        "clusters": [
-            {
-                "kept": best["filepath"].name,
-                "archived": [
-                    lesson["filepath"].name
-                    for lesson in cluster
-                    if lesson["filepath"] != best["filepath"]
-                ],
-            }
-            for cluster, best in zip(clusters, lessons_kept)
-        ],
+        "clusters": cluster_reports,
     }

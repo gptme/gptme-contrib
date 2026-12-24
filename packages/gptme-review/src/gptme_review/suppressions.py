@@ -8,9 +8,10 @@ diff guard must select through the same function.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 from gptme_review.core import finding_fingerprint, matches_entry
+from gptme_review.sweep import TRUSTED_ASSOCIATIONS
 
 
 def merge_suppressions(
@@ -20,7 +21,8 @@ def merge_suppressions(
 
     A known fingerprint is skipped, except that an explicit dismissal replaces
     an earlier ``why="resolved"`` entry (#3573), and a *stamped* re-dismissal
-    refreshes the anchor of a standing one — otherwise a human re-dismissing
+    whose ``anchor_at`` is later than the standing one's refreshes its anchor
+    (see `_supersedes_standing`) — otherwise a human re-dismissing
     the same finding at a newer head could never stop the diff guard from
     reviving it. An unstamped re-dismissal only loses information, so it is
     skipped, and a re-dismissal stamped at the *same* head the ledger already
@@ -166,3 +168,59 @@ def select_suppression(
         else:
             fuzzy_chosen = entry
     return exact_chosen or exact_fallback or fuzzy_chosen or fuzzy_fallback
+
+
+def is_trusted_replier(
+    comment: Mapping[str, object],
+    *,
+    is_reviewer: Callable[[Mapping[str, object]], bool],
+    trusted_associations: Collection[str] = TRUSTED_ASSOCIATIONS,
+) -> bool:
+    """Whether *comment* may settle a finding: the reviewer or a trusted author.
+
+    The one rule behind both a rejecting reply and a disposition stamp, so the
+    two cannot drift apart. *trusted_associations* is the host's set (the same
+    one it uses to let a commenter trigger a review), defaulting to the shared
+    constant.
+    """
+    return is_reviewer(comment) or (
+        str(comment.get("author_association") or "") in trusted_associations
+    )
+
+
+def trusted_reply_bodies(
+    comments: Sequence[Mapping[str, object]],
+    *,
+    is_reviewer: Callable[[Mapping[str, object]], bool],
+    is_machine: Callable[[str], bool],
+    trusted_associations: Collection[str] = TRUSTED_ASSOCIATIONS,
+) -> dict[int, list[str]]:
+    """``{root comment id: reply bodies}``, counting only trusted repliers.
+
+    A rejecting reply mutes a finding on every later round, so it must come
+    from the reviewer login or from a trusted ``author_association`` (OWNER,
+    MEMBER or COLLABORATOR, the same set that may trigger a review). That is
+    an organisation-level signal, not a per-repository permission check: an
+    org member without write access on this repo still counts. Without this
+    gate, any commenter, including a contributor PR's author, could dismiss a
+    reviewer finding by replying "not a bug" under it (#3610 follow-up).
+
+    The gate applies when dismissals are derived. A standing ledger entry that
+    an untrusted replier caused before this gate existed is not revoked here:
+    entries do not record who replied.
+
+    This does not separate the PR author from the reviewer on PRs the reviewer
+    login itself authored: there the two are the same account, and only a
+    distinct reviewer identity can tell them apart.
+    """
+    replies: dict[int, list[str]] = {}
+    for c in comments:
+        parent = c.get("in_reply_to_id")
+        body = str(c.get("body") or "")
+        if not isinstance(parent, int) or is_machine(body):
+            continue
+        if is_trusted_replier(
+            c, is_reviewer=is_reviewer, trusted_associations=trusted_associations
+        ):
+            replies.setdefault(parent, []).append(body)
+    return replies

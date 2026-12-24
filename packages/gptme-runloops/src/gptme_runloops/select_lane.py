@@ -14,7 +14,6 @@ usage provider reads as "usage unknown" (base effort, never ``no_capacity``).
 from __future__ import annotations
 
 import json
-import math
 import sys
 import uuid
 from dataclasses import dataclass
@@ -31,7 +30,7 @@ from .select_policy import (
     parse_routing,
 )
 from .select_rules import choose_arm, compute_width
-from .select_usage import PoolReading, read_pool_usage
+from .select_usage import PoolReading, read_pool_usage, valid_max_age
 
 FAIL_OPEN_NO_DEFAULT_EXIT = 2
 #: ``no_arm``: the lane arm is excluded, blocked or missing and no fallback
@@ -137,12 +136,7 @@ def _decide(
             or not Path(cache).expanduser().is_absolute()
         ):
             raise ValueError("expected an explicit subscription usage cache")
-        if age is not None and (
-            isinstance(age, bool)
-            or not isinstance(age, int | float)
-            or not math.isfinite(age)
-            or age <= 0
-        ):
+        if age is not None and not valid_max_age(age):
             raise ValueError("invalid usage_max_age_s")
     reading = (
         read_pool_usage(pool.provider, pool.options)

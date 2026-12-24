@@ -31,15 +31,28 @@
 # actually advances between our rejected push and a refetch. Local hook/auth/policy
 # failures are surfaced verbatim and stop immediately; they are not remote races.
 #
+# Locks: .git/push.lock (fd 8) serializes publishers for the whole run.
+# .git/commit.lock (fd 9), shared with git-safe-commit, covers only the steps that
+# read or move local trunk. The first fetch and a fast-forward push (hooks plus
+# network, tens of seconds) run without it, so a push does not stall commits. The
+# push names the commit read under the lock, never the branch. git-safe-commit
+# commits and, for a catastrophic deletion, reverts that commit inside one
+# commit.lock hold, so a commit read under the lock is never that transient one;
+# a push that resolved the branch name itself, without the lock, could publish it.
+# A rewrite of the tip after the read (git-safe-commit refuses --amend, so only a
+# hand-run amend or reset, which never took the lock) is not followed. Divergence
+# retakes commit.lock, rereads trunk and keeps it through the push and ref move.
+# Order is always push.lock, then commit.lock.
+#
 # Push bound: the lock timeout only bounds waiting for flock. A push that loses its
 # TCP connection mid-transfer never returns — it sleeps on a peer that will never
-# answer while still holding fd 9 on .git/commit.lock, so every cooperating
-# git-safe-commit in the workspace blocks behind a single dead network call.
+# answer while still holding the locks, so every other publisher (and, on the
+# divergence path, every git-safe-commit) blocks behind a single dead network call.
 # GIT_SAFE_PUSH_TIMEOUT (default 300s, 0 disables) therefore wraps `git push` in
-# `timeout --signal=TERM --kill-after=5`. Close fd 9 in the push child so even a
-# surviving hook/transport cannot retain the parent's flock.
+# `timeout --signal=TERM --kill-after=5`. Close both lock fds in the push child so
+# even a surviving hook/transport cannot retain the parent's flocks.
 # Interactive pushes use --foreground to retain credential-prompt TTY access;
-# that mode bounds Git itself, not its descendants (which still cannot hold fd 9).
+# that mode bounds Git itself, not its descendants (which still cannot hold a lock).
 # A timeout preserves local commits but leaves remote publication uncertain (an acknowledgement may
 # have been lost after the ref update); inspect the remote before retrying.
 #
@@ -61,16 +74,18 @@ Usage: git-safe-push-master [-h|--help] [--dry-run]
 
 Publish local trunk using the shared commit lock and off-tree reconciliation.
   -h, --help  Show this help without running git or acquiring the lock.
-  --dry-run   Take the shared commit lock, fetch and preview; never publish,
+  --dry-run   Fetch, take the shared commit lock and preview; never publish,
               create a commit, or update local trunk, index or working tree.
+              It does not take the push lock, so its fetch is not serialized
+              against publishers (the fetch retry covers that race).
               Fetch updates tracking refs; merge-tree may write git objects.
 
 Environment: GIT_SAFE_REMOTE (origin), GIT_SAFE_TRUNK (remote HEAD, else master),
-             GIT_SAFE_PUSH_LOCK_TIMEOUT (60 seconds),
+             GIT_SAFE_PUSH_LOCK_TIMEOUT (60 seconds per lock wait),
              GIT_SAFE_PUSH_TIMEOUT (300 seconds per push, then 5 seconds kill
                                     grace; 0 disables the bound),
-             GIT_SAFE_FETCH_TIMEOUT (default: the push bound; the fetch also
-                                     runs while the commit lock is held).
+             GIT_SAFE_FETCH_TIMEOUT (default: the push bound; a publishing run
+                                     fetches while it holds the push lock).
 Exit codes: 0 success/clean preview, 1 conflict, 2 error/invalid argument.
 EOF
 }
@@ -107,6 +122,7 @@ if [ "$CURRENT_BRANCH" != "$TRUNK" ]; then
 fi
 
 LOCKFILE="$GIT_DIR/commit.lock"
+PUSH_LOCKFILE="$GIT_DIR/push.lock"
 LOCK_TIMEOUT=${GIT_SAFE_PUSH_LOCK_TIMEOUT:-60}
 case "$LOCK_TIMEOUT" in
     *[!0-9]*) echo "error: GIT_SAFE_PUSH_LOCK_TIMEOUT must be a positive integer" >&2; exit 2 ;;
@@ -119,8 +135,8 @@ PUSH_TIMEOUT=${GIT_SAFE_PUSH_TIMEOUT:-300}
 case "$PUSH_TIMEOUT" in
     *[!0-9]*) echo "error: GIT_SAFE_PUSH_TIMEOUT must be a non-negative integer (0 disables)" >&2; exit 2 ;;
 esac
-# The fetch that runs under the same lock needs the same bound: a fetch whose
-# connection dies holds fd 9 exactly as a dead push does. Separate knob (default:
+# The fetch that runs under the push lock needs the same bound: a fetch whose
+# connection dies holds it exactly as a dead push does. Separate knob (default:
 # the push bound) so a slow fetch can be tuned independently; 0 disables.
 FETCH_TIMEOUT=${GIT_SAFE_FETCH_TIMEOUT:-$PUSH_TIMEOUT}
 case "$FETCH_TIMEOUT" in
@@ -135,7 +151,7 @@ if [ "$PUSH_TIMEOUT" -gt 0 ] || [ "$FETCH_TIMEOUT" -gt 0 ]; then
 fi
 # GNU timeout otherwise puts Git in a background process group: reads from
 # /dev/tty (e.g. SSH key passphrases) then stop with SIGTTIN. Foreground mode
-# cannot time out descendants, but closing fd 9 still prevents lock leaks.
+# cannot time out descendants, but closing the lock fds still prevents lock leaks.
 # Standard streams may all be redirected while /dev/tty remains available.
 TIMEOUT_OPTIONS=(--signal=TERM --kill-after=5)
 if ( : </dev/tty ) 2>/dev/null; then
@@ -145,14 +161,30 @@ fi
 # Fetch under the lock, bounded. Returns 0 on success, 1 on an ordinary failure,
 # 3 when aborted by the bound. A fetch only writes objects and tracking refs, so
 # an aborted one leaves local trunk and the working tree unchanged. The parent
-# keeps the flock; the child must not inherit it.
+# keeps the flocks; the child must not inherit them.
 fetch_trunk() {
+    local rc=0
+    fetch_trunk_once || rc=$?
+    # The first fetch of a run, and the retry fetch after a rejected push, run
+    # without commit.lock, so a --dry-run or git-safe-pull fetch can update
+    # refs/remotes/origin/$TRUNK at the same moment and make one of the two lose
+    # the ref lock ("cannot lock ref"). One more attempt resolves that; a real
+    # failure fails again and is reported as before. A timeout is not retried.
+    if [ "$rc" -eq 1 ]; then
+        sleep "${GIT_SAFE_FETCH_RETRY_DELAY:-1}"
+        rc=0
+        fetch_trunk_once || rc=$?
+    fi
+    return "$rc"
+}
+
+fetch_trunk_once() {
     local rc=0
     if [ -n "$TIMEOUT_BIN" ] && [ "$FETCH_TIMEOUT" -gt 0 ]; then
         "$TIMEOUT_BIN" "${TIMEOUT_OPTIONS[@]}" "$FETCH_TIMEOUT" \
-            git fetch "$REMOTE" "$TRUNK" 9>&- >/dev/null 2>&1 || rc=$?
+            git fetch "$REMOTE" "$TRUNK" 8>&- 9>&- >/dev/null 2>&1 || rc=$?
     else
-        git fetch "$REMOTE" "$TRUNK" 9>&- >/dev/null 2>&1 || rc=$?
+        git fetch "$REMOTE" "$TRUNK" 8>&- 9>&- >/dev/null 2>&1 || rc=$?
     fi
     [ "$rc" -eq 0 ] && return 0
     if [ -n "$TIMEOUT_BIN" ] && [ "$FETCH_TIMEOUT" -gt 0 ] \
@@ -393,15 +425,31 @@ then
 fi
 }
 
-# Cleanup trap: release the lock
-trap 'exec 9>&-' EXIT
+# Cleanup trap: release the locks
+trap 'exec 8>&- 9>&-' EXIT
 
-# Acquire the shared commit lock (same flock as git-safe-commit)
 command -v flock >/dev/null 2>&1 || { echo "git-safe-push-master: flock not found (macOS: brew install flock; Linux: util-linux)" >&2; exit 2; }
-exec 9>"$LOCKFILE"
-if ! flock --timeout "$LOCK_TIMEOUT" 9; then
-    echo "error: timed out waiting for commit lock (${LOCK_TIMEOUT}s)" >&2
-    exit 2
+
+# Shared with git-safe-commit; see "Locks" in the header.
+acquire_commit_lock() {
+    exec 9>"$LOCKFILE"
+    if ! flock --timeout "$LOCK_TIMEOUT" 9; then
+        echo "error: timed out waiting for commit lock (${LOCK_TIMEOUT}s)" >&2
+        exit 2
+    fi
+}
+
+release_commit_lock() {
+    exec 9>&-
+}
+
+# A preview publishes nothing, so it does not queue behind a running push.
+if [ "$DRY_RUN" -eq 0 ]; then
+    exec 8>"$PUSH_LOCKFILE"
+    if ! flock --timeout "$LOCK_TIMEOUT" 8; then
+        echo "error: timed out waiting for push lock (${LOCK_TIMEOUT}s): another push is still running" >&2
+        exit 2
+    fi
 fi
 
 fetch_rc=0
@@ -413,6 +461,13 @@ elif [ "$fetch_rc" -ne 0 ]; then
     exit 2
 fi
 
+acquire_commit_lock
+# The branch was checked at startup, before the push-lock wait and the unlocked
+# fetch. A checkout that left trunk since then must not have its tip published.
+if [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" != "$TRUNK" ]; then
+    echo "error: checkout left '$TRUNK' before the push; nothing was published" >&2
+    exit 2
+fi
 LOCAL_SHA=$(git rev-parse HEAD 2>/dev/null) || { echo "error: could not resolve HEAD" >&2; exit 2; }
 REMOTE_SHA=$(git rev-parse "$REMOTE/$TRUNK" 2>/dev/null) || { echo "error: could not resolve $REMOTE/$TRUNK" >&2; exit 2; }
 
@@ -484,12 +539,12 @@ push_with_output() {
     shift 2
     local rc=0
     if [ -n "$TIMEOUT_BIN" ] && [ "$PUSH_TIMEOUT" -gt 0 ]; then
-        # The parent retains the flock throughout the push. Children must not
-        # inherit it: a detached or TERM-resistant hook may outlive Git/timeout.
+        # The parent retains its flocks throughout the push. Children must not
+        # inherit them: a detached or TERM-resistant hook may outlive Git/timeout.
         GIT_TRACE2_EVENT="$trace_file" "$TIMEOUT_BIN" "${TIMEOUT_OPTIONS[@]}" "$PUSH_TIMEOUT" \
-            git push "$@" 9>&- >"$output_file" 2>&1 || rc=$?
+            git push "$@" 8>&- 9>&- >"$output_file" 2>&1 || rc=$?
     else
-        GIT_TRACE2_EVENT="$trace_file" git push "$@" 9>&- >"$output_file" 2>&1 || rc=$?
+        GIT_TRACE2_EVENT="$trace_file" git push "$@" 8>&- 9>&- >"$output_file" 2>&1 || rc=$?
     fi
     if [ "$rc" -eq 0 ]; then
         cat "$output_file"
@@ -609,11 +664,23 @@ if [ "$LOCAL_MERGE_COUNT" -eq 0 ] && git merge-base --is-ancestor "$REMOTE_SHA" 
     fi
     PUSH_OUTPUT=$(mktemp)
     PUSH_TRACE=$(mktemp)
-    push_with_output "$PUSH_OUTPUT" "$PUSH_TRACE" "$REMOTE" "$TRUNK"
+    # A fast-forward leaves local trunk alone, so commits may proceed meanwhile.
+    release_commit_lock
+    push_with_output "$PUSH_OUTPUT" "$PUSH_TRACE" "$REMOTE" "${LOCAL_SHA}:refs/heads/$TRUNK"
     push_rc=$?
     if [ "$push_rc" -eq 0 ]; then
         rm -f "$PUSH_OUTPUT" "$PUSH_TRACE"
         echo "✓ Fast-forward pushed $LOCAL_COMMIT_COUNT commit(s) to $REMOTE/$TRUNK"
+        # commit.lock was free during the push: say what changed meanwhile.
+        NOW_SHA=$(git rev-parse --verify "refs/heads/$TRUNK" 2>/dev/null) || NOW_SHA=""
+        if [ -n "$NOW_SHA" ] && [ "$NOW_SHA" != "$LOCAL_SHA" ]; then
+            if git merge-base --is-ancestor "$LOCAL_SHA" "$NOW_SHA" 2>/dev/null; then
+                NEWER=$(git rev-list --count --no-merges "$LOCAL_SHA".."$NOW_SHA" 2>/dev/null || echo "?")
+                echo "note: $NEWER newer local commit(s) landed during the push and are not published; the next run publishes them"
+            else
+                echo "warning: local $TRUNK no longer contains the published commit ${LOCAL_SHA:0:12}; it was rewritten during the push" >&2
+            fi
+        fi
         exit 0
     fi
     if [ "$push_rc" -eq 3 ]; then
@@ -628,6 +695,16 @@ if [ "$LOCAL_MERGE_COUNT" -eq 0 ] && git merge-base --is-ancestor "$REMOTE_SHA" 
         exit "$status"
     fi
     rm -f "$PUSH_OUTPUT" "$PUSH_TRACE"
+    # Everything below may move local trunk. Commits can have landed since the
+    # lock was released: reread trunk and include them.
+    acquire_commit_lock
+    if [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" != "$TRUNK" ]; then
+        echo "error: checkout left '$TRUNK' during the push; nothing more was done" >&2
+        exit 2
+    fi
+    LOCAL_SHA=$(git rev-parse HEAD 2>/dev/null) || { echo "error: could not resolve HEAD" >&2; exit 2; }
+    LOCAL_COMMIT_COUNT=$(git log --no-show-signature --no-merges --format="%H" "$REMOTE_SHA".."$LOCAL_SHA" | wc -l)
+    LOCAL_MERGE_COUNT=$(git log --no-show-signature --merges --format="%H" "$REMOTE_SHA".."$LOCAL_SHA" | wc -l)
     exit_if_already_published
     echo "  (remote advanced during direct push; falling back to squash path)" >&2
 fi

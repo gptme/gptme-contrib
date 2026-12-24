@@ -98,6 +98,7 @@ from twitter.llm import (
     process_tweet,
     verify_draft,
 )
+from twitter.mentions_window import mentions_window
 from twitter.pm_mentions import pm_defers as _pm_defers
 from twitter.reply_coverage import find_replies_covering_message
 from twitter.twitter import (
@@ -3041,6 +3042,7 @@ def auto(
             mentions = client.get_users_mentions(
                 me.data.id,
                 max_results=max_tweets,
+                **mentions_window(),
                 tweet_fields=[
                     "created_at",
                     "author_id",

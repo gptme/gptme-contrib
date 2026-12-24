@@ -1,5 +1,6 @@
 """A plain ``git push`` to a gptme/gptme PR branch is refused while the PR is
-queued or armed by someone else, and otherwise disarms auto-merge first."""
+queued or armed by someone else, and otherwise disarms auto-merge first. On a
+machine that asks for it, the pusher's own ready PR also goes back to draft."""
 
 from __future__ import annotations
 
@@ -28,7 +29,12 @@ printf '%s\\n' "$*" >> "$GH_LOG"
 case "$1" in
     api)
         case "$2" in
-            graphql) printf '%s' "$QUEUE_ENTRY"; exit "${QUEUE_RC:-0}" ;;
+            graphql)
+                case "$*" in
+                    *viewerDidAuthor*) printf '%s' "$OWN_READY"; exit "${OWN_RC:-0}" ;;
+                esac
+                printf '%s' "$QUEUE_ENTRY"; exit "${QUEUE_RC:-0}"
+                ;;
             user) printf 'me\\n'; exit "${USER_RC:-0}" ;;
             *) printf '%s' "$PR_NUMBERS"; exit "${LOOKUP_RC:-0}" ;;
         esac
@@ -40,14 +46,19 @@ case "$1" in
                 exit "${VIEW_RC:-0}"
                 ;;
             merge) exit "${DISABLE_RC:-0}" ;;
+            ready) exit "${READY_RC:-0}" ;;
         esac
         ;;
 esac
 """
     )
     gh.chmod(0o755)
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text("")
     return {
         **os.environ,
+        # The machine's own pre-push settings must not reach the hook.
+        "GIT_CONFIG_GLOBAL": str(gitconfig),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "GH_LOG": str(tmp_path / "gh.log"),
         "PR_NUMBERS": "42\n",
@@ -198,3 +209,45 @@ def test_global_hook_refuses_a_queued_pr(tmp_path: Path) -> None:
     assert result.returncode == 1, result.stdout + result.stderr
     assert "is in the merge queue" in result.stderr
     assert not any("--disable-auto" in c for c in _calls(tmp_path))
+
+
+REDRAFT = "pr ready 42 --undo --repo gptme/gptme"
+
+
+def _redraft_env(tmp_path: Path, **fake: str) -> dict[str, str]:
+    env = {**_fake_gh(tmp_path), "ARMED_BY": "", "OWN_READY": "true", **fake}
+    Path(env["GIT_CONFIG_GLOBAL"]).write_text("[pre-push]\n\tredraftOwnPr = true\n")
+    return env
+
+
+def test_own_ready_pr_goes_back_to_draft(tmp_path: Path) -> None:
+    result = _run(_redraft_env(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert _calls(tmp_path)[-1] == REDRAFT
+    assert "gh pr ready 42 --repo gptme/gptme" in result.stderr
+
+
+def test_a_draft_or_someone_elses_pr_is_left_alone(tmp_path: Path) -> None:
+    result = _run(_redraft_env(tmp_path, OWN_READY="false"))
+    assert result.returncode == 0, result.stderr
+    assert REDRAFT not in _calls(tmp_path)
+    assert result.stderr == ""
+
+
+def test_machines_that_did_not_ask_keep_their_prs_ready(tmp_path: Path) -> None:
+    env = {**_fake_gh(tmp_path), "ARMED_BY": "", "OWN_READY": "true"}
+    assert _run(env).returncode == 0
+    assert REDRAFT not in _calls(tmp_path)
+
+
+@pytest.mark.parametrize("failure", ["OWN_RC", "READY_RC"])
+def test_a_failed_redraft_does_not_stop_the_push(tmp_path: Path, failure: str) -> None:
+    result = _run(_redraft_env(tmp_path, **{failure: "1"}))
+    assert result.returncode == 0, result.stderr
+    assert "could not put gptme/gptme#42 back in draft" in result.stderr
+
+
+def test_a_refused_push_leaves_the_pr_ready(tmp_path: Path) -> None:
+    result = _run(_redraft_env(tmp_path, QUEUE_ENTRY='{"id":"MQE_x"}'))
+    assert result.returncode == 1
+    assert REDRAFT not in _calls(tmp_path)

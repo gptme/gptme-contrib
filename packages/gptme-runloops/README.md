@@ -95,6 +95,7 @@ instructions still forbid trivial pushes merely to chase a higher score.
 | `run-item --workspace DIR [--work-file F] ...` | Execute a single project-monitoring work item (`--dry-run` prints the execution plan) |
 | `email` | Sync mail (`mbsync -a`), then answer unreplied messages using [gptmail](../gptmail/README.md) |
 | `team [--tools LIST]` | Coordinator agent with restricted tools that delegates work to subagents via gptodo. The restriction is only enforced on the `gptme` backend: claude-code, codex and grok-build log a warning and run with their normal tools |
+| `model-watch --state FILE [--pattern REGEX]... [--ok-exit N]... -- COMMAND...` | One poll of the public OpenRouter catalog; runs COMMAND once per newly listed model (see [Model watch](#model-watch)) |
 
 `autonomous`, `email`, `team` and `monitoring` accept `--workspace` (default: current
 directory), `--model`, `--tool-format markdown|xml|tool` and `--backend`.
@@ -112,6 +113,25 @@ backend  = "gptme"
 model    = "openrouter/deepseek/deepseek-chat-v3-0324:free"
 priority = 2
 ```
+
+### Model watch
+
+Starts an acting session when an official model launch appears, instead of waiting for someone to
+read the news. Schedule it every few minutes; the catalog is free and needs no key.
+
+```bash
+gptme-runloops model-watch --state state/model-watch.json --ok-exit 4 -- \
+  python3 scripts/event-ingest.py --type model_release --source model-catalog \
+  --thread {id} --priority 65 --summary {summary}
+```
+
+COMMAND is your own dispatch entry point. It must queue the work and return within 120 seconds; one
+that runs the session itself is killed and retried. The first poll records what is already listed and
+runs nothing. The first poll prints how many ids matched, and every later poll warns about each `--pattern` that matches nothing, since that usually means a mistyped `--pattern`; while one does, the poll records nothing it ignored, so a real launch is not swallowed. Overlapping polls on one state file skip. An id is recorded only once COMMAND exits 0 (or an `--ok-exit` code), so a failed
+dispatch is retried and COMMAND must tolerate seeing an id twice. Keep one state file per agent.
+The default pattern matches Anthropic flagship ids such as `anthropic/claude-opus-5.6`. `--pattern`
+is matched against the full catalog id, vendor included; `{id}` is the bare name (`claude-opus-5.6`).
+The first poll records every catalog id, so widening `--pattern` later does not replay old models.
 
 ### Lane policy: `select --lane`
 
@@ -154,7 +174,7 @@ gptme-runloops select --lane autonomous [--class C] [--work-item ID] \
 | `pools.<p>.provider` | Usage reader: `claude-usage` (default) or `none` |
 | `pools.<p>.usage_cache` | `claude-usage`: cache file of `scripts/check-claude-usage.sh` (default `/tmp/claude-usage-cache.json`) |
 | `pools.<p>.usage_command` | `claude-usage`: run this instead (list or string), e.g. `["bash", "/path/check-claude-usage.sh", "--json"]`. It runs on the launch path (a fresh scrape can take ~25 s); reading the cache is the cheap route. The reading's age is still the `usage_cache` file's mtime (missing cache = age 0), so point both keys at the same cache |
-| `pools.<p>.usage_max_age_s` / `usage_timeout_s` | Older readings count as unknown (default 1800) / command timeout (default 15; a timeout reads as unknown) |
+| `pools.<p>.usage_max_age_s` / `usage_timeout_s` | Older readings count as unknown (default 1800; a value that is not a positive finite number, such as `0`, `-5`, a bool or a string, uses the default, and `--validate` warns; under the auth-recovery explicit-cache path the same value fails open instead) / command timeout (default 15; a timeout reads as unknown) |
 | `pools.<p>.no_capacity_at` | Weekly use at or above this: rule `no_capacity` unless a fallback applies |
 | `pools.<p>.owner_reserve` | Share kept for the owner; sets the ceiling to `1 - owner_reserve` when `no_capacity_at` is unset |
 | `pools.<p>.effort_steps` | `{at, down = n}` or `{at, to = effort}`; the highest reached step applies (no stacking); `--validate` warns when a later step resolves to a higher effort than an earlier one |

@@ -105,6 +105,30 @@ from .xai_client import XAIRealtimeClient, _get_xai_api_key
 # Teardown waits this long for typed messages still being delivered.
 _TYPED_DRAIN_TIMEOUT_SECONDS = 3.0
 _MAX_TYPED_MESSAGE_CHARS = 8000
+# Typed messages waiting on the in-order lock per call; further ones are
+# dropped. Each waiting task is delivered up to a couple of seconds late, so
+# an unbounded queue lets one caller pile up memory in the shared gateway.
+_MAX_PENDING_TYPED_MESSAGES = 8
+# Largest websocket frame accepted. uvicorn's default is 16 MiB per frame, far
+# beyond any audio chunk, typed message or JSON control frame. The biggest
+# legitimate frame is a /local vision_look_result: an image up to 4 MiB
+# (vision._MAX_IMAGE_BYTES) base64-encoded is ~5.4 MiB, so allow 6 MiB.
+_WS_MAX_FRAME_BYTES = 6 * 1024 * 1024
+
+
+def _drop_logged_query(record: logging.LogRecord) -> bool:
+    """Log filter: cut the query string from any URL path in the record.
+
+    uvicorn writes its "WebSocket /voice?ticket=..." [accepted] lines to
+    uvicorn.error, which access_log=False does not silence.
+    """
+    if isinstance(record.args, tuple):
+        record.args = tuple(
+            a.split("?", 1)[0] if isinstance(a, str) and a.startswith("/") else a
+            for a in record.args
+        )
+    return True
+
 
 # Header gptme-server's tunnel sets when this process is its voice sidecar.
 _BROWSER_SECRET_HEADER = "x-gptme-voice-secret"
@@ -3962,7 +3986,16 @@ class VoiceServer:
 
     def run(self):
         """Run the server."""
-        uvicorn.run(self.app, host=self.host, port=self.port)
+        # The websocket URL carries ?ticket= and ?resume= credentials; the
+        # ingress already keeps them out of its logs, so uvicorn must too.
+        logging.getLogger("uvicorn.error").addFilter(_drop_logged_query)
+        uvicorn.run(
+            self.app,
+            host=self.host,
+            port=self.port,
+            ws_max_size=_WS_MAX_FRAME_BYTES,
+            access_log=False,
+        )
 
 
 @click.command()

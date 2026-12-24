@@ -138,7 +138,7 @@ gptmail send "<uuid>"
 # Fetch and import incoming mail, then see what needs an answer
 mbsync -a
 gptmail sync-maildir                             # imports inbox + sent
-gptmail check-unreplied                          # exits 1 if anything is unreplied
+gptmail check-unreplied                          # exits 1 if anything is unreplied, 2 on unreadable state
 
 # Answer a message (threads correctly and quotes the original), then send it
 gptmail reply "<message-id>" "Thanks, on it."
@@ -452,7 +452,7 @@ Run `gptmail --help` or `gptmail <command> --help` for full option details.
 | `read MESSAGE_ID [--thread \| --thread-only]` | Show a message, the whole thread, or just its structure. |
 | `thread MESSAGE_ID [--structure] [--stats]` | Show the conversation thread, its outline, or statistics. |
 | `archive MESSAGE_ID` | Move a message to `archive/`. |
-| `check-unreplied [-f FOLDER ...]` | List unreplied mail from allowlisted senders; exits 1 if any are found. |
+| `check-unreplied [-f FOLDER ...]` | List unreplied mail from allowlisted senders; exits 1 if any are found, 2 if the reply state cannot be read. |
 | `forward-untrusted [--dry-run] [--baseline] [--limit N] [--max-age-days N \| --all] [--ledger PATH]` | Forward mail the agent must not read to the operator, unread and once: non-allowlisted human senders, and allowlisted senders whose mail failed SPF/DMARC (which `check-unreplied` drops). Prints parsed dates and hashed message references, never raw headers or bodies. Mail to a quarantined recipient gets a header-only notice instead. |
 | `mark-no-reply MESSAGE_ID [--reason TEXT]` | Mark a message handled without replying. |
 | `list-completed [--status all\|replied\|no_reply_needed]` | Show reply-tracking history. |

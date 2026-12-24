@@ -513,6 +513,23 @@ def test_any_line_separator_starts_a_credential_line(tmp_path: Path, separator: 
     assert classify_file(note, root=tmp_path).migration_preview["action"] == "refuse"
 
 
+@pytest.mark.parametrize("separator", ["\r", "\x0c", "\u2028"], ids=ascii)
+def test_line_separator_in_invalid_utf8_starts_a_credential_line(
+    tmp_path: Path, separator: str
+):
+    """Invalid UTF-8 keeps its credential check: a cache file must not drop unseen.
+
+    ``bearer: 1`` is short enough that only the line-anchored assignment check
+    sees it, so the lossy text needs the same line splitting as valid UTF-8.
+    """
+    note = tmp_path / "cache" / "old.md"
+    note.parent.mkdir()
+    note.write_bytes(b"caf\xe9" + f"{separator}bearer: 1{separator}".encode())
+    verdict = classify_file(note, root=tmp_path)
+    assert verdict.migration_preview["action"] == "refuse"
+    assert verdict.classification != "cache"
+
+
 def test_removing_invisible_characters_does_not_hide_a_credential(tmp_path: Path):
     """The raw text is checked as well: stripping joins ``password`` to ``note``."""
     note = tmp_path / "project-memory" / "note.md"

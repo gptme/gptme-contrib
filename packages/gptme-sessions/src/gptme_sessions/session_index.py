@@ -54,7 +54,7 @@ from .search import (
     _message_text,
     citable_session_id,
 )
-from .transcript import NormalizedMessage, read_transcript
+from .transcript import NormalizedMessage, SessionTranscript, read_transcript
 
 logger = logging.getLogger(__name__)
 
@@ -649,6 +649,38 @@ def _delete_session(conn: sqlite3.Connection, path: str) -> None:
         conn.execute("DELETE FROM sessions WHERE key = ?", row)
 
 
+def _carried_join(
+    conn: sqlite3.Connection, path: Path, transcript: SessionTranscript
+) -> tuple[Any, ...] | None:
+    """Ledger columns of the row at *path*, if *transcript* is the same session.
+
+    A path does not identify a session: gptme names conversations by date and
+    title, so a deleted one can be replaced by an unrelated one at the same
+    path. The two share no message timestamp, while an append, undo or edit
+    keeps at least one. Without timestamps on both sides, the session id decides.
+    """
+    row = conn.execute(
+        f"SELECT key, session_id, harness, {', '.join(_JOIN_FIELDS)}"  # noqa: S608
+        " FROM sessions WHERE path = ?",
+        (str(path),),
+    ).fetchone()
+    if row is None:
+        return None
+    key, session_id, harness, *joined = row
+    before = {
+        ts
+        for (ts,) in conn.execute(
+            "SELECT DISTINCT ts FROM turn_rows WHERE session_key = ? AND ts IS NOT NULL", (key,)
+        )
+    }
+    after = {m.timestamp for m in transcript.messages if m.timestamp}
+    if before and after:
+        same = not before.isdisjoint(after)
+    else:
+        same = (session_id, harness) == (citable_session_id(transcript, path), transcript.harness)
+    return tuple(joined) if same else None
+
+
 def _index_file(
     conn: sqlite3.Connection,
     path: Path,
@@ -691,11 +723,8 @@ def _index_file(
     # Keep the last-good row (and its ledger join) when this re-read fails.
     # A record-less build then still has something to copy onto the next
     # successful INSERT. Only replace the row after a successful parse.
-    joined = conn.execute(
-        f"SELECT {', '.join(_JOIN_FIELDS)} FROM sessions WHERE path = ?",  # noqa: S608
-        (str(path),),
-    ).fetchone()
     if transcript is not None and error is None:
+        joined = _carried_join(conn, path, transcript)
         _delete_session(conn, str(path))
         cur = conn.execute(
             "INSERT INTO sessions (session_id, harness, session_name, project, model,"

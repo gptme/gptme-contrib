@@ -214,3 +214,78 @@ def test_meta_description_any_attribute_order_and_quotes(workspace: Path, tmp_pa
     )
     data = generate(workspace, tmp_path / "out")
     assert [p["description"] for p in data["extra_pages"]] == ["Weekly summary", "It's ready"]
+
+
+def test_extra_page_url_is_quoted(workspace: Path, tmp_path: Path):
+    """A page name with URL syntax stays a relative link to that file (#3721)."""
+    (workspace / "site" / "javascript:alert(1).html").write_text("<title>x</title>")
+    (workspace / "site" / "notes#1.html").write_text("<title>n</title>")
+    out = tmp_path / "out"
+    data = generate(workspace, out)
+    urls = {p["title"]: p["page_url"] for p in data["extra_pages"]}
+    # data.json keeps the raw workspace-relative path; only the href is quoted.
+    assert urls["x"] == "site/javascript:alert(1).html"
+    assert urls["n"] == "site/notes#1.html"
+    html_out = (out / "index.html").read_text()
+    assert 'href="site/javascript%3Aalert%281%29.html"' in html_out
+    # The copied file keeps its real name; the link resolves to it.
+    assert (out / "site" / "notes#1.html").is_file()
+    assert 'href="site/notes%231.html"' in (out / "index.html").read_text()
+
+
+def test_generated_names_are_compared_case_insensitively(workspace: Path, tmp_path: Path, capsys):
+    """On APFS/NTFS `Index.html` or `Assets/` would overwrite generated output (#3721)."""
+    (workspace / "Index.html").write_text("<title>clash</title>")
+    (workspace / "Assets").mkdir()
+    (workspace / "Assets" / "x.html").write_text("<title>clash</title>")
+    (workspace / "gptme.toml").write_text(
+        '[dashboard]\npages = ["Index.html", "Assets/*.html", "site/report.html"]\n'
+    )
+    data = generate(workspace, tmp_path / "out")
+    assert [p["page_url"] for p in data["extra_pages"]] == ["site/report.html"]
+    err = capsys.readouterr().err
+    assert "Index.html would overwrite generated output" in err
+    assert "Assets/x.html would overwrite generated output" in err
+
+
+def test_earlier_build_elsewhere_in_workspace_is_not_listed(workspace: Path, tmp_path: Path):
+    """A build written to another output path is skipped, in the stdout path too (#3721)."""
+    (workspace / "gptme.toml").write_text('[dashboard]\npages = ["**/*.html"]\n')
+    # An earlier CLI run to another output path (the CLI writes data.json too).
+    earlier = workspace / "build" / "site"
+    result = CliRunner().invoke(
+        main, ["generate", "--workspace", str(workspace), "--output", str(earlier)]
+    )
+    assert result.exit_code == 0, result.output
+    assert (earlier / "data.json").is_file()
+    expected = ["site/explainer.html", "site/report.html"]
+
+    listed = json.loads(generate_json(workspace))["extra_pages"]
+    assert sorted(p["page_url"] for p in listed) == expected
+    data = generate(workspace, tmp_path / "out")
+    assert sorted(p["page_url"] for p in data["extra_pages"]) == expected
+    assert not (tmp_path / "out" / "build").exists()
+
+
+def test_earlier_library_build_without_data_json_is_not_listed(workspace: Path, tmp_path: Path):
+    """generate() writes no data.json; its assets/dashboard.css still marks a build (#3729)."""
+    (workspace / "gptme.toml").write_text('[dashboard]\npages = ["**/*.html"]\n')
+    earlier = workspace / "build" / "site"
+    generate(workspace, earlier)
+    assert not (earlier / "data.json").exists()
+    data = generate(workspace, tmp_path / "out")
+    assert sorted(p["page_url"] for p in data["extra_pages"]) == [
+        "site/explainer.html",
+        "site/report.html",
+    ]
+    assert not (tmp_path / "out" / "build").exists()
+
+
+def test_a_page_dir_with_unrelated_data_json_is_still_listed(workspace: Path, tmp_path: Path):
+    """Only a data.json with `schema_version` marks a build."""
+    (workspace / "site" / "data.json").write_text('{"rows": []}')
+    data = generate(workspace, tmp_path / "out")
+    assert [p["page_url"] for p in data["extra_pages"]] == [
+        "site/explainer.html",
+        "site/report.html",
+    ]

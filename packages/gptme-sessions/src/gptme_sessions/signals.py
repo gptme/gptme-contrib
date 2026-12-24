@@ -31,6 +31,7 @@ from typing import Any
 
 from .cc_usage import CCUsage, token_counter as _as_int
 from .deliverables import build_deliverable_detail, project_deliverable_details
+from .github_posts import github_post_urls, is_single_creating_post
 from .gptme_tool_calls import (
     has_tool_format_call,
     markdown_format_calls,
@@ -1336,6 +1337,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
     issues_created: int = 0  # count of gh issue create commands
     _pr_create_pending: dict[str, dict[str, object]] = {}
     _issue_close_pending: set[str] = set()  # tool_use_ids awaiting issue close result
+    _github_post_pending: set[str] = set()  # tool_use_ids awaiting a comment/review URL
     # CI fix tracking: detect sessions that investigated CI failures and then pushed fixes.
     # Credited when: (1) gh run view --log-failed returns non-empty output (real failures),
     # AND (2) the session produces git commits (agent actually fixed something).
@@ -1482,6 +1484,8 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                         comments_posted += 1
                     if _GH_ISSUE_CREATE_CMD_RE.search(cmd):
                         issues_created += 1
+                    if tool_id and is_single_creating_post(cmd):
+                        _github_post_pending.add(tool_id)
 
                     # Track PR creation commands for output-side URL detection.
                     # gh pr create does not appear in _GH_INTERACTION_RE intentionally —
@@ -1545,9 +1549,8 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                             # dropped first: a `cd` line inside an earlier heredoc
                             # is data, not a directory change.
                             unbody = _strip_heredoc_bodies(cmd)
-                            write_cwd = shell_cwd_at(
-                                unbody, command_cwd, heredoc_write_offset(unbody, jpath)
-                            )
+                            write_offset = heredoc_write_offset(unbody, jpath)
+                            write_cwd = shell_cwd_at(unbody, command_cwd, write_offset)
                             # Resolve common shell date expansions using
                             # trajectory timestamps (more reliable than wall clock).
                             # Handle both $(date ...) and \$(date ...) (escaped in heredocs).
@@ -1571,6 +1574,17 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                             resolved = os.path.expanduser(jpath)
                             if not os.path.isabs(resolved) and write_cwd:
                                 resolved = os.path.join(write_cwd, resolved)
+                            elif not os.path.isabs(resolved) and (
+                                command_cwd or shell_cwd_at(unbody, "/", write_offset) is None
+                            ):
+                                # A `cd "$(...)"`/`cd $VAR` hid the directory, so the
+                                # file cannot be checked: keep the relative journal/
+                                # rule, as for a Write tool path (contrib#3722). A path
+                                # that itself holds a `$` cannot be expanded either, and
+                                # must not be globbed against the analyzer's cwd.
+                                if "$" not in jpath:
+                                    journal_paths.append(jpath)
+                                continue
                             # If unresolved ${VAR} remains, glob for a match.
                             # Sort by proximity to session end time (not recency)
                             # to avoid picking a different session's journal.
@@ -1910,6 +1924,25 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                                         for key, value in pr_evidence.items()
                                         if value is not None
                                     },
+                                },
+                            )
+
+                    # Posted comment/review: the permalink in a successful result is
+                    # the deliverable, so a session that only commented on GitHub
+                    # still shows an external action (kind github_post).
+                    if tool_use_id in _github_post_pending:
+                        _github_post_pending.discard(tool_use_id)
+                        for post_url in github_post_urls(result_str):
+                            mutation_deliverables.append(post_url)
+                            _record_deliverable_detail(
+                                detail_by_value,
+                                value=post_url,
+                                kind="github_post",
+                                provenance_class="session_committed",
+                                evidence={
+                                    "source": "trajectory",
+                                    "tool_name": "Bash",
+                                    "action": "gh_post",
                                 },
                             )
 

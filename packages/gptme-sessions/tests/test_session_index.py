@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import stat
 from contextlib import closing
@@ -397,6 +398,72 @@ def test_build_index_without_records_preserves_join_of_changed_session(
 
     assert stats.indexed == 1
     assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
+
+
+def _joined_log(tmp_path: Path, rows: list[dict]) -> Path:
+    log = _write(tmp_path / "2026-03-01-reused" / "conversation.jsonl", rows)
+    rec = SessionRecord(
+        session_id="rec-old", outcome="productive", cost_usd=1.5, trajectory_path=str(log)
+    )
+    build_index(paths=[log], records=[rec])
+    assert run_sql("SELECT record_id, outcome, cost_usd FROM sessions")[1] == [
+        ("rec-old", "productive", 1.5)
+    ]
+    return log
+
+
+def _row(role: str, content: str, ts: str | None) -> dict:
+    return {"role": role, "content": content, **({"timestamp": ts} if ts else {})}
+
+
+def test_reused_path_does_not_inherit_the_previous_session_join(tmp_path: Path) -> None:
+    """gptme reuses date-names, so a new conversation can appear at an old path."""
+    log = _joined_log(tmp_path, [_row("user", "old topic", "2026-03-01T10:00:00+00:00")])
+    shutil.rmtree(log.parent)
+    _write(log, [_row("user", "new topic", "2026-03-01T18:00:00+00:00")])
+
+    assert build_index(paths=[log]).indexed == 1
+
+    assert run_sql("SELECT record_id, outcome, cost_usd FROM sessions")[1] == [(None, None, None)]
+    with pytest.raises(SessionIndexError):
+        read_turns("rec-old")
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        # Undo: the tail is gone.
+        [_row("system", "prompt", "2026-03-01T10:00:00+00:00")],
+        # The first message was replaced, a later one was kept.
+        [
+            _row("system", "other prompt", "2026-03-01T11:00:00+00:00"),
+            _row("user", "topic", "2026-03-01T10:01:00+00:00"),
+        ],
+    ],
+    ids=["undo", "first-message-replaced"],
+)
+def test_rewritten_session_keeps_its_join(tmp_path: Path, rows: list[dict]) -> None:
+    log = _joined_log(
+        tmp_path,
+        [
+            _row("system", "prompt", "2026-03-01T10:00:00+00:00"),
+            _row("user", "topic", "2026-03-01T10:01:00+00:00"),
+        ],
+    )
+    _write(log, rows)
+
+    assert build_index(paths=[log]).indexed == 1
+
+    assert run_sql("SELECT record_id FROM sessions")[1] == [("rec-old",)]
+
+
+def test_undated_session_keeps_its_join_when_it_grows(tmp_path: Path) -> None:
+    log = _joined_log(tmp_path, [_row("user", "topic", None)])
+    _write(log, [_row("user", "topic", None), _row("assistant", "reply", None)])
+
+    assert build_index(paths=[log]).indexed == 1
+
+    assert run_sql("SELECT record_id, turn_count FROM sessions")[1] == [("rec-old", 2)]
 
 
 def test_build_index_without_records_preserves_join_after_unreadable_reread(

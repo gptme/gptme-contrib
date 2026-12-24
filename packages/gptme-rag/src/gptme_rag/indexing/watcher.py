@@ -6,11 +6,11 @@ import subprocess
 import time
 from pathlib import Path
 from threading import Lock, Timer
-from datetime import datetime
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
+from .document import PathEscapedRootsError, _read_within_roots
 from .indexer import Indexer
 
 logger = logging.getLogger(__name__)
@@ -42,8 +42,6 @@ class IndexEventHandler(FileSystemEventHandler):
         self.pattern = pattern
         self._roots = None if roots is None else [Path(os.path.realpath(r)) for r in roots]
         self.ignore_patterns = ignore_patterns or [".git", "__pycache__", "*.pyc"]
-        self._pending_updates: set[Path] = set()
-        self._last_update = time.time()
         self._update_delay = 1.0  # seconds
         self._lock = Lock()
         self._timers: dict[Path, Timer] = {}
@@ -212,7 +210,7 @@ class IndexEventHandler(FileSystemEventHandler):
             if self._leaves_roots(path) or self._links_to_unselected(path):
                 self._drop_replaced_source(path)
                 return
-            if self._should_skip_file(path, set()):
+            if self._should_skip_file(path):
                 return
 
             # Cancel any existing timer for this path.
@@ -291,6 +289,13 @@ class IndexEventHandler(FileSystemEventHandler):
                         return
             self._update_file(path)
 
+    def _read_content(self, path: Path, *, errors: str = "strict") -> str:
+        """Use the same root-bound read for verification as for indexing."""
+        if self._roots is None:
+            return path.read_text(encoding="utf-8", errors=errors)
+        content, _ = _read_within_roots(path.resolve(), self._roots)
+        return content.decode("utf-8", errors=errors)
+
     def _update_file(self, path: Path) -> None:
         """Update the index while serialized with moves and deletions."""
         logger.debug(f"Processing update for {path}")
@@ -317,13 +322,13 @@ class IndexEventHandler(FileSystemEventHandler):
 
             # Read file content to ensure it's readable. Undecodable bytes must
             # still reach index_file, which drops the file's previous chunks.
-            content = path.read_text(encoding="utf-8", errors="replace")
+            content = self._read_content(path, errors="replace")
             canonical_path = str(path)
 
             # Indexer.index_file add-then-sweeps, so a failed embed keeps the
             # previous chunks. Do not delete first.
             logger.debug(f"Indexing new content for {canonical_path}")
-            n_indexed = self.indexer.index_file(path)
+            n_indexed = self.indexer.index_file(path, allowed_roots=self._roots)
 
             # Clear search cache to ensure fresh results. A tombstone reindex
             # (zero documents) also changes what is searchable, so this must
@@ -331,6 +336,11 @@ class IndexEventHandler(FileSystemEventHandler):
             self.indexer.cache.clear()
 
             if n_indexed == 0:
+                # The indexer skipped the path: it resolved outside the roots,
+                # so it was swapped for an escaping link after the checks above.
+                # Its old chunks are stored under the lexical source; drop them.
+                if self._leaves_roots(path):
+                    self._drop_replaced_source(path)
                 logger.warning(f"No documents indexed for {path}")
                 return
 
@@ -344,6 +354,8 @@ class IndexEventHandler(FileSystemEventHandler):
             else:
                 logger.debug(f"Successfully updated {path}")
 
+        except PathEscapedRootsError:
+            self._drop_replaced_source(path)
         except FileNotFoundError:
             logger.debug(f"File no longer exists (likely moved/deleted): {path}")
         except Exception as e:
@@ -452,8 +464,13 @@ class IndexEventHandler(FileSystemEventHandler):
                 read_error: Exception | None = None
                 for attempt in range(max_attempts):
                     try:
-                        content = dest_path.read_text(encoding="utf-8")
+                        content = self._read_content(dest_path)
                         break
+                    except PathEscapedRootsError:
+                        # Nothing indexable can arrive, and the source is gone.
+                        drop_source()
+                        self._drop_replaced_source(dest_path)
+                        return
                     except UnicodeDecodeError as e:
                         read_error = e
                         break
@@ -496,11 +513,24 @@ class IndexEventHandler(FileSystemEventHandler):
                 for attempt in range(max_attempts):
                     try:
                         # Index the file
-                        self.indexer.index_file(dest_path)
+                        n_indexed = self.indexer.index_file(dest_path, allowed_roots=self._roots)
                         drop_source()
 
-                        # Clear search cache to ensure fresh results for verification
+                        # Clear search cache to ensure fresh results. A
+                        # tombstone reindex (zero documents) also changes what
+                        # is searchable, so this must precede the early break.
                         self.indexer.cache.clear()
+
+                        if n_indexed == 0:
+                            # Nothing was indexed (the destination resolved
+                            # outside the roots, or the file is empty); retrying
+                            # only widens the window in which a link can be
+                            # swapped in. An escaping link's old chunks sit under
+                            # the lexical source, so drop them as _update_file does.
+                            if self._leaves_roots(dest_path):
+                                self._drop_replaced_source(dest_path)
+                            logger.warning(f"No documents indexed for moved file: {dest_path}")
+                            break
 
                         # Verify the update with content-based search
                         results, _, _ = self.indexer.search(
@@ -531,15 +561,8 @@ class IndexEventHandler(FileSystemEventHandler):
                                 f"Failed to process moved file after {max_attempts} attempts: {e}"
                             )
 
-    def _should_skip_file(self, path: Path, processed_paths: set[str]) -> bool:
+    def _should_skip_file(self, path: Path) -> bool:
         """Check if a file should be skipped during processing."""
-        canonical_path = str(path.resolve())
-
-        # Skip if already processed
-        if canonical_path in processed_paths:
-            logger.debug(f"Skipping already processed file: {path}")
-            return True
-
         # Skip if not a file
         if not path.is_file():
             logger.debug(f"Skipping non-file: {path}")
@@ -660,129 +683,6 @@ class IndexEventHandler(FileSystemEventHandler):
             return False
         return resolved == persist_resolved or persist_resolved in resolved.parents
 
-    def _update_index_with_retries(self, path: Path, content: str, max_attempts: int = 5) -> bool:
-        """Update index for a file with retries."""
-        # Try indexing with verification. index_file add-then-sweeps, so a
-        # failed embed keeps the previous chunks.
-        for attempt in range(max_attempts):
-            try:
-                # Exponential backoff
-                if attempt > 0:
-                    wait_time = 0.5 * (2**attempt)
-                    logger.debug(f"Waiting {wait_time}s before retry {attempt + 1}")
-                    time.sleep(wait_time)
-
-                logger.info(f"Indexing attempt {attempt + 1} for {path}")
-
-                # Index the file
-                n_indexed = self.indexer.index_file(path)
-                if n_indexed == 0:
-                    logger.warning(f"No documents indexed for {path}")
-                    continue
-
-                # Verify with multiple search attempts
-                for verify_attempt in range(3):
-                    if verify_attempt > 0:
-                        time.sleep(0.2)
-                    if self.indexer.verify_document(path, content=content):
-                        logger.info(f"Successfully verified index update for {path}")
-                        return True
-                    logger.debug(f"Verification attempt {verify_attempt + 1} failed")
-
-                if attempt < max_attempts - 1:
-                    logger.warning(
-                        f"Verification failed, retrying... ({attempt + 1}/{max_attempts})"
-                    )
-
-            except Exception as e:
-                logger.error(f"Error during indexing attempt {attempt + 1}: {e}", exc_info=True)
-                if attempt == max_attempts - 1:
-                    raise
-
-        logger.error(f"Failed to verify index update after {max_attempts} attempts for {path}")
-        return False
-
-    def _process_single_update(self, path: Path, processed_paths: set[str]) -> None:
-        """Process a single file update.
-
-        Args:
-            path: Path to the file to process
-            processed_paths: Set of already processed canonical paths
-        """
-        if self._should_skip_file(path, processed_paths):
-            return
-
-        max_attempts = 3
-        base_delay = 0.2
-
-        for attempt in range(max_attempts):
-            try:
-                # Exponential backoff for retries
-                wait_time = base_delay * (2**attempt)
-                time.sleep(wait_time)
-
-                if not path.exists():
-                    logger.warning(f"File no longer exists: {path}")
-                    return
-
-                # Read current content for verification
-                try:
-                    current_content = path.read_text(encoding="utf-8")
-                except Exception as e:
-                    logger.warning(f"Failed to read file {path}: {e}")
-                    if attempt < max_attempts - 1:
-                        continue
-                    else:
-                        raise
-
-                canonical_path = str(path.resolve())
-
-                # Update index. index_file add-then-sweeps, so a failed embed
-                # keeps the previous chunks.
-                if self._update_index_with_retries(path, current_content):
-                    processed_paths.add(canonical_path)
-                    logger.info(f"Successfully processed update for {path}")
-                    return
-
-            except Exception as e:
-                logger.error(
-                    f"Error processing update for {path} (attempt {attempt + 1}): {e}",
-                    exc_info=True,
-                )
-                if attempt == max_attempts - 1:
-                    raise
-
-    def _process_updates(self) -> None:
-        """Process all pending updates."""
-        if not self._pending_updates:
-            logger.debug("No pending updates to process")
-            return
-
-        # Get all pending updates that still exist
-        existing_updates = [p for p in self._pending_updates if p.exists()]
-        if not existing_updates:
-            logger.debug("No existing files to process")
-            return
-
-        logger.info(f"Processing {len(existing_updates)} updates")
-
-        # Sort updates by modification time to get latest versions
-        updates = sorted(
-            existing_updates,
-            key=lambda p: datetime.fromtimestamp(p.stat().st_mtime),
-            reverse=True,
-        )
-        logger.debug(f"Sorted updates: {[str(p) for p in updates]}")
-
-        # Process only the latest version of each file
-        processed_paths: set[str] = set()
-        for path in updates:
-            self._process_single_update(path, processed_paths)
-
-        self._pending_updates.clear()
-        self._last_update = time.time()
-        logger.info("Finished processing updates")
-
     def cancel_pending_updates(self) -> None:
         """Cancel all pending update timers."""
         with self._lock:
@@ -860,11 +760,11 @@ class FileWatcher:
             if (source == root or source.startswith(prefix) or source in dangling)
             and (
                 not os.path.isfile(source)
-                # A file under root that was replaced by a link to outside it.
-                or (
-                    source.startswith(prefix)
-                    and not Path(os.path.realpath(source)).is_relative_to(root)
-                )
+                # A file under root that was replaced by a link, or now sits
+                # under a linked directory. Sources are stored resolved and a
+                # link is indexed under its target, so nothing re-indexes this
+                # path and its old chunks would stay searchable (#3464).
+                or (source.startswith(prefix) and os.path.realpath(source) != source)
                 # A file that stopped being eligible while no watcher ran (now
                 # gitignored, or no longer matching the pattern). The following
                 # ``index_directory`` only sweeps sources it collects this run,

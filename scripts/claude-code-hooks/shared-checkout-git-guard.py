@@ -477,13 +477,48 @@ def _split_commands(tokens: list[str]) -> list[tuple[str, list[str], str]]:
             if argv:
                 items.append(("cmd", argv, token))
                 argv = []
-            elif items and items[-1][0] == "cmd":
+            # A newline (`;`) after `&&`, `||`, `|` or `&` is only a line
+            # break: the operator still joins or backgrounds the command.
+            elif items and items[-1][0] == "cmd" and token != ";":
                 items[-1] = ("cmd", items[-1][1], token)
         else:
             argv.append(token)
     if argv:
         items.append(("cmd", argv, ""))
     return items
+
+
+# Words after which a later `cd` may be conditional, repeated or never run.
+_COMPOUND_WORDS = frozenset(
+    {"if", "then", "elif", "else", "for", "while", "until", "case", "do", "select"}
+    | {"{", "!", "function"}
+)
+
+
+def _exits_on_failed_cd(items: list[tuple[str, list[str], str]], index: int) -> bool:
+    """Whether *index* starts a whole ``cd X || exit [n]`` statement.
+
+    False too when the ``cd`` may be skipped or run in a subshell, so that
+    later commands could still be in the old directory.
+    """
+    _, argv, separator = items[index]
+    if separator != "||" or argv[0] not in ("cd", "pushd"):
+        return False
+    if index:
+        kind, _, before = items[index - 1]
+        # After `)` the operator is not kept, so it may have been `||`.
+        if kind == ")" or before in ("||", "|", "|&"):
+            return False
+    if index + 1 >= len(items):
+        return False
+    kind, next_argv, after = items[index + 1]
+    if kind != "cmd" or next_argv[0] != "exit" or len(next_argv) > 2:
+        return False
+    # The statement must end here. A trailing `&` backgrounds the whole
+    # `&&`/`||` list, `cd` included, and may follow any longer list.
+    if after == ";":
+        return True
+    return after == "" and (index + 2 == len(items) or items[index + 2][0] == ")")
 
 
 def _strip_wrappers(argv: list[str]) -> tuple[list[str], dict[str, str]]:
@@ -1001,7 +1036,10 @@ def detect(
     # Repos created by `git init` earlier in this command (only when the init
     # ran in a single known directory): their initial import may stage broadly.
     fresh: set[Path] = set()
-    for kind, argv, separator in _split_commands(tokens):
+    items = _split_commands(tokens)
+    compound = False  # a compound command has started somewhere before
+    for index, (kind, argv, separator) in enumerate(items):
+        compound = compound or bool(argv and argv[0] in _COMPOUND_WORDS)
         if kind == "(":  # a subshell: its cd's end with it
             scopes.append((list(dirs), list(fallback)))
             continue
@@ -1009,6 +1047,7 @@ def detect(
             if scopes:
                 dirs, fallback = scopes.pop()
             continue
+        or_exit = bool(argv) and not compound and _exits_on_failed_cd(items, index)
         argv, env = _strip_wrappers(argv)
         if argv and argv[0] == "export":
             for word in argv[1:]:
@@ -1028,6 +1067,8 @@ def detect(
                 if separator == "&&":
                     fallback = list(dict.fromkeys(fallback + dirs))
                     dirs = new
+                elif or_exit:
+                    dirs = new  # the failed `cd` leaves the shell
                 else:
                     dirs = list(dict.fromkeys(new + dirs))
             elif word == "popd":

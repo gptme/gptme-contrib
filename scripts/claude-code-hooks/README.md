@@ -139,6 +139,15 @@ Environment overrides:
 | `MATCH_LESSONS_HOOK_BUDGET` | `8.0` | Internal wall-clock budget in seconds before degrading to empty output |
 | `MATCH_LESSONS_EVENT_BYTES` | `8000` | Max bytes of injected lesson text per hook event; `0` disables |
 | `MATCH_LESSONS_SESSION_BYTES` | `24000` | Max bytes of injected lesson text per session; `0` disables |
+| `MATCH_LESSONS_UNKNOWN_CATEGORY` | `exclude` | What happens to lessons with `session_categories` when the session has no category (see [Session categories](#session-categories)); `include` lets them match |
+
+#### Session categories
+
+The category comes from the first of `CASCADE_CATEGORY`, `CASCADE_EXECUTION_CATEGORY`,
+`GRADE_CATEGORY` and `WORKER_CATEGORY` that is set. If your launcher sets none of them,
+lessons with `session_categories` never match, including many in `gptme-contrib/lessons`.
+In that case set `MATCH_LESSONS_UNKNOWN_CATEGORY=include`, for example under `"env"` in
+`.claude/settings.json`. Sessions that have a category are not affected.
 
 ### Byte budget
 

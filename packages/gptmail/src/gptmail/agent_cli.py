@@ -874,6 +874,29 @@ def _pending_for_mailboxes(
     return pending
 
 
+def _partition_pending_for_mailboxes(
+    mailboxes: list[str],
+    *,
+    self_name: str,
+    window: int,
+    agents: dict[str, dict[str, str]],
+) -> tuple[list[dict], list[dict]]:
+    """Return ``(fresh, stale)`` unreplied messages from a single mailbox scan."""
+    all_pending = _pending_for_mailboxes(mailboxes, self_name=self_name, window=0, agents=agents)
+    if window <= 0:
+        return all_pending, []
+    now = datetime.now(timezone.utc)
+    fresh: list[dict] = []
+    stale: list[dict] = []
+    for m in all_pending:
+        age = _age_days(m, now)
+        if age is not None and age > window:
+            stale.append(m)
+        else:
+            fresh.append(m)
+    return fresh, stale
+
+
 def _stale_pending(
     mailboxes: list[str],
     *,
@@ -890,17 +913,9 @@ def _stale_pending(
     """
     if window <= 0:
         return []
-    fresh = {
-        (str(m.get("mailbox", "")), str(m.get("file", "")))
-        for m in _pending_for_mailboxes(
-            mailboxes, self_name=self_name, window=window, agents=agents
-        )
-    }
-    return [
-        m
-        for m in _pending_for_mailboxes(mailboxes, self_name=self_name, window=0, agents=agents)
-        if (str(m.get("mailbox", "")), str(m.get("file", ""))) not in fresh
-    ]
+    return _partition_pending_for_mailboxes(
+        mailboxes, self_name=self_name, window=window, agents=agents
+    )[1]
 
 
 def _stale_summary(stale: list[dict]) -> str:
@@ -1773,13 +1788,12 @@ def pending(
     if local_only:
         raise click.BadParameter("--local-only requires --for", param_hint="--local-only")
     window = 0 if include_stale else _reply_window_days()
-    msgs = _pending_for_mailboxes(
+    msgs, stale = _partition_pending_for_mailboxes(
         mailboxes,
         self_name=self_name,
         window=window,
         agents=agents,
     )
-    stale = _stale_pending(mailboxes, self_name=self_name, window=window, agents=agents)
     show_prefix = all_mailboxes or any(name != "default" for name in mailboxes)
     if msgs:
         click.echo(f"{len(msgs)} message(s) awaiting reply:")
@@ -2174,13 +2188,12 @@ def status(mailbox: str, all_mailboxes: bool) -> None:
         inbox_count += len(transport.list_inbox("inbox"))
         outbox_count += len(transport.list_inbox("outbox"))
     window = _reply_window_days()
-    pend = _pending_for_mailboxes(
+    pend, stale = _partition_pending_for_mailboxes(
         mailboxes,
         self_name=_self_name(),
         window=window,
         agents=agents,
     )
-    stale = _stale_pending(mailboxes, self_name=_self_name(), window=window, agents=agents)
     click.echo(f"Agent:    {_self_name()}")
     click.echo(f"Registry: {', '.join(agents) or '(none)'}")
     click.echo(f"Mailbox:  {mailboxes[0] if len(mailboxes) == 1 else ', '.join(mailboxes)}")

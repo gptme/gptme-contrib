@@ -8,6 +8,7 @@ When a task is marked as done, automatically update dependent tasks:
 4. Report which tasks were unblocked
 """
 
+import warnings
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -69,6 +70,41 @@ def _fresh_state(task: TaskInfo) -> str | None:
         return value if isinstance(value, str) else None
     except OSError:
         return None
+
+
+def dependencies_done(metadata: Dict, tasks: Dict, issue_cache: Dict | None = None) -> bool:
+    """Whether every ``requires``/``depends`` entry is known to be finished."""
+    for dep_name in list(metadata.get("requires") or []) + list(metadata.get("depends") or []):
+        # A URL gate must be known closed before a state transition;
+        # absent or unknown cache entries cannot prove it resolved.
+        if isinstance(dep_name, str) and dep_name.startswith(("http://", "https://")):
+            cached = (issue_cache or {}).get(dep_name)
+            if not cached or cached.get("state") != "CLOSED":
+                return False
+            continue
+        # An unknown dependency is assumed to still block.
+        dep_task = tasks.get(dep_name)
+        if dep_task is None or _fresh_state(dep_task) not in ("done", "cancelled"):
+            return False
+    return True
+
+
+def release_if_unblocked(metadata: Dict, tasks: Dict, issue_cache: Dict | None = None) -> bool:
+    """Move a waiting task's metadata to todo when nothing still blocks it.
+
+    A ``wait:`` date, ``probe:`` or typed ``gate:`` has its own release path, so
+    neither a finished dependency nor a cleared condition releases past one.
+    """
+    if metadata.get("state") != "waiting":
+        return False
+    if any(metadata.get(field) for field in ("waiting_for", "wait", "probe", "gate")):
+        return False
+    if not dependencies_done(metadata, tasks, issue_cache):
+        return False
+    metadata["state"] = "todo"
+    for field in ("wait_kind", "recheck_after"):
+        metadata.pop(field, None)
+    return True
 
 
 def auto_unblock_tasks(
@@ -146,7 +182,8 @@ def auto_unblock_tasks(
                     remaining_conditions = []
                     cleared_any = False
                     for condition in conditions:
-                        if (
+                        # A bare string is shorthand for a task condition.
+                        if (isinstance(condition, str) and condition.strip() == completed_id) or (
                             isinstance(condition, dict)
                             and condition.get("type", "task") == "task"
                             and completed_id == condition.get("ref")
@@ -171,52 +208,20 @@ def auto_unblock_tasks(
                                 f"dependency {completed_id} resolved (still waiting)"
                             )
 
-                # Check if task is now fully unblocked using the existing task object
-                # Update requires from the modified metadata
-                task_requires = list(post.metadata.get("requires") or []) + list(
-                    post.metadata.get("depends") or []
-                )
+                # Resolving the last blocker releases a waiting task to todo,
+                # even if waiting_for cleared on an earlier completion.
+                was_waiting = post.metadata.get("state") == "waiting"
+                released = release_if_unblocked(post.metadata, all_tasks_dict, issue_cache)
 
-                # Check if all dependencies are satisfied
-                all_deps_done = True
-                for dep_name in task_requires:
-                    # A URL gate must be known closed before a state transition;
-                    # absent or unknown cache entries cannot prove it resolved.
-                    if isinstance(dep_name, str) and dep_name.startswith(("http://", "https://")):
-                        cached = (issue_cache or {}).get(dep_name)
-                        if not cached or cached.get("state") != "CLOSED":
-                            all_deps_done = False
-                            break
-                        continue
-                    dep_task = all_tasks_dict.get(dep_name)
-                    if dep_task and _fresh_state(dep_task) not in ["done", "cancelled"]:
-                        all_deps_done = False
-                        break
-                    elif dep_task is None:
-                        # Unknown dependency - assume still blocked
-                        all_deps_done = False
-                        break
-
+                # A task left waiting (gate, probe, wait) is not ready.
                 if (
-                    all_deps_done
+                    (released or not was_waiting)
+                    and dependencies_done(post.metadata, all_tasks_dict, issue_cache)
                     and not post.metadata.get("waiting_for")
                     and "cleared waiting_for" not in changes_made
                 ):
                     changes_made.append("now ready")
-
-                # Resolving the last blocker releases a waiting task to todo,
-                # even if waiting_for cleared on an earlier completion. A wait:
-                # date or probe: has its own release path.
-                if (
-                    not post.metadata.get("waiting_for")
-                    and post.metadata.get("state") == "waiting"
-                    and all_deps_done
-                    and not post.metadata.get("wait")
-                    and not post.metadata.get("probe")
-                ):
-                    post.metadata["state"] = "todo"
-                    for field in ("wait_kind", "recheck_after"):
-                        post.metadata.pop(field, None)
+                if released:
                     changes_made.append("moved to todo")
 
                 return [
@@ -235,6 +240,9 @@ def auto_unblock_tasks(
                 unblocked.append((task.name, ", ".join(changes_made)))
 
     return unblocked
+
+
+_FAN_IN_GATE_PREFIX = "Parent fails the done gate: "
 
 
 def check_fan_in_completion(
@@ -275,7 +283,8 @@ def check_fan_in_completion(
     if parent_task.state in ["done", "cancelled"]:
         return None
 
-    from gptodo.lifecycle import mutate_task, TransitionError
+    from gptodo.lifecycle import mutate_task, TransitionError, done_gate_blockers
+    from gptodo.utils import resets_on_done
 
     def prepare(post):
         if post.metadata.get("state") in ("done", "cancelled"):
@@ -293,11 +302,32 @@ def check_fan_in_completion(
             child = fresh_lookup.get(child_id)
             if child is None or _fresh_state(child) not in ("done", "cancelled"):
                 raise TransitionError(f"Unfinished or missing child: {child_id}")
+        # Same done gate as `edit --set state done`: a parent with open
+        # checkboxes or an unverified success_criterion stays active.
+        problems, unverified = done_gate_blockers(
+            post.metadata,
+            str(post.content),
+            will_reset=resets_on_done(post.metadata.get("recur")),
+        )
+        if problems or unverified:
+            detail = list(problems)
+            if unverified:
+                detail.append("success_criterion has no `verified` evidence")
+            raise TransitionError(_FAN_IN_GATE_PREFIX + "; ".join(detail))
         return [("set", "state", "done")]
 
     try:
         result = mutate_task(parent_task.path, prepare=prepare, expected_state=parent_task.state)
-    except (TransitionError, OSError):
+    except TransitionError as exc:
+        # Nothing re-runs fan-in once the parent is fixed, so a gate hold must be visible.
+        if str(exc).startswith(_FAN_IN_GATE_PREFIX):
+            warnings.warn(
+                f"Fan-in held for parent '{parent_task.id}': {exc}. "
+                "Fix it, then close the parent with `edit --set state done`.",
+                stacklevel=2,
+            )
+        return None
+    except OSError:
         return None
     if result.effective_state != "done":
         return None

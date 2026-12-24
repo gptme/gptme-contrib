@@ -40,7 +40,7 @@ from typing import Any
 
 from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import Gate, GateKind, parse_gate
-from gptodo.gate_sweep import load_receipts, receipts_path
+from gptodo.gate_sweep import _to_utc, load_receipts, receipts_path
 from gptodo.gate_watch import TERMINAL_STATES, _depends, find_task_file
 
 REASON_RESOLVED_REF = "resolved-ref"
@@ -65,7 +65,7 @@ def _aware(dt: datetime) -> datetime:
 
 
 def _iso(dt: datetime) -> str:
-    return _aware(dt).astimezone(timezone.utc).isoformat(timespec="seconds")
+    return _to_utc(_aware(dt)).isoformat(timespec="seconds")
 
 
 def _parse_stamp(value: Any) -> datetime | None:

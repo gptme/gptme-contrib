@@ -16,7 +16,11 @@ import sys
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from gptme_runloops.utils.execution import ExecutionResult, execute_gptme
+from gptme_runloops.utils.execution import (
+    ExecutionResult,
+    execute_gptme,
+    run_captured,
+)
 from gptme_runloops.utils.run_once import (
     RUN_ONCE,
     ResumeNotSupportedError,
@@ -43,6 +47,25 @@ def _resolve_grok_build_binary() -> str | None:
     if fallback.is_file():
         return str(fallback)
     return None
+
+
+def _execute_captured(
+    cmd: list[str], workspace: Path, env: dict[str, str], timeout: int
+) -> ExecutionResult:
+    """Run an agent CLI and print its output, including what a timeout cut short."""
+    r: subprocess.CompletedProcess[str] | subprocess.TimeoutExpired
+    try:
+        r = run_captured(cmd, cwd=workspace, env=env, timeout=timeout)
+        result = ExecutionResult(exit_code=r.returncode)
+    except subprocess.TimeoutExpired as e:
+        r = e
+        result = ExecutionResult(exit_code=124, timed_out=True)
+    # Print output for logging visibility
+    if r.stdout:
+        print(r.stdout, end="")
+    if r.stderr:
+        print(r.stderr, end="", file=sys.stderr)
+    return result
 
 
 class Executor(ABC):
@@ -249,24 +272,7 @@ class ClaudeCodeExecutor(Executor):
         if env:
             run_env.update(env)
 
-        try:
-            result = subprocess.run(
-                cmd,
-                cwd=workspace,
-                env=run_env,
-                timeout=timeout,
-                capture_output=True,
-                text=True,
-                stdin=subprocess.DEVNULL,
-            )
-            # Print output for logging visibility
-            if result.stdout:
-                print(result.stdout, end="")
-            if result.stderr:
-                print(result.stderr, end="", file=sys.stderr)
-            return ExecutionResult(exit_code=result.returncode)
-        except subprocess.TimeoutExpired:
-            return ExecutionResult(exit_code=124, timed_out=True)
+        return _execute_captured(cmd, workspace, run_env, timeout)
 
 
 class GrokBuildExecutor(Executor):
@@ -338,23 +344,7 @@ class GrokBuildExecutor(Executor):
         if env:
             run_env.update(env)
 
-        try:
-            result = subprocess.run(
-                cmd,
-                cwd=workspace,
-                env=run_env,
-                timeout=timeout,
-                capture_output=True,
-                text=True,
-                stdin=subprocess.DEVNULL,
-            )
-            if result.stdout:
-                print(result.stdout, end="")
-            if result.stderr:
-                print(result.stderr, end="", file=sys.stderr)
-            return ExecutionResult(exit_code=result.returncode)
-        except subprocess.TimeoutExpired:
-            return ExecutionResult(exit_code=124, timed_out=True)
+        return _execute_captured(cmd, workspace, run_env, timeout)
 
 
 class CodexExecutor(Executor):

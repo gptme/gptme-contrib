@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import timezone
 from email.utils import getaddresses, parseaddr
 from pathlib import Path
@@ -22,7 +24,7 @@ import importlib.metadata
 import click
 
 from gptmail.communication_utils.state.tracking import MessageState
-from gptmail.lib import AgentEmail
+from gptmail.lib import AgentEmail, ReplyStateError
 
 
 def _version_string() -> str:
@@ -45,6 +47,20 @@ def get_workspace_dir(*, quiet: bool = False) -> Path:
             stderr=subprocess.DEVNULL if quiet else None,
         ).strip()
     )
+
+
+@contextmanager
+def _exit_2_on_unreadable_reply_state() -> Iterator[None]:
+    """Exit 2 when the reply tracker is unreadable.
+
+    ``check-unreplied`` callers read 0 as "no mail" and 1 as "mail found", so
+    neither a clean return nor an uncaught traceback (1) may report this.
+    """
+    try:
+        yield
+    except ReplyStateError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(2)
 
 
 def load_env_file(workspace_dir: Path) -> None:
@@ -544,8 +560,9 @@ def thread(message_id: str, structure: bool = False, stats: bool = False) -> Non
                 sender = _display_sender_address(sender)
             senders.add(sender)
 
-            # Track date range
-            date_range.append(msg["timestamp"])
+            # Track date range (year 1 = missing or unparseable Date)
+            if msg["timestamp"].year > 1:
+                date_range.append(msg["timestamp"])
 
         date_range.sort()
 
@@ -553,9 +570,8 @@ def thread(message_id: str, structure: bool = False, stats: bool = False) -> Non
         click.echo(f"Total messages: {total_messages}")
         click.echo(f"Participants: {len(senders)}")
         click.echo(f"  - {', '.join(sorted(senders))}")
-        click.echo(
-            f"Date range: {date_range[0].strftime('%Y-%m-%d')} to {date_range[-1].strftime('%Y-%m-%d')}"
-        )
+        span = f"{date_range[0]:%Y-%m-%d} to {date_range[-1]:%Y-%m-%d}" if date_range else "unknown"
+        click.echo(f"Date range: {span}")
         click.echo(f"Folders: {dict(folders)}")
 
     elif structure:
@@ -570,11 +586,12 @@ def thread(message_id: str, structure: bool = False, stats: bool = False) -> Non
 
             date = headers.get("Date", "Unknown")
             if date != "Unknown":
-                try:
-                    parsed_date = email._parse_email_date(date)
+                parsed_date = email._parse_email_date(date)
+                # year 1 is the unparseable-date sentinel: show the header text
+                if parsed_date.year == 1:
+                    date = date[:16] or "Unknown"
+                else:
                     date = parsed_date.strftime("%Y-%m-%d %H:%M")
-                except Exception:
-                    date = date[:16]
 
             sender = headers.get("From", "Unknown")
             if "<" in sender and ">" in sender:
@@ -703,13 +720,17 @@ def sync_maildir(folder: str) -> None:
     help="Folders to scan (default: inbox). Use -f inbox -f archive to include archive.",
 )
 def check_unreplied(folders: tuple[str, ...] | None) -> None:
-    """Check for unreplied emails from allowlisted senders."""
+    """Check for unreplied emails from allowlisted senders.
+
+    Exit codes: 0 = none, 1 = unreplied emails found, 2 = reply state unreadable.
+    """
     workspace_dir = get_workspace_dir()
     agent = AgentEmail(workspace_dir)
 
     # Convert tuple to list, or None if empty
     folders_list = list(folders) if folders else None
-    unreplied = agent.get_unreplied_emails(folders=folders_list)
+    with _exit_2_on_unreadable_reply_state():
+        unreplied = agent.get_unreplied_emails(folders=folders_list)
 
     if not unreplied:
         click.echo("No unreplied emails found.")
@@ -802,7 +823,8 @@ def process_unreplied(dry_run: bool, folders: tuple[str, ...] | None) -> None:
         except Exception as e:
             click.echo(f"Error processing email from {sender}: {e}", err=True)
 
-    processed = email.process_unreplied_emails(process_email, folders=folders_list)
+    with _exit_2_on_unreadable_reply_state():
+        processed = email.process_unreplied_emails(process_email, folders=folders_list)
 
     if dry_run:
         click.echo(f"Dry run complete. Would have processed {processed} emails.")
@@ -1005,7 +1027,8 @@ def check_complexity(threshold: float, mark_complex: bool) -> None:
 
         return min(score, 1.0), reasons
 
-    unreplied = agent.get_unreplied_emails()
+    with _exit_2_on_unreadable_reply_state():
+        unreplied = agent.get_unreplied_emails()
 
     if not unreplied:
         click.echo("No unreplied emails found.")

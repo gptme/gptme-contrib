@@ -314,3 +314,170 @@ def test_load_wait_recognizes_cc_2_1_330_footer(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["seven_day"]["utilization"] == pytest.approx(0.02)
     assert _captures_before_first_right(tmp_path) <= 3
+
+
+TRUST_PANE = """\
+ Trust this folder?
+ {no} No, exit
+ {yes} Yes, I trust this folder
+ enter to confirm
+"""
+
+
+def _trust_tmux(
+    tmp_path: Path, home: Path, *, ignored_keys: int, late: int = 0
+) -> Path:
+    """A tmux stub that opens on the CC 2.1.357 trust prompt.
+
+    The cursor starts on "No, exit" and the first ``ignored_keys`` presses are
+    dropped, as the real prompt does. Enter on "No" ends CC. Calls are logged.
+    A change is drawn only after ``late`` more captures.
+    """
+    log = tmp_path / "tmux-calls.txt"
+    state = tmp_path / "trust-state.txt"
+    state.write_text(f"no {ignored_keys}")
+    (tmp_path / "drawn.txt").write_text("no\n" * late)
+    (tmp_path / "no.txt").write_text(TRUST_PANE.format(no="❯", yes=" "))
+    (tmp_path / "yes.txt").write_text(TRUST_PANE.format(no=" ", yes="❯"))
+    (tmp_path / "exited.txt").write_text("Claude Code didn't start\n")
+    (tmp_path / "ready.txt").write_text("shortcuts\n" + WEEKLY_ONLY_PANE)
+    _write_executable(
+        home / ".local" / "bin" / "tmux",
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            dir={shlex.quote(str(tmp_path))}
+            printf '%s\\n' "$*" >> {shlex.quote(str(log))}
+            read -r at ignored < "$dir/trust-state.txt"
+            case "$1" in
+                capture-pane)
+                    echo "$at" >> "$dir/drawn.txt"
+                    cat "$dir/$(head -n 1 "$dir/drawn.txt").txt"
+                    sed -i 1d "$dir/drawn.txt"
+                    ;;
+                send-keys)
+                    key="${{@: -1}}"
+                    if [ "$ignored" -gt 0 ]; then
+                        ignored=$((ignored - 1))
+                    else
+                        case "$at:$key" in
+                            no:Down) at=yes ;;
+                            yes:Down) at=no ;;
+                            no:End) at=yes ;;
+                            no:Enter) at=exited ;;
+                            yes:Enter) at=ready ;;
+                        esac
+                    fi
+                    echo "$at $ignored" > "$dir/trust-state.txt"
+                    ;;
+            esac
+            """
+        ),
+    )
+    return log
+
+
+def _run_script(
+    tmp_path: Path, home: Path, **extra: str
+) -> subprocess.CompletedProcess[str]:
+    env = {
+        "HOME": str(home),
+        "PATH": f"{home / '.local' / 'bin'}:{os.environ.get('PATH', os.defpath)}",
+        "CLAUDE_USAGE_CACHE_FILE": str(tmp_path / "usage-cache.json"),
+        "CLAUDE_USAGE_SCRAPE_LOCK": str(tmp_path / "scrape.lock"),
+        **extra,
+    }
+    return subprocess.run(
+        [str(SCRIPT), "--json"],
+        text=True,
+        capture_output=True,
+        cwd=str(REPO),
+        env=env,
+        timeout=20,
+    )
+
+
+def test_trust_prompt_is_answered_yes_even_when_first_keys_are_ignored(
+    tmp_path: Path,
+) -> None:
+    home = _fake_home(tmp_path, "")
+    _trust_tmux(tmp_path, home, ignored_keys=3)
+    result = _run_script(tmp_path, home)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["seven_day"]["utilization"] == 0.09
+
+
+@pytest.mark.parametrize("late", [1, 2, 3, 6])
+def test_a_cursor_drawn_late_is_not_moved_back_to_no(tmp_path: Path, late: int) -> None:
+    """Captures are 0.5 s apart, so 6 is a redraw that takes three seconds."""
+    home = _fake_home(tmp_path, "")
+    _trust_tmux(tmp_path, home, ignored_keys=0, late=late)
+    result = _run_script(tmp_path, home)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["seven_day"]["utilization"] == 0.09
+
+
+def test_unanswerable_trust_prompt_fails_with_the_reason(tmp_path: Path) -> None:
+    home = _fake_home(tmp_path, "")
+    log = _trust_tmux(tmp_path, home, ignored_keys=1000)
+    result = _run_script(tmp_path, home)
+    assert result.returncode == 1
+    assert "trust" in result.stderr
+    assert "/usage" not in log.read_text()
+
+
+def test_second_account_reaches_claude_and_its_own_credentials(tmp_path: Path) -> None:
+    """tmux drops our environment when its server already runs, so it must be passed."""
+    home = _fake_home(tmp_path, "")
+    log = _trust_tmux(tmp_path, home, ignored_keys=0)
+    config = home / ".claude-second"
+    config.mkdir()
+    creds = config / ".credentials.json"
+    creds.write_text("{}\n")
+    result = _run_script(tmp_path, home, CLAUDE_CONFIG_DIR=str(config))
+    assert result.returncode == 0, result.stderr
+    new_session = next(
+        line for line in log.read_text().splitlines() if line.startswith("new-session")
+    )
+    # `new-session -e` needs tmux 3.2, so the variable goes into the command.
+    assert " -e " not in new_session
+    assert f"CLAUDE_CONFIG_DIR={config} claude" in new_session
+    cached = json.loads((tmp_path / "usage-cache.json").read_text())
+    assert cached["_cred_fingerprint"].split(":")[0] == str(creds.stat().st_ino)
+
+
+def test_default_account_does_not_inherit_the_tmux_servers_account(
+    tmp_path: Path,
+) -> None:
+    home = _fake_home(tmp_path, "")
+    log = _trust_tmux(tmp_path, home, ignored_keys=0)
+    result = _run_script(tmp_path, home)
+    assert result.returncode == 0, result.stderr
+    new_session = next(
+        line for line in log.read_text().splitlines() if line.startswith("new-session")
+    )
+    assert "-u CLAUDE_CONFIG_DIR claude" in new_session
+
+
+def test_each_account_has_its_own_cache_and_lock() -> None:
+    """The default account keeps the names that other tools read."""
+    script = SCRIPT.read_text()
+    start = script.index('ACCOUNT_SUFFIX=""')
+    lock = next(line for line in script.splitlines() if line.startswith("SCRAPE_LOCK="))
+    names = script[start : script.index("CACHE_TTL=", start)] + lock
+
+    def files(**env: str) -> list[str]:
+        return subprocess.run(
+            ["bash", "-c", names + '\necho "$CACHE_FILE $SCRAPE_LOCK"'],
+            text=True,
+            capture_output=True,
+            check=True,
+            env={"PATH": os.environ.get("PATH", os.defpath), "HOME": "/home/u", **env},
+        ).stdout.split()
+
+    default = ["/tmp/claude-usage-cache.json", "/tmp/claude-usage-scrape.lock"]
+    assert files() == default
+    assert files(CLAUDE_CONFIG_DIR="/home/u/.claude/") == default
+    second = files(CLAUDE_CONFIG_DIR="/home/u/.claude-second")
+    third = files(CLAUDE_CONFIG_DIR="/home/u/.claude-third")
+    assert len({*default, *second, *third}) == 6

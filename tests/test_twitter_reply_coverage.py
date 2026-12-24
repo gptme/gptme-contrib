@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -615,3 +616,113 @@ def test_trusted_mention_waits_for_pm_classification(
     except _Evaluated:
         pass
     assert bool(called) is evaluated
+
+
+@pytest.mark.parametrize(
+    ("hours", "expected"),
+    [
+        ("48", 48),
+        ("99999999999", 24 * 30),
+        (None, None),
+        ("0", None),
+        ("x", None),
+        ("-48", None),
+    ],
+)
+def test_auto_bounds_the_mentions_poll_by_age(
+    workflow_module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hours: str | None,
+    expected: int | None,
+) -> None:
+    """Old mentions are billed again each UTC day unless the poll excludes them."""
+    _set_status_dirs(workflow_module, tmp_path)
+    if hours is None:
+        monkeypatch.delenv("TWITTER_MENTIONS_MAX_AGE_HOURS", raising=False)
+    else:
+        monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", hours)
+    polls: list[dict[str, Any]] = []
+
+    class Client:
+        def get_users_mentions(self, *args: Any, **kwargs: Any) -> Any:
+            polls.append(kwargs)
+            return SimpleNamespace(data=[])
+
+    monkeypatch.setattr(workflow_module, "load_twitter_client", lambda **kw: Client())
+    monkeypatch.setattr(
+        workflow_module,
+        "cached_get_me",
+        lambda *a, **kw: SimpleNamespace(
+            data=SimpleNamespace(id="999", username="TimeToBuildBob")
+        ),
+    )
+    workflow_module.auto(
+        list_id=None,
+        auto_approve=False,
+        post_approved=False,
+        dry_run=False,
+        max_tweets=10,
+        max_drafts=5,
+        skip_mentions=False,
+        skip_timeline=True,
+    )
+
+    assert len(polls) == 1
+    if expected is None:
+        assert "start_time" not in polls[0]
+        return
+    start_time = polls[0]["start_time"]
+    # tweepy's Client._process_params converts a tz-aware datetime to the
+    # "YYYY-MM-DDTHH:MM:SSZ" form X requires and leaves a naive one as-is, so the
+    # window is only the intended instant if it is tz-aware UTC.
+    assert start_time.tzinfo is not None
+    assert start_time.utcoffset() == timedelta(0)
+    age = datetime.now(timezone.utc) - start_time
+    assert timedelta(hours=expected) <= age < timedelta(hours=expected, minutes=30)
+
+
+def test_a_misconfigured_mentions_age_is_reported(
+    workflow_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A typo such as "48h" must not silently revert to the unbounded poll.
+
+    The unbounded fallback is the safe default, but its only other symptom is the
+    bill: X re-bills every returned mention each UTC day, which is what the bound
+    exists to stop.
+    """
+    # The mentions window lives in its own module (workflow.py is over the
+    # file-size ratchet); patching it there is what exercises the warning path.
+    mentions_window_module = sys.modules["twitter.mentions_window"]
+    printed: list[str] = []
+    monkeypatch.setattr(
+        mentions_window_module,
+        "console",
+        SimpleNamespace(print=lambda msg: printed.append(str(msg))),
+    )
+
+    monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "48h")
+    assert mentions_window_module.mentions_window() == {}
+    assert any("Invalid TWITTER_MENTIONS_MAX_AGE_HOURS" in m for m in printed)
+
+    # A negative value parses as an int, so it needs its own check: a sign slip
+    # must not silently mean "unbounded" with no log line.
+    printed.clear()
+    monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "-48")
+    assert mentions_window_module.mentions_window() == {}
+    assert any("Invalid TWITTER_MENTIONS_MAX_AGE_HOURS" in m for m in printed)
+
+    # Markup in the value ("[blue]48h") is covered by rendering it through a real
+    # Console in tests/test_twitter_mentions_window_markup.py: the unrendered
+    # string can't tell an escaped value from a doubled backslash (#3724).
+    printed.clear()
+    monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "99999999999")
+    window = mentions_window_module.mentions_window()
+    assert any("exceeds" in m for m in printed)
+    age = datetime.now(timezone.utc) - window["start_time"]
+    assert timedelta(hours=24 * 30) <= age < timedelta(hours=24 * 30, minutes=30)
+
+    printed.clear()
+    monkeypatch.setenv("TWITTER_MENTIONS_MAX_AGE_HOURS", "0")
+    assert mentions_window_module.mentions_window() == {}
+    assert printed == []

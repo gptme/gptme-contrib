@@ -507,6 +507,11 @@ CACHE_READ_MULTIPLIER: dict[str, float] = {
     "anthropic": 0.1,  # Opus/Sonnet cache reads
     "openai": 0.5,  # GPT cached input
 }
+# Claude Code versions whose cache reads list at 0.05x input, not 0.1x.
+#   Source: https://platform.claude.com/docs/en/about-claude/pricing
+_CC_HALF_CACHE_READ_VERSIONS = frozenset(
+    {"opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"}
+)
 CACHE_CREATION_MULTIPLIER: dict[str, float] = {
     "anthropic": 1.25,  # Opus/Sonnet cache writes
     "openai": 1.0,
@@ -607,7 +612,7 @@ def estimate_session_cost(
     # a family row. Explicit version/family rates (including zero) win.
     version = resolve_cc_version(model) if harness == "claude-code" else key[1]
     sol = provider == "openai" and version in {"gpt-6.1-sol", "gpt-6.2-sol"}
-    claude55 = provider == "anthropic" and version in {"opus-5-5", "sonnet-5-5"}
+    half_read = provider == "anthropic" and version in _CC_HALF_CACHE_READ_VERSIONS
     configured_cache_read_price = (
         config.cache_read_price_table.get((harness, version))
         if config is not None
@@ -621,7 +626,7 @@ def estimate_session_cost(
     cache_read_price = configured_cache_read_price
     if cache_read_price is None:
         multiplier = (
-            0.05 if sol or claude55 else CACHE_READ_MULTIPLIER.get(provider or "", 1.0)
+            0.05 if sol or half_read else CACHE_READ_MULTIPLIER.get(provider or "", 1.0)
         )
         cache_read_price = input_price * multiplier
 

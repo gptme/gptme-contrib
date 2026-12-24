@@ -28,7 +28,7 @@ from ..embeddings import (
     ModernBERTEmbedding,
     OpenRouterEmbedding,
 )
-from .document import Document
+from .document import Document, PathEscapedRootsError
 from .document_processor import DocumentProcessor
 from .gc import _WRITER_LOCK_NAME, index_writer_lock
 from .search_cache import (
@@ -333,6 +333,24 @@ def _chunk_start(chunk: Document) -> int | None:
 def _is_tombstone(doc: Document) -> bool:
     """True for the content-less marker from_file yields for a file with no text."""
     return not doc.is_chunk and not (doc.content or "").strip()
+
+
+def _utf8_representable_paths(paths: Iterable[Path]) -> list[Path]:
+    """Drop paths that cannot round-trip through UTF-8.
+
+    ``os.fsdecode`` maps undecodable bytes to lone surrogates, which Chroma
+    rejects as a metadata filter value. Callers skip those files instead of
+    aborting the whole directory.
+    """
+    kept = []
+    for path in paths:
+        try:
+            str(path).encode("utf-8")
+        except UnicodeEncodeError:
+            logger.warning("Skipping file with a non-UTF-8 name: %r", str(path))
+            continue
+        kept.append(path)
+    return kept
 
 
 class Indexer:
@@ -1337,17 +1355,46 @@ class Indexer:
         Callers hold the writer lock from file collection through this sweep:
         a concurrent replacement must not upsert a snapshotted id that we then
         delete. The snapshot also limits deletion to previously stored ids.
-        A failed add raises before the sweep, so the old ids stay in place.
+        A failed add raises before the sweep, so the old ids stay in place;
+        ``_settle_failed_add`` first undoes the batches that did get written.
         """
         new_ids = {doc_id for doc in documents if (doc_id := self._generate_doc_id(doc).doc_id)}
         prior_ids = self._snapshot_source_ids(sources)
         if documents:
-            self.add_documents(documents)
+            try:
+                self.add_documents(documents)
+            except Exception:
+                try:
+                    self._settle_failed_add(documents, prior_ids)
+                except Exception as e:
+                    # Report the add failure, not the cleanup failure.
+                    logger.error(f"Could not clean up after a failed add: {e}", exc_info=True)
+                raise
         stale = sorted(set().union(*prior_ids.values()) - new_ids)
         if stale:
             self._delete_ids(stale)
         added = {str(source) for doc in documents if (source := doc.metadata.get("source"))}
         return added | {source for source, ids in prior_ids.items() if ids}
+
+    def _settle_failed_add(self, documents: list[Document], prior_ids: dict[str, set[str]]) -> None:
+        """Leave re-indexed sources with all-old or all-new chunks, never a mix.
+
+        Documents are written in batches, so a failure on a later batch leaves
+        the earlier ones stored. A source whose new chunks all landed is swept
+        as usual; one that is only partly written goes back to its old chunks.
+        Sources with nothing indexed before keep whatever was written.
+        """
+        new_ids: dict[str, set[str]] = {}
+        for doc in documents:
+            if doc.doc_id:
+                new_ids.setdefault(str(doc.metadata.get("source")), set()).add(doc.doc_id)
+        prior_ids = {source: ids for source, ids in prior_ids.items() if ids}
+        discard: set[str] = set()
+        for source, stored in self._snapshot_source_ids(prior_ids).items():
+            prior, new = prior_ids[source], new_ids.get(source, set())
+            discard |= prior - new if new <= stored else (new & stored) - prior
+        if discard:
+            self._delete_ids(sorted(discard))
 
     def index_directory(
         self,
@@ -1370,8 +1417,10 @@ class Indexer:
     def _index_directory_locked(self, directory: Path, glob_pattern: str) -> int:
         directory = directory.resolve()  # Convert to absolute path
 
-        # Collect documents using the new method
-        documents = self.collect_documents(directory, glob_pattern)
+        # Bind each read to the scanned root: an entry can be swapped for an
+        # escaping link (or a parent for a link) after _get_valid_files checks
+        # its resolved name, the same check-then-use race as index_file (#3480).
+        documents = self.collect_documents(directory, glob_pattern, allowed_roots=[directory])
 
         if not documents:
             return 0
@@ -2277,7 +2326,11 @@ class Indexer:
         return result.returncode == 0
 
     def _get_valid_files(
-        self, path: Path, glob_pattern: str = "**/*.*", file_limit: int = 100_000
+        self,
+        path: Path,
+        glob_pattern: str = "**/*.*",
+        file_limit: int = 100_000,
+        allowed_roots: Sequence[Path] | None = None,
     ) -> set[Path]:
         """Get valid files for indexing from a path.
 
@@ -2285,6 +2338,9 @@ class Indexer:
             path: Path to scan (file or directory)
             glob_pattern: Pattern to match files (only used for directories)
             file_limit: Maximum number of files to return
+            allowed_roots: Resolved directories a single file must stay inside.
+                This is a pre-filter on the resolved path; the binding check is
+                made again on the opened descriptor in ``Document.from_file``.
 
         Returns:
             Set of valid file paths
@@ -2294,8 +2350,21 @@ class Indexer:
         if file_limit < 0:
             raise ValueError("file_limit must be >= 0")
 
-        valid_files = set()
+        valid_files: set[Path] = set()
         path = path.resolve()  # Resolve path first
+
+        # The caller's check and this read must share one resolution: the path
+        # may have been swapped for a link after that check. Check before
+        # branching, so a swapped-in *directory* is rejected too — the
+        # directory branch below compares against the already-resolved path.
+        if allowed_roots is not None and not any(path.is_relative_to(r) for r in allowed_roots):
+            logger.warning(f"Skipping path outside the allowed roots: {path}")
+            return valid_files
+
+        # An explicitly requested file or directory fails loudly rather than
+        # silently indexing nothing; entries *inside* a directory are skipped.
+        if not _utf8_representable_paths([path]):
+            raise ValueError(f"Cannot index a path with a non-UTF-8 name: {str(path)!r}")
 
         # If it's a file, just validate it
         if path.is_file():
@@ -2334,6 +2403,9 @@ class Indexer:
             # Not a git repo or git not available, fall back to glob
             files = list(path.glob(glob_pattern))
             gitignore_patterns = self._load_gitignore(path)
+
+        # An undecodable name used to abort indexing of the whole directory.
+        files = _utf8_representable_paths(files)
 
         for f in files:
             if not f.is_file():
@@ -2380,6 +2452,10 @@ class Indexer:
                 logger.debug(f"Skipping persist-dir artifact: {resolved}")
                 continue
 
+            # The link's own name can be valid UTF-8 while its target is not.
+            if not _utf8_representable_paths([resolved]):
+                continue
+
             valid_files.add(resolved)
 
         # Check file limit. Strict greater-than: a corpus that lands exactly on
@@ -2397,7 +2473,11 @@ class Indexer:
         return valid_files
 
     def collect_documents(
-        self, path: Path, glob_pattern: str = "**/*.*", file_limit: int = 100_000
+        self,
+        path: Path,
+        glob_pattern: str = "**/*.*",
+        file_limit: int = 100_000,
+        allowed_roots: Sequence[Path] | None = None,
     ) -> list[Document]:
         """Collect documents from a file or directory without processing them.
 
@@ -2405,12 +2485,13 @@ class Indexer:
             path: Path to collect documents from
             glob_pattern: Pattern to match files (only used for directories)
             file_limit: Maximum number of files to collect per directory
+            allowed_roots: See ``_get_valid_files``.
 
         Returns:
             List of documents ready for processing
         """
         documents: list[Document] = []
-        valid_files = self._get_valid_files(path, glob_pattern, file_limit)
+        valid_files = self._get_valid_files(path, glob_pattern, file_limit, allowed_roots)
 
         if not valid_files:
             logger.debug(f"No valid files found in {path}")
@@ -2421,7 +2502,12 @@ class Indexer:
         for file_path in sorted(valid_files, key=lambda x: len(x.parts)):
             logger.debug(f"Processing {file_path}")
             try:
-                chunks = list(Document.from_file(file_path, processor=self.processor))
+                docs = Document.from_file(file_path, self.processor, allowed_roots)
+                chunks = list(docs)
+            except PathEscapedRootsError as e:
+                # Swapped for an escaping link after the resolve above: skip it.
+                logger.warning(f"Skipping {file_path}: {e}")
+                continue
             except OSError as e:
                 if not is_dir:
                     raise  # an explicitly requested file stays a hard error
@@ -2437,11 +2523,14 @@ class Indexer:
 
         return documents
 
-    def index_file(self, path: Path) -> int:
+    def index_file(self, path: Path, allowed_roots: Sequence[Path] | None = None) -> int:
         """Index a single file.
 
         Args:
             path: Path to the file to index
+            allowed_roots: When given, a file whose resolved path is outside every
+                root is skipped (0 documents). Callers that checked the path
+                earlier pass this so the check and the read share one resolution.
 
         Returns:
             Number of documents indexed
@@ -2449,10 +2538,10 @@ class Indexer:
         # Collect inside the lock too: otherwise a waiting writer could apply
         # an older file generation after a newer replacement has completed.
         with self._index_writer_lock():
-            return self._index_file_locked(path)
+            return self._index_file_locked(path, allowed_roots)
 
-    def _index_file_locked(self, path: Path) -> int:
-        documents = self.collect_documents(path)
+    def _index_file_locked(self, path: Path, allowed_roots: Sequence[Path] | None = None) -> int:
+        documents = self.collect_documents(path, allowed_roots=allowed_roots)
         stored = [doc for doc in documents if not _is_tombstone(doc)]
         sources = sorted({str(s) for doc in documents if (s := doc.metadata.get("source"))})
 

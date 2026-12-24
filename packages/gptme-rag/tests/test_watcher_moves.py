@@ -105,7 +105,7 @@ class _SourceTrackingIndexer:
     def delete_documents(self, where: dict) -> None:
         self.sources.discard(where["source"])
 
-    def index_file(self, path) -> int:
+    def index_file(self, path, allowed_roots=None) -> int:
         self.sources.add(str(path))
         return 1
 
@@ -309,11 +309,11 @@ def test_move_waits_for_update_that_already_started_indexing(tmp_path):
     moved = Event()
     original_index_file = indexer.index_file
 
-    def blocking_index_file(path):
+    def blocking_index_file(path, allowed_roots=None):
         if path == a:
             entered.set()
             assert release.wait(5), "test did not release the in-flight update"
-        return original_index_file(path)
+        return original_index_file(path, allowed_roots)
 
     indexer.index_file = blocking_index_file
     handler = IndexEventHandler(indexer)

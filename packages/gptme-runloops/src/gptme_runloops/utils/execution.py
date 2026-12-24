@@ -7,7 +7,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -69,6 +72,107 @@ def _kill_process_group(proc: subprocess.Popen, grace: float = 5.0) -> None:
         pass
     # Always reap the direct child, including when the group already vanished.
     proc.wait()
+
+
+@contextmanager
+def _sigterm_raises() -> Iterator[Callable[[], None]]:
+    """Turn a default-action SIGTERM/SIGHUP into ``SystemExit`` inside the block.
+
+    A child in its own session no longer gets a signal sent to our process group
+    (``timeout 600 gptme-runloops run ...``), so we must live long enough to kill
+    it. Handlers installed by the caller are left alone, and only the main thread
+    can install one.
+
+    Yields ``hold``: call it before cleaning up, so a signal waits for the end of
+    the block instead of interrupting the kill. The first signal also holds later
+    ones, because it starts the cleanup itself.
+    """
+    held = False
+    received: int | None = None
+
+    def _hold() -> None:
+        nonlocal held
+        held = True
+
+    def _exit(signum: int, _frame: object) -> None:
+        nonlocal received
+        received = received or signum
+        if held:
+            return
+        _hold()
+        raise SystemExit(128 + signum)
+
+    installed = []
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(sig) is signal.SIG_DFL:
+                signal.signal(sig, _exit)
+                installed.append(sig)
+    try:
+        yield _hold
+    finally:
+        for sig in installed:
+            signal.signal(sig, signal.SIG_DFL)
+        if received is not None:
+            # Die by the signal, as the default action would have: a supervisor
+            # sees a stop, not exit status 128 + signum.
+            os.kill(os.getpid(), received)
+
+
+def _drain(proc: subprocess.Popen[str], grace: float = 5.0) -> tuple[str, str]:
+    """Output captured from a killed ``proc``.
+
+    Bounded: a descendant that left the process group can hold the pipes open.
+    """
+
+    def _text(data: str | bytes | None) -> str:
+        return data.decode(errors="replace") if isinstance(data, bytes) else data or ""
+
+    try:
+        out, err = proc.communicate(timeout=grace)
+    except subprocess.TimeoutExpired as e:
+        return _text(e.output), _text(e.stderr)
+    return out, err
+
+
+def run_captured(
+    cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: float
+) -> subprocess.CompletedProcess[str]:
+    """``subprocess.run(capture_output=True, timeout=)`` that stops the whole tree.
+
+    ``subprocess.run`` kills only the direct child on timeout, so tool processes
+    started by an agent CLI keep editing the workspace after the loop reported the
+    timeout and released its lock. Here the child leads its own session and the
+    process group is killed. The raised ``TimeoutExpired`` carries the text
+    captured so far in ``output`` and ``stderr``.
+    """
+    with _sigterm_raises() as hold_signals:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            # A kill can cut a multi-byte character in half.
+            errors="replace",
+            start_new_session=True,
+        )
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            hold_signals()
+            _kill_process_group(proc)
+            out, err = _drain(proc)
+            raise subprocess.TimeoutExpired(cmd, timeout, out, err) from None
+        except BaseException:
+            # Also for Ctrl-C: a SIGTERM during the SIGTERM->SIGKILL wait must
+            # not cut the kill short.
+            hold_signals()
+            _kill_process_group(proc)
+            raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 def execute_gptme(

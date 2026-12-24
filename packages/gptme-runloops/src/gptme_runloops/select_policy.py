@@ -15,7 +15,12 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-from .select_usage import PROVIDERS, USAGE_OPTION_KEYS
+from .select_usage import (
+    DEFAULT_MAX_AGE_S,
+    PROVIDERS,
+    USAGE_OPTION_KEYS,
+    valid_max_age,
+)
 
 SCHEMA_VERSION = 1
 NO_CAPACITY_EXIT = 76
@@ -250,6 +255,9 @@ def _parse_pool(name: str, raw: object, issues: list[Issue]) -> PoolPolicy | Non
     provider = raw.get("provider", DEFAULT_PROVIDER)
     if provider not in PROVIDERS:
         w.err(f"unknown provider {provider!r} (known: {', '.join(sorted(PROVIDERS))})")
+    max_age = raw.get("usage_max_age_s", DEFAULT_MAX_AGE_S)
+    if not valid_max_age(max_age):
+        w.warn(f"usage_max_age_s must be a positive number, got {max_age!r}")
     frac = {
         key: _fraction(raw[key], w, f".{key}")
         for key in ("owner_reserve", "no_capacity_at", "pace_guard", "end_target")

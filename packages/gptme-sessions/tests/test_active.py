@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -16,6 +19,7 @@ from gptme_sessions.reader_cli import cli
 SID_A = "11111111-1111-4111-8111-111111111111"
 SID_B = "22222222-2222-4222-8222-222222222222"
 NOW = 1_800_000_000.0
+_real_tmux_panes = act._tmux_panes  # the autouse fixture stubs the module attribute
 
 
 @pytest.fixture(autouse=True)
@@ -23,7 +27,7 @@ def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     claude_home = tmp_path / "claude"
     (claude_home / "sessions").mkdir(parents=True)
     monkeypatch.setenv("CLAUDE_HOME", str(claude_home))
-    monkeypatch.setattr(act, "_tmux_panes", lambda: {})
+    monkeypatch.setattr(act, "_tmux_panes", lambda sockets=(): {})
     monkeypatch.setattr(act, "_cwd_of", lambda pid: None)
     return claude_home
 
@@ -1030,3 +1034,54 @@ def test_codex_rollout_without_session_meta_falls_back_to_filename_id(
     # Falls back to the filename id, so the child is still found.
     assert row.session_id == SID_A
     assert [s["id"] for s in row.subagents] == [SID_B]
+
+
+def test_pane_ids_are_qualified_by_their_tmux_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Both servers have a pane %0; the default one is also named by a session's $TMUX.
+    servers = {None: "odd line\n\n50 %0 /t/default\n", "/t/other": "60 %0 /t/other\n"}
+    queried: list[str | None] = []
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        socket = cmd[2] if cmd[1] == "-S" else None
+        queried.append(socket)
+        return subprocess.CompletedProcess(cmd, 0, servers[socket], "")
+
+    monkeypatch.setattr(act, "_tmux_panes", _real_tmux_panes)
+    monkeypatch.setattr(act.shutil, "which", lambda name: name)
+    monkeypatch.setattr(act.subprocess, "run", fake_run)
+    monkeypatch.setattr(act, "_tmux_socket_of", {51: "/t/default", 61: "/t/other"}.get)
+    procs = [
+        _p(50, 1, "bash"),
+        _claude(51, 50, SID_A),
+        _p(60, 1, "bash"),
+        _claude(61, 60, SID_B),
+        _claude(70, 1, "33333333-3333-4333-8333-333333333333"),
+    ]
+    rows = act.find_active_sessions(procs=procs, now=NOW).sessions
+    assert [(r.pid, r.tmux_pane, r.tmux_socket) for r in rows] == [
+        (51, "%0", "/t/default"),
+        (61, "%0", "/t/other"),
+        (70, None, None),
+    ]
+    assert queried == [None, "/t/other"]
+
+
+@pytest.mark.skipif(
+    not shutil.which("tmux") or not Path("/proc/self/environ").exists(),
+    reason="needs tmux and /proc",
+)
+def test_real_pane_on_a_private_tmux_socket_is_found(tmp_path: Path) -> None:
+    sock = str(tmp_path / "s,1")  # a comma must not cut the path in $TMUX
+    tmux = ["tmux", "-S", sock]
+    subprocess.run([*tmux, "-f", "/dev/null", "new-session", "-d", "sleep 60"], check=True)
+    try:
+        fmt = "#{pane_pid} #{pane_id}"
+        out = subprocess.check_output([*tmux, "list-panes", "-a", "-F", fmt], text=True)
+        pid, pane = out.split()
+        deadline = time.monotonic() + 10  # $TMUX shows up once the pane has exec'd
+        while act._tmux_socket_of(int(pid)) != sock and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert act._tmux_socket_of(int(pid)) == sock
+        assert _real_tmux_panes([sock])[int(pid)] == (pane, sock)
+    finally:
+        subprocess.run([*tmux, "kill-server"], check=False)

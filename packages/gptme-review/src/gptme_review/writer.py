@@ -46,7 +46,7 @@ from urllib.parse import quote
 
 from gptme_agent_utils.shell import gh_json, gh_paginated_list
 
-from gptme_review import lifecycle, peer_hooks
+from gptme_review import lifecycle, marker_store, peer_hooks
 from gptme_review import routing as _routing
 from gptme_review.core import (
     CONSENSUS_MIN_AGREEMENT,
@@ -128,10 +128,16 @@ from gptme_review.shard import (
 )
 from gptme_review.shard import section_path as _shard_section_path
 from gptme_review.suppressions import (
+    is_trusted_replier,
     merge_suppressions,  # noqa: F401 - used by the cloned review_main
     select_suppression,
+    trusted_reply_bodies,
 )
-from gptme_review.sweep import SweepIdentity, _is_reviewer_comment
+from gptme_review.sweep import (
+    TRUSTED_ASSOCIATIONS,
+    SweepIdentity,
+    _is_reviewer_comment,
+)
 
 #: Imported for ``review_main``, whose functions are cloned into this module's
 #: globals by :func:`bind_io` and so cannot see ``review_main``'s own imports.
@@ -234,18 +240,29 @@ def bind_io(namespace: object) -> SimpleNamespace:
 
 
 def default_io(
-    identity: SweepIdentity, host: DefaultWriterHost | None = None
+    identity: SweepIdentity,
+    host: DefaultWriterHost | None = None,
+    trusted_associations: Collection[str] | None = None,
 ) -> SimpleNamespace:
     """A peer host's namespace: this module's I/O plus *identity*'s markers.
 
     *host* supplies the run ledger and subscription engine hooks used by the
     engine call helpers; ``None`` means :class:`DefaultWriterHost`.
+    *trusted_associations* is the author associations whose replies settle a
+    finding or carry a disposition stamp. A host that narrows
+    ``SweepConfig.trusted_associations`` must pass the same set here, or the
+    writer keeps the wider default; ``None`` means ``TRUSTED_ASSOCIATIONS``.
     """
     ns = identity.marker_prefix
     return SimpleNamespace(
         REVIEWER_IDENTITY=identity,
         WRITER_HOST=host if host is not None else DefaultWriterHost(),
         MAINTAINER_COMMANDS=("review",),
+        TRUSTED_ASSOCIATIONS=(
+            TRUSTED_ASSOCIATIONS
+            if trusted_associations is None
+            else frozenset(trusted_associations)
+        ),
         review=review,
         fetch_file_contents=fetch_file_contents,
         _ORIGINAL_FETCH_FILE_CONTENTS=fetch_file_contents,
@@ -290,17 +307,11 @@ def _find_all_marker_comments(repo: str, number: int) -> list[dict]:
     spending a review on a PR already reviewed at head, reporting a vanished
     marker mid-publish, or stacking a duplicate one.
     """
-    parsed = _io.gh_json(
-        ["api", f"repos/{repo}/issues/{number}/comments", "--paginate", "--slurp"]
-    )
-    if not isinstance(parsed, list):
+    comments = marker_store.read_candidates(_io.gh_json, _io.run, repo, number)
+    if comments is None:
         raise ReviewError(
             f"cannot read {repo}#{number} comments (GitHub API refused or failed)"
         )
-    if all(isinstance(page, list) for page in parsed):
-        comments: list[object] = [item for page in parsed for item in page]
-    else:
-        comments = list(parsed)
     return [
         c
         for c in comments
@@ -368,6 +379,17 @@ def find_marker_comment(repo: str, number: int, *, cleanup: bool = True) -> dict
         f"warn: {repo}#{number} has {len(all_markers)} marker comments — cleaning duplicates",
         file=sys.stderr,
     )
+    # A review-stored marker's edit time comes from GraphQL, and submission time
+    # would retire a finished verdict in favour of a newer unfinished one. Without
+    # it there is no safe keeper, so refuse rather than guess.
+    if any(
+        c.get(marker_store.STORE_KEY) == marker_store.REVIEW_STORE
+        and not c.get("updated_at")
+        for c in all_markers
+    ):
+        raise ReviewError(
+            f"cannot read {repo}#{number} comments (review edit times unavailable)"
+        )
     all_markers.sort(
         key=lambda c: c.get("updated_at") or c.get("created_at") or "",
         reverse=True,
@@ -375,7 +397,13 @@ def find_marker_comment(repo: str, number: int, *, cleanup: bool = True) -> dict
     keeper: dict = all_markers[0]
     if cleanup:
         for stale in all_markers[1:]:
-            _io._delete_marker_comment(repo, stale["id"])
+            if stale.get(marker_store.STORE_KEY) == marker_store.REVIEW_STORE:
+                # Best effort, like the delete: the keeper is chosen either way.
+                marker_store.update_marker(
+                    _io.run, repo, number, stale, marker_store.RETIRED_REVIEW_BODY
+                )
+            else:
+                _io._delete_marker_comment(repo, stale["id"])
     return keeper
 
 
@@ -728,27 +756,9 @@ def record_unreviewable(
     )
 
     if existing:
-        proc = _io.run(
-            [
-                "gh",
-                "api",
-                "--method",
-                "PATCH",
-                f"repos/{repo}/issues/comments/{existing['id']}",
-                "-f",
-                f"body={body}",
-            ],
-        )
+        proc = marker_store.update_marker(_io.run, repo, number, existing, body)
     else:
-        proc = _io.run(
-            [
-                "gh",
-                "api",
-                f"repos/{repo}/issues/{number}/comments",
-                "-f",
-                f"body={body}",
-            ],
-        )
+        proc, _ = marker_store.create_marker(_io.gh_json, _io.run, repo, number, body)
     if proc.returncode != 0:
         # Non-fatal: the review has already failed, and failing to record WHY
         # only costs a retry next sweep — the pre-existing behaviour.
@@ -1086,44 +1096,21 @@ def publish_review(
                 completed_body = marker_body(summary_body, completed_state)
                 print("note: rebased onto a disposition re-render made mid-review")
 
-        summary_id: int | None = None
         if current is not None:
-            raw_id = current.get("id")
-            summary_id = raw_id if isinstance(raw_id, int) else None
-            if summary_id is None:
+            summary: Mapping[str, object] = current
+            if not isinstance(current.get("id"), int):
                 print(
                     "error: existing review marker has no numeric id", file=sys.stderr
                 )
                 return False
-            provisional = _io.run(
-                [
-                    "gh",
-                    "api",
-                    "--method",
-                    "PATCH",
-                    f"repos/{repo}/issues/comments/{summary_id}",
-                    "-f",
-                    f"body={provisional_body}",
-                ]
+            provisional = marker_store.update_marker(
+                _io.run, repo, number, current, provisional_body
             )
         else:
-            provisional = _io.run(
-                [
-                    "gh",
-                    "api",
-                    f"repos/{repo}/issues/{number}/comments",
-                    "-f",
-                    f"body={provisional_body}",
-                    "--jq",
-                    ".id",
-                ]
+            provisional, summary = marker_store.create_marker(
+                _io.gh_json, _io.run, repo, number, provisional_body
             )
-            if provisional.returncode == 0:
-                try:
-                    summary_id = int(provisional.stdout.strip())
-                except ValueError:
-                    summary_id = None
-        if provisional.returncode != 0 or summary_id is None:
+        if provisional.returncode != 0 or summary.get("id") is None:
             print_error(
                 f"error posting provisional summary: {provisional.stderr[-300:]}"
             )
@@ -1246,18 +1233,8 @@ def publish_review(
             datetime.now(UTC).isoformat().replace("+00:00", "Z")
         )
         completed_body = marker_body(summary_body, completed_state)
-        final = _io.run(
-            [
-                "gh",
-                "api",
-                "--method",
-                "PATCH",
-                f"repos/{repo}/issues/comments/{summary_id}",
-                "-f",
-                f"body={completed_body}",
-                "--jq",
-                ".html_url",
-            ]
+        final = marker_store.update_marker(
+            _io.run, repo, number, summary, completed_body, "--jq", ".html_url"
         )
         if final.returncode != 0:
             print_error(f"error finalizing review summary: {final.stderr[-300:]}")
@@ -1333,9 +1310,21 @@ def iter_disposition_stamps(
     *,
     diagnostics: list[str] | None = None,
 ) -> Iterable[tuple[Mapping[str, object], dict]]:
-    """Every source reply/stamp in order, before collapsing duplicate findings."""
+    """Every source reply/stamp in order, before collapsing duplicate findings.
+
+    Only a stamp posted by the reviewer login or a trusted author association
+    counts, the same rule as a rejecting reply (`trusted_reply_bodies`): a
+    stamp settles a finding on every later round, so an untrusted commenter
+    must not be able to write one by pasting the marker into a reply.
+    """
     for comment in comments:
         if type(comment.get("in_reply_to_id")) is not int:
+            continue
+        if not is_trusted_replier(
+            comment,
+            is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
+            trusted_associations=_io.TRUSTED_ASSOCIATIONS,
+        ):
             continue
         body = str(comment.get("body") or "")
         payloads = _disposition_re().findall(body)
@@ -1563,7 +1552,13 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
     dismisses on its own, resolved or not. See `filter_suppressed` for why
     "raised once, never again" would hide real unfixed bugs behind a 5/5.
     """
-    ours, replies = _classify_review_comments(comments)
+    ours, _ = _classify_review_comments(comments)
+    replies = trusted_reply_bodies(
+        comments,
+        is_reviewer=lambda c: _is_reviewer_comment(c, _io.REVIEWER_IDENTITY),
+        is_machine=_is_machine_comment,
+        trusted_associations=_io.TRUSTED_ASSOCIATIONS,
+    )
     posted_at = _comment_posting_heads(comments)
     posted_when = _comment_posting_times(comments)
     out: list[dict] = []

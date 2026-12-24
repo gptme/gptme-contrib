@@ -615,3 +615,93 @@ class TestFanInCompletion:
         result = check_fan_in_completion(task, [task], tasks_dir)
 
         assert result is None
+
+
+class TestFanInDoneGate:
+    """Fan-in must apply the same done gate as `edit --set state done` (#3767)."""
+
+    @staticmethod
+    def _fan_in(tmp_path, parent_meta, parent_body):
+        from gptodo.unblock import check_fan_in_completion
+
+        create_task_file(
+            tmp_path,
+            "parent",
+            {"state": "active", "spawned_tasks": ["child"], **parent_meta},
+            parent_body,
+        )
+        create_task_file(tmp_path, "child", {"state": "done", "spawned_from": "parent"})
+        parent = create_task_info(
+            "parent", tmp_path / "parent.md", metadata={"spawned_tasks": ["child"]}
+        )
+        parent.spawned_tasks = ["child"]
+        child = create_task_info("child", tmp_path / "child.md", state="done")
+        child.spawned_from = "parent"
+        result = check_fan_in_completion(child, [parent, child], tmp_path)
+        return result, frontmatter.load(tmp_path / "parent.md")
+
+    def test_open_checkbox_keeps_parent_active(self, tmp_path):
+        with pytest.warns(
+            UserWarning, match="Fan-in held for parent 'parent'.*unresolved checkbox"
+        ):
+            result, post = self._fan_in(tmp_path, {}, "- [ ] write migration\n")
+        assert result is None
+        assert post.metadata["state"] == "active"
+
+    def test_unverified_success_criterion_keeps_parent_active(self, tmp_path):
+        with pytest.warns(UserWarning, match="success_criterion has no `verified` evidence"):
+            result, post = self._fan_in(
+                tmp_path, {"success_criterion": "p99 below 200ms"}, "- [x] done\n"
+            )
+        assert result is None
+        assert post.metadata["state"] == "active"
+
+    def test_verified_and_ticked_parent_completes(self, tmp_path):
+        result, post = self._fan_in(
+            tmp_path,
+            {"success_criterion": "p99 below 200ms", "verified": "p99 140ms on 2026-12-24"},
+            "- [x] done\n",
+        )
+        assert result is not None
+        assert post.metadata["state"] == "done"
+
+    def test_interval_recur_parent_is_exempt(self, tmp_path):
+        """An interval `recur` resets to waiting, so the unverified criterion does not hold it.
+
+        Fan-in, `edit` and the reset all read `resets_on_done`, so they cannot
+        disagree about which parents reset.
+        """
+        _, post = self._fan_in(
+            tmp_path, {"success_criterion": "p99 below 200ms", "recur": "7d"}, "- [x] done\n"
+        )
+        # Not held by the gate: the transition runs and the reset leaves the parent waiting.
+        assert post.metadata["state"] == "waiting"
+
+    def test_cron_recur_parent_is_gated(self, tmp_path):
+        """A cron `recur` is not reset by gptodo, so it would stay done: the gate applies."""
+        with pytest.warns(UserWarning, match="success_criterion has no `verified` evidence"):
+            result, post = self._fan_in(
+                tmp_path,
+                {"success_criterion": "p99 below 200ms", "recur": "0 9 * * 1"},
+                "- [x] done\n",
+            )
+        assert result is None
+        assert post.metadata["state"] == "active"
+
+
+@pytest.mark.parametrize(
+    ("recur", "expected"),
+    [
+        ("7d", True),
+        ("12h", True),
+        ("weekly", True),
+        ("0 9 * * 1", False),
+        ("soon", False),
+        (None, False),
+        ("", False),
+    ],
+)
+def test_resets_on_done(recur, expected):
+    from gptodo.utils import resets_on_done
+
+    assert resets_on_done(recur) is expected

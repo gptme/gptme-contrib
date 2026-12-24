@@ -129,6 +129,7 @@ def test_twilio_ulaw_maps_to_pcmu_and_tools_go_to_the_delegate() -> None:
             assert session["delegation"]["responses"] == {"model": "m", "tools": [tool]}
             # The voice model is not shown the tools, so it is told about them.
             assert "runs them for you: get_time." in session["instructions"]
+            assert "QUIET ON REQUEST" in session["instructions"]
             await client.disconnect()
 
     asyncio.run(_run())
