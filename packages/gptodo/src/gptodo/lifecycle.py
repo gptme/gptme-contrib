@@ -30,12 +30,14 @@ from gptodo.frontmatter_compat import frontmatter, render_update
 from gptodo.gate import check_gate_change, stamp_deadline_push
 from gptodo.utils import (
     advance_wait,
+    count_subtasks,
     find_repo_root,
     is_valid_recur_value,
     load_tasks,
     normalize_state,
     parse_recur_interval,
     parse_wait,
+    skipped_subtask_items,
     validate_task_file,
 )
 
@@ -47,6 +49,41 @@ LOCK_DIR_NAME = ".gptodo-locks"
 
 class TransitionError(ValueError):
     """Invalid or unauthorized lifecycle transition."""
+
+
+def done_gate_blockers(
+    meta: dict[str, Any],
+    content: str,
+    *,
+    final_verified: Any = None,
+    will_reset: bool = False,
+) -> tuple[list[str], bool]:
+    """Evaluate the done gate for one task.
+
+    Returns ``(problems, unverified)``: ``problems`` lists unresolved checkboxes
+    and skipped items with no owner; ``unverified`` is True when a
+    ``success_criterion`` has no ``verified`` evidence. ``final_verified`` is the
+    evidence as it will be on disk (defaults to the current ``verified``). A
+    ``will_reset`` task (recurring, reset to waiting instead of closing) is
+    exempt from the unverified check and keeps its skipped items.
+    """
+    pending = count_subtasks(content, checklist_only=True).pending
+    unowned = [] if will_reset else [t for t, ok in skipped_subtask_items(content) if not ok]
+    problems = []
+    if pending:
+        problems.append(f"{pending} unresolved checkbox(es)")
+    if unowned:
+        problems.append(
+            f"{len(unowned)} skipped item(s) with no follow-up link or 'declined:' "
+            f"({'; '.join(unowned)})"
+        )
+    verified = meta.get("verified") if final_verified is None else final_verified
+    unverified = (
+        not will_reset
+        and bool(str(meta.get("success_criterion") or "").strip())
+        and not str(verified or "").strip()
+    )
+    return problems, unverified
 
 
 class StaleTaskError(TransitionError):
