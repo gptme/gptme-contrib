@@ -858,7 +858,7 @@ def test_unwritable_pending_list_moves_nothing(repo: Path, monkeypatch: pytest.M
     assert any("rebase-pending list not written" in e["error"] for e in result["errors"])
     assert (tasks / "mover.md").exists()
     assert not (tasks / "archive" / "mover.md").exists()
-    assert not list((tasks / "archive").glob(".rebase-pending*"))
+    assert list((tasks / "archive").iterdir()) == []  # no leaked temp file
 
 
 def test_repair_leaves_correct_and_broken_links_alone(
