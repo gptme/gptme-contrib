@@ -298,23 +298,29 @@ def review_main(
         return _review_locked(args, ap)
 
 
-def _wait_until_readable(repo: str, number: int) -> None:
+def _wait_until_readable(args: argparse.Namespace) -> None:
     """Wait out a refused comment read, so a finished review is not dropped.
 
     The usual cause is the REST quota breaker, which reopens with its window.
     Runs before the head check: a push during the wait must still refuse the
-    verdict. After the last wait, publication itself reports the refusal.
+    verdict. When the waits or the run's deadline are used up, publication
+    itself reports the refusal.
     """
     for delay in (30.0, 60.0, 120.0, 240.0):
         try:
-            _io.find_marker_comment(repo, number, cleanup=False)
+            _io.find_marker_comment(args.repo, args.number, cleanup=False)
             return
         except _io.ReviewError as exc:
-            print(
-                f"warning: {exc}; keeping the finished review, "
-                f"retrying in {delay:.0f}s",
-                file=sys.stderr,
-            )
+            refusal = exc
+        try:
+            delay = args.deadline.cap(delay, "publication")
+        except _io.ReviewDeadlineExceeded:
+            return
+        print(
+            f"warning: {refusal}; keeping the finished review, "
+            f"retrying in {delay:.0f}s",
+            file=sys.stderr,
+        )
         time.sleep(delay)
 
 
@@ -1725,7 +1731,7 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
             print(f"  {c['path']}:{c.get('line', 'file-level')} — {c['body'][:100]}")
 
     if not args.dry_run:
-        _wait_until_readable(args.repo, args.number)
+        _wait_until_readable(args)
 
     # The review above can run for tens of minutes (agent engine). Re-check the
     # PR's head right before publishing: if a fixup landed while we were

@@ -11,7 +11,7 @@ import pytest
 from gptme_review import review as review_cli
 from gptme_review import sweep_outcome as outcome
 from gptme_review import writer
-from gptme_review.core import ReviewError
+from gptme_review.core import ReviewDeadline, ReviewError
 from gptme_review.sweep import sweep_identity
 
 DIFF = """diff --git a/app.py b/app.py
@@ -748,6 +748,19 @@ def test_e2e_refused_read_after_the_model_run_is_waited_out(
     assert writer.bind_io(io).review_main(["alice/repo", "7"]) == rc
     assert waits == waited
     assert bool(_posted(calls)) == (rc == 0), capsys.readouterr().err
+
+
+def test_e2e_waiting_stops_at_the_run_deadline(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    calls: list = []
+    io = _e2e_io(calls, findings=[])
+    waits = _refuse_comment_reads(io, monkeypatch, 99)
+    io.ReviewDeadline = lambda budget: ReviewDeadline(budget, clock=lambda: sum(waits))
+
+    argv = ["alice/repo", "7", "--run-timeout", "100"]
+    assert writer.bind_io(io).review_main(argv) == 2
+    assert waits == [30, 60, 10]
+    assert not _posted(calls)
 
 
 def test_e2e_push_while_waiting_refuses_the_stale_verdict(
