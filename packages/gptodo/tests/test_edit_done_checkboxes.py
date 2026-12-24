@@ -435,3 +435,12 @@ def test_checkbox_nested_in_a_numbered_item_blocks_completion(tmp_path, monkeypa
     result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
     assert result.exit_code != 0
     assert "1 unresolved checkbox" in result.output
+
+
+def test_recurring_task_reopens_a_checkbox_nested_in_a_numbered_item(tmp_path, monkeypatch):
+    (path,) = make_tasks(
+        tmp_path, monkeypatch, {"task": "1. - [x] first\n2. - [x] second"}, extra="recur: 7d\n"
+    )
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code == 0, result.output
+    assert "1. - [ ] first\n2. - [ ] second" in frontmatter.load(path).content

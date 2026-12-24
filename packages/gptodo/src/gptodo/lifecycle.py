@@ -553,7 +553,7 @@ def transform_post(
 
 
 _TICKED_RE = re.compile(
-    r"^([ \t]*(?:[-*+]|[0-9]+[.)])[ \t]+)(?:\[[xX]\](?=[ \t]|$)|✅(?P<tight>(?![ \t]|$))?)"
+    r"^([ \t]*(?:(?:[-*+]|[0-9]+[.)])[ \t]+)+)(?:\[[xX]\](?=[ \t]|$)|✅(?P<tight>(?![ \t]|$))?)"
 )
 _QUOTE_RE = re.compile(r"^([ \t]*>[ \t]?)+")
 # A blockquote may open inside a list item on the marker line (`- > ```...`).
