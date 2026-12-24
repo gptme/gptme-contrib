@@ -1037,7 +1037,7 @@ def test_codex_rollout_without_session_meta_falls_back_to_filename_id(
 
 def test_pane_ids_are_qualified_by_their_tmux_server(monkeypatch: pytest.MonkeyPatch) -> None:
     # Both servers have a pane %0; the default one is also named by a session's $TMUX.
-    servers = {None: "50 %0 /t/default\n", "/t/other": "60 %0 /t/other\n"}
+    servers = {None: "odd line\n\n50 %0 /t/default\n", "/t/other": "60 %0 /t/other\n"}
     queried: list[str | None] = []
 
     def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:

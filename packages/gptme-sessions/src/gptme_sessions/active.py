@@ -683,9 +683,11 @@ def _tmux_panes(sockets: Iterable[str] = ()) -> dict[int, tuple[str, str]]:
         except (OSError, subprocess.SubprocessError):
             continue
         for line in out.splitlines():
-            pid, pane, path = line.split(" ", 2)
-            seen.add(path)
-            panes[int(pid)] = (pane, path)
+            pid, _, rest = line.partition(" ")
+            pane, _, path = rest.partition(" ")
+            if pid.isdigit() and pane:
+                seen.add(path)
+                panes[int(pid)] = (pane, path)
     return panes
 
 
