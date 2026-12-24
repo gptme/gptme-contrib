@@ -557,7 +557,7 @@ def codegraph_blast(
     """Compute the dependency closure of a symbol — what it transitively depends on.
 
     Walks the callee graph (downstream): if you read this symbol's body, what
-    other symbols does it ultimately invoke? Use ``codegraph_impact`` instead
+    other symbols does it ultimately invoke? Use the impact tool instead
     when you want the upstream view ("what breaks if I change this").
 
     Args:
@@ -739,7 +739,7 @@ def codegraph_impact(
     """Compute the impact radius of a symbol — what breaks if you change it.
 
     Walks the caller graph (upstream): which symbols transitively depend on
-    this one? Use ``codegraph_blast`` for the downstream view (what this
+    this one? Use the blast tool for the downstream view (what this
     symbol depends on).
 
     Args:

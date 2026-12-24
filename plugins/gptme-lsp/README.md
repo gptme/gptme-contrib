@@ -45,7 +45,7 @@ diagnostics src/main.py
 ```
 ````
 
-Positions use `file:line:col` or `file:line` (1-based). The workspace root is the git root of the current directory.
+The command can also sit on the fence line (` ```lsp diagnostics src/main.py `). Positions use `file:line:col` or `file:line` (1-based). The workspace root is the git root of the current directory.
 
 ## Actions
 
@@ -67,6 +67,8 @@ Positions use `file:line:col` or `file:line` (1-based). The workspace root is th
 | `tokens` | `<file> [start:end]` | Semantic tokens |
 | `links` | `<file>` | Document links (URLs, file paths) |
 | `lens` | `<file>` | Code lenses (e.g. reference counts) |
+
+What works depends on the server. pyright, the default for Python, has no `format`, `tokens`, `links`, `lens` or `hints`, so those return nothing for Python files.
 
 `rename` and `format` only **preview** edits; they do not modify files. The agent applies the edits afterwards with its normal editing tools.
 

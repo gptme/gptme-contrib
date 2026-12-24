@@ -515,6 +515,14 @@ def execute(
             kwargs["action"],
             *_split_target(kwargs["action"], kwargs.get("target") or ""),
         ]
+    elif not args and code and code.strip():
+        # An ``lsp`` block carries the command in its body, one per line.
+        lines = [line.strip() for line in code.splitlines() if line.strip()]
+        if len(lines) > 1:
+            replies = [execute(line, None, None, confirm).content for line in lines]
+            return Message("system", "\n\n".join(replies))
+        action, _, target = lines[0].partition(" ")
+        args = [action, *_split_target(action, target)]
     if args is None or not args:
         return Message(
             "system",
@@ -797,8 +805,8 @@ def execute(
             suffix = file.suffix.lower()
             return Message(
                 "system",
-                f"No LSP server available for {suffix} files.\n\n"
-                "Install the appropriate language server to enable formatting.",
+                f"No formatting available for {suffix} files: the language server "
+                "is missing or cannot format (pyright cannot; use `ruff format`).",
             )
 
         edits = edits_result  # Type narrowing: edits is now list[TextEdit]
@@ -1149,10 +1157,16 @@ def execute(
         all_symbols: list[SymbolInfo] = []
         servers_tried = []
 
-        for language in ["python", "typescript", "go", "rust"]:
+        for language, patterns in (
+            ("python", ["*.py", "*.pyi"]),
+            ("typescript", ["*.ts", "*.tsx", "*.js", "*.jsx"]),
+            ("go", ["*.go"]),
+            ("rust", ["*.rs"]),
+        ):
             server = _get_or_start_server(language, workspace)
             if server:
                 servers_tried.append(language)
+                server.open_any_file(patterns)
                 symbols = server.get_workspace_symbols(query)
                 all_symbols.extend(symbols)
 

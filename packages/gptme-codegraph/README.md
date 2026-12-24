@@ -57,7 +57,8 @@ This installs three commands: `gptme-codegraph`, `gptme-codegraph-mcp`, and
 
 ## CLI
 
-The first argument is a file or directory, followed by a subcommand:
+The first argument is a file, followed by a subcommand (`map` and `search` also
+take a directory):
 
 ```bash
 gptme-codegraph src/app.py parse                  # list symbols in a file

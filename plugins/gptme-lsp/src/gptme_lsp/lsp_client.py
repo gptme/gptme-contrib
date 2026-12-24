@@ -294,6 +294,7 @@ class LSPServer:
     _responses: dict[int, Any] = field(default_factory=dict, init=False)
     _initialized: bool = field(default=False, init=False)
     _diagnostics: dict[str, list[Diagnostic]] = field(default_factory=dict, init=False)
+    _opened_file: bool = field(default=False, init=False)
 
     def start(self) -> bool:
         """Start the language server process."""
@@ -548,7 +549,30 @@ class LSPServer:
                 }
             },
         )
+        self._opened_file = True
         return uri
+
+    def open_any_file(self, patterns: list[str]) -> None:
+        """Open one tracked file matching ``patterns``, unless one is open already.
+
+        Servers such as pyright only search a project once a file is open.
+        """
+        if self._opened_file:
+            return
+        try:
+            listed = subprocess.run(
+                ["git", "ls-files", "-z", "--", *patterns],
+                cwd=self.workspace,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout
+            for name in filter(None, listed.split("\0")):
+                if (self.workspace / name).is_file():
+                    self._ensure_file_open(self.workspace / name)
+                    return
+        except (OSError, subprocess.SubprocessError, UnicodeError) as e:
+            logger.debug(f"Could not open a file for {self.name}: {e}")
 
     def get_definition(self, file: Path, line: int, column: int) -> list[Location]:
         """Get definition location(s) for a symbol.

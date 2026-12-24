@@ -450,3 +450,20 @@ def test_execute_native_tokens_range(tmp_path, name):
         result = execute(None, None, {"action": "tokens", "target": f"{name} 1:9"})
     assert result.content == "No semantic tokens found for a.py"
     assert manager.return_value.get_semantic_tokens.call_args.args[0] == file
+
+
+@pytest.mark.parametrize(
+    "block",
+    ["diagnostics missing.py", "\n  diagnostics missing.py  \n"],
+)
+def test_block_body_is_the_command(block):
+    """```lsp blocks, as the README writes them, put the command in the body."""
+    result = execute(block, [], None)
+    assert "File not found" in result.content
+    assert "missing.py" in result.content
+
+
+def test_block_body_runs_each_line():
+    result = execute("diagnostics one.py\ndiagnostics two.py", [], None)
+    assert "one.py" in result.content
+    assert "two.py" in result.content
