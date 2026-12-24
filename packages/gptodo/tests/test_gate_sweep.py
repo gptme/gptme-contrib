@@ -1108,3 +1108,21 @@ def test_timeout_default_url_lookup_is_throttled(
 
     sweep(tasks, apply=True, now=NOW + timedelta(minutes=16))
     assert len(lookups) == 2
+
+
+def test_timeout_default_hold_on_task_dep_keeps_the_probe_throttle(tmp_path: Path) -> None:
+    """A held default on a local task dependency must not re-run the probe every sweep."""
+    marker = tmp_path / "probe-runs"
+    tasks = tmp_path / "tasks"
+    _write(tasks, "prereq", state="active")
+    _write(
+        tasks,
+        "d",
+        gate=_decision(kind="event"),
+        probe=f"echo x >> {marker}; exit 1",
+        depends=["prereq"],
+    )
+
+    for minutes in (0, 1, 2, 3):
+        sweep(tasks, apply=True, now=NOW + timedelta(minutes=minutes))
+    assert len(marker.read_text().splitlines()) == 1

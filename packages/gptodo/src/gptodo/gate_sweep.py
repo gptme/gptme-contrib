@@ -600,7 +600,10 @@ def sweep(
                         deps_done, deps_detail = _deps_terminal(tasks_dir, deps)
                         recheck = now + event_interval if remote else None
                     if not deps_done:
-                        result.next_eligible = _iso(recheck) if recheck else None
+                        # Local-only deps have no recheck of their own: keep the probe
+                        # throttle run_watch stamped instead of clearing it.
+                        if recheck is not None:
+                            result.next_eligible = _iso(recheck)
                         result.detail += f"; on_timeout default held: {deps_detail}"
                         result.action = None
                         deps_held = True
