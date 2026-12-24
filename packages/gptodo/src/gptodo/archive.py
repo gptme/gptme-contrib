@@ -697,8 +697,10 @@ def repair_unrebased_links(text: str, tasks_dir: Path, archive_dir: Path, repo_r
     The file sits directly under ``archive/`` and came from ``tasks/``. A relative link
     that resolves neither from ``archive/`` nor from the repository root, but
     does resolve from ``tasks/``, is still written for its old place, so it is
-    rewritten relative to ``archive/``. A link that is broken from both places
-    is left alone, as are links inside code, absolute paths and URLs.
+    rewritten relative to ``archive/``. A link to a task that was itself archived
+    points at its archived file, from the root if it was written from the root.
+    A link that is broken from every place is left alone, as are links inside
+    code, absolute paths and URLs.
     """
 
     def new_dest(target: str) -> Optional[str]:
@@ -714,13 +716,20 @@ def repair_unrebased_links(text: str, tasks_dir: Path, archive_dir: Path, repo_r
             return None
         if (archive_dir / file_part).exists() or (repo_root / file_part).exists():
             return None
-        old_target = (tasks_dir / file_part).resolve()
-        if not old_target.exists():
-            return None
-        rel = os.path.relpath(old_target, archive_dir.resolve()).replace(os.sep, "/")
-        if file_part.endswith("/") and not rel.endswith("/"):
-            rel += "/"
-        return rel + suffix
+        for old_base, new_base in ((tasks_dir, archive_dir), (repo_root, repo_root)):
+            dest = (old_base / file_part).resolve()
+            if not dest.exists():
+                # The target was a task too, and has been archived since.
+                if dest.parent != tasks_dir.resolve():
+                    continue
+                dest = archive_dir.resolve() / dest.name
+                if not dest.is_file():
+                    continue
+            rel = os.path.relpath(dest, new_base.resolve()).replace(os.sep, "/")
+            if file_part.endswith("/") and not rel.endswith("/"):
+                rel += "/"
+            return rel + suffix
+        return None
 
     out: List[str] = []
     pos = 0

@@ -777,6 +777,35 @@ def test_rerun_repairs_links_an_interrupted_run_left_unrebased(
     assert f"tasks/archive/{stranded[0]}.md" in staged
 
 
+def test_rerun_repairs_links_between_tasks_moved_together(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The repair writes what an uninterrupted run would have written."""
+    import gptodo.archive as archive_mod
+
+    tasks = repo / "tasks"
+    _write(tasks, "target", "done", f"completed: '{_ago(30)}'")
+    body = "[t](tasks/target.md#a) [u](../tasks/target.md) [gone](tasks/missing.md)\n"
+    _write(tasks, "referrer", "done", f"completed: '{_ago(30)}'", body)
+    _commit_all(repo)
+
+    def killed(path: Path, text: str) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archive_mod, "_replace_text", killed)
+        _run(repo, monkeypatch, "archive", "--older-than", "0")
+    referrer = tasks / "archive" / "referrer.md"
+    assert body in referrer.read_text()
+
+    again = _archive_json(repo, monkeypatch, "--older-than", "0")
+    assert again["repaired"] == ["archive/referrer.md"]
+    assert (
+        "[t](tasks/archive/target.md#a) [u](target.md) [gone](tasks/missing.md)\n"
+        in referrer.read_text()
+    )
+
+
 def test_rerun_repairs_a_file_whose_link_rewrite_failed(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
