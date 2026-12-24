@@ -92,31 +92,33 @@ class SessionIndex:
             return False
 
         try:
-            cursor = self.conn.execute(
-                """
-                INSERT INTO sessions (source, path, date, title, content, summary, metadata)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    doc.source,
-                    doc.path,
-                    doc.date.isoformat(),
-                    doc.title,
-                    doc.content,
-                    doc.summary,
-                    json.dumps(doc.metadata),
-                ),
-            )
-            row_id = cursor.lastrowid
-            # Add to FTS index
-            self.conn.execute(
-                """
-                INSERT INTO sessions_fts (rowid, title, content, summary)
-                VALUES (?, ?, ?, ?)
-                """,
-                (row_id, doc.title, doc.content, doc.summary),
-            )
-            self.conn.commit()
+            # Commits on success and rolls back on any error, so a rejected
+            # INSERT does not leave its write transaction (and lock) open.
+            with self.conn:
+                cursor = self.conn.execute(
+                    """
+                    INSERT INTO sessions (source, path, date, title, content, summary, metadata)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        doc.source,
+                        doc.path,
+                        doc.date.isoformat(),
+                        doc.title,
+                        doc.content,
+                        doc.summary,
+                        json.dumps(doc.metadata),
+                    ),
+                )
+                row_id = cursor.lastrowid
+                # Add to FTS index
+                self.conn.execute(
+                    """
+                    INSERT INTO sessions_fts (rowid, title, content, summary)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (row_id, doc.title, doc.content, doc.summary),
+                )
             return True
         except sqlite3.IntegrityError:
             # Already indexed (path is UNIQUE)

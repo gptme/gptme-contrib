@@ -228,6 +228,9 @@ def generate_task_filename(title: str, number: str | int, source: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower())
     # Remove leading/trailing hyphens and limit length
     slug = slug.strip("-")[:40].rstrip("-")
+    # A title with no ASCII letters or digits (e.g. Japanese) leaves an empty slug;
+    # "-12" would be an id the CLI reads as an option.
+    slug = slug or "task"
     # Add number and extension
     return f"{slug}-{number}.md"
 

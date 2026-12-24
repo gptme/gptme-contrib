@@ -760,11 +760,11 @@ class FileWatcher:
             if (source == root or source.startswith(prefix) or source in dangling)
             and (
                 not os.path.isfile(source)
-                # A file under root that was replaced by a link to outside it.
-                or (
-                    source.startswith(prefix)
-                    and not Path(os.path.realpath(source)).is_relative_to(root)
-                )
+                # A file under root that was replaced by a link, or now sits
+                # under a linked directory. Sources are stored resolved and a
+                # link is indexed under its target, so nothing re-indexes this
+                # path and its old chunks would stay searchable (#3464).
+                or (source.startswith(prefix) and os.path.realpath(source) != source)
                 # A file that stopped being eligible while no watcher ran (now
                 # gitignored, or no longer matching the pattern). The following
                 # ``index_directory`` only sweeps sources it collects this run,

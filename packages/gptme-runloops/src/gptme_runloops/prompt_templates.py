@@ -985,7 +985,7 @@ gh pr checks {number} --repo {repo} --json name,state,link \
 
 # Check whether {agent_name} already relayed this failure on the current head.
 gh pr view {number} --repo {repo} --json headRefOid,comments \
-  --jq '{{head: .headRefOid, own_comments: [.comments[] | select(.author.login == "{author}") | {{at: .createdAt, body: .body}}]}}'
+  --jq '{head: .headRefOid, own_comments: [.comments[] | select(.author.login == "{author}") | {at: .createdAt, body: .body}]}'
 ```
 
 This is an outside contributor's branch. **Do not checkout, edit, commit, or push

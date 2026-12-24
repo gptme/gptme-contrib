@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
+from gptodo import gate_sweep, gate_watch
 from gptodo.cli import cli
 from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import validate_value
@@ -1003,3 +1004,167 @@ def test_near_max_receipt_timestamp_does_not_abort_sweep(tmp_path: Path) -> None
     assert set(saved) == {"a-corrupt", "b-valid"}
     assert saved["a-corrupt"]["result"] == "waiting"
     assert saved["b-valid"]["result"] == "waiting"
+
+
+@pytest.mark.parametrize("field", ["next_eligible", "last_checked"])
+@pytest.mark.parametrize("value", ["9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"])
+def test_receipt_timestamp_past_the_utc_range_does_not_abort_sweep(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    """A stored offset can push a receipt timestamp out of datetime's range in UTC."""
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a-corrupt", gate={"kind": "event", "deadline": FUTURE}, probe="exit 1")
+    _write(tasks, "b-valid", gate={"kind": "event", "deadline": FUTURE}, probe="exit 1")
+    store = receipts_path(tasks)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    prior = {
+        "last_checked": NOW.isoformat(),
+        "next_eligible": FUTURE,
+        "ungated": False,
+        "source": "probe",
+        "result": "waiting",
+    }
+    store.write_text(json.dumps({"a-corrupt": {**prior, field: value}}))
+
+    by_task = {r.task: r.result for r in sweep(tasks, now=NOW)}
+    assert set(by_task) == {"a-corrupt", "b-valid"}
+    assert by_task["b-valid"] == "waiting"
+
+
+@pytest.mark.parametrize("kind", ["event", "time"])
+@pytest.mark.parametrize("value", ["9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"])
+def test_deadline_past_the_utc_range_does_not_abort_sweep(
+    tmp_path: Path, kind: str, value: str
+) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a-odd", gate={"kind": kind, "deadline": value})
+    _write(tasks, "b-valid", gate={"kind": "event", "deadline": FUTURE}, probe="exit 1")
+    by_task = {r.task: r.result for r in sweep(tasks, now=NOW)}
+    assert set(by_task) == {"a-odd", "b-valid"}
+    assert by_task["b-valid"] == "waiting"
+    # ``triage`` reports on the same deadlines.
+    triaged = CliRunner().invoke(cli, ["triage"], env={"GPTODO_TASKS_DIR": str(tasks)})
+    assert triaged.exit_code == 0, triaged.exception
+
+
+@pytest.mark.parametrize("apply_fails", [False, True], ids=["dry-run", "failed-apply"])
+def test_unapplied_release_does_not_throttle_the_next_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, apply_fails: bool
+) -> None:
+    """gptme/gptme-contrib#3759."""
+    tasks = tmp_path / "tasks"
+    path = _write(tasks, "t", gate={"kind": "event", "deadline": FUTURE}, probe="true")
+    with monkeypatch.context() as patch:
+        if apply_fails:
+
+            def stale(*args: Any, **kwargs: Any) -> None:
+                raise gate_sweep.StaleTaskError("edited during probe")
+
+            patch.setattr(gate_sweep, "_apply", stale)
+        sweep(tasks, apply=apply_fails, now=NOW)
+
+    [r] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=1))
+    assert r.applied
+    assert _meta(path)["state"] == "todo"
+
+
+def test_dry_run_sweeps_stay_throttled_and_apply_acts(tmp_path: Path) -> None:
+    """Report-only sweeps keep the probe throttle; the next --apply bypasses it."""
+    marker = tmp_path / "probe-runs"
+    tasks = tmp_path / "tasks"
+    path = _write(
+        tasks, "t", gate={"kind": "event", "deadline": FUTURE}, probe=f"echo x >> {marker}"
+    )
+
+    [first] = sweep(tasks, apply=False, now=NOW)
+    assert first.action == "release" and not first.applied
+    for minutes in (1, 2):
+        [r] = sweep(tasks, apply=False, now=NOW + timedelta(minutes=minutes))
+        assert r.result == "skipped"
+    assert len(marker.read_text().splitlines()) == 1
+
+    [r] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=3))
+    assert r.applied
+    assert _meta(path)["state"] == "todo"
+
+
+@pytest.mark.parametrize("url_state", ["CLOSED", "OPEN"])
+def test_timeout_default_checks_url_dependencies_as_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url_state: str
+) -> None:
+    """gptme/gptme-contrib#3760."""
+    monkeypatch.setattr(gate_watch, "fetch_url_state", lambda url: {"state": url_state})
+    tasks = tmp_path / "tasks"
+    _write(tasks, "prereq", state="done")
+    url = "https://github.com/o/r/issues/5"
+    path = _write(tasks, "d", gate=_decision(), depends=["prereq", url])
+
+    [r] = sweep(tasks, apply=True, now=NOW)
+
+    if url_state == "CLOSED":
+        assert r.action == "default" and r.applied
+    else:
+        assert r.action is None and f"waiting on URL(s): {url}=OPEN" in r.detail
+        assert _meta(path)["state"] == "waiting"
+
+
+def test_timeout_default_url_lookup_is_throttled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lookups: list[str] = []
+
+    def still_open(url: str) -> dict[str, str]:
+        lookups.append(url)
+        return {"state": "OPEN"}
+
+    monkeypatch.setattr(gate_watch, "fetch_url_state", still_open)
+    tasks = tmp_path / "tasks"
+    _write(tasks, "d", gate=_decision(), depends=["https://github.com/o/r/issues/5"])
+
+    for minutes in (0, 5, 10):
+        [r] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=minutes))
+        assert r.result == "timeout" and r.action is None and "default held" in r.detail
+    assert len(lookups) == 1
+
+    sweep(tasks, apply=True, now=NOW + timedelta(minutes=16))
+    assert len(lookups) == 2
+
+
+def test_timeout_default_hold_on_task_dep_keeps_the_probe_throttle(tmp_path: Path) -> None:
+    """A held default on a local task dependency must not re-run the probe every sweep."""
+    marker = tmp_path / "probe-runs"
+    tasks = tmp_path / "tasks"
+    _write(tasks, "prereq", state="active")
+    _write(
+        tasks,
+        "d",
+        gate=_decision(kind="event"),
+        probe=f"echo x >> {marker}; exit 1",
+        depends=["prereq"],
+    )
+
+    for minutes in (0, 1, 2, 3):
+        sweep(tasks, apply=True, now=NOW + timedelta(minutes=minutes))
+    assert len(marker.read_text().splitlines()) == 1
+
+
+def test_apply_after_a_planned_default_ignores_the_probe_throttle_for_url_deps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dry-run planned the default; the next --apply must look the URLs up, not skip them."""
+    monkeypatch.setattr(gate_watch, "fetch_url_state", lambda url: {"state": "CLOSED"})
+    tasks = tmp_path / "tasks"
+    path = _write(
+        tasks,
+        "d",
+        gate=_decision(kind="event"),
+        probe="exit 1",
+        depends=["https://github.com/o/r/issues/5"],
+    )
+
+    [planned] = sweep(tasks, apply=False, now=NOW)
+    assert planned.action == "default" and not planned.applied
+
+    [r] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=1))
+    assert r.action == "default" and r.applied
+    assert _meta(path)["state"] == "todo"

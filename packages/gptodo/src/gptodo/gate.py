@@ -200,7 +200,14 @@ def validate_gate(metadata: dict[str, Any]) -> list[str]:
             f"gate kind {kind.value} is derived from its ref/deadline; remove the authored probe"
         )
     if kind is GateKind.DECISION and _text(metadata.get("probe")) is not None:
-        errors.append("gate kind decision refuses an authored probe; only kind event accepts one")
+        # A task waiting on an answer *and* on something that clears by itself
+        # (a deploy, a merge) must not drop the probe to pass this check: the
+        # self-clearing half then sits unread past its release.
+        errors.append(
+            "gate kind decision refuses an authored probe; only kind event accepts one. "
+            "If the probe checks a separate condition that clears by itself, move it to "
+            "its own waiting task with that probe instead of dropping it"
+        )
     if kind is GateKind.EVENT and _text(metadata.get("probe")) is None:
         errors.append("gate kind event needs a probe (the only kind with an authored check)")
 
