@@ -453,6 +453,16 @@ def test_paragraph_at_the_marker_column_is_outside_the_list_item():
     assert _prose_blocks("- a\n  - b\n\n  Still inside a.") == []
 
 
+def test_tab_indented_paragraph_belongs_to_a_space_indented_list_item():
+    """A tab is 4 columns, so it sits past a 3-space marker like Markdown renders it."""
+    from gptme_sessions.smell import _prose_blocks
+
+    text = "   1. Fixed the cursor.\n\n\tTests pass. CI is green. Merged the PR."
+    assert _prose_blocks(text) == []
+    # A paragraph at a tab-indented marker's own column is outside the item.
+    assert _prose_blocks("\t- item\n\n\tPlain paragraph.") == [["Plain paragraph."]]
+
+
 def test_inline_code_span_does_not_open_a_fence():
     """A line starting with a ```span``` is prose, not an opening fence."""
     from gptme_sessions.smell import _prose_blocks

@@ -281,7 +281,8 @@ def _prose_blocks(text: str) -> list[list[str]]:
                 fence = None
             continue
         fence_match = _FENCE.match(line)
-        indent = len(line) - len(line.lstrip(" \t"))
+        expanded = line.expandtabs(4)  # Markdown counts a tab as 4 columns
+        indent = len(expanded) - len(expanded.lstrip(" "))
         outside_item = item_col is not None and indent <= item_col
         if fence_match:
             fence = (fence_match.group(1)[0], len(fence_match.group(1)))
