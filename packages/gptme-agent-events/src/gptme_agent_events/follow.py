@@ -893,10 +893,14 @@ class Follower:
                     if len(possible) != 1:
                         continue
                 matches.append(item)
+            if not matches and e.kind == "push" and e.session:
+                matches = self._push_by_other_session(seen, common, e, batch)
             if len(matches) == 1:
                 item = matches[0]
                 shell = item[2]
-                if not e.session:
+                # A push belongs to whoever ran it. The reflog only knows the
+                # tip's trailer, which names the author (they differ after a rebase).
+                if not e.session or e.kind == "push":
                     e.session, e.harness = shell.session, shell.harness
                     e.tool, e.subagent = shell.tool, shell.subagent
                 self._git_shell.remove(item)
@@ -923,6 +927,45 @@ class Follower:
                 waiting.append((seen, common, e))
         self._git_shell = waiting
         return kept
+
+    def _push_by_other_session(
+        self,
+        seen: float,
+        common: Path,
+        e: AgentEvent,
+        batch: list[tuple[float, Path, AgentEvent]],
+    ) -> list[tuple[float, Path, AgentEvent]]:
+        """The shell push behind a reflog push whose tip another session authored.
+
+        Without the session to tell pushes apart, repo and time must single out
+        one push on each side; otherwise nothing is paired.
+        """
+
+        def compatible(git_push: AgentEvent, shell: AgentEvent) -> bool:
+            return self._push_may_pair(git_push, shell) and (
+                not shell.detail.get("sha") or self._same_tip(common, git_push, shell)
+            )
+
+        shells = [
+            item
+            for item in self._git_shell
+            if item[1] == common
+            and item[2].kind == "push"
+            and abs(item[0] - seen) <= 5
+            and compatible(e, item[2])
+        ]
+        if len(shells) != 1:
+            return []
+        when, _, shell = shells[0]
+        pushes = [
+            other
+            for stamp, repo, other in batch
+            if repo == common
+            and other.kind == "push"
+            and abs(when - stamp) <= 5
+            and compatible(other, shell)
+        ]
+        return shells if len(pushes) == 1 else []
 
     def _same_tip(self, common: Path, e: AgentEvent, shell: AgentEvent) -> bool:
         """Whether a reflog event and a shell event name the same commit."""
