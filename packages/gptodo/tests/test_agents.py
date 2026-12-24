@@ -38,6 +38,27 @@ def test_cleanup_during_a_heartbeat_keeps_the_agent(
     assert [p.name for p in agents.get_agents_dir(tmp_path).iterdir()] == ["a1.status"]
 
 
+@pytest.mark.parametrize("timeout_minutes", [0, 0.000001])
+def test_short_cleanup_timeout_does_not_remove_an_inflight_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout_minutes: float
+) -> None:
+    agents.register_agent("a1", workspace=tmp_path)
+    original = agents.os.replace
+
+    def clean_then_replace(src: Path, dst: Path) -> None:
+        # Exercise the real heartbeat writer between its write and rename.
+        agents.cleanup_stale_agents(workspace=tmp_path, timeout_minutes=timeout_minutes)
+        original(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agents.os, "replace", clean_then_replace)
+        info = agents.update_agent_status("a1", "working", workspace=tmp_path)
+
+    assert info is not None and info.status == "working"
+    assert agents.get_agent("a1", workspace=tmp_path) == info
+    assert list(agents.get_agents_dir(tmp_path).iterdir()) == [_status_file(tmp_path)]
+
+
 def test_failed_write_keeps_the_previous_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -104,6 +125,33 @@ def test_null_timestamps_are_backfilled(tmp_path: Path) -> None:
     assert agents.cleanup_stale_agents(workspace=tmp_path) == []
     info = agents.update_agent_status("a1", "working", workspace=tmp_path)
     assert info is not None and info.started and info.last_heartbeat
+
+
+@pytest.mark.parametrize(
+    "timestamps",
+    [
+        {},
+        {"started": None, "last_heartbeat": None},
+        {"started": "", "last_heartbeat": ""},
+    ],
+)
+def test_missing_timestamps_do_not_revive_a_stale_file(tmp_path: Path, timestamps: dict) -> None:
+    path = _status_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"agent_id": "a1", **timestamps}))
+    past = time.time() - 3600
+    os.utime(path, (past, past))
+
+    first = agents.get_agent("a1", workspace=tmp_path)
+    second = agents.get_agent("a1", workspace=tmp_path)
+    assert first is not None and second is not None
+    assert first.started == second.started
+    assert first.last_heartbeat == second.last_heartbeat
+    assert first.is_stale()
+    assert agents.list_agents(workspace=tmp_path) == []
+    assert agents.list_agents(workspace=tmp_path, include_stale=True) == [first]
+    assert agents.cleanup_stale_agents(workspace=tmp_path) == ["a1"]
+    assert not path.exists()
 
 
 def test_cleanup_removes_only_old_orphaned_temp_files(tmp_path: Path) -> None:

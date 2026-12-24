@@ -103,13 +103,19 @@ def get_agents_dir(workspace: Path | None = None) -> Path:
 
 def _read_status(status_file: Path) -> AgentInfo:
     """Read a status file, raising ``ValueError`` for any malformed content."""
-    data = json.loads(status_file.read_text())
-    if not isinstance(data, dict) or not isinstance(data.get("agent_id"), str):
-        raise ValueError("not an agent status object")
-    for key in ("started", "last_heartbeat"):
-        # AgentInfo backfills a missing or null timestamp.
-        if not isinstance(data.get(key) or "", str):
-            raise ValueError(f"{key} is not a string")
+    with status_file.open() as stream:
+        data = json.load(stream)
+        if not isinstance(data, dict) or not isinstance(data.get("agent_id"), str):
+            raise ValueError("not an agent status object")
+        for key in ("started", "last_heartbeat"):
+            if not isinstance(data.get(key) or "", str):
+                raise ValueError(f"{key} is not a string")
+        if not data.get("started"):
+            # Backfill legacy files from the version we read, not the read time:
+            # repeated reads must not keep an abandoned registration alive.
+            data["started"] = datetime.fromtimestamp(
+                os.fstat(stream.fileno()).st_mtime, timezone.utc
+            ).isoformat()
     return AgentInfo.from_dict(data)
 
 
@@ -318,7 +324,9 @@ def cleanup_stale_agents(
             logger.warning(f"Removed corrupt agent status {status_file}: {e}")
 
     # A writer killed between write and rename leaves its temp file behind.
-    cutoff = datetime.now(timezone.utc).timestamp() - timeout_minutes * 60
+    # Use a fixed grace period: a zero heartbeat timeout must not delete an
+    # in-flight write's temp file before its rename.
+    cutoff = datetime.now(timezone.utc).timestamp() - 5 * 60
     for tmp in agents_dir.glob(".*.status.*.tmp"):
         try:
             if tmp.stat().st_mtime < cutoff:
