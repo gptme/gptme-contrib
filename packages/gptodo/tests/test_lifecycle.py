@@ -322,6 +322,50 @@ def test_concurrent_same_state_metadata_and_body_no_lost_updates(tmp_path):
     assert post.metadata["tracking_issue"] == "org/repo#1"
 
 
+def _increment_with_tmpdir(args):
+    import tempfile
+
+    path, tmpdir = args
+    tempfile.tempdir = tmpdir
+    _increment(path)
+
+
+def test_concurrent_writers_with_different_tmpdirs_lose_no_updates(tmp_path):
+    path = write_task(tmp_path)
+    jobs = []
+    for i in range(4):
+        tmpdir = tmp_path / f"tmp{i}"
+        tmpdir.mkdir()
+        jobs.append((str(path), str(tmpdir)))
+    with ProcessPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_increment_with_tmpdir, jobs))
+    assert frontmatter.load(path).metadata["count"] == 40
+
+
+def test_mutation_lock_files_are_invisible_to_git_and_task_loading(tmp_path):
+    import subprocess
+
+    path = write_task(tmp_path)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "tasks"], check=True)
+    mutate_task(path, patch={"priority": "high"})
+    status = subprocess.run(
+        ["git", "-C", str(tmp_path), "status", "--porcelain", "-uall"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert status.splitlines() == ["AM tasks/task.md"]
+    assert [task.name for task in load_tasks(path.parent)] == ["task"]
+
+
+def test_dry_run_works_in_read_only_task_dir(tmp_path, monkeypatch):
+    path = write_task(tmp_path)
+    monkeypatch.setattr("gptodo.lifecycle.os.access", lambda *args: False)
+    assert mutate_task(path, patch={"priority": "high"}, dry_run=True).changed_fields
+    assert [entry.name for entry in path.parent.iterdir()] == ["task.md"]
+
+
 def test_hook_legacy_reassertion_and_recurrence_skip(tmp_path, monkeypatch):
     from unittest.mock import patch
 

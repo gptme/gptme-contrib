@@ -40,6 +40,7 @@ from gptodo.utils import (
 Intent = Literal["normal", "operator_reopen", "sync_reopen", "requeue", "alert_refire"]
 CANONICAL_LIST_FIELDS = {"tags", "depends", "requires", "blocks", "related", "discovered-from"}
 Change = tuple[str, str, Any]
+LOCK_DIR_NAME = ".gptodo-locks"
 
 
 class TransitionError(ValueError):
@@ -633,10 +634,23 @@ def untick_checklist(content: str) -> str:
 def mutation_lock(path: Path) -> Iterator[None]:
     # A stable separate inode must survive os.replace. Locking the task inode
     # would allow a waiter and a new opener to lock different generations.
+    # The lock lives beside the task, not under $TMPDIR: sandboxed shells and
+    # PrivateTmp= services see different temp dirs, but every writer shares the
+    # task's own directory.
     canonical = path.resolve()
-    directory = Path(tempfile.gettempdir()) / f"gptodo-mutations-{os.getuid()}"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    lock_path = directory / (hashlib.sha256(os.fsencode(canonical)).hexdigest() + ".lock")
+    if not os.access(canonical.parent, os.W_OK):
+        # Nobody can os.replace a task here as this user, so there is no write
+        # to serialize; keep dry runs working on read-only checkouts.
+        yield
+        return
+    directory = canonical.parent / LOCK_DIR_NAME
+    directory.mkdir(exist_ok=True)
+    ignore = directory / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("*\n", encoding="utf-8")
+    # Hashed so a name near NAME_MAX still fits. Lock files are never deleted:
+    # unlinking one would split its waiters across two inodes.
+    lock_path = directory / (hashlib.sha256(os.fsencode(canonical.name)).hexdigest() + ".lock")
     with lock_path.open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
