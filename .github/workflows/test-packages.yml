@@ -131,16 +131,19 @@ jobs:
           # Schedule/dispatch runs (and pushes or groups we can't diff, e.g. a
           # new branch or a force-push past the old head) test everything.
           changed=""
+          deleted=""
           full=1
           # "all", or the changed packages. Unlike the test list, this keeps
           # packages that have no tests/ directory.
           typecheck_packages=all
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             changed=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+            deleted=$(git diff --name-only --no-renames --diff-filter=D "origin/${BASE_REF}...HEAD")
             full=0
           elif [[ "$GITHUB_EVENT_NAME" == "merge_group" && -n "$MERGE_GROUP_BASE" ]] \
               && git cat-file -e "${MERGE_GROUP_BASE}^{commit}" 2>/dev/null; then
             changed=$(git diff --name-only "$MERGE_GROUP_BASE" HEAD)
+            deleted=$(git diff --name-only --no-renames --diff-filter=D "$MERGE_GROUP_BASE" HEAD)
             full=0
           elif [[ "$GITHUB_EVENT_NAME" == "push" && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] \
               && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
@@ -166,7 +169,11 @@ jobs:
                 echo "Shared config changed, adding PR smoke packages"
                 affected+=$'\ngptme-contrib-lib\ngptodo\ngptme-rag'
               fi
-              typecheck_packages=$(sort -u <<< "$affected" | xargs)
+              # A removed module no longer shows which package owned it, so its
+              # importers can't be found: check everything then.
+              if ! grep -qE '^packages/[^/]+/src/' <<< "$deleted"; then
+                typecheck_packages=$(sort -u <<< "$affected" | xargs)
+              fi
               # Keep Makefile ordering; set membership deduplicates packages
               # selected both through their paths and through the smoke set.
               packages=$(echo "$affected" | python3 -c "import json,sys; all_pkgs=json.load(open('/tmp/all_packages.json')); affected=set(sys.stdin.read().splitlines()); print(json.dumps([p for p in all_pkgs if p in affected]))")

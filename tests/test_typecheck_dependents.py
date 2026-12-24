@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,10 +50,19 @@ def test_workflow_typechecks_dependents():
     assert "scripts/typecheck_dependents.py $CHANGED_PACKAGES" in run
 
 
-def test_changed_package_without_tests_is_typechecked(tmp_path):
-    """The test matrix leaves out packages without tests/; the typecheck must not."""
+@pytest.mark.parametrize(
+    ("renamed", "expected"),
+    [
+        # The test matrix leaves out packages without tests/; the typecheck must not.
+        (False, "no-tests"),
+        # The old module's importers can't be found any more.
+        (True, "all"),
+    ],
+)
+def test_discover_lists_packages_to_typecheck(tmp_path, renamed, expected):
     repo = tmp_path / "repo"
     (repo / "packages/no-tests/src").mkdir(parents=True)
+    (repo / "packages/no-tests/src/old.py").write_text("y = 1\n")
     (repo / "Makefile").write_text((ROOT / "Makefile").read_text())
 
     def git(*args: str) -> None:
@@ -65,7 +75,10 @@ def test_changed_package_without_tests_is_typechecked(tmp_path):
     git("add", ".")
     git("commit", "-m", "base", "--no-verify")
     git("update-ref", "refs/remotes/origin/master", "HEAD")
-    (repo / "packages/no-tests/src/mod.py").write_text("x = 1\n")
+    if renamed:
+        git("mv", "packages/no-tests/src/old.py", "packages/no-tests/src/new.py")
+    else:
+        (repo / "packages/no-tests/src/mod.py").write_text("x = 1\n")
     git("add", ".")
     git("commit", "-m", "change", "--no-verify")
 
@@ -94,5 +107,5 @@ def test_changed_package_without_tests_is_typechecked(tmp_path):
     )
     assert output.read_text().splitlines() == [
         "packages=[]",
-        "typecheck_packages=no-tests",
+        f"typecheck_packages={expected}",
     ]
