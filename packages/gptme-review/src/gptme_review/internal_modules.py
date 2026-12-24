@@ -1,0 +1,66 @@
+"""Tell an internal new gptme module apart from one a user can meet.
+
+Erik, 2026-12-24: a gptme/gptme PR that only adds an internal file no longer
+needs him. A feature or breaking title, a module that registers a tool, hook,
+command or route, one that reads a new environment variable, and a change above
+the size bound still do.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Collection, Mapping, Sequence
+from typing import Any
+
+MAX_ADDED_LINES = 800
+
+_INTERNAL_TITLE_RE = re.compile(
+    r"^(?:fix|refactor|perf|test|chore)(?:\([^)]*\))?:", re.IGNORECASE
+)
+_SURFACE_RE = re.compile(
+    r"\bToolSpec\(|\bHookSpec\b|\bregister\w*\(|\bdef register\b|@command\(|"
+    r"@click\.|\bimport click\b|\bBlueprint\(|@\w+\.(?:route|get|post|put|delete)\(|"
+    r"\benviron\b|\bgetenv\b|\bget_env\w*\("
+)
+
+
+def _lines(patch: str | None, sign: str) -> list[str]:
+    return [
+        line[1:]
+        for line in (patch or "").splitlines()
+        if line.startswith(sign) and not line.startswith(sign * 3)
+    ]
+
+
+def new_modules_are_internal(
+    title: str, file_shapes: Sequence[Mapping[str, Any]], new_modules: Collection[str]
+) -> bool:
+    """True when no added module gives users anything new to meet.
+
+    A line that the same PR removes elsewhere is moved, not new. Fails closed: a
+    module without a readable patch counts as visible.
+    """
+    if not _INTERNAL_TITLE_RE.match(title.strip()):
+        return False
+    removed = Counter(
+        line.strip()
+        for entry in file_shapes
+        for line in _lines(entry.get("patch"), "-")
+    )
+    added_total = 0
+    for entry in file_shapes:
+        added = _lines(entry.get("patch"), "+")
+        added_total += len(added)
+        path = str(entry.get("path", "")).replace("\\", "/").removeprefix("./")
+        if path not in new_modules:
+            continue
+        if not added:
+            return False
+        for line in added:
+            if not _SURFACE_RE.search(line):
+                continue
+            if removed[line.strip()] < 1:
+                return False
+            removed[line.strip()] -= 1
+    return added_total <= MAX_ADDED_LINES
