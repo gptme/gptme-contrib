@@ -9,6 +9,19 @@ from __future__ import annotations
 
 import re
 
+# A backslash before a line break continues the command on the next line
+# (gptme/gptme-contrib#3708). The shell deletes the pair and joins both sides,
+# so two arguments are only separate (``_SEP``) when real whitespace is there too.
+# The second form is the same pair inside a JSON string (``\\\n``), as in a transcript,
+# where a tab on the continued line is the two characters ``\t``.
+_CONT_PLAIN = r"\\\r?\n"
+_CONT_JSON = r"\\\\(?:\\r)?\\n"
+_CONTINUATION = rf"(?:{_CONT_PLAIN}|{_CONT_JSON}(?:\\t)*)"
+_BLANK = rf"(?:[ \t]|{_CONTINUATION})"
+# Whitespace between words: a real space or tab, or the ``\t`` a continuation in
+# a JSON string just consumed (``--token\\\n\tX`` has no space before the backslash).
+_WS = r"(?:[ \t]|(?<=\\t))"
+_SEP = rf"(?:{_CONTINUATION})*+{_WS}{_BLANK}*+"
 # A credential passed as a space-separated command-line argument
 # (gptme/gptme-contrib#3561): ``--password X``, ``docker login -p X``,
 # ``curl -u user:pass``. The assignment patterns only accept ``=``/``:`` as a
@@ -21,7 +34,10 @@ import re
 # escapes the next byte, including a space (``FirstHalf9\ SecondHalf7``).
 # ``$(...)`` with one level of nested parentheses (``$(cat $(echo x))``).
 _SUBST = r"\$\((?:[^()\r\n]|\([^()\r\n]*\))*\)"
-_CLI_UNQUOTED = r"(?:\\[^\r\n]|[^\s'\"`;|&<>()\\])"
+# A continuation inside an unquoted word joins it (``-p Zq8x\`` + LF +
+# ``K2mp`` is one password), so it is a value byte, not a word end
+# (gptme/gptme-contrib#3711).
+_CLI_UNQUOTED = rf"(?:{_CONTINUATION}|\\[^\r\n]|[^\s'\"`;|&<>()\\])"
 # A JSON-escaped quote (``\"``, the transcript form of a command inside a JSON
 # string) opens and closes a quoted value like a plain one
 # (gptme/gptme-contrib#3709).
@@ -38,7 +54,11 @@ _CLI_VALUE = (
     r"(?P<value>(?(quote)(?(jq)" + _JQ_BODY + r"++"
     r"|(?:(?!(?P=quote))(?:\\[^\r\n]|[^\\\r\n]))+)"
     r"|(?:(?:\$\{\{[^{}\r\n]*\}\}|" + _SUBST + r"|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
-    r"|(?!\$\()(?:\\[^\r\n]|[^\s'\"`;|&<>()\\\-])" + _CLI_UNQUOTED + r"*)))"
+    r"|(?!\$\()(?:"
+    + _CONTINUATION
+    + r"|\\[^\r\n]|[^\s'\"`;|&<>()\\\-])"
+    + _CLI_UNQUOTED
+    + r"*)))"
     r"(?(quote)(?:(?P=quote)|(?=[\r\n]|\Z)|(?(jq)(?=\")|(?!))))"
 )
 # Shell joins adjacent fragments into one word (``"$PREFIX"'tail'``,
@@ -108,20 +128,40 @@ def _same_command(name: str, *, escapes: bool = False) -> str:
     The escape-aware gap cannot end at an escaped space, so ``mysql foo\\
     -pAb'Cd'`` (one shell word, not a ``-p`` flag) masks only ``Ab``; the
     quoted tail needs the multi-fragment pattern.
+
+    The gap crosses a line break only when an unescaped backslash continues
+    the line: an even run (``\\\\``) is literal backslashes and ends the command.
+    A double-quoted word may be continued too, over at most 50 lines so an
+    unclosed quote on every line stays linear.
     """
+    body = rf"(?:(?!{name})(?:\\[^\r\n]|[^\"\\\r\n]))*+"
+    double_quoted = rf"\"{body}(?:{_CONTINUATION}{body}){{0,50}}+\""
     escape = rf"|\\(?!{name})[^\r\n]" if escapes else ""
     plain = r"[^\r\n|;&'\"`\\]" if escapes else r"[^\r\n|;&'\"`]"
+    # With escapes, an even run of backslashes is consumed as pairs above, so a
+    # backslash reaching the line break is unescaped; JSON continuations
+    # (``\\\n\t``) are already consumed as escaped pairs by ``escape``, so only
+    # ``_CONT_PLAIN`` is needed (overlapping with ``_CONT_JSON`` backtracks).
+    continuation = _CONT_PLAIN if escapes else rf"(?<!\\)(?:\\\\)*+{_CONTINUATION}"
     return (
         rf"(?:(?!{name})(?:'(?:(?!{name})[^'\r\n])*'"
-        rf"|\"(?:(?!{name})(?:\\[^\r\n]|[^\"\\\r\n]))*\""
-        r"|['\"](?![^'\"\r\n]*['\"])"
-        rf"{escape}|(?!{_GAP_STOP})(?!,(?:[ \t]|$)){plain}))*?[ \t]"
+        # A single-quoted argument may hold literal newlines (a multi-line
+        # JSON body between the command and its flag). Bounded so an
+        # unclosed quote cannot scan the rest of the transcript
+        # (gptme/gptme-contrib#3711).
+        # It holds a line break (otherwise the arm above is the same match, and
+        # two ways to match each quoted pair backtrack exponentially).
+        rf"|'(?:(?!{name})[^'\r\n])*+[\r\n](?:(?!{name})[^']){{0,200}}+'"
+        rf"|{double_quoted}"
+        rf"|(?!{double_quoted})['\"](?![^'\"\r\n]*['\"])"
+        rf"{escape}|{continuation}"
+        rf"|(?!{_GAP_STOP})(?!,(?:[ \t]|$)){plain}))*?[ \t](?:{_CONTINUATION})*+"
     )
 
 
 _CURL = r"(?<![\w-])curl(?![\w-])"
 _NEXT = r"(?<![\w-])--next(?![\w-])"
-_LOGIN = r"(?<![\w-])(?:docker|podman|nerdctl)[ \t]+login(?![\w-])"
+_LOGIN = rf"(?<![\w-])(?:docker|podman|nerdctl){_SEP}login(?![\w-])"
 _REDIS_CLI = r"(?<![\w-])redis-cli(?![\w-])"
 _MYSQL = r"(?<![\w-])(?:mysql|mysqldump|mysqladmin|mariadb)(?![\w-])"
 # Long flags whose name ends in a secret word: ``--password``, ``--token``,
@@ -143,7 +183,7 @@ _LONG_FLAG = (
     r"|secret[-_]access[-_]key)"
     r"|(?:[a-z0-9]+[-_])+secret"
     r"|(?:(?!(?:pad|eos|bos|unk|sep|cls|mask|next|starting|page|client|continuation)[-_])[a-z0-9]+[-_])*token)"
-    r"(?![\w-])(?P<sep>[ \t]+)"
+    rf"(?![\w-])(?P<sep>{_SEP})"
 )
 
 
@@ -153,17 +193,39 @@ _LONG_FLAG = (
 # database name). ``sshpass`` wraps another command, so only its own options
 # may precede ``-p``: ``sshpass -e ssh -p 2222 host`` is an SSH port. It
 # has few options, so the bound keeps ``sshpass -f`` repeats linear.
+# An escaped byte stays with its backslash, so ``pw\\`` does not continue the line.
+# A JSON continuation (``\\\n``) is not a value byte: the escaped pair arm skips
+# it so ``_SEP`` can consume it, and a tab-indented ``-p`` after ``sshpass -f pw``
+# stays maskable (gptme/gptme-contrib#3711). Without this the value swallowed the
+# ``\n``/``\t`` escapes and the ``-p`` that follows.
+# A plain continuation joins the word (``-f pw\`` + LF + ``K2mp`` is one
+# password), so it belongs to the value. The JSON form stays out, as above.
+# A JSON continuation that joins the word (``pw\\\nK2mp``: a letter follows, no
+# space or ``\t`` indent) is part of the value.
+_OPTION_VALUE = (
+    rf"(?!-)(?:{_CONT_PLAIN}|{_CONT_JSON}(?![ \t\\])"
+    rf"|(?!{_CONT_JSON})\\[^\r\n]|[^\s\\])++"
+)
+
+
 def _short_flag(*, escapes: bool = False) -> str:
     return (
-        rf"(?:{_LOGIN}{_same_command(_LOGIN, escapes=escapes)}-p[ \t]+"
-        r"|(?<![\w-])sshpass(?:[ \t]+-(?:[fdP](?:[ \t]*[^\s-]\S*)?|[evh])){0,4}[ \t]+-p[ \t]*"
-        rf"|{_REDIS_CLI}{_same_command(_REDIS_CLI, escapes=escapes)}-a[ \t]+"
-        rf"|{_MYSQL}{_same_command(_MYSQL, escapes=escapes)}-p(?=\S))"
+        rf"(?:{_LOGIN}{_same_command(_LOGIN, escapes=escapes)}-p{_SEP}"
+        rf"|(?<![\w-])sshpass(?:{_SEP}-(?:[fdP](?:{_BLANK}*+{_OPTION_VALUE})?|[evh])){{0,4}}"
+        rf"{_SEP}-p{_BLANK}*+"
+        rf"|{_REDIS_CLI}{_same_command(_REDIS_CLI, escapes=escapes)}-a{_SEP}"
+        # A JSON tab after a continuation means the value is on the next line
+        # (``mysql -p`` prompts). The tab is only rejected after a continuation,
+        # so a plain attached password that starts with ``\t`` is still a value
+        # (gptme/gptme-contrib#3711).
+        rf"|{_MYSQL}{_same_command(_MYSQL, escapes=escapes)}-p(?:"
+        rf"(?:(?:{_CONT_PLAIN}|{_CONT_JSON})(?:{_CONT_PLAIN}|{_CONT_JSON})*+(?!\\t)"
+        rf"|(?!(?:{_CONT_PLAIN}|{_CONT_JSON}))(?=\S))))"
     )
 
 
 _CURL_USER_FLAG = (
-    r"(?:-u[ \t]*|--user(?:[ \t]+|=))"
+    rf"(?:-u{_BLANK}*+|--user(?:{_SEP}|=))"
     r"(?P<quote>['\"]|(?P<jq>\\\"))?"
     # A raw ``"`` ends a JSON string, so an unterminated JSON-escaped user must
     # not run past it into the next JSON field for its colon. A shell-quoted
