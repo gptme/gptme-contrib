@@ -74,6 +74,8 @@ def test_secret_after_continuation_is_masked(command: str, newline: str) -> None
         f"sshpass -f pw\\\n\t-p {V} ssh h",
         f"sshpass -P prompt\\\n\t-p {V} ssh h",
         f"sshpass -d 3\\\n\t-p {V} ssh h",
+        # A continuation that joins the option value (``pwK2mp``), no indent.
+        f"sshpass -f pw\\\nK2mp -p {V} ssh h",
     ],
 )
 def test_continuation_inside_a_json_string(command: str, newline: str) -> None:
@@ -203,4 +205,4 @@ def test_single_quoted_multiline_argument_before_the_flag() -> None:
 def test_unclosed_single_quote_still_ends_the_gap() -> None:
     text = "curl -d 'unclosed\nid -u admin:" + V
     result = redact(text)
-    assert result.redacted == text or V in result.redacted
+    assert result.redacted == text

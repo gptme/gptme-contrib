@@ -200,7 +200,12 @@ _LONG_FLAG = (
 # ``\n``/``\t`` escapes and the ``-p`` that follows.
 # A plain continuation joins the word (``-f pw\`` + LF + ``K2mp`` is one
 # password), so it belongs to the value. The JSON form stays out, as above.
-_OPTION_VALUE = rf"(?!-)(?:{_CONT_PLAIN}|(?!{_CONT_JSON})\\[^\r\n]|[^\s\\])++"
+# A JSON continuation that joins the word (``pw\\\nK2mp``: a letter follows, no
+# space or ``\t`` indent) is part of the value.
+_OPTION_VALUE = (
+    rf"(?!-)(?:{_CONT_PLAIN}|{_CONT_JSON}(?![ \t\\])"
+    rf"|(?!{_CONT_JSON})\\[^\r\n]|[^\s\\])++"
+)
 
 
 def _short_flag(*, escapes: bool = False) -> str:
