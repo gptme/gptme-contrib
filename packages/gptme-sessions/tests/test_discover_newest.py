@@ -87,7 +87,8 @@ def test_list_cc_transcripts_opens_nothing(tmp_path: Path, opened: list[str]) ->
 def _discover(root: Path, *args: str) -> list[dict]:
     result = CliRunner().invoke(
         cli,
-        ["discover", "--harness", "claude-code", "--since", "10d", "--json"]
+        ["--sessions-dir", str(root.parent / "store")]  # keep `synced` off the real store
+        + ["discover", "--harness", "claude-code", "--since", "10d", "--json"]
         + ["--root", f"claude-code={root}", *args],
     )
     assert result.exit_code == 0, result.output
