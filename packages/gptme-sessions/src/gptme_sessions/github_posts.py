@@ -101,8 +101,9 @@ _SILENT_PROGRAMS = frozenset(
 _CLAIM_VERBS = frozenset({"work-claim", "work-complete", "work-abandon"})
 # Stdout redirected to a file: ``>f``, ``>>f``, ``1>f``, ``&>f``; not ``2>f`` or ``>&2``.
 _STDOUT_REDIRECT_RE = re.compile(r"(?<![\d<>&])(?:1|&)?>{1,2}\|?(?!&)\s*([^\s>|&]+)")
-# ``>&2`` / ``1>&2``: stdout duplicated onto another fd (``2>&1`` is not this).
-_STDOUT_DUP_RE = re.compile(r"(?<![\d<>&])1?>&\d")
+# ``>&2``, ``1>& 2``, ``>&/dev/stdout``: stdout duplicated elsewhere (``2>&1``
+# is not this).
+_STDOUT_DUP_RE = re.compile(r"(?<![\d<>&])1?>&")
 _QUOTED_RE = re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*"''', re.DOTALL)
 # A jq program that ends in one flat object: gh prints it as one JSON line,
 # with any multi-line body escaped, so no output line is a bare URL. No braces
@@ -141,15 +142,14 @@ def _stdout_goes_to_file(segment: str) -> bool:
         return False
     # A quoted ``>`` is text (``grep '>' f``), a quoted target still a path.
     bare = _QUOTED_RE.sub(lambda m: m[0].replace(">", "_"), _mask_substitutions(segment))
-    for match in _STDOUT_REDIRECT_RE.finditer(bare):
-        target = match[1].strip("\"'")
-        # /dev/fd/1, /proc/self/fd/1 and friends lead back to the result.
-        # An unexpanded ``$OUT`` / backtick target may be /dev/stdout.
-        if any(c in target for c in "$`"):
-            continue
-        if target == "/dev/null" or not target.startswith(("/dev/", "/proc/")):
-            return True
-    return False
+    targets = [m[1].strip("\"'") for m in _STDOUT_REDIRECT_RE.finditer(bare)]
+    # Every target must be a file, since the last one wins. /dev/fd/1,
+    # /proc/self/fd/1 and friends lead back to the result, and an unexpanded
+    # ``$OUT`` / backtick target may be /dev/stdout.
+    return bool(targets) and all(
+        t == "/dev/null" or not (t.startswith(("/dev/", "/proc/")) or "$" in t or "`" in t)
+        for t in targets
+    )
 
 
 def _is_projected_read(api_args: list[str]) -> bool:
