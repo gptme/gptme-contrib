@@ -1086,3 +1086,25 @@ def test_timeout_default_checks_url_dependencies_as_urls(
     else:
         assert r.action is None and f"waiting on URL(s): {url}=OPEN" in r.detail
         assert _meta(path)["state"] == "waiting"
+
+
+def test_timeout_default_url_lookup_is_throttled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lookups: list[str] = []
+
+    def still_open(url: str) -> dict[str, str]:
+        lookups.append(url)
+        return {"state": "OPEN"}
+
+    monkeypatch.setattr(gate_watch, "fetch_url_state", still_open)
+    tasks = tmp_path / "tasks"
+    _write(tasks, "d", gate=_decision(), depends=["https://github.com/o/r/issues/5"])
+
+    for minutes in (0, 5, 10):
+        [r] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=minutes))
+        assert r.result == "timeout" and r.action is None and "default held" in r.detail
+    assert len(lookups) == 1
+
+    sweep(tasks, apply=True, now=NOW + timedelta(minutes=16))
+    assert len(lookups) == 2

@@ -63,7 +63,7 @@ from typing import Any
 
 from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import Gate, GateKind, OnTimeout, parse_gate, parse_github_ref, validate_gate
-from gptodo.gate_watch import _depends, _deps_terminal, resolve_watch
+from gptodo.gate_watch import _depends, _deps_terminal, _is_url_dep, resolve_watch
 from gptodo.lifecycle import StaleTaskError, TransitionError, mutate_task
 from gptodo.utils import get_task_stores, parse_wait
 
@@ -584,8 +584,23 @@ def sweep(
                 if result.action == "default" and deps:
                     # A default answer must not release work whose prerequisites
                     # are still open; the task would be picked up blocked.
-                    deps_done, deps_detail = _deps_terminal(tasks_dir, deps)
+                    # URL dependencies cost a GitHub call, so a hold is only
+                    # rechecked once per event_interval. Task files are free.
+                    remote = any(_is_url_dep(d) for d in deps)
+                    prior = priors.get(name) or {}
+                    recheck = (
+                        _parse_iso(prior.get("next_eligible"))
+                        if remote and not force and prior.get("result") == "timeout"
+                        else None
+                    )
+                    if recheck is not None and now < recheck:
+                        deps_done = False
+                        deps_detail = f"URL dependencies not rechecked until {_iso(recheck)}"
+                    else:
+                        deps_done, deps_detail = _deps_terminal(tasks_dir, deps)
+                        recheck = now + event_interval if remote else None
                     if not deps_done:
+                        result.next_eligible = _iso(recheck) if recheck else None
                         result.detail += f"; on_timeout default held: {deps_detail}"
                         result.action = None
                         deps_held = True
