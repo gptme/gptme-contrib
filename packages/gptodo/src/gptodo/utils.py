@@ -43,6 +43,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from gptodo.frontmatter_compat import Post as fmPost
+from gptodo.fences import unfenced_lines
 from gptodo.gate import checkable_waiting_for, parse_gate, validate_gate, validate_value
 
 logger = logging.getLogger(__name__)
@@ -1154,37 +1155,6 @@ _ITEM_PREFIX = rf"(?:{_BULLET_OR_NUMBER}[ \t]+)*{_BULLET_OR_NUMBER}"
 _ITEM_MARKER = r"(?:-|(?m:^)[ \t]*(?:>[ \t]*)?(?:[*+]|\d+[.)]))"
 
 
-def _fence_opening(line: str) -> re.Match[str] | None:
-    """Match a fence opener at the start of an unindented, unquoted line.
-
-    Backtick fence info strings cannot contain backticks: a line like
-    ```bash``` is an inline code span, not a fence opener (mirrors
-    :func:`gptodo.lifecycle.untick_checklist`).
-    """
-    opening = re.match(r"(`{3,}|~{3,})", line)
-    if opening and opening.group(1)[0] == "`" and "`" in line[opening.end() :]:
-        return None
-    return opening
-
-
-def unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
-    """``(index, text)`` of each line outside fenced code, indent and quote removed."""
-    out = []
-    fence = ""
-    for index, raw in enumerate(lines):
-        line = re.sub(r"^\s*(?:>\s*)?", "", raw)
-        if fence:
-            if re.fullmatch(rf"{re.escape(fence[0])}{{{len(fence)},}}\s*", line):
-                fence = ""
-            continue
-        opening = _fence_opening(line)
-        if opening:
-            fence = opening.group(1)
-            continue
-        out.append((index, line))
-    return out
-
-
 def count_subtasks(content: str, *, checklist_only: bool = False) -> SubtaskCount:
     """Count completed, total, and intentionally-skipped subtasks.
 
@@ -1234,7 +1204,9 @@ def count_subtasks(content: str, *, checklist_only: bool = False) -> SubtaskCoun
         entries = []
         # split("\n") like resolve_subtask_lines: splitlines() also breaks on \u2028 etc.,
         # which would count a checkbox the --set-subtask selector cannot find.
-        for _, line in unfenced_lines(content.split("\n")):
+        lines = content.split("\n")
+        for index, _, _ in unfenced_lines(lines):
+            line = re.sub(r"^\s*(?:>\s*)?", "", lines[index])
             item = re.match(rf"{_ITEM_PREFIX} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
             if item:
                 marker, title = item.groups()
@@ -1302,27 +1274,23 @@ def skipped_subtask_items(content: str) -> list[tuple[str, bool]]:
             items.append((title, accounted))
             current = None
 
-    fence = ""
     # split("\n") like count_subtasks: splitlines() would find a skipped item after a
     # \u2028 that --set-subtask cannot select.
-    for raw in content.split("\n"):
-        unquoted = re.sub(r"^\s*>", "", raw, count=1)
+    lines = content.split("\n")
+    previous = -1
+    for index, _, _ in unfenced_lines(lines):
+        if index != previous + 1:
+            finish()  # a fenced block ends the item
+        previous = index
+        unquoted = re.sub(r"^\s*>", "", lines[index], count=1)
         indent = len(unquoted) - len(unquoted.lstrip())
         line = unquoted.strip()
-        if fence:
-            if re.fullmatch(rf"{re.escape(fence[0])}{{{len(fence)},}}\s*", line):
-                fence = ""
-            continue
-        opening = _fence_opening(line)
         item = re.match(rf"{_ITEM_PREFIX} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
         list_start = re.match(r"(?:[-+*]|\d+[.)])(?:\s|$)", line)
-        if current is not None and line and not opening and not list_start and indent > current[2]:
+        if current is not None and line and not list_start and indent > current[2]:
             current[1].append(line)
             continue
         finish()
-        if opening:
-            fence = opening.group(1)
-            continue
         if not item:
             continue
         marker, title = item.groups()

@@ -489,3 +489,22 @@ def test_set_subtask_ignores_a_fenced_copy_of_the_item(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli, args)
     assert result.exit_code == 0, result.output
     assert f"{fenced}\n\n- [x] ship release" in frontmatter.load(path).content
+
+
+@pytest.mark.parametrize(
+    "example", ["- item\n  ```\n  code", "> ```\n> code"], ids=["list item", "blockquote"]
+)
+def test_fence_left_open_ends_with_its_container(tmp_path, monkeypatch, example):
+    """GitHub renders the item after the container as a checkbox, so it is open work."""
+    body = f"{example}\n\n- [ ] ship release\n- [-] docs (deferred: later)"
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": body})
+    listed = CliRunner().invoke(cli, ["list", "--json"])
+    assert '"total": 2' in listed.output, listed.output
+    refused = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert refused.exit_code != 0
+    assert "1 unresolved checkbox" in refused.output
+    ticked = CliRunner().invoke(cli, ["edit", "task", "--set-subtask", "ship release", "done"])
+    assert ticked.exit_code == 0, ticked.output
+    assert "- [x] ship release" in frontmatter.load(path).content
+    dropped = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert dropped.exit_code != 0, "the skipped item has no follow-up"
