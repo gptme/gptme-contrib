@@ -80,6 +80,12 @@ def _number(value: object) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def valid_max_age(value: object) -> bool:
+    """Whether ``value`` can serve as ``usage_max_age_s``."""
+    number = _number(value)
+    return number is not None and number > 0
+
+
 def _pace_gap(
     used: float, resets_in_seconds: float | None, pacing: object
 ) -> float | None:
@@ -214,11 +220,13 @@ def read_pool_usage(provider: str, options: Mapping[str, Any]) -> PoolReading:
         reading = PoolReading(
             None, None, reading.age_s, reading.source, "usage not reported"
         )
-    max_age = _number(options.get("usage_max_age_s", DEFAULT_MAX_AGE_S))
+    max_age = _number(options.get("usage_max_age_s"))
+    if max_age is None:
+        # Unset, or not a number (``--validate`` warns): never drop the guard.
+        max_age = DEFAULT_MAX_AGE_S
     if (
         reading.used is not None
         and reading.age_s is not None
-        and max_age is not None
         and reading.age_s > max_age
     ):
         return PoolReading(

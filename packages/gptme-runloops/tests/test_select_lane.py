@@ -629,6 +629,30 @@ def test_claude_usage_stale_cache_is_unknown(tmp_path):
     assert r.used is None and "stale" in (r.note or "")
 
 
+@pytest.mark.parametrize("max_age", ["900", True, float("nan"), [900]])
+def test_invalid_max_age_keeps_the_staleness_guard(tmp_path, max_age):
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps({"seven_day": {"utilization": 0.1}}))
+    old = time.time() - 30 * 86400
+    os.utime(cache, (old, old))
+    r = read_pool_usage(
+        "claude-usage", {"usage_cache": str(cache), "usage_max_age_s": max_age}
+    )
+    assert r.used is None and "stale" in (r.note or "")
+
+
+@pytest.mark.parametrize("toml_value", ['"900"', "true", "0", "-5", "nan"])
+def test_validate_warns_on_invalid_max_age(tmp_path, reading, toml_value):
+    text = POLICY.replace(
+        'provider = "fake"\n', f'provider = "fake"\nusage_max_age_s = {toml_value}\n'
+    )
+    lines, code = validate_policy(
+        write_config(tmp_path, text), today=date(2026, 11, 12)
+    )
+    assert code == 0, lines
+    assert any("usage_max_age_s" in ln for ln in lines), lines
+
+
 def test_claude_usage_missing_cache_is_unknown(tmp_path):
     r = read_pool_usage("claude-usage", {"usage_cache": str(tmp_path / "none")})
     assert r.used is None and r.note

@@ -270,3 +270,19 @@ def test_cli_warns_when_the_pattern_matches_nothing(
     CliRunner().invoke(main, args)  # first poll seeds
     again = CliRunner().invoke(main, args)
     assert again.exit_code == 0 and "matched no catalog ids" in again.output
+
+
+@pytest.mark.parametrize("created", [10**20, "1700000000", float("nan"), [1]])
+def test_a_bad_publish_time_does_not_stop_the_dispatch(tmp_path: Path, created) -> None:
+    state = tmp_path / "s"
+    do_poll(state, OLD)
+    result, calls = do_poll(state, {**OLD, f"{A}claude-opus-5.6": created})
+    assert result.dispatched == [f"{A}claude-opus-5.6"]
+    assert calls[0][-1] == "New model listed: claude-opus-5.6 (publish time unknown)"
+
+
+def test_a_catalog_row_with_a_non_string_id_is_skipped(tmp_path, monkeypatch) -> None:
+    catalog = tmp_path / "models.json"
+    catalog.write_text(json.dumps({"data": [{"id": 7}, {"id": "a/b", "created": 1}]}))
+    monkeypatch.setattr(model_watch, "CATALOG_URL", catalog.as_uri())
+    assert model_watch.fetch_catalog() == {"a/b": 1}

@@ -8,6 +8,7 @@ trigger gates is provably behaviour-preserving. Every semantic claim in
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from gptme_runloops.triggers import (
@@ -110,6 +111,23 @@ def test_save_then_load_is_identity(tmp_path):
     state = TriggerState(last_session_ts=9.0, blocked_until=1.0, last_reasons=("x: y",))
     save_state(p, state)
     assert load_state(p) == state
+
+
+def test_concurrent_saves_do_not_fail_or_tear(tmp_path):
+    path = tmp_path / "state.json"
+    states = [
+        TriggerState(last_session_ts=float(n), last_reasons=(str(n),) * 200 * (n + 1))
+        for n in range(4)
+    ]
+
+    def save_many(state):
+        for _ in range(100):
+            save_state(path, state)
+            assert load_state(path) in states
+
+    with ThreadPoolExecutor(len(states)) as pool:
+        list(pool.map(save_many, states))
+    assert [p.name for p in tmp_path.iterdir()] == ["state.json"]
 
 
 def test_save_state_is_atomic_no_temp_left_behind(tmp_path):

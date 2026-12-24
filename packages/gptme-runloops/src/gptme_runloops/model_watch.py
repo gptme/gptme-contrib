@@ -60,7 +60,8 @@ def fetch_catalog() -> dict[str, int | None]:
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             entries = json.load(response)["data"]
-        return {e["id"]: e.get("created") for e in entries}
+        # Skip an entry without a usable id: one bad row must not stop the poll.
+        return {e["id"]: e.get("created") for e in entries if isinstance(e["id"], str)}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise WatchError(f"cannot read catalog {url}: {exc!r}") from exc
 
@@ -94,10 +95,14 @@ def _save_seen(path: Path, seen: set[str]) -> None:
 
 
 def _summary(model: str, created: int | None) -> str:
+    unknown = f"New model listed: {model} (publish time unknown)"
     if not created:
-        return f"New model listed: {model} (publish time unknown)"
-    when = datetime.fromtimestamp(created, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
-    return f"New model listed: {model} (published {when})"
+        return unknown
+    try:
+        when = datetime.fromtimestamp(created, timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return unknown  # third-party data; the launch itself still counts
+    return f"New model listed: {model} (published {when:%Y-%m-%dT%H:%MZ})"
 
 
 def _run(argv: list[str]) -> int:
