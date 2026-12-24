@@ -844,11 +844,14 @@ def build_index(
     if not path.parent.exists():
         path.parent.mkdir(parents=True, mode=0o700)
     stats = BuildStats()
-    try:
-        sealed = load_sealed(archives or ())
-    except ArchiveError as exc:
-        raise SessionIndexError(str(exc)) from exc
     with _writer_lock(path), ExitStack() as stack:
+        # Read the manifests under the lock: ``prune --receipt --apply`` retires
+        # a manifest and unlinks its bundle while holding it, so a snapshot taken
+        # earlier can name a bundle that no longer exists.
+        try:
+            sealed = load_sealed(archives or ())
+        except ArchiveError as exc:
+            raise SessionIndexError(str(exc)) from exc
         unmounted = empty_dirs(archives or ())
         conn, carried = _open_writer_counting(
             path, rebuild, sealing=bool(archives), empty_dirs=unmounted

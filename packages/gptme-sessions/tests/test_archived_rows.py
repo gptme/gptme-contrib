@@ -546,3 +546,27 @@ def test_version_bump_keeps_carried_rows_when_the_bundle_is_damaged(
 
     assert stats.reparsed == 0
     assert _citations(index, "zebra") == before
+
+
+def test_manifests_are_read_under_the_writer_lock(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``prune --receipt --apply`` retires a bundle under the writer lock, so the
+    manifest snapshot must be taken under it too, or an index run can act on a
+    bundle that has just been removed."""
+    index = env["index"]
+    real = session_index.load_sealed
+    seen: list[bool] = []
+
+    def probe(archives):  # type: ignore[no-untyped-def]
+        # A second writer is refused only while the lock is held.
+        try:
+            with session_index._writer_lock(index.resolve()):
+                seen.append(False)
+        except SessionIndexError:
+            seen.append(True)
+        return real(archives)
+
+    monkeypatch.setattr(session_index, "load_sealed", probe)
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    assert seen == [True]
