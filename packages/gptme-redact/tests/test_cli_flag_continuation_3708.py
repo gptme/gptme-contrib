@@ -70,6 +70,11 @@ def test_secret_after_continuation_is_masked(command: str, newline: str) -> None
         f"docker login -p\\\n\t{V}",
         f"sshpass\\\n\t-p {V} ssh h",
         f"curl -X POST\\\n\t-u admin:{V} https://x",
+        # A tab-indented ``-p`` after an sshpass option value: the value must
+        # not swallow the ``\\\n\t`` continuation (gptme/gptme-contrib#3711).
+        f"sshpass -f pw\\\n\t-p {V} ssh h",
+        f"sshpass -P prompt\\\n\t-p {V} ssh h",
+        f"sshpass -d 3\\\n\t-p {V} ssh h",
     ],
 )
 def test_continuation_inside_a_json_string(command: str, newline: str) -> None:

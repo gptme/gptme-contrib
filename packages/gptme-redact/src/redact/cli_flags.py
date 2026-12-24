@@ -180,7 +180,11 @@ _LONG_FLAG = (
 # may precede ``-p``: ``sshpass -e ssh -p 2222 host`` is an SSH port. It
 # has few options, so the bound keeps ``sshpass -f`` repeats linear.
 # An escaped byte stays with its backslash, so ``pw\\`` does not continue the line.
-_OPTION_VALUE = r"(?!-)(?:\\[^\r\n]|[^\s\\])++"
+# A JSON continuation (``\\\n``) is not a value byte: the escaped pair arm skips
+# it so ``_SEP`` can consume it, and a tab-indented ``-p`` after ``sshpass -f pw``
+# stays maskable (gptme/gptme-contrib#3711). Without this the value swallowed the
+# ``\n``/``\t`` escapes and the ``-p`` that follows.
+_OPTION_VALUE = rf"(?!-)(?:(?!{_CONT_JSON})\\[^\r\n]|[^\s\\])++"
 
 
 def _short_flag(*, escapes: bool = False) -> str:
