@@ -653,6 +653,8 @@ def _active_cc_subagents(traj: Path | None, window: float, now: float) -> list[d
 def _tmux_socket_of(pid: int) -> str | None:
     """Socket of the tmux server ``pid`` was started under (``$TMUX``), if readable."""
     try:
+        if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+            return None  # as root: don't connect to a socket another user chose
         env = Path(f"/proc/{pid}/environ").read_bytes()
     except OSError:
         return None

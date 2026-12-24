@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -1077,6 +1078,9 @@ def test_real_pane_on_a_private_tmux_socket_is_found(tmp_path: Path) -> None:
         fmt = "#{pane_pid} #{pane_id}"
         out = subprocess.check_output([*tmux, "list-panes", "-a", "-F", fmt], text=True)
         pid, pane = out.split()
+        deadline = time.monotonic() + 10  # $TMUX shows up once the pane has exec'd
+        while act._tmux_socket_of(int(pid)) != sock and time.monotonic() < deadline:
+            time.sleep(0.02)
         assert act._tmux_socket_of(int(pid)) == sock
         assert _real_tmux_panes([sock])[int(pid)] == (pane, sock)
     finally:
