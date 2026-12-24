@@ -489,3 +489,53 @@ def test_set_subtask_ignores_a_fenced_copy_of_the_item(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli, args)
     assert result.exit_code == 0, result.output
     assert f"{fenced}\n\n- [x] ship release" in frontmatter.load(path).content
+
+
+# A fence left open in a list item ends with the item, as GitHub renders it
+# (gptme/gptme-contrib#3842): every checklist reader must see the item after it.
+UNCLOSED_FENCE_IN_ITEM = "- item\n  ```\n  code\n\n"
+
+
+def test_set_subtask_finds_an_item_after_a_fence_left_open_in_a_list_item(tmp_path, monkeypatch):
+    body = f"{UNCLOSED_FENCE_IN_ITEM}- [ ] ship release"
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": body})
+    result = CliRunner().invoke(cli, ["edit", "task", "--set-subtask", "ship release", "done"])
+    assert result.exit_code == 0, result.output
+    assert f"{UNCLOSED_FENCE_IN_ITEM}- [x] ship release" in frontmatter.load(path).content
+
+
+def test_gate_and_list_count_an_item_after_a_fence_left_open_in_a_list_item(tmp_path, monkeypatch):
+    make_tasks(tmp_path, monkeypatch, {"task": f"{UNCLOSED_FENCE_IN_ITEM}- [ ] ship release"})
+    listed = CliRunner().invoke(cli, ["list", "--json"])
+    assert '"total": 1' in listed.output, listed.output
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code != 0
+    assert "1 unresolved checkbox" in result.output
+
+
+def test_gate_asks_for_a_follow_up_on_a_skip_after_a_fence_left_open(tmp_path, monkeypatch):
+    make_tasks(tmp_path, monkeypatch, {"task": f"{UNCLOSED_FENCE_IN_ITEM}- [-] ship release"})
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code != 0
+    assert "follow-up" in result.output
+
+
+def test_recurring_reset_reopens_the_item_the_listing_counts(tmp_path, monkeypatch):
+    body = f"{UNCLOSED_FENCE_IN_ITEM}- [x] ship release"
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": body}, extra="recur: 7d\n")
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code == 0, result.output
+    assert f"{UNCLOSED_FENCE_IN_ITEM}- [ ] ship release" in frontmatter.load(path).content
+    listed = CliRunner().invoke(cli, ["list", "--json"])
+    assert '"total": 1' in listed.output, listed.output
+    assert '"completed": 0' in listed.output, listed.output
+
+
+def test_fence_opened_on_a_list_marker_line_hides_its_example(tmp_path, monkeypatch):
+    """``- ```` opens a fence inside the item, so its ``- [ ]`` is an example."""
+    body = "- ```\n  - [ ] example\n  ```\n- [x] real work"
+    make_tasks(tmp_path, monkeypatch, {"task": body})
+    listed = CliRunner().invoke(cli, ["list", "--json"])
+    assert '"total": 1' in listed.output, listed.output
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code == 0, result.output
