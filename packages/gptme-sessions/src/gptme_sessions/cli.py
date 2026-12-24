@@ -2342,9 +2342,8 @@ def _wants_signals(with_signals: bool | None, path: Path) -> bool:
     "with_signals",
     default=None,
     help=(
-        "Extract signals (duration, tokens, model, outcome) from each trajectory. "
-        "On by default, except for files written in the last 10 minutes; "
-        "--signals includes those, --no-signals only indexes (faster)."
+        "Extract signals (duration, tokens, model, outcome); on by default, except for "
+        "files written in the last 10 minutes. --signals includes those, --no-signals only indexes."
     ),
 )
 @click.option("--dry-run", is_flag=True, help="Show what would be imported without writing")
@@ -2390,11 +2389,10 @@ def sync(
     :class:`~gptme_sessions.record.SessionRecord` for each one not already in
     the store.
 
-    Productivity signals (outcome, duration, tokens, deliverables) are
-    extracted from each trajectory by default.  Files written in the last 10
-    minutes are left for a later run, because a record filled from a running
-    session keeps those partial numbers.  ``--signals`` extracts them anyway;
-    ``--no-signals`` skips extraction (records keep placeholder values).
+    Signals (outcome, duration, tokens, deliverables) are extracted by default,
+    except from files written in the last 10 minutes, whose partial numbers a
+    record would keep.  ``--signals`` extracts those too; ``--no-signals`` skips
+    extraction (records keep placeholder values).
 
     Re-running ``sync`` is safe: sessions already in the store (matched by
     trajectory path) are skipped, and existing records that have
@@ -2565,7 +2563,11 @@ def sync(
                 existing.project = entry["project"]
                 needs_update = True
 
-            usage_backfill_needed = any(
+            source_revision = _trajectory_revision(traj_path) if traj_path.is_file() else None
+            # Some fields stay None after extraction (Claude Code never reports a
+            # context window or byte sizes), so only look for them again once the
+            # file has changed since the revision stamped at the last backfill.
+            usage_backfill_needed = existing.trajectory_revision != source_revision and any(
                 getattr(existing, field) is None
                 for field in _usage_backfill_fields(existing.harness)
             )
@@ -2574,7 +2576,6 @@ def sync(
             wake_backfill_needed = (
                 existing.harness == "claude-code" and existing.wake_summary is None
             )
-            source_revision = _trajectory_revision(traj_path) if traj_path.is_file() else None
             # Cheap backfill for non-resumable harnesses: stamp revision once
             # the source file is still readable. Pi and agy keep
             # revision as an extract-success marker so a failed extract can
@@ -2630,6 +2631,9 @@ def sync(
                                 needs_update = True
                         else:
                             needs_update |= _apply_extract_result_to_record(existing, result)
+                            if "trajectory_revision" not in existing.annotated_fields:
+                                needs_update |= existing.trajectory_revision != source_revision
+                                existing.trajectory_revision = source_revision
                     except Exception as exc:
                         signal_failures += 1
                         signal_extraction_failed = True
@@ -2649,8 +2653,6 @@ def sync(
                     err=True,
                 )
 
-            if not extract and with_signals is None and existing.outcome == "unknown":
-                still_writing += 1
             if needs_update:
                 if dry_run:
                     click.echo(f"  would update: {entry['harness']:14s}  {path_str}")
@@ -2757,10 +2759,7 @@ def sync(
             parts.append(f"{signal_failures} signal extraction failure{suffix}.")
         click.echo(", ".join(parts))
     if still_writing:
-        click.echo(
-            f"{still_writing} session(s) written in the last 10 minutes have no signals yet; "
-            "sync again later, or pass --signals."
-        )
+        click.echo(f"{still_writing} session(s) written in the last 10 minutes: sync again later.")
 
 
 # Process-level outcomes that trajectory extraction cannot reconstruct.

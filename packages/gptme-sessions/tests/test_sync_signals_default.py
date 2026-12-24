@@ -29,6 +29,7 @@ def _setup(tmp_path: Path, monkeypatch, age_seconds: int) -> tuple[Path, list[Pa
             "productive": True,
             "session_duration_s": 4258,
             "deliverables": [],
+            "wake_summary": {},
             "usage": {"model": "deepseek-v4.1-flash", "input_tokens": 748, "output_tokens": 373},
         }
 
@@ -78,3 +79,21 @@ def test_running_session_is_filled_by_a_later_sync(tmp_path: Path, monkeypatch, 
     assert calls == [traj]
     assert record.outcome == "productive"
     assert record.duration_seconds == 4258
+
+
+def test_unchanged_trajectory_is_not_extracted_again(tmp_path: Path, monkeypatch):
+    """Claude Code never reports a context window or byte sizes, so those stay None.
+
+    Their absence must not make every later ``sync`` parse the whole file again.
+    """
+    traj, calls = _setup(tmp_path, monkeypatch, age_seconds=3600)
+    _sync(tmp_path, monkeypatch)
+    _sync(tmp_path, monkeypatch)
+    assert calls == [traj]
+
+    traj.write_text("{}\n{}\n")
+    settled = time.time() - 3600
+    os.utime(traj, (settled, settled))
+    _sync(tmp_path, monkeypatch)
+    _sync(tmp_path, monkeypatch)
+    assert calls == [traj, traj]
