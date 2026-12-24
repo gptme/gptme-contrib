@@ -328,6 +328,34 @@ def test_editor_copy_goes_out_verbatim_without_waiting(run):
     assert _record()["copy"] == "editor" and _record()["announced_at"]
 
 
+def test_a_link_in_the_post_is_not_repeated(run, monkeypatch, capsys):
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
+    messages: list[str] = []
+
+    def fake_discord(channel, text):
+        messages.append(text)
+        return True, "5", None
+
+    monkeypatch.setattr(ra, "_post_discord", fake_discord)
+    copy = rc.ReleaseCopy(post="New: x.\n\nhttps://example/rel")
+    assert run(copy, 1, "", "--dry-run")[:2] == (0, [])
+    assert "link reply" not in capsys.readouterr().out
+    for _ in range(2):  # the second run finds everything done
+        code, posts, _pages = run(copy, 1, "", "--discord-channel", "1")
+        assert (code, posts, messages) == (0, [copy.post], [copy.post])
+    assert _record()["link_reply_id"] is None
+    assert _record()["link_reply_skip_reason"] == "the post has the link"
+    assert _record()["announced_at"]
+
+
+def test_a_reply_left_unclear_by_an_older_version_stays_unclear(run):
+    post = "New: x.\n\nhttps://example/rel"
+    pending = {"org_tweet_id": "7", "text": post, "link_reply_pending_at": "2026-01-01"}
+    ra.save_state({"a/b#v1.2.3": pending})
+    assert run(rc.ReleaseCopy(post=post))[:2] == (1, [])
+    assert "link_reply_id" not in _record()
+
+
 def test_summary_is_added_once_and_alone_does_not_end_the_wait(run):
     only_summary = rc.ReleaseCopy(summary=" - a")
     assert run(only_summary)[1:] == ([], [" - a"])

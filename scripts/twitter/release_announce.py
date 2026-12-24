@@ -7,14 +7,16 @@ Flow (idempotent, state-ledgered):
   3. Compose a short announcement from the release notes (feat-line
      extraction, no LLM) and post it from the org account
      (``twitter.py --account gptmeorg post``), with the release URL in a
-     reply tweet (links depress reach in the main tweet).
+     reply tweet (links depress reach in the main tweet). A text that has the
+     URL in it gets no reply, and Discord does not get the URL a second time.
   4. Quote-tweet the announcement from the default account (Bob).
 
 Designed to run from a timer: exits 0 quickly when there is nothing new.
 
 State file schema (one record per ``"<repo>#<tag>"`` key):
   ``org_tweet_id``          id of the org announcement (None = posted, id lost)
-  ``link_reply_id``         id of the release-URL reply
+  ``link_reply_id``         id of the release-URL reply, or None when skipped
+  ``link_reply_skip_reason`` why there is no reply (only when skipped)
   ``bob_quote_id``          id of Bob's quote-tweet, or None when skipped
   ``bob_quote_skip_reason`` why the quote was skipped (only when skipped)
   ``discord_<channel>_id``  id of the Discord message posted to that channel
@@ -742,10 +744,13 @@ def _main(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None = None) 
     announcement = record.get("text") or compose_announcement(
         tag, rel.get("body", ""), args.repo, copy
     )
+    has_link = rel["url"] in announcement
     discord_ok = True
     if args.discord_channel and not args.dry_run:
         text = announcement.removesuffix("\n\nRelease notes in the reply.")
-        if not _discord_step(args, state, key, record, f"{text}\n\n{rel['url']}"):
+        if not has_link:
+            text = f"{text}\n\n{rel['url']}"
+        if not _discord_step(args, state, key, record, text):
             # Discord is an independent channel: a failure here must not
             # suppress the X announcement. Record it so the exit code still
             # reports the failure for the timer, but keep going to the X steps.
@@ -772,7 +777,8 @@ def _main(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None = None) 
     quote_text = compose_quote(tag, args.repo)
 
     print(f"--- announcement (@{args.org_account}) ---\n{announcement}\n")
-    print(f"--- link reply ---\n{link_reply}\n")
+    if not has_link:
+        print(f"--- link reply ---\n{link_reply}\n")
     if not args.skip_quote:
         print(f"--- Bob quote ---\n{quote_text}\n")
     if args.dry_run:
@@ -835,6 +841,9 @@ def _main(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None = None) 
         save_state(state)
         return 0 if discord_ok else 1
 
+    if has_link and not {"link_reply_id", _pending_key("link_reply_id")} & set(record):
+        record["link_reply_skip_reason"] = "the post has the link"
+        _finish_post(state, record, "link_reply_id", None)
     link_reply_id = record.get("link_reply_id")
     if "link_reply_id" not in record:
         if not _begin_post(state, key, record, "link_reply_id"):
