@@ -662,7 +662,9 @@ def mutation_lock(path: Path) -> Iterator[None]:
         if created:
             with suppress(OSError):  # not a member of that group
                 os.fchown(dir_fd, -1, parent.st_gid)
-            os.fchmod(dir_fd, parent.st_mode & 0o2777)
+            # The owner keeps rwx: a task dir without its read bit would
+            # otherwise lock this user out of the dir on the next mutation.
+            os.fchmod(dir_fd, (parent.st_mode & 0o2777) | 0o700)
         # Create-only: an existing .gitignore (or a planted symlink) is left alone.
         with suppress(FileExistsError):
             ignore_fd = os.open(
@@ -673,7 +675,7 @@ def mutation_lock(path: Path) -> Iterator[None]:
             )
             with os.fdopen(ignore_fd, "w", encoding="utf-8") as handle:
                 handle.write("*\n")
-                os.fchmod(handle.fileno(), parent.st_mode & 0o666)
+                os.fchmod(handle.fileno(), (parent.st_mode & 0o666) | 0o600)
         # Hashed so a name near NAME_MAX still fits. Lock files are never
         # deleted: unlinking one would split its waiters across two inodes.
         lock_name = hashlib.sha256(os.fsencode(canonical.name)).hexdigest() + ".lock"
@@ -693,7 +695,7 @@ def mutation_lock(path: Path) -> Iterator[None]:
         if not stat.S_ISREG(info.st_mode):
             raise OSError(errno.EINVAL, "task lock is not a regular file", lock_name)
         if info.st_uid == os.geteuid():
-            os.fchmod(fd, parent.st_mode & 0o666)
+            os.fchmod(fd, (parent.st_mode & 0o666) | 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:

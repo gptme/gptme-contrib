@@ -382,6 +382,18 @@ def test_mutation_lock_is_usable_by_everyone_who_can_write_the_task_dir(tmp_path
     assert lock.stat().st_mode & 0o777 == 0o444
 
 
+def test_mutation_lock_survives_a_task_dir_without_owner_read_bit(tmp_path):
+    # mode 0o300 (-wx------) gave the lock dir and file modes the owner could
+    # not reopen, so only the first mutation succeeded.
+    path = write_task(tmp_path)
+    path.parent.chmod(0o300)
+    try:
+        for priority in ("high", "low", "medium"):
+            assert mutate_task(path, patch={"priority": priority}).written
+    finally:
+        path.parent.chmod(0o755)
+
+
 def test_mutation_lock_never_follows_or_blocks_on_a_planted_lock_file(tmp_path):
     import os
 
