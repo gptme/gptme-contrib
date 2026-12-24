@@ -408,6 +408,23 @@ def test_set_subtask_ticks_every_bullet_the_gate_counts(tmp_path, monkeypatch, b
     assert f"{bullet} [x] ship release" in post.content
 
 
+@pytest.mark.parametrize(
+    ("line", "selector", "expected"),
+    [
+        ("- [SKIP] support foo()", "support", "- [x] support foo()"),
+        ("- [SKIP] port helper (v2)", "port helper", "- [x] port helper (v2)"),
+        ("- [-] port helper (deferred: see (issue #5))", "port helper", "- [x] port helper"),
+    ],
+)
+def test_set_subtask_strips_a_reason_only_from_the_dash_skip_marker(
+    tmp_path, monkeypatch, line, selector, expected
+):
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": line})
+    result = CliRunner().invoke(cli, ["edit", "task", "--set-subtask", selector, "done"])
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(path).content.splitlines()[-1] == expected
+
+
 def test_set_subtask_toggles_only_the_leading_checkbox(tmp_path, monkeypatch):
     (path,) = make_tasks(tmp_path, monkeypatch, {"task": "* [ ] document the - [ ] ~~old~~ form"})
     result = CliRunner().invoke(cli, ["edit", "task", "--set-subtask", "document", "done"])

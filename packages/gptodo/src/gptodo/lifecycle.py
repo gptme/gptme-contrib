@@ -216,8 +216,9 @@ def set_subtask_line_state(line: str, value: str) -> str:
     if title and not title[0].isspace():
         title = f" {title}"  # "✅shipped" needs a space to become a real checkbox
     # Bare [-] form: strip the trailing reason parenthetical via regex (one
-    # nested level, e.g. "(deferred: see (issue #5))").
-    if marker in ("[-]", "[SKIP]"):
+    # nested level, e.g. "(deferred: see (issue #5))"). [SKIP] carries no
+    # required reason, so a trailing "(v2)" or "foo()" there is title text.
+    if marker == "[-]":
         title = re.sub(r"\s*\([^)]*(?:\([^)]*\)[^)]*)*\)\s*$", "", title).rstrip()
     return f"{prefix}[{'x' if value == 'done' else ' '}]{title}"
 
