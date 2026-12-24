@@ -103,8 +103,10 @@ otherwise `harness` is `git` (for example, a script commit). For watched
 repositories, shell results annotate matching reflog events rather than producing
 a second event. A missing trailer can inherit the shell result's session,
 harness and tool: commits match by SHA when available, otherwise a unique result
-of the same kind in the same repository within five seconds is required. A
-trailer always wins over shell attribution. Events may wait up to five seconds
+of the same kind in the same repository within five seconds is required. For a
+commit, the trailer always wins over shell attribution. A push that matches a
+shell result is credited to the session that ran it, because the trailer names
+the author of the tip, who may be another session after a rebase. Events may wait up to five seconds
 for a tool result from the next poll; unmatched shell evidence is emitted as a
 fallback (including repositories with reflogs disabled). Ambiguous concurrent
 results are not used to guess a session. Pass `--no-git` to rely on shell output
