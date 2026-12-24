@@ -302,7 +302,13 @@ def _act_target_matches(
     # label ("submit" for a "Submit" button), but only when it is all the name
     # says: "click" must not pick "Click here to delete".
     label = name_tokens - _FILLER_WORDS - _ROLE_WORDS
-    if descriptive & name_tokens and label <= descriptive:
+    # "click the button": the lone action word is the verb, not a label, so a
+    # button named "Click" gets no head start over the page's other buttons.
+    first = next(
+        (w for w in re.findall(r"\w+", query.lower()) if w not in _FILLER_WORDS), ""
+    )
+    verb_only = bool(q_tokens & _ROLE_WORDS) and descriptive == {first}
+    if not verb_only and descriptive & name_tokens and label <= descriptive:
         return True
     role = element["role"].lower()
     return role in q_tokens and sum(e["role"].lower() == role for e in elements) == 1

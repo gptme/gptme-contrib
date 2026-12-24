@@ -725,6 +725,16 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
         ('- button "Delete account" [ref=e1]\n', "click the Delete project button"),
         # An action word is a label only when it is the whole label.
         ('- button "Click here to delete" [ref=e1]\n', "click"),
+        # A lone action word next to a role word is the verb, not a button's
+        # label: "click the button" must not pick the button named "Click".
+        (
+            '- button "Click" [ref=e1]\n- button "Delete" [ref=e2]\n',
+            "click the button",
+        ),
+        # A descriptive word naming something else refuses even a page's only
+        # button: the role-only fallback needs a query with no such word.
+        ('- button "Delete account" [ref=e1]\n', "click the wrong button"),
+        ('- button "Delete account" [ref=e1]\n', "click it"),
         # A locative word ("here") is not identifying either.
         (
             '- button "Click here to delete" [ref=e1]\n',
