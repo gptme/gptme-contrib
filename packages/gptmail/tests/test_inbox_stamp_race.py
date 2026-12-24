@@ -175,3 +175,28 @@ def test_stamp_returns_the_text_under_the_lock_not_the_one_read_before_it(
     assert "replied: true" in returned
     assert "read: true" in returned
     assert returned == path.read_text()
+
+
+def test_stamp_lock_that_is_a_fifo_is_refused_not_waited_on(tmp_path: Path) -> None:
+    """A planted FIFO must not hang every stamper on a blocking open."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    path = inbox / "m.md"
+    path.write_text(MESSAGE)
+    os.mkfifo(inbox / ".stamp.lock")
+
+    failed: list[BaseException] = []
+
+    def stamp() -> None:
+        try:
+            transport_agent.stamp_inbox_flags(path, {"read": True})
+        except OSError as err:
+            failed.append(err)
+
+    thread = threading.Thread(target=stamp, daemon=True)
+    thread.start()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive(), "stamping hung on a FIFO lock file"
+    assert len(failed) == 1
+    assert "read: false" in path.read_text()

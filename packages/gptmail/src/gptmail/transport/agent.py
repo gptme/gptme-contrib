@@ -255,8 +255,9 @@ def _stamp_lock_file(inbox: Path) -> Path:
             # A lock made while the inbox was still private stays 0600 after the
             # inbox is shared. Only its owner can widen it. Open without following
             # links, so a symlink planted by another inbox user is refused instead
-            # of having its target's mode changed.
-            lock_fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)
+            # of having its target's mode changed.  O_NONBLOCK keeps a planted FIFO
+            # from hanging the open.
+            lock_fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:
                 st = os.fstat(lock_fd)
                 if not stat.S_ISREG(st.st_mode):
