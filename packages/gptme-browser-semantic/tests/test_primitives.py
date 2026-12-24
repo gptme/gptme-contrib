@@ -745,6 +745,16 @@ def test_act_observed_form_fill_without_value_returns_clear_error(
             '- link "Home" [ref=e1]\n- link "About" [ref=e2]\n',
             "open link",
         ),
+        # Filler before the verb is not the opener: "and click the button"
+        # must not pick the button named "Click".
+        (
+            '- button "Click" [ref=e1]\n- button "Delete" [ref=e2]\n',
+            "and click the button",
+        ),
+        (
+            '- button "Click" [ref=e1]\n- button "Delete" [ref=e2]\n',
+            "to click the button",
+        ),
         # A descriptive word naming something else refuses even a page's only
         # button: the role-only fallback needs a query with no such word.
         ('- button "Delete account" [ref=e1]\n', "click the wrong button"),
@@ -804,6 +814,16 @@ def test_act_string_form_refuses_unnamed_element(
         (
             '- button "Submit" [ref=e1]\n- link "Home" [ref=e2]\n',
             "open link",
+            "[ref=e2]",
+        ),
+        (
+            '- link "Home" [ref=e1]\n- button "Delete account" [ref=e2]\n',
+            "and click the button",
+            "[ref=e2]",
+        ),
+        (
+            '- link "Home" [ref=e1]\n- button "Delete account" [ref=e2]\n',
+            "to click the button",
             "[ref=e2]",
         ),
         # The action word is itself the label.

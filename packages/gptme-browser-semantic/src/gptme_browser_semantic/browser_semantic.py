@@ -275,10 +275,6 @@ _FILLER_WORDS = frozenset(
 )
 
 
-# Words that can precede the verb of a request: "please click the button".
-_LEADING_WORDS = {"please", "then", "now"}
-
-
 def _act_target_matches(
     query: str, element: dict[str, Any], elements: list[dict[str, Any]]
 ) -> bool:
@@ -306,12 +302,13 @@ def _act_target_matches(
     # label ("submit" for a "Submit" button), but only when it is all the name
     # says: "click" must not pick "Click here to delete".
     label = name_tokens - _FILLER_WORDS - _ROLE_WORDS
+    # Skip filler so "and click the button" still sees click as the opener.
     # "click the button" / "click button": the opening action word is the
     # verb, not a label, so a button named "Click" gets no head start.
     # "submit button" / "the submit button": submit is the label. A role
     # word right after the opener blanks first only when that opener is
     # not a request verb.
-    words = [w for w in re.findall(r"\w+", query.lower()) if w not in _LEADING_WORDS]
+    words = [w for w in re.findall(r"\w+", query.lower()) if w not in _FILLER_WORDS]
     first = words[0] if words else ""
     if (
         len(words) > 1
