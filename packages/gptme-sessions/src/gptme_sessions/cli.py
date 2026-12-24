@@ -262,7 +262,9 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         record.duration_seconds = duration
         changed = True
 
-    for field in ("deliverables", "deliverable_details"):
+    # post_session stores resolved, trailer-reconciled commits for the other
+    # harnesses; appending raw extractor values would list a commit twice.
+    for field in ("deliverables", "deliverable_details") if record.harness in {"pi", "agy"} else ():
         values = result.get(field)
         if not isinstance(values, list):
             continue

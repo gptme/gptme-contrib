@@ -763,3 +763,35 @@ def test_sync_refresh_keeps_observed_zero_cost_of_token_only_refresh(tmp_path: P
     }
     after, _ = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
     assert (after.input_tokens, after.cost_usd) == (9000, 0.0)
+
+
+def test_sync_refresh_does_not_reappend_raw_deliverables_for_post_session_harnesses(
+    tmp_path: Path, monkeypatch
+):
+    """Consensus P1 on #3334: post_session stores resolved commits; a refresh must not
+    list the same commit again as the raw extractor placeholder."""
+    from gptme_sessions.record import SessionRecord
+
+    fake_file = tmp_path / "session.jsonl"
+    fake_file.write_text("{}\n{}\n")
+    resolved = "fix: thing (abcdef1234567890abcdef1234567890abcdef12)"
+    record = SessionRecord(
+        session_id="g3h4",
+        harness="claude-code",
+        model="m",
+        outcome="productive",
+        deliverables=[resolved],
+        deliverable_details=[{"sha": "abcdef1234567890abcdef1234567890abcdef12"}],
+        trajectory_path=str(fake_file),
+        trajectory_revision="dev:0:0:0",
+    )
+    extracted = {
+        "productive": True,
+        "deliverables": ["(commit output truncated) [main abcdef1] fix: thing"],
+        "deliverable_details": [{"summary": "raw"}],
+        "usage": {"model": "m", "input_tokens": 5},
+    }
+    after, _ = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
+    assert after.input_tokens == 5
+    assert after.deliverables == [resolved]
+    assert after.deliverable_details == [{"sha": "abcdef1234567890abcdef1234567890abcdef12"}]
