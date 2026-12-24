@@ -317,6 +317,15 @@ def cleanup_stale_agents(
             cleaned.append(status_file.stem)
             logger.warning(f"Removed corrupt agent status {status_file}: {e}")
 
+    # A writer killed between write and rename leaves its temp file behind.
+    cutoff = datetime.now(timezone.utc).timestamp() - timeout_minutes * 60
+    for tmp in agents_dir.glob(".*.status.*.tmp"):
+        try:
+            if tmp.stat().st_mtime < cutoff:
+                tmp.unlink(missing_ok=True)
+        except FileNotFoundError:
+            continue  # its writer just renamed it
+
     return cleaned
 
 

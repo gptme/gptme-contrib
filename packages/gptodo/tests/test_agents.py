@@ -1,6 +1,8 @@
 """Agent status files: atomic writes and malformed content (gptme/gptme-contrib#3787)."""
 
 import json
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -102,3 +104,20 @@ def test_null_timestamps_are_backfilled(tmp_path: Path) -> None:
     assert agents.cleanup_stale_agents(workspace=tmp_path) == []
     info = agents.update_agent_status("a1", "working", workspace=tmp_path)
     assert info is not None and info.started and info.last_heartbeat
+
+
+def test_cleanup_removes_only_old_orphaned_temp_files(tmp_path: Path) -> None:
+    agents.register_agent("a1", workspace=tmp_path)
+    status = _status_file(tmp_path)
+    # Named exactly as _write_status names them.
+    old = status.with_name(f".{status.name}.{'0' * 32}.tmp")
+    fresh = status.with_name(f".{status.name}.{'1' * 32}.tmp")
+    for tmp in (old, fresh):
+        tmp.write_text("{")
+    past = time.time() - 3600
+    os.utime(old, (past, past))
+
+    assert agents.cleanup_stale_agents(workspace=tmp_path) == []
+    assert not old.exists()
+    assert fresh.exists()  # a live writer may still be about to rename it
+    assert status.exists()
