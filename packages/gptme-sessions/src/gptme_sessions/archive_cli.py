@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sqlite3
 from pathlib import Path
 
 import click
@@ -148,7 +149,7 @@ def prune_command(
             )
         else:
             result = prune.prune_local_bundles(bundles, link_dirs=link_dirs, apply=apply)
-    except (archive.ArchiveError, session_index.SessionIndexError, OSError) as exc:
+    except (archive.ArchiveError, session_index.SessionIndexError, OSError, sqlite3.Error) as exc:
         raise click.ClickException(str(exc)) from exc
     if as_json:
         click.echo(json.dumps(dataclasses.asdict(result)))

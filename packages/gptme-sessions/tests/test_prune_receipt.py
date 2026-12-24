@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
@@ -549,3 +550,62 @@ def test_an_agy_companion_that_appeared_after_indexing_blocks_a_bundle_prune(
     assert result.sessions == 0
     assert "since it was indexed" in result.kept[str(files[0])]
     assert all(f.exists() for f in files)
+
+
+def test_a_transcript_written_while_others_are_removed_stays(
+    tmp_path: Path, paths: list[Path], index: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long prune must not delete the new turns of a session resumed meanwhile."""
+    receipt = _receipt(tmp_path, *paths)
+    real_unlink = os.unlink
+    removed: list[str] = []
+
+    def resume_the_other(path: str | Path, *a: object, **kw: object) -> None:
+        if not removed and Path(path) in paths:
+            other = next(p for p in paths if p != Path(path))
+            with open(other, "a") as f:
+                f.write('{"role": "user", "content": "one more thing"}\n')
+        removed.append(str(path))
+        real_unlink(path, *a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(prune.os, "unlink", resume_the_other)
+
+    result = prune_by_receipt(receipt, index=index, apply=True)
+
+    (kept,) = [p for p in paths if p.exists()]
+    assert "one more thing" in kept.read_text()
+    assert (result.sessions, result.files) == (1, 1)
+    assert result.kept == {str(kept): "changed while pruning"}
+    with closing(session_index.open_reader(index)) as conn:
+        archived = "SELECT path FROM sessions WHERE archived_at IS NOT NULL"
+        assert str(kept) not in {p for (p,) in conn.execute(archived)}
+
+
+@pytest.mark.parametrize("version", [True, 1.0, "1", None])
+def test_only_the_integer_version_is_a_receipt(
+    tmp_path: Path, paths: list[Path], version: object
+) -> None:
+    receipt = _receipt(tmp_path, *paths)
+    receipt.write_text(json.dumps({**json.loads(receipt.read_text()), "version": version}))
+    with pytest.raises(archive.ArchiveError, match="unsupported receipt version"):
+        read_receipt(receipt)
+
+
+def test_a_full_index_disk_is_a_plain_error_and_removes_nothing(
+    tmp_path: Path, paths: list[Path], index: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt = _receipt(tmp_path, *paths)
+
+    def full(*_: object) -> None:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(prune, "_mark_gone", full)
+    result = CliRunner().invoke(
+        cli,
+        ["prune", "--receipt", str(receipt), "--apply"],
+        env={"GPTME_SESSIONS_INDEX": str(index)},
+    )
+
+    assert result.exit_code == 1
+    assert "Error: database or disk is full" in result.output
+    assert all(p.exists() for p in paths)

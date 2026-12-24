@@ -200,7 +200,7 @@ def read_receipt(receipt: Path) -> dict[str, tuple[int, str]]:
     """
     try:
         data = json.loads(receipt.read_text(encoding="utf-8"))
-        if data["version"] != RECEIPT_VERSION:
+        if type(data["version"]) is not int or data["version"] != RECEIPT_VERSION:
             raise ArchiveError(f"{receipt}: unsupported receipt version {data['version']!r}")
         found: dict[str, tuple[int, str]] = {}
         for entry in data["files"]:
@@ -603,6 +603,13 @@ def _remove(plan: _Plan, result: PruneResult) -> None:
 
     done: set[Inode] = set()
     for unit_inodes in order.values():
+        # Again, right before the unlink: a large prune takes a while, and a session
+        # resumed meanwhile has turns that exist nowhere else.
+        pending = [i for i in unit_inodes if i not in held and i not in done]
+        if not all(_unchanged(p, plan.stats[i]) for i in pending for p in plan.names[i]):
+            for inode in pending:
+                result.kept.update(dict.fromkeys(plan.names[inode], "changed while pruning"))
+            continue
         broken = False
         for inode in unit_inodes:
             if inode in held or inode in done:
