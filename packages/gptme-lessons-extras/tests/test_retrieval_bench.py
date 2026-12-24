@@ -14,7 +14,14 @@ from gptme_lessons_extras.retrieval_bench import (
     main,
 )
 
+# Standalone copies (sdist, or the package alone) lack the gptme-contrib files read below.
+needs_contrib_checkout = pytest.mark.skipif(
+    Path(__file__).resolve().parents[2].name != "packages",
+    reason="needs a gptme-contrib checkout",
+)
 
+
+@needs_contrib_checkout
 def test_benchmark_queries_balanced_and_public() -> None:
     train = [q for q in BENCHMARK_QUERIES if q.split == "train"]
     val = [q for q in BENCHMARK_QUERIES if q.split == "val"]

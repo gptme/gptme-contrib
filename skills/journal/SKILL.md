@@ -36,6 +36,12 @@ printf '%s\n' '# Session notes' | \
 Use `JOURNAL_DATE=YYYY-MM-DD` when only the work day is known. Set
 `JOURNAL_ROOT` only when the journal is outside the current Git repository.
 If both `JOURNAL_DATE` and `JOURNAL_STARTED` are set, their dates must agree.
+With neither set, the helper takes the start of the current harness session's
+latest stretch of activity when it can (Claude Code: the session transcript, split
+at gaps over `JOURNAL_SESSION_GAP_H` hours, default 6). A past-midnight session
+keeps its start day; one resumed days later is filed under the resume day.
+Otherwise today. `journal-new.sh
+--started` prints that timestamp for a wrapper's own frontmatter.
 
 ## Preserve history
 

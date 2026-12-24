@@ -8,6 +8,15 @@ Public API
 bash_heredoc_write_paths(cmd) -> list[str]
     Paths written via heredoc in a Bash command (cat/tee with <<).
 
+non_scratch_heredoc_write_paths(cmd) -> list[str]
+    bash_heredoc_write_paths minus device/proc and /tmp scratch (but /tmp/worktrees/).
+
+heredoc_write_offset(cmd, path) -> int
+    Offset of the redirect that writes ``path``, or -1.
+
+shell_cwd_at(cmd, cwd, end=None) -> str | None
+    Directory the shell is in at offset ``end`` of cmd, after applying its cds.
+
 has_git_commit_command(cmd) -> bool
     True when cmd contains a git commit or git-safe-commit invocation.
 
@@ -255,6 +264,71 @@ _GIT_VALUE_OPTS_RE = r"(?:-C|-c|--git-dir|--work-tree|--namespace|--exec-path)"
 _GIT_OPTS = rf"(?:\s+{_GIT_VALUE_OPTS_RE}\s+\S+|\s+-{{1,2}}[A-Za-z][\w-]*(?:=\S+)?)*"
 _COMMIT_CMD_RE = re.compile(rf"\bgit{_GIT_OPTS}\s+commit\b|\bgit-safe-commit\b")
 _PUSH_CMD_RE = re.compile(rf"\bgit{_GIT_OPTS}\s+push\b")
+# Command-position variant for the no-tree-sitter fallback: `grep "git commit"` is no commit.
+# Command position = line start, after a separator/grouping char, or after a
+# compound keyword; env assignments and common wrappers may precede the command.
+_CMD_WRAPPERS = r"(?:(?:sudo|time|nice|env|command|exec)\s+|timeout\s+(?:-\S+\s+)*\d\S*\s+)*"
+# Compound keywords count only at command position themselves (`echo then
+# git commit` is an argument). Match against _mask_quoted(cmd) so separators
+# and keywords inside quoted arguments are not command position.
+_COMMIT_AT_CMD_POS_RE = re.compile(
+    r"(?:^|[;&|(\n{!])\s*(?:(?:if|while|until|then|do|else|elif)\s+)*"
+    r"""(?:\w+=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)*"""
+    + _CMD_WRAPPERS
+    + rf"(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)"
+)
+
+
+def _mask_quoted(cmd: str) -> str:
+    """Replace the contents of quoted spans with ``x``, keeping the quotes.
+
+    Length and unquoted text are preserved, so a ``;``, ``|`` or keyword inside
+    ``"..."``/``'...'`` can no longer look like command position, and a quoted
+    value with spaces becomes one ``\\S+`` token. Backslash-escaped characters are masked
+    too (outside single quotes); an unterminated quote masks to the end. A
+    ``$(...)`` inside double quotes is kept verbatim: it executes.
+    """
+    out: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if quote is None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < len(cmd):
+                # an escaped `;`/`|` is not a separator; `\<newline>` is a line
+                # continuation, i.e. plain whitespace (neither separator nor argument).
+                if cmd[i + 1] == "\n":
+                    out[-1] = " "
+                    out.append(" ")
+                else:
+                    out.append("x")
+                i += 1
+            elif ch in "'\"":
+                quote = ch
+        elif ch == quote:
+            out.append(ch)
+            quote = None
+        elif quote == '"' and cmd.startswith("$(", i):
+            # `"$(git commit ...)"` runs the commit: keep the substitution
+            # verbatim up to its matching `)` (unterminated: to the end).
+            out.append("$")
+            i += 1
+            depth = 0
+            while i < len(cmd):
+                depth += (cmd[i] == "(") - (cmd[i] == ")")
+                out.append(cmd[i])
+                i += 1
+                if depth == 0:
+                    break
+            continue
+        else:
+            if ch == "\\" and quote == '"' and i + 1 < len(cmd):
+                out.append("x")
+                i += 1
+            out.append("x")
+        i += 1
+    return "".join(out)
 
 
 def _re_heredoc_write_paths(cmd: str) -> list[str]:
@@ -291,6 +365,47 @@ def _filter_paths(raw: list[str]) -> list[str]:
     return out
 
 
+def non_scratch_heredoc_write_paths(cmd: str) -> list[str]:
+    """Return non-scratch file paths written via heredoc in a Bash command.
+
+    Excludes /dev/* and /tmp scratch (except /tmp/worktrees/, where real
+    feature work happens). Journal paths are returned too; callers route them.
+    """
+    found = [
+        path
+        for path in bash_heredoc_write_paths(cmd)
+        if not path.startswith("/dev/")
+        and not path.startswith("/proc/")
+        and not (path.startswith("/tmp/") and not path.startswith("/tmp/worktrees/"))
+    ]
+    # Deterministic order independent of the extractor (tree-sitter vs regex):
+    # order by first appearance in the command.
+    return sorted(found, key=cmd.find)
+
+
+def heredoc_write_offset(cmd: str, path: str) -> int:
+    """Offset of the redirect that writes *path* in a heredoc command, or -1.
+
+    The first verbatim occurrence of a path is not necessarily the redirect:
+    ``echo journal/a.md > /dev/null; cd sub && cat > journal/a.md <<EOF``
+    mentions it in an earlier statement that also redirects. Only an occurrence
+    that is the redirect's *target* (immediately after ``>``/``>>``, or a
+    ``tee`` argument) is the write, so a ``cd`` between the earlier mention and
+    the write still applies.
+    """
+    start = 0
+    while True:
+        i = cmd.find(path, start)
+        if i < 0:
+            return -1
+        prefix = cmd[:i]
+        stmt_start = max(prefix.rfind(c) for c in ";&|\n") + 1
+        stmt = prefix[stmt_start:]
+        if re.search(r">\s*[\"']?$", prefix) or re.match(rf"\s*{_CMD_WRAPPERS}tee\b", stmt):
+            return i
+        start = i + len(path)
+
+
 def bash_heredoc_write_paths(cmd: str) -> list[str]:
     """Return file paths written via heredoc (cat/tee + <<) in a Bash command.
 
@@ -319,7 +434,7 @@ def has_git_commit_command(cmd: str) -> bool:
     """
     if _TREE_SITTER_AVAILABLE:
         return _ts_has_git_commit(cmd)
-    return bool(_COMMIT_CMD_RE.search(cmd))
+    return bool(_COMMIT_AT_CMD_POS_RE.search(_mask_quoted(cmd)))
 
 
 def has_git_push_command(cmd: str) -> bool:
@@ -378,6 +493,43 @@ def _subshell_spans(cmd: str) -> list[tuple[int, int]]:
     return spans
 
 
+def shell_cwd_at(cmd: str, cwd: str | None, end: int | None = None) -> str | None:
+    """Working directory of the shell at offset ``end`` (default: end of cmd).
+
+    Starts at ``cwd`` and applies each top-level ``cd <dir>`` that executes
+    before ``end``, so relative steps resolve as the shell would. A ``cd``
+    inside a subshell that has already closed before ``end``, ``(cd x && make)``
+    or ``$(cd x; pwd)``, does not move the parent shell.
+
+    Returns ``None`` when the directory is unknown: after a ``cd`` whose target
+    needs expansion (``cd "$(git rev-parse --show-toplevel)"``, ``cd $WT``), until
+    a later absolute ``cd``. The analyzer cannot expand it the way the shell did.
+    """
+    end = len(cmd) if end is None else end
+    closed = [(a, b) for a, b in _subshell_spans(cmd) if b < end]
+    steps = [
+        m
+        for m in _CD_RE.finditer(cmd, 0, end)
+        # The cd itself must sit inside the subshell: in ``cd $(pwd)`` the span
+        # is only the cd's argument.
+        if not any(a <= m.start() and m.end() <= b for a, b in closed)
+    ]
+    here = cwd
+    unknown = False
+    for m in steps:
+        step = os.path.expanduser(_first_group(m))
+        if m.group(2) is None and ("$" in step or "`" in step):
+            here, unknown = None, True
+            continue
+        if unknown and not os.path.isabs(step):
+            continue
+        unknown = False
+        here = (
+            step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
+        )
+    return here
+
+
 def command_repo_dir(cmd: str, cwd: str | None = None) -> str | None:
     """Directory a command's ``git commit``/``git push`` runs in.
 
@@ -391,26 +543,18 @@ def command_repo_dir(cmd: str, cwd: str | None = None) -> str | None:
     line_start = cmd.rfind("\n", 0, git.start()) + 1 if git else 0
     stmt_start = max(cmd.rfind(c, line_start, end) for c in ";&|") + 1
     explicit = _GIT_C_RE.search(cmd, max(stmt_start, line_start), end)
-    git_start = git.start() if git else end
-    # A `cd` inside a subshell that closed before the git call, `(cd x && make)`
-    # or `$(cd x; pwd)`, does not move the parent shell.
-    closed = [(a, b) for a, b in _subshell_spans(cmd) if b < git_start]
-    steps = [
-        _first_group(m)
-        for m in _CD_RE.finditer(cmd, 0, git_start)
-        if not any(a < m.end() <= b for a, b in closed)
-    ]
-    if explicit:
-        steps.append(_first_group(explicit))
-    if not steps:
-        return cwd
-    here = cwd
-    for step in steps:
-        step = os.path.expanduser(step)
-        here = (
-            step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
-        )
-    return here
+    here = shell_cwd_at(cmd, cwd, git.start() if git else end)
+    if not explicit:
+        return here
+    step = os.path.expanduser(_first_group(explicit))
+    if explicit.group(2) is None and ("$" in step or "`" in step):
+        return None  # an unexpanded -C target (``git -C "$REPO"``) is unknown too
+    if here is None and shell_cwd_at(cmd, "/", git.start() if git else end) is None:
+        # An unknown ``cd`` (``cd $VAR``) left the directory unresolvable, so a
+        # relative ``-C`` has no base; keep it unknown, not a bare relative path.
+        # (Probing from a real base tells this apart from "no cwd supplied".)
+        return step if os.path.isabs(step) else None
+    return step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
 
 
 # ---------------------------------------------------------------------------
@@ -616,6 +760,201 @@ def _mask_substitutions(segment: str) -> str:
         out.append(c)
         i += 1
     return "".join(out)
+
+
+# ``xargs`` runs its command once per input batch, so it is a prefix too:
+# ``printf '5\n' | xargs -n1 sh -c 'gh pr comment "$1" ...' _`` posts.
+_CMD_PREFIXES = frozenset({"env", "command", "exec", "nohup", "sudo", "time", "timeout", "xargs"})
+# Per-prefix options that take a separate value (``env -u VAR``, ``sudo -u
+# user``, ``timeout -s KILL``, ``xargs -I {}``), so the value is not mistaken
+# for the program. ``sudo -k`` takes none, unlike ``timeout -k``.
+_PREFIX_VALUE_OPTS = {
+    "env": frozenset({"-u", "-C", "-S"}),
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"}),
+    "timeout": frozenset({"-s", "-k"}),
+    "xargs": frozenset({"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"}),
+}
+# Words that open a compound command; the command they guard follows them.
+_SHELL_KEYWORDS = frozenset({"(", "{", "!", "if", "then", "elif", "else", "while", "until", "do"})
+_INTERPRETERS = frozenset({"python", "python3", *_SHELLS})
+_UV_VALUE_OPTS = frozenset({"--package", "--with", "--project", "--directory", "--python"})
+
+
+def _command_words(segment: str, keep_interpreter: bool = False) -> list[str]:
+    """Words of the command a segment runs, from its program name onwards.
+
+    Skips assignments (``GH_TOKEN=x``), grouping, common prefixes (``timeout
+    30``, ``env``) and interpreters with their options (``python3``, ``bash``,
+    ``uv run --no-sync``), so ``uv run python3 scripts/x.py`` yields
+    ``["scripts/x.py", ...]``. Quoted text stays one word, so a script name
+    mentioned in ``grep 'x.py'`` is an argument, never the program. With
+    ``keep_interpreter`` the words start at the interpreter instead.
+    """
+    words = _shell_tokens(_mask_substitutions(segment))
+    i = 0
+    while i < len(words):
+        word = words[i]
+        name = word.rsplit("/", 1)[-1]
+        if word in _SHELL_KEYWORDS or re.match(r"^\w+=", word):
+            i += 1
+        elif name in _CMD_PREFIXES:
+            value_opts = _PREFIX_VALUE_OPTS.get(name, frozenset())
+            i += 1
+            while i < len(words) and (words[i].startswith("-") or words[i][:1].isdigit()):
+                i += 2 if words[i] in value_opts else 1
+        elif name == "uv" and words[i + 1 : i + 2] == ["run"]:
+            i += 2
+            while i < len(words) and words[i].startswith("-"):
+                i += 2 if words[i] in _UV_VALUE_OPTS else 1
+        elif name in _INTERPRETERS and i + 1 < len(words):
+            if keep_interpreter:
+                return words[i:]
+            i += 1
+            while i < len(words) and words[i][:1] in ("-", "+"):
+                opt = words[i]
+                if name in _SHELLS and opt in ("-o", "+o", "-O", "+O"):
+                    # ``bash -o noexec`` only parses; other options take a value.
+                    if opt == "-o" and words[i + 1 : i + 2] == ["noexec"]:
+                        return []
+                    i += 2
+                    continue
+                if name in _SHELLS and opt[0] == "-" and not opt.startswith("--") and "n" in opt:
+                    return []  # ``bash -n`` checks syntax without running anything
+                i += 1
+        else:
+            return words[i:]
+    return []
+
+
+def _is_redirect_amp(tokens: list[str], i: int) -> bool:
+    """A lone ``&`` in ``2>&1``/``>&2`` (after ``>``/``<``) or ``&>file`` is not a background."""
+    return tokens[i] == "&" and (
+        tokens[i - 1].endswith((">", "<"))
+        or (i + 1 < len(tokens) and tokens[i + 1].startswith(">"))
+    )
+
+
+_PR_CREATE_WRAPPER = "safe-pr-create.sh"
+# Pipes that only trim the creation output (`... 2>&1 | tail -3`).
+_OUTPUT_TRIMMERS = ("tail", "head", "cat")
+_TRIMMER_VALUE_OPTS = {
+    "head": frozenset({"-n", "--lines", "-c", "--bytes"}),
+    "tail": frozenset({"-n", "--lines", "-c", "--bytes", "-s", "--sleep-interval", "--pid"}),
+    "cat": frozenset(),
+}
+_CMD_BOUNDARIES = ("", ";", "&", "&&", "||", "|", ")")
+# Output redirections (`2>/dev/null`, `>>log`, `2>`) leave the trimmer reading stdin.
+_OUTPUT_REDIRECT = re.compile(r"^\d*>>?(.*)$")
+
+
+def _trimmer_uses_stdin_only(trimmer: str, args: list[str]) -> bool:
+    """True when an output trimmer reads only stdin (no file operands)."""
+    # Any input redirection, even glued to another token, replaces stdin.
+    if any("<" in arg for arg in args):
+        return False
+    value_opts = _TRIMMER_VALUE_OPTS.get(trimmer, frozenset())
+    i = 0
+    end_of_opts = False
+    while i < len(args):
+        arg = args[i]
+        if end_of_opts:
+            if arg != "-":
+                return False
+            i += 1
+            continue
+        if arg == "--":
+            end_of_opts = True
+            i += 1
+            continue
+        redirect = _OUTPUT_REDIRECT.match(arg)
+        if redirect:
+            # `2> file` carries its target in the next token.
+            i += 1 if redirect.group(1) else 2
+            continue
+        if arg in value_opts:
+            if i + 1 >= len(args):
+                return False
+            i += 2
+            continue
+        if arg == "-" or arg.startswith("-"):
+            i += 1
+            continue
+        return False
+    return True
+
+
+def _raw_tokens(command: str) -> list[str]:
+    """Tokens with quotes and backslashes kept, to tell a quoted ``'>f'`` from a redirect."""
+    try:
+        lexer = shlex.shlex(command, posix=False, punctuation_chars=";&|()\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        return list(lexer)
+    except ValueError:
+        return []
+
+
+def has_pr_create_command(command: str) -> bool:
+    """Conservatively recognize ``gh pr create`` or ``safe-pr-create.sh`` as the final command.
+
+    Heredocs and mixed-command output cannot establish which command produced
+    a URL. Prefer missing ambiguous evidence to crediting a read-only lookup.
+    """
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    # A real heredoc is an unquoted `<<WORD` token; `--body "$(cat <<'EOF'...)"` is one quoted token.
+    if any(token.startswith("<<") for token in tokens):
+        return False
+    # posix=True strips quotes, so `cat '>f'` (file operand) looks like `cat >f`
+    # (redirect). Judge trimmer arguments on the quote-preserving tokens.
+    # If the two lexers disagree on token boundaries, positions cannot be mapped:
+    # fail closed (no trimmer is credited) rather than guess.
+    raw = _raw_tokens(command)
+    raw_ok = len(raw) == len(tokens)
+    for pos in range(len(tokens)):
+        if tokens[pos : pos + 3] == ["gh", "pr", "create"]:
+            index, width = pos, 3
+        elif tokens[pos].rsplit("/", 1)[-1] == _PR_CREATE_WRAPPER:
+            # ``bash /path/safe-pr-create.sh`` starts at the interpreter.
+            index = pos - 1 if pos and tokens[pos - 1].rsplit("/", 1)[-1] in ("bash", "sh") else pos
+            width = pos - index + 1
+        else:
+            continue
+        # Only a silent directory change may precede creation. Arbitrary prior
+        # commands can print existing PR URLs into the same successful result.
+        prefix = tokens[:index]
+        if prefix and not (
+            len(prefix) == 3
+            and prefix[0] == "cd"
+            and prefix[1].startswith("/")
+            and prefix[2] in (";", "&&", "\n")
+        ):
+            continue
+        end = index + width
+        while end < len(tokens) and (
+            _is_redirect_amp(tokens, end) or tokens[end].strip("\n") not in _CMD_BOUNDARIES
+        ):
+            end += 1
+        cmd_end, rest = end, tokens[end:]
+        if rest[:1] == ["|"] and rest[1:2] and rest[1] in _OUTPUT_TRIMMERS:
+            trimmer = rest[1]
+            trimmer_end = end + 2
+            while (
+                trimmer_end < len(tokens) and tokens[trimmer_end].strip("\n") not in _CMD_BOUNDARIES
+            ):
+                trimmer_end += 1  # the trimmer's own arguments
+            if raw_ok and _trimmer_uses_stdin_only(trimmer, raw[end + 2 : trimmer_end]):
+                rest = tokens[trimmer_end:]
+        if "--dry-run" not in tokens[index:cmd_end] and all(
+            not token.strip(";\n") for token in rest
+        ):
+            return True
+    return False
 
 
 def _paren_delta(tok: str) -> int:

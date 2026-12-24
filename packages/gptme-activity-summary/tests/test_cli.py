@@ -1,5 +1,6 @@
 """Tests for the activity summary CLI."""
 
+from pathlib import Path
 from typing import NoReturn
 
 import click
@@ -167,3 +168,28 @@ def test_daily_missing_claude_is_a_clean_cli_error(monkeypatch):
     assert result.exit_code == 1
     assert "claude not found: install the Claude Code CLI" in result.output
     assert isinstance(result.exception, SystemExit)
+
+
+def test_stats_counts_per_day_journal_directories(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    journal = tmp_path / "journal"
+    for name in (
+        "2026-12-18-flat.md",
+        "2026-12-19/a.md",
+        "2026-12-20/b.md",
+        "2026-12-20/c.md",
+        "drafts/ignored.md",
+    ):
+        (journal / name).parent.mkdir(parents=True, exist_ok=True)
+        (journal / name).write_text("x")
+    monkeypatch.setattr(cli_module, "JOURNAL_DIR", journal)
+    monkeypatch.setattr(cli_module, "SUMMARIES_DIR", tmp_path / "summaries")
+
+    result = CliRunner().invoke(cli_module.cli, ["stats"])
+
+    assert result.exit_code == 0
+    assert "Total entries: 4" in result.output
+    assert "Unique dates: 3" in result.output
+    assert "Date range: 2026-12-18 to 2026-12-20" in result.output
+    assert "  2026-12-20: 2 entries" in result.output

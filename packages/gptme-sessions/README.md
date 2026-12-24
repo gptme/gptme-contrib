@@ -40,6 +40,8 @@ first).
 
 ```bash
 gptme-sessions discover --since 7d    # find trajectories on this machine (read-only)
+gptme-sessions discover --since 30d --cc-newest 100  # open only the newest Claude Code transcripts
+gptme-sessions active --json          # running sessions now: one row per top-level session, subagents nested
 gptme-sessions sync --since 14d       # import them into the store (idempotent, deduplicates)
 gptme-sessions                        # 30-day summary
 gptme-sessions query --model opus --since 7d
@@ -158,6 +160,9 @@ gptme-sessions sync --dry-run
 # Amend a record after the fact (ID prefix match)
 gptme-sessions annotate a1b2c3d4 --outcome productive --add-deliverable pr#42
 gptme-sessions annotate a1b2 --duration 3600 --token-count 50000
+# Spend outside model calls (e.g. media generation on another key); `cost`
+# reports it separately from model spend, plus a combined total
+gptme-sessions annotate a1b2 --extra-cost media=2.40 --extra-cost tts=0.30
 ```
 
 `post-session --harness` accepts `gptme`, `claude-code`, `codex`, `copilot-cli`, `pi` and `agy`.
@@ -201,7 +206,11 @@ Both reports count unique analyzed files after filtering. Files from other
 harnesses count under `harness_filtered` before child or turn exclusions.
 A matching file with only excluded turns still contributes to prompt
 exclusion counts. Reasoning additionally separates files with no matching
-model from unreadable, unsupported or empty files.
+model from unreadable, unsupported or empty files. In both JSON reports,
+`files` plus the sum of `file_exclusions` accounts for every supplied path,
+including duplicates. An empty file has no parsed rows. A reasoning input
+with rows but no observation units counts under `no_observations`.
+The prompt report's `excluded` also includes individual turn exclusions.
 
 #### Reading a transcript
 
@@ -257,7 +266,9 @@ text counts as hidden. Unmarked responses may have no reasoning or no record.
   Hidden portions can bias them. Signal buckets cover whole matching responses
   and can overlap. A dash or null means no usable measurement.
 - Codex usage comes from the last cumulative total. It stays separate from
-  topic estimates, with mixed-model totals left unattributed. Words count
+  topic estimates, with mixed-model totals left unattributed. With `--model`,
+  `unattributed_tokens` covers the entire mixed session whenever any model
+  matches. Totals can overlap across filtered runs. Words count
   runs of Unicode word characters. Language, tokenizer, task mix and visibility
   all affect comparisons. The counts measure wording, not mental states.
 
@@ -316,6 +327,7 @@ and time spent thinking away from the keyboard. It never changes source labels.
 
 ```bash
 gptme-sessions index                              # build or update; re-reads only changed files
+gptme-sessions index --root codex=~/arena/run1    # this run scans that root instead of the default codex root
 gptme-sessions search 'why "merge queue" draft'   # ranked excerpts, each with a citation
 gptme-sessions read 2026-03-01-dancing-fish:42    # verbatim turns around that citation
 gptme-sessions read a1b2c3d4 --around 42 --window 5
@@ -587,9 +599,11 @@ adapters:
 
 - **Transcript layer (read-only).** Finds harness session files and reads them:
   `discovery`, `trajectory` (`parse_trajectory`, `detect_format`), `transcript`
-  (`read_transcript`), `transcript_source`, `session_tree`, `search`, the per-harness readers
-  `agy`/`agy_transcript`/`pi`, and the `atif`/`letta` exporters. It never writes a file or a
-  record, and it imports nothing from the other side.
+  (`read_transcript`), `transcript_source`, `session_tree`, `search`, `session_index`,
+  `github_refs`, `shell_parse`, the per-harness readers
+  `agy`/`agy_transcript`/`pi`, and the `atif`/`letta` exporters. It never writes a
+  session-record, and it imports nothing from the other side. `session_index` keeps a
+  derived SQLite cache of transcripts that `gptme-sessions index` can rebuild.
 - **Records, analytics and run-loop ops (write).** The session-record ledger (`record`,
   `store`), grading and analysis (`signals`, `judge`, `classification`, `harm_detect`, `spans`,
   `cost`, `attribution`, `blame`) and agent run-loop helpers (`post_session`, `journal_path`,
@@ -599,8 +613,12 @@ adapters:
   `classify --update-store`. Commands that only write an output file (`export --output`,
   `cost-attribution --output-jsonl/--output-markdown`) are reports, not ledger writers.
 
-`tests/test_transcript_layer_imports.py` enforces the boundary. Old import paths
-(`gptme_sessions.signals.parse_trajectory`, `detect_format`, `extract_usage_pi`) keep working.
+`tests/test_transcript_layer_imports.py` enforces the boundary. `import gptme_sessions`
+loads only the transcript layer; names from the other side (`SessionStore`, `post_session`,
+`grade_signals`, ...) are imported on first use, so a build that vendors or imports the
+reader never loads them (`tests/test_package_lazy_exports.py`). Old import paths
+(`gptme_sessions.signals.parse_trajectory`, `detect_format`, `extract_usage_pi`,
+`_codex_output_metadata`, `_command_words`) keep working.
 
 ## Where trajectories are discovered
 

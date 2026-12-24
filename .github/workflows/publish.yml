@@ -7,19 +7,37 @@ on:
       - 'gptmail-v[0-9]*'
       - 'gptme-rag-v[0-9]*'
       - 'gptme-redact-v[0-9]*'
+      # gptme-wisdom-mcp depends on gptme-wisdom: publish gptme-wisdom first.
+      - 'gptme-wisdom-v[0-9]*'
       - 'gptme-wisdom-mcp-v[0-9]*'
       - 'aw-watcher-agent-v[0-9]*'
+      # gptme-sessions[cost] depends on gptme-usage: publish gptme-usage first.
+      - 'gptme-usage-v[0-9]*'
+      - 'gptme-sessions-v[0-9]*'
 
 jobs:
-  publish:
+  # Three jobs, split by what code they run:
+  #   build   - builds the wheel and records its hashes; no third-party code runs
+  #             after the build, and it holds contents:read only.
+  #   smoke   - installs the wheel with its unpinned dependency tree from PyPI.
+  #             It gets permissions: {}, so it holds no GITHUB_TOKEN. The runner's
+  #             Actions runtime token is still readable there and can overwrite
+  #             the `dist` artifact; what protects publish is its hash check.
+  #   publish - holds the OIDC token, downloads dist and refuses to upload unless
+  #             the files match the hashes `build` recorded.
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
-      id-token: write  # Required for PyPI trusted publishing (OIDC)
-    environment: pypi
+      contents: read
+    outputs:
+      package: ${{ steps.parse.outputs.package }}
+      dist_sha256: ${{ steps.hash.outputs.dist_sha256 }}
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Parse package name from tag
         id: parse
@@ -32,9 +50,10 @@ jobs:
           echo "Publishing $PKG version $VERSION"
 
       - name: Verify package and version
+        env:
+          PKG: ${{ steps.parse.outputs.package }}
+          VERSION: ${{ steps.parse.outputs.version }}
         run: |
-          PKG="${{ steps.parse.outputs.package }}"
-          VERSION="${{ steps.parse.outputs.version }}"
           if [ ! -d "packages/$PKG" ]; then
             echo "Error: packages/$PKG does not exist"
             exit 1
@@ -46,7 +65,7 @@ jobs:
           fi
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
         with:
           # Release job: never restore a cache into the PyPI publish path.
           enable-cache: false
@@ -59,11 +78,183 @@ jobs:
       - name: Build package
         working-directory: packages/${{ steps.parse.outputs.package }}
         # uv's workspace default is the root dist/, not this package's dist/.
-        # Keep artifacts beside the publish step's working directory.
+        # Keep artifacts in the package-local dist that the next step uploads.
         run: uv build --out-dir dist
 
+      - name: Verify dist contains LICENSE
+        working-directory: packages/${{ steps.parse.outputs.package }}/dist
+        env:
+          PKG: ${{ steps.parse.outputs.package }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          pkg = os.environ["PKG"]
+          # Opt-in per package. Most publish.yml packages still ship no license
+          # text, so failing unconditionally would block their releases (the
+          # tag would have to be deleted and re-pushed). A package-local
+          # LICENSE*/COPYING* turns the gate on for that package: adding the
+          # file is the entire opt-in, no list to maintain here.
+          local = [
+              p
+              for p in Path("..").glob("*")
+              if p.is_file() and p.name.startswith(("LICENSE", "COPYING"))
+          ]
+          if not local:
+              print(
+                  f"::notice::packages/{pkg} ships no package-local LICENSE; "
+                  "skipping the dist license check"
+              )
+              raise SystemExit(0)
+
+          whls = list(Path(".").glob("*.whl"))
+          sdists = list(Path(".").glob("*.tar.gz"))
+          assert len(whls) == 1 and len(sdists) == 1, (whls, sdists)
+
+          with zipfile.ZipFile(whls[0]) as zf:
+              wlic = [n for n in zf.namelist() if ".dist-info/licenses/" in n]
+          assert wlic, f"{whls[0].name} ships no dist-info/licenses/* file (add package-local LICENSE)"
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              slic = [
+                  n
+                  for n in tf.getnames()
+                  if len(Path(n).parts) == 2 and Path(n).parts[1].startswith(("LICENSE", "COPYING"))
+              ]
+          assert slic, f"{sdists[0].name} ships no top-level LICENSE file (add package-local LICENSE)"
+          print(f"Verified license files: wheel={wlic}, sdist={slic}")
+          PY
+
+      - name: Record dist hashes
+        id: hash
+        # The publish job re-checks the downloaded files against this output.
+        working-directory: packages/${{ steps.parse.outputs.package }}/dist
+        run: |
+          {
+            echo "dist_sha256<<HASHES_EOF"
+            sha256sum -- *
+            echo "HASHES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: packages/${{ steps.parse.outputs.package }}/dist/*
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    # The wheel smoke test can install heavy extras (gptme-rag[full] pulls torch).
+    timeout-minutes: 30
+    # No token at all: this job runs the unpinned dependency tree.
+    permissions: {}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
+        with:
+          enable-cache: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download dist
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Smoke-test the built wheel
+        # Install only the wheel (dependencies from PyPI, as a user gets them) and
+        # run each console script with --help. An unpublished sibling dependency
+        # or a CLI that crashes on install fails here instead of after upload.
+        # [tool.gptme-contrib] smoke_extras names extras the scripts need.
+        env:
+          PKG: ${{ needs.build.outputs.package }}
+        run: |
+          uv venv /tmp/wheel-smoke --python 3.12
+          py=/tmp/wheel-smoke/bin/python
+          # Read metadata with the venv python in its own step: a failing $(...)
+          # inside a for-list would not trip bash -e.
+          extras=$("$py" -c 'import sys, tomllib; d = tomllib.load(open(f"packages/{sys.argv[1]}/pyproject.toml", "rb")); print(",".join(d.get("tool", {}).get("gptme-contrib", {}).get("smoke_extras", [])))' "$PKG")
+          scripts=$("$py" -c 'import sys, tomllib; print(" ".join(tomllib.load(open(f"packages/{sys.argv[1]}/pyproject.toml", "rb"))["project"].get("scripts", {})))' "$PKG")
+          all_extras=$("$py" -c 'import sys, tomllib; print(",".join(tomllib.load(open(f"packages/{sys.argv[1]}/pyproject.toml", "rb"))["project"].get("optional-dependencies", {})))' "$PKG")
+          whl=$(ls dist/*.whl)
+          # Every declared extra must resolve from PyPI, so a release whose extra
+          # names an unpublished sibling (gptme-sessions[cost] before gptme-usage)
+          # fails here. Resolve only: installing them all would pull every heavy
+          # extra.
+          if [ -n "$all_extras" ]; then
+            uv pip install --dry-run --python "$py" "${whl}[$all_extras]"
+          fi
+          uv pip install --python "$py" "${whl}${extras:+[$extras]}"
+          # Import every top-level module/package shipped in the wheel so
+          # script-less packages (e.g. gptme-usage) are still smoke-tested.
+          "$py" -I - "$whl" <<'PY'
+          import importlib, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              mods = sorted({
+                  (p.split("/", 1)[0] if "/" in p else p[:-3])
+                  for p in zf.namelist()
+                  if not p.split("/", 1)[0].endswith((".dist-info", ".data"))
+                  and p.endswith(".py")
+              })
+          assert mods, f"No importable top-level modules found in {sys.argv[1]}"
+          for m in mods:
+              importlib.import_module(m)
+          print("Imported top-level modules:", ", ".join(mods))
+          PY
+          for s in $scripts; do
+            echo "::group::$s --help"
+            "/tmp/wheel-smoke/bin/$s" --help
+            echo "::endgroup::"
+          done
+
+  publish:
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write  # Required for PyPI trusted publishing (OIDC)
+    environment: pypi
+
+    steps:
+      - name: Install uv
+        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
+        with:
+          # Release job: never restore a cache into the PyPI publish path.
+          enable-cache: false
+
+      - name: Download dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+
+      - name: Verify dist matches the hashes recorded by build
+        # `smoke` runs third-party code that can reach the runtime token and
+        # overwrite the artifact, so this check is the protection: publish ships
+        # exactly what `build` hashed, with no extra or missing files.
+        env:
+          EXPECTED: ${{ needs.build.outputs.dist_sha256 }}
+        run: |
+          cd dist
+          printf '%s\n' "$EXPECTED" | sha256sum --check --strict -
+          test "$(ls -A | wc -l)" = "$(printf '%s\n' "$EXPECTED" | wc -l)"
+
       - name: Publish to PyPI
-        working-directory: packages/${{ steps.parse.outputs.package }}
+        # uv publish uploads dist/* from the working directory.
         # Auth via PyPI trusted publishing (OIDC) — no token needed
         # Configured at: https://pypi.org/manage/project/<name>/settings/publishing/
         run: uv publish --trusted-publishing always

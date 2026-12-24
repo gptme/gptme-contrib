@@ -4,510 +4,19 @@
 
 {% block extra_head %}{% if feed_url %}<link rel="alternate" type="application/atom+xml" title="{{ workspace_name }} Journal" href="{{ feed_url }}">{% endif %}{% endblock %}
 
-{% block extra_style %}
-.container {
-  max-width: 1400px;
-  margin: 0 auto;
-  padding: 2rem 1.5rem;
-}
 
-header h1 {
-  font-size: 1.75rem;
-  font-weight: 600;
-}
-header h1 span { color: var(--text-dim); font-weight: 400; }
-header p { color: var(--text-dim); margin-top: 0.25rem; }
+{% block breadcrumb %}<h1 class="brand"><a href="index.html">{{ workspace_name }}</a> <span class="brand-kind">workspace</span></h1>
+<nav class="links" aria-label="Workspace links">{% if gh_repo_url %}<a href="{{ gh_repo_url }}">GitHub</a>{% endif %}{% if agent_urls %}{% for name, url in agent_urls.items() %}<a href="{{ url }}">{{ name }}</a>{% endfor %}{% endif %}</nav>{% endblock %}
 
-/* Stats grid */
-.stats {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  gap: 1rem;
-  margin-bottom: 2.5rem;
-}
-.stat-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 1.25rem;
-  text-align: center;
-}
-.stat-card .number {
-  font-size: 2rem;
-  font-weight: 700;
-  color: var(--accent);
-}
-.stat-card .label {
-  font-size: 0.85rem;
-  color: var(--text-dim);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-}
-
-/* Layout */
-.dashboard-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 280px;
-  gap: 2rem;
-  align-items: start;
-}
-.dashboard-main {
-  min-width: 0;
-}
-.dashboard-nav {
-  order: 2;
-  position: sticky;
-  top: 1.5rem;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 1rem;
-}
-.dashboard-nav h2 {
-  font-size: 1rem;
-  margin: 0 0 0.75rem;
-  padding: 0;
-  border: none;
-}
-.dashboard-nav-group + .dashboard-nav-group {
-  margin-top: 1rem;
-  padding-top: 1rem;
-  border-top: 1px solid var(--border);
-}
-.dashboard-nav-group-title {
-  font-size: 0.75rem;
-  font-weight: 500;
-  margin: 0 0 0.5rem;
-  color: var(--text-dim);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-}
-.dashboard-nav-links {
-  display: flex;
-  flex-direction: column;
-  gap: 0.35rem;
-}
-.dashboard-nav-links a {
-  display: flex;
-  justify-content: space-between;
-  gap: 0.75rem;
-  text-decoration: none;
-  color: var(--text-dim);
-  border-radius: 6px;
-  padding: 0.35rem 0.5rem;
-}
-.dashboard-nav-links a:hover {
-  background: var(--accent-dim);
-  color: var(--text);
-}
-.dashboard-nav-links .nav-count {
-  color: var(--accent);
-  font-size: 0.8rem;
-}
-
-/* Active nav link */
-.dashboard-nav-links a.nav-active {
-  background: var(--accent-dim);
-  color: var(--accent);
-  font-weight: 500;
-}
-
-/* Sections */
-section {
-  margin-bottom: 2.5rem;
-  scroll-margin-top: 1rem;
-}
-section h2 {
-  font-size: 1.25rem;
-  font-weight: 600;
-  margin-bottom: 1rem;
-  padding-bottom: 0.5rem;
-  border-bottom: 1px solid var(--border);
-}
-section h2 .count-badge {
-  font-size: 0.85rem;
-  font-weight: 400;
-  color: var(--text-dim);
-}
-
-/* Tables */
-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 0.9rem;
-}
-th, td {
-  text-align: left;
-  padding: 0.6rem 0.75rem;
-  border-bottom: 1px solid var(--border);
-}
-th {
-  color: var(--text-dim);
-  font-weight: 500;
-  font-size: 0.8rem;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-}
-tr:hover { background: var(--accent-dim); }
-.task-hint { font-size: 0.8rem; color: var(--text-dim); margin-top: 0.2rem; }
-.filter-note { font-size: 0.85rem; color: var(--text-dim); margin: 0.25rem 0 0.5rem; }
-
-/* Tags */
-.tag {
-  display: inline-block;
-  font-size: 0.75rem;
-  padding: 0.15em 0.5em;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  color: var(--text-dim);
-  margin: 0.1em;
-}
-.tag-active { border-color: var(--green); color: var(--green); }
-.tag-deprecated { border-color: var(--orange); color: var(--orange); }
-.tag-medium { border-color: var(--orange); color: var(--orange); }
-.tag-category { border-color: var(--purple); color: var(--purple); }
-.tag-kind-lesson { border-color: var(--accent); color: var(--accent); }
-.tag-kind-skill { border-color: var(--cyan); color: var(--cyan); }
-.tag-source { border-color: var(--orange); color: var(--orange); font-style: italic; }
-.tag-healthy { border-color: var(--green); color: var(--green); }
-.tag-warning { border-color: var(--orange); color: var(--orange); }
-.tag-degraded { border-color: var(--red); color: var(--red); }
-.tag-unhealthy { border-color: var(--red); color: var(--red); background: rgba(231, 76, 60, 0.1); }
-.tag-failed { border-color: var(--red); color: var(--red); }
-.restart-btn {
-  background: none;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 1rem;
-  padding: 0.1rem 0.4rem;
-  color: var(--text);
-  transition: background 0.15s;
-}
-.restart-btn:hover { background: var(--surface); }
-.restart-btn-disabled { opacity: 0.3; cursor: not-allowed; font-size: 1rem; }
-.tag-err { border-color: var(--red); color: var(--red); }
-.tag-crit { border-color: var(--red); color: var(--red); background: rgba(231, 76, 60, 0.1); }
-.tag-emerg { border-color: var(--red); color: var(--red); background: rgba(231, 76, 60, 0.2); }
-.tag-alert { border-color: var(--red); color: var(--red); background: rgba(231, 76, 60, 0.15); }
-.tag-notice { border-color: var(--cyan); color: var(--cyan); }
-.tag-info { border-color: var(--text-dim); color: var(--text-dim); }
-.tag-debug { border-color: var(--border); color: var(--border); }
-
-/* Log table */
-#logs-table td { font-family: monospace; font-size: 0.82rem; }
-#logs-table td:last-child { white-space: pre-wrap; word-break: break-all; }
-.logs-link { color: var(--accent); cursor: pointer; font-size: 0.8rem; text-decoration: none; }
-.logs-link:hover { text-decoration: underline; }
-
-/* Category bar chart (compact) */
-.cat-chart {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  margin-bottom: 1rem;
-}
-.cat-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.3rem;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 0.25rem 0.6rem;
-  font: inherit;
-  font-size: 0.8rem;
-  color: var(--text-dim);
-  cursor: pointer;
-}
-.cat-chip:hover, .cat-chip.active {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-.cat-chip .chip-count {
-  font-weight: 600;
-  color: var(--accent);
-}
-
-/* Filter */
-.filter-row {
-  display: flex;
-  gap: 0.5rem;
-  margin-bottom: 1rem;
-  flex-wrap: wrap;
-}
-.filter-btn {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 0.35rem 0.75rem;
-  color: var(--text-dim);
-  cursor: pointer;
-  font-size: 0.8rem;
-}
-.filter-btn:hover, .filter-btn.active {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-.filter-row select {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 0.35rem 0.75rem;
-  color: var(--text-dim);
-  font-size: 0.8rem;
-  cursor: pointer;
-}
-.filter-row select:focus { border-color: var(--accent); color: var(--accent); outline: none; }
-
-/* Pagination */
-#sessions-pagination button {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 0.35rem 0.75rem;
-  color: var(--text-dim);
-  cursor: pointer;
-  font-size: 0.8rem;
-}
-#sessions-pagination button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
-#sessions-pagination button:disabled { opacity: 0.4; cursor: default; }
-
-/* Search */
-.search-box {
-  width: 100%;
-  max-width: 400px;
-  padding: 0.5rem 0.75rem;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  color: var(--text);
-  font-size: 0.9rem;
-  margin-bottom: 1rem;
-}
-.search-box::placeholder { color: var(--text-dim); }
-.search-box:focus { outline: none; border-color: var(--accent); }
-
-/* Global search modal */
-#search-overlay {
-  display: none;
-  position: fixed;
-  inset: 0;
-  background: rgba(0,0,0,0.7);
-  z-index: 1000;
-  align-items: flex-start;
-  justify-content: center;
-  padding-top: 10vh;
-}
-#search-overlay.open { display: flex; }
-#search-modal {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  width: 100%;
-  max-width: 620px;
-  box-shadow: 0 8px 32px rgba(0,0,0,0.5);
-  overflow: hidden;
-}
-#search-input-wrap {
-  display: flex;
-  align-items: center;
-  padding: 0.75rem 1rem;
-  border-bottom: 1px solid var(--border);
-  gap: 0.5rem;
-}
-#search-input-wrap svg { color: var(--text-dim); flex-shrink: 0; }
-#global-search-input {
-  flex: 1;
-  background: transparent;
-  border: none;
-  color: var(--text);
-  font-size: 1rem;
-  outline: none;
-}
-#global-search-input::placeholder { color: var(--text-dim); }
-#search-type-filter {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  color: var(--text);
-  font-size: 0.8rem;
-  padding: 0.2rem 0.4rem;
-}
-#search-results-area {
-  max-height: 60vh;
-  overflow-y: auto;
-}
-.search-result {
-  display: block;
-  padding: 0.75rem 1rem;
-  text-decoration: none;
-  color: var(--text);
-  border-bottom: 1px solid var(--border);
-}
-.search-result:hover, .search-result.selected { background: var(--code-bg); }
-.search-result:last-child { border-bottom: none; }
-.search-result-top { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.25rem; }
-.search-result-title { font-weight: 500; }
-.search-badge {
-  font-size: 0.7rem;
-  padding: 0.1rem 0.4rem;
-  border-radius: 3px;
-  background: var(--accent-dim, rgba(88,166,255,0.15));
-  color: var(--accent);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-}
-.search-badge-source { background: var(--code-bg); color: var(--text-dim); margin-left: auto; }
-.search-result-excerpt { font-size: 0.82rem; color: var(--text-dim); white-space: pre-line; }
-#search-footer {
-  padding: 0.5rem 1rem;
-  font-size: 0.75rem;
-  color: var(--text-dim);
-  border-top: 1px solid var(--border);
-  display: flex;
-  justify-content: space-between;
-}
-.search-empty { padding: 2rem; text-align: center; color: var(--text-dim); }
-#search-btn {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  color: var(--text-dim);
-  cursor: pointer;
-  font-size: 0.8rem;
-  padding: 0.3rem 0.6rem;
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-}
-#search-btn:hover { border-color: var(--accent); color: var(--accent); }
-
-/* Rendered markdown content (About/README section) */
-.content { line-height: 1.6; }
-.content h1, .content h2 { font-size: 1.1rem; font-weight: 600; margin: 1rem 0 0.5rem; border-bottom: 1px solid var(--border); padding-bottom: 0.25rem; }
-.content h3 { font-size: 1rem; font-weight: 600; margin: 0.75rem 0 0.25rem; }
-.content p { margin: 0.5rem 0; }
-.content ul, .content ol { margin: 0.5rem 0; padding-left: 1.75rem; }
-.content li { margin: 0.2rem 0; }
-.content code { background: var(--code-bg); padding: 0.1em 0.3em; border-radius: 3px; font-size: 0.88em; font-family: monospace; }
-.content pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; padding: 0.75rem; overflow-x: auto; margin: 0.5rem 0; }
-.content pre code { background: none; padding: 0; }
-.content a { color: var(--accent); }
-.content blockquote { border-left: 3px solid var(--accent); padding-left: 0.75rem; color: var(--text-dim); margin: 0.5rem 0; }
-
-/* GitHub source link */
-.gh-link {
-  color: var(--text-dim);
-  font-size: 0.75rem;
-  text-decoration: none;
-  opacity: 0.6;
-}
-.gh-link:hover { opacity: 1; color: var(--accent); }
-
-/* Show more button */
-.show-more-btn {
-  display: block;
-  width: 100%;
-  padding: 0.6rem;
-  margin-top: 0.5rem;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  color: var(--accent);
-  cursor: pointer;
-  font-size: 0.85rem;
-  text-align: center;
-}
-.show-more-btn:hover {
-  background: var(--accent-dim);
-}
-
-/* Two-column layout for short sections */
-.two-col {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 2rem;
-}
-.two-col section { margin-bottom: 0; }
-
-@media (max-width: 1100px) {
-  .dashboard-layout {
-    grid-template-columns: 1fr;
-  }
-  .dashboard-nav {
-    position: static;
-    order: unset;
-  }
-  .dashboard-nav-links {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  }
-}
-
-@media (max-width: 800px) {
-  .two-col { grid-template-columns: 1fr; }
-}
-
-@media (max-width: 600px) {
-  .stats { grid-template-columns: repeat(2, 1fr); }
-  table { font-size: 0.8rem; }
-  th, td { padding: 0.4rem 0.5rem; }
-}
-
-/* Activity heatmap */
-.heatmap-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
-.heatmap-month-labels {
-  display: flex;
-  gap: var(--hm-gap, 3px);
-  margin-bottom: var(--hm-gap, 3px);
-  font-size: 0.7rem;
-  color: var(--text-dim);
-}
-.heatmap-month-label { width: var(--hm-size, 12px); flex-shrink: 0; white-space: nowrap; overflow: visible; }
-.heatmap-grid { display: flex; gap: var(--hm-gap, 3px); }
-.heatmap-col { display: flex; flex-direction: column; gap: var(--hm-gap, 3px); }
-.heatmap-cell {
-  width: var(--hm-size, 12px);
-  height: var(--hm-size, 12px);
-  border-radius: 2px;
-  background: var(--border);
-  flex-shrink: 0;
-  cursor: default;
-}
-@media (max-width: 900px) {
-  .heatmap-wrap { --hm-size: 8px; --hm-gap: 2px; }
-}
-@media (max-width: 600px) {
-  .heatmap-wrap { --hm-size: 6px; --hm-gap: 1px; }
-}
-.heatmap-cell[data-level="1"] { background: #0e4429; }
-.heatmap-cell[data-level="2"] { background: #006d32; }
-.heatmap-cell[data-level="3"] { background: #26a641; }
-.heatmap-cell[data-level="4"] { background: #39d353; }
-.heatmap-legend {
-  display: flex;
-  align-items: center;
-  gap: 0.35rem;
-  margin-top: 0.5rem;
-  font-size: 0.75rem;
-  color: var(--text-dim);
-}
-{% endblock %}
-
-{% block content %}
-<header style="display:flex;align-items:flex-start;justify-content:space-between;gap:1rem;flex-wrap:wrap;">
-  <div>
-    <h1>{{ workspace_name }} <span>workspace</span></h1>
-    <p>A <a href="https://gptme.org">gptme</a> workspace dashboard{% if submodules %} (includes {{ submodules | join(', ') }}){% endif %}{% if gh_repo_url %} &middot; <a href="{{ gh_repo_url }}">GitHub</a>{% endif %}{% if agent_urls %}{% for name, url in agent_urls.items() %} &middot; <a href="{{ url }}">{{ name }}</a>{% endfor %}{% endif %}</p>
-  </div>
+{% block topbar_actions %}
   <button id="search-btn" onclick="openSearch()" title="Search workspace (/)">
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
     Search
-    <kbd style="font-size:0.7rem;opacity:0.7;">/</kbd>
+    <kbd>/</kbd>
   </button>
-</header>
+{% endblock %}
+
+{% block content %}
 
 <!-- Global search overlay -->
 <div id="search-overlay" role="dialog" aria-modal="true" aria-label="Search workspace" onclick="if(event.target===this)closeSearch()">
@@ -536,8 +45,9 @@ tr:hover { background: var(--accent-dim); }
   </div>
 </div>
 
-<!-- Stats -->
+<!-- Summary line + stats strip -->
 <div class="stats">
+  <span>A <a href="https://gptme.org">gptme</a> workspace{% if submodules %} (includes {{ submodules | join(', ') }}){% endif %}:</span>
   <div class="stat-card">
     <div class="number">{{ stats.total_lessons }}</div>
     <div class="label">Lessons</div>
@@ -598,27 +108,26 @@ tr:hover { background: var(--accent-dim); }
       </div>
     </div>
 
-    {% if tasks or sessions or journals or summaries or readme_html or core_files %}
     <div class="dashboard-nav-group">
       <h3 class="dashboard-nav-group-title">Content</h3>
       <div class="dashboard-nav-links">
+        {% if extra_pages %}<a href="#pages"><span>Pages</span><span class="nav-count">{{ extra_pages | length }}</span></a>{% endif %}
         {% if tasks %}<a href="#tasks"><span>Tasks</span><span class="nav-count">{{ stats.total_tasks }}</span></a>{% endif %}
-        {% if sessions %}<a href="#sessions"><span>Recent sessions</span><span class="nav-count">{{ stats.total_sessions }}</span></a>{% endif %}
-        {% if journals %}<a href="#journals"><span>Journal entries</span><span class="nav-count">{{ journals | length }}</span></a>{% endif %}
+        {% if sessions %}<a href="#sessions"><span>Sessions</span><span class="nav-count">{{ stats.total_sessions }}</span></a>{% endif %}
+        {% if journals %}<a href="#journals"><span>Journal</span><span class="nav-count">{{ journals | length }}</span></a>{% endif %}
         {% if summaries %}<a href="#summaries"><span>Summaries</span><span class="nav-count">{{ summaries | length }}</span></a>{% endif %}
         {% if readme_html or core_files %}<a href="#about"><span>Core Files</span>{% if core_files %}<span class="nav-count">{{ core_files | length }}</span>{% endif %}</a>{% endif %}
+        <a href="#guidance"><span>Lessons &amp; Skills</span><span class="nav-count">{{ stats.total_guidance }}</span></a>
       </div>
     </div>
-    {% endif %}
 
     <div class="dashboard-nav-group">
       <h3 class="dashboard-nav-group-title">Workspace</h3>
       <div class="dashboard-nav-links">
-        {% if codesize %}<a href="#codesize"><span>Code size</span></a>{% endif %}
         <a href="#packages"><span>Packages</span><span class="nav-count">{{ stats.total_packages }}</span></a>
         <a href="#plugins"><span>Plugins</span><span class="nav-count">{{ stats.total_plugins }}</span></a>
         {% if community_plugins %}<a href="#community-plugins"><span>Community</span><span class="nav-count">{{ stats.total_community_plugins }}</span></a>{% endif %}
-        <a href="#guidance"><span>Lessons &amp; Skills</span><span class="nav-count">{{ stats.total_guidance }}</span></a>
+        {% if codesize %}<a href="#codesize"><span>Code size</span></a>{% endif %}
       </div>
     </div>
   </aside>
@@ -737,7 +246,7 @@ tr:hover { background: var(--accent-dim); }
     </thead>
     <tbody></tbody>
   </table>
-  <div id="logs-status" style="text-align:center;padding:0.5rem;color:var(--text-dim);font-size:0.85rem"></div>
+  <div id="logs-status" class="section-note" style="text-align:center"></div>
 </section>
 
 <!-- Dynamic: Journals (shown when serve API is available and no static journals) -->
@@ -749,6 +258,24 @@ tr:hover { background: var(--accent-dim); }
       <tr><th>Date</th><th>Entry</th><th>Preview</th></tr>
     </thead>
     <tbody></tbody>
+  </table>
+</section>
+{% endif %}
+
+{% if extra_pages %}
+<!-- Pages published with the site ([dashboard] pages in gptme.toml) -->
+<section id="pages">
+  <h2>Pages <span class="count-badge">({{ extra_pages | length }})</span></h2>
+  <table id="pages-table" class="stack">
+    <tbody>
+    {% for page in extra_pages %}
+      <tr>
+        <td class="shrink"><a href="{{ page.page_url | urlencode }}">{{ page.title }}</a></td>
+        <td class="dim">{{ page.description }}</td>
+        <td class="when">{{ page.page_url }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
   </table>
 </section>
 {% endif %}
@@ -766,19 +293,19 @@ tr:hover { background: var(--accent-dim); }
     {% endfor %}
   </div>
   {% endif %}
-  <table id="tasks-table">
+  <table id="tasks-table" class="stack">
     <thead>
-      <tr><th>Title</th><th>State</th><th>Priority</th><th>Tags</th><th>Assigned</th>{% if gh_repo_url %}<th></th>{% endif %}</tr>
+      <tr><th>Title</th><th class="shrink">State</th><th class="shrink">Priority</th><th>Tags</th><th class="shrink">Assigned</th>{% if gh_repo_url %}<th></th>{% endif %}</tr>
     </thead>
     <tbody>
     {% for task in tasks %}
       <tr data-state="{{ task.state }}"{% if loop.index > 15 %} class="collapsed-row" style="display:none"{% endif %}>
         <td>
-          <strong><a href="{{ task.page_url }}">{{ task.title }}</a></strong>
+          <a href="{{ task.page_url }}">{{ task.title }}</a>
           {% if task.store %}<span class="tag tag-source">{{ task.store }}</span>{% endif %}
-          {% if task.state in ('active', 'ready_for_review') and task.next_action %}<div class="task-hint">→ {{ task.next_action }}</div>{% endif %}
-          {% if task.state == 'waiting' and task.waiting_for %}<div class="task-hint">⏳ {{ task.waiting_for }}</div>{% endif %}
-          {% if task.age_label %}<div class="task-hint">{{ task.age_label }}</div>{% endif %}
+          {% if task.state in ('active', 'ready_for_review') and task.next_action %}<span class="task-hint">→ {{ task.next_action }}</span>{% endif %}
+          {% if task.state == 'waiting' and task.waiting_for %}<span class="task-hint">⏳ {{ task.waiting_for }}</span>{% endif %}
+          {% if task.age_label %}<span class="task-hint age">{{ task.age_label }}</span>{% endif %}
         </td>
         <td><span class="tag {% if task.state in ('active', 'ready_for_review') %}tag-active{% elif task.state in ('waiting', 'todo') %}tag-medium{% elif task.state in ('backlog', 'someday', 'draft') %}tag-source{% elif task.state in ('done', 'cancelled') %}tag-deprecated{% endif %}">{{ task.state }}</span></td>
         <td>{% if task.priority %}<span class="tag {% if task.priority == 'high' %}tag-active{% elif task.priority == 'medium' %}tag-medium{% endif %}">{{ task.priority }}</span>{% endif %}</td>
@@ -799,7 +326,7 @@ tr:hover { background: var(--accent-dim); }
 <!-- Static Sessions (from --sessions flag) -->
 <section id="sessions">
   <h2>Recent Sessions <span class="count-badge">({{ stats.total_sessions }})</span></h2>
-  <table id="static-sessions-table">
+  <table id="static-sessions-table" class="stack">
     <thead>
       <tr>
         <th>Date</th>
@@ -815,7 +342,7 @@ tr:hover { background: var(--accent-dim); }
     <tbody>
     {% for s in sessions %}
       <tr{% if loop.index > 15 %} class="collapsed-row" style="display:none"{% endif %}>
-        <td>{{ s.date }}</td>
+        <td class="when">{{ s.date }}</td>
         <td title="{{ s.name }}">{{ s.name[:40] }}</td>
         <td><span class="tag">{{ s.harness }}</span></td>
         <td>{{ s.commits }}</td>
@@ -841,16 +368,16 @@ tr:hover { background: var(--accent-dim); }
 <!-- Recent Journal Entries -->
 <section id="journals">
   <h2>Recent Journal Entries <span class="count-badge">({{ journals | length }})</span></h2>
-  <table id="journal-table">
+  <table id="journal-table" class="stack">
     <thead>
       <tr><th>Date</th><th>Entry</th><th>Preview</th></tr>
     </thead>
     <tbody>
     {% for j in journals %}
       <tr{% if loop.index > 10 %} class="collapsed-row" style="display:none"{% endif %}>
-        <td>{{ j.date }}</td>
-        <td><a href="{{ j.page_url }}">{{ j.name }}</a></td>
-        <td style="color:var(--text-dim);max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ j.preview }}</td>
+        <td class="when">{{ j.date }}</td>
+        <td class="shrink"><a href="{{ j.page_url }}">{{ j.name }}</a></td>
+        <td class="preview">{{ j.preview }}</td>
       </tr>
     {% endfor %}
     </tbody>
@@ -865,16 +392,16 @@ tr:hover { background: var(--accent-dim); }
 <!-- Knowledge Summaries -->
 <section id="summaries">
   <h2>Summaries <span class="count-badge">({% if stats.total_summaries and stats.total_summaries > summaries | length %}{{ summaries | length }} of {{ stats.total_summaries }}{% else %}{{ summaries | length }}{% endif %})</span></h2>
-  <table id="summaries-table">
+  <table id="summaries-table" class="stack">
     <thead>
       <tr><th>Period</th><th>Type</th><th>Preview</th></tr>
     </thead>
     <tbody>
     {% for s in summaries %}
       <tr{% if loop.index > 10 %} class="collapsed-row" style="display:none"{% endif %}>
-        <td><a href="{{ s.page_url }}">{{ s.period }}</a></td>
+        <td class="shrink"><a href="{{ s.page_url }}">{{ s.period }}</a></td>
         <td><span class="tag tag-category">{{ s.type }}</span></td>
-        <td style="color:var(--text-dim);max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ s.preview }}</td>
+        <td class="preview">{{ s.preview }}</td>
       </tr>
     {% endfor %}
     </tbody>
@@ -885,18 +412,25 @@ tr:hover { background: var(--accent-dim); }
 </section>
 {% endif %}
 
+
+
+
+
+
 {% if readme_html or core_files %}
-<!-- Core Files (README + gptme.toml prompt files) -->
+<!-- Core Files: README excerpt, then the files gptme.toml includes in every session -->
 <section id="about">
   <h2>Core Files {% if core_files %}<span class="count-badge">({{ core_files | length }})</span>{% endif %}</h2>
+  {% if readme and readme.preview %}<p class="readme-excerpt">{{ readme.preview }}</p>{% endif %}
   {% if core_files %}
-  <p style="color:var(--text-dim);margin-bottom:1rem">Files auto-included in every agent session via <code>gptme.toml</code>:</p>
-  <table>
-    <thead><tr><th>File</th>{% if gh_repo_url %}<th></th>{% endif %}</tr></thead>
+  <p class="section-note">Auto-included in every agent session via <code>gptme.toml</code>:</p>
+  <table class="core-files stack">
+    <thead><tr><th>File</th>{% if core_file_excerpts %}<th>Excerpt</th>{% endif %}{% if gh_repo_url %}<th></th>{% endif %}</tr></thead>
     <tbody>
     {% for f in core_files %}
       <tr>
         <td><code>{{ f }}</code></td>
+        {% if core_file_excerpts %}<td class="excerpt"{% if core_file_excerpts.get(f) %} title="{{ core_file_excerpts[f] }}"{% endif %}>{{ core_file_excerpts.get(f, "") }}</td>{% endif %}
         {% if gh_repo_url %}<td><a href="{{ gh_repo_url }}/blob/HEAD/{{ f }}" class="gh-link">src</a></td>{% endif %}
       </tr>
     {% endfor %}
@@ -904,75 +438,11 @@ tr:hover { background: var(--accent-dim); }
   </table>
   {% endif %}
   {% if readme_html %}
-  <details>
-    <summary style="cursor:pointer;margin-top:1rem"><strong>README.md</strong></summary>
-    <div class="content" style="margin-top:0.5rem">{{ readme_html | safe }}</div>
+  <details class="readme-full">
+    <summary>README.md</summary>
+    <div class="content">{{ readme_html | safe }}</div>
   </details>
   {% endif %}
-</section>
-{% endif %}
-
-{% if codesize %}{% include "codesize.html" %}{% endif %}
-
-<!-- Packages & Plugins (short, infrastructure overview) -->
-<div class="two-col">
-  <section id="packages">
-    <h2>Packages <span class="count-badge">({{ stats.total_packages }})</span></h2>
-    <table>
-      <thead><tr><th>Name</th><th>Version</th><th>Description</th>{% if gh_repo_url %}<th></th>{% endif %}</tr></thead>
-      <tbody>
-      {% for pkg in packages %}
-        <tr>
-          <td><strong>{% if pkg.body %}<a href="{{ pkg.page_url }}">{{ pkg.name }}</a>{% else %}{{ pkg.name }}{% endif %}</strong></td>
-          <td>{{ pkg.version }}</td>
-          <td>{{ pkg.description }}</td>
-          {% if gh_repo_url %}<td>{% if pkg.gh_url %}<a href="{{ pkg.gh_url }}" title="View on GitHub" class="gh-link">src</a>{% endif %}</td>{% endif %}
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table>
-  </section>
-
-  <section id="plugins">
-    <h2>Plugins <span class="count-badge">({{ stats.total_plugins }})</span></h2>
-    <table>
-      <thead><tr><th>Name</th><th>Description</th><th>Status</th>{% if gh_repo_url %}<th></th>{% endif %}</tr></thead>
-      <tbody>
-      {% for plugin in plugins %}
-        <tr>
-          <td><strong>{% if plugin.body %}<a href="{{ plugin.page_url }}">{{ plugin.name }}</a>{% else %}{{ plugin.name }}{% endif %}</strong></td>
-          <td>{{ plugin.description }}</td>
-          <td>{% if plugin.enabled is defined %}{% if plugin.enabled %}<span class="tag tag-active">enabled</span>{% else %}<span class="tag">available</span>{% endif %}{% endif %}</td>
-          {% if gh_repo_url %}<td>{% if plugin.gh_url %}<a href="{{ plugin.gh_url }}" title="View on GitHub" class="gh-link">src</a>{% endif %}</td>{% endif %}
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table>
-  </section>
-</div>
-
-<!-- Community Extensions (third-party repos tagged with gptme topics) -->
-{% if community_plugins %}
-<section id="community-plugins">
-  <h2>Community Extensions <span class="count-badge">({{ community_plugins | length }})</span></h2>
-  <p style="color:var(--text-dim);font-size:0.85rem;margin:0.25rem 0 0.75rem">
-    Third-party repos tagged with <code>gptme-plugin</code>, <code>gptme-skill</code>, or <code>gptme-mcp-server</code> on GitHub.
-    To get listed, <a href="https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/classifying-your-repository-with-topics">add a topic</a> to your repo.
-  </p>
-  <table>
-    <thead><tr><th>Repo</th><th>Type</th><th>Language</th><th>⭐</th><th>Description</th></tr></thead>
-    <tbody>
-    {% for ext in community_plugins %}
-      <tr>
-        <td><strong>{% if ext.url %}<a href="{{ ext.url }}" target="_blank" rel="noopener">{{ ext.name }}</a>{% else %}{{ ext.name }}{% endif %}</strong></td>
-        <td>{% for t in ext.topics %}<span class="tag">{{ t | replace("gptme-", "") }}</span> {% endfor %}</td>
-        <td>{{ ext.language or "" }}</td>
-        <td>{{ ext.stars or "" }}</td>
-        <td>{{ ext.description or "" }}</td>
-      </tr>
-    {% endfor %}
-    </tbody>
-  </table>
 </section>
 {% endif %}
 
@@ -980,7 +450,7 @@ tr:hover { background: var(--accent-dim); }
 <section id="guidance">
   <h2>Lessons &amp; Skills <span class="count-badge">({{ stats.total_guidance }})</span></h2>
   {% if guidance | length > 5 and stats.lesson_categories %}
-  <p style="color:var(--text-dim);font-size:0.85rem;margin:0.25rem 0 0.75rem">
+  <p class="section-note">
     Reference catalog —
     {% for cat, count in stats.lesson_categories.items() %}{{ cat }} ({{ count }}){% if not loop.last %}, {% endif %}{% endfor %}
   </p>
@@ -1011,7 +481,7 @@ tr:hover { background: var(--accent-dim); }
     </div>
     {% endif %}
   </div>
-  <table id="guidance-table">
+  <table id="guidance-table" class="stack">
     <thead>
       <tr><th>Title</th><th>Kind</th><th>Category</th><th>Status</th><th>Keywords</th>{% if sources %}<th>Source</th>{% endif %}{% if gh_repo_url %}<th></th>{% endif %}</tr>
     </thead>
@@ -1033,6 +503,70 @@ tr:hover { background: var(--accent-dim); }
   <button class="show-more-btn" id="guidance-show-more" data-noun="items" data-collapsed-label="Browse all {{ guidance | length }} lessons &amp; skills →" data-controls="guidance-adv-filters" onclick="toggleRows(this, 'guidance-table')">Browse all {{ guidance | length }} lessons &amp; skills →</button>
   {% endif %}
 </section>
+
+<!-- Packages & Plugins (short, infrastructure overview) -->
+<div class="two-col">
+  <section id="packages">
+    <h2>Packages <span class="count-badge">({{ stats.total_packages }})</span></h2>
+    <table>
+      <thead><tr><th>Name</th><th>Version</th><th>Description</th>{% if gh_repo_url %}<th></th>{% endif %}</tr></thead>
+      <tbody>
+      {% for pkg in packages %}
+        <tr>
+          <td class="shrink">{% if pkg.body %}<a href="{{ pkg.page_url }}">{{ pkg.name }}</a>{% else %}{{ pkg.name }}{% endif %}</td>
+          <td class="when">{{ pkg.version }}</td>
+          <td>{{ pkg.description | mdplain }}</td>
+          {% if gh_repo_url %}<td>{% if pkg.gh_url %}<a href="{{ pkg.gh_url }}" title="View on GitHub" class="gh-link">src</a>{% endif %}</td>{% endif %}
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section id="plugins">
+    <h2>Plugins <span class="count-badge">({{ stats.total_plugins }})</span></h2>
+    <table>
+      <thead><tr><th>Name</th><th>Description</th><th>Status</th>{% if gh_repo_url %}<th></th>{% endif %}</tr></thead>
+      <tbody>
+      {% for plugin in plugins %}
+        <tr>
+          <td class="shrink">{% if plugin.body %}<a href="{{ plugin.page_url }}">{{ plugin.name }}</a>{% else %}{{ plugin.name }}{% endif %}</td>
+          <td>{{ plugin.description | mdplain }}</td>
+          <td>{% if plugin.enabled is defined %}{% if plugin.enabled %}<span class="tag tag-active">enabled</span>{% else %}<span class="tag">available</span>{% endif %}{% endif %}</td>
+          {% if gh_repo_url %}<td>{% if plugin.gh_url %}<a href="{{ plugin.gh_url }}" title="View on GitHub" class="gh-link">src</a>{% endif %}</td>{% endif %}
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+</div>
+
+<!-- Community Extensions (third-party repos tagged with gptme topics) -->
+{% if community_plugins %}
+<section id="community-plugins">
+  <h2>Community Extensions <span class="count-badge">({{ community_plugins | length }})</span></h2>
+  <p class="section-note">
+    Third-party repos tagged with <code>gptme-plugin</code>, <code>gptme-skill</code>, or <code>gptme-mcp-server</code> on GitHub.
+    To get listed, <a href="https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/classifying-your-repository-with-topics">add a topic</a> to your repo.
+  </p>
+  <table>
+    <thead><tr><th>Repo</th><th>Type</th><th>Language</th><th>⭐</th><th>Description</th></tr></thead>
+    <tbody>
+    {% for ext in community_plugins %}
+      <tr>
+        <td><strong>{% if ext.url %}<a href="{{ ext.url }}" target="_blank" rel="noopener">{{ ext.name }}</a>{% else %}{{ ext.name }}{% endif %}</strong></td>
+        <td>{% for t in ext.topics %}<span class="tag">{{ t | replace("gptme-", "") }}</span> {% endfor %}</td>
+        <td>{{ ext.language or "" }}</td>
+        <td>{{ ext.stars or "" }}</td>
+        <td>{{ ext.description or "" }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+
+{% if codesize %}{% include "codesize.html" %}{% endif %}
 
   </div>
 </div>
@@ -1280,13 +814,13 @@ async function loadSessionStats() {
     const models = stats.by_model;
     if (models && Object.keys(models).length > 0) {
       const el = document.getElementById('session-stats-models');
-      let html = '<h3 style="font-size:1rem;margin:1rem 0 0.5rem">By Model</h3>';
+      let html = '<h3>By Model</h3>';
       for (const [m, s] of Object.entries(models)) {
         const r = s.rate != null ? (s.rate * 100).toFixed(0) + '%' : '';
         html += '<div style="display:flex;align-items:center;margin-bottom:0.3rem">'
-          + '<span style="width:120px;font-size:0.85rem;color:var(--text-dim);text-align:right;padding-right:0.75rem">' + esc(m) + '</span>'
-          + '<div style="height:20px;background:var(--accent);border-radius:3px;min-width:2px;width:' + (s.total / stats.total * 100).toFixed(1) + '%"></div>'
-          + '<span style="font-size:0.8rem;color:var(--text-dim);padding-left:0.5rem">' + s.total + ' (' + r + ')</span>'
+          + '<span style="width:160px;font-size:var(--fs-sm);color:var(--text-dim);text-align:right;padding-right:var(--sp-3);font-family:var(--mono)">' + esc(m) + '</span>'
+          + '<div style="height:12px;background:var(--accent);border-radius:2px;min-width:2px;width:' + (s.total / stats.total * 100).toFixed(1) + '%"></div>'
+          + '<span style="font-size:var(--fs-xs);color:var(--text-dim);padding-left:var(--sp-3);font-family:var(--mono)">' + s.total + ' (' + r + ')</span>'
           + '</div>';
       }
       el.innerHTML = html;
@@ -1609,7 +1143,7 @@ async function loadJournals() {
       '<tr>'
       + '<td>' + esc(j.date || '') + '</td>'
       + '<td>' + esc(j.name || '') + '</td>'
-      + '<td style="color:var(--text-dim);max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(j.preview || '') + '</td>'
+      + '<td class="preview">' + esc(j.preview || '') + '</td>'
       + '</tr>'
     ).join('');
     show('dynamic-journals');

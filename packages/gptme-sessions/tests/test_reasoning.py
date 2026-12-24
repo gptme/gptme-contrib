@@ -129,6 +129,12 @@ def test_codex_summaries_only_and_cumulative_usage(tmp_path: Path):
             f.write(json.dumps(record) + "\n")
     result = analyze([path])
     assert result["unattributed_tokens"] == 30
+    filtered = analyze([path], model="A")
+    assert filtered["unattributed_tokens"] == 30
+    assert "30 mixed-model tokens" in render(filtered)
+    assert len(filtered["groups"]) == 1
+    assert filtered["groups"][0]["reported_tokens"] is None
+    assert analyze([path], model="other")["unattributed_tokens"] == 0
     assert all(g["reported_tokens"] is None for g in result["groups"])
 
 

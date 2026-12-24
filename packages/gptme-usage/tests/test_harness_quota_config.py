@@ -797,3 +797,77 @@ def test_default_config_path_is_home_and_does_not_import_gptme(tmp_path):
         env=env,
     ).stdout.split()
     assert out == [str(tmp_path / ".config" / "gptme" / "harness-quota.toml"), "False"]
+
+
+def test_load_quota_config_caches_by_stat_and_isolates_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated loads on an unchanged file avoid re-parsing TOML, isolate mutations,
+    and invalidate when the file changes or is removed."""
+    import os
+    import sys
+    import time
+
+    from gptme_usage import harness_models
+
+    # Patch the module the loader actually imports (tomli below 3.11).
+    tomllib = pytest.importorskip("tomllib" if sys.version_info >= (3, 11) else "tomli")
+
+    cfg_path = tmp_path / "harness-quota.toml"
+    cfg_path.write_text('claude_plan_tier = "max-5x"\n')
+    # Age the file past the racy-timestamp window so it is cacheable.
+    old_ns = time.time_ns() - 60_000_000_000
+    os.utime(cfg_path, ns=(old_ns, old_ns))
+
+    parse_count = 0
+    real_load = tomllib.load
+
+    def counting_load(*args, **kwargs):
+        nonlocal parse_count
+        parse_count += 1
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(tomllib, "load", counting_load)
+
+    first = load_quota_config(cfg_path)
+    second = load_quota_config(cfg_path)
+    assert parse_count == 1
+    assert first.claude_plan_tier == "max-5x"
+    assert second.claude_plan_tier == "max-5x"
+
+    # Mutating a returned copy must not leak into subsequent cached loads.
+    first.price_table[("gptme", "mutated")] = (1.0, 2.0)
+    third = load_quota_config(cfg_path)
+    assert parse_count == 1
+    assert ("gptme", "mutated") not in third.price_table
+
+    # A same-size rewrite with the original mtime restored (atomic replace, so a
+    # new inode) must still invalidate: mtime+size alone would call it a hit.
+    st = cfg_path.stat()
+    replacement = tmp_path / "harness-quota.toml.new"
+    replacement.write_text('claude_plan_tier = "max-2x"\n')
+    os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(replacement, cfg_path)
+    assert cfg_path.stat().st_size == st.st_size
+    fourth = load_quota_config(cfg_path)
+    assert parse_count == 2
+    assert fourth.claude_plan_tier == "max-2x"
+
+    # A freshly written file (mtime inside the racy window) is never cached, so
+    # an in-place same-size rewrite in the same timestamp tick is still seen.
+    fresh_path = tmp_path / "fresh.toml"
+    fresh_path.write_text('claude_plan_tier = "max-5x"\n')
+    before = parse_count
+    assert load_quota_config(fresh_path).claude_plan_tier == "max-5x"
+    fresh_path.write_text('claude_plan_tier = "max-2x"\n')
+    os.utime(fresh_path, ns=(time.time_ns(), time.time_ns()))
+    assert load_quota_config(fresh_path).claude_plan_tier == "max-2x"
+    assert parse_count == before + 2
+    assert fresh_path not in harness_models._QUOTA_CONFIG_CACHE
+
+    # Removing the file evicts the cache entry and returns an empty config.
+    assert cfg_path in harness_models._QUOTA_CONFIG_CACHE
+    cfg_path.unlink()
+    fifth = load_quota_config(cfg_path)
+    assert fifth.claude_plan_tier is None
+    assert cfg_path not in harness_models._QUOTA_CONFIG_CACHE

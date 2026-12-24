@@ -14,6 +14,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -646,53 +647,74 @@ def subagent_record_metadata(
 def _codex_rollout_linkage_detail(
     path: Path,
 ) -> tuple[str | None, str | None, int, dict[str, Any]]:
-    """``(thread_id, parent_thread_id, depth, meta_extra)`` from a Codex rollout's ``session_meta``."""
+    """``(thread_id, parent_thread_id, depth, meta_extra)`` from a Codex rollout's ``session_meta``.
+
+    Cached per file version: every Codex session scans the rollouts of its own
+    and all later days, so a process reading many sessions would otherwise
+    re-read the same headers once per session.
+    """
+    try:
+        stat = path.stat()
+        thread_id, parent, depth, meta_extra = _read_codex_rollout_linkage(
+            path, (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        )
+    except (OSError, UnicodeDecodeError):
+        return None, None, 1, {}
+    return thread_id, parent, depth, dict(meta_extra)
+
+
+@lru_cache(maxsize=65536)
+def _read_codex_rollout_linkage(
+    path: Path,
+    version: tuple[int, int, int, int],
+) -> tuple[str | None, str | None, int, dict[str, Any]]:
+    """Read the header of ``path``; ``version`` only keys the cache.
+
+    Read errors propagate, so a failed read is never cached.
+    """
     thread_id: str | None = None
     parent: str | None = None
     depth = 1
     meta_extra: dict[str, Any] = {}
-    try:
-        with path.open(encoding="utf-8") as handle:
-            for _index, line in zip(range(20), handle):
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                payload = row.get("payload") if isinstance(row, dict) else None
-                if not isinstance(payload, dict) or row.get("type") != "session_meta":
-                    continue
-                value = payload.get("id") or payload.get("session_id")
-                thread_id = value if isinstance(value, str) and value else None
-                source = payload.get("source")
-                subagent = source.get("subagent") if isinstance(source, dict) else None
-                spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
-                raw_parent = (
-                    spawn.get("parent_thread_id")
-                    if isinstance(spawn, dict)
-                    else payload.get("parent_thread_id")
-                )
-                parent = raw_parent if isinstance(raw_parent, str) and raw_parent else None
-                try:
-                    depth = max(1, int(spawn.get("depth") or 1)) if isinstance(spawn, dict) else 1
-                except (TypeError, ValueError):
-                    depth = 1
-                if isinstance(spawn, dict):
-                    role = spawn.get("agent_role")
-                    nickname = spawn.get("agent_nickname") or payload.get("agent_nickname")
-                    agent_path = spawn.get("agent_path") or payload.get("agent_path")
-                else:
-                    role = None
-                    nickname = payload.get("agent_nickname")
-                    agent_path = payload.get("agent_path")
-                if isinstance(role, str) and role:
-                    meta_extra["agentType"] = role
-                if isinstance(nickname, str) and nickname:
-                    meta_extra["member_name"] = nickname
-                if isinstance(agent_path, str) and agent_path:
-                    meta_extra["description"] = agent_path
-                break
-    except (OSError, UnicodeDecodeError):
-        return None, None, 1, {}
+    with path.open(encoding="utf-8") as handle:
+        for _index, line in zip(range(20), handle):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            payload = row.get("payload") if isinstance(row, dict) else None
+            if not isinstance(payload, dict) or row.get("type") != "session_meta":
+                continue
+            value = payload.get("id") or payload.get("session_id")
+            thread_id = value if isinstance(value, str) and value else None
+            source = payload.get("source")
+            subagent = source.get("subagent") if isinstance(source, dict) else None
+            spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+            raw_parent = (
+                spawn.get("parent_thread_id")
+                if isinstance(spawn, dict)
+                else payload.get("parent_thread_id")
+            )
+            parent = raw_parent if isinstance(raw_parent, str) and raw_parent else None
+            try:
+                depth = max(1, int(spawn.get("depth") or 1)) if isinstance(spawn, dict) else 1
+            except (TypeError, ValueError):
+                depth = 1
+            if isinstance(spawn, dict):
+                role = spawn.get("agent_role")
+                nickname = spawn.get("agent_nickname") or payload.get("agent_nickname")
+                agent_path = spawn.get("agent_path") or payload.get("agent_path")
+            else:
+                role = None
+                nickname = payload.get("agent_nickname")
+                agent_path = payload.get("agent_path")
+            if isinstance(role, str) and role:
+                meta_extra["agentType"] = role
+            if isinstance(nickname, str) and nickname:
+                meta_extra["member_name"] = nickname
+            if isinstance(agent_path, str) and agent_path:
+                meta_extra["description"] = agent_path
+            break
     return thread_id, parent, depth, meta_extra
 
 
@@ -773,7 +795,7 @@ def read_subagent_metadata(path: Path) -> dict:
     native = path.name == "conversation.jsonl"
     meta_path = path.parent / "subagent-meta.json" if native else path.with_suffix(".meta.json")
     try:
-        meta = json.loads(meta_path.read_text())
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     if not isinstance(meta, dict):
@@ -857,14 +879,16 @@ def _collect_local_subagents(
         return agent_map, workflow_files
     for meta_path in sorted(sub_dir.glob("agent-*.meta.json")):
         try:
-            meta = json.loads(meta_path.read_text())
-        except (OSError, json.JSONDecodeError):
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(meta, dict):
             continue
         child_stem = meta_path.name.removesuffix(".meta.json")
         child_path = meta_path.parent / f"{child_stem}.jsonl"
         if not child_path.exists():
             continue
-        tool_use_id = meta.get("toolUseId", "")
+        tool_use_id = meta.get("toolUseId") if isinstance(meta.get("toolUseId"), str) else ""
         if tool_use_id:
             agent_map[tool_use_id] = (meta, child_path)
         else:
@@ -898,11 +922,13 @@ def _make_subagent_node(
 
     child_records = parse_trajectory(child_path)
     visited.add(str(child_path.resolve()))
-    spawn_depth = (
-        depth_override
-        if depth_override is not None
-        else int(meta.get("spawnDepth", parent_depth + 1) or parent_depth + 1)
-    )
+    if depth_override is not None:
+        spawn_depth = depth_override
+    else:
+        try:
+            spawn_depth = int(meta.get("spawnDepth") or parent_depth + 1)
+        except (TypeError, ValueError):
+            spawn_depth = parent_depth + 1
     return SubagentNode(
         session_id=str(meta.get("session_id") or child_path.stem),
         agent_type=meta.get("agentType"),

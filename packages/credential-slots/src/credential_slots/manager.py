@@ -116,20 +116,28 @@ def _parse_oauth_expiry(payload: object) -> datetime | None:
         return None
 
 
+def _read_json(path: Path) -> object:
+    """Parse a JSON file, or return None if it can't be read as one.
+
+    Covers every way a half-written file fails: unreadable (``OSError``),
+    truncated mid-character (``UnicodeDecodeError``, a ``ValueError``), invalid
+    JSON (``JSONDecodeError``, a ``ValueError``), and nested deeply enough to
+    overflow the decoder (``RecursionError``).
+    """
+    try:
+        payload: object = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError):
+        return None
+    return payload
+
+
 def read_slot_expiry(path: Path) -> datetime | None:
     """Read ``expiresAt`` from an OAuth credential file.
 
     Returns None for missing files, unreadable files, malformed JSON, or
     payloads without a parseable ``claudeAiOauth.expiresAt`` field.
     """
-    try:
-        raw = path.read_text()
-    except OSError:
-        return None
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
+    payload = _read_json(path)
     return _parse_oauth_expiry(payload)
 
 
@@ -214,14 +222,7 @@ def _read_refresh_token(path: Path) -> str | None:
     payloads without ``claudeAiOauth.refreshToken``, or non-string
     refresh-token values.
     """
-    try:
-        raw = path.read_text()
-    except OSError:
-        return None
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
+    payload = _read_json(path)
     if not isinstance(payload, dict):
         return None
     oauth = payload.get("claudeAiOauth")
@@ -456,14 +457,7 @@ class SlotManager:
     def read_stored_fingerprint(self, sub: str) -> str | None:
         """Return the fingerprint captured at last switch/heal, or None."""
         fp_path = self.fingerprint_path(sub)
-        try:
-            raw = fp_path.read_text()
-        except OSError:
-            return None
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            return None
+        payload = _read_json(fp_path)
         if not isinstance(payload, dict):
             return None
         fp = payload.get("refresh_token_sha256")

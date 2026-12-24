@@ -27,7 +27,6 @@ import json
 import os
 import posixpath
 import sqlite3
-import subprocess
 import sys
 import uuid
 from collections import defaultdict
@@ -38,8 +37,22 @@ from typing import TypeVar, cast
 
 if __package__:
     from . import cache_metadata
+    from .gitprobe import (
+        _contents_ignored,
+        _git_source_files,
+        _git_worktree_prefix,
+        _is_git_ignored,
+    )
+    from .source_encoding import utf8_source
 else:
     import cache_metadata  # type: ignore[no-redef,import-not-found]
+    from gitprobe import (  # type: ignore[no-redef,import-not-found]
+        _contents_ignored,
+        _git_source_files,
+        _git_worktree_prefix,
+        _is_git_ignored,
+    )
+    from source_encoding import utf8_source  # type: ignore[no-redef,import-not-found]
 
 # ---------------------------------------------------------------------------
 # Language mapping
@@ -333,48 +346,43 @@ class SymbolIndex:
 def _iter_source_files(directory: Path) -> list[Path]:
     """Return source files under ``directory``, skipping junk dirs.
 
-    Uses ``git ls-files`` when the directory is a git repository, falling
-    back to ``rglob`` for non-git directories or when git is unavailable.
-    Supports Python, TypeScript/JavaScript, and Rust.
+    Uses ``git ls-files`` when the directory is inside a git work tree,
+    falling back to ``rglob`` for non-git directories or when git is
+    unavailable. Supports Python, TypeScript/JavaScript, and Rust.
     """
     # When directory is a git repo, use git ls-files — faster and avoids
     # vendored deps (node_modules, .venv, etc.) and generated files.
-    git_dir = directory / ".git"
-    if git_dir.exists() and git_dir.is_dir():
-        try:
-            # -z: NUL-separated, unquoted paths (non-ASCII names stay intact).
-            # --others --exclude-standard: include new files not yet added.
-            result = subprocess.run(
-                [
-                    "git",
-                    "ls-files",
-                    "-z",
-                    "--cached",
-                    "--others",
-                    "--exclude-standard",
-                    "--",
-                    *(f"*{ext}" for ext in _SOURCE_EXTENSIONS),
-                ],
-                cwd=directory,
-                capture_output=True,
-                timeout=15,
-            )
-            if result.returncode == 0:
-                # Raw bytes: os.fsdecode maps names that are not valid in the
-                # filesystem encoding to the same str Path/os.listdir would.
-                listed = {
-                    directory / os.fsdecode(p) for p in result.stdout.split(b"\0") if p
-                }
-                # The index can still list files deleted from the worktree.
-                # An empty result is authoritative: falling back to rglob
-                # would pick up files git ignores.
-                return sorted(
-                    fp
-                    for fp in listed
-                    if fp.is_file() and not _is_noise_path(fp, directory)
-                )
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            pass
+    # An ignored directory (vendored checkout, build output) goes to rglob: git
+    # would list only its force-added files, so the result would swing with
+    # ``git add -f`` instead of reflecting what the user pointed at. An errored
+    # probe (``_is_git_ignored`` returns ``None``) also falls back to rglob
+    # rather than trusting ``git ls-files``.
+    prefix = _git_worktree_prefix(directory)
+    if prefix is not None and _is_git_ignored(directory, prefix) is False:
+        listed = _git_source_files(directory, _SOURCE_EXTENSIONS)
+        # A self-ignoring directory lists nothing; treat it as ignored, like
+        # its children already are, instead of returning [] for it alone. It
+        # also goes to rglob when git listed a force-added file: an ignored
+        # directory does, and the answer must not swing with ``git add -f``.
+        # Only a directory with its own ``.gitignore`` can be self-ignoring, so
+        # the normal path gains no subprocess. The work-tree root is never
+        # ignored, so it keeps the empty listing.
+        self_ignoring = (
+            listed is not None
+            and prefix != ""
+            and (not listed or (directory / ".gitignore").is_file())
+            and _contents_ignored(directory, prefix)
+        )
+        if listed is not None and not self_ignoring:
+            # The index can still list files deleted from the worktree. An
+            # empty result is authoritative: falling back to rglob would pick
+            # up files git ignores.
+            found = []
+            for name in sorted(listed):
+                fp = directory / name
+                if fp.is_file() and not _is_noise_path(fp, directory):
+                    found.append(fp)
+            return found
 
     files: list[Path] = []
     for fp in sorted(directory.rglob("*")):
@@ -472,7 +480,7 @@ class SqliteIndexCache:
     the MCP server loads from SQLite instead of re-parsing on every startup.
     """
 
-    SCHEMA_VERSION = 4
+    SCHEMA_VERSION = 5
 
     def __init__(self, directory: str):
         self.db_path = _db_path(directory)
@@ -3223,6 +3231,7 @@ def parse_file(filepath: Path) -> FileParseResult:
     lang_name = _detect_language(filepath)
     if lang_name is None:
         return FileParseResult()
+    code = utf8_source(code, lang_name)
     attempt = _tree_sitter_parse_attempt(code, lang_name)
     root = attempt.root
     if root is None:

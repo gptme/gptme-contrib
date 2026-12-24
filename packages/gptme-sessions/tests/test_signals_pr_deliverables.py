@@ -403,3 +403,45 @@ def test_partial_pr_url_requires_terminal_success(code, expected, codex_pr_creat
         ]
     )
     assert len(_prs(extract_signals_codex(codex_pr_creation))) == expected
+
+
+_EXISTING_PR_OUTPUTS = [
+    # gh's real output puts the existing PR's URL on its own line.
+    f'a pull request for branch "x" into branch "main" already exists:\n{URL}\n',
+    f'Warning: 1 uncommitted change\na pull request for branch "x" into branch "main" already exists:\n{URL}\n',
+]
+
+
+@pytest.mark.parametrize("existing", _EXISTING_PR_OUTPUTS)
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "gh pr create --repo example/project",
+        "bash /home/bob/bob/scripts/github/safe-pr-create.sh --repo example/project --title t",
+    ],
+)
+def test_codex_existing_pr_with_exit_zero_not_creation(cmd, existing, codex_pr_creation):
+    # A wrapper can report an existing PR and still exit 0.
+    codex_pr_creation[0]["payload"]["arguments"] = json.dumps({"cmd": cmd})
+    codex_pr_creation[1]["payload"]["output"] = (
+        f"Process exited with code 0\nFinal output:\n{existing}"
+    )
+    signals = extract_signals_codex(codex_pr_creation)
+    assert _prs(signals) == []
+    assert signals["prs_submitted"] == []
+
+
+@pytest.mark.parametrize("existing", _EXISTING_PR_OUTPUTS)
+def test_codex_custom_exec_existing_pr_not_creation(existing, codex_pr_creation):
+    codex_pr_creation[0]["payload"] = {
+        "type": "custom_tool_call",
+        "name": "exec",
+        "call_id": "create",
+        "input": 'const r = await tools.exec_command({cmd: "gh pr create --repo example/project"}); text(r.output);',
+    }
+    codex_pr_creation[1]["payload"].update(
+        type="custom_tool_call_output",
+        output="Script completed\nWall time 0.1 seconds\nOutput:\n"
+        + json.dumps({"output": existing, "exit_code": 0}),
+    )
+    assert _prs(extract_signals_codex(codex_pr_creation)) == []

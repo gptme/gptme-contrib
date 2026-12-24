@@ -36,7 +36,7 @@ def indexer(request, tmp_path):
 
     logger = logging.getLogger(__name__)
 
-    collection_name = request.node.name.replace("[", "_").replace("]", "_")
+    collection_name = request.node.name.replace("[", "_").replace("]", "")
     idx = Indexer(
         persist_directory=tmp_path / "index",
         chunk_size=50,  # Smaller chunk size to ensure multiple chunks

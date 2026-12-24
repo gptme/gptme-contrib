@@ -863,6 +863,28 @@ async def _until_own_request(
             return
 
 
+async def _next_within(
+    events: AsyncIterator[dict[str, Any]], timeout: float
+) -> dict[str, Any]:
+    """The next event, or TimeoutError after *timeout* seconds.
+
+    Not ``asyncio.wait_for``: on Python 3.10/3.11 it returns the result
+    instead of raising when a cancel lands in the same loop pass as the
+    event, so a cancelled lookup ran on to its full budget.
+    """
+    read = asyncio.ensure_future(events.__anext__())
+    try:
+        done, _ = await asyncio.wait({read}, timeout=timeout)
+    except asyncio.CancelledError:
+        read.cancel()
+        raise
+    if not done:
+        if read.cancel():
+            raise asyncio.TimeoutError
+        # It finished just as the timeout fired: keep the event.
+    return read.result()
+
+
 async def _next_event_of(
     events: AsyncIterator[dict[str, Any]], kinds: Set[str], deadline: float
 ) -> dict[str, Any]:
@@ -872,7 +894,7 @@ async def _next_event_of(
         if remaining <= 0:
             raise asyncio.TimeoutError
         try:
-            event = await asyncio.wait_for(events.__anext__(), remaining)
+            event = await _next_within(events, remaining)
         except StopAsyncIteration:
             raise _LookupFailed("the event stream closed") from None
         if event.get("type") in kinds:

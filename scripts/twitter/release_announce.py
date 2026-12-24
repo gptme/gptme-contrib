@@ -7,18 +7,24 @@ Flow (idempotent, state-ledgered):
   3. Compose a short announcement from the release notes (feat-line
      extraction, no LLM) and post it from the org account
      (``twitter.py --account gptmeorg post``), with the release URL in a
-     reply tweet (links depress reach in the main tweet).
+     reply tweet (links depress reach in the main tweet). A text that has the
+     URL in it gets no reply, and Discord does not get the URL a second time.
   4. Quote-tweet the announcement from the default account (Bob).
 
 Designed to run from a timer: exits 0 quickly when there is nothing new.
 
 State file schema (one record per ``"<repo>#<tag>"`` key):
   ``org_tweet_id``          id of the org announcement (None = posted, id lost)
-  ``link_reply_id``         id of the release-URL reply
+  ``link_reply_id``         id of the release-URL reply, or None when skipped
+  ``link_reply_skip_reason`` why there is no reply (only when skipped)
   ``bob_quote_id``          id of Bob's quote-tweet, or None when skipped
   ``bob_quote_skip_reason`` why the quote was skipped (only when skipped)
   ``discord_<channel>_id``  id of the Discord message posted to that channel
   ``announced_at``          ISO timestamp; presence means "do not re-announce"
+  ``copy``                  whose words went out: "editor", "default" or "none"
+  ``text``                  the words themselves, once one channel has them
+  ``picture``               "posted", or why it was left out (only if there was one)
+  ``no_post_reason``        why the editor wanted no post (only then)
   ``*_pending_at``          in-flight marker; blocks blind retry until cleared
 
 Bob can only quote a post he authored or is mentioned in, so cross-account
@@ -32,6 +38,11 @@ Usage:
     release_announce.py --dry-run             # print tweets, post nothing
     release_announce.py --skip-quote          # org tweet only
     release_announce.py --skip-x --discord-channel 123   # Discord only (needs DISCORD_TOKEN)
+
+An editor can write the text (``--copy-from``, format in ``release_copy.py``). A new
+release then waits for it for ``--copy-wait-hours``, and after that goes out with the
+factual default, so a late editor never holds up an announcement for good:
+    release_announce.py --copy-from OWNER/REPO:editorial/releases
 """
 
 from __future__ import annotations
@@ -48,8 +59,18 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_copy import (  # type: ignore[import-not-found]  # noqa: E402
+    CopyUnavailable,
+    ReleaseCopy,
+    fetch_copy,
+    fetch_picture,
+    has_summary,
+    publish_summary,
+)
 
 _USER_CONTEXT_VARS = (
     "TWITTER_OAUTH2_ACCESS_TOKEN",
@@ -171,6 +192,10 @@ _PRE_API_REFUSAL_RE = re.compile(
     r"|Outbound secret scan unavailable; refusing to post"
     r"|Aborting post\s*[\u2014-]+\s*fix dead URLs before tweeting"
 )
+
+
+# twitter.py posted the text, but without the picture it was given.
+_LEFT_OUT_RE = re.compile(r"^Left out the picture: (.*)$", re.MULTILINE)
 
 
 def _is_post_never_created(output: str) -> bool:
@@ -333,7 +358,11 @@ def bullet_emoji(feature: str) -> str:
     return _DEFAULT_BULLET_EMOJI
 
 
-def compose_announcement(tag: str, body: str, repo: str) -> str:
+def compose_announcement(
+    tag: str, body: str, repo: str, copy: ReleaseCopy | None = None
+) -> str:
+    if copy and copy.post:
+        return str(copy.post)
     version = tag.lstrip("v")
     header = f"{product_name(repo)} v{version} is out 🎉"
     # Release-author editorial copy, not a model's guess at which five commit
@@ -560,21 +589,174 @@ def _finish_post(state: dict, record: dict, step: str, tweet_id: str | None) -> 
     save_state(state)
 
 
-def _main(args: argparse.Namespace, rel: dict) -> int:
+def _keep_words(
+    state: dict, record: dict, announcement: str, copy: ReleaseCopy | None
+) -> None:
+    """Remember the text that went out, so that every later channel gets the same.
+
+    The editor's file may be unreadable or changed by the time the next one is tried.
+    """
+    if "text" in record or "announced_at" in record:
+        return
+    record["text"] = announcement
+    record["copy"] = "editor" if copy and copy.post else "default"
+    save_state(state)
+
+
+def _load_copy(
+    args: argparse.Namespace, tag: str
+) -> tuple[ReleaseCopy | None, list[str]]:
+    """The editor's copy, and what is wrong with it, if anything."""
+    try:
+        copy = fetch_copy(args.copy_from, args.repo, tag)
+    except CopyUnavailable as exc:
+        print(f"{args.repo}#{tag}: editor's copy unusable: {exc}", file=sys.stderr)
+        return None, ["unusable"]
+    if copy and copy.post and weighted_length(copy.post) > MAX_TWEET:
+        print(
+            f"{args.repo}#{tag}: editor's post is too long "
+            f"({weighted_length(copy.post)} of {MAX_TWEET})",
+            file=sys.stderr,
+        )
+        return ReleaseCopy(summary=copy.summary), ["too long"]
+    return copy, []
+
+
+def _get_picture(
+    args: argparse.Namespace, copy: ReleaseCopy | None, announcement: str, target: Path
+) -> tuple[list[str], str | None]:
+    """The editor's picture as options for twitter.py, and why there is none.
+
+    It belongs to the editor's post, so it never goes out with other words.
+    """
+    if not copy or not copy.picture or copy.post != announcement:
+        return [], None
+    try:
+        path, alt = fetch_picture(args.copy_from, copy.picture, target)
+    except CopyUnavailable as exc:
+        return [], " ".join(str(exc).split())
+    return [f"--media={path}", f"--alt={alt}", "--media-optional"], None
+
+
+def _copy_deadline(args: argparse.Namespace, rel: dict) -> datetime | None:
+    """Until when to wait for the editor; None when the release has no usable date."""
+    try:
+        published = datetime.fromisoformat(
+            str(rel.get("publishedAt") or "").replace("Z", "+00:00")
+        )
+    except ValueError:
+        return None
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=timezone.utc)
+    return published + timedelta(hours=args.copy_wait_hours)
+
+
+def _add_summary(args: argparse.Namespace, rel: dict, copy: ReleaseCopy) -> bool:
+    """Put the editor's summary on the release page, unless there is one already."""
+    key, body = f"{args.repo}#{rel['tagName']}", rel.get("body") or ""
+    if not copy.summary:
+        return True
+    if has_summary(body):
+        if copy.summary not in body.replace("\r\n", "\n"):
+            print(f"{key}: the page has a summary already, the editor's was not added")
+        return True
+    if args.dry_run:
+        print(f"--- summary for the release page ---\n{copy.summary}\n")
+        return True
+    added, message = publish_summary(args.repo, rel["tagName"], copy.summary)
+    if added:
+        print(f"{key}: summary added to the page")
+        return True
+    print(f"{key}: summary NOT added to the page: {message}", file=sys.stderr)
+    return False
+
+
+def _is_announced(args: argparse.Namespace, record: dict) -> bool:
+    """Whether this run's channels are done. A Discord-only run never sets announced_at."""
+    if record.get("announced_at"):
+        return True
+    return args.skip_x and all(
+        f"discord_{c}_id" in record for c in args.discord_channel
+    )
+
+
+def _is_news(args: argparse.Namespace, key: str, trouble: list[str]) -> bool:
+    """Whether trouble with the copy should fail this run.
+
+    Until the release is announced, always. After that only a late summary is left to
+    do, so trouble fails the first run that has it: the same alarm every half hour for
+    two weeks would hide the next real failure.
+    """
+    state = load_state()
+    record = state.get(key, {})
+    if args.dry_run or not _is_announced(args, record):
+        return bool(trouble)
+    known = record.get("copy_trouble", [])
+    if trouble != known:
+        record["copy_trouble"] = trouble
+        save_state(state)
+    return bool(set(trouble) - set(known))
+
+
+def _announce_with_editor(args: argparse.Namespace, rel: dict) -> int:
+    """Take the editor's copy if it is there, wait for it if it is early, else go on."""
+    copy, trouble = _load_copy(args, rel["tagName"])
+    if copy and not _add_summary(args, rel, copy):
+        trouble.append("summary")
+    result = _post_or_wait(args, rel, copy)
+    return 1 if _is_news(args, f"{args.repo}#{rel['tagName']}", trouble) else result
+
+
+def _post_or_wait(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None) -> int:
+    key = f"{args.repo}#{rel['tagName']}"
+    state = load_state()
+    record = state.get(key, {})
+    started = any(k in record for k in ("announced_at", "org_tweet_id")) or any(
+        k.endswith("_pending_at") or k.startswith("discord_") for k in record
+    )
+    if copy and copy.no_post and not started and not args.force:
+        print(f"{key}: no post, the editor's decision: {copy.no_post}")
+        if not args.dry_run:
+            record["no_post_reason"] = copy.no_post
+            record["copy"] = "none"
+            record["announced_at"] = datetime.now(timezone.utc).isoformat()
+            state[key] = record
+            save_state(state)
+        return 0
+    decided = bool(copy and copy.decided)
+    # A tag given by hand, or --force, is somebody announcing now: don't make them wait.
+    if not decided and not started and not args.tag and not args.force:
+        deadline = _copy_deadline(args, rel)
+        if deadline and datetime.now(timezone.utc) < deadline:
+            print(f"{key}: waiting for the editor until {deadline:%Y-%m-%d %H:%M} UTC")
+            return 0
+    return _main(args, rel, copy)
+
+
+def _main(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None = None) -> int:
     tag = rel["tagName"]
     state = load_state()
     key = f"{args.repo}#{tag}"
     record = state.get(key, {}) if not args.force else {}
+    if record.get("no_post_reason"):
+        print(f"{key}: no post, the editor's decision: {record['no_post_reason']}")
+        return 0
+    announcement = record.get("text") or compose_announcement(
+        tag, rel.get("body", ""), args.repo, copy
+    )
+    has_link = rel["url"] in announcement
     discord_ok = True
     if args.discord_channel and not args.dry_run:
-        announcement = compose_announcement(tag, rel.get("body", ""), args.repo)
-        announcement = announcement.removesuffix("\n\nRelease notes in the reply.")
-        text = f"{announcement}\n\n{rel['url']}"
+        text = announcement.removesuffix("\n\nRelease notes in the reply.")
+        if not has_link:
+            text = f"{text}\n\n{rel['url']}"
         if not _discord_step(args, state, key, record, text):
             # Discord is an independent channel: a failure here must not
             # suppress the X announcement. Record it so the exit code still
             # reports the failure for the timer, but keep going to the X steps.
             discord_ok = False
+        if any(record.get(f"discord_{c}_id") for c in args.discord_channel):
+            _keep_words(state, record, announcement, copy)
     if args.skip_x:
         return 0 if discord_ok else 1
     # "org_tweet_id" in record with value None = posted but ID unknown; quote is
@@ -591,23 +773,32 @@ def _main(args: argparse.Namespace, rel: dict) -> int:
         print(f"{key}: already announced ({record.get('org_tweet_id')})")
         return 0 if discord_ok else 1
 
-    announcement = compose_announcement(tag, rel.get("body", ""), args.repo)
     link_reply = rel["url"]
     quote_text = compose_quote(tag, args.repo)
 
     print(f"--- announcement (@{args.org_account}) ---\n{announcement}\n")
-    print(f"--- link reply ---\n{link_reply}\n")
+    if not has_link:
+        print(f"--- link reply ---\n{link_reply}\n")
     if not args.skip_quote:
         print(f"--- Bob quote ---\n{quote_text}\n")
     if args.dry_run:
+        with tempfile.TemporaryDirectory() as folder:
+            picture, lost = _get_picture(args, copy, announcement, Path(folder))
+        if picture or lost:
+            print(f"--- picture ---\n{lost or ' '.join(picture[:2])}\n")
         print("dry-run: nothing posted")
         return 0
 
     org_id = record.get("org_tweet_id")
     if "org_tweet_id" not in record:
-        if not _begin_post(state, key, record, "org_tweet_id"):
-            return 1
-        posted, org_id, out = _post(["post", announcement], account=args.org_account)
+        with tempfile.TemporaryDirectory() as folder:
+            # Before the pending marker: a run killed in here has posted nothing.
+            picture, lost = _get_picture(args, copy, announcement, Path(folder))
+            if not _begin_post(state, key, record, "org_tweet_id"):
+                return 1
+            posted, org_id, out = _post(
+                ["post", announcement, *picture], account=args.org_account
+            )
         if not posted:
             if _is_post_never_created(out):
                 # X rejected the request (e.g. 403 monthly spend cap), so no
@@ -625,6 +816,13 @@ def _main(args: argparse.Namespace, rel: dict) -> int:
             # Otherwise keep the pending marker so a later run refuses blind
             # retry. Use --force to reset if certain no tweet was posted.
             return 1
+        _keep_words(state, record, announcement, copy)
+        if left_out := _LEFT_OUT_RE.search(out):
+            lost = left_out[1]
+        if lost:
+            print(f"{key}: posted without its picture: {lost}", file=sys.stderr)
+        if picture or lost:
+            record["picture"] = f"left out: {lost}" if lost else "posted"
         _finish_post(state, record, "org_tweet_id", org_id)
     if org_id is None:
         # The org tweet was posted but its ID was not captured.  The reply and
@@ -643,6 +841,9 @@ def _main(args: argparse.Namespace, rel: dict) -> int:
         save_state(state)
         return 0 if discord_ok else 1
 
+    if has_link and not {"link_reply_id", _pending_key("link_reply_id")} & set(record):
+        record["link_reply_skip_reason"] = "the post has the link"
+        _finish_post(state, record, "link_reply_id", None)
     link_reply_id = record.get("link_reply_id")
     if "link_reply_id" not in record:
         if not _begin_post(state, key, record, "link_reply_id"):
@@ -728,6 +929,19 @@ def main() -> int:
         action="store_true",
         help="skip the X/Twitter steps (Discord-only run or backfill)",
     )
+    ap.add_argument(
+        "--copy-from",
+        metavar="OWNER/REPO:FOLDER",
+        help="take the post and the release-page summary from the editor's file in "
+        "this folder (read with gh); see release_copy.py for the format",
+    )
+    ap.add_argument(
+        "--copy-wait-hours",
+        type=float,
+        default=6,
+        help="with --copy-from: how long after its publication a release waits for the "
+        "editor before it goes out with the default text (default 6)",
+    )
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument(
         "--max-age-days",
@@ -782,10 +996,11 @@ def main() -> int:
     if not STABLE_TAG_RE.match(tag):
         print(f"{tag}: not a stable vX.Y.Z tag — skipping")
         return 0
+    announce = _announce_with_editor if args.copy_from else _main
     if args.dry_run:
-        return _main(args, rel)
+        return announce(args, rel)
     with state_lock():
-        return _main(args, rel)
+        return announce(args, rel)
 
 
 if __name__ == "__main__":

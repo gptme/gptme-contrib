@@ -41,7 +41,8 @@ import tempfile
 import time
 from functools import lru_cache
 from pathlib import Path
-from collections.abc import Collection, Sequence
+from collections import Counter
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 
@@ -72,6 +73,12 @@ BM25_STANDOUT_FRACTION: float = 0.8
 
 #: Maximum wall-clock time for one user-supplied ``match.patterns`` search.
 PATTERN_TIMEOUT_SECONDS: float = 0.01
+
+#: Opening and closing frontmatter fences, each anchored to its own line so a
+#: ``---`` inside a YAML scalar does not end the block. Accepts CRLF line endings.
+#: The interior is lazily optional so an empty block (``---`` immediately followed
+#: by ``---``) matches without running on to a later ``---`` rule in the body.
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(?:(.*?)\r?\n)??---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 
 # ---------------------------------------------------------------------------
 # Internal helpers for frontmatter parsing
@@ -477,15 +484,19 @@ def extract_frontmatter(content: str) -> tuple[dict[str, Any], str]:
 
     Returns ``(frontmatter_dict, body_string)``.
     """
-    if not content.startswith("---"):
+    content = content.removeprefix("\ufeff")  # UTF-8 BOM from Windows editors
+    # Newline-anchored fence, like ``task_retrieval._FRONTMATTER_RE``. Splitting
+    # on any ``---`` ended the block at the first occurrence inside a quoted
+    # YAML scalar, and the truncated block then lost every later field
+    # (gptme/gptme-contrib#3416).
+    m = _FRONTMATTER_RE.match(content)
+    if not m:
         return {}, content
 
-    parts = content.split("---", 2)
-    if len(parts) < 3:
-        return {}, content
-
-    fm_str = parts[1]
-    body = parts[2].strip()
+    # The regex fallback below anchors on ``$``, which only matches before ``\n``.
+    # An empty block yields ``None`` for the interior group.
+    fm_str = (m.group(1) or "").replace("\r\n", "\n")
+    body = content[m.end() :].strip()
 
     try:
         import yaml
@@ -674,6 +685,35 @@ def extract_frontmatter(content: str) -> tuple[dict[str, Any], str]:
 # ---------------------------------------------------------------------------
 
 
+# Cyclic scans over >512 keywords thrash stdlib's global ``re._cache`` (512 entries).
+# Keep a dedicated bounded LRU for wildcard/non-ASCII regexes and direct callers.
+_KEYWORD_CACHE_SIZE = 16384
+
+# Every non-ASCII code point that Python's ``re.IGNORECASE`` matches against an
+# ASCII letter (verified on Python 3.10-3.15 / Unicode 13.0-17.0):
+# U+0130 (İ) -> i, U+0131 (ı) -> i, U+017F (ſ) -> s, U+212A (K) -> k.
+_ASCII_FOLD_TABLE = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ\u0130\u0131\u017f\u212a",
+    "abcdefghijklmnopqrstuvwxyziisk",
+)
+
+
+@lru_cache(maxsize=16)
+def _ascii_folded(text: str) -> str:
+    """Fold *text* so ASCII literal substring search matches ``re.IGNORECASE``."""
+    return text.lower() if text.isascii() else text.translate(_ASCII_FOLD_TABLE)
+
+
+@lru_cache(maxsize=_KEYWORD_CACHE_SIZE)
+def _keyword_to_regex_cached(keyword: str) -> re.Pattern[str] | None:
+    parts = keyword.split("*")
+    escaped = r"\w*".join(re.escape(p) for p in parts)
+    try:
+        return re.compile(escaped, re.IGNORECASE)
+    except re.error:
+        return None
+
+
 def keyword_to_regex(keyword: str) -> re.Pattern[str] | None:
     """Convert a keyword (possibly with ``*`` wildcards) to a compiled regex.
 
@@ -691,12 +731,10 @@ def keyword_to_regex(keyword: str) -> re.Pattern[str] | None:
     keyword = keyword.strip()
     if not keyword or not keyword.strip("*"):
         return None
-    parts = keyword.split("*")
-    escaped = r"\w*".join(re.escape(p) for p in parts)
-    try:
-        return re.compile(escaped, re.IGNORECASE)
-    except re.error:
-        return None
+    # Normalize ASCII keywords to lowercase for cache sharing; preserve case on
+    # non-ASCII keywords so characters like U+0130 (İ) keep re.IGNORECASE parity.
+    normalized = keyword.lower() if keyword.isascii() else keyword
+    return _keyword_to_regex_cached(normalized)
 
 
 def match_keyword(keyword: str, text_lower: str) -> bool:
@@ -705,7 +743,15 @@ def match_keyword(keyword: str, text_lower: str) -> bool:
     Keyword matching is case-insensitive (caller should pass ``text.lower()``).
     Wildcards (``*``) expand to ``\\w*`` as per :func:`keyword_to_regex`.
     """
-    pattern = keyword_to_regex(keyword)
+    stripped = keyword.strip()
+    if not stripped or not stripped.strip("*"):
+        return False
+    if "*" not in stripped and stripped.isascii():
+        # Literal ASCII keyword in any Unicode text: substring search over
+        # _ascii_folded(text_lower) matches re.compile(re.escape(stripped),
+        # re.IGNORECASE) identically without compiling a regex per keyword.
+        return stripped.lower() in _ascii_folded(text_lower)
+    pattern = keyword_to_regex(stripped)
     if pattern is None:
         return False
     return bool(pattern.search(text_lower))
@@ -863,7 +909,7 @@ def _score_skill_descriptor(lesson: dict[str, Any], prompt_lower: str) -> tuple[
 # ---------------------------------------------------------------------------
 
 #: On-disk cache schema. Bump when the lesson dict shape or parsing semantics change.
-_CACHE_VERSION = 4
+_CACHE_VERSION = 7
 
 #: A file whose mtime is this close to (or after) the moment we observed it is
 #: "racily clean", as git calls it: a later write inside the same filesystem
@@ -1484,29 +1530,35 @@ def _build_bm25_index(lessons: list[dict[str, Any]]) -> dict[str, Any]:
     return {"corpus": corpus, "df": df, "N": N, "avg_dl": avg_dl}
 
 
-def _bm25_score(query_terms: list[str], doc_terms: list[str], index: dict[str, Any]) -> float:
-    """Compute BM25 score for *query_terms* against a document."""
+def _bm25_score(
+    query_terms: Sequence[str] | Mapping[str, int], doc_terms: list[str], index: dict[str, Any]
+) -> float:
+    """Compute BM25 score for *query_terms* against a document.
+
+    *query_terms* may be a token list or a precomputed Counter of it.  Each
+    term's contribution is weighted by its query frequency, which equals the
+    per-occurrence sum but iterates only the (small) document vocabulary, so
+    cost no longer scales with prompt length.
+    """
     k1, b = BM25_K1, BM25_B
     N, avg_dl = index["N"], index["avg_dl"]
     dl = len(doc_terms)
     if not dl or not query_terms:
         return 0.0
-
-    tf: dict[str, int] = {}
-    for term in doc_terms:
-        tf[term] = tf.get(term, 0) + 1
+    query_counts = query_terms if isinstance(query_terms, Mapping) else Counter(query_terms)
 
     df = index["df"]
-    score = 0.0
-    for term in query_terms:
-        if term not in tf:
+    norm = k1 * (1 - b + b * dl / max(avg_dl, 1))
+    parts: list[float] = []
+    for term, tf_td in Counter(doc_terms).items():
+        qtf = query_counts.get(term)
+        if not qtf:
             continue
-        tf_td = tf[term]
         df_t = df.get(term, 0)
         idf = math.log((N - df_t + 0.5) / (df_t + 0.5) + 1)
-        tf_norm = (tf_td * (k1 + 1)) / (tf_td + k1 * (1 - b + b * dl / max(avg_dl, 1)))
-        score += idf * tf_norm
-    return score
+        parts.append(qtf * (idf * ((tf_td * (k1 + 1)) / (tf_td + norm))))
+    # fsum is order-independent, so lessons with the same terms in another order tie exactly.
+    return math.fsum(parts)
 
 
 def _bm25_min_z(n_nonzero: int, ceiling: float = BM25_MIN_Z) -> float:
@@ -1631,8 +1683,9 @@ def score_lessons(
     bm_n_nonzero = 0
     if use_bm25 and query_terms:
         bm_index = _build_bm25_index(lessons)
+        query_counts = Counter(query_terms)  # dedupe once per query, not per lesson
         bm_scores = [
-            _bm25_score(query_terms, doc_terms, bm_index) for doc_terms in bm_index["corpus"]
+            _bm25_score(query_counts, doc_terms, bm_index) for doc_terms in bm_index["corpus"]
         ]
         bm_zs = _bm25_zscores(bm_scores)
         bm_n_nonzero = sum(1 for s in bm_scores if s > 0)

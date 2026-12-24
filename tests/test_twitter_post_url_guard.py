@@ -43,6 +43,7 @@ def _load_twitter_module() -> tuple[Any, dict[str, Any], list[str]]:
     click_stub.argument = _passthrough_decorator
     click_stub.Choice = lambda choices: choices
     click_stub.IntRange = lambda *args, **kwargs: None
+    click_stub.Path = lambda *args, **kwargs: None
 
     tweepy_stub: Any = types.ModuleType("tweepy")
     tweepy_stub.Client = object

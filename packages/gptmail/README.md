@@ -138,7 +138,7 @@ gptmail send "<uuid>"
 # Fetch and import incoming mail, then see what needs an answer
 mbsync -a
 gptmail sync-maildir                             # imports inbox + sent
-gptmail check-unreplied                          # exits 1 if anything is unreplied
+gptmail check-unreplied                          # exits 1 if anything is unreplied, 2 on unreadable state
 
 # Answer a message (threads correctly and quotes the original), then send it
 gptmail reply "<message-id>" "Thanks, on it."
@@ -321,6 +321,49 @@ shared-login SSH consumers are `scripts/monitoring/agent-census.sh`,
 `scripts/monitoring/proxmox-vm-health.py`. The operator owns deployment and revoking
 the old key; do not repoint monitoring credentials at a mail key.
 
+## Addressing a running session
+
+A name can stand for one running harness session. The host-wide
+[`gptme-session-adapters`](../gptme-session-adapters/README.md) registry owns session
+identity and liveness; gptmail stores only the alias and reads the registry.
+
+```sh
+# In the session (or by whoever knows its harness and id):
+gptmail agent session register review --harness codex --session-id "$SESSION_ID" \
+  --allowed-senders erik,bob
+gptmail agent sessions                      # aliases, with live/not-running from the registry
+
+# Anyone, local or remote:
+gptmail agent send bob@lab-1/review "Subject" "Body"   # lands in bob's session-review mailbox
+
+# On the receiving host, queue arriving mail into the session's adapters inbox:
+gptmail agent inbox-watch --session review
+```
+
+`inbox-watch --session` writes each unread message, wrapped in the untrusted-peer
+warning, as a version-1 adapters inbox file; the harness's own hook injects it at
+the next tool boundary or turn end. The mailbox copy is marked read only once the
+hook has taken the record (it appears in `delivered/` or `rejected/`), so mail for a
+session that closes first stays unread instead of vanishing. A restarted or
+overlapping watcher finds the record by its source id, queues no second copy and
+emits no second wake event for it. The adapters
+registry's `allowed_senders` is checked when queuing and again by the hook. If the
+registry does not list the session as running, `inbox-watch` only emits events, as
+before, and nothing is queued until it is. Without an allowlist any peer that can
+deliver to the mailbox can send into the session, so pin the transport key with
+`--expect-sender` and register aliases with `--allowed-senders`. An alias saved
+without a harness and session id (an older record) is ignored with a diagnostic;
+re-register it. `@host` is a label checked against the agent's `host:` in
+`agents.yaml` when that is set. A session send is delivered once whether the
+recipient is pushed to or runs `agent pull`: a pulled copy goes to the same
+`session-<name>` mailbox. A reply from the session goes back to the sender's own
+mailbox; to continue in the session, address `agent/session` again. Claude Code
+sessions need the adapters inbox hooks installed as `inbox.py hook claude`, and the
+alias registered with `--harness claude`. The hook finds the session's pid by matching
+that name against the harness process name, which is `claude`; installed as
+`hook claude-code` it records no pid, so the session never reads as running and
+nothing is queued.
+
 ## How it works
 
 ### Email workspace layout
@@ -409,7 +452,7 @@ Run `gptmail --help` or `gptmail <command> --help` for full option details.
 | `read MESSAGE_ID [--thread \| --thread-only]` | Show a message, the whole thread, or just its structure. |
 | `thread MESSAGE_ID [--structure] [--stats]` | Show the conversation thread, its outline, or statistics. |
 | `archive MESSAGE_ID` | Move a message to `archive/`. |
-| `check-unreplied [-f FOLDER ...]` | List unreplied mail from allowlisted senders; exits 1 if any are found. |
+| `check-unreplied [-f FOLDER ...]` | List unreplied mail from allowlisted senders; exits 1 if any are found, 2 if the reply state cannot be read. |
 | `forward-untrusted [--dry-run] [--baseline] [--limit N] [--max-age-days N \| --all] [--ledger PATH]` | Forward mail the agent must not read to the operator, unread and once: non-allowlisted human senders, and allowlisted senders whose mail failed SPF/DMARC (which `check-unreplied` drops). Prints parsed dates and hashed message references, never raw headers or bodies. Mail to a quarantined recipient gets a header-only notice instead. |
 | `mark-no-reply MESSAGE_ID [--reason TEXT]` | Mark a message handled without replying. |
 | `list-completed [--status all\|replied\|no_reply_needed]` | Show reply-tracking history. |

@@ -145,7 +145,7 @@ async def test_filters_apply_before_file_cap(corpus: Path) -> None:
         ["../"],
         ["/etc/"],
         ["scripts/../private"],
-        [""],
+        [" "],
         ["scripts\\"],
         ["*"],
     ],
@@ -724,6 +724,60 @@ def test_search_receipt_has_explicit_status_for_unexpected_payloads(
     ]
     assert len(receipts) == 1
     assert receipts[0]["status"] == ("unknown" if isinstance(result, dict) else "ok")
+
+
+@pytest.mark.asyncio
+async def test_blank_path_filters_from_the_model_mean_no_filter() -> None:
+    """GPT-Live's delegate sends [""] for an unused list; that is not a bad path."""
+    from gptme_voice.realtime.tool_bridge import GptmeToolBridge
+
+    seen: list[dict] = []
+
+    class _Rag:
+        enabled = True
+
+        async def search(self, query: str, n_results: int = 5, **filters) -> dict:
+            seen.append(filters)
+            return {"status": "ok", "results": []}
+
+    bridge = GptmeToolBridge(rag=_Rag())  # type: ignore[arg-type]
+    for include, exclude in (
+        ([""], ["journal/"]),
+        ([""], []),
+        (["", "knowledge/"], None),
+        (["../x"], None),
+    ):
+        await bridge.handle_function_call(
+            "workspace_search",
+            {"query": "demo", "include_paths": include, "exclude_paths": exclude},
+        )
+    assert seen == [
+        {"exclude_paths": ["journal/"]},
+        {},
+        {"include_paths": ["knowledge/"]},
+        {"include_paths": ["../x"]},  # still the validator's to refuse
+    ]
+
+
+def test_search_receipt_marks_a_rejected_request_as_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A refused path filter returns {"error": ...} with no status; the receipt must say error."""
+    import logging
+
+    from gptme_voice.realtime.tool_bridge import GptmeToolBridge
+
+    with caplog.at_level(logging.INFO, logger="gptme_voice.realtime.tool_bridge"):
+        GptmeToolBridge._log_workspace_search(
+            {"error": "Use workspace-relative exact files or directory prefixes"},
+            {"include_paths": ["README*"]},
+            0.0,
+        )
+
+    receipts = [
+        r.workspace_search for r in caplog.records if hasattr(r, "workspace_search")
+    ]
+    assert [r["status"] for r in receipts] == ["error"]
 
 
 BRIEF_WITH_TRAILING_METADATA = (

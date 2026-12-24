@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
 import json
 import re
 import subprocess
@@ -13,10 +14,10 @@ from typing import Any
 import click
 
 from . import session_index
+from .discovery import ROOT_ENV_HELP, parse_root_specs
 from .github_refs import ACTION_RANK, parse_ref
 from .search import strip_controls as _safe
 from .session_index import SessionIndexError
-from .store import SessionStore
 
 MAX_WINDOW = 50
 MAX_TURN_CHARS = 20_000
@@ -26,18 +27,71 @@ MAX_CELL_CHARS = 4000
 MAX_OUTPUT_CHARS = 100_000
 
 
+def _importable(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        # find_spec raises ValueError for a module whose __spec__ is None and
+        # ModuleNotFoundError (an ImportError) when a parent package is absent.
+        return False
+
+
+def records_missing(exc: ModuleNotFoundError) -> bool:
+    """True when *exc* means the optional session records are not installed.
+
+    False when any of them can be found: the install is then broken, not
+    reader-only, and the caller should let *exc* surface.
+    """
+    name = exc.name or ""
+    if name == "gptme_session_records":
+        return True
+    if name.partition(".")[0] not in ("gptme_session_records", "gptme_sessions"):
+        return False
+    return not any(
+        map(_importable, ("gptme_session_records", "gptme_sessions.store", "gptme_sessions.cli"))
+    )
+
+
 @click.command("index")
 @click.option("--rebuild", is_flag=True, help="Discard the index and build it from scratch")
 @click.option("--days", type=click.IntRange(min=0), default=None, help="Only the last N days")
 @click.option("--json", "as_json", is_flag=True, help="Output statistics as JSON")
+@click.option(
+    "--root",
+    "root_specs",
+    multiple=True,
+    metavar="HARNESS=PATH",
+    help="Index PATH (globs ok) instead of HARNESS's default log root; repeatable. "
+    "Default roots follow env vars: " + ROOT_ENV_HELP,
+)
 @click.pass_context
-def index_command(ctx: click.Context, rebuild: bool, days: int | None, as_json: bool) -> None:
+def index_command(
+    ctx: click.Context,
+    rebuild: bool,
+    days: int | None,
+    as_json: bool,
+    root_specs: tuple[str, ...],
+) -> None:
     """Build or update the full-text index over session transcripts.
 
     Only new and changed transcripts are read. The index is a cache: it can be
     deleted at any time and rebuilt from the transcripts.
     """
-    store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+    try:
+        roots = parse_root_specs(root_specs)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--root") from exc
+    records: Any = None
+    try:
+        from .store import SessionStore
+    except ModuleNotFoundError as exc:
+        # Reader-only install: index without the ledger join.
+        if not records_missing(exc):
+            raise
+    else:
+        store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+        # Streamed: the full record history as a list is over a gigabyte.
+        records = store.iter_all(include_archives=True)
     interactive = sys.stderr.isatty()
 
     def progress(done: int, total: int) -> None:
@@ -48,8 +102,8 @@ def index_command(ctx: click.Context, rebuild: bool, days: int | None, as_json: 
         stats = session_index.build_index(
             rebuild=rebuild,
             days=days,
-            # Streamed: the full record history as a list is over a gigabyte.
-            records=store.iter_all(include_archives=True),
+            roots=roots,
+            records=records,
             progress=progress,
         )
     except SessionIndexError as exc:

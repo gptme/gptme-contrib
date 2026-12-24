@@ -61,7 +61,10 @@ def test_a_lost_browser_is_replaced_and_output_meanwhile_is_dropped(code: int) -
         call.issue_token()
         first.drop(code)
         receiving = asyncio.create_task(call.receive())
-        await asyncio.sleep(0.01)
+        # Wait until receive() has seen the loss; a fixed sleep raced on slow CI
+        # and sent "nobody hears this" to the still-attached first socket.
+        while call._link is not None:
+            await asyncio.sleep(0.001)
         assert not receiving.done()
         await call.send_text("nobody hears this")
         second = _Socket()

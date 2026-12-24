@@ -6,6 +6,7 @@ import ast
 import json
 import subprocess
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from gptme_review.sweep import (
     marker_state,
     needs_consensus_upgrade,
     pending_review_request,
+    round_cap_decline_reason,
     select_candidates,
     self_merge_eligible_from_marker,
     sweep_identity,
@@ -238,6 +240,17 @@ def test_draft_prs_are_skipped() -> None:
     assert _numbers(select_candidates("o/r", _config(), host, NOW, dry_run=True)) == []
 
 
+def test_drafts_by_a_draft_author_are_reviewed() -> None:
+    host = FakeHost(
+        [
+            _pr(1, "abc123def456", draft=True, author="Reviewer-Bot"),
+            _pr(2, "def456abc123", draft=True, author="someone-else"),
+        ]
+    )
+    config = replace(_config(authors=None), draft_authors=frozenset({"reviewer-bot"}))
+    assert _numbers(select_candidates("o/r", config, host, NOW, dry_run=True)) == [1]
+
+
 def test_very_recent_push_is_left_to_settle() -> None:
     host = FakeHost([_pr(1, "abc123def456", age_secs=30)])
     assert (
@@ -321,6 +334,107 @@ def test_clean_first_pass_in_upgrade_repo_is_a_consensus_candidate() -> None:
     found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
     assert _numbers(found) == [1]
     assert found is not None and found[0].get("consensus_upgrade") is True
+
+
+def _degraded_consensus_marker(*attempt_ats: str | None) -> dict:
+    """A clean marker whose consensus lost a pass, after len(attempt_ats) runs."""
+    return {
+        "engine": "llm",
+        "score": 5,
+        "findings": [],
+        "consensus": {"requested": 3, "answered": 2, "failures": ["pass 3/3: x"]},
+        "history": [
+            {"sha": "abc123", "passes": 3, **({"at": at} if at else {})}
+            for at in attempt_ats
+        ],
+    }
+
+
+def _at(delta: timedelta) -> str:
+    return (NOW - delta).strftime("%Y-%m-%d %H:%M UTC")
+
+
+@pytest.mark.parametrize(
+    ("attempt_ats", "expected"),
+    [
+        # Within the normal budget.
+        ([_at(timedelta(minutes=5))], True),
+        # Budget spent, last run too recent.
+        ([_at(timedelta(hours=30)), _at(timedelta(hours=23))], False),
+        # Budget spent, cooldown elapsed: one late retry.
+        ([_at(timedelta(hours=30)), _at(timedelta(hours=24))], True),
+        # The late retry ran: exhausted for good on this head.
+        (
+            [
+                _at(timedelta(hours=80)),
+                _at(timedelta(hours=70)),
+                _at(timedelta(hours=40)),
+            ],
+            False,
+        ),
+        # No readable stamp on the last run: stays exhausted.
+        ([_at(timedelta(hours=30)), None], False),
+        ([_at(timedelta(hours=30)), "yesterday"], False),
+    ],
+)
+def test_degraded_consensus_gets_one_late_retry(
+    attempt_ats: list[str | None], expected: bool
+) -> None:
+    marker = {"sha": "abc123", **_degraded_consensus_marker(*attempt_ats)}
+    assert needs_consensus_upgrade(marker, "abc123def456", now=NOW) is expected
+
+
+def test_degraded_consensus_late_retry_needs_a_clock() -> None:
+    marker = {
+        "sha": "abc123",
+        **_degraded_consensus_marker(
+            _at(timedelta(hours=60)), _at(timedelta(hours=48))
+        ),
+    }
+    assert needs_consensus_upgrade(marker, "abc123def456") is False
+
+
+@pytest.mark.parametrize(("hours", "selected"), [(23, False), (25, True)])
+def test_sweep_selects_degraded_head_after_the_cooldown(
+    hours: int, selected: bool
+) -> None:
+    extra = _degraded_consensus_marker(
+        _at(timedelta(hours=hours + 5)), _at(timedelta(hours=hours))
+    )
+    host = FakeHost(
+        [_pr(1, "abc123def456")], {1: [_marker_comment("abc123", extra=extra)]}
+    )
+    found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
+    assert _numbers(found) == ([1] if selected else [])
+    if selected:
+        assert found is not None and found[0].get("consensus_upgrade") is True
+
+
+@pytest.mark.parametrize("upgrade_repo", [True, False])
+@pytest.mark.parametrize(("hours", "selected"), [(23, False), (25, True)])
+def test_degraded_late_retry_reaches_disposed_p2_markers(
+    upgrade_repo: bool, hours: int, selected: bool
+) -> None:
+    """The fallback and non-blocking upgrade calls need the clock too."""
+    extra = _degraded_consensus_marker(
+        _at(timedelta(hours=hours + 5)), _at(timedelta(hours=hours))
+    )
+    extra.update(
+        score=4,
+        findings=[{"fp": "x", "severity": "P2", "non_blocking": True}],
+    )
+    config = SweepConfig(
+        identity=IDENTITY,
+        authors=None,
+        consensus_upgrade_repos=frozenset({"o/r"} if upgrade_repo else ()),
+    )
+    host = FakeHost(
+        [_pr(1, "abc123def456")],
+        {1: [_marker_comment("abc123", extra=extra)]},
+        review_only=True,
+    )
+    found = select_candidates("o/r", config, host, NOW, dry_run=True)
+    assert _numbers(found) == ([1] if selected else [])
 
 
 def test_dry_run_does_not_write_reactions() -> None:
@@ -1035,6 +1149,41 @@ def test_cli_reaction_mode_is_explicit(
     assert seen == [expected_dry_run]
 
 
+@pytest.mark.parametrize("configured", [False, True])
+def test_cli_draft_author_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    configured: bool,
+) -> None:
+    host = FakeHost(
+        [
+            _pr(1, "abc123def456", draft=True),
+            _pr(2, "def456abc123", draft=True, author="someone-else"),
+        ]
+    )
+    monkeypatch.setattr(sweep, "GhCliHost", lambda: host)
+    flags = ["--draft-authors", "REVIEWER-BOT"] if configured else []
+    assert (
+        sweep.main(
+            [
+                "--login",
+                "reviewer-bot",
+                "--marker-namespace",
+                "agent-ai-review",
+                "--repos",
+                "o/r",
+                "--dry-run",
+                *flags,
+            ]
+        )
+        == 0
+    )
+    output = capsys.readouterr().out
+    assert ("o/r#1" in output) is configured
+    assert "o/r#2" not in output
+    assert host.reactions == []
+
+
 @pytest.mark.parametrize("upgrade_repo", [False, True])
 def test_static_findings_do_not_authorize_same_head_upgrade(upgrade_repo: bool) -> None:
     config = SweepConfig(
@@ -1562,6 +1711,78 @@ def test_round_cap_adjudication_is_not_offered_twice_in_a_streak() -> None:
 
 
 @pytest.mark.parametrize(
+    "mergeability, reason",
+    [
+        ({}, "mergeability unavailable"),
+        ({"mergeable": "UNKNOWN", "statusCheckRollup": []}, "mergeable=UNKNOWN"),
+        ({"mergeable": "CONFLICTING"}, "mergeable=CONFLICTING"),
+        ({"mergeable": "MERGEABLE", "statusCheckRollup": []}, "no checks"),
+        (
+            {
+                "mergeable": "MERGEABLE",
+                "statusCheckRollup": [
+                    {"name": "ok", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    {"name": "lint", "status": "IN_PROGRESS"},
+                    {"context": "ci/x", "state": "FAILURE"},
+                ],
+            },
+            "checks not green: lint, ci/x",
+        ),
+        (
+            {
+                "mergeable": "UNKNOWN",
+                "statusCheckRollup": [{"name": "lint", "status": "IN_PROGRESS"}],
+            },
+            "mergeable=UNKNOWN; checks not green: lint",
+        ),
+    ],
+)
+def test_round_cap_decline_reason_names_the_blocker(
+    mergeability: dict, reason: str
+) -> None:
+    assert round_cap_decline_reason(mergeability) == reason
+
+
+def test_declined_round_cap_adjudication_records_why() -> None:
+    host = _carried_review_host(
+        {
+            "consensus": {},
+            "unreviewable": {"sha": "old-head", "reason": "review_round_cap"},
+        }
+    )
+    host.review_only = False
+    host.mergeability = {"mergeable": "UNKNOWN", "statusCheckRollup": []}
+    found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
+    assert found is not None and "unreviewable" in found[0]
+    assert found[0]["round_cap_declined"] == "mergeable=UNKNOWN"
+
+
+def test_spent_round_cap_adjudication_records_why() -> None:
+    host = _carried_review_host(
+        {
+            "consensus": {},
+            "history": [{"sha": "c" * 12, "score": 2, "adjudicated": True}],
+            "unreviewable": {"sha": "old-head", "reason": "review_round_cap"},
+        }
+    )
+    host.review_only = True
+    found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
+    assert found is not None
+    assert found[0]["round_cap_declined"] == "adjudication already spent in this streak"
+
+
+def test_other_unreviewable_reasons_record_no_decline() -> None:
+    host = _carried_review_host(
+        {
+            "consensus": {},
+            "unreviewable": {"sha": "old-head", "reason": "diff_too_large"},
+        }
+    )
+    found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
+    assert found is not None and "round_cap_declined" not in found[0]
+
+
+@pytest.mark.parametrize(
     "deferred_head, expected", [("old-head", [1]), ("new-head", [])]
 )
 def test_subscription_deferrals_remain_exact_head_bound(
@@ -1586,6 +1807,22 @@ def test_carried_upgrade_history_budget_stays_marker_sha_scoped() -> None:
             "history": [{"sha": "old-head", "passes": 2}] * 2,
         }
     )
+    assert select_candidates("o/r", _config(), host, NOW, dry_run=True) == []
+
+
+def test_carried_head_gets_no_late_degraded_retry() -> None:
+    # The late retry on a carried head would be stamped with the new head and
+    # start a fresh budget, so it is only offered on the marker's own head.
+    host = _carried_review_host(
+        {
+            "consensus": {"requested": 3, "answered": 2, "failures": ["x"]},
+            "history": [
+                {"sha": "old-head", "passes": 3, "at": _at(timedelta(hours=60))},
+                {"sha": "old-head", "passes": 3, "at": _at(timedelta(hours=48))},
+            ],
+        }
+    )
+    host.carry = lambda *args: True
     assert select_candidates("o/r", _config(), host, NOW, dry_run=True) == []
 
 

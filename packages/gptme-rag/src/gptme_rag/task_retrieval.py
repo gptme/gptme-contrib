@@ -61,7 +61,9 @@ TASK_CLOSED_STATES: frozenset[str] = frozenset({"done", "cancelled", "archived"}
 # Data types
 # ---------------------------------------------------------------------------
 
-_FRONTMATTER_RE = re.compile(r"^---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.DOTALL)
+# The interior is lazily optional so an empty block (``---`` immediately followed
+# by ``---``) matches without running on to a later ``---`` rule in the body.
+_FRONTMATTER_RE = re.compile(r"^---[ \t]*\n(?:(.*?)\n)??---[ \t]*(?:\n|\Z)", re.DOTALL)
 _TITLE_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
 # [ \t]*, not \s*: an empty-valued key must not take the next line as its value.
 _YAML_KEY_RE = re.compile(r"^(\w+):[ \t]*(.+)$", re.MULTILINE)
@@ -95,7 +97,8 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
     m = _FRONTMATTER_RE.match(text)
     if not m:
         return {}
-    return dict(_YAML_KEY_RE.findall(m.group(1)))
+    # An empty block yields ``None`` for the interior group.
+    return dict(_YAML_KEY_RE.findall(m.group(1) or ""))
 
 
 def _extract_title(text: str, frontmatter: dict[str, str], stem: str) -> str:
@@ -147,6 +150,9 @@ def load_task_documents(
         except OSError:
             logger.debug("task_retrieval: skipping unreadable file %s", path)
             continue
+        # A UTF-8 BOM from a Windows editor would defeat the ``^---`` anchor and
+        # the leading-heading title rule, making a closed task read as unknown.
+        text = text.removeprefix("\ufeff")
 
         fm = _parse_frontmatter(text)
         state_raw = fm.get("state", "").strip().strip('"').strip("'")

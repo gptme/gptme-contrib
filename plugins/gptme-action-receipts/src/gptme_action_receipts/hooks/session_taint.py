@@ -1,0 +1,48 @@
+"""Per-session taint for ``GH_REPO``/``GIT_DIR`` set in an earlier shell call.
+
+gptme's shell is one persistent bash, so an ``export GH_REPO=...`` in one tool
+call still retargets a bare ``gh``/``git`` command in the next, and the scope
+gate only sees one call's text. Rather than model which commands write the
+variables (every such model has a bypass: ``declare``, ``printf -v``, ``read``,
+``eval``, ``readonly``, pipelines, ...), taint the session: once an earlier
+call that ran mentions one of them other than as a plain ``$VAR`` read, their
+value is unknown, so a command that leans on them is judged ``<unresolved>``.
+Only an explicit ``--repo``, PR URL or remote URL still resolves it.
+
+The table is not bounded: an entry is one session id, and dropping one would
+make the gate trust a checkout the live shell no longer matches (a fail-open).
+"""
+
+from __future__ import annotations
+
+import re
+
+# Variables the shell inherits from gptme's own environment that retarget
+# ``gh``/``git`` without appearing in the command text.
+INHERITED_ENV = ("GH_REPO", "GIT_DIR")
+
+# session id -> the variables an earlier call of that session mentioned
+TAINTED_SESSIONS: dict[str, set[str]] = {}
+TAINT_MARKER = "{} was mentioned in an earlier shell call"
+# No word boundary: ``printf -vGH_REPO``, ``read -aGH_REPO`` attach the name to
+# the flag. A longer name that contains one (``MY_GH_REPO``) taints too.
+_MENTION_RE = re.compile("|".join(INHERITED_ENV))
+# ``$NAME`` / ``${NAME}`` only read the variable (``${NAME:=x}`` still counts).
+_READ_RE = re.compile(
+    r"\$(?:(?:"
+    + "|".join(INHERITED_ENV)
+    + r")(?![\w])|\{(?:"
+    + "|".join(INHERITED_ENV)
+    + r")\})"
+)
+
+
+def reset_session_state() -> None:
+    """Forget which sessions mentioned the inherited variables (for tests)."""
+    TAINTED_SESSIONS.clear()
+
+
+def inherited_env_mentions(target: str) -> set[str]:
+    """The variables ``target`` names other than as a plain read. Which one is
+    named, not how it is written: that would be a model of every write syntax."""
+    return set(_MENTION_RE.findall(_READ_RE.sub(" ", target)))

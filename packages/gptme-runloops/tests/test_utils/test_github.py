@@ -395,6 +395,22 @@ class TestHasUnresolvedBotReviews:
     """Tests for has_unresolved_bot_reviews."""
 
     @patch("gptme_runloops.utils.github.get_review_threads")
+    def test_deleted_author_does_not_crash(self, mock_threads):
+        """A thread started by a deleted account (author: null) is skipped."""
+        mock_threads.return_value = [
+            {"isResolved": False, "comments": {"nodes": [{"author": None}]}},
+            {
+                "isResolved": False,
+                "comments": {"nodes": [{"author": {"login": "greptile-apps[bot]"}}]},
+            },
+        ]
+
+        assert has_unresolved_bot_reviews("owner/repo", 1) == (
+            True,
+            ["greptile-apps[bot]"],
+        )
+
+    @patch("gptme_runloops.utils.github.get_review_threads")
     def test_detects_unresolved_bot_thread(self, mock_threads):
         """Detects unresolved review threads from bots."""
         mock_threads.return_value = [

@@ -74,6 +74,11 @@ def authbilling_reason(rec: dict) -> str | None:
     fr = str(rec.get("failure_reason") or "").lower()
     err_raw = rec.get("error") or ""
     err = (err_raw if isinstance(err_raw, str) else json.dumps(err_raw)).lower()
+    if any(
+        "failed to authenticate: this login reached its time limit" in field
+        for field in (fr, err)
+    ):
+        return "login expired (reauthentication required)"
     is_403 = (
         fr == "api_error_403"
         or "403" in fr
@@ -83,6 +88,10 @@ def authbilling_reason(rec: dict) -> str | None:
         or (isinstance(err_raw, dict) and err_raw.get("status") == 403)
     )
     if not is_403:
+        # The recorder uses "auth" for both 401 and 403. Keep the more
+        # specific billing and organization labels when the record has them.
+        if fr in {"auth", "auth_failure", "api_error_401"}:
+            return "authentication failure"
         return None
     if any(w in err for w in ("past due", "payment", "billing", "renew")):
         return "403 billing (payment past due)"
@@ -212,6 +221,8 @@ def inference_status_from_records(
     records: list[tuple[datetime, dict]],
     now: datetime,
     window_hours: int,
+    *,
+    primary_only: bool = False,
 ) -> tuple[str, str, dict]:
     """Core detector: derive (status, detail, metrics) from parsed records.
 
@@ -232,6 +243,8 @@ def inference_status_from_records(
     """
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
+    if primary_only:
+        records = [(ts, r) for ts, r in records if r.get("trigger") != "auth_failover"]
     cutoff = now - timedelta(hours=window_hours)
 
     def _ends_failure_scan(r: dict) -> bool:
@@ -322,6 +335,8 @@ def inference_status_from_lines(
     lines: object,
     now: datetime | None = None,
     window_hours: int = 24,
+    *,
+    primary_only: bool = False,
 ) -> tuple[str, str, dict]:
     """Inference health from JSONL lines already in memory.
 
@@ -329,21 +344,32 @@ def inference_status_from_lines(
     than reading a local path.
     """
     now = now or datetime.now(timezone.utc)
-    return inference_status_from_records(parse_jsonl_lines(lines), now, window_hours)
+    return inference_status_from_records(
+        parse_jsonl_lines(lines), now, window_hours, primary_only=primary_only
+    )
 
 
 def inference_status_from_path(
     path: str | Path,
     now: datetime | None = None,
     window_hours: int = 24,
+    *,
+    primary_only: bool = False,
 ) -> tuple[str, str, dict]:
-    """Inference health from a ``session-records.jsonl`` path (credential-free)."""
+    """Read session health, optionally excluding attempts tagged auth_failover.
+
+    This keeps a fallback success from closing the primary login incident.
+    Filter before computing recency so primary recovery still ends the outage.
+    """
     now = now or datetime.now(timezone.utc)
     p = Path(path)
     if not p.exists():
         return inference_status_from_records([], now, window_hours)
     with p.open() as f:
-        return inference_status_from_records(parse_jsonl_lines(f), now, window_hours)
+        records = parse_jsonl_lines(f)
+    return inference_status_from_records(
+        records, now, window_hours, primary_only=primary_only
+    )
 
 
 def _inference_cli(argv: list[str] | None = None) -> int:
@@ -360,9 +386,12 @@ def _inference_cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--records", required=True, help="path to session-records.jsonl")
     ap.add_argument("--window-hours", type=int, default=24)
     ap.add_argument("--json", action="store_true", help="emit JSON")
+    ap.add_argument(
+        "--primary-only", action="store_true", help="Exclude auth_failover attempts"
+    )
     args = ap.parse_args(argv)
     status, detail, metrics = inference_status_from_path(
-        args.records, window_hours=args.window_hours
+        args.records, window_hours=args.window_hours, primary_only=args.primary_only
     )
     if args.json:
         print(json.dumps({"status": status, "detail": detail, **metrics}))

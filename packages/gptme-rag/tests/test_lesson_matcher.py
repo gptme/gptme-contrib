@@ -1124,6 +1124,31 @@ class TestScanLessonsCache:
         assert calls["n"] == 0
         assert lessons[0]["keywords"] == ["cached"]
 
+    def test_empty_frontmatter_invalidates_version_6_disk_cache(self, tmp_path, monkeypatch):
+        import re
+
+        path = tmp_path / "empty.md"
+        _write_lesson(path, "---\n---\nkeywords: foo\n---\nrest\n")
+        stat = path.stat()
+        # Populate a real disk cache using the pre-fix parser and schema.
+        with monkeypatch.context() as old:
+            old.setattr(lesson_matcher_mod, "_CACHE_VERSION", 6)
+            old.setattr(
+                lesson_matcher_mod,
+                "_FRONTMATTER_RE",
+                re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL),
+            )
+            stale = scan_lessons([tmp_path])
+            assert stale[0]["keywords"] == ["foo"]
+            assert stale[0]["body"] == "rest"
+
+        clear_scan_cache()  # Upgrade/restart without changing the lesson file.
+        assert path.stat().st_mtime_ns == stat.st_mtime_ns
+        assert path.stat().st_size == stat.st_size
+        calls = _count_parses(monkeypatch)
+        assert scan_lessons([tmp_path]) == []
+        assert calls["n"] == 1
+
     def test_malformed_disk_entry_is_reparsed(self, tmp_path, monkeypatch):
         path = tmp_path / "foo.md"
         _write_lesson(path, _basic_lesson(["reparsed"]))
@@ -2277,3 +2302,36 @@ class TestSkillNameWordBoundary:
         assert self._hits("python-repl", "use the python-repl")
         assert self._hits("python-repl", "use the python repl")
         assert self._hits("python-repl", "use the pythonrepl")
+
+
+def test_utf8_bom_lesson_is_scanned(tmp_path: Path):
+    """Windows editors may save lessons with a UTF-8 BOM before the frontmatter."""
+    _write_lesson(tmp_path / "bom.md", "\ufeff" + _basic_lesson(["alpha"]))
+
+    lessons = lesson_matcher_mod.scan_lessons([tmp_path])
+
+    assert [lesson["keywords"] for lesson in lessons] == [["alpha"]]
+
+
+def test_frontmatter_fence_ignores_triple_dash_inside_a_scalar():
+    """A ``---`` inside a quoted YAML value must not end the frontmatter (#3416)."""
+    from gptme_rag.lesson_matcher import extract_frontmatter
+
+    content = '---\ndescription: "---"\nmatch:\n  keywords: [alpha]\n---\n# Body\n'
+    fm, body = extract_frontmatter(content)
+    assert fm.get("match", {}).get("keywords") == ["alpha"], fm
+    assert "Body" in body
+
+
+def test_frontmatter_fence_requires_a_whole_line():
+    from gptme_rag.lesson_matcher import extract_frontmatter
+
+    # An opening fence needs its own line; ``---not-a-fence`` is not frontmatter.
+    fm, body = extract_frontmatter("---oops\ndescription: x\n---\n# Body\n")
+    assert fm == {}
+    assert body.startswith("---oops")
+
+    # A closing fence followed by EOF is accepted.
+    fm, body = extract_frontmatter("---\ndescription: x\n---")
+    assert fm.get("description") == "x"
+    assert body == ""

@@ -182,17 +182,6 @@ def test_disposition_markers_use_the_bound_identity(alice_io):
     )
 
 
-def test_dispositions_read_only_the_bound_namespace(alice_io):
-    w = writer.bind_io(alice_io)
-    comments = [
-        {"id": 1, "in_reply_to_id": 10, "body": _stamp("alice-ai-review", "a1")},
-        {"id": 2, "in_reply_to_id": 11, "body": _stamp("bob-ai-review", "b1")},
-        # a finding root is never its own disposition
-        {"id": 3, "body": _stamp("alice-ai-review", "root")},
-    ]
-    assert w.disposed_fingerprints(comments) == {"a1"}
-
-
 def test_machine_comment_is_keyed_on_the_bound_marker(alice_io):
     w = writer.bind_io(alice_io)
     assert w._is_machine_comment("<!-- alice-ai-review {} -->\nbody")

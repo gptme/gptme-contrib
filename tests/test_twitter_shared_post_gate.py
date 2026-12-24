@@ -260,3 +260,44 @@ def test_trusted_user_autopost_respects_manual_receipt(
 
     assert [call["text"] for call in shared] == ["Manual answer"]
     assert saved == [("rejected", workflow_module.SHARED_DUPLICATE_REASON)]
+
+
+def test_one_split_message_is_answered_once_across_concurrent_workers(
+    workflow_module: Any, shared: list[dict]
+) -> None:
+    """Workers answering halves 200 and 300 of one message must not both post."""
+    thread = [
+        {"id": "100", "author": "TimeToBuildBob", "replied_to_id": None},
+        {"id": "200", "author": "ErikBjare", "replied_to_id": "100"},
+        {"id": "300", "author": "ErikBjare", "replied_to_id": "200"},
+    ]
+
+    def reply(target: str, context: dict[str, Any]) -> Any:
+        return workflow_module.TweetDraft(
+            text=f"Answer to {target}",
+            type="reply",
+            in_reply_to=target,
+            context=context,
+        )
+
+    # A manual draft carries no context, so no per-message key could match.
+    first = reply("200", {"original_tweet": {"thread_context": thread}})
+    second = reply("300", {})
+    second_marks: list[Any] = []
+
+    def second_worker() -> None:
+        with workflow_module._shared_post_gate(second) as mark:
+            second_marks.append(mark)
+
+    with workflow_module._shared_post_gate(first) as mark:
+        assert mark is not None
+        worker = threading.Thread(target=second_worker)
+        worker.start()
+        worker.join(timeout=0.3)
+        # The second worker waits for the message, not just its own target.
+        assert worker.is_alive()
+        first.save(workflow_module.POSTED_DIR / "first.yml")
+        mark()
+    worker.join(timeout=10)
+
+    assert second_marks == [None]

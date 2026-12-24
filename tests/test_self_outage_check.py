@@ -1569,3 +1569,29 @@ def test_unhashable_failure_reason_does_not_silence_outage(
     status = assess(tmp_path)
     assert status["outage"] is True
     assert status["auth_failures_in_window"] == 4
+
+
+def test_backup_cannot_resolve_or_create_primary_incident(tmp_path: Path) -> None:
+    primary = [rec(40, "productive")] + [
+        rec(h, "failed", "auth_failure") for h in (1, 2, 3)
+    ]
+    backup = dict(rec(0.5, "productive"), trigger="auth_failover")
+    write_records(tmp_path, [*primary, backup])
+    status = assess(tmp_path)
+    assert status["outage"] and status["productive_in_window"] == 0
+    assert status["hours_since_last_productive"] == 40
+    write_records(tmp_path, [*primary, backup, rec(0.1, "productive")])
+    assert not assess(tmp_path)["outage"]
+    write_records(tmp_path, [dict(r, trigger="auth_failover") for r in primary])
+    assert assess(tmp_path)["auth_failures_in_window"] == 0
+
+
+def test_stdlib_fallback_redacts_slack_refresh_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # gptme/gptme-contrib#3567: xoxe- refresh tokens were not in the local
+    # Slack prefix class. Long ones still hit the generic opaque-token rule,
+    # but a short body was published verbatim by the stdlib fallback.
+    monkeypatch.setattr(soc, "_package_redact", None)
+    token = "xoxe-1234567890-abcdefgh"
+    assert soc._redact(f"refresh failed for {token}") == "refresh failed for [REDACTED]"

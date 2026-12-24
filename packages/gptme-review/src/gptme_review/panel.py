@@ -327,6 +327,29 @@ def _transport_error(name: str, proc: subprocess.CompletedProcess[str]) -> Revie
     return ReviewError(f"{name} rc={proc.returncode}: {tail}")
 
 
+def _one_line(text: str) -> str:
+    """Bound a provider message: it can be a multi-line, several-KB body."""
+    return " ".join(text.split())[:300]
+
+
+# run_reviewer stores f"{type(exc).__name__}: {exc}"; ReviewerResult.row() keeps [:300].
+_ROW_ERROR_LIMIT = 300
+_REVIEW_ERROR_PREFIX = f"{ReviewError.__name__}: "
+
+
+def _codex_notice_error(rc: int, stderr: str, notice: str) -> ReviewError:
+    """Keep both the stderr tail and the last error event in the ledger row."""
+    budget = _ROW_ERROR_LIMIT - len(_REVIEW_ERROR_PREFIX)
+    head = f"codex exec rc={rc}: "
+    suffix = f" (last error event: {_one_line(notice)})"
+    room = budget - len(head) - len(suffix)
+    tail = " ".join(stderr.split())
+    if room < 0:
+        return ReviewError((head + _one_line(notice))[:budget])
+    primary = tail[len(tail) - room :] if len(tail) > room else tail
+    return ReviewError(head + primary + suffix)
+
+
 def codex_transport(
     reviewer: PanelReviewer, prompt: str, timeout: float
 ) -> tuple[str, dict, float | None]:
@@ -354,7 +377,7 @@ def codex_transport(
         if reviewer.effort:
             cmd += ["-c", f'model_reasoning_effort="{reviewer.effort}"']
         proc = _run_bounded([*cmd, "-"], stdin_text=prompt, timeout=timeout, cwd=work)
-    text = ""
+    text = failure = notice = ""
     tokens: dict = {}
     for line in proc.stdout.splitlines():
         try:
@@ -369,7 +392,19 @@ def codex_transport(
             text = item.get("text") or text
         if event.get("type") == "turn.completed":
             tokens = event.get("usage") or {}
+        # Codex reports why a turn failed here. Its stderr can hold only
+        # unrelated advice, e.g. about approval prompts on a usage limit.
+        if event.get("type") == "turn.failed":
+            failure = (event.get("error") or {}).get("message") or failure
+        # Not always fatal: reconnect attempts are reported this way too.
+        if event.get("type") == "error":
+            notice = event.get("message") or notice
     if proc.returncode != 0 or not text:
+        if failure:
+            raise ReviewError(f"codex exec rc={proc.returncode}: {_one_line(failure)}")
+        if notice:
+            stderr = (proc.stderr or "").strip() or (proc.stdout or "")
+            raise _codex_notice_error(proc.returncode, stderr, notice)
         raise _transport_error("codex exec", proc)
     return text, dict(tokens), None
 

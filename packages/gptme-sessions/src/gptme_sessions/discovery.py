@@ -20,6 +20,7 @@ import re
 from collections.abc import Callable, Sequence
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -638,33 +639,19 @@ def discover_gptme_sessions(
 CC_MIN_SESSION_SIZE = 4096  # bytes
 
 
-def discover_cc_sessions(
+def _cc_candidates(
     start: date,
-    end: date,
-    cc_dir: Path | None = None,
-    min_size: int = CC_MIN_SESSION_SIZE,
-    extra_dirs: Sequence[Path] | None = None,
-) -> list[Path]:
-    """Find Claude Code session JSONL files within a date range.
+    cc_dir: Path | None,
+    min_size: int,
+    extra_dirs: Sequence[Path] | None,
+) -> dict[str, list[tuple[float, Path]]]:
+    """Map each Claude Code transcript name to its ``(mtime, path)`` copies.
 
-    Scans ``~/.claude/projects/`` (or ``CLAUDE_HOME/projects/``) for
-    session ``.jsonl`` files, then any archive roots with the same layout
-    (*extra_dirs*, default ``GPTME_CC_EXTRA_PROJECTS_DIRS``). A session id
-    present in more than one root is reported once, from the first root.
-    Uses quick first-line timestamp extraction for fast date filtering.
-
-    Files smaller than *min_size* bytes are skipped — these are typically
-    stub sessions that never received an assistant response.
-
-    Date filtering assumes transcript mtimes are no earlier than their embedded
-    start timestamps (with one day of slack). Archive/import tools must preserve
-    those mtimes or update them to the import time, not backdate them; otherwise
-    an in-range transcript can be skipped without reading its contents.
-
-    Returns sorted list of session JSONL file paths.
+    Copies are in root order. No transcript is opened: only files that cannot
+    start on or after *start* judging by their mtime are left out (see
+    :func:`discover_cc_sessions`).
     """
-    sessions_with_dates: list[tuple[date, Path]] = []
-    seen: set[str] = set()
+    candidates: dict[str, list[tuple[float, Path]]] = {}
     # For normally written transcripts (or archives preserving their mtimes),
     # mtime is no earlier than the start. Files last written before the range (with a day
     # of slack for clock skew) cannot start in it; skipping them avoids opening
@@ -686,14 +673,17 @@ def discover_cc_sessions(
             try:
                 if not project_dir.is_dir():
                     continue
+                # Creating a transcript bumps its project dir's mtime, so a dir
+                # last modified before the cutoff holds no session that starts
+                # in range. Most project dirs are dead worktree paths (13k dirs,
+                # 59k files on one live host): skip them without a per-file stat.
+                if project_dir.stat().st_mtime < min_mtime:
+                    continue
                 jsonl_files = sorted(project_dir.glob("*.jsonl"))
             except OSError as e:
                 logger.debug("Failed to read CC project %s: %s", project_dir, e)
                 continue
             for jsonl_file in jsonl_files:
-                key = jsonl_file.name
-                if key in seen:
-                    continue
                 # Skip stub sessions (metadata-only, no assistant response)
                 try:
                     st = jsonl_file.stat()
@@ -704,12 +694,91 @@ def discover_cc_sessions(
                     continue
                 if st.st_mtime < min_mtime:
                     continue
-                session_date = _quick_date_from_jsonl(jsonl_file)
-                if session_date is None or not start <= session_date <= end:
-                    continue
-                seen.add(key)
-                sessions_with_dates.append((session_date, jsonl_file))
-    return [path for _, path in sorted(sessions_with_dates)]
+                candidates.setdefault(jsonl_file.name, []).append((st.st_mtime, jsonl_file))
+    return candidates
+
+
+def list_cc_transcripts(
+    start: date,
+    cc_dir: Path | None = None,
+    min_size: int = CC_MIN_SESSION_SIZE,
+    extra_dirs: Sequence[Path] | None = None,
+) -> list[Path]:
+    """List Claude Code transcripts written since *start*, without opening any.
+
+    Every copy of a session is listed, and so are sessions that started before
+    *start* but were written after it: a superset of what
+    :func:`discover_cc_sessions` returns for a range that ends today. Meant for
+    finding one transcript by a property of its path. Newest file first.
+    """
+    copies = _cc_candidates(start, cc_dir, min_size, extra_dirs).values()
+    return [path for _, path in sorted((c for group in copies for c in group), reverse=True)]
+
+
+def discover_cc_sessions(
+    start: date,
+    end: date,
+    cc_dir: Path | None = None,
+    min_size: int = CC_MIN_SESSION_SIZE,
+    extra_dirs: Sequence[Path] | None = None,
+    newest: int | None = None,
+    start_dates: dict[Path, date] | None = None,
+) -> list[Path]:
+    """Find Claude Code session JSONL files within a date range.
+
+    Scans ``~/.claude/projects/`` (or ``CLAUDE_HOME/projects/``) for
+    session ``.jsonl`` files, then any archive roots with the same layout
+    (*extra_dirs*, default ``GPTME_CC_EXTRA_PROJECTS_DIRS``). A session id
+    present in more than one root is reported once, from the first root.
+    Uses quick first-line timestamp extraction for fast date filtering.
+
+    With *newest*, only the *newest* most recently written sessions in the
+    range are returned, and transcripts are opened newest first until they are
+    found instead of all of them. *start_dates*, if given, receives the start
+    date of every returned path, so callers need not open the file again.
+
+    Files smaller than *min_size* bytes are skipped — these are typically
+    stub sessions that never received an assistant response.
+
+    Date filtering assumes transcript mtimes are no earlier than their embedded
+    start timestamps (with one day of slack). Archive/import tools must preserve
+    those mtimes or update them to the import time, not backdate them; otherwise
+    an in-range transcript can be skipped without reading its contents.
+
+    The same holds for project directory mtimes: a project dir is skipped
+    entirely when its own mtime predates the cutoff, so a tool that backdates a
+    directory below its contents' mtimes (instead of to the import time) can
+    hide an in-range transcript. Creating a transcript bumps the dir mtime
+    (appending to one does not), and a transcript is created no earlier than
+    its start timestamp, which is what makes the prune safe for normal use.
+
+    Returns list of session JSONL file paths, sorted by start date and path.
+    """
+    # An upper bound for each session's mtime: which copy counts is only known
+    # after reading its start date.
+    groups = sorted(
+        _cc_candidates(start, cc_dir, min_size, extra_dirs).values(),
+        key=lambda copies: max(mtime for mtime, _ in copies),
+        reverse=True,
+    )
+    found: list[tuple[float, date, Path]] = []
+    for copies in groups:
+        if newest is not None and len(found) >= newest:
+            found.sort(key=lambda item: item[0], reverse=True)
+            del found[newest:]
+            if not found or found[-1][0] >= max(mtime for mtime, _ in copies):
+                break
+        for mtime, path in copies:
+            session_date = _quick_date_from_jsonl(path)
+            if session_date is not None and start <= session_date <= end:
+                found.append((mtime, session_date, path))
+                break
+    if newest is not None:
+        found.sort(key=lambda item: item[0], reverse=True)
+        del found[newest:]
+    if start_dates is not None:
+        start_dates.update((path, session_date) for _, session_date, path in found)
+    return [path for _, path in sorted((d, path) for _, d, path in found)]
 
 
 def discover_codex_sessions(
@@ -732,15 +801,9 @@ def discover_codex_sessions(
 
     dated_sessions: list[tuple[date, Path]] = []
     try:
-        for year_dir in sorted(codex_dir.iterdir()):
-            if not year_dir.is_dir():
-                continue
-            for month_dir in sorted(year_dir.iterdir()):
-                if not month_dir.is_dir():
-                    continue
-                for day_dir in sorted(month_dir.iterdir()):
-                    if not day_dir.is_dir():
-                        continue
+        for year_dir in _safe_subdirs(codex_dir):
+            for month_dir in _safe_subdirs(year_dir):
+                for day_dir in _safe_subdirs(month_dir):
                     try:
                         dir_date = date(
                             int(year_dir.name),
@@ -754,8 +817,34 @@ def discover_codex_sessions(
                     for jsonl_file in sorted(day_dir.glob("*.jsonl")):
                         dated_sessions.append((dir_date, jsonl_file))
     except PermissionError:
-        logger.debug("Permission denied reading: %s", codex_dir)
+        logger.warning("Permission denied reading: %s", codex_dir)
     return [path for _, path in sorted(dated_sessions)]
+
+
+def _safe_iterdir(path: Path) -> list[Path]:
+    """Return ``path``'s entries sorted, skipping an unreadable directory.
+
+    One unreadable entry must not abort a whole harness scan: ``iterdir()`` on a
+    root-owned subdirectory raises ``PermissionError``, and the previous single
+    ``try`` around the loop silently dropped every session visited after it.
+    """
+    try:
+        return sorted(path.iterdir())
+    except OSError as exc:
+        logger.warning("Skipping unreadable directory %s: %s", path, exc)
+        return []
+
+
+def _safe_subdirs(path: Path) -> list[Path]:
+    """List child directories without letting one failed stat abort the scan."""
+    directories = []
+    for entry in _safe_iterdir(path):
+        try:
+            if entry.is_dir():
+                directories.append(entry)
+        except OSError as exc:
+            logger.warning("Skipping unreadable directory %s: %s", entry, exc)
+    return directories
 
 
 def _load_pi_native_records(jsonl_path: Path) -> list[dict] | None:
@@ -1069,8 +1158,9 @@ def extract_session_name(harness: str, path: Path) -> str | None:
 def extract_project(harness: str, path: Path) -> str | None:
     """Extract the project/workspace from a discovered session path.
 
-    - **claude-code**: decode the project directory name via
-      :func:`decode_cc_project_path` (e.g. ``-Users-erb-myproj`` → ``/Users/erb/myproj``)
+    - **claude-code**: the transcript's ``cwd`` when it matches the project
+      directory name, else the lossy :func:`decode_cc_project_path`
+      (e.g. ``-Users-erb-myproj`` → ``/Users/erb/myproj``)
     - **gptme**: read ``workspace`` from the session's ``config.toml``
     - **codex**: read ``payload.cwd`` from the first event in the JSONL file
     - **pi**: read ``cwd`` from the native session header
@@ -1079,8 +1169,12 @@ def extract_project(harness: str, path: Path) -> str | None:
     """
     if harness == "claude-code":
         # path is a JSONL file inside a project dir
-        project_dir_name = path.parent.name
-        return decode_cc_project_path(project_dir_name)
+        dir_name = path.parent.name
+        cwd = extract_cc_cwd(path)
+        # A cwd that doesn't encode to the dir name is from a session that moved.
+        if cwd and re.sub(r"[^A-Za-z0-9]", "-", cwd) == dir_name:
+            return cwd
+        return decode_cc_project_path(dir_name)
     elif harness == "gptme":
         # path is either the session dir or conversation.jsonl inside it
         session_dir = path.parent if path.suffix == ".jsonl" else path
@@ -1140,8 +1234,8 @@ def discover_agy_sessions(
         return []
 
     sessions_with_dates: list[tuple[date, Path]] = []
-    try:
-        for session_dir in agy_dir.iterdir():
+    for session_dir in _safe_iterdir(agy_dir):
+        try:
             transcript = session_dir / ".system_generated" / "logs" / "transcript.jsonl"
             if not transcript.is_file():
                 continue
@@ -1150,8 +1244,8 @@ def discover_agy_sessions(
                 continue
             if start <= started.date() <= end:
                 sessions_with_dates.append((started.date(), transcript))
-    except PermissionError:
-        logger.debug("Permission denied reading: %s", agy_dir)
+        except OSError as exc:
+            logger.warning("Skipping unreadable session %s: %s", session_dir, exc)
     return [path for _, path in sorted(sessions_with_dates)]
 
 
@@ -1183,7 +1277,9 @@ def discover_grok_sessions(
 
     sessions_with_dates: list[tuple[date, Path]] = []
     try:
-        for path in grok_dir.glob("*.jsonl"):
+        for path in _safe_iterdir(grok_dir):
+            if path.suffix != ".jsonl":
+                continue
             try:
                 modified = datetime.fromtimestamp(path.stat().st_mtime).date()
             except OSError:
@@ -1191,7 +1287,7 @@ def discover_grok_sessions(
             if start <= modified <= end:
                 sessions_with_dates.append((modified, path))
     except PermissionError:
-        logger.debug("Permission denied reading: %s", grok_dir)
+        logger.warning("Permission denied reading: %s", grok_dir)
     return [path for _, path in sorted(sessions_with_dates)]
 
 
@@ -1308,8 +1404,8 @@ def discover_copilot_sessions(
         return []
 
     sessions_with_dates: list[tuple[date, Path]] = []
-    try:
-        for session_dir in copilot_dir.iterdir():
+    for session_dir in _safe_iterdir(copilot_dir):
+        try:
             if not session_dir.is_dir():
                 continue
             events_file = session_dir / "events.jsonl"
@@ -1320,8 +1416,8 @@ def discover_copilot_sessions(
                 continue
             if start <= session_date <= end:
                 sessions_with_dates.append((session_date, events_file))
-    except PermissionError:
-        logger.debug("Permission denied reading: %s", copilot_dir)
+        except OSError as exc:
+            logger.warning("Skipping unreadable session %s: %s", session_dir, exc)
     return [path for _, path in sorted(sessions_with_dates)]
 
 
@@ -1393,6 +1489,10 @@ def discover_harness_sessions(
     start: date,
     end: date,
     roots: Sequence[Path] | None = None,
+    *,
+    cc_newest: int | None = None,
+    cc_undated: bool = False,
+    start_dates: dict[Path, date] | None = None,
 ) -> list[Path]:
     """Discover one harness's sessions, from *roots* if given, else the defaults.
 
@@ -1402,6 +1502,10 @@ def discover_harness_sessions(
     root may be ``CODEX_HOME`` or its ``sessions`` dir. Without *roots*, gptme
     also scans ``GPTME_EXTRA_LOGS_DIRS``. Paths found under more than one root
     are reported once (by absolute path; symlink aliases are left to callers).
+
+    *cc_newest* and *start_dates* are passed to :func:`discover_cc_sessions`;
+    with *cc_undated*, :func:`list_cc_transcripts` is used instead. They have no
+    effect on other harnesses.
     """
     found: list[Path] = []
     if harness == "gptme":
@@ -1410,12 +1514,18 @@ def discover_harness_sessions(
         else:
             found = [p for r in roots for p in discover_gptme_sessions(start, end, logs_dir=r)]
     elif harness == "claude-code":
-        if roots is None:
-            found = discover_cc_sessions(start, end)
-        elif roots:
+        cc_dirs: dict[str, Any] = {}
+        if roots:
             cc_roots = [_nested_root(r, "projects") for r in roots]
             # An explicit (empty) extra_dirs keeps GPTME_CC_EXTRA_PROJECTS_DIRS out.
-            found = discover_cc_sessions(start, end, cc_dir=cc_roots[0], extra_dirs=cc_roots[1:])
+            cc_dirs = {"cc_dir": cc_roots[0], "extra_dirs": cc_roots[1:]}
+        if roots is None or roots:
+            if cc_undated:
+                found = list_cc_transcripts(start, **cc_dirs)
+            else:
+                found = discover_cc_sessions(
+                    start, end, newest=cc_newest, start_dates=start_dates, **cc_dirs
+                )
     elif harness in _DIR_DISCOVERERS:
         name, dir_kwarg, child = _DIR_DISCOVERERS[harness]
         discover: Callable[..., list[Path]] = globals()[name]

@@ -185,8 +185,9 @@ class CostTracker:
             params.append(start_date)
 
         if end_date:
-            query += " AND timestamp <= ?"
-            params.append(end_date)
+            # Compare only as far as end_date goes, so a bare date includes that day
+            query += " AND substr(timestamp, 1, length(?)) <= ?"
+            params += [end_date, end_date]
 
         with sqlite3.connect(self.db_path) as conn:
             result = conn.execute(query, params).fetchone()
@@ -219,8 +220,9 @@ class CostTracker:
             params.append(start_date)
 
         if end_date:
-            query += " AND timestamp <= ?"
-            params.append(end_date)
+            # Compare only as far as end_date goes, so a bare date includes that day
+            query += " AND substr(timestamp, 1, length(?)) <= ?"
+            params += [end_date, end_date]
 
         query += " GROUP BY provider"
 

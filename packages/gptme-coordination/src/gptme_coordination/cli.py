@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -48,22 +49,65 @@ def cmd_work_submit(args: argparse.Namespace) -> int:
         return 0
 
 
+def _print_stderr_best_effort(line: str) -> None:
+    """Print to stderr without letting a broken/closed stream alter the exit code."""
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # On the process's own stderr, text may still be buffered and
+        # the flush at interpreter exit would fail too (exit 120).
+        # Closing drops it. A stream assigned by an in-process caller
+        # is left to the caller.
+        if sys.__stderr__ is not None and sys.stderr is sys.__stderr__:
+            with contextlib.suppress(OSError, ValueError):
+                sys.__stderr__.close()
+
+
 def cmd_work_claim(args: argparse.Namespace) -> int:
-    db_path = args.db or get_db_path()
-    with CoordinationDB(db_path) as db:
-        work = WorkClaimManager(db)
-        claim = work.claim(
-            args.agent_id,
-            args.task_id,
-            ttl_minutes=args.ttl,
-        )
-        if claim:
-            print(f"claimed {claim.task_id} (expires {claim.expires_at})")
-            return 0
-        existing = work.get(args.task_id)
-        holder = existing.claimer if existing else "unknown"
-        print(f"DENIED — {args.task_id} held by {holder}", file=sys.stderr)
-        return 1
+    claim = None
+    try:
+        db_path = args.db or get_db_path()
+        with CoordinationDB(db_path) as db:
+            work = WorkClaimManager(db)
+            claim = work.claim(
+                args.agent_id,
+                args.task_id,
+                ttl_minutes=args.ttl,
+            )
+            existing = None if claim else work.get(args.task_id)
+    except Exception as exc:
+        # claim() returns only after its commit, so with a claim in hand the
+        # task is held and a later failure (closing the DB) is not reported.
+        if claim is None:
+            # An uncaught exception exits 1, which callers read as "held by
+            # someone else" and skip the task. Report an error instead.
+            _print_stderr_best_effort(
+                f"ERROR — work-claim {args.task_id} failed: {type(exc).__name__}: {exc}"
+            )
+            from gptme_coordination.remote import EXIT_ERROR
+
+            return EXIT_ERROR
+
+    if claim:
+        # An unwritable stdout (broken pipe, closed file, unencodable task id)
+        # must not turn a held claim into a failure exit.
+        try:
+            line = f"claimed {claim.task_id} (expires {claim.expires_at})"
+            encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+            line = line.encode(encoding, "backslashreplace").decode(encoding)
+            print(line, flush=True)
+        except (OSError, ValueError):
+            # On the process's own stdout, text may still be buffered and the
+            # flush at interpreter exit would fail too (exit 120). Closing drops
+            # it and leaves fd 1 open. A stream assigned by an in-process caller
+            # may own its descriptor, so it is left to the caller.
+            if sys.__stdout__ is not None and sys.stdout is sys.__stdout__:
+                with contextlib.suppress(OSError, ValueError):
+                    sys.__stdout__.close()
+        return 0
+    holder = existing.claimer if existing else "unknown"
+    _print_stderr_best_effort(f"DENIED — {args.task_id} held by {holder}")
+    return 1
 
 
 def cmd_work_complete(args: argparse.Namespace) -> int:
@@ -273,12 +317,16 @@ def cmd_fact_publish(args: argparse.Namespace) -> int:
     db_path = args.db or get_db_path()
     with CoordinationDB(db_path) as db:
         bus = FactBus(db)
-        fact = bus.publish(
-            args.fact_key,
-            args.value,
-            session_id=args.session,
-            ttl_minutes=args.ttl,
-        )
+        try:
+            fact = bus.publish(
+                args.fact_key,
+                args.value,
+                session_id=args.session,
+                ttl_minutes=args.ttl,
+            )
+        except ValueError as exc:
+            print(f"FAILED — {exc}", file=sys.stderr)
+            return 1
         expires_in = int((fact.expires_at - fact.created_at) / 60)
         print(f"published {fact.fact_key!r} = {fact.value!r} (ttl {expires_in}m)")
         return 0
@@ -400,6 +448,18 @@ def cmd_remote_claim(args: argparse.Namespace) -> int:
     return exit_code(response)
 
 
+def _positive_minutes(value: str) -> int:
+    try:
+        minutes = int(value)
+    except ValueError:
+        minutes = 0
+    if minutes <= 0:
+        raise argparse.ArgumentTypeError(
+            f"must be a positive number of minutes, got {value!r}"
+        )
+    return minutes
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gptme-coordination",
@@ -417,7 +477,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("work-claim", help="Claim a task")
     p.add_argument("agent_id")
     p.add_argument("task_id")
-    p.add_argument("--ttl", type=int, default=60, help="TTL in minutes (default: 60)")
+    p.add_argument(
+        "--ttl",
+        type=_positive_minutes,
+        default=60,
+        help="TTL in minutes (default: 60)",
+    )
 
     # work-complete
     p = sub.add_parser("work-complete", help="Mark task complete")

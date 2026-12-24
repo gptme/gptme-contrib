@@ -1617,3 +1617,30 @@ def test_candidate_rejects_utc_overflow_placed_at(workspace, placed_at):
     (voice / "missed-call-context.json").write_text(json.dumps(note))
 
     assert load_callback_candidate(str(ws)) is None
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85"])
+def test_history_keeps_records_with_unicode_line_separators(tmp_path, separator):
+    """History is JSONL: only ``\\n`` ends a record, not Unicode separators."""
+    from gptme_voice.realtime.missed_call_context import _append_history_line
+
+    now = datetime(2026, 9, 17, 12, 0, 0, tzinfo=timezone.utc)
+    history = tmp_path / "state" / "voice-calls" / "callback-history.jsonl"
+    _append_history_line(
+        history,
+        {
+            "type": "general",
+            "sid": CALL_SID,
+            "date": now.date().isoformat(),
+            "placed_at": (now - timedelta(minutes=5)).isoformat(),
+            "caller": PHONE,
+            "context": {
+                "generated_at": (now - timedelta(minutes=30)).isoformat(),
+                "text": f"first{separator}second",
+            },
+        },
+    )
+
+    assert load_callback_candidate(str(tmp_path), now=now) is not None
+    index = load_callback_history_index(str(tmp_path))
+    assert index is not None and PHONE in index

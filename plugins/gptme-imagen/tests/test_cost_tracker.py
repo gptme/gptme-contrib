@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -126,6 +126,18 @@ def test_get_total_cost_with_dates(tracker):
     future = (now + timedelta(days=2)).isoformat()
     cost = tracker.get_total_cost(start_date=future)
     assert cost == 0.0
+
+
+def test_date_only_end_date_includes_that_day(tracker):
+    """A date without a time as end_date covers the whole day."""
+    tracker.record_generation("gemini", "Test", 0.04)
+    today = tracker.get_generation_history()[0]["timestamp"][:10]
+    day_before = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
+
+    assert tracker.get_total_cost(start_date=today, end_date=today) == 0.04
+    assert tracker.get_cost_breakdown(end_date=today) == {"gemini": 0.04}
+    assert tracker.get_total_cost(end_date=day_before) == 0.0
+    assert tracker.get_cost_breakdown(end_date=day_before) == {}
 
 
 def test_get_cost_breakdown(tracker):

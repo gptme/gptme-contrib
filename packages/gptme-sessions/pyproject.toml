@@ -47,13 +47,17 @@ dev = [
     "tree-sitter-bash>=0.21",
 ]
 test = [
+    # tests/test_judge.py imports gptme.message (judge.py imports gptme lazily)
+    "gptme",
+    # tests/test_attribution.py expects gptme-usage pricing (attribution.py falls back without it)
+    "gptme-sessions[cost]",
     "pytest>=7.0",
     "tree-sitter>=0.21",
     "tree-sitter-bash>=0.21",
 ]
 
 [project.scripts]
-gptme-sessions = "gptme_sessions.cli:main"
+gptme-sessions = "gptme_sessions.reader_cli:main"
 
 [build-system]
 requires = ["hatchling"]

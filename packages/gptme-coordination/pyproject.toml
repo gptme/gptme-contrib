@@ -32,5 +32,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# Load-bearing: this table makes pytest ignore the root config (importlib import
+# mode). test_claim_admission spawns child processes that must re-import the test
+# module by name, which fails under importlib ("No module named 'packages'").
+# Keep this table even though other packages inherit the root settings.
 [tool.pytest.ini_options]
 testpaths = ["tests"]

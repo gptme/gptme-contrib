@@ -234,6 +234,65 @@ class TestMakeSnippet:
 
 
 class TestSearchPath:
+    def test_query_matches_structured_tool_input(self, tmp_path: Path):
+        """A token only in tool_input is found, like the indexed search (#3403)."""
+        import re
+
+        token = "UNIQUE_TOKEN_xyz_2d5d"
+        transcript = SessionTranscript(
+            schema_version=1,
+            session_id="tool-only",
+            harness="claude-code",
+            trajectory_path=str(tmp_path / "tool-only.jsonl"),
+            started_at="2026-03-01T10:00:00+00:00",
+            messages=[
+                NormalizedMessage(role="user", content="please inspect the helper"),
+                NormalizedMessage(
+                    role="assistant",
+                    content="",
+                    tool_name="Read",
+                    tool_input={"path": f"/src/{token}.py", "limit": 40},
+                ),
+            ],
+        )
+        with patch("gptme_sessions.search.read_transcript", return_value=transcript):
+            result = _search_path(tmp_path / "tool-only.jsonl", re.compile(token))
+        assert result is not None
+        assert result.hit_count == 1
+        assert token in result.snippets[0].text
+        assert result.snippets[0].citation.endswith(":1")
+
+    def _scan(self, tmp_path: Path, tool_input: dict, query: str, content: str = ""):
+        import re
+
+        transcript = SessionTranscript(
+            schema_version=1,
+            session_id="nested",
+            harness="claude-code",
+            trajectory_path=str(tmp_path / "nested.jsonl"),
+            started_at="2026-03-01T10:00:00+00:00",
+            messages=[
+                NormalizedMessage(
+                    role="assistant", content=content, tool_name="Edit", tool_input=tool_input
+                ),
+            ],
+        )
+        with patch("gptme_sessions.search.read_transcript", return_value=transcript):
+            return _search_path(tmp_path / "nested.jsonl", re.compile(re.escape(query)))
+
+    def test_nested_tool_input_strings_match_verbatim(self, tmp_path: Path):
+        """Quotes and backslashes inside nested args are not JSON-escaped."""
+        edit = {"edits": [{"old_string": 'print("hi")', "path": "C:\\dir\\f.py"}]}
+        for query in ('print("hi")', "C:\\dir\\f.py"):
+            result = self._scan(tmp_path, edit, query)
+            assert result is not None and result.hit_count == 1, query
+
+    def test_base64_blob_in_tool_input_is_not_searched(self, tmp_path: Path):
+        """A short query must not match inside an embedded base64 payload."""
+        blob = "AuthAuth" * 400
+        result = self._scan(tmp_path, {"image": blob, "note": "x"}, "Auth")
+        assert result is None
+
     def test_returns_none_for_no_match(self, tmp_path: Path):
         import re
 

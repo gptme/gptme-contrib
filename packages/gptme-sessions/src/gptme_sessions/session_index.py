@@ -21,14 +21,16 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import sqlite3
+import tempfile
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from .agy import native_full_companion
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
@@ -40,19 +42,45 @@ from .discovery import (
     discover_gptme_sessions,
     discover_agy_sessions,
     discover_grok_sessions,
+    discover_harness_sessions,
     discover_pi_sessions,
 )
-from .record import SessionRecord
-from .search import SearchResult, Snippet, _extract_summary, citable_session_id
-from .transcript import NormalizedMessage, read_transcript
+from .search import (
+    SearchResult,
+    Snippet,
+    _extract_summary,
+    _message_text,
+    citable_session_id,
+)
+from .transcript import NormalizedMessage, SessionTranscript, read_transcript
 
 logger = logging.getLogger(__name__)
+
+
+class IndexRecord(Protocol):
+    """Ledger fields copied onto an indexed session.
+
+    Structural only: ``SessionRecord`` satisfies this, and the index must not
+    import the ledger type (gptme/gptme-contrib#3328).
+    """
+
+    trajectory_path: str | None
+    session_id: str
+    category: str | None
+    outcome: str
+    duration_seconds: int
+    token_count: int | None
+    cost_usd: float | None
+    deliverables: list[str]
+
 
 # Bump whenever the schema, the text rendering or the transcript normalization
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
 # 9: file mtime of timestamp-free Grok captures moved from started_at to recency_at.
-INDEX_VERSION = 9
+# 10: record refs_error separately on files; rebuild recovers transcripts previously dropped on ref-extraction errors.
+# 11: render nested tool-input strings verbatim instead of JSON-escaping them.
+INDEX_VERSION = 11
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -93,7 +121,8 @@ CREATE TABLE files (
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
     error TEXT,
-    file_id TEXT
+    file_id TEXT,
+    refs_error TEXT
 );
 CREATE TABLE turn_rows (
     id INTEGER PRIMARY KEY,
@@ -222,7 +251,114 @@ def _stored_version(conn: sqlite3.Connection) -> int | None:
         row = conn.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
     except sqlite3.DatabaseError:
         return None
-    return int(row[0]) if row else None
+    if not row:
+        return None
+    try:
+        return int(row[0])
+    except (ValueError, TypeError):
+        # A torn ``meta`` page can leave a garbled payload; treat it like a
+        # missing version so the WAL retry in ``_probe_index`` gets its turn.
+        return None
+
+
+def _read_index_identity(uri: str) -> tuple[int | None, set[str]]:
+    with closing(sqlite3.connect(uri, uri=True)) as probe:
+        version = _stored_version(probe)
+        tables = {
+            row[0] for row in probe.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+    return version, tables
+
+
+def _has_live_wal(path: Path) -> bool:
+    """True if *path* is a WAL-mode database with a non-empty ``-wal`` next to it."""
+    wal = path.with_name(path.name + "-wal")
+    if not path.is_file():
+        return False  # a directory or device is never ours; let the caller refuse it
+    with path.open("rb") as fh:
+        header = fh.read(20)
+    # Header byte 19 is the read format version; 2 means WAL.
+    if not (header.startswith(b"SQLite format 3\0") and header[19:20] == b"\x02"):
+        return False
+    return wal.exists() and wal.stat().st_size > 0
+
+
+def _probe_index(path: Path) -> tuple[int | None, set[str]]:
+    """``(version, tables)`` of an existing file, without modifying anything beside it.
+
+    ``immutable=1`` keeps SQLite from creating or touching sidecars of a file
+    that may not be ours, but it ignores the WAL. A run killed during a checkpoint
+    leaves a main file that is only consistent together with its WAL, so when the
+    immutable read fails on a WAL-mode database with a live WAL, retry on
+    hard links in a scratch directory. SQLite then builds its ``-shm`` there
+    and the original files are never opened.
+    """
+    resolved = path.resolve()
+    try:
+        version, tables = _read_index_identity(f"{resolved.as_uri()}?mode=ro&immutable=1")
+    except sqlite3.DatabaseError:
+        if not _has_live_wal(path):
+            raise
+    else:
+        # A torn page under ``meta`` makes ``_stored_version`` report None instead
+        # of raising, so an unreadable version also sends us to the WAL.
+        if version is not None or not _has_live_wal(path):
+            return version, tables
+    with tempfile.TemporaryDirectory(dir=resolved.parent, prefix=_probe_prefix(path)) as scratch:
+        (Path(scratch) / _PROBE_MARKER).touch()
+        copy = Path(scratch) / path.name
+        for suffix in ("", "-wal"):
+            src = resolved.with_name(resolved.name + suffix)
+            dst = copy.with_name(copy.name + suffix)
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copyfile(src, dst)
+        return _read_index_identity(f"{copy.as_uri()}?mode=ro")
+
+
+def _probe_prefix(path: Path) -> str:
+    return f".{path.name}.probe-"
+
+
+# Written first into every scratch directory. The sweep deletes only directories
+# that carry it, so a user's own ``.index.db.probe-backup`` copy is never mistaken
+# for one of ours on the strength of its name and contents alone.
+_PROBE_MARKER = ".gptme-sessions-probe"
+
+
+def _sweep_stale_probes(path: Path) -> None:
+    """Remove scratch directories left by a probe that was killed mid-run.
+
+    They hold links to (or copies of) the index and its WAL, so they would keep
+    cached transcript text on disk after the index itself is deleted. The caller
+    holds the writer lock, so no live probe of ours can be among them.
+    """
+    prefix = _probe_prefix(path)
+    ours = {path.name + suffix for suffix in ("", "-wal", "-shm")}
+    # Literal prefix match: the index name may contain glob metacharacters. A
+    # directory is only ours if it carries the probe marker and holds nothing but
+    # the probe's own files. An empty one is a run killed before it wrote the
+    # marker; removing it deletes no data.
+    try:
+        siblings = list(path.resolve().parent.iterdir())
+    except OSError:
+        return  # a write-only index directory can't be listed; the sweep is best-effort
+    for stale in siblings:
+        if not (stale.name.startswith(prefix) and stale.is_dir() and not stale.is_symlink()):
+            continue
+        try:
+            children = list(stale.iterdir())
+        except OSError:
+            continue  # unreadable (e.g. a root-owned 0700 probe): best-effort sweep
+        if not children:
+            with suppress(OSError):
+                stale.rmdir()
+        elif any(child.name == _PROBE_MARKER for child in children) and all(
+            child.is_file() and (child.name in ours or child.name == _PROBE_MARKER)
+            for child in children
+        ):
+            shutil.rmtree(stale, ignore_errors=True)
 
 
 def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
@@ -234,21 +370,21 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     its owner, since we cannot distinguish it from unrelated data.
     """
     version = None
+    _sweep_stale_probes(path)
     if path.exists():
         try:
-            # immutable also prevents SQLite from touching unrelated sidecars.
-            with closing(
-                sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
-            ) as probe:
-                version = _stored_version(probe)
-                tables = {
-                    row[0]
-                    for row in probe.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-                }
+            version, tables = _probe_index(path)
             recognized = (
                 version is not None
                 and {"meta", "sessions", "files", "turn_rows", "turns_fts"} <= tables
             )
+        except OSError as exc:
+            # Unreadable path, or no room for the probe's scratch copy: the file may
+            # well be our index, so don't tell the user to discard it.
+            raise SessionIndexError(
+                f"could not inspect the existing session index at {path}: {exc}; "
+                f"free disk space or fix its permissions, or set {INDEX_ENV} to a new path"
+            ) from exc
         except (sqlite3.DatabaseError, ValueError, TypeError):
             recognized = False
         if not recognized:
@@ -320,26 +456,10 @@ def indexed_fingerprints(path: Path | None = None) -> dict[str, tuple[int, int]]
 # Rendering
 # ---------------------------------------------------------------------------
 
-_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{1000,}={0,2}")
-
-
-def _render_input(tool_input: dict[str, Any]) -> str:
-    """Tool arguments as text, with string values verbatim (not JSON-escaped)."""
-    lines = []
-    for name, value in tool_input.items():
-        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        lines.append(f"{name}: {text}")
-    return "\n".join(lines)
-
 
 def render_turn(msg: NormalizedMessage) -> str:
     """The stored text of one turn: content, then tool arguments if any."""
-    parts = [msg.content] if msg.content else []
-    if msg.tool_input:
-        parts.append(_render_input(msg.tool_input))
-    text = "\n".join(parts)
-    # Embedded images are unsearchable and can dwarf the rest of the session.
-    text = _BASE64_RUN_RE.sub(lambda m: f"[{len(m.group())} base64 chars omitted]", text)
+    text = _message_text(msg)
     # Lone surrogates cannot be stored as UTF-8; NUL truncates text in SQL functions.
     return text.encode("utf-8", "replace").decode("utf-8").replace("\x00", "�")
 
@@ -378,23 +498,28 @@ def _source_fingerprint(source: Path) -> tuple[int, int]:
     A native agy log is read together with its full companion, so a rewrite of
     the companion alone must invalidate the indexed transcript.
     """
-    st = source.stat()
-    size = st.st_size
-    stamp = f"{st.st_mtime_ns}:{_stat_id(st)}"
+    stats = _source_stats(source)
+    return sum(st.st_size for st in stats), _metadata_token(stats, map(_stat_id, stats))
+
+
+def _source_stats(source: Path) -> list[os.stat_result]:
+    """Stat of the source, then of its agy companion if it has a readable one."""
+    stats = [source.stat()]
     companion = native_full_companion(source)
     if companion is not None:
         try:
-            cst = companion.stat()
+            stats.append(companion.stat())
         except OSError:
             pass
-        else:
-            size += cst.st_size
-            stamp += f":{cst.st_mtime_ns}:{_stat_id(cst)}"
+    return stats
+
+
+def _metadata_token(stats: Iterable[os.stat_result], ids: Iterable[str]) -> int:
     # Keep the two-integer receipt shape, but bind it to file identity too.
     # Otherwise an old receipt becomes valid again after an atomic rewrite and
     # rebuild with the same size/mtime, silently changing citation coordinates.
-    token = int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
-    return size, token
+    stamp = ":".join(f"{st.st_mtime_ns}:{file_id}" for st, file_id in zip(stats, ids))
+    return int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
 
 
 def _stat_id(st: os.stat_result) -> str:
@@ -410,23 +535,57 @@ def _source_identity(source: Path) -> str:
     timestamp tick keeps (size, mtime_ns), so the inode is what reveals it.
     Fingerprint receipts also include this identity in their metadata token.
     """
-    ident = _stat_id(source.stat())
-    companion = native_full_companion(source)
-    if companion is not None:
-        try:
-            ident += "|" + _stat_id(companion.stat())
-        except OSError:
-            pass
-    return ident
+    return "|".join(map(_stat_id, _source_stats(source)))
 
 
-def discover_paths(days: int | None = None) -> list[Path]:
-    """Trajectory files of every discoverable session, sorted and deduplicated."""
+def _only_device_changed(source: Path, stored: tuple[int, int, str | None]) -> bool:
+    """Whether a stored ``(size, token, file_id)`` differs only in device number.
+
+    Device numbers are assigned at mount time, so a reboot can renumber a whole
+    filesystem. Recomputing the token with the stored device numbers proves that
+    the size, mtime and inode still match.
+    """
+    size, token, file_id = stored
+    if file_id is None:
+        return False
+    try:
+        stats = _source_stats(source)
+    except OSError:
+        return False
+    ids = file_id.split("|")
+    return (
+        [i.rpartition(":")[2] for i in ids] == [str(st.st_ino) for st in stats]
+        and size == sum(st.st_size for st in stats)
+        and token == _metadata_token(stats, ids)
+    )
+
+
+# ``--root`` harness names that differ from their ``_DISCOVERERS`` key.
+_ROOT_DISCOVERER_KEYS = {"copilot-cli": "copilot"}
+
+
+def discover_paths(
+    days: int | None = None, roots: Mapping[str, Sequence[Path]] | None = None
+) -> list[Path]:
+    """Trajectory files of every discoverable session, sorted and deduplicated.
+
+    *roots* (from ``--root HARNESS=PATH``) replace that harness's default and
+    env-configured roots, as in ``discover``/``sync``; other harnesses keep
+    their defaults. Custom gptme roots also replace ``GPTME_EXTRA_LOGS_DIRS``.
+    """
     end = date.max if days is None else date.today() + timedelta(days=1)
     start = date.min if days is None else date.today() - timedelta(days=days)
+    roots = roots or {}
+    replaced = {_ROOT_DISCOVERER_KEYS.get(h, h) for h in roots}
+    if "gptme" in replaced:
+        replaced.add("gptme-extra")
     found: set[Path] = set()
-    for discover in _DISCOVERERS.values():
-        for path in discover(start, end):
+    sources = [
+        discover(start, end) for key, discover in _DISCOVERERS.items() if key not in replaced
+    ]
+    sources += [discover_harness_sessions(h, start, end, list(r)) for h, r in roots.items()]
+    for paths in sources:
+        for path in paths:
             jsonl = path / "conversation.jsonl" if path.is_dir() else path
             if jsonl.is_file():
                 found.add(jsonl.resolve())
@@ -443,12 +602,56 @@ class BuildStats:
     seconds: float = 0.0
 
 
+# Ledger-derived columns of ``sessions``, written only by ``_join_records``.
+_JOIN_FIELDS = (
+    "record_id",
+    "category",
+    "outcome",
+    "duration_seconds",
+    "token_count",
+    "cost_usd",
+    "deliverables",
+)
+
+
 def _delete_session(conn: sqlite3.Connection, path: str) -> None:
     row = conn.execute("SELECT key FROM sessions WHERE path = ?", (path,)).fetchone()
     if row:
         conn.execute("DELETE FROM session_refs WHERE session_key = ?", row)
         conn.execute("DELETE FROM turn_rows WHERE session_key = ?", row)
         conn.execute("DELETE FROM sessions WHERE key = ?", row)
+
+
+def _carried_join(
+    conn: sqlite3.Connection, path: Path, transcript: SessionTranscript
+) -> tuple[Any, ...] | None:
+    """Ledger columns of the row at *path*, if *transcript* is the same session.
+
+    A path does not identify a session: gptme names conversations by date and
+    title, so a deleted one can be replaced by an unrelated one at the same
+    path. The two share no message timestamp, while an append, undo or edit
+    keeps at least one. Without timestamps on both sides, the session id decides.
+    """
+    row = conn.execute(
+        f"SELECT key, session_id, harness, {', '.join(_JOIN_FIELDS)}"  # noqa: S608
+        " FROM sessions WHERE path = ?",
+        (str(path),),
+    ).fetchone()
+    if row is None:
+        return None
+    key, session_id, harness, *joined = row
+    before = {
+        ts
+        for (ts,) in conn.execute(
+            "SELECT DISTINCT ts FROM turn_rows WHERE session_key = ? AND ts IS NOT NULL", (key,)
+        )
+    }
+    after = {m.timestamp for m in transcript.messages if m.timestamp}
+    if before and after:
+        same = not before.isdisjoint(after)
+    else:
+        same = (session_id, harness) == (citable_session_id(transcript, path), transcript.harness)
+    return tuple(joined) if same else None
 
 
 def _index_file(
@@ -466,18 +669,29 @@ def _index_file(
     as a change on the next build.
     """
     error = None
+    refs_error = None
     transcript = None
     refs = []
     try:
         transcript = read_transcript(path)
         rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.messages)]
-        refs = extract_transcript_refs(transcript, repo_cache=repo_cache)
     except Exception as exc:  # noqa: BLE001 — one bad trajectory must not stop the build
         error = f"{type(exc).__name__}: {exc}"[:200]
         logger.debug("cannot index %s: %s", path, exc)
 
-    _delete_session(conn, str(path))
     if transcript is not None and error is None:
+        try:
+            refs = extract_transcript_refs(transcript, repo_cache=repo_cache)
+        except Exception as exc:  # noqa: BLE001 — ref extraction is optional enrichment
+            refs_error = f"{type(exc).__name__}: {exc}"[:200]
+            logger.debug("cannot extract refs for %s: %s", path, exc)
+
+    # Keep the last-good row (and its ledger join) when this re-read fails.
+    # A record-less build then still has something to copy onto the next
+    # successful INSERT. Only replace the row after a successful parse.
+    if transcript is not None and error is None:
+        joined = _carried_join(conn, path, transcript)
+        _delete_session(conn, str(path))
         cur = conn.execute(
             "INSERT INTO sessions (session_id, harness, session_name, project, model,"
             " started_at, last_activity, recency_at, path, turn_count)"
@@ -495,6 +709,12 @@ def _index_file(
                 len(rendered),
             ),
         )
+        if joined:
+            conn.execute(
+                f"UPDATE sessions SET {', '.join(f'{f} = ?' for f in _JOIN_FIELDS)}"  # noqa: S608
+                " WHERE key = ?",
+                (*joined, cur.lastrowid),
+            )
         conn.executemany(
             "INSERT INTO turn_rows (session_key, seq, ts, role, tool_name, is_error, text)"
             " VALUES (?,?,?,?,?,?,?)",
@@ -526,33 +746,36 @@ def _index_file(
             )
     # Failures are remembered too, so a broken file is retried only when it changes.
     conn.execute(
-        "INSERT OR REPLACE INTO files (path, size, mtime_ns, error, file_id) VALUES (?,?,?,?,?)",
-        (str(path), size, mtime_ns, error, file_id),
+        "INSERT OR REPLACE INTO files (path, size, mtime_ns, error, file_id, refs_error)"
+        " VALUES (?,?,?,?,?,?)",
+        (str(path), size, mtime_ns, error, file_id, refs_error),
     )
     return error is None
 
 
-def _join_records(conn: sqlite3.Connection, records: Iterable[SessionRecord]) -> None:
+def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> None:
     """Copy session-record fields onto indexed sessions, matched by trajectory.
 
     ``records`` is consumed once and may be a stream: only the joined fields of
-    indexed sessions are kept, never the records themselves.
+    indexed sessions are kept, never the records themselves. The stream is
+    authoritative for the sessions it names: a session it does not name clears
+    its joined fields.
+
+    An empty stream is a no-op, not a clear. A reader-only install and a
+    ``--sessions-dir`` with no ledger both yield an empty iterator, and the CLI
+    cannot distinguish them from a deliberate clear; clearing requires an
+    explicit non-empty record set (or a rebuild, which drops the joins anyway).
+    Callers with no ledger should pass ``records=None`` to ``build_index``.
     """
-    fields = (
-        "record_id",
-        "category",
-        "outcome",
-        "duration_seconds",
-        "token_count",
-        "cost_usd",
-        "deliverables",
-    )
+    fields = _JOIN_FIELDS
     key_by_path = {p: k for p, k in conn.execute("SELECT path, key FROM sessions")}
     wanted: dict[int, tuple[Any, ...]] = {}
     resolved: dict[str, str] = {}
+    seen = False
     for rec in records:
         if not rec.trajectory_path:
             continue
+        seen = True
         raw = rec.trajectory_path
         if raw not in resolved:
             resolved[raw] = raw if raw in key_by_path else os.path.realpath(raw)
@@ -567,6 +790,8 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[SessionRecord]) ->
                 rec.cost_usd,
                 json.dumps(rec.deliverables) if rec.deliverables else None,
             )
+    if not seen:
+        return
     columns = ", ".join(fields)
     current = {
         row[0]: row[1:]
@@ -588,13 +813,17 @@ def build_index(
     rebuild: bool = False,
     days: int | None = None,
     paths: list[Path] | None = None,
-    records: Iterable[SessionRecord] | None = None,
+    roots: Mapping[str, Sequence[Path]] | None = None,
+    records: Iterable[IndexRecord] | None = None,
     progress: Callable[[int, int], None] | None = None,
 ) -> BuildStats:
     """Bring the index up to date with the trajectories on disk.
 
-    Only files whose size or mtime changed are re-read. Sessions whose
-    trajectory no longer exists are dropped, so the result equals a rebuild.
+    Only files whose size, mtime or inode changed are re-read. Sessions whose
+    trajectory no longer exists are dropped, so the result equals a rebuild given
+    the same ``records``. With ``records=None``, or a stream that yields no
+    records, an incremental run keeps existing ledger fields, while a rebuild
+    (or index version change) leaves them empty.
     """
     began = time.monotonic()
     # Use the same target for validation, locking, deletion and creation.
@@ -604,7 +833,9 @@ def build_index(
         path.parent.mkdir(parents=True, mode=0o700)
     stats = BuildStats()
     with _writer_lock(path), closing(_open_writer(path, rebuild)) as conn:
-        found = discover_paths(days) if paths is None else sorted({p.resolve() for p in paths})
+        found = (
+            discover_paths(days, roots) if paths is None else sorted({p.resolve() for p in paths})
+        )
         stats.discovered = len(found)
         known = {
             row[0]: (row[1], row[2], row[3])
@@ -628,10 +859,17 @@ def build_index(
                 file_id: str | None = _source_identity(source)
             except OSError:
                 file_id = None
-            if known.get(str(source)) == (size, mtime_ns, file_id):
+            stored = known.get(str(source))
+            if stored == (size, mtime_ns, file_id):
                 stats.unchanged += 1
             else:
-                if _index_file(conn, source, size, mtime_ns, file_id=file_id):
+                if stored and file_id and _only_device_changed(source, stored):
+                    conn.execute(
+                        "UPDATE files SET mtime_ns = ?, file_id = ? WHERE path = ?",
+                        (mtime_ns, file_id, str(source)),
+                    )
+                    stats.unchanged += 1
+                elif _index_file(conn, source, size, mtime_ns, file_id=file_id):
                     stats.indexed += 1
                 else:
                     stats.failed += 1
@@ -641,7 +879,8 @@ def build_index(
                     pending = 0
             if progress:
                 progress(i + 1, len(found))
-        _join_records(conn, () if records is None else records)
+        if records is not None:
+            _join_records(conn, records)
         conn.execute(
             "INSERT OR REPLACE INTO meta VALUES ('updated_at', ?)",
             (datetime.now(timezone.utc).isoformat(timespec="seconds"),),

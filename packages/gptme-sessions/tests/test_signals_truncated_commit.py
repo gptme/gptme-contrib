@@ -7,7 +7,9 @@ nothing, and the heredoc write is not a Write-tool call. Both used to grade at
 the 0.25 floor even though the session committed and pushed.
 """
 
-from gptme_sessions.signals import extract_signals_cc, grade_signals
+import pytest
+
+from gptme_sessions.signals import _has_pr_create_command, extract_signals_cc, grade_signals
 
 
 def _bash(
@@ -314,6 +316,21 @@ def test_standalone_quiet_push_is_credited():
     assert any(d["kind"] == "push" for d in signals["deliverable_details"])
 
 
+def test_quiet_push_with_git_config_options_is_credited():
+    """`git -c k=v push -q` must be recognised like `git -C dir push -q` (quiet, empty output)."""
+    cmd = "git -c user.name=Bob push -q fork topic >/dev/null 2>&1"
+    signals = extract_signals_cc(_bash("t1", cmd, ""))
+    assert any(d["kind"] == "push" for d in signals["deliverable_details"])
+
+    cmd = (
+        'git -c user.name=Bob commit -qm "fix: x" && '
+        "git -c user.name=Bob push -q fork topic >/dev/null 2>&1"
+    )
+    signals = extract_signals_cc(_bash("t2", cmd, ""))
+    commit = next(d for d in signals["deliverable_details"] if d["kind"] == "commit")
+    assert commit["evidence"]["quiet_push"] is True
+
+
 def test_direct_commit_records_repo_of_cd_target():
     """A normal ``[branch sha] msg`` commit carries cwd and repo evidence too.
 
@@ -327,3 +344,129 @@ def test_direct_commit_records_repo_of_cd_target():
     assert detail["value"] == "fix: thing (1a2b3c4d)"
     assert detail["evidence"]["repo"] == "/tmp/worktrees/gptme-fix"
     assert detail["evidence"]["cwd"] == "/home/bob/bob"
+
+
+# Shapes of session 829391e0 (2026-12-10): a worktree commit with git global
+# options, and a PR opened through Bob's safe-pr-create.sh wrapper. Both were
+# missed, so the session was judged "journal/state-only".
+def test_commit_with_git_config_options_is_detected():
+    cmd = (
+        "cd /tmp/worktrees/gptme-perf && git add -A gptme/cli/util.py && "
+        "git -c user.name=Bob -c user.email=bob@example.org commit -q "
+        '-m "perf(cli): lazy help" 2>&1 | tail -2'
+    )
+    result = " 1 file changed, 12 insertions(+), 3 deletions(-)\n"
+    signals = extract_signals_cc(_bash("t1", cmd, result, cwd="/tmp/worktrees/gptme-perf"))
+    commits = [d for d in signals["deliverable_details"] if d["kind"] == "commit"]
+    assert len(commits) == 1
+    assert commits[0]["evidence"]["subject"] == "perf(cli): lazy help"
+
+
+def test_safe_pr_create_wrapper_counts_as_pr_submission():
+    cmd = (
+        "cd /tmp/worktrees/gptme-perf && bash /home/bob/bob/scripts/github/"
+        "safe-pr-create.sh --repo gptme/gptme --base master "
+        '--title "perf(cli): lazy help" --body-file /tmp/body.md'
+    )
+    result = "https://github.com/gptme/gptme/pull/5891\n"
+    signals = extract_signals_cc(_bash("t2", cmd, result, cwd="/tmp/worktrees/gptme-perf"))
+    assert signals["prs_submitted"] == ["PR #5891"]
+
+
+_WRAPPER = "/home/bob/bob/scripts/github/safe-pr-create.sh"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "PR creation failed: already exists: https://github.com/gptme/gptme/pull/5891\n",
+        "a pull request for branch x already exists:\nsee https://github.com/gptme/gptme/pull/5891 for details\n",
+        # gh's real output puts the URL on its own line.
+        'a pull request for branch "x" into branch "main" already exists:\n'
+        "https://github.com/gptme/gptme/pull/5891\n",
+    ],
+)
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        f"bash {_WRAPPER} --repo gptme/gptme --title t",
+        "gh pr create --title t 2>&1 | tail -3",
+    ],
+)
+def test_failure_message_quoting_a_pr_url_is_not_a_submission(cmd, result):
+    signals = extract_signals_cc(_bash("t4", cmd, result, cwd="/home/bob/bob"))
+    assert signals["prs_submitted"] == []
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        f"bash {_WRAPPER} --repo o/r --title t 2>&1 | tail -3",
+        f"bash {_WRAPPER} --repo o/r --title t | head -5",
+        f"cd /tmp/worktrees/x && bash {_WRAPPER} --repo o/r --title t 2>&1 | tail -3",
+        f"bash {_WRAPPER} --repo o/r --title t --body \"$(cat <<'EOF'\nbody\nEOF\n)\"",
+        "gh pr create --title t --body \"$(cat <<'EOF'\nbody\nEOF\n)\" 2>&1 | tail -3",
+    ],
+)
+def test_wrapper_with_trimmed_output_or_inline_body_counts(cmd):
+    signals = extract_signals_cc(
+        _bash("t5", cmd, "https://github.com/o/r/pull/7\n", cwd="/home/bob/bob")
+    )
+    assert signals["prs_submitted"] == ["PR #7"]
+
+
+@pytest.mark.parametrize(
+    "cmd,result",
+    [
+        (f"git add {_WRAPPER}", ""),
+        (f"chmod +x {_WRAPPER}", ""),
+        (f"bash -n {_WRAPPER}", ""),
+        (f"bash {_WRAPPER} --dry-run", ""),
+        (
+            f"printf 'https://github.com/o/r/pull/1\\n'; bash {_WRAPPER} --title t >/dev/null",
+            "https://github.com/o/r/pull/1\n",
+        ),
+        (f"cat {_WRAPPER}", "# opens https://github.com/gptme/gptme/pull/5891\n"),
+        (f"grep -n url {_WRAPPER}", "https://github.com/gptme/gptme/pull/5891\n"),
+    ],
+)
+def test_naming_safe_pr_create_wrapper_is_not_a_pr_submission(cmd, result):
+    signals = extract_signals_cc(_bash("t3", cmd, result, cwd="/home/bob/bob"))
+    assert signals["prs_submitted"] == []
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        f"bash {_WRAPPER} --repo gptme/gptme --title t",
+        f"/bin/bash {_WRAPPER} --repo gptme/gptme --title t",
+        f"cd /tmp/worktrees/x && bash {_WRAPPER} --repo gptme/gptme --title t",
+        f"{_WRAPPER} --repo gptme/gptme --title t",
+        "gh pr create --repo gptme/gptme --title t",
+        "gh pr create --title t 2>&1",
+        f"bash {_WRAPPER} --title t 2>&1",
+        f"bash {_WRAPPER} --title t >/tmp/o 2>&1",
+        "gh pr create --title t &>/tmp/o",
+        "gh pr create --title t >&2",
+    ],
+)
+def test_has_pr_create_command_accepts_wrapper_for_gptme_and_codex(cmd):
+    assert _has_pr_create_command(cmd)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        f"git add {_WRAPPER}",
+        f"cat {_WRAPPER}",
+        f"bash -n {_WRAPPER}",
+        f"bash {_WRAPPER} --repo gptme/gptme --dry-run",
+        f"bash {_WRAPPER} --repo gptme/gptme && gh pr view 1",
+        f"bash {_WRAPPER} --title t >/dev/null 2>&1 & gh pr view 1 --json url -q .url",
+        f"bash {_WRAPPER} --title t | tail -3; gh pr view 1 --json url -q .url",
+        f"bash {_WRAPPER} --title t | tail -3 && gh pr view 1",
+        f"bash {_WRAPPER} --title t <<EOF\nbody\nEOF",
+    ],
+)
+def test_has_pr_create_command_rejects_non_creating_wrapper_mentions(cmd):
+    assert not _has_pr_create_command(cmd)

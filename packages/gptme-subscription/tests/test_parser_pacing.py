@@ -8,6 +8,10 @@ from pathlib import Path
 import pytest
 from gptme_subscription.routing import compute_window_pacing_snapshot
 
+# Standalone copies (sdist, or the package alone) lack the gptme-contrib files read below.
+if Path(__file__).resolve().parents[2].name != "packages":
+    pytest.skip("needs a gptme-contrib checkout", allow_module_level=True)
+
 PARSER = Path(__file__).resolve().parents[3] / "scripts/check-claude-usage-parser.py"
 
 

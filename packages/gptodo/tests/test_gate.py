@@ -265,9 +265,10 @@ def test_pushed_deadline_can_be_brought_back_to_original_or_earlier(
 
 
 def test_decision_gate_refuses_authored_probe() -> None:
-    assert any(
-        "only kind event" in error for error in validate_gate({"gate": DECISION, "probe": "true"})
-    )
+    errors = validate_gate({"gate": DECISION, "probe": "true"})
+    assert any("only kind event" in error for error in errors)
+    # The refusal names the split, so a two-condition wait keeps its probe.
+    assert any("its own waiting task" in error for error in errors)
 
 
 def test_recurring_event_gate_retires_finished_cycle(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import cast
 
@@ -116,7 +117,7 @@ def test_post_event_returns_id_from_dict():
     assert c.calls[0] == (
         "POST",
         "/api/0/buckets/b/events",
-        {"timestamp": "t", "duration": 0.0, "data": {"harness": "gptme"}},
+        [{"timestamp": "t", "duration": 0.0, "data": {"harness": "gptme"}}],
     )
 
 
@@ -363,12 +364,86 @@ def test_parse_rollout_ignores_non_tool_records():
     assert acts == []
 
 
+def _cell(header: str, *results: object) -> list[dict[str, str]]:
+    """A Codex exec cell: one framing block, then one block per printed value."""
+    texts = [f"{header}\nWall time 0.1 seconds\nOutput:\n"]
+    texts += [r if isinstance(r, str) else json.dumps(r) for r in results]
+    return [{"type": "input_text", "text": text} for text in texts]
+
+
+_OK = {"chunk_id": "a", "exit_code": 0, "output": "Process exited with code 3"}
+_FAILED = {"chunk_id": "b", "exit_code": 2, "output": ""}
+_RUNNING = {"chunk_id": "c", "session_id": 1207, "output": ""}
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (_cell("Script completed", _OK), "success"),
+        (_cell("Script completed", _FAILED), "error"),
+        (_cell("Script completed", _OK, _FAILED), "error"),
+        (_cell("Script completed", [_OK, _FAILED]), "error"),
+        (_cell("Script completed", _RUNNING), "completed"),
+        (_cell("Script completed", _OK, _RUNNING), "completed"),
+        (_cell("Script completed", _FAILED, _RUNNING), "error"),
+        (_cell("Script completed", {"i": 0, "status": "fulfilled", "value": _OK}), "success"),
+        (_cell("Script completed", {"i": 0, "status": "fulfilled", "value": _FAILED}), "error"),
+        (_cell("Script failed", "Script error:\nexec_command failed"), "error"),
+        (_cell("Script running with cell ID 7"), "completed"),
+        # Printed text is not status.
+        (_cell("Script completed", "Process exited with code 1"), "completed"),
+        (_cell("Script completed", _OK, [{"exit_code": 1}]), "success"),
+        (_cell("Script completed", _OK, {"status": "rejected"}), "success"),
+        (
+            _cell(
+                "Script completed",
+                [{"status": "fulfilled", "value": _OK}, {"status": "rejected", "reason": "x"}],
+            ),
+            "error",
+        ),
+        (_cell("Script completed", _OK, {"session_id": "abc"}), "success"),
+        ("Exit code: 0\nOutput:\nProcess exited with code 1", "success"),
+        (json.dumps({"output": "", "metadata": {"exit_code": 1}}), "error"),
+    ],
+)
+def test_status_from_current_codex_output(output: object, expected: str) -> None:
+    assert tailer._status_from_output(output) == expected
+
+
 def test_status_from_output_variants():
     assert tailer._status_from_output("Process exited with code 0") == "success"
     assert tailer._status_from_output("exited with code 127") == "error"
     assert tailer._status_from_output("some normal tool result") == "completed"
     assert tailer._status_from_output("") == "completed"
     assert tailer._status_from_output(None) == "completed"
+
+
+def test_status_from_output_nested_printed_json_does_not_raise():
+    """Command stdout can be nested past the decoder or the walk (P2 edcbf8ef7bbf)."""
+    # json.loads succeeds; the recursive walk overflowed near sys.getrecursionlimit().
+    walk_overflow = "[" * 999 + "]" * 999
+    assert tailer._status_from_output(_cell("Script completed", walk_overflow)) == "completed"
+    # CPython's decoder RecursionError (ValueError is not enough).
+    decoder_overflow = "[" * 10000 + "]" * 10000
+    assert tailer._status_from_output(_cell("Script completed", decoder_overflow)) == "completed"
+
+
+def test_parse_rollout_nested_json_output_does_not_drop_later_calls():
+    """A RecursionError in one output must not abort the rest of the transcript."""
+    decoder_overflow = "[" * 10000 + "]" * 10000
+    lines = _rollout_lines(
+        [
+            {"type": "session_meta", "payload": {"id": "sess-1", "type": None}},
+            _call("c1", "exec_command", "2026-05-29T05:19:56.055Z"),
+            _output("c1", "2026-05-29T05:19:58.265Z", _cell("Script completed", decoder_overflow)),
+            _call("c2", "exec_command", "2026-05-29T05:20:00.000Z"),
+            _output("c2", "2026-05-29T05:20:00.500Z", "Process exited with code 0\nOutput:\nok"),
+        ]
+    )
+    _, acts = tailer.parse_rollout(lines)
+    assert [a.call_id for a in acts] == ["c1", "c2"]
+    assert acts[0].status == "completed"
+    assert acts[1].status == "success"
 
 
 def test_activity_to_event_excludes_duration_from_data():

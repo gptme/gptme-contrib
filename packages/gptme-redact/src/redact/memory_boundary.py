@@ -31,13 +31,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from redact import Severity, redact
+from redact.canonicalize import _DEFAULT_IGNORABLE_CHARS
 
 CLASSIFICATIONS = (
     "durable_project_memory",
@@ -83,7 +86,7 @@ _CREDENTIAL_SHAPE = re.compile(
     r"|gh[pousr]_[A-Za-z0-9]{20,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
     r"|AKIA[0-9A-Z]{16}"
-    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|xox[abeprs]-[A-Za-z0-9-]{10,}"
     r")"
 )
 # Report fields may embed assignments in prose or paths rather than at a line
@@ -100,10 +103,14 @@ def _safe_metadata(value: str) -> str:
     escape, distinct unsafe names do not collapse into a false collision, and
     equal names still participate in nearest-root resolution. No env reads.
     """
-    if (
-        _METADATA_ASSIGNMENT.search(value)
-        or _CREDENTIAL_SHAPE.search(value)
-        or redact(value, block_severity=Severity.HIGH).blocked
+    # Invisible characters split a name or key shape, so check both views, as
+    # _has_credential does for file content. The hash covers the raw value.
+    visible = "".join(c for c in value if c not in _DEFAULT_IGNORABLE_CHARS)
+    if any(
+        _METADATA_ASSIGNMENT.search(view)
+        or _CREDENTIAL_SHAPE.search(view)
+        or redact(view, block_severity=Severity.HIGH).blocked
+        for view in dict.fromkeys((value, visible))
     ):
         digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
         return f"[REDACTED:sha256:{digest}]"
@@ -293,6 +300,26 @@ def _infer_layer(rel_path: Path, frontmatter: dict[str, str]) -> str:
     return "unknown"
 
 
+def _has_credential(text: str) -> bool:
+    """True if ``text`` looks like it holds a credential.
+
+    Invisible characters (a BOM left by concatenation, a pasted zero-width
+    space) break the line anchor or split the variable name, so the text is
+    also checked without them. The raw text is checked too: removing one can
+    join a token to the word before it.
+    """
+    visible = "".join(c for c in text if c not in _DEFAULT_IGNORABLE_CHARS)
+    return any(
+        _CREDENTIAL_ASSIGNMENT.search(view)
+        or _CREDENTIAL_SHAPE.search(view)
+        # Reuse credential coverage without collecting process-env literals or
+        # treating MEDIUM-severity contextual PII as a credential. The redacted
+        # copy is discarded: this auditor never rewrites source content.
+        or redact(view, block_severity=Severity.HIGH).blocked
+        for view in dict.fromkeys((text, visible))
+    )
+
+
 def _classify(
     text: str, rel_path: Path, frontmatter: dict[str, str]
 ) -> tuple[str, float, str]:
@@ -306,20 +333,16 @@ def _classify(
     parent_parts = {p.lower() for p in rel_path.parts[:-1]}
 
     # 1. Leakage — always wins.
-    if (
-        _CREDENTIAL_ASSIGNMENT.search(text)
-        or _CREDENTIAL_SHAPE.search(text)
-        # Reuse credential coverage without collecting process-env literals or
-        # treating MEDIUM-severity contextual PII as a credential. The redacted
-        # copy is discarded: this auditor never rewrites source content.
-        or redact(text, block_severity=Severity.HIGH).blocked
-    ):
+    if _has_credential(text):
         return (
             "ambiguous_leakage",
             0.99,
             "content matches credential-like pattern (variable name + value shape)",
         )
-    if _CREDENTIAL_FILENAME.search(stem):
+    # Invisible characters split a filename keyword (``pass\u200bword.md``),
+    # so check the stem with them removed too, as for content and metadata.
+    visible_stem = "".join(c for c in stem if c not in _DEFAULT_IGNORABLE_CHARS)
+    if _CREDENTIAL_FILENAME.search(stem) or _CREDENTIAL_FILENAME.search(visible_stem):
         return (
             "ambiguous_leakage",
             0.85,
@@ -386,6 +409,27 @@ def _classify(
     )
 
 
+def _read_text(file_path: Path) -> tuple[str, bool]:
+    """Return ``(text, inspectable)`` for one file.
+
+    ``inspectable`` is False when the bytes are not plain UTF-8 text: invalid
+    UTF-8, or NUL bytes. BOM-less UTF-16 of ASCII is *valid* UTF-8 with a NUL
+    between characters, which splits every credential past all the patterns.
+    The lossy text is still returned so metadata and cache markers can be read.
+    """
+    raw = file_path.read_bytes()
+    try:
+        # utf-8-sig: a leading BOM would otherwise hide the frontmatter block.
+        text = raw.decode("utf-8-sig")
+        inspectable = "\x00" not in text
+    except UnicodeDecodeError:
+        text, inspectable = raw.decode("utf-8-sig", errors="replace"), False
+    # The line-anchored checks only know "\n". Old Mac, form-feed and Unicode
+    # separators also start a new line for whoever reads the note, and the
+    # lossy text of an uninspectable cache file is still checked.
+    return "\n".join(text.splitlines()), inspectable
+
+
 def classify_file(
     path: str | Path,
     *,
@@ -411,6 +455,7 @@ def classify_file(
                 "layer": "unknown",
                 "name": _safe_metadata(rel.stem),
                 "supersedes": None,
+                "inspected": False,
             },
             migration_preview={
                 "action": "refuse",
@@ -419,9 +464,26 @@ def classify_file(
             },
         )
 
-    text = file_path.read_text(encoding="utf-8", errors="replace")
+    text, inspectable = _read_text(file_path)
     frontmatter = _frontmatter_scalars(text)
     classification, confidence, rationale = _classify(text, rel, frontmatter)
+    cache_dir = bool({p.lower() for p in rel.parts[:-1]} & _CACHE_DIRNAME)
+    if not inspectable and (
+        _MIGRATION[classification][1]
+        or confidence < CONFIDENCE_FLOOR
+        or (classification == "cache" and not cache_dir)
+    ):
+        # The credential check could not read this content, so no signal below it
+        # may migrate or drop the file. That covers a content-derived ``cache``
+        # verdict (a lossy ttl marker must not hide the file from the operator)
+        # and the low-confidence fallback, which should say it was not
+        # inspected. A directory-derived cache is still dropped, and a confident
+        # leakage verdict keeps its own rationale.
+        classification, confidence, rationale = (
+            "ambiguous_leakage",
+            0.0,
+            "content is not plain UTF-8 text and was not inspected; requires operator review",
+        )
     safe_path = _safe_metadata(str(rel))
     if safe_path != str(rel):
         classification, confidence, rationale = (
@@ -430,12 +492,13 @@ def classify_file(
             "path contains credential-like material",
         )
 
-    layer = _infer_layer(rel, frontmatter)
-    name = _safe_metadata(frontmatter.get("name") or rel.stem)
+    # Text that was not inspected is decoded lossily, so a credential split by a
+    # bad byte no longer matches any pattern. Nothing read from it is reported.
+    reported = frontmatter if inspectable else {}
+    layer = _infer_layer(rel, reported)
+    name = _safe_metadata(reported.get("name") or rel.stem)
     supersedes = (
-        _safe_metadata(frontmatter["supersedes"])
-        if frontmatter.get("supersedes")
-        else None
+        _safe_metadata(reported["supersedes"]) if reported.get("supersedes") else None
     )
 
     action, migrates = _MIGRATION[classification]
@@ -453,7 +516,12 @@ def classify_file(
         classification=classification,
         confidence=confidence,
         rationale=_safe_metadata(rationale),
-        provenance={"layer": layer, "name": name, "supersedes": supersedes},
+        provenance={
+            "layer": layer,
+            "name": name,
+            "supersedes": supersedes,
+            "inspected": inspectable,
+        },
         migration_preview={
             "action": action,
             "target_layer": layer if migrates else None,
@@ -470,6 +538,65 @@ def _validate_root(root: str | Path) -> Path:
     return base
 
 
+def _unreadable_dir_verdict(dir_path: Path, *, base: Path) -> Verdict:
+    """Fail-closed verdict for a directory that could not be listed or searched."""
+    try:
+        rel = dir_path.relative_to(base)
+    except ValueError:
+        rel = Path(dir_path.name)
+    if str(rel) == ".":
+        # The audit root itself failed: name it instead of reporting a bare ".".
+        rel = Path(base.name)
+    return Verdict(
+        path=_safe_metadata(str(rel)),
+        classification="ambiguous_leakage",
+        confidence=0.0,
+        rationale=(
+            "directory could not be listed or searched; contents were not "
+            "inspected; requires operator review"
+        ),
+        provenance={
+            "layer": "unknown",
+            "name": _safe_metadata(rel.name or base.name),
+            "supersedes": None,
+            "inspected": False,
+        },
+        migration_preview={
+            "action": "refuse",
+            "target_layer": None,
+            "warnings": ["directory could not be read; contents were not audited"],
+        },
+    )
+
+
+def _unreadable_file_verdict(file_path: Path, *, base: Path) -> Verdict:
+    """Fail-closed verdict for a file that could not be read."""
+    try:
+        rel = file_path.relative_to(base)
+    except ValueError:
+        rel = Path(file_path.name)
+    return Verdict(
+        path=_safe_metadata(str(rel)),
+        classification="ambiguous_leakage",
+        confidence=0.0,
+        rationale=(
+            "file could not be read; contents were not inspected; "
+            "requires operator review"
+        ),
+        provenance={
+            "layer": "unknown",
+            "name": _safe_metadata(rel.stem or rel.name),
+            "supersedes": None,
+            "inspected": False,
+        },
+        migration_preview={
+            "action": "refuse",
+            "target_layer": None,
+            "warnings": ["file could not be read; contents were not audited"],
+        },
+    )
+
+
 def audit_workspace(root: str | Path) -> AuditResult:
     """Walk ``root`` (or ``root/workspace`` when present) and classify every file.
 
@@ -478,13 +605,80 @@ def audit_workspace(root: str | Path) -> AuditResult:
     """
     base = _validate_root(root)
     workspace = base / "workspace"
-    scan_root = workspace if workspace.is_dir() and not workspace.is_symlink() else base
+    try:
+        has_workspace = workspace.is_dir() and not workspace.is_symlink()
+    except OSError:
+        # An unsearchable base: walk it anyway so onerror records the refusal.
+        has_workspace = False
+    scan_root = workspace if has_workspace else base
+
+    file_paths: set[Path] = set()
+    unreadable_dirs: set[Path] = set()
+    unreadable_files: set[Path] = set()
+
+    def _on_walk_error(err: OSError) -> None:
+        failed = Path(err.filename) if err.filename else scan_root
+        # A subdirectory of a directory already reported unreadable is not an
+        # independent finding: an unsearchable parent still lists its names, so
+        # the walk tries (and fails) to descend into each child. Blame the
+        # parent once instead of reporting unreachable phantom entries.
+        if any(parent in unreadable_dirs for parent in failed.parents):
+            return
+        unreadable_dirs.add(failed)
+
+    for dirpath, dirnames, filenames in os.walk(
+        scan_root, onerror=_on_walk_error, followlinks=False
+    ):
+        current = Path(dirpath)
+        for dirname in dirnames:
+            d_path = current / dirname
+            try:
+                st = os.lstat(d_path)
+            except OSError:
+                # An unsearchable parent is the fault (and an empty one would
+                # otherwise yield no verdict at all); otherwise name the entry.
+                if not os.access(current, os.X_OK):
+                    unreadable_dirs.add(current)
+                else:
+                    unreadable_dirs.add(d_path)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                file_paths.add(d_path)
+        for filename in filenames:
+            f_path = current / filename
+            try:
+                st = os.lstat(f_path)
+            except OSError:
+                if not os.access(current, os.X_OK):
+                    unreadable_dirs.add(current)
+                else:
+                    unreadable_files.add(f_path)
+                continue
+            if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
+                file_paths.add(f_path)
+            elif not stat.S_ISDIR(st.st_mode):
+                # FIFOs, sockets and device nodes cannot be content-audited.
+                unreadable_files.add(f_path)
 
     result = AuditResult()
-    for file_path in sorted(
-        p for p in scan_root.rglob("*") if p.is_symlink() or p.is_file()
-    ):
-        result.verdicts.append(classify_file(file_path, root=base))
+    ordered = sorted(
+        [(p, "file") for p in file_paths]
+        + [(p, "unreadable_dir") for p in unreadable_dirs]
+        + [(p, "unreadable_file") for p in unreadable_files],
+        key=lambda item: item[0],
+    )
+    for path, kind in ordered:
+        if kind == "unreadable_dir":
+            result.verdicts.append(_unreadable_dir_verdict(path, base=base))
+        elif kind == "unreadable_file":
+            result.verdicts.append(_unreadable_file_verdict(path, base=base))
+        else:
+            try:
+                result.verdicts.append(classify_file(path, root=base))
+            except OSError:
+                # A file can be lstat-able yet unreadable (e.g. chmod 000 inside a
+                # readable directory); refuse it instead of aborting the audit.
+                result.verdicts.append(_unreadable_file_verdict(path, base=base))
 
     _mark_conflicts(result)
     return result
@@ -494,6 +688,11 @@ def _mark_conflicts(result: AuditResult) -> None:
     """Detect same-name entries across layers; record resolution by nearest root."""
     by_name: dict[str, list[Verdict]] = {}
     for verdict in result.verdicts:
+        # A refusal that inspected nothing (unreadable directory/file, symlink)
+        # names a filesystem entry, not a memory entry: it cannot substantiate a
+        # cross-layer name collision.
+        if verdict.provenance.get("inspected") is False:
+            continue
         by_name.setdefault(verdict.provenance["name"], []).append(verdict)
 
     for name, verdicts in by_name.items():

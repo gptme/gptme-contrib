@@ -62,11 +62,12 @@ def _tail_lines(path: Path, nbytes: int) -> list[str]:
             data = f.read()
     except OSError:
         return []
-    lines = data.decode("utf8", "replace").splitlines()
+    # JSONL is newline-delimited; splitlines() would also break on U+2028 etc.
+    lines = data.decode("utf8", "replace").split("\n")
     return lines[1:] if size > nbytes else lines
 
 
-_HISTORY_INDEX: tuple[tuple[str, float], dict[str, list[str]]] | None = None
+_HISTORY_INDEX: tuple[tuple[str, int, int, int], dict[str, list[str]]] | None = None
 
 
 def typed_requests(
@@ -78,7 +79,11 @@ def typed_requests(
     global _HISTORY_INDEX
     history = history or claude_home() / "history.jsonl"
     try:
-        key = (str(history), history.stat().st_mtime)
+        st = history.stat()
+        # history.jsonl is append-only: an append grows the size, so the size
+        # (and inode, for a replaced file) catches writes that land in the same
+        # filesystem timestamp tick and leave st_mtime unchanged.
+        key = (str(history), st.st_mtime_ns, st.st_size, st.st_ino)
     except OSError:
         return []
     if _HISTORY_INDEX is None or _HISTORY_INDEX[0] != key:

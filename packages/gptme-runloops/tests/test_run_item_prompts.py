@@ -152,6 +152,15 @@ def test_contributor_ci_failure_prompt_is_relay_only() -> None:
     assert "already relays the same failure" in rendered
 
 
+@pytest.mark.parametrize("kind", list(ItemPromptKind))
+def test_no_doubled_braces_in_any_arm(kind: ItemPromptKind) -> None:
+    """``_substitute`` is not ``str.format``: ``{{`` reaches the agent verbatim
+    and breaks the jq filter it sits in."""
+    rendered = render_item_investigate(kind, BOB_PARAMS)
+    assert "{{" not in rendered
+    assert "}}" not in rendered
+
+
 def test_greptile_types_delegate_to_step2_templates() -> None:
     assert build_investigate(["reviewer_needs_fix"], BOB_PARAMS) == render_instruction(
         InstructionKind.REVIEWER_NEEDS_FIX, BOB_PARAMS.to_prompt_context()

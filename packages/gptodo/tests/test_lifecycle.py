@@ -322,6 +322,110 @@ def test_concurrent_same_state_metadata_and_body_no_lost_updates(tmp_path):
     assert post.metadata["tracking_issue"] == "org/repo#1"
 
 
+def _increment_with_tmpdir(args):
+    import tempfile
+
+    path, tmpdir = args
+    tempfile.tempdir = tmpdir
+    _increment(path)
+
+
+def test_concurrent_writers_with_different_tmpdirs_lose_no_updates(tmp_path):
+    path = write_task(tmp_path)
+    jobs = []
+    for i in range(4):
+        tmpdir = tmp_path / f"tmp{i}"
+        tmpdir.mkdir()
+        jobs.append((str(path), str(tmpdir)))
+    with ProcessPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_increment_with_tmpdir, jobs))
+    assert frontmatter.load(path).metadata["count"] == 40
+
+
+def test_mutation_lock_files_are_invisible_to_git_and_task_loading(tmp_path):
+    import subprocess
+
+    path = write_task(tmp_path)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "tasks"], check=True)
+    mutate_task(path, patch={"priority": "high"})
+    status = subprocess.run(
+        ["git", "-C", str(tmp_path), "status", "--porcelain", "-uall"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert status.splitlines() == ["AM tasks/task.md"]
+    assert [task.name for task in load_tasks(path.parent)] == ["task"]
+
+
+def test_mutation_lock_is_usable_by_everyone_who_can_write_the_task_dir(tmp_path, monkeypatch):
+    import os
+
+    path = write_task(tmp_path)
+    path.parent.chmod(0o2775)
+    old_umask = os.umask(0o077)
+    try:
+        mutate_task(path, patch={"priority": "high"})
+    finally:
+        os.umask(old_umask)
+    lock_dir = path.parent / ".gptodo-locks"
+    assert lock_dir.stat().st_mode & 0o7777 == path.parent.stat().st_mode & 0o7777
+    [lock] = lock_dir.glob("*.lock")
+    assert lock.stat().st_mode & 0o777 == 0o664
+
+    # A lock file this user can only read (another user's) still locks, and is
+    # not chmod'ed because we do not own it.
+    lock.chmod(0o444)
+    monkeypatch.setattr("gptodo.lifecycle.os.geteuid", lambda: os.stat(lock).st_uid + 1)
+    assert mutate_task(path, patch={"priority": "low"}).written
+    assert lock.stat().st_mode & 0o777 == 0o444
+
+
+def test_mutation_lock_never_follows_or_blocks_on_a_planted_lock_file(tmp_path):
+    import os
+
+    path = write_task(tmp_path)
+    mutate_task(path, patch={"priority": "high"})
+    [lock] = (path.parent / ".gptodo-locks").glob("*.lock")
+
+    # Another group member replaces the lock with a symlink to a private file.
+    private = tmp_path / "private_key"
+    private.write_text("secret")
+    private.chmod(0o600)
+    lock.unlink()
+    lock.symlink_to(private)
+    with pytest.raises(OSError):
+        mutate_task(path, patch={"priority": "low"})
+    assert private.stat().st_mode & 0o777 == 0o600
+
+    # ... or with a FIFO nobody writes to: refuse, do not hang.
+    lock.unlink()
+    os.mkfifo(lock)
+    with pytest.raises(OSError):
+        mutate_task(path, patch={"priority": "low"})
+
+    # A planted lock *directory* symlink must not redirect where we create files.
+    elsewhere = tmp_path / "victim_dir"
+    elsewhere.mkdir()
+    lock_dir = lock.parent
+    lock.unlink()
+    for entry in lock_dir.iterdir():
+        entry.unlink()
+    lock_dir.rmdir()
+    lock_dir.symlink_to(elsewhere)
+    with pytest.raises(OSError):
+        mutate_task(path, patch={"priority": "low"})
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_dry_run_works_in_read_only_task_dir(tmp_path, monkeypatch):
+    path = write_task(tmp_path)
+    monkeypatch.setattr("gptodo.lifecycle.os.access", lambda *args: False)
+    assert mutate_task(path, patch={"priority": "high"}, dry_run=True).changed_fields
+    assert [entry.name for entry in path.parent.iterdir()] == ["task.md"]
+
+
 def test_hook_legacy_reassertion_and_recurrence_skip(tmp_path, monkeypatch):
     from unittest.mock import patch
 

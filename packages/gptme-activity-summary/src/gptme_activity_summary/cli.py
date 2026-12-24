@@ -1214,7 +1214,9 @@ def stats() -> None:
         click.echo("Journal directory not found!")
         raise SystemExit(1)
 
-    all_entries = list(JOURNAL_DIR.glob("*.md"))
+    # Flat journal/YYYY-MM-DD*.md files and per-day journal/YYYY-MM-DD/*.md directories
+    day_dirs = "[0-9]" * 4 + "-" + "[0-9]" * 2 + "-" + "[0-9]" * 2
+    all_entries = [*JOURNAL_DIR.glob("*.md"), *JOURNAL_DIR.glob(f"{day_dirs}/*.md")]
     click.echo(f"Total entries: {len(all_entries)}")
 
     # Count by date
@@ -1222,7 +1224,8 @@ def stats() -> None:
 
     dates: dict[str, int] = {}
     for entry in all_entries:
-        date_match = re.match(r"(\d{4}-\d{2}-\d{2})", entry.name)
+        name = entry.name if entry.parent == JOURNAL_DIR else entry.parent.name
+        date_match = re.match(r"(\d{4}-\d{2}-\d{2})", name)
         if date_match:
             d = date_match.group(1)
             dates[d] = dates.get(d, 0) + 1

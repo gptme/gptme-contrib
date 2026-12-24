@@ -300,7 +300,7 @@ def _retrieve_custom(
             timeout=10,
         )
 
-        data = json.loads(result.stdout)
+        data: list[dict[str, Any]] = json.loads(result.stdout)
         return data
 
     except FileNotFoundError:

@@ -425,7 +425,7 @@ class TestLoadTaskDocuments:
 
 
 def _load_one(tmp_path, text):
-    (tmp_path / "t.md").write_text(text)
+    (tmp_path / "t.md").write_text(text, encoding="utf-8")
     [doc] = load_task_documents(tmp_path)
     return doc.metadata
 
@@ -437,7 +437,33 @@ def test_empty_value_key_does_not_swallow_state(tmp_path):
     assert md["task_state"] == "done"
 
 
+def test_empty_frontmatter_block_does_not_run_to_later_rule(tmp_path):
+    # An empty frontmatter block must close at the immediate `---`, not run on
+    # to a later `---` rule and treat body text as metadata (#3472).
+    md = _load_one(tmp_path, "---\n---\nstate: done\n---\n# My task\n")
+    assert md["task_state"] == "unknown"
+    assert md["title"] == "My task"
+
+
 def test_frontmatter_only_file_without_trailing_newline(tmp_path):
     md = _load_one(tmp_path, "---\nstate: done\ntitle: Ship it\n---")
     assert md["task_state"] == "done"
     assert md["title"] == "Ship it"
+
+
+def test_utf8_bom_does_not_hide_task_frontmatter(tmp_path):
+    # A BOM-prefixed task file must parse its frontmatter, so a closed task
+    # does not read as `unknown` and rank as open (#3586).
+    content = "---\nstate: done\n---\n# Old task\n"
+    (tmp_path / "bom.md").write_bytes(b"\xef\xbb\xbf" + content.encode())
+    (tmp_path / "plain.md").write_text(content)
+    states = {
+        doc.source_path.name: doc.metadata["task_state"] for doc in load_task_documents(tmp_path)
+    }
+    assert states == {"bom.md": "done", "plain.md": "done"}
+
+
+@pytest.mark.parametrize("title", ["My task", "Min uppgift: räksmörgås"])
+def test_utf8_bom_does_not_hide_leading_heading_title(tmp_path, title):
+    md = _load_one(tmp_path, f"\ufeff# {title}\n")
+    assert md["title"] == title

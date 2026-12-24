@@ -982,6 +982,17 @@ check_ci_failures() {
                        | capture("^(?<whole>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?<fraction>\\.[0-9]+)?Z$"))
                       | ((.whole + "Z" | fromdateiso8601)
                          + (("0" + (.fraction // "")) | tonumber))) catch null) // null;
+            # $old names the same job as $new. A matrix job cancelled before it
+            # was expanded keeps its template as the name, "Test (${{ matrix.shard }}/4)",
+            # while the run that replaced it reports "Test (1/4)": compare the
+            # text around the placeholder. A name that starts with the
+            # placeholder identifies nothing and matches only itself.
+            def same_job($old; $new):
+                $old == $new
+                or (($old | contains("${{"))
+                    and (($old | split("${{")[0]) as $head
+                         | ($old | split("}}")[-1]) as $tail
+                         | $head != "" and ($new | startswith($head) and endswith($tail))));
             select(.statusCheckRollup != null) | .statusCheckRollup
             # Drop a CANCELLED check-run that the SAME workflow later replaced
             # with a completed non-cancelled result for the SAME check name on
@@ -1015,7 +1026,7 @@ check_ci_failures() {
                 | . as $x
                 | select(($x.c != "CANCELLED")
                          or (any($tagged[];
-                                 .n == $x.n and .w == $x.w and .w != ""
+                                 same_job($x.n; .n) and .w == $x.w and .w != ""
                                  and .t != null and $x.t != null and .t > $x.t
                                  and .c != "" and .c != "CANCELLED") | not))
                 | .e ]

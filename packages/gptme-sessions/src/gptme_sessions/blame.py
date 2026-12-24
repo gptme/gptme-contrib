@@ -282,8 +282,8 @@ def commits_for_github_ref(ref: str) -> list[Attribution]:
         pr_results = _parse_tsv(pr_commits)
         if pr_results:
             return pr_results
-    except subprocess.CalledProcessError:
-        pass  # 404 or gh unavailable — fall through to issue path
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        pass  # 404, or gh unavailable — fall through to issue path
 
     # It's an issue (or an empty PR): find PRs that close it.
     try:
@@ -307,7 +307,7 @@ def commits_for_github_ref(ref: str) -> list[Attribution]:
             text=True,
             check=True,
         ).stdout.strip()
-    except subprocess.CalledProcessError:
+    except (subprocess.CalledProcessError, FileNotFoundError):
         print(
             f"warning: could not list closing PRs for {ref} (gh unavailable?)",
             file=sys.stderr,
@@ -333,7 +333,7 @@ def commits_for_github_ref(ref: str) -> list[Attribution]:
                 check=True,
             ).stdout.strip()
             attributions.extend(_parse_tsv(out))
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, FileNotFoundError):
             continue
 
     if not attributions:

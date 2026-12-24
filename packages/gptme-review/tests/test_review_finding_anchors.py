@@ -356,3 +356,63 @@ def test_publish_review_anchors_a_reposted_finding_to_its_fresh_thread(alice_io)
     kwargs = _publish_kwargs(inline=[_file_level_comment()], final_state=state)
     assert w.publish_review(**kwargs) is True
     assert re.search(r'"finding_comment_ids": ?\{"abc123": ?22\}', captured["final"])
+
+
+def test_failed_repost_does_not_clear_reraised_finding_with_old_stamp(alice_io):
+    """erbot #3539: failed file-level POST + fallback to the only old root."""
+    captured: dict = {}
+    prior = _finding_comment(11, "abc123")
+    prior["original_commit_id"] = "b" * 40
+    base = _file_level_run(captured, file_level_code=1, existing=json.dumps([[prior]]))
+
+    def run(cmd, **kw):
+        if "--method" in cmd:
+            captured["final"] = next(a for a in cmd if a.startswith("body="))[5:]
+        return base(cmd, **kw)
+
+    thread = {
+        "id": "PRRT_11",
+        "root_comment_id": 11,
+        "body": prior["body"],
+        "isResolved": True,
+        "isOutdated": True,
+        "replyCount": 1,
+    }
+    w, _ = _publish_io(
+        alice_io,
+        run,
+        fetch_review_threads=lambda repo, number: [thread],
+        fetch_review_comments_strict=lambda repo, number: [prior],
+    )
+    state = {"sha": "a" * 12, "findings": [{"fp": "abc123", "severity": "P1"}]}
+    assert (
+        w.publish_review(
+            **_publish_kwargs(
+                inline=[_file_level_comment()],
+                final_state=state,
+            )
+        )
+        is True
+    )
+    marker = w.marker_state(captured["final"])
+    assert marker["finding_comment_ids"] == {"abc123": 11}
+    dispositions = w.all_dispositions(
+        [
+            {
+                "in_reply_to_id": 11,
+                "created_at": "2026-01-01T00:00:00Z",
+                "body": '<!-- alice-ai-review-disposition {"fp":"abc123","reason":"fixed"} -->',
+            }
+        ]
+    )
+    rows = w.build_disposition_rows(
+        [thread],
+        dispositions,
+        marker["findings"],
+        finding_comment_ids=marker["finding_comment_ids"],
+        completed_at=marker["completed_at"],
+    )
+    assert any(row.get("unanchored") for row in rows)
+    from gptme_review.core import disposition_verdict
+
+    assert disposition_verdict(rows).startswith("Not safe")

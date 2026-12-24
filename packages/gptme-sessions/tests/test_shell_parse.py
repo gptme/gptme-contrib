@@ -2,10 +2,12 @@
 
 import pytest
 
+from gptme_sessions import shell_parse
 from gptme_sessions.shell_parse import (
     bash_heredoc_write_paths,
     has_git_commit_command,
     has_git_push_command,
+    shell_cwd_at,
 )
 
 # ---------------------------------------------------------------------------
@@ -257,12 +259,66 @@ class TestCommandRepoDir:
             ("git push origin HEAD", "/repo", "/repo"),
             ("echo hi", "/c", "/c"),
             ("cd rel && git commit -m x", None, "rel"),
+            # unknown cd target: a relative -C has no base, an absolute one still does
+            ("cd $WT && git -C sub commit -m x", "/w", None),
+            ('cd "$(mktemp -d)" && git -C sub commit -m x', "/w", None),
+            ("cd $WT && git -C /abs/sub commit -m x", "/w", "/abs/sub"),
+            ('git -C "$REPO" commit -m x', "/w", None),
+            ("git -C '$x' commit -m y", "/w", "/w/$x"),
+            ("cd $WT && git -C sub commit -m x", None, None),
+            ('git -C "$REPO" commit -m x', None, None),
+            ("git -C sub commit -m x", None, "sub"),
         ],
     )
     def test_command_repo_dir(self, cmd, cwd, expected):
         from gptme_sessions.shell_parse import command_repo_dir
 
         assert command_repo_dir(cmd, cwd) == expected
+
+
+class TestShellCwdAt:
+    """shell_cwd_at applies the cds that execute before a given offset."""
+
+    @pytest.mark.parametrize(
+        ("cmd", "end", "expected"),
+        [
+            ("cd repo && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/w/repo"),
+            # A cd after the offset has not run yet at the redirect.
+            ("cat > journal/a.md << 'EOF'\nx\nEOF\ncd repo", 30, "/w"),
+            # A subshell that already closed does not move the parent shell.
+            ("(cd sub && make) && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/w"),
+            # ... but a cd inside a still-open subshell does apply.
+            ("(cd sub && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/w/sub"),
+            ("cd a && cd b && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/w/a/b"),
+            ("cd /abs && cat > journal/a.md << 'EOF'\nx\nEOF", None, "/abs"),
+            ("echo hi", None, "/w"),
+        ],
+    )
+    def test_shell_cwd_at(self, cmd, end, expected):
+        assert shell_cwd_at(cmd, "/w", end) == expected
+
+    def test_shell_cwd_at_without_cwd(self):
+        assert shell_cwd_at("cd a && echo x", None) == "a"
+
+    @pytest.mark.parametrize(
+        ("cmd", "expected"),
+        [
+            # The analyzer cannot expand these targets: the directory is unknown.
+            ('cd "$(git rev-parse --show-toplevel)" && echo x', None),
+            ("cd $WT && echo x", None),
+            ("cd ${WT}/sub && echo x", None),
+            ("cd `pwd` && echo x", None),
+            # Unquoted, the substitution is a span, but the cd is outside it.
+            ("cd $(pwd) && echo x", None),
+            ("cd $WT && cd sub && echo x", None),
+            # An absolute cd makes it known again.
+            ("cd $WT && cd /abs && cd sub && echo x", "/abs/sub"),
+            # Single quotes keep a dollar sign literal.
+            ("cd '$x' && echo x", "/w/$x"),
+        ],
+    )
+    def test_shell_cwd_at_unexpanded_target(self, cmd, expected):
+        assert shell_cwd_at(cmd, "/w") == expected
 
 
 class TestQuotedAndSubshellForms:
@@ -286,6 +342,53 @@ class TestQuotedAndSubshellForms:
         assert has_git_commit_command('git -C "a b" log --grep commit') is False
 
     @pytest.mark.parametrize(
+        ("cmd", "expected"),
+        [
+            ('grep -rn "git commit" docs/', False),
+            ("rg 'git commit' tests/", False),
+            ("echo git commit", False),
+            ("git -c user.name=Bob commit -m x", True),
+            ("cd repo && git commit -m x", True),
+            ("git add . ; git-safe-commit f -m x", True),
+            # Shapes the strict fallback dropped (review finding on #3348).
+            ("if true; then git commit -m 'x'; fi", True),
+            ("GIT_AUTHOR_NAME=x git commit -m y", True),
+            ("timeout 60 git commit -m y", True),
+            ("{ git commit -m y; }", True),
+            ("  git commit -m y", True),
+            ("echo then git-less commit", False),
+            ("if git commit -m x; then git push; fi", True),
+            ('GIT_AUTHOR_NAME="Bob B" git commit -m y', True),
+            ("while git commit -m x; do :; done", True),
+            # Separators and keywords inside quotes or after a backslash are
+            # not command position (review finding on #3348, shell_parse.py:263).
+            ('grep -E "git push|git commit" docs/', False),
+            ("grep -rn 'x; git commit' .", False),
+            ('git log --grep "do git commit"', False),
+            ("echo then git commit", False),
+            ("echo \\; git commit", False),
+            ('cd x && git commit -m "a; b"', True),
+            ('for f in a; do git commit -m "$f"; done', True),
+            ("! git commit -m x", True),
+            ('echo "it\\"s"; git commit -m y', True),
+            # A quoted -C value with spaces is one token once masked.
+            ('make && git -C "/a b" commit -m x', True),
+            # Line continuation (the usual multi-line agent command shape).
+            ("git add -A && \\\n  git commit -m x", True),
+            ("git add -A \\\n  && git commit -m x", True),
+            ("echo a \\\n  git commit", False),
+            # `$(...)` inside double quotes executes, so it stays visible.
+            ('echo "$(git commit -m x)"', True),
+            ('echo "out: $(git commit -m "a; b")" done', True),
+            ('echo "$(git log) git commit"', False),
+        ],
+    )
+    def test_regex_fallback_is_command_position_aware(self, monkeypatch, cmd, expected):
+        """Without tree-sitter the fallback must not match `git commit` inside arguments."""
+        monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", False)
+        assert has_git_commit_command(cmd) is expected
+
+    @pytest.mark.parametrize(
         ("cmd", "cwd", "expected"),
         [
             # cd inside a subshell does not move the parent shell.
@@ -304,3 +407,53 @@ class TestQuotedAndSubshellForms:
         from gptme_sessions.shell_parse import command_repo_dir
 
         assert command_repo_dir(cmd, cwd) == expected
+
+
+class TestHasPrCreateCommandTrimmerFileOperands:
+    """Output trimmers must preserve stdin provenance, not read file operands."""
+
+    @pytest.mark.parametrize(
+        ("cmd", "expected"),
+        [
+            # Valid stdin-only trimmers
+            ("safe-pr-create.sh --repo org/repo --title x | tail -3", True),
+            ("safe-pr-create.sh --repo org/repo --title x | tail -n 5", True),
+            ("safe-pr-create.sh --repo org/repo --title x | head --lines=5", True),
+            ("safe-pr-create.sh --repo org/repo --title x | cat", True),
+            ("safe-pr-create.sh --repo org/repo --title x | cat -n -", True),
+            ("safe-pr-create.sh --repo org/repo --title x | cat -- -", True),
+            # Output redirections on the trimmer still leave it reading stdin
+            ("gh pr create --title x --body y | tail -3 2>/dev/null", True),
+            ("gh pr create --title x --body y | tail -3 2> /dev/null", True),
+            ("gh pr create --title x --body y | head -n 5 >>/tmp/out.log", True),
+            ("gh pr create --title x --body y | cat > /tmp/out.log", True),
+            ("gh pr create --title x --body y | tail -3 < saved-output.txt", False),
+            ("gh pr create --title x --body y | cat 2>/dev/null<saved-output.txt", False),
+            ("gh pr create --title x --body y | cat > /dev/null<saved-output.txt", False),
+            ("gh pr create --title x --body y | tail -n 3<saved-output.txt", False),
+            ("gh pr create --title x --body y | tail -3 saved.txt 2>/dev/null", False),
+            # File operands break stdin provenance (P1 finding on #3348)
+            ("safe-pr-create.sh --repo org/repo --title x | cat saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | cat - saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | cat -- saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | tail -3 saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | tail -n 3 saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | head -n 5 saved-output.txt", False),
+            (
+                "safe-pr-create.sh --repo org/repo --title x | head --lines=5 saved-output.txt",
+                False,
+            ),
+            ("gh pr create --title x --body y | cat saved-output.txt", False),
+            # Quoted/escaped `>` is a file operand, not a redirect (AI review on #3360)
+            ("safe-pr-create.sh --repo org/repo --title x | cat '>prev-run.txt'", False),
+            ('safe-pr-create.sh --repo org/repo --title x | cat ">prev-run.txt"', False),
+            ("safe-pr-create.sh --repo org/repo --title x | tail -3 \\>prev.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title 'a b' | tail -3 2>/dev/null", True),
+            # Adjacent quoted/unquoted pieces split differently under non-POSIX lexing
+            ("gh pr create --title x --body y | cat '>'prev-run.txt", False),
+        ],
+    )
+    def test_trimmer_stdin_provenance(self, cmd, expected):
+        from gptme_sessions.shell_parse import has_pr_create_command
+
+        assert has_pr_create_command(cmd) is expected

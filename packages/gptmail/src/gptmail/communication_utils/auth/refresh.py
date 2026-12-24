@@ -59,7 +59,8 @@ def refresh_twitter_token_if_needed(
 
     After the lock is acquired:
     - If the token is still expired, performs a network refresh, saves the
-      new tokens atomically to .env, and updates os.environ.
+      new tokens atomically to .env, and updates os.environ.  If the save
+      fails, returns an error instead: the old refresh token is spent.
     - If another process already refreshed the token while we waited, returns
       the persisted (fresh) token without a network call.
 
@@ -120,11 +121,19 @@ def refresh_twitter_token_if_needed(
         if new_info.expires_at:
             tokens_to_save["TWITTER_OAUTH2_EXPIRES_AT"] = new_info.expires_at.isoformat()
 
-        save_tokens_to_env(
+        if not save_tokens_to_env(
             tokens_to_save,
             env_path=env_path,
             comment="OAuth 2.0 tokens (auto-refreshed)",
-        )
+        ):
+            # The old refresh token is already spent, so reporting success
+            # here would leave .env holding a token the next process cannot
+            # use.  Say so now; the token values stay out of the message.
+            return None, (
+                f"Refreshed Twitter tokens but could not save them to {env_path}; "
+                "the previous refresh token is spent, so re-run the OAuth "
+                "authorization"
+            )
 
         # Update os.environ so the current process also picks up the new tokens.
         for key, value in tokens_to_save.items():

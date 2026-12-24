@@ -47,9 +47,15 @@ if [[ -z "${CC_PROJECT_DIR:-}" ]]; then
     if [[ -n "${WORKSPACE:-}" && -d "$_cc_root/$(_encode_cc_project "$WORKSPACE")" ]]; then
         CC_PROJECT_DIR="$_cc_root/$(_encode_cc_project "$WORKSPACE")"
     elif [[ -d "$_cc_root" ]]; then
-        CC_PROJECT_DIR="$(find "$_cc_root" -maxdepth 1 -mindepth 1 -type d \
-            -exec sh -c 'printf "%s %s\n" "$(find "$1" -maxdepth 1 -name "*.jsonl" | wc -l)" "$1"' _ {} \; \
-            2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)"
+        # One find for all projects: an installation can hold thousands of them
+        # (one per scratch workspace), so a process per project takes minutes.
+        # `|| true`: find exits 1 if a project vanishes mid-walk, which must not
+        # abort a caller running with set -e and pipefail.
+        # The directory comes from sed, not `find -printf`: BSD/macOS find has no
+        # -printf, and a failed scan must not silently fall back to "none".
+        CC_PROJECT_DIR="$({ find "$_cc_root" -mindepth 2 -maxdepth 2 -name '*.jsonl' \
+            2>/dev/null || true; } | sed 's#/[^/]*$##' | sort | uniq -c | sort -rn \
+            | sed -n '1s/^ *[0-9]* //p')"
     fi
     CC_PROJECT_DIR="${CC_PROJECT_DIR:-$HOME/.claude/projects/none}"
 fi
@@ -63,9 +69,10 @@ TRAJECTORY_SOURCES=()
 if [[ -d "$HOME/.claude/projects" ]]; then
     while IFS= read -r _proj; do
         [[ -z "$_proj" ]] && continue
-        _name="claude-code:$(basename "$_proj")"
+        _base="${_proj##*/}"
+        _name="claude-code:$_base"
         [[ "$_proj" == "$CC_PROJECT_DIR" ]] && _name="claude-code"
-        TRAJECTORY_SOURCES+=("$_name|$_proj|$TRAJECTORY_BACKUP_ROOT/$(basename "$_proj")|file:*.jsonl")
+        TRAJECTORY_SOURCES+=("$_name|$_proj|$TRAJECTORY_BACKUP_ROOT/$_base|file:*.jsonl")
     done < <(find "$HOME/.claude/projects" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort)
 fi
 # gptme conversation dirs (each holds a conversation.jsonl + workspace symlink).

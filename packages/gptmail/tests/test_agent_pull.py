@@ -125,6 +125,8 @@ def pull_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
                     "mailbox": "default",
                     "agent": agent_name,
                     "workspace": agent_cfg["workspace"],
+                    # The real listing is the whole frontmatter (``dict(meta)``).
+                    **({"to_session": meta["to_session"]} if meta.get("to_session") else {}),
                 }
             )
         return rows
@@ -1209,3 +1211,58 @@ def test_pull_continues_after_unencodable_filename(
     assert payload["new_count"] == 1
     assert payload["agents_polled"] == ["gordon"]
     assert payload["failed_agents"] == []
+
+
+# -- session sends (gptme/gptme-contrib#3349) --------------------------------
+
+
+def _session_outbox_msg(outbox: Path, subject: str, to_session: str) -> str:
+    name = _write_outbox_msg(outbox, sender="gordon", recipient="erik", subject=subject)
+    path = outbox / name
+    path.write_text(
+        path.read_text().replace(
+            "mailbox: default\n", f"mailbox: default\nto_session: {to_session}\n"
+        )
+    )
+    return name
+
+
+def test_pull_puts_a_session_send_in_the_session_mailbox_once(pull_workspace: Path) -> None:
+    """A pulled session send lands where a push would, and a re-pull adds nothing."""
+    gordon_outbox = pull_workspace / "gordon" / "messages" / "outbox"
+    name = _session_outbox_msg(gordon_outbox, "For the reviewer", "review")
+    erik = pull_workspace / "erik" / "messages"
+
+    first = CliRunner().invoke(agent, ["pull"])
+    assert first.exit_code == 0, first.output
+    assert (erik / "mailboxes" / "session-review" / "inbox" / name).exists()
+    assert not (erik / "inbox" / name).exists()
+
+    second = CliRunner().invoke(agent, ["pull"])
+    assert second.exit_code == 0, second.output
+    assert "No new messages." in second.output
+
+
+def test_pull_does_not_copy_a_session_send_that_was_already_pushed(pull_workspace: Path) -> None:
+    """Push and pull both target ``session-<name>``: a pushed copy blocks a second one."""
+    gordon_outbox = pull_workspace / "gordon" / "messages" / "outbox"
+    name = _session_outbox_msg(gordon_outbox, "Pushed first", "review")
+    session_inbox = pull_workspace / "erik" / "messages" / "mailboxes" / "session-review" / "inbox"
+    session_inbox.mkdir(parents=True)
+    shutil.copy2(gordon_outbox / name, session_inbox / name)  # what the SSH push wrote
+
+    result = CliRunner().invoke(agent, ["pull"])
+    assert result.exit_code == 0, result.output
+    assert "No new messages." in result.output
+    assert list(session_inbox.glob("*.md")) == [session_inbox / name]
+    assert not list((pull_workspace / "erik" / "messages" / "inbox").glob("*.md"))
+
+
+def test_pull_refuses_an_invalid_session_name_from_a_peer(pull_workspace: Path) -> None:
+    gordon_outbox = pull_workspace / "gordon" / "messages" / "outbox"
+    _session_outbox_msg(gordon_outbox, "Traversal", "../../escape")
+
+    result = CliRunner().invoke(agent, ["pull"])
+    assert result.exit_code == 0, result.output
+    assert "refusing invalid mailbox" in result.output
+    assert not list((pull_workspace / "erik" / "messages").rglob("*Traversal*.md"))

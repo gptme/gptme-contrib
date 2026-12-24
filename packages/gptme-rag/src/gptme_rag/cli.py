@@ -14,7 +14,9 @@ from pathlib import Path
 import click
 from rich.console import Console
 from rich.logging import RichHandler
+from rich.markup import escape
 from rich.syntax import Syntax
+from rich.text import Text
 from tqdm import tqdm
 
 from .benchmark import RagBenchmark
@@ -132,9 +134,11 @@ class SearchOutputFormatter:
     def print_content(self, content: str, doc: Document):
         """Print content with optional syntax highlighting."""
         lexer = doc.metadata.get("extension", "").lstrip(".") or "text"
-        self.console.print(
-            content if self.raw else Syntax(content, lexer, theme="monokai", word_wrap=True)
-        )
+        if self.raw:
+            self.console.file.write(f"{content}\n")
+            self.console.file.flush()
+        else:
+            self.console.print(Syntax(content, lexer, theme="monokai", word_wrap=True))
 
     def print_score(self, relevance: float):
         """Print relevance score."""
@@ -146,7 +150,7 @@ class SearchOutputFormatter:
 
     def print_document_header(self, i: int, source: str):
         """Print document header in summary view."""
-        self.console.print(f"\n[cyan]{i + 1}. {source}[/cyan]")
+        self.console.print(f"\n[cyan]{i + 1}. {escape(str(source))}[/cyan]", emoji=False)
 
     def print_preview(self, doc: Document):
         """Print document preview in summary view."""
@@ -300,9 +304,9 @@ def index(
         with console.status("Collecting documents...") as status:
             for path in paths:
                 if path.is_file():
-                    status.update(f"Processing file: {path}")
+                    status.update(Text(f"Processing file: {path}"))
                 else:
-                    status.update(f"Processing directory: {path}")
+                    status.update(Text(f"Processing directory: {path}"))
 
                 documents = indexer.collect_documents(path, pattern, file_limit=file_limit)
 
@@ -487,7 +491,7 @@ def index(
             style="green",
         )
     except Exception as e:
-        console.print(f"❌ Error indexing directory: {e}", style="red")
+        console.print(f"❌ Error indexing directory: {escape(str(e))}", style="red", emoji=False)
         if logger.isEnabledFor(logging.DEBUG):
             console.print_exception()
         raise SystemExit(1) from e
@@ -594,13 +598,17 @@ def search(
             if output_json:
                 print(json.dumps({"error": f"Invalid weights JSON: {e}", "query": query}))
             else:
-                console.print(f"❌ Invalid weights JSON: {e}", style="red")
+                console.print(
+                    f"❌ Invalid weights JSON: {escape(str(e))}", style="red", emoji=False
+                )
             return
         except Exception as e:
             if output_json:
                 print(json.dumps({"error": f"Error parsing weights: {e}", "query": query}))
             else:
-                console.print(f"❌ Error parsing weights: {e}", style="red")
+                console.print(
+                    f"❌ Error parsing weights: {escape(str(e))}", style="red", emoji=False
+                )
             return
 
     # Capture in both modes: stdout is redirected to /dev/null during init/search
@@ -691,7 +699,7 @@ def search(
                 # stdout was redirected to /dev/null above, taking RichHandler's
                 # output with it. Re-emit before propagating any search failure.
                 for message in captured_warnings:
-                    console.print(f"⚠️  {message}", style="yellow", markup=False)
+                    console.print(f"⚠️  {message}", style="yellow", markup=False, emoji=False)
 
     if not documents:
         if output_json:
@@ -967,7 +975,7 @@ def watch(
         )
 
         # Initial indexing
-        console.print(f"Performing initial indexing of {directory}")
+        console.print(f"Performing initial indexing of {escape(str(directory))}", emoji=False)
         with console.status("Indexing..."):
             try:
                 indexer.index_directory(directory, pattern)
@@ -980,7 +988,7 @@ def watch(
                     or "Cannot index directory" in str(e)
                     or "stored embedding model" in str(e)
                 ):
-                    console.print(f"⚠️  Warning: {e}", style="yellow")
+                    console.print(f"⚠️  Warning: {escape(str(e))}", style="yellow", emoji=False)
                     console.print(
                         "Continuing to watch for changes, but indexing is skipped until a compatible "
                         "embedding function is provided.",
@@ -992,7 +1000,6 @@ def watch(
         console.print("Starting file watcher...")
 
         try:
-            # TODO: FileWatcher should use same gitignore patterns as indexer
             file_watcher = FileWatcher(indexer, [str(directory)], pattern, ignore_patterns)
             with file_watcher:
                 console.print("Watching for changes. Press Ctrl+C to stop.")
@@ -1007,7 +1014,7 @@ def watch(
             console.print("\nStopping file watcher...")
 
     except Exception as e:
-        console.print(f"❌ Error watching directory: {e}", style="red")
+        console.print(f"❌ Error watching directory: {escape(str(e))}", style="red", emoji=False)
         console.print_exception()
 
 
@@ -1034,7 +1041,7 @@ def gc_orphans(persist_dir: Path, apply: bool):
     try:
         orphans = gc_orphan_segment_dirs(persist_dir, apply=apply)
     except (ChromaCatalogError, RuntimeError) as exc:
-        console.print(f"❌ {exc}", style="red")
+        console.print(f"❌ {escape(str(exc))}", style="red", emoji=False)
         raise SystemExit(1) from exc
     if not orphans:
         console.print("No orphan segment dirs", style="green")
@@ -1074,7 +1081,7 @@ def clean(persist_dir: Path, force: bool):
         shutil.rmtree(persist_dir)
         console.print("✅ Successfully cleared the index", style="green")
     except Exception as e:
-        console.print(f"❌ Error clearing index: {e}", style="red")
+        console.print(f"❌ Error clearing index: {escape(str(e))}", style="red", emoji=False)
         if logging.getLogger().level <= logging.DEBUG:
             console.print_exception()
 
@@ -1092,7 +1099,10 @@ def status():
         console.print(f"Collection: [cyan]{status['collection_name']}[/cyan]")
         console.print(f"Storage Type: [cyan]{status['storage_type']}[/cyan]")
         if "persist_directory" in status:
-            console.print(f"Persist Directory: [cyan]{status['persist_directory']}[/cyan]")
+            console.print(
+                f"Persist Directory: [cyan]{escape(str(status['persist_directory']))}[/cyan]",
+                emoji=False,
+            )
 
         # Print document statistics
         console.print("\n[bold]Document Statistics[/bold]")
@@ -1119,7 +1129,7 @@ def status():
             console.print(f"Embedding Model: [blue]{status['config']['embedding_model']}[/blue]")
 
     except Exception as e:
-        console.print(f"❌ Error getting index status: {e}", style="red")
+        console.print(f"❌ Error getting index status: {escape(str(e))}", style="red", emoji=False)
         if logging.getLogger().level <= logging.DEBUG:
             console.print_exception()
 

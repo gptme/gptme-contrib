@@ -254,6 +254,7 @@ async def _handle_browser_call(
     live_sink: LiveTranscriptSink | None = None
     typed_lock = asyncio.Lock()
     typed_tasks: set[asyncio.Task[None]] = set()
+    typed_text_tasks: set[asyncio.Task[None]] = set()  # waiting/delivering typed text
     unknown_workspace: str | None = None  # private dir when the workspace is unknown
     same_workspace = True
     lookup_runner: ConversationLookup | CallScopedLookup | None = None
@@ -542,6 +543,20 @@ async def _handle_browser_call(
                 typed_tasks.add(task)
                 task.add_done_callback(typed_tasks.discard)
             elif data.get("type") == "text":
+                # Queue only the capped text, not the frame: a waiting task
+                # must not keep a whole oversized payload alive.
+                typed_text = str(data.get("text") or "").strip()[
+                    : _srv._MAX_TYPED_MESSAGE_CHARS
+                ]
+                if not typed_text:
+                    continue
+                if len(typed_text_tasks) >= _srv._MAX_PENDING_TYPED_MESSAGES:
+                    _srv.logger.warning(
+                        "Browser websocket: dropping typed message, %d already pending",
+                        len(typed_text_tasks),
+                    )
+                    continue
+                data = {"text": typed_text}
                 # Off the receive loop: delivering a typed message can wait
                 # for an interrupted reply to end, and microphone audio must
                 # keep flowing meanwhile. The lock keeps typed turns in order.
@@ -559,6 +574,8 @@ async def _handle_browser_call(
                 )
                 typed_tasks.add(task)
                 task.add_done_callback(typed_tasks.discard)
+                typed_text_tasks.add(task)
+                task.add_done_callback(typed_text_tasks.discard)
 
     except WebSocketDisconnect:
         pass

@@ -69,6 +69,26 @@ class TestQueryCommand:
         assert rc == 0
         assert f"{len(records)} records" in out
 
+    def test_query_min_subagents_and_sort(self, tmp_path: Path):
+        """--min-subagents filters and --sort subagents orders by fan-out (gptme-contrib#3394)."""
+        store = SessionStore(sessions_dir=tmp_path)
+        for name, n in (("solo", 0), ("wide", 5), ("pair", 2)):
+            store.append(
+                SessionRecord(
+                    harness="claude-code",
+                    model="opus",
+                    session_name=name,
+                    subagent_summary={"subagents_total": n} if n else None,
+                )
+            )
+        rc, out = _invoke(
+            ["query", "--json", "--min-subagents", "1", "--sort", "subagents"], tmp_path
+        )
+        assert rc == 0
+        assert [r["session_name"] for r in json.loads(out)] == ["wide", "pair"]
+        rc, out = _invoke(["query", "--json", "--sort", "subagent_cost"], tmp_path)
+        assert rc == 0 and len(json.loads(out)) == 3
+
     def test_query_json_output(self, tmp_path: Path):
         """query --json produces valid JSON array."""
         _seed_store(tmp_path)
@@ -837,6 +857,32 @@ class TestAnnotateCommand:
         )
         assert rc != 0
         assert "valid JSON" in out
+
+    def test_annotate_extra_cost_merges_by_key(self, tmp_path: Path):
+        """annotate --extra-cost records external spend and merges later keys."""
+        store = _seed_store(tmp_path)
+        session_id = store.load_all()[0].session_id
+        rc, _ = _invoke(
+            ["annotate", session_id, "--extra-cost", "media=2.5", "--extra-cost", "tts=0.1"],
+            tmp_path,
+        )
+        assert rc == 0
+        rc, _ = _invoke(["annotate", session_id, "--extra-cost", "media=4.1"], tmp_path)
+        assert rc == 0
+        record = [r for r in store.load_all() if r.session_id == session_id][0]
+        assert record.extra_costs == {"media": 4.1, "tts": 0.1}
+        assert "extra_costs" in record.annotated_fields
+
+    def test_annotate_extra_cost_rejects_bad_values(self, tmp_path: Path):
+        """--extra-cost needs KEY=USD with a finite, non-negative amount."""
+        store = _seed_store(tmp_path)
+        session_id = store.load_all()[0].session_id
+        for bad in ("media", "=1.0", "media=abc", "media=nan", "media=-1"):
+            rc, out = _invoke(["annotate", session_id, "--extra-cost", bad], tmp_path)
+            assert rc != 0, bad
+            assert "KEY=USD" in out, bad
+        record = [r for r in store.load_all() if r.session_id == session_id][0]
+        assert record.extra_costs is None
 
     def test_annotate_not_found(self, tmp_path: Path):
         """annotate with unknown session ID fails."""

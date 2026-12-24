@@ -1,6 +1,7 @@
 """Basic smoke tests for gptme-wisdom-mcp indexer and parsers."""
 
 import json
+import sqlite3
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +35,32 @@ def test_session_index_roundtrip():
                 "SELECT metadata FROM sessions WHERE path = ?", (doc.path,)
             ).fetchone()[0]
             assert json.loads(stored_metadata) == {"model": "test-model", "tokens": 123}
+
+
+def test_duplicate_add_releases_the_write_lock(tmp_path):
+    """A rejected duplicate must not block another process from writing."""
+    from gptme_wisdom_mcp.indexer import SessionIndex
+    from gptme_wisdom_mcp.parsers import SessionDocument
+
+    db = tmp_path / "test.db"
+    doc = SessionDocument(
+        source="journal",
+        path="/x.md",
+        date=datetime(2026, 1, 1),
+        title="t",
+        content="c",
+        summary="s",
+        metadata={},
+    )
+    with SessionIndex(db_path=db) as idx:
+        assert idx.add(doc) is True
+        assert idx.add(doc) is False
+
+        other = sqlite3.connect(db, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+        finally:
+            other.close()
 
 
 def test_purge_rebuild_preserves_content_search():

@@ -13,6 +13,8 @@ from gptme_usage.harness_models import HarnessQuotaConfig, estimate_session_cost
         ("codex", "gpt-6.2-sol", 2, 0.1, 2.5),
         ("claude-code", "opus-5-5", 4, 0.2, 5),
         ("claude-code", "sonnet-5-5", 2, 0.1, 2.5),
+        ("claude-code", "opus-5-6", 4, 0.2, 5),
+        ("claude-code", "sonnet-5-6", 2, 0.1, 2.5),
     ],
 )
 def test_standard_rates(
@@ -43,13 +45,14 @@ def test_standard_rates(
     )
 
 
+@pytest.mark.parametrize("release", ["5-5", "5-6"])
 @pytest.mark.parametrize("model,base", [("opus", 4), ("sonnet", 2)])
 def test_family_fallback_preserves_version_and_write_split(
-    model: str, base: float
+    model: str, base: float, release: str
 ) -> None:
     key = ("claude-code", model)
     cfg = HarnessQuotaConfig(price_table={key: (base, 5 * base)})
-    version = f"claude-{model}-5-5"
+    version = f"claude-{model}-{release}"
     assert (
         estimate_session_cost(
             "claude-code", version, config=cfg, cache_read_tokens=1_000_000

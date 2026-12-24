@@ -330,6 +330,19 @@ def test_commits_for_github_ref_gh_unavailable(monkeypatch, capsys):
     assert "warning" in captured.err.lower()
 
 
+def test_commits_for_github_ref_gh_missing(monkeypatch, capsys):
+    """A missing gh binary must warn like a failing one, not raise (#3569)."""
+
+    def _missing(*args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", "gh")
+
+    monkeypatch.setattr(subprocess, "run", _missing)
+    atts = commits_for_github_ref("gptme/gptme#1")
+    assert atts == []
+    captured = capsys.readouterr()
+    assert "warning" in captured.err.lower()
+
+
 # ---------------------------------------------------------------------------
 # commits_for_path / commit_for_line — duplicate trailer safety
 # ---------------------------------------------------------------------------

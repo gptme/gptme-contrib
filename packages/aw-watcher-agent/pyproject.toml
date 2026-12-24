@@ -1,9 +1,10 @@
 [project]
 name = "aw-watcher-agent"
-version = "0.2.1"
+version = "0.2.2"
 description = "ActivityWatch watcher for AI coding assistants (gptme, Claude Code, Codex)"
 readme = "README.md"
 license = "MIT"
+authors = [{ name = "gptme contributors", email = "gptme@superuserlabs.org" }]
 requires-python = ">=3.10"
 keywords = ["activitywatch", "aw-watcher", "gptme", "ai-agents", "time-tracking"]
 classifiers = [
@@ -24,6 +25,11 @@ dev = ["pytest>=7.0", "mypy>=1.0.0"]
 
 [project.scripts]
 aw-watcher-agent = "aw_watcher_agent.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/gptme/gptme-contrib"
+Repository = "https://github.com/gptme/gptme-contrib"
+Issues = "https://github.com/gptme/gptme-contrib/issues"
 
 [build-system]
 requires = ["hatchling"]

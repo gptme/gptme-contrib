@@ -377,8 +377,8 @@ def test_non_object_pi_record_fails_visibly(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "invalid_value",
-    ["NaN", "1e400", "[" * 10000 + "0" + "]" * 10000],
-    ids=["nonfinite-constant", "nonfinite-exponent", "recursive"],
+    ["NaN", "1e400"],
+    ids=["nonfinite-constant", "nonfinite-exponent"],
 )
 def test_strict_pi_json_failures_fail_visibly(tmp_path: Path, invalid_value: str) -> None:
     path = tmp_path / "strict-invalid.jsonl"
@@ -388,6 +388,30 @@ def test_strict_pi_json_failures_fail_visibly(tmp_path: Path, invalid_value: str
         + '{"type":"custom","id":"bad","parentId":null,'
         + '"timestamp":"2026-08-31T12:00:01Z","value":'
         + invalid_value
+        + "}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(PiSessionFormatError, match="invalid JSON.*line 2"):
+        parse_trajectory(path)
+
+
+def test_recursive_json_fixture_accepts_keyword_call(recursive_json: str) -> None:
+    # json.loads is callable as loads(s=...); a wrapper that renames the first
+    # parameter would raise TypeError instead of exercising the RecursionError.
+    with pytest.raises(RecursionError):
+        json.loads(s=recursive_json)
+    assert json.loads(s='{"a": 1}') == {"a": 1}
+
+
+def test_recursive_pi_json_fails_visibly(tmp_path: Path, recursive_json: str) -> None:
+    path = tmp_path / "recursive-invalid.jsonl"
+    path.write_text(
+        json.dumps(_header())
+        + "\n"
+        + '{"type":"custom","id":"bad","parentId":null,'
+        + '"timestamp":"2026-08-31T12:00:01Z","value":'
+        + recursive_json
         + "}\n",
         encoding="utf-8",
     )
@@ -437,3 +461,94 @@ def test_provider_error_and_failed_tool_are_errors() -> None:
     assert signals["error_count"] == 2
     assert signals["provider_errors"] == ["provider failed"]
     assert signals["stop_reason"] == "error"
+
+
+def test_pi_commit_with_git_global_options_is_detected() -> None:
+    records = [
+        _header(),
+        {
+            "type": "message",
+            "id": "call",
+            "parentId": None,
+            "timestamp": "2026-08-31T12:00:02Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "toolCall",
+                        "id": "c1",
+                        "name": "bash",
+                        "arguments": {"command": 'git -c user.name=Bob commit -m "fix: x"'},
+                    }
+                ],
+                "provider": "xai",
+                "model": "grok-4.6",
+                "usage": _usage(1),
+                "stopReason": "toolUse",
+            },
+        },
+        {
+            "type": "message",
+            "id": "res",
+            "parentId": "call",
+            "timestamp": "2026-08-31T12:00:03Z",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "c1",
+                "toolName": "bash",
+                "content": [{"type": "text", "text": "[topic 1a2b3c4] fix: x\n"}],
+                "isError": False,
+            },
+        },
+    ]
+    assert extract_signals_pi(records)["git_commits"] == ["fix: x (1a2b3c4)"]
+
+
+def test_pi_grep_for_commit_text_is_not_a_commit() -> None:
+    """A read-only search whose output contains `[main abc1234] subject` lines is no commit."""
+
+    def _call(command: str, output: str) -> list[dict]:
+        return [
+            _header(),
+            {
+                "type": "message",
+                "id": "call",
+                "parentId": None,
+                "timestamp": "2026-08-31T12:00:02Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "c1",
+                            "name": "bash",
+                            "arguments": {"command": command},
+                        }
+                    ],
+                    "provider": "xai",
+                    "model": "grok-4.6",
+                    "usage": _usage(1),
+                    "stopReason": "toolUse",
+                },
+            },
+            {
+                "type": "message",
+                "id": "res",
+                "parentId": "call",
+                "timestamp": "2026-08-31T12:00:03Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "c1",
+                    "toolName": "bash",
+                    "content": [{"type": "text", "text": output}],
+                    "isError": False,
+                },
+            },
+        ]
+
+    hit = "docs/log.md:3:[main 1a2b3c4] fix: x\n"
+    for command in ('grep -rn "git commit" docs/', "rg 'git commit' tests/", "echo git commit"):
+        assert extract_signals_pi(_call(command, hit))["git_commits"] == [], command
+    # the real chained form still counts
+    chained = _call('cd repo && git commit -m "fix: x"', "[main 1a2b3c4] fix: x\n")
+    assert extract_signals_pi(chained)["git_commits"] == ["fix: x (1a2b3c4)"]

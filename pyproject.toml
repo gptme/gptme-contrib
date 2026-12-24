@@ -22,6 +22,9 @@ package-dir = { "" = "scripts/precommit/validators" }
 
 [dependency-groups]
 dev = [
+    # Direct only so [tool.uv.sources] can pin it to PyPI (uv ignores sources
+    # for transitive deps); see tests/test_lockfile_sources.py.
+    "filelock>=3.0",
     "flask>=3.0.0",
     "mcp>=1.0.0",
     "pytest>=8.0.0",
@@ -56,6 +59,9 @@ torch = { index = "pytorch-cpu" }
 # pypi and download.pytorch.org). Same-version, same-hash flip — cosmetic
 # but noisy across machines. See alice journal 2026-08-18.
 numpy = { index = "pypi" }
+# Same registry drift for filelock (torch dependency). Sources only apply to
+# direct dependencies, so it is also listed in the dev group above.
+filelock = { index = "pypi" }
 gptme = { git = "https://github.com/gptme/gptme.git", branch = "master" }
 gptme-body-protocol = { workspace = true }
 gptme-rag = { workspace = true }

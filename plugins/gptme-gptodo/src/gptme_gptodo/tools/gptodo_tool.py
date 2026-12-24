@@ -176,7 +176,9 @@ def list_tasks(state: str = "active") -> str:
         >>> list_tasks()
         'Active tasks:\\n  fix-auth-bug (high) - Fix authentication...'
     """
-    args = ["list"]
+    # --limit 0: this tool hands the whole listing to the agent, so keep the
+    # unbounded behaviour that `gptodo list` has by default for machine use.
+    args = ["list", "--limit", "0"]
     if state == "active":
         args.append("--active-only")
     # For other states, just list all and let user filter

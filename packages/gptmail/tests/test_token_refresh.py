@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 
 from gptmail.communication_utils.auth.refresh import (
     refresh_twitter_token_if_needed,
@@ -127,6 +129,36 @@ def test_refresh_error_propagates(tmp_path: Path) -> None:
 
     assert token_info is None
     assert "400 Bad Request" in (error or "")
+
+
+def test_failed_save_is_an_error_not_a_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refresh whose save fails reports an error (gptme/gptme-contrib#3786).
+
+    The old refresh token is spent once the endpoint answers, so returning
+    success would leave .env holding a token the next process cannot use.
+    """
+    from gptmail.communication_utils.auth import token_storage
+
+    env = tmp_path / ".env"
+    _write_env(env, access="old-access", refresh="old-refresh", expires=_EXPIRED)
+    for key in (
+        "TWITTER_OAUTH2_ACCESS_TOKEN",
+        "TWITTER_OAUTH2_REFRESH_TOKEN",
+        "TWITTER_OAUTH2_EXPIRES_AT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(token_storage, "_write_env_atomically", lambda *_: False)
+
+    manager = _make_oauth_manager("new-access", "new-refresh")
+    token_info, error = refresh_twitter_token_if_needed(manager, env)
+
+    assert token_info is None
+    assert error is not None
+    assert "could not save" in error
+    assert "new-refresh" not in error and "new-access" not in error
+    assert "TWITTER_OAUTH2_REFRESH_TOKEN=old-refresh" in env.read_text()
 
 
 def test_concurrent_refresh_only_one_network_call(tmp_path: Path) -> None:

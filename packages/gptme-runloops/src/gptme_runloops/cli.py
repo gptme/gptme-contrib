@@ -604,6 +604,71 @@ def _select_lane_cmd(
     sys.exit(outcome.exit_code)
 
 
+@main.command("model-watch")
+@click.option(
+    "--state",
+    required=True,
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="This consumer's seen-set (JSON). Do not share it between agents.",
+)
+@click.option(
+    "--pattern",
+    "patterns",
+    multiple=True,
+    help="Regex a model id must fully match; repeatable. Default: Anthropic flagships.",
+)
+@click.option(
+    "--ok-exit",
+    "ok_exits",
+    multiple=True,
+    type=int,
+    help="Extra exit code that counts as dispatched (e.g. 'duplicate'); repeatable.",
+)
+@click.option("--dry-run", is_flag=True, help="Print new ids; run and record nothing.")
+@click.argument("command", nargs=-1, required=True)
+def model_watch_cmd(
+    state: Path,
+    patterns: tuple[str, ...],
+    ok_exits: tuple[int, ...],
+    dry_run: bool,
+    command: tuple[str, ...],
+) -> None:
+    """Run COMMAND once for each newly listed model (one poll).
+
+    Put COMMAND after `--`. `{id}` and `{summary}` in its arguments are replaced.
+    COMMAND must queue the work and return within 120 seconds.
+    Exit 1 if the poll failed or a command did; failed ids are retried next poll.
+    """
+    from gptme_runloops.model_watch import DEFAULT_PATTERN, WatchError, poll
+
+    try:
+        result = poll(
+            state,
+            command,
+            patterns=patterns or (DEFAULT_PATTERN,),
+            ok_exits=(0, *ok_exits),
+            dry_run=dry_run,
+        )
+    except WatchError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if result.busy:
+        click.echo("another poll on this state file is running; skipped")
+        return
+    if result.seeded:
+        verb = "would record" if dry_run else "recorded"
+        click.echo(f"first poll: {verb} {result.listed} matching ids, ran nothing")
+    for pattern in result.unmatched:
+        click.echo(
+            f"warning: --pattern {pattern!r} matched no catalog ids; is it mistyped?",
+            err=True,
+        )
+    for label in ("pending", "dispatched", "failed"):
+        for model in getattr(result, label):
+            click.echo(f"{label}: {model}")
+    if result.failed:
+        sys.exit(1)
+
+
 @main.command("run")
 @click.argument("prompt", required=False)
 @click.option(
