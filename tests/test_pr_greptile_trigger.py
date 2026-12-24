@@ -174,10 +174,13 @@ def test_backoff_is_a_skip_not_a_helper_error(
         [*status_flag, "--author", "bot", "--repo", "o/r"]
     )
     assert pr_greptile_trigger._run(args) == 0
+    output = capsys.readouterr().out
     if status_flag:
-        output = capsys.readouterr().out
         assert "Trigger cap reached: 1" in output
         assert "o/r#1: 🛑 trigger cap reached (backoff)" in output
+    else:
+        assert "1 PR(s) used up their Greptile requests" in output
+        assert "All PRs are" not in output
     trigger.assert_not_called()
 
 

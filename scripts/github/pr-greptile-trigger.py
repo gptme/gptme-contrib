@@ -388,12 +388,18 @@ def _run(args: argparse.Namespace) -> int:
             )
             if not reviewed and not in_progress and not awaiting and not backoff:
                 return 2
+        subject = "All other PRs are" if backoff else "All PRs are"
+        if backoff:
+            print(
+                f"{len(backoff)} PR(s) used up their Greptile requests and get no "
+                "further review; a person has to look at them."
+            )
         if awaiting:
             error_note = (
                 f"; {len(errors)} PR(s) had errors (see stderr)" if errors else ""
             )
             print(
-                f"All PRs are either already reviewed, in-flight, or awaiting Greptile "
+                f"{subject} either already reviewed, in-flight, or awaiting Greptile "
                 f"auto-review ({len(awaiting)} awaiting{error_note}). Nothing to trigger manually."
             )
         else:
@@ -401,7 +407,7 @@ def _run(args: argparse.Namespace) -> int:
                 f"; {len(errors)} PR(s) had errors (see stderr)" if errors else ""
             )
             print(
-                f"All PRs are already reviewed or currently in-flight{error_note}. Nothing to trigger."
+                f"{subject} already reviewed or currently in-flight{error_note}. Nothing to trigger."
             )
         return 0
 
