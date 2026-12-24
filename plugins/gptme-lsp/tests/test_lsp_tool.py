@@ -17,7 +17,7 @@ if _plugin_src not in sys.path:
 
 # Now imports can happen at module level (path setup required first)
 from gptme_lsp.hooks import register  # noqa: E402
-from gptme_lsp.lsp_client import TextEdit, WorkspaceEdit  # noqa: E402
+from gptme_lsp.lsp_client import LSPServer, TextEdit, WorkspaceEdit  # noqa: E402
 from gptme_lsp.tools import tool  # noqa: E402
 from gptme_lsp.tools.lsp_tool import (  # noqa: E402
     _get_workspace,
@@ -467,3 +467,28 @@ def test_block_body_runs_each_line():
     result = execute("diagnostics one.py\ndiagnostics two.py", [], None)
     assert "one.py" in result.content
     assert "two.py" in result.content
+
+
+def test_open_any_file_skips_an_unreadable_file(tmp_path):
+    (tmp_path / "a.py").write_bytes(b"\xff\xfe bad")
+    (tmp_path / "b.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "a.py", "b.py"], check=True)
+    server = LSPServer(name="pyright-langserver", command=[], workspace=tmp_path)
+    with patch.object(server, "_send_notification") as notify:
+        server.open_any_file(["*.py"])
+    assert notify.call_args.args[1]["textDocument"]["uri"].endswith("/b.py")
+
+
+@pytest.mark.parametrize("reply,expected", [([], []), (None, None)])
+def test_format_tells_no_edits_from_no_formatter(tmp_path, reply, expected):
+    source = tmp_path / "main.go"
+    source.write_text("package main\n", encoding="utf-8")
+    server = LSPServer(name="gopls", command=[], workspace=tmp_path)
+    server._initialized = True
+    server.process = MagicMock()
+    with (
+        patch.object(server, "_send_notification"),
+        patch.object(server, "_send_request", return_value=reply),
+    ):
+        assert server.format_document(source) == expected

@@ -567,12 +567,17 @@ class LSPServer:
                 text=True,
                 timeout=10,
             ).stdout
-            for name in filter(None, listed.split("\0")):
-                if (self.workspace / name).is_file():
-                    self._ensure_file_open(self.workspace / name)
-                    return
         except (OSError, subprocess.SubprocessError, UnicodeError) as e:
-            logger.debug(f"Could not open a file for {self.name}: {e}")
+            logger.debug(f"Could not list files for {self.name}: {e}")
+            return
+        for name in filter(None, listed.split("\0")):
+            if (self.workspace / name).is_file():
+                try:
+                    self._ensure_file_open(self.workspace / name)
+                except (OSError, UnicodeError) as e:
+                    logger.debug(f"Could not open {name} for {self.name}: {e}")
+                    continue
+                return
 
     def get_definition(self, file: Path, line: int, column: int) -> list[Location]:
         """Get definition location(s) for a symbol.
@@ -789,7 +794,7 @@ class LSPServer:
             },
         )
 
-        if not result:
+        if result is None:  # an empty list means already formatted
             return None
 
         return self._parse_text_edits(file, result)
