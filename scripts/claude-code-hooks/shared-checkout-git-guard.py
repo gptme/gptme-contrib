@@ -495,31 +495,30 @@ _COMPOUND_WORDS = frozenset(
 )
 
 
-def _exits_on_failed_cd(
-    items: list[tuple[str, list[str], str]], index: int
-) -> str | None:
-    """For ``cd X || exit [n]`` at *index*, the separator after the ``exit``.
+def _exits_on_failed_cd(items: list[tuple[str, list[str], str]], index: int) -> bool:
+    """Whether *index* starts a whole ``cd X || exit [n]`` statement.
 
-    None when it isn't that shape, or when the ``cd`` may be skipped or run in
-    a subshell, so that later commands could still be in the old directory.
+    False too when the ``cd`` may be skipped or run in a subshell, so that
+    later commands could still be in the old directory.
     """
     _, argv, separator = items[index]
     if separator != "||" or argv[0] not in ("cd", "pushd"):
-        return None
+        return False
     if index:
         kind, _, before = items[index - 1]
         # After `)` the operator is not kept, so it may have been `||`.
         if kind == ")" or before in ("||", "|", "|&"):
-            return None
+            return False
     if index + 1 >= len(items):
-        return None
+        return False
     kind, next_argv, after = items[index + 1]
     if kind != "cmd" or next_argv[0] != "exit" or len(next_argv) > 2:
-        return None
-    # `| …` or `&` puts the `exit` in a subshell, which doesn't stop this shell.
-    if after in ("|", "|&", "&"):
-        return None
-    return after
+        return False
+    # The statement must end here. A trailing `&` backgrounds the whole
+    # `&&`/`||` list, `cd` included, and may follow any longer list.
+    if after == ";":
+        return True
+    return after == "" and (index + 2 == len(items) or items[index + 2][0] == ")")
 
 
 def _strip_wrappers(argv: list[str]) -> tuple[list[str], dict[str, str]]:
@@ -1048,9 +1047,7 @@ def detect(
             if scopes:
                 dirs, fallback = scopes.pop()
             continue
-        after_exit: str | None = None  # set for `cd X || exit`
-        if argv and not compound:
-            after_exit = _exits_on_failed_cd(items, index)
+        or_exit = bool(argv) and not compound and _exits_on_failed_cd(items, index)
         argv, env = _strip_wrappers(argv)
         if argv and argv[0] == "export":
             for word in argv[1:]:
@@ -1067,10 +1064,10 @@ def detect(
                 cd_target = rest[0] if rest else "~"
                 new = list(dict.fromkeys(_resolve(cd_target, d) for d in dirs))
                 seen.update(d for d in new if d != UNKNOWN_DIR)
-                if separator == "&&" or after_exit == "&&":
+                if separator == "&&":
                     fallback = list(dict.fromkeys(fallback + dirs))
                     dirs = new
-                elif after_exit is not None:
+                elif or_exit:
                     dirs = new  # the failed `cd` leaves the shell
                 else:
                     dirs = list(dict.fromkeys(new + dirs))
@@ -1161,7 +1158,7 @@ def detect(
                         for target in targets:
                             if stash_stack_shared(target):
                                 return _stack_reason(target)
-        if separator and separator != "&&" and after_exit is None and fallback:
+        if separator and separator != "&&" and fallback:
             dirs = list(dict.fromkeys(dirs + fallback))
             fallback = []
     return None

@@ -1083,7 +1083,6 @@ def test_not_yet_created_directory_uses_its_parent_repo(tmp_path):
         "cd {wt} || exit 1\ngit reset --hard",
         "cd {wt} || exit\ngit reset --hard",
         "cd {wt} || exit 1; git reset --hard",
-        "cd {wt} || exit 1 && git reset --hard",
         "cd {wt} &&\ngit reset --hard",
         "pushd {wt} || exit 1\ngit reset --hard",
         "cd {wt} 2>/dev/null || exit 1\nexport A=b\ngit reset --hard",
@@ -1113,8 +1112,12 @@ def test_cd_or_exit_means_later_commands_run_in_the_target(tmp_path, template):
         "cd {wt} || return 1\ngit reset --hard",
         "cd {wt} || exit 1 | cat\ngit reset --hard",
         "cd {wt} || exit 1 &\ngit reset --hard",
+        # `&` backgrounds the whole list, `cd` included.
         "cd {wt} || exit 1 && true &\ngit reset --hard",
-        "cd {wt} || exit 1 && true || git reset --hard",
+        "cd {wt} || exit 1 || true &\ngit reset --hard",
+        "cd {wt} || exit 1 && (true) &\ngit reset --hard",
+        "cd {wt} || exit $(echo 1) &\ngit reset --hard",
+        "cd {wt} || exit 1 && git reset --hard",
         # The `cd` itself may not run here.
         "true || cd {wt} || exit 1\ngit reset --hard",
         "true ||\ncd {wt} || exit 1\ngit reset --hard",
