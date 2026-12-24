@@ -109,8 +109,23 @@ class Receipt:
     ungated: bool = False
 
 
+def _to_utc(dt: datetime) -> datetime:
+    """Convert to UTC, saturating instead of overflowing.
+
+    The conversion can exceed datetime's year bounds, for a stored offset
+    (``9999-12-31T23:59:59-05:00``) or in libc's intermediate local-time
+    conversion for naive year 1/9999. One such value in a task or receipt must
+    not abort the sweep for every other task.
+    """
+    try:
+        return dt.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        bound = datetime.min if dt.year == 1 else datetime.max
+        return bound.replace(tzinfo=timezone.utc)
+
+
 def _iso(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+    return _to_utc(dt).isoformat(timespec="seconds")
 
 
 def _wait_floor(value: Any) -> datetime | None:
@@ -122,14 +137,7 @@ def _wait_floor(value: Any) -> datetime | None:
         parsed = datetime(parsed.year, parsed.month, parsed.day)
     # astimezone interprets naive datetimes in the host's local timezone,
     # using the offset at the floor (not today's offset across a DST change).
-    try:
-        return parsed.astimezone(timezone.utc)
-    except (OverflowError, ValueError):
-        # Local/UTC conversion can exceed datetime's year bounds, including
-        # libc's intermediate local-time conversion for naive year 1/9999.
-        # Saturate rather than abort the sweep for every other task.
-        bound = datetime.min if parsed.year == 1 else datetime.max
-        return bound.replace(tzinfo=timezone.utc)
+    return _to_utc(parsed)
 
 
 def _wait_unparseable(value: Any) -> bool:
