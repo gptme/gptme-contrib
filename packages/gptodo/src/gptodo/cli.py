@@ -143,7 +143,6 @@ from gptodo.utils import (
     # Core utilities
     build_dependency_universe,
     check_links,
-    count_subtasks,
     skipped_subtask_items,
     find_repo_root,
     get_task_stores,
@@ -2955,6 +2954,7 @@ def edit(
 
     from gptodo.lifecycle import (
         TransitionError,
+        done_gate_blockers,
         mutate_task,
         resolve_subtask_lines,
         set_subtask_line_state,
@@ -3015,24 +3015,11 @@ def edit(
             op == "set" and field == "state" and value == "done" for op, field, value in changes
         ):
             continue
-        projected = _projected_content(post)
-        pending = count_subtasks(projected, checklist_only=True).pending
-        # A recurring task keeps its skipped items across the reset, so the
-        # dropped work does not vanish with the cycle; only one-shot tasks must
-        # account for it.
-        unowned = (
-            []
-            if _will_reset_to_waiting(post.metadata, changes)
-            else [title for title, ok in skipped_subtask_items(projected) if not ok]
+        problems, _ = done_gate_blockers(
+            post.metadata,
+            _projected_content(post),
+            will_reset=_will_reset_to_waiting(post.metadata, changes),
         )
-        problems = []
-        if pending:
-            problems.append(f"{pending} unresolved checkbox(es)")
-        if unowned:
-            problems.append(
-                f"{len(unowned)} skipped item(s) with no follow-up link or 'declined:' "
-                f"({'; '.join(unowned)})"
-            )
         if problems:
             pending_done.append(f"{task.name}: {', '.join(problems)}")
             pending_ids.append(task.name)
@@ -3056,10 +3043,10 @@ def edit(
             for op, field, value in changes:
                 if op == "set" and field == "verified":
                     final_verified = value
-            if (
-                str(meta.get("success_criterion") or "").strip()
-                and not str(final_verified or "").strip()
-            ):
+            _, is_unverified = done_gate_blockers(
+                meta, "", final_verified=final_verified or "", will_reset=False
+            )
+            if is_unverified:
                 unverified.append(task.name)
     if unverified:
         names = ", ".join(unverified)
@@ -3148,7 +3135,7 @@ def edit(
             else:
                 console.print(f"\nChanges to apply:\n  {task.name}:")
                 for field, (current, new) in sorted(result.changed_fields.items()):
-                    console.print(f"    {field}: {current} -> {new}")
+                    console.print(f"    {field}: {_plain(current)} -> {_plain(new)}")
                 if result.requested_state == "done" and result.effective_state == "waiting":
                     console.print(
                         f"[cyan]↩ {task.name} recurring — reset to waiting, next wait: {result.post.metadata['wait']}[/]"
@@ -5186,7 +5173,7 @@ def sync(update, output_json, use_cache, light, full, changes_only):
 
     for result in results:
         if result.get("error"):
-            status = f"[red]Error: {result['error']}[/]"
+            status = f"[red]Error: {_plain(result['error'])}[/]"
         elif result.get("in_sync"):
             status = "[green]✓ In sync[/]"
         elif result.get("updated"):
@@ -5206,8 +5193,8 @@ def sync(update, output_json, use_cache, light, full, changes_only):
 
         table.add_row(
             result["task"][:30],
-            result.get("tracking", "")[:25],
-            result.get("task_state", ""),
+            _plain(result.get("tracking", "")[:25]),
+            _plain(result.get("task_state") or ""),
             result.get("issue_state", "N/A"),
             activity,
             status,
@@ -7064,14 +7051,12 @@ def subtask_cmd(
         console.print(f"[red]Parent task not found: {parent_id}[/]")
         return
 
+    # Check every name before writing any file, so a bad one leaves nothing behind.
+    filenames = [_subtask_filename(name) for name in subtask_names]
+
     # Create subtask files
     created_tasks = []
-    for subtask_name in subtask_names:
-        # Sanitize subtask name to filename
-        filename = subtask_name.lower().replace(" ", "-").replace("_", "-")
-        if not filename.endswith(".md"):
-            filename = f"{filename}.md"
-
+    for subtask_name, filename in zip(subtask_names, filenames):
         subtask_path = tasks_dir / filename
 
         if subtask_path.exists():
@@ -7083,7 +7068,8 @@ def subtask_cmd(
         fm = {
             "state": "todo",
             "created": now.isoformat(),
-            "spawned_from": parent_task.id,
+            # Quoted: an id like 2026-12-24 or "a: b" must load back as this string.
+            "spawned_from": yaml_inline(parent_task.id),
             "parallelizable": mode == "parallel",
         }
 
@@ -7107,7 +7093,7 @@ def subtask_cmd(
         content += "## Acceptance Criteria\n\n- [ ] [TODO]\n"
 
         subtask_path.write_text(content)
-        created_tasks.append(filename.replace(".md", ""))
+        created_tasks.append(filename.removesuffix(".md"))
         console.print(f"[green]Created subtask: {filename}[/]")
 
     if not created_tasks:
@@ -7131,6 +7117,28 @@ def subtask_cmd(
     console.print(f"\n[bold green]Created {len(created_tasks)} subtasks from {parent_task.id}[/]")
     console.print(f"  Coordination mode: {mode}")
     console.print(f"  Isolation: {isolation}")
+
+
+def _subtask_filename(name: str) -> str:
+    """Return the task file name for a ``subtask -n`` name, or raise a usage error.
+
+    The name must be a single path component. The id must not start with ``-`` (the
+    CLI would read it as an option) or ``.`` (a hidden file), and must not be all
+    digits (``show 2`` means the second task, not the task named ``2``).
+    """
+    filename = name.lower().replace(" ", "-").replace("_", "-")
+    if not filename.endswith(".md"):
+        filename = f"{filename}.md"
+    if (
+        filename.startswith(("-", "."))
+        or filename.removesuffix(".md").isdigit()
+        or any(char in filename for char in "/\\\0")
+    ):
+        raise click.UsageError(
+            f"Invalid subtask name {name!r}: it must not contain a slash, be a "
+            "number, or start with '-', '_', '.' or a space. No subtasks were created."
+        )
+    return filename
 
 
 def _update_parent_task(parent_path: Path, new_subtasks: list[str], coordination_mode: str):
