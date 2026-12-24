@@ -12,6 +12,7 @@ from .shell_parse import (
     _gh_api_endpoint,
     _gh_api_parse,
     _gh_api_writes,
+    _mask_substitutions,
     _split_shell_segments,
     _strip_heredoc_bodies,
 )
@@ -76,7 +77,34 @@ def _publishes_review(api_args: list[str]) -> bool:
     return False
 
 
-_SETUP_PROGRAMS = frozenset({"cd", "export", "set", "true", ":", "sleep"})
+# Programs that never print a line that is nothing but a comment permalink.
+# ``fi`` and ``}`` only close a block whose commands are checked on their own.
+_SILENT_PROGRAMS = frozenset(
+    {
+        "cd",
+        "export",
+        "set",
+        "true",
+        ":",
+        "sleep",
+        "exit",
+        "mkdir",
+        "rm",
+        "date",
+        "test",
+        "[",
+        "fi",
+        "}",
+    }
+)
+# ``coordination work-claim`` and friends print claim keys, never permalinks.
+_CLAIM_VERBS = frozenset({"work-claim", "work-complete", "work-abandon"})
+# Stdout redirected to a file: ``>f``, ``>>f``, ``1>f``, ``&>f``; not ``2>f`` or ``>&2``.
+_STDOUT_REDIRECT_RE = re.compile(r"(?<![\d<>&])(?:1|&)?>{1,2}\|?(?!&)\s*([^\s>|&]+)")
+_QUOTED_RE = re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*"''', re.DOTALL)
+# A jq program whose last stage builds an object: gh prints it as one JSON
+# line, with any multi-line body escaped, so no output line is a bare URL.
+_JQ_OBJECT_RE = re.compile(r"(?:[^{}|]*\|)*\s*\{.*\}\s*", re.DOTALL)
 # Filters read stdin only while they have no file operand (``tail -3``, not
 # ``tail notes.md``).
 _FILTER_PROGRAMS = frozenset({"tail", "head", "wc"})
@@ -102,14 +130,48 @@ def _gh_verb(words: list[str]) -> list[str]:
     return out
 
 
+def _stdout_goes_to_file(segment: str) -> bool:
+    """Whether the segment's stdout is redirected away from the tool result."""
+    # Quoted text stays a word (``> "$F"``) but loses its ``>`` (``grep '>' f``).
+    bare = _QUOTED_RE.sub("Q", _mask_substitutions(segment))
+    return any(not m[1].startswith("/dev/std") for m in _STDOUT_REDIRECT_RE.finditer(bare))
+
+
+def _is_projected_read(api_args: list[str]) -> bool:
+    """Whether a ``gh api`` GET prints only objects without URL fields."""
+    parsed = _gh_api_parse(api_args)
+    if parsed.invalid or _gh_api_writes(api_args):
+        return False
+    if any(name == "--template" for name, _ in parsed.options):
+        return False
+    jq = [value for name, value in parsed.options if name == "--jq" and value]
+    return bool(jq) and "url" not in jq[-1].lower() and bool(_JQ_OBJECT_RE.fullmatch(jq[-1]))
+
+
+def _prints_no_permalink(segment: str, words: list[str]) -> bool:
+    """Whether a non-``gh`` segment cannot print a bare permalink line."""
+    program = os.path.basename(words[0])
+    if program in _SILENT_PROGRAMS:
+        return True
+    if program in _FILTER_PROGRAMS:
+        return all(w.startswith("-") or w.isdigit() for w in words[1:])
+    if program in ("echo", "printf"):
+        # Literal text only: a variable or substitution could hold a URL.
+        rest = segment.replace("$?", "")
+        return "http" not in rest and "$" not in rest and "`" not in rest
+    return program == "coordination" and words[1:2] != [] and words[1] in _CLAIM_VERBS
+
+
 def is_single_creating_post(cmd: str) -> bool:
-    """Whether ``cmd`` creates exactly one comment/review and reads nothing else.
+    """Whether ``cmd`` creates one comment/review and can print no other permalink.
 
     The output's permalinks are only attributable to the session when the
     command cannot have printed anyone else's: one creating segment
     (``gh pr|issue comment``, or a ``gh api`` POST to a comment/review
-    endpoint) and no other ``gh api`` call or ``gh ... view``/``list`` that
-    could list existing comments. Edits (``--edit-last``, PATCH/PUT) print an
+    endpoint), and every other segment either writes to a file, is known not
+    to print a bare URL, or is a ``gh api`` read projected to non-URL fields.
+    Sessions post inside compounds (claim, write the body file, post, release),
+    so a plain "nothing else in the command" rule credits almost nothing. Edits (``--edit-last``, PATCH/PUT) print an
     old comment's permalink, and a GET carrying ``-f`` lists them, so only an
     explicit or default POST counts. Ambiguous compounds record
     nothing: under-crediting is the safe error.
@@ -117,7 +179,19 @@ def is_single_creating_post(cmd: str) -> bool:
     posts = 0
     for segment in _split_shell_segments(_strip_heredoc_bodies(cmd)):
         api_args = _gh_api_args(segment)
+        words = _command_words(segment) if api_args is None else []
+        if _stdout_goes_to_file(segment):
+            # Nothing from this segment reaches the result. A post hidden this
+            # way leaves no permalink of its own, so credit nothing at all.
+            is_comment = words[:1] == ["gh"] and _gh_verb(words)[1:] == ["comment"]
+            if is_comment or (api_args is not None and _gh_api_writes(api_args)):
+                return False
+            continue
         if api_args is not None:
+            if _is_projected_read(api_args):
+                continue
+            if any(name == "--silent" for name, _ in _gh_api_parse(api_args).options):
+                return False
             methods = [v for n, v in _gh_api_parse(api_args).options if n == "--method" and v]
             method = (methods[-1] if methods else "POST").upper()
             endpoint = _gh_api_endpoint(api_args) or ""
@@ -132,19 +206,12 @@ def is_single_creating_post(cmd: str) -> bool:
                 return False
             posts += 1
             continue
-        words = _command_words(segment)
         if not words:
             continue
         if os.path.basename(words[0]) != "gh":
             # Anything that could print a permalink of its own (cat, grep, curl,
-            # bash -c ...) makes the output unattributable; only setup and
-            # stdin-only output trimming are allowed beside the post.
-            program = os.path.basename(words[0])
-            if program in _FILTER_PROGRAMS and all(
-                w.startswith("-") or w.isdigit() for w in words[1:]
-            ):
-                continue
-            if program not in _SETUP_PROGRAMS:
+            # bash -c ...) makes the output unattributable.
+            if not _prints_no_permalink(segment, words):
                 return False
             continue
         verb = _gh_verb(words)
