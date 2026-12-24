@@ -272,7 +272,9 @@ def test_cli_warns_when_the_pattern_matches_nothing(
     assert again.exit_code == 0 and "matched no catalog ids" in again.output
 
 
-@pytest.mark.parametrize("created", [10**20, "1700000000", float("nan"), [1]])
+@pytest.mark.parametrize(
+    "created", [10**20, "1700000000", float("nan"), [1], True, -1, 0, -1.5]
+)
 def test_a_bad_publish_time_does_not_stop_the_dispatch(tmp_path: Path, created) -> None:
     state = tmp_path / "s"
     do_poll(state, OLD)

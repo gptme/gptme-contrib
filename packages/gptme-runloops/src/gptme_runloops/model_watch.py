@@ -100,7 +100,13 @@ def _save_seen(path: Path, seen: set[str]) -> None:
 
 def _summary(model: str, created: int | None) -> str:
     unknown = f"New model listed: {model} (publish time unknown)"
-    if not created:
+    # bool is an int, so `true` would read as 1970-01-01T00:00:01; a non-positive
+    # stamp is a placeholder, not a publish date.
+    if (
+        isinstance(created, bool)
+        or not isinstance(created, int | float)
+        or created <= 0
+    ):
         return unknown
     try:
         when = datetime.fromtimestamp(created, timezone.utc)
