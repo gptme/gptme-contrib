@@ -1,6 +1,6 @@
 """Tests for one-shot, resumable runs (Executor.run_once + the `run` CLI).
 
-The backend CLIs are mocked at subprocess.run; tests assert the argv plumbing
+The backend CLIs are mocked at run_captured; tests assert the argv plumbing
 per backend (resume, model, tool restriction) and the result parsing.
 """
 
@@ -54,7 +54,7 @@ def _cc_json(**over) -> str:
 
 
 def test_claude_fresh_with_allowlist():
-    with patch.object(ro.subprocess, "run", return_value=_proc(_cc_json())) as run:
+    with patch.object(ro, "run_captured", return_value=_proc(_cc_json())) as run:
         r = ClaudeCodeExecutor().run_once(
             "hi", WS, 60, model="opus", allowed_tools=["Read", "Bash(ls:*)"]
         )
@@ -72,7 +72,7 @@ def test_claude_fresh_with_allowlist():
 
 
 def test_claude_resume_and_default_permissions():
-    with patch.object(ro.subprocess, "run", return_value=_proc(_cc_json())) as run:
+    with patch.object(ro, "run_captured", return_value=_proc(_cc_json())) as run:
         r = ClaudeCodeExecutor().run_once("more", WS, 60, resume=SID)
     argv = _argv(run)
     assert argv[argv.index("--resume") + 1] == SID
@@ -82,7 +82,7 @@ def test_claude_resume_and_default_permissions():
 
 def test_claude_rejected_resume_has_no_agent_output():
     proc = _proc("", "No conversation found with session ID", returncode=1)
-    with patch.object(ro.subprocess, "run", return_value=proc):
+    with patch.object(ro, "run_captured", return_value=proc):
         r = ClaudeCodeExecutor().run_once("more", WS, 60, resume=SID)
     assert r.is_error and not r.agent_output
     assert "No conversation found" in r.result
@@ -90,11 +90,10 @@ def test_claude_rejected_resume_has_no_agent_output():
 
 def test_claude_strips_nesting_env(monkeypatch):
     monkeypatch.setenv("CLAUDECODE", "1")
-    with patch.object(ro.subprocess, "run", return_value=_proc(_cc_json())) as run:
+    with patch.object(ro, "run_captured", return_value=_proc(_cc_json())) as run:
         ClaudeCodeExecutor().run_once("hi", WS, 60, env={"X": "1"})
     env = run.call_args.kwargs["env"]
     assert "CLAUDECODE" not in env and env["X"] == "1"
-    assert run.call_args.kwargs["stdin"] == subprocess.DEVNULL
 
 
 def _cc_stream(*events: dict) -> str:
@@ -123,7 +122,7 @@ def test_claude_report_joins_every_assistant_text_turn():
         _assistant(_text("Report above.")),
         _result_event(result="Report above."),
     )
-    with patch.object(ro.subprocess, "run", return_value=_proc(stdout)) as run:
+    with patch.object(ro, "run_captured", return_value=_proc(stdout)) as run:
         r = ClaudeCodeExecutor().run_once("hi", WS, 60, resume=SID, report=True)
     argv = _argv(run)
     assert argv[argv.index("--output-format") + 1] == "stream-json"
@@ -137,7 +136,7 @@ def test_claude_report_joins_every_assistant_text_turn():
 
 
 def test_claude_report_defaults_off():
-    with patch.object(ro.subprocess, "run", return_value=_proc(_cc_json())) as run:
+    with patch.object(ro, "run_captured", return_value=_proc(_cc_json())) as run:
         r = ClaudeCodeExecutor().run_once("hi", WS, 60)
     argv = _argv(run)
     assert argv[argv.index("--output-format") + 1] == "json"
@@ -147,7 +146,7 @@ def test_claude_report_defaults_off():
 
 def test_claude_report_without_text_turns_is_none():
     stdout = _cc_stream(_assistant({"type": "tool_use"}), _result_event())
-    with patch.object(ro.subprocess, "run", return_value=_proc(stdout)):
+    with patch.object(ro, "run_captured", return_value=_proc(stdout)):
         r = ClaudeCodeExecutor().run_once("hi", WS, 60, report=True)
     assert r.report_text is None and r.result == "done"
 
@@ -156,7 +155,7 @@ def test_claude_report_failure_keeps_error_semantics():
     stdout = _cc_stream(
         _assistant(_text("partial")), _result_event(result="", is_error=True)
     )
-    with patch.object(ro.subprocess, "run", return_value=_proc(stdout, "boom", 1)):
+    with patch.object(ro, "run_captured", return_value=_proc(stdout, "boom", 1)):
         r = ClaudeCodeExecutor().run_once("hi", WS, 60, report=True)
     assert r.is_error and r.agent_output
     assert r.report_text == "partial"
@@ -164,7 +163,7 @@ def test_claude_report_failure_keeps_error_semantics():
 
 def test_claude_report_tolerates_garbage_lines():
     stdout = "not json\n[1]\n" + _cc_stream(_assistant(_text("ok")), _result_event())
-    with patch.object(ro.subprocess, "run", return_value=_proc(stdout)):
+    with patch.object(ro, "run_captured", return_value=_proc(stdout)):
         r = ClaudeCodeExecutor().run_once("hi", WS, 60, report=True)
     assert r.report_text == "ok" and r.result == "done"
 
@@ -198,7 +197,7 @@ def test_claude_explicit_non_success_preserves_partial_output(subtype, report):
         if report
         else _cc_json(**payload)
     )
-    with patch.object(ro.subprocess, "run", return_value=_proc(stdout)):
+    with patch.object(ro, "run_captured", return_value=_proc(stdout)):
         r = ClaudeCodeExecutor().run_once("more", WS, 60, resume=SID, report=report)
     assert r.report_text == ("partial report" if report else None)
     assert r.is_error and r.exit_code == 1
@@ -216,7 +215,7 @@ def test_claude_blank_result_is_not_success(text, report):
         if report
         else _cc_json(**payload)
     )
-    with patch.object(ro.subprocess, "run", return_value=_proc(stdout)):
+    with patch.object(ro, "run_captured", return_value=_proc(stdout)):
         r = ClaudeCodeExecutor().run_once("hi", WS, 60, report=report)
     assert r.report_text == ("partial report" if report else None)
     assert r.is_error
@@ -234,7 +233,7 @@ def test_claude_success_and_legacy_result(subtype, report):
         if report
         else _cc_json(**payload)
     )
-    with patch.object(ro.subprocess, "run", return_value=_proc(stdout)):
+    with patch.object(ro, "run_captured", return_value=_proc(stdout)):
         r = ClaudeCodeExecutor().run_once("hi", WS, 60, report=report)
     assert r.report_text == ("full report" if report else None)
     assert not r.is_error and r.agent_output
@@ -260,7 +259,7 @@ def _codex_side_effect(thread_id: str, text: str, returncode: int = 0):
 
 def test_codex_fresh():
     with patch.object(
-        ro.subprocess, "run", side_effect=_codex_side_effect(SID, "pong")
+        ro, "run_captured", side_effect=_codex_side_effect(SID, "pong")
     ) as run:
         r = CodexExecutor().run_once("ping", WS, 60, model="gpt-5.5")
     argv = _argv(run)
@@ -276,7 +275,7 @@ def test_codex_fresh():
 
 def test_codex_resume_uses_config_sandbox():
     with patch.object(
-        ro.subprocess, "run", side_effect=_codex_side_effect(SID, "again")
+        ro, "run_captured", side_effect=_codex_side_effect(SID, "again")
     ) as run:
         r = CodexExecutor().run_once("more", WS, 60, resume=SID, sandbox="read-only")
     argv = _argv(run)
@@ -296,7 +295,7 @@ def test_codex_rejects_allowlist_and_bad_sandbox():
 
 def test_codex_no_message_is_error():
     with patch.object(
-        ro.subprocess, "run", side_effect=_codex_side_effect(SID, "", returncode=1)
+        ro, "run_captured", side_effect=_codex_side_effect(SID, "", returncode=1)
     ):
         r = CodexExecutor().run_once("x", WS, 60, resume=SID)
     assert r.is_error and not r.agent_output
@@ -326,7 +325,7 @@ def test_gptme_fresh_names_session(tmp_path, monkeypatch):
         (tmp_path / cmd[cmd.index("--name") + 1]).mkdir()
         return _proc(_gptme_stdout("answer", "<think>x</think>\n@complete(id): {}"))
 
-    with patch.object(ro.subprocess, "run", side_effect=fake_run) as run:
+    with patch.object(ro, "run_captured", side_effect=fake_run) as run:
         r = GptmeExecutor().run_once(
             "q", WS, 60, model="m/x", allowed_tools=["read", "save"]
         )
@@ -346,7 +345,7 @@ def test_gptme_resume_reuses_name(tmp_path, monkeypatch):
     monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path))
     (tmp_path / "run-once-abc").mkdir()
     with patch.object(
-        ro.subprocess, "run", return_value=_proc(_gptme_stdout("ok"))
+        ro, "run_captured", return_value=_proc(_gptme_stdout("ok"))
     ) as run:
         r = GptmeExecutor().run_once("more", WS, 60, resume="run-once-abc")
     argv = _argv(run)
@@ -356,7 +355,7 @@ def test_gptme_resume_reuses_name(tmp_path, monkeypatch):
 
 def test_gptme_unpersisted_session_not_reported(tmp_path, monkeypatch):
     monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path))
-    with patch.object(ro.subprocess, "run", return_value=_proc(_gptme_stdout("ok"))):
+    with patch.object(ro, "run_captured", return_value=_proc(_gptme_stdout("ok"))):
         r = GptmeExecutor().run_once("q", WS, 60)
     assert r.session_id is None and r.result == "ok"
 
@@ -366,7 +365,7 @@ def test_gptme_unpersisted_session_not_reported(tmp_path, monkeypatch):
 
 def test_timeout_result():
     with patch.object(
-        ro.subprocess, "run", side_effect=subprocess.TimeoutExpired("claude", 5)
+        ro, "run_captured", side_effect=subprocess.TimeoutExpired("claude", 5)
     ):
         r = ClaudeCodeExecutor().run_once("x", WS, 5, resume=SID)
     assert r.timed_out and r.is_error and r.exit_code == 124
@@ -499,7 +498,7 @@ def test_cli_no_fresh_fallback_after_streamed_assistant_output(text, subtype):
     )
     with (
         patch("shutil.which", return_value="/usr/bin/claude"),
-        patch.object(ro.subprocess, "run", return_value=_proc(stdout)) as run,
+        patch.object(ro, "run_captured", return_value=_proc(stdout)) as run,
     ):
         res = CliRunner().invoke(
             main,
@@ -568,7 +567,7 @@ def test_gptme_visible_text_strips_markdown_tool_blocks():
 def test_codex_model_falls_back_to_config(tmp_path, monkeypatch):
     (tmp_path / "config.toml").write_text('model = "gpt-9"\n')
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    with patch.object(ro.subprocess, "run", side_effect=_codex_side_effect(SID, "ok")):
+    with patch.object(ro, "run_captured", side_effect=_codex_side_effect(SID, "ok")):
         r = CodexExecutor().run_once("x", WS, 60)
     assert r.model == "gpt-9"
 
@@ -599,7 +598,7 @@ def _cc_error_result(subtype: str, num_turns: int) -> str:
 def _invoke_resume_fresh(backend: str, binary: str, proc: MagicMock):
     with (
         patch("shutil.which", return_value=binary),
-        patch.object(ro.subprocess, "run", return_value=proc) as run,
+        patch.object(ro, "run_captured", return_value=proc) as run,
     ):
         res = CliRunner().invoke(
             main,
@@ -633,7 +632,7 @@ def test_cli_no_fresh_rerun_after_claude_session_ran_then_errored(subtype):
 
 def test_claude_error_result_with_zero_turns_has_no_agent_output():
     proc = _proc(_cc_error_result("error_during_execution", 0), returncode=1)
-    with patch.object(ro.subprocess, "run", return_value=proc):
+    with patch.object(ro, "run_captured", return_value=proc):
         r = ClaudeCodeExecutor().run_once("more", WS, 60, resume=SID)
     assert r.is_error and not r.agent_output
 
@@ -668,6 +667,6 @@ def test_cli_no_fresh_rerun_after_gptme_tool_call_then_error(tmp_path, monkeypat
 def test_gptme_error_without_assistant_rows_has_no_agent_output(tmp_path, monkeypatch):
     monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path))
     proc = _proc(_gptme_stdout(), returncode=1)
-    with patch.object(ro.subprocess, "run", return_value=proc):
+    with patch.object(ro, "run_captured", return_value=proc):
         r = GptmeExecutor().run_once("more", WS, 60, resume=SID)
     assert r.is_error and not r.agent_output
