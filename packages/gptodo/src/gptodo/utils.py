@@ -34,6 +34,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     List,
     NamedTuple,
     Optional,
@@ -1485,6 +1486,18 @@ def _task_path_order(path: Path) -> Tuple[Tuple[int, str], ...]:
     return (*((1, d) for d in dirs), (0, name))
 
 
+def fill_subtask_counts(tasks: Iterable[TaskInfo]) -> None:
+    """Count the checkboxes of tasks loaded with ``include_subtasks=False``.
+
+    For commands that load every task and show a few of them.
+    """
+    for task in tasks:
+        try:
+            task.subtasks = load_task(task.path)[1]
+        except Exception:
+            pass  # moved, deleted or half written since the listing was read
+
+
 def load_tasks(
     tasks_dir: Path,
     recursive: bool = False,
@@ -2391,7 +2404,7 @@ class StateChecker:
         self.config = config
         self.base_dir = base_dir if base_dir is not None else repo_root / config.type_name
 
-    def check_all(self) -> Dict[str, List[TaskInfo]]:
+    def check_all(self, *, include_subtasks: bool = True) -> Dict[str, List[TaskInfo]]:
         """Check all files and categorize by state."""
         results: Dict[str, List[TaskInfo]] = {
             "untracked": [],  # Files with no state
@@ -2402,7 +2415,7 @@ class StateChecker:
             results[state] = []
 
         # Load all tasks from base directory
-        tasks = load_tasks(self.base_dir)
+        tasks = load_tasks(self.base_dir, include_subtasks=include_subtasks)
 
         # Categorize tasks based on state and issues
         for task in tasks:
