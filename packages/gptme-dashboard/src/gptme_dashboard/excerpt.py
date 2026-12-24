@@ -148,6 +148,8 @@ def text_excerpt(
             after_blank = False
             if marker:
                 line = line[marker.end() :]
+                # A new item ends the lists nested in the items before it.
+                columns = {c for c in columns if c <= column + 1}
                 if marker[1]:
                     columns.add(column)
             after_text = True
