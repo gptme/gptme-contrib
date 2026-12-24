@@ -513,7 +513,7 @@ jobs:
 
   # Typecheck all packages (single job, not parallelized per-package)
   typecheck:
-    needs: changes
+    needs: [changes, discover]
     # Always run on push to master; on PRs and in the merge queue, only when
     # package code changed
     if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.packages == 'true'
@@ -535,8 +535,20 @@ jobs:
           uv sync --all-packages
 
       - name: Run typecheck
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISCOVERED_PACKAGES: ${{ needs.discover.outputs.packages }}
         run: |
-          make typecheck-packages
+          if [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "merge_group" ]]; then
+            pkgs=$(python3 -c 'import json, os; print(" ".join(json.loads(os.environ.get("DISCOVERED_PACKAGES") or "[]")))')
+            if [[ -n "$pkgs" ]]; then
+              make typecheck-packages PACKAGES="$pkgs"
+            else
+              echo "No packages affected; skipping package typecheck"
+            fi
+          else
+            make typecheck-packages
+          fi
           make typecheck-scripts
 
   # Metric only (see `make typecheck-coverage`), so it stays out of the typecheck
