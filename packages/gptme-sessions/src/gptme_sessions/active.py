@@ -28,6 +28,7 @@ import re
 import shutil
 import subprocess
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -76,6 +77,7 @@ class ActiveSession:
     state: str | None = None
     name: str | None = None
     tmux_pane: str | None = None
+    tmux_socket: str | None = None  # server of tmux_pane; %N is unique only per server
     source: str = "argv"  # how the pid was mapped to a session
     subagents: list[dict[str, Any]] = field(default_factory=list)
 
@@ -648,23 +650,42 @@ def _active_cc_subagents(traj: Path | None, window: float, now: float) -> list[d
 # -- tmux join (best effort) --------------------------------------------------
 
 
-def _tmux_panes() -> dict[int, str]:
+def _tmux_socket_of(pid: int) -> str | None:
+    """Socket of the tmux server ``pid`` was started under (``$TMUX``), if readable."""
+    try:
+        env = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    for item in env.split(b"\0"):
+        if item.startswith(b"TMUX="):  # <socket>,<server pid>,<session index>
+            return os.fsdecode(item[len(b"TMUX=") :]).rsplit(",", 2)[0] or None
+    return None
+
+
+def _tmux_panes(sockets: Iterable[str] = ()) -> dict[int, tuple[str, str]]:
+    """``{pane pid: (pane id, socket)}`` for the default server and ``sockets``."""
     if not shutil.which("tmux"):
         return {}
-    try:
-        out = subprocess.run(
-            ["tmux", "list-panes", "-a", "-F", "#{pane_pid} #{pane_id}"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    panes = {}
-    for line in out.splitlines():
-        pid, _, pane = line.partition(" ")
-        if pid.isdigit() and pane:
-            panes[int(pid)] = pane
+    panes: dict[int, tuple[str, str]] = {}
+    seen: set[str] = set()
+    for socket in (None, *sorted(set(sockets))):
+        if socket in seen:
+            continue
+        server = ["-S", socket] if socket else []
+        fmt = "#{pane_pid} #{pane_id} #{socket_path}"
+        try:
+            out = subprocess.run(
+                ["tmux", *server, "list-panes", "-a", "-F", fmt],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for line in out.splitlines():
+            pid, pane, path = line.split(" ", 2)
+            seen.add(path)
+            panes[int(pid)] = (pane, path)
     return panes
 
 
@@ -830,7 +851,7 @@ def find_active_sessions(
             continue
         rows[p.pid] = _describe(p, harness, traj_pid=traj_lookup_pid(p))
 
-    panes = _tmux_panes()
+    panes = _tmux_panes(s for pid in rows if (s := _tmux_socket_of(pid)))
     nested: dict[int, list[Proc]] = {}
     for p in procs:
         harness = kind[p.pid]
@@ -847,7 +868,7 @@ def find_active_sessions(
         while sid in by_pid and sid not in panes and sid not in seen_pane:
             seen_pane.add(sid)
             sid = by_pid[sid].ppid
-        row.tmux_pane = panes.get(sid)
+        row.tmux_pane, row.tmux_socket = panes.get(sid, (None, None))
         if row.harness == "claude-code":
             row.subagents.extend(_active_cc_subagents(traj, window, now))
         elif row.harness == "codex":
