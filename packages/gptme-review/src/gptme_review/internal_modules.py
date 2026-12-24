@@ -39,7 +39,7 @@ def new_modules_are_internal(
     """True when no added module gives users anything new to meet.
 
     A line that the same PR removes elsewhere is moved, not new. Fails closed: a
-    module without a readable patch counts as visible.
+    file with added lines (or an unknown number) and no patch counts as visible.
     """
     if not _INTERNAL_TITLE_RE.match(title.strip()):
         return False
@@ -50,8 +50,12 @@ def new_modules_are_internal(
     )
     added_total = 0
     for entry in file_shapes:
-        added = _lines(entry.get("patch"), "+")
-        added_total += len(added)
+        additions, patch = entry.get("additions"), entry.get("patch")
+        # GitHub leaves out the patch of an oversized file, so its own count is the bound.
+        if not isinstance(additions, int) or (additions and not patch):
+            return False
+        added = _lines(patch, "+")
+        added_total += additions
         path = str(entry.get("path", "")).replace("\\", "/").removeprefix("./")
         if path not in new_modules:
             continue

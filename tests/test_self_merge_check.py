@@ -2694,6 +2694,7 @@ def test_gptme_core_internal_new_module_does_not_route() -> None:
     shape = {
         "path": "gptme/guards/_brace_expand.py",
         "status": "added",
+        "additions": 1,
         "patch": "@@ -0,0 +1 @@\n+def expand(): ...\n",
     }
     assert not self_merge_check.gptme_core_route_to_erik_reasons(
