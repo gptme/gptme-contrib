@@ -19,18 +19,18 @@ _NOT_PARAGRAPH = ("#", "|", "<")
 
 
 def _list_marker(
-    line: str, after_text: bool, numbers: Collection[int] = ()
+    line: str, after_text: bool, column: int = 0, columns: Collection[int] = ()
 ) -> re.Match[str] | None:
     """Match a list marker at the start of *line*.
 
-    Directly after other text, a number is only a marker if it is 1 or follows one
-    of the list *numbers* seen so far. So a sentence wrapped before ``2024.`` keeps
-    its year, also inside a list item.
+    Directly after other text, a number is only a marker if it is 1 or lines up with
+    a numbered item of the same list (*columns*, give or take one for right-aligned
+    numbers). So a sentence wrapped before ``2024.`` keeps its year, also inside a
+    list item.
     """
     marker = _LIST_MARKER_RE.match(line)
-    if marker and after_text and marker[1]:
-        number = int(marker[1])
-        if number != 1 and number - 1 not in numbers:
+    if marker and after_text and marker[1] and int(marker[1]) != 1:
+        if not any(abs(column - c) <= 1 for c in columns):
             return None
     return marker
 
@@ -120,7 +120,7 @@ def text_excerpt(
     size = 0
     after_text = False  # the line above is text of the same block
     after_blank = False
-    numbers: set[int] = set()  # list numbers seen in this list
+    columns: set[int] = set()  # where the numbered items of this list start
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -136,19 +136,20 @@ def text_excerpt(
                 quoted in ("-", "*", "+") or _THEMATIC_BREAK_RE.fullmatch(quoted)
             ):
                 after_text = False
-                numbers.clear()
+                columns.clear()
                 if first_paragraph and words:
                     break
                 continue
             line = re.sub(r"^\[!\w+\]\s*", "", quoted)  # GitHub admonition tag
-            marker = _list_marker(line, after_text, numbers)
+            column = len(raw) - len(raw.lstrip(" \t>"))
+            marker = _list_marker(line, after_text, column, columns)
             if after_blank and not marker and not raw.startswith(("  ", "\t")):
-                numbers.clear()  # a paragraph at the margin ends the list
+                columns.clear()  # a paragraph at the margin ends the list
             after_blank = False
             if marker:
                 line = line[marker.end() :]
                 if marker[1]:
-                    numbers.add(int(marker[1]))
+                    columns.add(column)
             after_text = True
             line = markdown_plain(line)
             if not line:

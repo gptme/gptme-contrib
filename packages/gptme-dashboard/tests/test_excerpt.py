@@ -59,6 +59,10 @@ def test_only_a_comment_on_its_own_line_ends_the_paragraph(text, expected):
         ("1. a\n   1. x\n   2. y\n2. b\n3. c", "a x y b c"),
         ("1. Install it\n\n   - pip\n   - uv\n2. Run it", "Install it pip uv Run it"),
         ("1. a\n\n   more text\n2. b", "a more text b"),
+        ("3. c\n2. b\n1. a", "c b a"),
+        ("1. a\n3. b", "a b"),
+        (" 9. x\n10. y\n20. z", "x y z"),
+        ("> 1. a\n> 3. b", "a b"),
         ("1. a\n\nReleased in\n2. It works.", "a Released in 2. It works."),
     ],
 )
