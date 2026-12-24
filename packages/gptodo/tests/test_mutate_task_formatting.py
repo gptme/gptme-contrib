@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from gptodo.frontmatter_compat import frontmatter, render_update
+from gptodo.frontmatter_compat import frontmatter, loads as compat_loads, render_update
 from gptodo.lifecycle import mutate_task
 
 TASK = (
@@ -131,3 +131,20 @@ def test_edit_keeps_crlf(tmp_path: Path, change: tuple[str, str, str]) -> None:
     written = path.read_bytes()
     assert written != raw
     assert written.count(b"\n") == written.count(b"\r\n") > 0
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "\n    indented code\n\n- [ ] first step\n",
+        "\n\n\n# T\n\n- [ ] first step  \n\n\n",
+    ],
+    ids=["indented-code", "trailing-blank-lines"],
+)
+def test_fallback_loader_keeps_body_edges(body: str) -> None:
+    # The fallback loader does not strip the body, unlike python-frontmatter.
+    raw = HEAD + body
+    old = compat_loads(raw)
+    new = compat_loads(raw)
+    new.content = old.content.replace("[ ]", "[x]")
+    assert render_update(raw, old, new, in_place=True) == HEAD + body.replace("[ ]", "[x]")

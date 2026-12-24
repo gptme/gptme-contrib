@@ -171,11 +171,14 @@ def read_text_newline(path: Path) -> tuple[str, str]:
 def _splice_body(raw_body: str, old: str, new: str, *, in_place: bool) -> str:
     """Put ``new`` where the whitespace-stripped ``old`` sits in ``raw_body``.
 
-    Loading strips the body, so its leading blank lines, first-line indent and
+    python-frontmatter strips the body, so its leading blank lines, first-line indent and
     trailing whitespace exist only in ``raw_body``. They are kept for an in-place
     edit, and in a replaced body next to a first or last line that is unchanged.
     """
     lead, trail = ("\n" if new.startswith("\n") else "\n\n"), ("" if new.endswith("\n") else "\n")
+    if old != old.strip():
+        # The fallback loader keeps the first-line indent and trailing whitespace.
+        old, new = old.strip(), new.strip()
     if old and raw_body.strip() == old:
         start = raw_body.index(old)
         old_lines, new_lines = old.split("\n"), new.split("\n")
