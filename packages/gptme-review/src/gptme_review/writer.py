@@ -1418,30 +1418,52 @@ def is_rejection(text: str) -> bool:
     return any(p in lowered for p in REJECTION_PHRASES)
 
 
-#: Stamp reasons that reject a finding. ``fixed`` is a claim (a working fix stops
-#: reproducing on its own) and ``other`` states no decision.
-SUPPRESSING_DISPOSITION_REASONS = frozenset(
-    {"rejected", "wontfix", "accepted-tradeoff"}
+#: Stamp reasons that reject a finding. ``accepted-tradeoff`` admits the defect,
+#: ``fixed`` is a claim (a working fix stops reproducing on its own) and
+#: ``other`` states no decision: the finding stays visible for all three.
+#: Tuples, so that an unhashable JSON ``reason`` compares instead of raising.
+_SUPPRESSING_REASON_TUPLE = ("rejected", "wontfix")
+_DISPOSITION_REASONS = (
+    *_SUPPRESSING_REASON_TUPLE,
+    "accepted-tradeoff",
+    "fixed",
+    "other",
 )
+
+
+def _closing_stamp(body: str) -> dict:
+    """The disposition stamp a reply *ends* with, or ``{}``.
+
+    The disposing tool appends its stamp after the prose. A stamp with prose
+    after it was pasted or quoted from elsewhere and decides nothing.
+    """
+    matches = list(_disposition_re().finditer(body))
+    if not matches:
+        return {}
+    # Trailing HTML comments are invisible (a host may sign comments with one).
+    if re.sub(r"<!--.*?-->", "", body[matches[-1].end() :], flags=re.DOTALL).strip():
+        return {}
+    try:
+        parsed = json.loads(matches[-1].group(1))
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def thread_rejects_finding(replies: Sequence[str], fp: str) -> bool:
     """Whether a finding thread's replies, oldest first, leave it rejected.
 
-    A reply stamped for this finding is decided by the stamp ``reason`` alone.
-    Other replies keep the phrase path, so arguing back after a stamp counts.
+    *replies* come from trusted authors only (`trusted_reply_bodies`). A reply
+    that ends with a stamp for this finding is decided by the stamp ``reason``
+    alone. Every other reply keeps the phrase path, so arguing back after a
+    stamp counts.
     """
     rejected = False
     for body in replies:
-        reasons = [
-            stamp.get("reason")
-            for _, stamp in iter_disposition_stamps(
-                [{"in_reply_to_id": 0, "body": body}]
-            )
-            if str(stamp["fp"]) == fp
-        ]
-        if reasons:
-            rejected = str(reasons[-1]) in SUPPRESSING_DISPOSITION_REASONS
+        stamp = _closing_stamp(body)
+        reason = stamp.get("reason")
+        if str(stamp.get("fp")) == fp and reason in _DISPOSITION_REASONS:
+            rejected = reason in _SUPPRESSING_REASON_TUPLE
         elif is_rejection(_disposition_re().sub("", body)):
             rejected = True
     return rejected
