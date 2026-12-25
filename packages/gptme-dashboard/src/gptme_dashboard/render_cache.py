@@ -89,9 +89,12 @@ class RenderCache:
                 if _ENTRY.fullmatch(path.name):
                     unused = path.name not in self._used
                 else:  # half written; a younger one may belong to a running build
-                    unused = path.match("render-*.tmp") and (
-                        path.stat().st_mtime < time.time() - 24 * 3600
-                    )
+                    try:
+                        unused = path.match("render-*.tmp") and (
+                            path.stat().st_mtime < time.time() - 24 * 3600
+                        )
+                    except FileNotFoundError:  # that build just renamed it
+                        continue
                 if unused:
                     path.unlink(missing_ok=True)
         except OSError as exc:

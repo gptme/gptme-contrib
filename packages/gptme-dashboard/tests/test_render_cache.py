@@ -147,3 +147,14 @@ def test_leftovers_of_killed_builds_go_after_a_day(tmp_path: Path) -> None:
         os.utime(path, (0, 0))
     RenderCache(tmp_path, b"").prune()
     assert not old.exists() and new.exists() and other.exists()
+
+
+def test_a_file_another_build_just_renamed_does_not_stop_the_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unused = tmp_path / f"{'0' * 64}.html"
+    unused.write_text("old")
+    listing = [tmp_path / "render-gone.tmp", unused]
+    monkeypatch.setattr(Path, "iterdir", lambda self: iter(listing))
+    RenderCache(tmp_path, b"").prune()
+    assert not unused.exists()
