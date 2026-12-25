@@ -75,17 +75,50 @@ Scanned from the workspace (and from nested git submodules that have gptme-like 
 
 ## Deploying to GitHub Pages
 
-```yaml
-- name: Build dashboard
-  run: gptme-dashboard generate --workspace . --output _site
-- name: Upload Pages artifact
-  uses: actions/upload-pages-artifact@v3
-  with:
-    path: _site
-```
+**The site includes your journals and tasks, and a Pages site is normally public even when the
+repository is private.** Look through `_site/` before you publish it.
 
-gptme-contrib deploys its own dashboard this way; see
-[`.github/workflows/dashboard.yml`](../../.github/workflows/dashboard.yml) for a complete workflow.
+Save this as `.github/workflows/dashboard.yml`, and in the repository's settings set
+Pages → Source to **GitHub Actions**:
+
+```yaml
+name: Dashboard
+on:
+  push:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true  # the shared lessons, skills and packages
+      - uses: astral-sh/setup-uv@v4
+      - run: >
+          uvx --from "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-dashboard"
+          gptme-dashboard generate --workspace . --output _site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
+```
 
 ## Configuration
 
