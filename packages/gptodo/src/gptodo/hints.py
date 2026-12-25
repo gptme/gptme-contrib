@@ -1,0 +1,135 @@
+"""What the views say when there is nothing to show: why, and what to do next."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any, Dict, Iterable, List
+
+from rich.console import Console
+from rich.markup import escape
+
+from gptodo.utils import (
+    TaskInfo,
+    _terminal_at_head,
+    task_has_waiting_blocker,
+    task_is_waiting_for_date,
+)
+
+MAX_BLOCKED_SHOWN = 5
+
+
+def dependency_blockers(
+    task: TaskInfo,
+    all_tasks: Dict[str, TaskInfo],
+    issue_cache: Dict[str, Any] | None = None,
+) -> List[str]:
+    """Every dependency that keeps *task* out of ``ready``, in words.
+
+    Same rules as ``is_task_ready``, which only answers yes or no.
+    """
+    reasons = []
+    for req in task.requires or []:
+        if isinstance(req, str) and req.startswith(("http://", "https://")):
+            if ((issue_cache or {}).get(req) or {}).get("state") == "OPEN":
+                reasons.append(f"{req} is open")
+            continue
+        dep = all_tasks.get(req)
+        if dep is None:
+            reasons.append(f"{req} does not exist (renamed or deleted?)")
+        elif req == task.name:
+            reasons.append("it depends on itself")
+        elif dep.state not in ("done", "cancelled"):
+            suffix = ", and depends on this task" if task.name in (dep.requires or []) else ""
+            reasons.append(f"{req} is {dep.state}{suffix}")
+        elif dep.path is not None and not _terminal_at_head(Path(dep.path)):
+            reasons.append(f"{req} is {dep.state}, but that change is not committed to git yet")
+    return reasons
+
+
+def _blockers(task: TaskInfo, all_tasks: Dict[str, TaskInfo], issue_cache: Any) -> List[str]:
+    if task_has_waiting_blocker(task):
+        return [f"waiting for: {task.metadata.get('waiting_for') or 'something (state: waiting)'}"]
+    if task_is_waiting_for_date(task):
+        return [f"hidden until {task.wait}"]
+    return dependency_blockers(task, all_tasks, issue_cache)
+
+
+def print_nothing_ready(
+    console: Console,
+    tasks: Iterable[TaskInfo],
+    all_tasks: Dict[str, TaskInfo],
+    issue_cache: Dict[str, Any] | None = None,
+) -> None:
+    """Name the open tasks that are not ready, each with its reason."""
+    blocked = [(t, _blockers(t, all_tasks, issue_cache)) for t in tasks]
+    blocked = [(t, reasons) for t, reasons in blocked if reasons]
+    if not blocked:
+        console.print("[dim]No open task matches. All tasks: gptodo status[/]")
+        return
+    for task, reasons in blocked[:MAX_BLOCKED_SHOWN]:
+        console.print(f"  {escape(task.name)}: {escape('; '.join(reasons))}", soft_wrap=True)
+    if len(blocked) > MAX_BLOCKED_SHOWN:
+        console.print(f"  … and {len(blocked) - MAX_BLOCKED_SHOWN} more")
+
+
+def print_no_tasks(console: Console, tasks_dir: Path | None) -> None:
+    """An empty workspace: where gptodo looked, and how to make the first task.
+
+    Without *tasks_dir* (the caller was given files, none of them a task) only
+    the fact is printed.
+    """
+    if tasks_dir is None:
+        console.print("[yellow]No tasks found[/]")
+        return
+    console.print(f"[yellow]No tasks found[/] in {escape(str(tasks_dir))}", soft_wrap=True)
+    unread = [p for p in sorted(tasks_dir.glob("*.md")) if p.name != "README.md"]
+    if unread:
+        console.print("Some files there could not be read. Run: gptodo lint")
+    else:
+        console.print('Create the first one: gptodo add "My first task"')
+
+
+def not_found_detail(task_id: str, tasks_dir: Path) -> str:
+    """What to add to "not found": the file cannot be read, or the id was a title."""
+    name = Path(task_id).name.removesuffix(".md")
+    file = tasks_dir / f"{name}.md"
+    if file.is_file():
+        return f" ({file} exists but could not be read; run: gptodo lint)"
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    if slug and slug != name and (tasks_dir / f"{slug}.md").is_file():
+        return f" (did you mean {slug}?)"
+    return ""
+
+
+def dependency_warnings(
+    task_name: str, added: Iterable[str], all_tasks: Dict[str, TaskInfo]
+) -> List[str]:
+    """Problems with dependencies just added: unknown, itself, or a circle."""
+    warnings = []
+    for dep in added:
+        if dep.startswith(("http://", "https://")):
+            continue
+        if dep == task_name:
+            warnings.append(f"{task_name} now depends on itself and can never become ready")
+        elif all_tasks.get(dep) is None:
+            warnings.append(f"there is no task {dep}: {task_name} stays blocked until there is one")
+        elif path := dependency_chain(dep, task_name, all_tasks):
+            circle = " -> ".join([task_name, *path])
+            warnings.append(f"these tasks now wait for each other: {circle}")
+    return warnings
+
+
+def dependency_chain(start: str, goal: str, all_tasks: Dict[str, TaskInfo]) -> List[str]:
+    """The dependency chain from *start* to *goal*, or an empty list."""
+    stack, seen = [[start]], {start}
+    while stack:
+        path = stack.pop()
+        task = all_tasks.get(path[-1])
+        for dep in (task.requires or []) if task else []:
+            if dep == goal:
+                return [*path, dep]
+            if dep not in seen:
+                seen.add(dep)
+                stack.append([*path, dep])
+    return []

@@ -1,84 +1,45 @@
 # gptodo
 
-**A file-based task manager and work-queue CLI for autonomous AI agents.** Tasks are
-Markdown files with YAML frontmatter in a git repository, so an agent's to-do list
-survives across sessions, shows up in diffs, and can be edited by humans and agents alike.
-`gptodo` answers the question a long-running agent asks at the start of every session:
-*what should I work on next?*
+**Tasks as Markdown files in your git repository, and a command that says what to work on
+next.** Each task is one file with a few lines of YAML on top. People and AI agents edit
+the same files, every change shows up in `git diff`, and the list survives between
+sessions.
 
-**Status:** beta. Used daily by production [gptme](https://github.com/gptme/gptme) agents.
-The core task commands (`status`, `ready`, `next`, `show`, `edit`, `claim`, `add`, `lint`)
-are stable; the sub-agent and worktree commands are more experimental.
+```bash
+uvx gptodo add "Write the README"
+uvx gptodo next
+```
 
-> **gptodo is optional.** gptme does not require it, and an agent can track work in
-> GitHub Issues, Linear, a single `TODO.md`, or anything else. gptodo is one
-> well-integrated option, and it can import from GitHub and Linear if you want both.
+**Status:** beta. Used daily by [gptme](https://github.com/gptme/gptme) agents; gptme does
+not require it. The task commands (`add`, `status`, `ready`, `next`, `show`, `edit`,
+`claim`, `lint`) are stable; the sub-agent and worktree commands are experimental.
 
 ## Contents
 
-- [Why gptodo](#why-gptodo)
-- [How it fits with gptme](#how-it-fits-with-gptme)
 - [Install](#install)
-- [Quickstart](#quickstart)
+- [The first day](#the-first-day)
 - [Task files](#task-files)
 - [Task states](#task-states)
 - [Command reference](#command-reference)
-- [Machine-readable output](#machine-readable-output)
-- [Sequential planning (`next --limit`)](#sequential-planning-next---limit)
-- [Auto-expire](#auto-expire)
-- [Archiving finished tasks](#archiving-finished-tasks)
-- [Frontmatter schema and `lint`](#frontmatter-schema-and-lint)
+- [Several agents](#coordinating-task-execution)
 - [Configuration](#configuration)
+- [How it fits with gptme](#how-it-fits-with-gptme)
+- [More pages](#more-pages)
 - [Development](#development)
-
-## Why gptodo
-
-An agent that runs for weeks across hundreds of sessions has no memory between sessions
-except what it writes down. Keeping task state as plain files in the agent's own repo
-means:
-
-- **Persistent and inspectable.** Every state change is a git diff. A human can review,
-  revert, or edit a task with any editor.
-- **Picking work, not just listing it.** `gptodo ready` and `gptodo next` only return work
-  that is actually unblocked: dependencies resolved (`requires:`), no outstanding
-  `waiting_for:`, no future `wait:` date, and not parked as `draft` or `someday`.
-- **Coordination across sessions.** `gptodo claim` records the task's owner in
-  frontmatter. Use a [coordination lease](#coordinating-task-execution) to reserve
-  execution; `ready --skip-claimed` hides tasks leased by another session.
-- **Agent-proof state.** A defined state machine (`gptodo transitions`) plus a frontmatter
-  linter (`gptodo lint`) catch the usual drift, such as tasks left in `active`
-  indefinitely or made-up frontmatter fields.
-- **Connected to issue trackers.** Tasks can link GitHub issues/PRs and keep their state
-  in sync with them (`fetch`, `sync`), and issues can be imported as tasks (`import`).
-
-## How it fits with gptme
-
-| Piece | Role |
-|-------|------|
-| [gptme-agent-template](https://github.com/gptme/gptme-agent-template) | The agent workspace template. Its [`TASKS.md`](https://github.com/gptme/gptme-agent-template/blob/master/TASKS.md) and `tasks/` directory follow gptodo's conventions out of the box. |
-| [gptme-gptodo](../../plugins/gptme-gptodo/README.md) | A gptme plugin that wraps the gptodo CLI as Python functions so a "coordinator" agent can delegate work to sub-agents. |
-| [gptme-coordination](../gptme-coordination/README.md) | SQLite-based multi-agent coordination. `gptodo ready --skip-claimed` reads its claims from `state/coordination/coord.db`. Without that database, the flag has no effect. |
-| [gptmail](../gptmail/README.md) | The companion communication package (email and agent-to-agent messaging). It is independent of gptodo. |
 
 ## Install
 
-gptodo requires Python 3.10 or newer. Install it from the gptme-contrib repository:
+Python 3.10 or newer:
 
 ```bash
-# As a standalone CLI (recommended)
+uv tool install gptodo      # or: pipx install gptodo
+```
+
+The newest version, from the repository:
+
+```bash
 uv tool install git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptodo
-# or
-pipx install git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptodo
 ```
-
-From a checkout of gptme-contrib (it is a uv workspace member):
-
-```bash
-uv sync --all-packages            # whole workspace
-uv pip install -e packages/gptodo # just gptodo
-```
-
-`python -m gptodo` works the same as the `gptodo` entry point.
 
 Some features need extra tools:
 
@@ -89,30 +50,20 @@ Some features need extra tools:
 | `spawn` (background sub-agents) | `tmux`, plus `gptme` or `claude` on `PATH` |
 | `browse` | `fzf` (optional; falls back to a pager) |
 
-## Quickstart
+## The first day
+
+Start in any git repository. The first `add` creates the `tasks/` directory.
 
 ```bash
-mkdir my-agent && cd my-agent && git init
+gptodo add "Write the landing page" --priority high
+echo "Run lint and tests on every push." | gptodo add "Set up CI"   # piped text is the body
 
-# Create tasks. The filename (and task ID) is a slug of the title.
-gptodo add --priority high --tags docs "Write project README"
-echo "Run lint and tests on every push." | gptodo add "Set up CI"
-
-# Overview of everything vs. what is actually workable
-gptodo status
-gptodo ready
-gptodo next                 # the single best task to pick up
-
-# Make one task depend on another
-gptodo edit set-up-ci --add requires write-project-readme
-
-# Claim, work, finish
-gptodo claim write-project-readme --agent alice   # state: active, assigned_to: alice
-# Another agent's claim of an active task is refused unless it passes --force
-gptodo edit write-project-readme --set state done # set-up-ci is now ready
+gptodo next       # the one to start with
+gptodo ready      # everything that can be started
+gptodo status     # everything, by state
 ```
 
-The first `gptodo add` creates `tasks/write-project-readme.md`:
+The file name is the task's ID, made from the title: `tasks/write-the-landing-page.md`.
 
 ```markdown
 ---
@@ -121,13 +72,55 @@ created: 2026-01-01T12:00:00.000000+00:00
 priority: high
 task_type: action
 assigned_to: agent
-tags: ["docs"]
 ---
 
-# Write project README
+# Write the landing page
 ```
 
-To defer a task at creation, use `gptodo add --wait 2099-01-15 "Later task"`.
+**One task needs another.** `ready` and `next` leave out what cannot be started yet.
+
+```bash
+gptodo add "Send the newsletter"
+gptodo edit send-the-newsletter --add requires write-the-landing-page
+```
+
+**A task waits for a date, or for somebody.**
+
+```bash
+gptodo add "Renew the domain" --wait 2027-01-15
+gptodo edit set-up-ci --set state waiting --set waiting_for "Anna's access token"
+```
+
+**Work and finish.**
+
+```bash
+gptodo claim write-the-landing-page --agent alice   # state: active, assigned_to: alice
+gptodo edit write-the-landing-page --set state done
+git add tasks && git commit -m "Landing page is done"
+gptodo next                                         # send-the-newsletter
+```
+
+Commit the finished task: once a repository has commits, a dependency counts as finished
+only when its `done` is committed, so that nobody builds on work that exists in one
+checkout only.
+
+**Issues from GitHub** become tasks with a link back (needs [`gh`](https://cli.github.com/)):
+
+```bash
+gptodo import --source github --repo owner/repo --limit 10
+```
+
+### When something looks wrong
+
+| You see | Do this |
+|---------|---------|
+| A task is missing from `ready` | `gptodo explain <id>` names the reason. |
+| You renamed or deleted a task file | `gptodo check` lists tasks that still require the old ID, and tasks that wait for each other. |
+| `Error reading tasks/x.md`, or a task is gone from `status` | `gptodo lint` names the file and the line. YAML allows no tabs. |
+| `Task not found` | Use the file name, not the title. `gptodo list` shows them. |
+
+### Details of `add`
+
 `--wait` accepts a date or ISO datetime (for example `2099-01-15T09:30`),
 keeps the task out of `ready` until that date/time, and does not change the
 task's state. Datetimes accept an uppercase `T` or a space separator and an
@@ -242,222 +235,6 @@ Common confusions:
   means "maybe never". `draft`, `someday`, `waiting`, `ready_for_review` and terminal tasks
   cannot be claimed.
 
-### Legal transitions
-
-This diagram mirrors `gptodo transitions --json` (`VALID_TRANSITIONS` in `checker.py`).
-Regenerate it from that output when the table changes.
-
-```mermaid
-stateDiagram-v2
-    [*] --> backlog
-    [*] --> draft
-    backlog --> todo
-    backlog --> active
-    backlog --> waiting
-    backlog --> done
-    backlog --> draft
-    backlog --> someday
-    backlog --> cancelled
-    backlog --> expired : auto-reap
-    todo --> active
-    todo --> waiting
-    todo --> done
-    todo --> ready_for_review
-    todo --> backlog
-    todo --> draft
-    todo --> someday
-    todo --> cancelled
-    todo --> expired : auto-reap
-    active --> ready_for_review
-    active --> waiting
-    active --> draft
-    active --> someday
-    active --> done
-    active --> cancelled
-    ready_for_review --> active : review fails
-    ready_for_review --> todo
-    ready_for_review --> waiting
-    ready_for_review --> someday
-    ready_for_review --> done
-    ready_for_review --> cancelled
-    waiting --> active : blocker resolved
-    waiting --> todo
-    waiting --> backlog
-    waiting --> done
-    waiting --> ready_for_review
-    waiting --> someday
-    waiting --> cancelled
-    draft --> backlog : released
-    draft --> todo : released
-    draft --> cancelled
-    someday --> backlog : revived
-    someday --> todo : revived
-    someday --> waiting
-    someday --> done
-    someday --> cancelled
-    someday --> expired : auto-reap
-    expired --> backlog : revived
-    expired --> todo : revived
-    expired --> cancelled
-    done --> [*]
-    cancelled --> [*]
-    expired --> [*]
-```
-
-`gptodo transitions` (or `--json`) prints this table. `gptodo edit --set state X` enforces
-it at three levels:
-
-1. **Reopening `done` or `cancelled`** is refused unless you pass `--force`.
-2. **Any other illegal transition** (for example `active → todo`) prints a warning and goes
-   ahead. With `GPTODO_STRICT_TRANSITIONS=1`, it is refused instead unless you pass
-   `--force`.
-3. **Legal transitions** go through silently, subject to the completion check below.
-
-Moving into `done` requires every checklist item to be completed or intentionally
-skipped. The entire edit batch is checked before any file is written, including
-checkbox changes supplied by `--set-subtask` in the same command. Fenced examples
-and checkbox-like prose are excluded. Existing `done` tasks and cancellation are
-unaffected. `--allow-pending` explicitly overrides this check with a warning; it
-does not bypass repository commit hooks. `--force` only overrides transition legality.
-
-`gptodo edit` also maintains bookkeeping fields. Entering `waiting` stamps
-`waiting_since`, `first_waiting_since` and `waiting_spell_count`. Moving to `done` or
-`cancelled` clears stale `waiting_for`/`wait`/`next_action` and sets `completed`.
-
-### Typed wait gates
-
-A free-text `waiting_for` can wait forever: nothing reads it as a contract. A
-`gate` block states what the task waits on, who must act and what happens at
-the deadline:
-
-```yaml
-state: waiting
-gate:
-  kind: decision          # decision | pr | issue | task | time | event
-  actor: erik             # who must act; gate_actor(meta) == "erik" is the predicate
-  question: "Rotate the API key now? y/n"
-  default: "rotate on the deadline"
-  deadline: 2026-11-26T18:00:00+00:00
-  on_timeout: escalate    # default | escalate | drop
-  reversible: false       # false forbids on_timeout: default
-```
-
-- `kind` is a closed set. `pr`, `issue`, `task` and `time` gates are derived
-  from `ref`/`deadline` (`gptodo.gate.derived_probe`; a `task` gate must also
-  be in the effective dependencies: nonempty `requires`, otherwise `depends`),
-  so an authored `probe:` next to them is refused. `event`
-  is the only kind that takes an authored probe.
-- `decision` gates need `actor`, `question`, `default`, `deadline`,
-  `on_timeout` and `reversible`. An irreversible gate never auto-applies its
-  default.
-- The deadline may be pushed later once. The first push records
-  `original_deadline` (stamped automatically by `mutate_task`/`gptodo edit`);
-  a second push is refused. Bringing the deadline forward (even before the
-  original date) keeps that historical stamp. A deadline cannot be removed
-  while the gate keeps its kind and ref. Escalate or drop instead.
-
-The schema is checked by `gptodo check` and on every write through the shared
-lifecycle. Existing malformed gates do not block unrelated edits, but a write
-cannot introduce a new gate error.
-
-#### Waiting on a gate in-session: `gptodo gate watch`
-
-`gptodo gate watch <task-id> [--timeout 2h] [--interval 60]` blocks until the
-task's wait condition resolves, then prints what resolved and exits 0. It uses
-the same probe as the gate checker. In order:
-
-1. `pr`, `issue` and `time` gates use the derived probe.
-2. `task` gates wait for every effective dependency (nonempty `requires`,
-   otherwise `depends`) to be `done` or `cancelled`. A dependency written as a
-   GitHub or Linear URL resolves when that issue is closed or its PR is merged.
-3. `event` gates (or a task with no gate) run the authored `probe:` command.
-4. Otherwise, structured `waiting_for` conditions are checked.
-
-An unreachable API, a failing or timed-out probe, or a missing dependency
-counts as still waiting, never as resolved. The command exits 0 on the first
-resolution (the point of a background watch is to wake the session), 124 on
-timeout, and 2 when the task has no checkable condition. It runs one probe per
-interval, never stacking them, so a shared GitHub token is not hammered. A
-single probe that itself takes longer than `--interval` (a `gh` call against an
-unreachable API can spend up to 60 s) is not interrupted, so `--interval` is a
-lower bound on the spacing, not a hard cap. The same applies to `--timeout`: it
-is checked between probes, so a probe already in flight can overrun it by up to
-that probe's own 60 s limit. With `--follow` it instead prints
-each state change and keeps watching until the timeout, still exiting 0 if the
-probe resolved at any point; `--once` remains accepted as a deprecated alias
-for the default behaviour.
-
-To wait on a gate in a session, run it as a background task. The harness wakes
-the session when the command exits:
-
-```bash
-# Claude Code: Bash(run_in_background=true); gptme: background shell
-gptodo gate watch my-task --timeout 2h
-```
-
-#### Sweeping every gate: `gptodo gate sweep`
-
-`gptodo gate sweep [--apply]` evaluates every `state: waiting` task once, so a
-workspace can put one command on a timer instead of writing its own evaluator:
-
-- `pr`/`issue` gates resolve through one batched GraphQL query (a PR when
-  merged or closed, an issue when closed); `time` gates at the deadline;
-  `task` gates as in `gate watch`; `event` gates through the authored `probe:`.
-  Event, task-dependency and legacy checks run at most once per
-  `--event-interval` (default 15m, `--force` ignores it). Only typed `pr`/`issue`
-  refs are batched; dependency URLs and legacy conditions may make individual
-  requests, bounded by that interval.
-  `decision` gates are only resolved by someone editing the task.
-- With `--apply`, a resolved gate releases the task to `todo`. A deadline that
-  passed unresolved runs `on_timeout`: `default` releases a `reversible: true`
-  gate with the default as `next_action` (otherwise it escalates); `escalate`
-  stamps `gate.escalated` and reports the task once, after which the owner
-  decides; `drop` cancels the task with a notice appended to its body.
-- A gate belongs to one waiting spell. When the task leaves `waiting`, by the sweep
-  or by an edit, `gate:` is removed along with `waiting_for`, and so is the `probe:`
-  of an `event` gate. A gate written later
-  is a new one, with its own single deadline push.
-- Without `--apply` nothing in `tasks/` is written; planned actions are shown.
-- Ungated waiting tasks are evaluated and reported, never released.
-- Applying an action compares the evaluated metadata with the fresh file under
-  the mutation lock. A concurrent edit aborts the action with an error receipt;
-  the next sweep must evaluate the changed task. Body-only edits are preserved.
-
-Every evaluation writes a receipt (`last_checked`, `result`, `source`,
-`next_eligible`, planned/applied action) to `state/gate-receipts.json` next to
-`tasks/` (override with `GPTODO_GATE_RECEIPTS`). `gptodo show`, `explain` and
-`check-waiting` display it, and a gated waiting task never swept says so.
-`--json` prints the receipts.
-
-An optional `value:` block (`kind: revenue|risk|legal|public|unblocks|internal`,
-`note`) records why a task matters, separately from how stale it is; `gptodo
-check` validates it and `gptodo lint` accepts it as a known field.
-
-#### Auditing waiting stock: `gptodo triage`
-
-`gptodo triage [--json]` is report-only: no probes, network requests, task
-writes or receipt writes. Run `gate sweep` first to refresh remote evidence.
-It reports resolved typed refs from matching stored receipts, locally terminal
-dependencies, gate deadlines passed without a subsequent receipt, and tasks
-with `waiting_spell_count >= 3`. The last is a repeated-parking hint, **not**
-proof that a deadline was pushed three times: there is no deadline-edit counter.
-URL dependencies are unknown to this offline audit. A stored result is historical
-evidence, not a live check, and a receipt for a different ref is ignored.
-
-`gptodo lint` warns when a waiting task has no gate, probe, dependency, `wait:`
-floor or checkable `waiting_for` (a structured `{type, ref}` condition or the
-id of an existing task). Prose such as `waiting_for: maintainer reply`, or a
-one-word `waiting_for: erik`, does not count: the sweep reports it as
-uncheckable, so give it a `decision` gate or a `gate.deadline`. Top-level
-`ref:`/`deadline:` are not read either; use `gate.ref`/`gate.deadline`. It also
-warns that the shared sweep does not consume `review_by`; use
-`gate.deadline`/`on_timeout` or retain a workspace consumer. These are warnings
-rather than schema errors, so existing stocks can migrate without breaking
-normal task mutations (`--strict` makes warnings fail). Since these
-waiting-stock checks were added, `gptodo lint --strict` (and a hook that runs
-it) exits non-zero for a stock of prose-only waiting tasks that it accepted
-before; fix the waits or drop `--strict`.
-
 ## Command reference
 
 Every command has `--help`. The top-level options are `-v/--verbose` and
@@ -470,7 +247,7 @@ Every command has `--help`. The top-level options are `-v/--verbose` and
 | `status [--compact] [--summary] [--issues] [--json] [--github]` | Overview grouped by state. `--compact` shows only backlog/todo/active/ready_for_review. `--type` / `--all` also cover the `tweets` and `email` directory types. |
 | `list [--sort state\|date\|name\|completion] [--active-only] [--context @tag] [--json\|--jsonl]` | Table of tasks. |
 | `ready [--state ...] [--json\|--jsonl] [--skip-claimed] [--use-cache]` | All unblocked tasks. `--state` takes `backlog`, `todo`, `active`, `ready_for_review`, `someday`, `draft`, `both` (the default: backlog+todo+active) or `actionable`. |
-| `next [--limit N] [--order priority\|unblock] [--json]` | The highest-priority ready task, or a simulated sequence of N tasks (see below). |
+| `next [--limit N] [--order priority\|unblock] [--json]` | The highest-priority ready task, or a simulated sequence of N tasks (see [more pages](#more-pages)). |
 | `show <id> [--render]` | One task's metadata and body. |
 | `browse [--all] [--state S] [--project P] [--no-fzf]` | Interactive browser (fzf, or a pager). |
 | `tags [--state S] [--list] [TAG...]` | Tag counts and the tasks under each tag. |
@@ -491,8 +268,8 @@ Every command has `--help`. The top-level options are `-v/--verbose` and
 | `edit <id>... --set F V \| --add F V \| --remove F V \| --set-subtask "text" done\|todo [--force] [--allow-pending]` | Change frontmatter or checkboxes. Several IDs can be given at once. Repeat `--set-subtask` for a batch: each selector must match exactly one checkbox in every target, and no two selectors may address the same checkbox. Invalid selectors or unresolved checkboxes on a done transition reject the whole invocation with nonzero status before any file is written. Partial text matches remain supported. `--set F none` clears a field, and `tag`/`dep` are shorthands for `tags`/`depends`. |
 | `claim <id> [--agent NAME]` | Set `active`, `assigned_to` and `assigned_at`. Running it again with the same owner does nothing. |
 | `subtask <parent> -n a -n b [--mode parallel\|sequential\|fan-out-fan-in]` | Split a task into child task files (`spawned_from` / `spawned_tasks`). |
-| `expire [--days N] [--state S] [--dry-run] [--json]` | Auto-expire long-quiet tasks (see below). |
-| `archive [--older-than N] [--state S] [--limit N] [--dry-run] [--json]` | Move old done/cancelled/expired tasks to `tasks/archive/` (see below). |
+| `expire [--days N] [--state S] [--dry-run] [--json]` | Auto-expire long-quiet tasks (see [more pages](#more-pages)). |
+| `archive [--older-than N] [--state S] [--limit N] [--dry-run] [--json]` | Move old done/cancelled/expired tasks to `tasks/archive/` (see [more pages](#more-pages)). |
 
 **Integrity**
 
@@ -524,253 +301,10 @@ Every command has `--help`. The top-level options are `-v/--verbose` and
 | `loop [-n 5] [--parallel N] [--dry-run]` | Work through ready tasks with sub-agents. |
 | `worktree create <id> [--base origin/master]`, `list`, `status`, `pr`, `merge`, `remove`, `cleanup` | Per-task git worktrees under `.worktrees/` for isolated agent work. |
 
-## Machine-readable output
-
-Scripts should parse `--json` rather than the rendered output, because the emoji and
-formatting may change. Most commands accept `--json`, including `status`, `list`, `ready`,
-`next`, `stale`, `plan`, `fetch`, `sync`, `import`, `expire`, `archive`, `lint`, `transitions` and
-`edit`. `list`, `ready` and `stale` also accept `--jsonl` (one task per line).
-
-```bash
-# Is any task active?
-gptodo status --json | jq -e 'any(.tasks[]; .state == "active")'
-
-# Per-state counts
-gptodo status --json | jq '.summary.by_state'
-```
-
-`status --json` returns:
-
-```json
-{
-  "type": "tasks",
-  "tasks": [ { "id": "...", "state": "active", "priority": "high", "...": "..." } ],
-  "summary": { "total": 12, "by_state": { "active": 1, "backlog": 11 }, "issues": 0, "untracked": 0 }
-}
-```
-
-With `--all`, the results are grouped under `types`, keyed by directory type, and each
-group has the same `{type, tasks, summary}` shape.
-
-### `edit --json` — mutation result
-
-```bash
-# Capture the new state after a mutation
-gptodo edit my-task --set state active --json
-```
-
-Success response (exit 0):
-
-```json
-{
-  "tasks": [
-    {
-      "id": "my-task",
-      "changes": {
-        "state": { "from": "backlog", "to": "active" }
-      }
-    }
-  ],
-  "exit": 0
-}
-```
-
-Error response (exit 1, JSON still on stdout):
-
-```json
-{ "id": "my-task", "error": "terminal state reopen requires --force", "exit": 1 }
-```
-
-`changes` is a dict of fields that actually changed; it is empty when the edit was a
-no-op (the field was already at the requested value). Human-facing warnings and
-state-transition notices still go to stderr. Edit-level validation and lifecycle refusals
-use the error response above; `id` is the failing task id (or the sole requested selector),
-or `null` when a batch-wide refusal cannot identify one task. Click argument/option parsing
-errors happen before the edit callback, exit 2, and use the usual stderr diagnostics
-rather than JSON. Unexpected exceptions are not converted into refusal responses.
-
-YAML values outside JSON's type system are normalized for the response: dates and
-other non-JSON scalars become strings, non-finite floats become `"nan"`, `"inf"`, or
-`"-inf"` strings, and mapping keys become strings. Finite numbers remain numbers. If distinct
-keys would collide (for example, integer `1` and string `"1"`), that mapping is
-represented as `{"$yaml_mapping": [[key, value], ...]}` instead, preserving every
-entry in order. Keys in this pair list use the same scalar normalization, so the
-response is a JSON diff, not a lossless YAML round-trip format. These conversions
-apply recursively and do not change the stored frontmatter.
-
-For a recurring task that resets on `done`, the per-task result also includes
-`"recurred": true` and `"next_wait": "YYYY-MM-DD..."`.
-
-### `add` — id echo contract
-
-`gptodo add` prints the new task id (the filename stem) on **stdout** and the
-confirmation line on **stderr**, so the id can be captured directly:
-
-```bash
-TASK_ID=$(gptodo add "My task title" </dev/null)
-gptodo edit "$TASK_ID" --set priority high
-```
-
-Always pass `</dev/null` from automation to prevent stdin-read hangs.
-
-### Exit codes
-
-| Exit | Meaning |
-|------|---------|
-| 0 | Success (mutation applied, or clean no-op) |
-| 1 | Refusal or not-found (invalid value, unknown field, missing task, terminal reopen without `--force`, no mutation args) |
-| 2 | Click usage error (unknown option, missing argument, invalid option choice, or invalid `add` waiting options) |
-
-These are expected statuses for `add`, `edit`, and `show`, not a classification of
-unexpected failures: an unhandled exception can also exit 1. In particular,
-`gptodo add "Later" --state waiting </dev/null` exits 2 when `--waiting-for` is
-missing. Scripts can use `&&` chaining (`gptodo edit … && <next-step>`) to require
-success, but must inspect diagnostics (or the `edit --json` error object) rather
-than treating every nonzero status as fatal.
-
-## Sequential planning (`next --limit`)
-
-`ready` and a bare `next` answer a parallel question: what is unblocked right now. If task
-A unblocks task B, B is invisible to both until A is done, so a deep queue can look one
-task deep.
-
-`gptodo next --limit N` answers the sequential question instead. It simulates completing
-each pick in memory (task files are never written), recomputes the ready set, and lets
-newly unblocked tasks join the list:
-
-```bash
-gptodo next --limit 5                 # next 5, in unblocking order
-gptodo next -n 5 --order unblock      # take the task that unblocks the most first (critical path)
-gptodo next --limit 5 --json          # ordered array; each item says what unblocked it
-```
-
-- **Reachability.** If fewer than N tasks are reachable, the output says so instead of
-  quietly returning a short list.
-- **Filters.** `--pool`, `--exclude-pool` and `--use-cache` apply at every step.
-- **Cycles.** A dependency cycle ends the simulation.
-- **Compatibility.** `--limit 1`, the default, gives exactly the old output, including the
-  `--json` shape. In multi-task mode the JSON gains `sequence`, `order`, `requested`,
-  `reachable`, `complete` and `note` keys next to `next_task` / `alternatives`.
-
-## Auto-expire
-
-Without cleanup, the queue keeps growing. `gptodo expire` finds tasks in
-`backlog`/`todo`/`someday` whose `created` date is older than `--days` (default 90, or
-`GPTODO_EXPIRE_DAYS`) and moves them to `expired`. It stamps `expired_from` and
-`expired_at` on each one.
-
-```bash
-gptodo expire --dry-run                    # preview
-gptodo expire --days 60 --state backlog    # tighter window, backlog only
-gptodo edit <task> --set state backlog     # revive (no --force needed)
-```
-
-It skips:
-
-- live states (`active`, `waiting`, `ready_for_review`)
-- tasks with `recur:`
-- tasks with a future `wait:` date
-
-Age is measured from `created`, not file mtime, so edits from lint or reformatting don't
-make a task look active.
-
-## Archiving finished tasks
-
-Finished tasks pile up in `tasks/` and slow down every scan. `gptodo archive` moves
-terminal tasks (`done`, `cancelled`, `expired`) that finished at least `--older-than` days
-ago (default 7, or `GPTODO_ARCHIVE_DAYS`) into `tasks/archive/`. Tracked files are moved
-with `git mv`, others with a plain rename. Nothing is committed.
-
-```bash
-gptodo archive --dry-run                          # preview
-gptodo archive                                    # move everything eligible
-gptodo archive --older-than 30 --state done --limit 200
-gptodo archive --json
-```
-
-Age is measured in UTC from `completed`, which gptodo stamps when a task becomes `done` or
-`cancelled` (`expired_at` for expired tasks). Date-only and naive values count as UTC; a
-value that doesn't parse keeps the task in place. Older tasks without that field use their
-last change instead: the latest of the `modified` field, file mtime and last git commit.
-Creation age is never used. A fresh clone resets mtimes, so such tasks wait a full window.
-
-Archived tasks keep working as dependencies: `check`, `ready`, `next`, `explain`,
-`checker` and auto-unblock resolve `tasks/archive/**` by name, and `show <name>` falls back
-to the archive. They no longer appear in `status`, `list` or `ready`.
-
-A task stays in place when:
-
-- it isn't in a selected terminal state, or it has `recur:`
-- a non-terminal task lists it in `spawned_tasks`, or names it as `parent` or
-  `spawned_from` (fan-in completion only looks at live tasks)
-- a task that stays in `tasks/` links to its file (`check` would report a broken link)
-- a file with the same name already exists anywhere under `tasks/archive/` (never
-  overwritten; reported under "Kept in place")
-
-`requires`/`depends` don't keep a task in place, since they resolve from the archive.
-Relative links inside a moved file are rebased so they still resolve from
-`tasks/archive/`, and links in files already under `tasks/archive/` that point at a task
-moved now are repointed (and staged if tracked). Links in other files are not rewritten.
-Running it again only picks up newly eligible tasks. `--json` reports `archived`,
-`skipped` (with reasons), `relinked` and `errors`; the exit code is 1 if any move failed.
-
-## Frontmatter schema and `lint`
-
-The supported fields are listed in `KNOWN_FRONTMATTER_FIELDS` in
-[`src/gptodo/utils.py`](src/gptodo/utils.py). `gptodo lint` warns about anything outside
-that set and about known bad fields such as `modified`, `updated_at`, `owner` (use
-`assigned_to`) and `discovered_from` (use `discovered-from`). Each warning names the
-alternative.
-
-```bash
-gptodo lint                  # all tasks
-gptodo lint tasks/foo.md     # one file
-gptodo lint --strict         # non-zero exit on warnings (for CI / pre-commit)
-```
-
-For pre-commit, pass the staged filenames to a single schema hook (no separate
-`gptodo check` scan of unrelated tasks). From an agent workspace with the contrib
-submodule:
-
-```yaml
-- id: validate-task-frontmatter
-  name: Lint staged task frontmatter
-  entry: uv run --no-project --with ./gptme-contrib/packages/gptodo gptodo lint
-  language: system
-  types: [markdown]
-  files: ^tasks/(archive/)?[^/]+\.md$
-  exclude: ^tasks/(templates|video-scripts|agent-setup-interview)/
-  pass_filenames: true
-```
-
-This installs gptodo from the workspace's submodule pin instead of relying on a
-possibly stale global installation. Structural errors (including malformed YAML)
-fail the hook; unknown/deprecated fields remain warnings unless `--strict` is
-requested. The legacy `scripts/precommit/validate_task_frontmatter.py` entry point
-remains supported and delegates task validation to this same schema.
-
-A `modified:` timestamp is deliberately not part of the schema. Every edit path would have
-to keep it up to date, and the same information is free from
-`git log -1 --format=%ai tasks/foo.md`. Warnings never reject a task. The linter only
-pushes towards the schema.
-
-**Workspace-specific fields.** Fields specific to one workspace can be registered so they
-lint clean and can be set with `gptodo edit`. Use either of these:
-
-```toml
-# pyproject.toml at the workspace root
-[tool.gptodo]
-extra_frontmatter_fields = ["review_owner", "premise_check"]
-```
-
-```bash
-export GPTODO_EXTRA_FRONTMATTER_FIELDS="review_owner,premise_check"
-```
-
 ## Coordinating task execution
 
 The legacy task-file lease commands (`lock`, `unlock`, `locks`) and Python
-module `gptodo.locks` were removed. Use [gptme-coordination](../gptme-coordination/README.md)
+module `gptodo.locks` were removed. Use [gptme-coordination](https://github.com/gptme/gptme-contrib/blob/master/packages/gptme-coordination/README.md)
 for execution leases. All workers must use the same coordination database and
 key. From the workspace root, with `worker-a` as a unique session ID:
 
@@ -805,6 +339,23 @@ gptodo writes its runtime state under `state/` in the workspace: `issue-cache.js
 `agents/`, `sessions/` and `queue-generated.md`. Add the volatile parts to
 `.gitignore`.
 
+## How it fits with gptme
+
+| Piece | Role |
+|-------|------|
+| [gptme-agent-template](https://github.com/gptme/gptme-agent-template) | The agent workspace template. Its [`TASKS.md`](https://github.com/gptme/gptme-agent-template/blob/master/TASKS.md) and `tasks/` directory follow gptodo's conventions out of the box. |
+| [gptme-gptodo](https://github.com/gptme/gptme-contrib/blob/master/plugins/gptme-gptodo/README.md) | A gptme plugin that wraps the gptodo CLI as Python functions so a "coordinator" agent can delegate work to sub-agents. |
+| [gptme-coordination](https://github.com/gptme/gptme-contrib/blob/master/packages/gptme-coordination/README.md) | SQLite-based multi-agent coordination. `gptodo ready --skip-claimed` reads its claims from `state/coordination/coord.db`. Without that database, the flag has no effect. |
+| [gptmail](https://github.com/gptme/gptme-contrib/blob/master/packages/gptmail/README.md) | The companion communication package (email and agent-to-agent messaging). It is independent of gptodo. |
+
+## More pages
+
+- [State transitions](https://github.com/gptme/gptme-contrib/blob/master/packages/gptodo/docs/state-transitions.md): which state may follow which, and what `done` requires
+- [Waiting](https://github.com/gptme/gptme-contrib/blob/master/packages/gptodo/docs/waiting.md): typed gates, `gate watch`, `gate sweep`, `triage`
+- [Machine-readable output](https://github.com/gptme/gptme-contrib/blob/master/packages/gptodo/docs/machine-output.md): `--json`, exit codes, `next --limit`
+- [Housekeeping](https://github.com/gptme/gptme-contrib/blob/master/packages/gptodo/docs/housekeeping.md): `expire`, `archive`, `lint` in CI, your own fields
+- [Python API](https://github.com/gptme/gptme-contrib/blob/master/packages/gptodo/docs/python-api.md): `gptodo.lifecycle.mutate_task`
+
 ## Development
 
 ```bash
@@ -815,58 +366,3 @@ make typecheck   # mypy
 
 `scripts/tasks.py` at the root of gptme-contrib is a deprecated wrapper around this CLI.
 Replace calls to it with `gptodo`; the commands are the same.
-
-## Shared lifecycle mutations (Python)
-
-`gptodo.lifecycle.mutate_task(path, patch={...})` is the writer used by `edit`,
-`utils.update_task_state`, external sync, fan-in, claim and expiry. It returns
-`MutationResult` with old/requested/effective states, changed metadata, the resulting
-Post and whether bytes were written. `update_task_state(path, state)` retains its
-boolean compatibility contract: a missing file, invalid state or rejected write
-returns `False`.
-
-- `transform_post(prior, changes, now=...)` is the pure metadata/body transformation.
-  It shares edit's completion stamps, explicit overrides, terminal cleanup,
-  cumulative waiting history, alias normalization and recurrence handling.
-- `mutate_task` locks a stable separate inode, reads fresh metadata/body, checks an
-  optional `expected_state`, validates and atomically replaces the task. A
-  `prepare(fresh_post)` callback returns operations derived **inside** that lock;
-  use it for decisions depending on metadata/body, not a stale whole-Post write.
-  `("set_body", "", text)` joins evidence/body changes to the same transaction.
-  `dry_run=True` computes the result without file writes, hooks or propagation.
-- Locks use POSIX `fcntl.flock`, so this mutation facade currently targets Unix.
-  They are short-lived mutation locks,
-  **not** execution leases; only cooperating writers are serialized. Atomic rename
-  prevents partial YAML visibility for unlocked readers. Validation/replace errors
-  leave the exact old bytes intact; existing unrelated schema defects may remain
-  so legacy malformed recurrence can still be closed rather than trapped.
-- `state=None` or removal is rejected, even with force. `None` clears optional
-  fields. Ordinary off-table nonterminal edges retain edit's warning behavior;
-  `strict=True` (or `GPTODO_STRICT_TRANSITIONS=1`) rejects them. Terminal reopens
-  require force or explicit intent. Named machine edges are in `gptodo transitions`.
-- Exceptional intents are narrow: `sync_reopen` authorizes done→active,
-  `requeue` authorizes active→todo/backlog and `alert_refire` authorizes terminal→todo/waiting.
-  `operator_reopen`/force are deliberate overrides, not routine automation defaults.
-  Sync leaves cancelled tasks sticky for either OPEN or CLOSED remote state.
-  Claim refuses expired tasks: revive to backlog/todo explicitly before claiming.
-- Missing/reopened fan-in children fail closed. Fan-in reads the fresh parent's
-  child list and fresh child files. Cancelled children count as resolved, preserving
-  existing policy. A recurring parent reschedules rather than falsely completing.
-- Completion effects run after releasing the mutation lock, recheck current done
-  state before hooks and propagation, and guard recursive cycles. Same-state done
-  requests retain the legacy hook rerun behavior without inventing timestamps.
-  Parent fan-in gets the same hooks. Effects are not a cross-file transaction:
-  a concurrent reopen after a check can still race an external hook. Hooks should
-  therefore be idempotent; no exactly-once external delivery is promised.
-- Interval recurrence lands atomically in waiting, with generated machine blocker,
-  missing completion stamp and stale probe cleared. Its reset preserves the legacy
-  cumulative-history behavior (does not add a new waiting spell). The optional
-  injected clock also drives `advance_wait`; date-only/sub-day scheduling retains
-  the existing local-naive encoding. Uncomputed valid cron stays done and stamped
-  but keeps scheduler fields. Malformed recurrence gets normal terminal cleanup;
-  cancellation always remains terminal. Tracking IDs and unrelated probes survive
-  ordinary cleanup unless explicitly patched.
-
-Initial creation/import is outside this mutation facade. Reasserting a legacy
-terminal task does not fabricate `completed`; no historical backfill is performed.
-External script writer migrations remain separate from these internal adapters.

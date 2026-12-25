@@ -2380,7 +2380,10 @@ def resolve_tasks(task_ids: List[str], tasks: List[TaskInfo], tasks_dir: Path) -
             task = next((t for t in tasks if t.name == task_id), None)
 
         if not task:
-            raise ValueError(f"Task not found: {task_id}")
+            from gptodo.hints import not_found_detail  # hints imports this module
+
+            detail = not_found_detail(task_id, tasks_dir)
+            raise ValueError(f"Task not found: {task_id}{detail}")
         matched_tasks.append(task)
 
     return matched_tasks
