@@ -24,8 +24,8 @@ OPENAI_API_KEY=sk-... uv run --no-sync gptme-voice-server --host 127.0.0.1 --ena
 
 Open <http://localhost:8080/browser>, click **Connect**, allow the microphone,
 wait for "Connected — speak freely", and ask "What is on my task list?". You can
-talk over the agent to interrupt it. Say goodbye or click **Disconnect** to hang
-up.
+talk over the agent to interrupt it; use headphones if it interrupts itself
+because the microphone hears it. Say goodbye or click **Disconnect** to hang up.
 
 - **It can act.** The agent answers questions about the workspace and does small
   jobs by running gptme there, without asking for confirmation. Anyone who can

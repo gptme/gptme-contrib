@@ -46,3 +46,15 @@ def test_a_key_only_the_subagent_sees_keeps_the_preset(monkeypatch, tmp_path, wh
         monkeypatch.setenv("GPTME_VOICE_SUBAGENT_PATH", "/opt/my-gptme")
     bridge = GptmeToolBridge(workspace=str(tmp_path))
     assert bridge.model_fast == GptmeToolBridge.MODEL_FAST
+
+
+def test_a_broken_gptme_toml_does_not_end_the_call(monkeypatch, tmp_path):
+    for name in ("MODEL", "MODEL_FAST", "PATH"):
+        monkeypatch.delenv(f"GPTME_VOICE_SUBAGENT_{name}", raising=False)
+    monkeypatch.setattr(
+        gptme.config,
+        "get_config",
+        lambda: type("C", (), {"get_env": lambda *_: None})(),
+    )
+    (tmp_path / "gptme.toml").write_text("not [ toml")
+    assert GptmeToolBridge(workspace=str(tmp_path)).model_fast is None

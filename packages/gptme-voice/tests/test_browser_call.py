@@ -1392,3 +1392,18 @@ def test_a_refused_key_is_said_on_the_page(
     assert len(errors) == 1
     assert "refused the API key" in errors[0]["message"]
     assert "sk-secret" not in errors[0]["message"]
+
+
+def test_other_failures_do_not_show_their_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = VoiceServer(enable_browser_transport=True)
+    websocket = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
+
+    class _BrokenClient(_FakeRealtimeClient):
+        async def connect(self) -> None:
+            raise OSError("cannot read /home/me/secret")
+
+    _run_browser_call(monkeypatch, server, websocket, _BrokenClient())
+    assert "The call failed" in websocket.text_messages[-1]
+    assert "/home/me" not in "".join(websocket.text_messages)

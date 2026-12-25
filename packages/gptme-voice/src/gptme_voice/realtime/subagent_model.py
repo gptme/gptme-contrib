@@ -40,5 +40,9 @@ def _has_openrouter_key(workspace: str | None) -> bool:
 
     if get_config().get_env("OPENROUTER_API_KEY"):
         return True
-    project = get_project_config(Path(workspace), quiet=True) if workspace else None
+    try:
+        project = get_project_config(Path(workspace), quiet=True) if workspace else None
+    except Exception as exc:  # a broken gptme.toml must not end the call
+        logger.warning("Could not read the gptme.toml of %s: %s", workspace, exc)
+        return False
     return bool(project and project.env.get("OPENROUTER_API_KEY"))

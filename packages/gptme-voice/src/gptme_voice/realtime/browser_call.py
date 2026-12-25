@@ -769,13 +769,14 @@ async def _close_revoked(websocket) -> None:
 
 async def _send_error(websocket, reason: str) -> None:
     """Tell the page why its call failed; otherwise only the log knows."""
+    # Our own words only: *reason* may hold part of the key, or a path or URL, and
+    # whoever reaches the port can open the page.
     if "api key" in reason.lower().replace("_", " ") or "HTTP 401" in reason:
-        # Our own words: the provider's repeat part of the key.
         message = (
             "The voice provider refused the API key. Check it and restart the server."
         )
     else:
-        message = f"The call failed: {reason or 'see the server log'}"
+        message = "The call failed. The server log says why."
     try:
         await websocket.send_text(json.dumps({"type": "error", "message": message}))
     except Exception:
