@@ -6,8 +6,11 @@ from gptme_voice.realtime import server as server_mod
 
 
 @pytest.fixture
-def no_run(monkeypatch):
+def no_run(monkeypatch, tmp_path):
     started = []
+    # Not the developer's own voice settings, nor their call-state directory.
+    settings = {"GPTME_VOICE_STATE_DIR": str(tmp_path / "state")}
+    monkeypatch.setattr(server_mod, "_get_config_env", settings.get)
     monkeypatch.setattr(server_mod.VoiceServer, "run", lambda self: started.append(1))
     return started
 

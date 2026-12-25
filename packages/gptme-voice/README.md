@@ -13,8 +13,8 @@ integrations (Twilio phone calls, callbacks, cross-agent handoff, physical
 
 You need [uv](https://docs.astral.sh/uv/)
 (`curl -LsSf https://astral.sh/uv/install.sh | sh`), an OpenAI API key, and an
-agent workspace, for example a clone of
-[gptme-agent-template](https://github.com/gptme/gptme-agent-template).
+agent workspace. No agent yet? Take the template:
+`git clone --recurse-submodules https://github.com/gptme/gptme-agent-template`.
 
 ```bash
 git clone https://github.com/gptme/gptme-contrib && cd gptme-contrib
@@ -41,9 +41,9 @@ up.
 - **Your `gptme.toml` settings.** Prompt files load as they are. If the agent's
   `gptme.toml` sets `[env]`, MCP servers or plugins, run `gptme` once in the
   workspace and approve them; until then its jobs run without them.
-- **Afterwards**, the call's transcript is in `/tmp/gptme-voice-call-state/archive/`
-  (`GPTME_VOICE_STATE_DIR` moves it), and each job is a normal gptme
-  conversation.
+- **After you hang up**, the call's transcript is in
+  `/tmp/gptme-voice-call-state/archive/` (`GPTME_VOICE_STATE_DIR` moves it),
+  and each job is a normal gptme conversation.
 
 ## How it fits
 
