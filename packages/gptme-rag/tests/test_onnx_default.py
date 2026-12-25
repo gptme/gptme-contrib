@@ -78,3 +78,55 @@ def test_auto_index_rebuilds_with_sentence_when_stored_model_unavailable(
     assert indexer.recreated_reason is not None
     assert "modernbert" in indexer.recreated_reason
     assert (indexer.collection.metadata or {}).get("embedding_model") == "default"
+
+
+def _seed_modernbert_collection(persist_dir: Path) -> None:
+    import chromadb
+    from chromadb.config import Settings
+
+    client = chromadb.PersistentClient(
+        path=str(persist_dir),
+        settings=Settings(allow_reset=True, is_persistent=True, anonymized_telemetry=False),
+    )
+    col = client.create_collection(
+        name="default",
+        metadata={"embedding_model": "modernbert", "embedding_backend": "modernbert"},
+    )
+    col.add(ids=["kept"], embeddings=[[0.1] * 768], documents=["modernbert content"])
+
+
+def test_status_without_torch_keeps_a_modernbert_index(tmp_path: Path, monkeypatch):
+    """`status` is read-only: a missing torch extra must not delete the index."""
+    from click.testing import CliRunner
+
+    from gptme_rag import cli as cli_mod
+
+    persist_dir = tmp_path / "idx"
+    _seed_modernbert_collection(persist_dir)
+
+    def unavailable_modernbert(*_args, **_kwargs):
+        raise ImportError("sentence-transformers not installed")
+
+    monkeypatch.setattr(emb_mod.ModernBERTEmbedding, "__init__", unavailable_modernbert)
+    monkeypatch.setattr(cli_mod, "default_persist_dir", persist_dir)
+
+    result = CliRunner().invoke(cli_mod.cli, ["status"])
+    assert result.exit_code == 0, result.output
+
+    reopened = Indexer(persist_directory=persist_dir, enable_persist=True, allow_recreate=False)
+    assert reopened.collection.count() == 1
+
+
+def test_transient_model_load_failure_keeps_the_index(tmp_path: Path, monkeypatch):
+    """Only a missing torch extra rebuilds; an offline Hub or device error does not."""
+    persist_dir = tmp_path / "idx"
+    _seed_modernbert_collection(persist_dir)
+
+    def offline_modernbert(*_args, **_kwargs):
+        raise OSError("couldn't connect to huggingface.co")
+
+    monkeypatch.setattr(emb_mod.ModernBERTEmbedding, "__init__", offline_modernbert)
+
+    indexer = Indexer(persist_directory=persist_dir, enable_persist=True, allow_recreate=True)
+    assert indexer.recreated_reason is None
+    assert indexer.collection.count() == 1

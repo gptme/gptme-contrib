@@ -1109,7 +1109,9 @@ def status():
     """Show the status of the index."""
     try:
         with console.status("Getting index status..."):
-            indexer = Indexer(persist_directory=default_persist_dir, enable_persist=True)
+            indexer = Indexer(
+                persist_directory=default_persist_dir, enable_persist=True, allow_recreate=False
+            )
             status = indexer.get_status()
 
         # Print basic information

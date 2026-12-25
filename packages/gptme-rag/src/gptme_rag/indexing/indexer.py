@@ -364,6 +364,8 @@ class Indexer:
     cache: SmartRAGCache
     # Bumped by search_cache.invalidate; class default keeps ``object.__new__`` instances valid.
     _search_cache_generation: int = 0
+    # Sentence to show the user when __init__ deleted and recreated the collection.
+    recreated_reason: str | None = None
 
     def __init__(
         self,
@@ -510,8 +512,11 @@ class Indexer:
                         if self.embedding_function.is_msmarco and chunk_size is None:
                             self.chunk_size = 512
                             self.chunk_overlap = 64 if chunk_overlap is None else self.chunk_overlap
-                    except Exception:
-                        if allow_recreate:
+                    except Exception as exc:
+                        # Rebuild only when the torch extra is missing: that does not
+                        # go away by retrying. A transient failure (offline Hub,
+                        # network, device) keeps the index.
+                        if allow_recreate and isinstance(exc, ImportError):
                             self.embedding_function = ONNXMiniLMEmbedding()
                             _auto_rebuild_reason = (
                                 "Index was built with 'modernbert', which is unavailable; "
@@ -535,8 +540,8 @@ class Indexer:
                         self.embedding_function = GenericSentenceTransformerEmbedding(
                             detected, device=device
                         )
-                    except Exception:
-                        if allow_recreate:
+                    except Exception as exc:
+                        if allow_recreate and isinstance(exc, ImportError):
                             self.embedding_function = ONNXMiniLMEmbedding()
                             _auto_rebuild_reason = (
                                 f"Index was built with {detected!r}, which is unavailable; "
@@ -592,7 +597,11 @@ class Indexer:
                                 detected,
                             )
                 else:
+                    # ChromaDB-default collection (stored "default", or no model key at
+                    # all on legacy indexes): the same MiniLM model, so keep it and only
+                    # swap in our thread-capped embedder.
                     self.embedding_function = ONNXMiniLMEmbedding()
+                    reuse_auto_peeked_collection = True
 
         need_recreate = False
         if self.embedding_function is None:
@@ -615,6 +624,11 @@ class Indexer:
             # only safe when the stored collection itself uses ChromaDB defaults or
             # when we deliberately preserve a foreign collection without rebinding.
             self.collection = _auto_peeked_collection
+            if self.embedding_function is not None and not self._bind_embedding_function(
+                _auto_peeked_collection
+            ):
+                # Fall back to the handle's ChromaDB default EF (the same model).
+                self.embedding_function = None
             if force_recreate:
                 need_recreate = True
         else:
