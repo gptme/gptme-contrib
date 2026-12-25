@@ -587,6 +587,19 @@ def test_latest_checks_keeps_a_nameless_matrix_job_until_the_newer_run_has_it() 
     assert shell not in latest_checks(there)
 
 
+def test_latest_checks_does_not_take_a_plain_job_for_a_matrix_job() -> None:
+    # "Test setup" fits "Test ${{ matrix.python }}", but both runs have it, so it is no
+    # part of the matrix that the newer run still has to start.
+    shell = _job("Test ${{ matrix.python }}", "CANCELLED", 1)
+    waiting = [
+        shell,
+        _job("Test setup", "CANCELLED", 1),
+        _job("Test setup", "SUCCESS", 2),
+    ]
+    assert shell in latest_checks(waiting)
+    assert shell not in latest_checks([*waiting, _job("Test 3.12", "", 2)])
+
+
 def test_latest_checks_keeps_a_matrix_job_whose_raw_name_says_nothing() -> None:
     shell = _job("${{ matrix.name }}", "CANCELLED", 1)
     assert shell in latest_checks([shell, _job("Detect changes", "SUCCESS", 2)])

@@ -221,21 +221,29 @@ def _drop_replaced_matrix_shells(
 
     It stops counting only when a newer run of the same workflow has the jobs that it
     stood for: they are then judged by themselves. Until they exist (they can wait for
-    another job first) it is kept and fails closed.
+    another job first) it is kept and fails closed. A cancelled run lists every job it
+    would have had, so a job that is in both runs is not one of them, even if its name
+    would fit (``Test setup`` for ``Test ${{ matrix.python }}``).
     """
+    jobs: dict[tuple[str, int], set[str]] = {}
+    for check in checks:
+        run = _workflow_run(check)
+        if run is not None:
+            workflow = str(check.get("workflowName") or "")
+            jobs.setdefault((workflow, run), set()).add(str(check["name"]))
 
     def replaced(check: dict[str, Any]) -> bool:
         run = _workflow_run(check)
         names = _matrix_job_names(str(check["name"]))
         if run is None or names is None or not _is_cancelled(check):
             return False
+        workflow = str(check.get("workflowName") or "")
         return any(
-            (_workflow_run(other) or 0) > run
-            and str(other.get("workflowName") or "")
-            == str(check.get("workflowName") or "")
-            and "${{" not in str(other["name"])
-            and names.fullmatch(str(other["name"]))
-            for other in checks
+            names.fullmatch(name)
+            for (other, newer), there in jobs.items()
+            if other == workflow and newer > run
+            for name in there - jobs[workflow, run]
+            if "${{" not in name
         )
 
     return [check for check in checks if not replaced(check)]
