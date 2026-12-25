@@ -964,7 +964,8 @@ def main() -> int:
         type=float,
         default=6,
         help="with --copy-from: how long after its publication a release waits for the "
-        "editor before it goes out with the default text (default 6)",
+        "editor before it goes out with the default text (default 6); up to two hours "
+        "more while GitHub's rate limit keeps the file from being read",
     )
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument(
