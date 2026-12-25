@@ -78,3 +78,15 @@ def test_a_broken_user_config_does_not_end_the_call(monkeypatch, tmp_path):
 
     monkeypatch.setattr(gptme.config, "get_config", broken_config)
     assert GptmeToolBridge(workspace=str(tmp_path)).model_fast is None
+
+
+def test_plain_gptme_absolute_path_without_key_uses_default(monkeypatch, tmp_path):
+    class _NoKey:
+        def get_env(self, name):
+            return None
+
+    for name in ("MODEL", "MODEL_FAST"):
+        monkeypatch.delenv(f"GPTME_VOICE_SUBAGENT_{name}", raising=False)
+    monkeypatch.setenv("GPTME_VOICE_SUBAGENT_PATH", "/usr/local/bin/gptme")
+    monkeypatch.setattr(gptme.config, "get_config", lambda: _NoKey())
+    assert GptmeToolBridge(workspace=str(tmp_path)).model_fast is None

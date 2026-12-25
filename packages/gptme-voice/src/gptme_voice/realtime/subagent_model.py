@@ -24,7 +24,7 @@ def fast_model(bridge: GptmeToolBridge, legacy_env_model: str | None) -> str | N
     explicit = os.environ.get("GPTME_VOICE_SUBAGENT_MODEL_FAST") or legacy_env_model
     if explicit or not preset.startswith("openrouter/"):
         return explicit or preset
-    if bridge.gptme_path != "gptme" or _has_openrouter_key(bridge.workspace):
+    if Path(bridge.gptme_path).name != "gptme" or _has_openrouter_key(bridge.workspace):
         return preset  # a custom wrapper may bring its own key
     logger.info(
         "No OPENROUTER_API_KEY: fast subagents use gptme's default model instead of "
