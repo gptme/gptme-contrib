@@ -20,6 +20,7 @@ import threading
 import time
 from concurrent.futures import Future
 from typing import Any, Callable
+from urllib.parse import quote, quote_plus
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +226,14 @@ def _search_sync(query: str, backend: str) -> str:
     return search(query, engine=backend)  # type: ignore[arg-type]
 
 
+def _redact_query(text: str, query: str) -> str:
+    """Drop the caller's query from ``text``, also in its URL-encoded forms."""
+    for form in {query, quote(query), quote_plus(query)}:
+        if form:
+            text = text.replace(form, "<query>")
+    return text
+
+
 def _busy_result(started: float) -> dict[str, Any]:
     wait_s = round(time.monotonic() - started, 2)
     logger.warning("web_search() status=failed elapsed_s=%s reason=busy", wait_s)
@@ -280,8 +289,10 @@ async def run_web_search(
             except asyncio.TimeoutError:
                 status, detail = "timeout", "no answer before the deadline"
             except Exception as exc:  # a broken backend must not end the call
-                logger.warning("web_search backend %s raised", backend, exc_info=exc)
-                status, detail = "error", f"{type(exc).__name__}: {exc}"[:200]
+                # No exc_info: a traceback prints the raw message, and HTTP or
+                # subprocess errors embed the request URL (with the query).
+                status = "error"
+                detail = _redact_query(f"{type(exc).__name__}: {exc}", query)[:200]
             else:
                 if text and text.strip() and not _is_error(text):
                     elapsed = round(time.monotonic() - started, 2)
@@ -301,7 +312,7 @@ async def run_web_search(
                 status = "error"
                 # gptme's error quotes the query before the reason: drop it, so
                 # the cut keeps the reason and the log never carries the query.
-                detail = (text or "").removeprefix("Error:").replace(query, "<query>")
+                detail = _redact_query((text or "").removeprefix("Error:"), query)
                 detail = " ".join(detail.split())[:200] or "empty result"
             logger.warning("web_search backend %s %s: %s", backend, status, detail)
             attempts.append(

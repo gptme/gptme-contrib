@@ -91,6 +91,30 @@ async def test_a_failed_backend_is_logged_even_when_the_next_one_answers(
 
 
 @pytest.mark.asyncio
+async def test_a_raising_backend_never_logs_or_returns_the_query(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """HTTP and subprocess errors embed the request URL, which carries ``q=``."""
+    from urllib.parse import quote_plus
+
+    spoken = "what changed in the newest openpilot release"
+
+    def search(query: str, backend: str) -> str:
+        if backend == "perplexity":
+            raise RuntimeError(
+                f"Client error '403' for url 'https://ddg.example/html/?q={quote_plus(query)}'"
+            )
+        raise RuntimeError(f"lynx -dump https://ddg.example/?q={query}")
+
+    with caplog.at_level("WARNING"):
+        result = await run_web_search(spoken, search=search)
+    assert result["status"] == "failed"
+    assert "RuntimeError" in caplog.text
+    assert "openpilot" not in caplog.text
+    assert "openpilot" not in repr(result)
+
+
+@pytest.mark.asyncio
 async def test_every_backend_failing_reports_each_attempt() -> None:
     def search(query: str, backend: str) -> str:
         if backend == "perplexity":
