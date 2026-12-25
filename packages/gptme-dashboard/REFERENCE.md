@@ -104,12 +104,12 @@ Pass `--org org.toml` to aggregate several agents' live APIs at `/org` and `/api
 
 ```toml
 [[agents]]
-name = "alice"
-api  = "https://alice.example.com:8042"
+name = "laptop"
+api  = "https://laptop.example.com:8042"
 
 [[agents]]
-name = "bob"
-api  = "https://bob.example.com:8042"
+name = "server"
+api  = "https://server.example.com:8042"
 ```
 
 ## Look and theming
