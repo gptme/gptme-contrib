@@ -32,6 +32,8 @@ def _inside_function(before: list[str], indent: int) -> bool:
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or _indent(line) >= indent:
             continue
+        if stripped[0] in ")]}":
+            continue  # closes a wrapped signature at the `def` indent; not a block
         if _DEF_RE.match(line):
             quotes = sum(s.count('"""') + s.count("'''") for s in before[:i])
             return quotes % 2 == 0

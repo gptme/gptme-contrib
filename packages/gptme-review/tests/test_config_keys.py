@@ -38,6 +38,27 @@ def test_parameter_of_a_new_function_is_not_a_key() -> None:
     assert not adds_config_key(patch)
 
 
+def test_local_after_a_wrapped_signature_is_not_a_key() -> None:
+    function = (
+        "@@ -40,0 +41,5 @@\n"
+        "+def _resolve(\n"
+        "+    value: str,\n"
+        "+) -> list[str]:\n"
+        "+    entries: list[str] = []\n"
+        "+    return entries\n"
+    )
+    method = (
+        "@@ -20,3 +20,7 @@ class UserConfig:\n"
+        " class UserConfig:\n"
+        "+    def merge(\n"
+        "+        self,\n"
+        "+    ) -> None:\n"
+        "+        entries: list[str] = []\n"
+    )
+    assert not adds_config_key(function)
+    assert not adds_config_key(method)
+
+
 def test_local_and_docstring_lines_in_a_method_are_not_keys() -> None:
     patch = (
         "@@ -20,3 +20,8 @@ class UserConfig:\n"
