@@ -14,7 +14,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from contextlib import suppress
-from importlib.metadata import version
+from importlib.metadata import entry_points, version
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,13 @@ class RenderCache:
         versions = " ".join(f"{name}={version(name)}" for name in _RENDERERS)
         # Python brings the Unicode tables that heading anchors depend on
         versions += f" python={sys.version}"
+        # other packages can add lexers that Pygments then picks for fenced code
+        versions += " " + " ".join(
+            sorted(
+                f"{ep.name}={ep.value}@{ep.dist.version if ep.dist else ''}"
+                for ep in entry_points(group="pygments.lexers")
+            )
+        )
         self._base = hashlib.sha256(f"{versions}\n{_sha256(code)}\n".encode())
 
     def render(self, text: str, render: Callable[[str], str]) -> str:

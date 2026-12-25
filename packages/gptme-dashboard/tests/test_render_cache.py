@@ -111,6 +111,26 @@ def test_a_change_in_the_code_or_a_library_empties_it(
     assert len(calls) == 4
 
 
+def test_a_lexer_plugin_installed_or_removed_empties_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def render(text: str) -> str:
+        calls.append(text)
+        return f"<p>{text}</p>"
+
+    class Plugin:
+        name, value, dist = "mylang", "myplugin.lexer:MyLexer", None
+
+    RenderCache(tmp_path, b"code").render("x", render)
+    monkeypatch.setattr("gptme_dashboard.render_cache.entry_points", lambda group: [Plugin()])
+    RenderCache(tmp_path, b"code").render("x", render)  # a plugin appeared
+    assert len(calls) == 2
+    RenderCache(tmp_path, b"code").render("x", render)
+    assert len(calls) == 2
+
+
 def test_a_full_disk_costs_time_not_the_build(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
