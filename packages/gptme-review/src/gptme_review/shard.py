@@ -48,6 +48,7 @@ from .core import (
     MAX_SUMMARY_CHARS,
     consensus_state,
     deduplicate_findings,
+    strip_structured_fences,
 )
 
 #: Above this many characters of reviewable diff, a single prompt would be
@@ -596,7 +597,7 @@ def shard_payload_preamble(pr_title: str, pr_body: str, max_body: int = 3_000) -
     in the diff payload (rendered in the untrusted section), never in
     ``--instructions``. Prefixed with ``#`` so no line reads as a diff line.
     """
-    body = (pr_body or "").strip()
+    body = strip_structured_fences((pr_body or "").strip())
     if len(body) > max_body:
         body = body[:max_body] + "\n[… truncated …]"
     out = [
