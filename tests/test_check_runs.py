@@ -517,3 +517,55 @@ def test_latest_checks_skip_still_replaces_a_cancel_older_than_the_verdict() -> 
     for order in (runs, runs[::-1]):
         kept = latest_checks(order)
         assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+
+
+def _job(
+    name: str, conclusion: str, run: int, workflow: str = "Test"
+) -> dict[str, Any]:
+    url = f"https://github.com/gptme/gptme/actions/runs/{run}/job/{run}0"
+    return {
+        **_check(name, conclusion, "2026-12-02T10:00:00Z", workflow),
+        "detailsUrl": url,
+    }
+
+
+SHELL = "Test without API keys (${{ matrix.shard }}/4)"
+
+
+def test_latest_checks_drops_a_nameless_matrix_job_of_a_replaced_run() -> None:
+    # gptme/gptme#7163: the draft's waiting run was cancelled by `gh pr ready`, and the
+    # run that replaced it passed. Its jobs have real names, so nothing can ever
+    # replace the raw name.
+    runs = [
+        _job(SHELL, "CANCELLED", 51690917242),
+        _job("Test without API keys", "CANCELLED", 51690917242),
+        _job("Test without API keys (1/4)", "SUCCESS", 51691872023),
+        _job("Test without API keys", "SUCCESS", 51691872023),
+    ]
+    for order in (runs, runs[::-1]):
+        kept = {c["name"]: c["conclusion"] for c in latest_checks(order)}
+        assert kept == {
+            "Test without API keys (1/4)": "SUCCESS",
+            "Test without API keys": "SUCCESS",
+        }
+
+
+def test_latest_checks_keeps_a_nameless_matrix_job_nothing_replaced() -> None:
+    # The only run was cancelled; a newer run of another workflow is not a replacement.
+    # A replacement that was cancelled as well leaves its own nameless job behind.
+    alone = [_job(SHELL, "CANCELLED", 2), _job("detect changes", "SUCCESS", 2)]
+    other = [*alone, _job("build", "SUCCESS", 3, workflow="Build")]
+    twice = [*alone, _job(SHELL, "CANCELLED", 4)]
+    for runs in (alone, other, twice):
+        assert "CANCELLED" in [c["conclusion"] for c in latest_checks(runs)]
+
+
+def test_latest_checks_keeps_a_nameless_matrix_job_without_a_run_id() -> None:
+    shell = _check(SHELL, "CANCELLED", "2026-12-02T10:00:00Z", "Test")
+    newer = _job("Test without API keys (1/4)", "SUCCESS", 9)
+    assert shell in latest_checks([shell, newer])
+
+
+def test_latest_checks_keeps_a_failed_matrix_job_whatever_its_name() -> None:
+    failed = _job(SHELL, "FAILURE", 1)
+    assert failed in latest_checks([failed, _job("Test (1/4)", "SUCCESS", 2)])

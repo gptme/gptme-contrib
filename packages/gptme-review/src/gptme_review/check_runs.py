@@ -185,6 +185,50 @@ def _is_cancelled(check: dict[str, Any]) -> bool:
     return str(check.get("conclusion") or "").upper() == "CANCELLED"
 
 
+def _workflow_run(check: dict[str, Any]) -> int | None:
+    """The workflow run a check belongs to; GitHub hands these ids out in order."""
+    match = _RUN_ID_RE.search(
+        str(check.get("detailsUrl") or check.get("details_url") or "")
+    )
+    return int(match.group(1)) if match else None
+
+
+def _is_unexpanded_cancel(check: dict[str, Any]) -> bool:
+    """A matrix job cancelled before GitHub had filled in its name."""
+    return _is_cancelled(check) and "${{" in str(check.get("name") or "")
+
+
+def _drop_replaced_matrix_shells(
+    checks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Drop cancelled matrix jobs that never got a name, once their run is replaced.
+
+    A matrix job is called ``Test (1/4)`` only when its run gets that far. A run
+    cancelled earlier leaves the raw ``Test (${{ matrix.shard }}/4)`` on the head. No
+    later run can replace that context, because its own jobs have real names, so the
+    head would stay red for good. ``gh pr ready`` does this to every PR whose draft run
+    was still waiting (gptme/gptme#7163).
+
+    It stops counting only when a newer run of the same workflow is on the head: that
+    run's jobs are then judged by themselves. Without one it is kept and fails closed.
+    """
+    newest: dict[str, int] = {}
+    for check in checks:
+        run = _workflow_run(check)
+        if run is not None:
+            workflow = str(check.get("workflowName") or "")
+            newest[workflow] = max(run, newest.get(workflow, 0))
+
+    def replaced(check: dict[str, Any]) -> bool:
+        run = _workflow_run(check)
+        workflow = str(check.get("workflowName") or "")
+        return (
+            _is_unexpanded_cancel(check) and run is not None and newest[workflow] > run
+        )
+
+    return [check for check in checks if not replaced(check)]
+
+
 def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Collapse repeated check contexts to the run GitHub evaluates.
 
@@ -215,19 +259,19 @@ def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     its own, so the newest verdict-bearing run is reported instead — a skip
     cannot launder an older failure, while an intervening ``SUCCESS`` still
     counts, but a ``CANCELLED`` run newer than that verdict is reported instead.
-    A newest ``CANCELLED`` run is kept and fails closed.
+    A newest ``CANCELLED`` run is kept and fails closed. The one exception is a matrix
+    job without a real name: see :func:`_drop_replaced_matrix_shells`.
     """
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     passthrough: list[dict[str, Any]] = []
+    named: list[dict[str, Any]] = []
     for check in status_checks:
-        if not isinstance(check, dict):
+        if isinstance(check, dict) and check.get("name"):
+            named.append(check)
+        else:
             passthrough.append(check)
-            continue
-        name = check.get("name")
-        if not name:
-            passthrough.append(check)
-            continue
-        key = (str(check.get("workflowName") or ""), str(name))
+    for check in _drop_replaced_matrix_shells(named):
+        key = (str(check.get("workflowName") or ""), str(check["name"]))
         groups.setdefault(key, []).append(check)
     latest: list[dict[str, Any]] = []
     for entries in groups.values():
