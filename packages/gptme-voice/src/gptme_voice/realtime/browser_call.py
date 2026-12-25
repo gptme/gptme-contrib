@@ -591,7 +591,7 @@ async def _handle_browser_call(
     except WebSocketDisconnect:
         pass
     except RuntimeError as exc:
-        if "not connected" not in str(exc).lower():
+        if "websocket is not connected" not in str(exc).lower():
             if gateway is None:
                 await _send_error(websocket, str(exc))
             raise

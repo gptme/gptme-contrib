@@ -1363,6 +1363,7 @@ def test_plain_browser_call_sends_its_turns(monkeypatch: pytest.MonkeyPatch) -> 
         ("connect", "server rejected WebSocket connection: HTTP 401"),
         ("after_connect", "Incorrect API key provided: sk-secret."),
         ("runtime_error", "Incorrect API key provided: sk-secret."),
+        ("runtime_error", "Not connected to OpenAI Realtime API"),
     ],
 )
 def test_a_refused_key_is_said_on_the_page(
@@ -1390,7 +1391,8 @@ def test_a_refused_key_is_said_on_the_page(
         m for m in map(json.loads, websocket.text_messages) if m["type"] == "error"
     ]
     assert len(errors) == 1
-    assert "refused the API key" in errors[0]["message"]
+    if "Not connected to OpenAI" not in reason:
+        assert "refused the API key" in errors[0]["message"]
     assert "sk-secret" not in errors[0]["message"]
 
 
