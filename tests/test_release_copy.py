@@ -413,6 +413,15 @@ def test_trouble_with_the_copy_alarms_once_not_for_two_weeks(run):
     assert run(broken, 8)[0] == 0  # announced, and the trouble is known
 
 
+def test_rate_limit_after_the_announcement_is_not_news(run):
+    limited = rc.CopyUnavailable("gh api x: gh: API rate limit exceeded (HTTP 403)")
+    assert run(limited, 7)[0] == 1  # not announced yet: the editor's text was lost
+    assert run(None, 8)[0] == 0
+    assert run(limited, 9)[0] == 0  # announced: a blip, not a broken file
+    assert _record()["copy_trouble"] == []
+    assert run(rc.CopyUnavailable("gh api x: HTTP 404"), 10)[0] == 1
+
+
 def test_a_late_summary_that_fails_alarms_once_each_time_it_starts(run, monkeypatch):
     late = rc.ReleaseCopy(summary=" - a")
     assert run(None, 7)[0] == 0

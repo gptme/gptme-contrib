@@ -611,7 +611,9 @@ def _load_copy(
         copy = fetch_copy(args.copy_from, args.repo, tag)
     except CopyUnavailable as exc:
         print(f"{args.repo}#{tag}: editor's copy unusable: {exc}", file=sys.stderr)
-        return None, ["unusable"]
+        return None, [
+            "rate-limited" if "rate limit" in str(exc).lower() else "unusable"
+        ]
     if copy and copy.post and weighted_length(copy.post) > MAX_TWEET:
         print(
             f"{args.repo}#{tag}: editor's post is too long "
@@ -701,10 +703,14 @@ def _is_news(args: argparse.Namespace, key: str, trouble: list[str]) -> bool:
 def _announce_with_editor(args: argparse.Namespace, rel: dict) -> int:
     """Take the editor's copy if it is there, wait for it if it is early, else go on."""
     copy, trouble = _load_copy(args, rel["tagName"])
+    key = f"{args.repo}#{rel['tagName']}"
+    if _is_announced(args, load_state().get(key, {})):
+        # Already out: a rate-limited read says nothing about the editor's file.
+        trouble = [t for t in trouble if t != "rate-limited"]
     if copy and not _add_summary(args, rel, copy):
         trouble.append("summary")
     result = _post_or_wait(args, rel, copy)
-    return 1 if _is_news(args, f"{args.repo}#{rel['tagName']}", trouble) else result
+    return 1 if _is_news(args, key, trouble) else result
 
 
 def _post_or_wait(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None) -> int:
