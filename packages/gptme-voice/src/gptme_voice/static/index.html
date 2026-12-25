@@ -124,11 +124,13 @@
     }
 
     function addTranscript(text, role, id = '') {
-      // Grok sends a user turn again as it grows: update its line, never shorten it.
+      // Grok sends a user turn again as it grows: update its line. Only a text
+      // that extends the line counts (as on the server); a shorter new utterance
+      // ("Yes" after "Yes please") is its own turn.
       const last = transcriptEl.lastElementChild;
       const known = id ? [...transcriptEl.children].find(d => d.dataset.id === id)
         : (role === 'user' && last?.className === `turn turn-${role}` && !last.dataset.id &&
-           (text.startsWith(last.textContent) || last.textContent.startsWith(text)) ? last : null);
+           text.startsWith(last.textContent) ? last : null);
       if (known) {
         if (text.length > known.textContent.length) known.textContent = text;
         return;
