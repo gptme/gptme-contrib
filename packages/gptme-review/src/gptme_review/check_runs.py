@@ -185,6 +185,86 @@ def _is_cancelled(check: dict[str, Any]) -> bool:
     return str(check.get("conclusion") or "").upper() == "CANCELLED"
 
 
+def _workflow_run(check: dict[str, Any]) -> int | None:
+    """The workflow run a check belongs to; GitHub hands these ids out in order."""
+    match = _RUN_ID_RE.search(
+        str(check.get("detailsUrl") or check.get("details_url") or "")
+    )
+    return int(match.group(1)) if match else None
+
+
+_EXPRESSION_RE = re.compile(r"\$\{\{.*?\}\}")
+
+
+def _matrix_job_names(raw_name: str) -> re.Pattern[str] | None:
+    """What a matrix job is called once ``Test (${{ matrix.shard }}/4)`` is filled in.
+
+    ``None`` for a name without an expression, and for one that consists of nothing
+    else: any job of the workflow would fit that.
+    """
+    parts = _EXPRESSION_RE.split(raw_name)
+    if len(parts) == 1 or not any(char.isalpha() for part in parts for char in part):
+        return None
+    return re.compile(".+".join(re.escape(part) for part in parts))
+
+
+def _started_matrix_jobs(raw_names: set[str], names: set[str]) -> set[str]:
+    """Which of these raw matrix names have a job among ``names``.
+
+    A job can fit two of them: ``Test (3.12, extras)`` fits ``Test (${{ matrix.py }})``
+    and ``Test (${{ matrix.py }}, extras)``. The one with more fixed text is meant.
+    """
+    started: set[str] = set()
+    for name in names:
+        fits = [
+            raw
+            for raw in raw_names
+            if (pattern := _matrix_job_names(raw)) and pattern.fullmatch(name)
+        ]
+        if fits and "${{" not in name:
+            started.add(max(fits, key=lambda raw: len(_EXPRESSION_RE.sub("", raw))))
+    return started
+
+
+def _drop_replaced_matrix_shells(
+    checks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Drop cancelled matrix jobs that never got a name, once a newer run has them.
+
+    A matrix job is called ``Test (1/4)`` only when its run gets that far. A run
+    cancelled earlier leaves the raw ``Test (${{ matrix.shard }}/4)`` on the head. No
+    later run can replace that context, because its own jobs have real names, so the
+    head would stay red for good. ``gh pr ready`` does this to every PR whose draft run
+    was still waiting (gptme/gptme#7163).
+
+    It stops counting only when a newer run of the same workflow has the jobs that it
+    stood for: they are then judged by themselves. Until they exist (they can wait for
+    another job first) it is kept and fails closed. A cancelled run lists every job it
+    would have had, so a job that is in both runs is not one of them, even if its name
+    would fit (``Test setup`` for ``Test ${{ matrix.python }}``).
+    """
+    jobs: dict[tuple[str, int], set[str]] = {}
+    for check in checks:
+        run = _workflow_run(check)
+        if run is not None:
+            workflow = str(check.get("workflowName") or "")
+            jobs.setdefault((workflow, run), set()).add(str(check["name"]))
+
+    def replaced(check: dict[str, Any]) -> bool:
+        run = _workflow_run(check)
+        if run is None or not _is_cancelled(check) or "${{" not in str(check["name"]):
+            return False
+        workflow = str(check.get("workflowName") or "")
+        own = jobs[workflow, run]
+        return any(
+            check["name"] in _started_matrix_jobs(own, there - own)
+            for (other, newer), there in jobs.items()
+            if other == workflow and newer > run
+        )
+
+    return [check for check in checks if not replaced(check)]
+
+
 def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Collapse repeated check contexts to the run GitHub evaluates.
 
@@ -215,19 +295,19 @@ def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     its own, so the newest verdict-bearing run is reported instead — a skip
     cannot launder an older failure, while an intervening ``SUCCESS`` still
     counts, but a ``CANCELLED`` run newer than that verdict is reported instead.
-    A newest ``CANCELLED`` run is kept and fails closed.
+    A newest ``CANCELLED`` run is kept and fails closed. The one exception is a matrix
+    job without a real name: see :func:`_drop_replaced_matrix_shells`.
     """
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     passthrough: list[dict[str, Any]] = []
+    named: list[dict[str, Any]] = []
     for check in status_checks:
-        if not isinstance(check, dict):
+        if isinstance(check, dict) and check.get("name"):
+            named.append(check)
+        else:
             passthrough.append(check)
-            continue
-        name = check.get("name")
-        if not name:
-            passthrough.append(check)
-            continue
-        key = (str(check.get("workflowName") or ""), str(name))
+    for check in _drop_replaced_matrix_shells(named):
+        key = (str(check.get("workflowName") or ""), str(check["name"]))
         groups.setdefault(key, []).append(check)
     latest: list[dict[str, Any]] = []
     for entries in groups.values():
