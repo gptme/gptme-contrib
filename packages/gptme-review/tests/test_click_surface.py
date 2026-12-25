@@ -72,6 +72,10 @@ def _patch(*lines: str) -> str:
         ],
         # a change in the body below a complete decorator
         [" @click.command()", " def cmd():", "-    x = 1", "+    y = 2"],
+        # the signature changes under a nameless command, its name doesn't
+        [" @click.command()", "-def a():", "+def a(x):"],
+        # the function is renamed under a command that has its own name
+        [' @click.command("run")', ' @click.option("--x")', "-def a(x):", "+def b(x):"],
     ],
 )
 def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
@@ -109,6 +113,11 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
         # the function that names the command is renamed, or not in the hunk
         ["-@click.command()", "-def a():", "+@click.command()", "+def b():"],
         ["-@click.command()", "+@click.command(cls=X)"],
+        # the same rename with the decorator lines unchanged
+        [" @click.command()", "-def a():", "+def b():"],
+        [" @click.command()", ' @click.option("--x")', "-def a(x):", "+def b(x):"],
+        # the command decorator is above the hunk, so it may be nameless
+        [' @click.option("--x")', "-def a(x):", "+def b(x):"],
         # the name can't be read
         ["-@click.option(NAME)", "+@click.option(NAME, is_flag=True)"],
         ['-@click.option("--a", *X)', '+@click.option("--a", *Y)'],

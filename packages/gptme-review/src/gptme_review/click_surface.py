@@ -100,9 +100,29 @@ def _decorators(lines: list[str], other: str) -> dict[int, tuple[_Decorator, int
     return found
 
 
+def _renames_a_command(
+    new: dict[int, tuple[_Decorator, int]], old: dict[int, tuple[_Decorator, int]]
+) -> bool:
+    """True when an unchanged decorator reads another command name below it.
+
+    A nameless `@click.command()` takes its CLI name from the function.
+    """
+    command_seen = any(d.kind == "command" for d, _ in new.values())
+    for start in new.keys() & old.keys():
+        now, before = new[start][0], old[start][0]
+        if now.kind == "command" and now.names != before.names:
+            return True
+        # Its command sits above the hunk and may be nameless.
+        if not command_seen and now.command != before.command:
+            return True
+    return False
+
+
 def _hunk_adds_surface(lines: list[str]) -> bool:
     lines = [line for line in lines if not line.startswith("\\")]
     sides = {"+": _decorators(lines, "-"), "-": _decorators(lines, "+")}
+    if _renames_a_command(sides["+"], sides["-"]):
+        return True
     removed: list[_Decorator] = []
     added: list[_Decorator] = []
     seen: set[int] = set()
