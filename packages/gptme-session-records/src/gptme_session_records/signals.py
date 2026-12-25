@@ -31,7 +31,7 @@ from typing import Any
 
 from gptme_sessions.cc_usage import CCUsage, token_counter as _as_int
 from .deliverables import build_deliverable_detail, project_deliverable_details
-from .github_posts import github_post_urls, is_single_creating_post
+from gptme_sessions.github_posts import github_post_urls, is_single_creating_post
 from .gptme_tool_calls import (
     has_tool_format_call,
     markdown_format_calls,
