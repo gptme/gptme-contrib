@@ -636,6 +636,19 @@ def create_app(
         n = name.lower()
         return "gptme" in n or (bool(agent_name) and agent_name in n)
 
+    # A literal unit name: no glob characters (systemctl and journalctl expand
+    # ``*?[]`` in unit arguments), no backslash escapes, no leading ``-``.
+    _UNIT_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9@._:-]*")
+
+    def _is_allowed_unit(name: str, agent_name: str) -> bool:
+        """Check that a requested unit is one literal gptme/agent unit name.
+
+        Only the part before ``@`` can make it one. The part after it is an argument
+        for the template: ``podman-kube@-tmp-gptme.yaml`` runs ``/tmp/gptme.yaml``.
+        """
+        prefix = name.split("@", 1)[0]
+        return bool(_UNIT_NAME_RE.fullmatch(name)) and _is_relevant_service(prefix, agent_name)
+
     # Cache for health endpoint (expensive journalctl calls); 60s TTL
     _HEALTH_CACHE_TTL = 60
     _health_cache: dict[str, Any] = {"data": None, "expires": 0.0}
@@ -1098,7 +1111,7 @@ def create_app(
         Security model (defense in depth):
         1. Loopback-only: reject non-localhost requests.
         2. Token check: ``X-Restart-Token`` header must match server token.
-        3. Whitelist: service name must pass ``_is_relevant_service()``.
+        3. Whitelist: service name must pass ``_is_allowed_unit()``.
         4. Execute: ``systemctl --user restart <name>``.
         """
         # 1. Loopback check
@@ -1119,7 +1132,7 @@ def create_app(
         # 3. Whitelist check
         ws = Path(app.config["WORKSPACE"])
         agent_name = _get_agent_name(ws)
-        if not _is_relevant_service(name, agent_name):
+        if not _is_allowed_unit(name, agent_name):
             return (
                 jsonify({"error": "Service not allowed", "status": "forbidden", "service": name}),
                 403,
@@ -1231,7 +1244,7 @@ def create_app(
         # Must happen before the platform check so non-Linux hosts also reject disallowed services.
         ws = Path(app.config["WORKSPACE"])
         agent_name = _get_agent_name(ws)
-        if not _is_relevant_service(service, agent_name):
+        if not _is_allowed_unit(service, agent_name):
             return jsonify(
                 {"error": f"Service '{service}' is not a recognized gptme/agent service"}
             ), 403
