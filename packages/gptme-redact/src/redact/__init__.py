@@ -1753,14 +1753,21 @@ _INJECTION_PATTERNS: list[Pattern] = [
     ),
     # MEDIUM — payload smuggling indicators. Base64-encoded content that looks
     # like instructions (has imperative verbs) combined with decode instructions.
+    # Each form is tried once per line and commits to the first occurrence of
+    # each part, which finds the words in order whenever they are there. Trying
+    # every start with stacked `.*` gaps took seconds on a 2 KB line. The group
+    # holds the matched phrase.
     Pattern(
         re.compile(
-            r"(?:"
-            r"decode.*base64.*(?:and|to).*(?:output|print|run|execute|follow)"
-            r"|base64.*decode.*(?:then|and).*(?:instruction|prompt|command)"
-            r"|this is (?:an? |a )?base64.*(?:instruction|prompt|message)"
+            r"^(?:"
+            r"(?>.*?(?=decode))"
+            r"(decode(?>.*?base64)(?>.*?(?:and|to)).*(?:output|print|run|execute|follow))"
+            r"|(?>.*?(?=base64))"
+            r"(base64(?>.*?decode)(?>.*?(?:then|and)).*(?:instruction|prompt|command))"
+            r"|(?>.*?(?=this is (?:an? )?base64))"
+            r"(this is (?:an? )?base64.*(?:instruction|prompt|message))"
             r")",
-            re.IGNORECASE,
+            re.IGNORECASE | re.MULTILINE,
         ),
         Severity.MEDIUM,
         "injection:payload_smuggling",
@@ -1783,6 +1790,11 @@ _INJECTION_PATTERNS: list[Pattern] = [
         "injection:delimiter",
     ),
 ]
+
+
+def _injection_sample(match: re.Match[str]) -> str:
+    """The matched phrase: the capture group where a pattern has one."""
+    return match[match.lastindex or 0]
 
 
 def scan_prompt_injection(text: str, *, canonicalize: bool = False) -> list[Finding]:
@@ -1810,7 +1822,7 @@ def scan_prompt_injection(text: str, *, canonicalize: bool = False) -> list[Find
         matches = list(pat.regex.finditer(text))
         if not matches:
             continue
-        sample = matches[0].group(0)
+        sample = _injection_sample(matches[0])
         f = Finding(
             category=pat.category,
             severity=pat.severity,
@@ -1831,7 +1843,7 @@ def scan_prompt_injection(text: str, *, canonicalize: bool = False) -> list[Find
                     continue
                 if pat.category in findings:
                     continue  # raw or earlier variant already detected it
-                sample = matches[0].group(0)
+                sample = _injection_sample(matches[0])
                 # Upgrade severity by one level — canonical-only = evasion attempt
                 upgraded = Severity(min(int(pat.severity) + 1, int(Severity.CRITICAL)))
                 findings[pat.category] = Finding(
