@@ -332,7 +332,8 @@ def create_app(
     except ImportError:
         raise ImportError(
             "Flask is required for 'gptme-dashboard serve'. "
-            "Install with: pip install gptme-dashboard[serve]"
+            "Install it with: uv tool install --force 'gptme-dashboard[serve] @ "
+            "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-dashboard'"
         )
 
     from . import generate as _gen_mod

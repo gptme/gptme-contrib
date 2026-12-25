@@ -31,13 +31,7 @@ Design notes and roadmap: [DESIGN.md](./DESIGN.md) and
 Not published on PyPI. Install from the repository:
 
 ```bash
-# CLI only (static generation)
-uv tool install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-dashboard"
-
-# From a clone of gptme-contrib (needed for the live server, since gptme-sessions
-# is also a workspace package)
-git clone https://github.com/gptme/gptme-contrib && cd gptme-contrib
-uv pip install -e packages/gptme-sessions -e "packages/gptme-dashboard[serve]"
+uv tool install "gptme-dashboard[serve] @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-dashboard"
 ```
 
 Extras: `serve` (Flask + gptme-sessions), `sessions` (gptme-sessions), `tasks` (gptodo).
@@ -52,7 +46,13 @@ gptme-dashboard generate --workspace .
 
 # Preview it
 python3 -m http.server -d _site 8000
+
+# Or the same page with live panels, at http://127.0.0.1:8042
+gptme-dashboard serve --workspace .
 ```
+
+Add `_site/` to the workspace's `.gitignore`, so that an agent that commits everything leaves it out.
+A task file without readable YAML frontmatter is left out; the page and the command name it and say why.
 
 `gptme-dashboard --workspace .` (no subcommand) is equivalent to `generate`.
 

@@ -47,6 +47,7 @@ from .embed import (
     write_assets,
 )
 from .excerpt import markdown_plain, text_excerpt
+from .skipped_tasks import scan_skipped_tasks
 from .task_stores import (
     build_dependency_maps,
     get_task_stores as _get_task_stores,
@@ -123,23 +124,6 @@ _STATE_ORDER = {
     "done": 7,
     "cancelled": 8,
 }
-
-
-def strip_markdown_inline(text: str) -> str:
-    """Strip inline markdown formatting for use in plain-text contexts (table cells, etc.)
-
-    Removes bold/italic markers (**, *, __, _) and inline code backticks.
-    Does not process links or headings — just inline emphasis.
-    """
-    # Remove inline code first to avoid mangling dunder names inside code spans (e.g. `__init__`)
-    text = re.sub(r"`(.+?)`", r"\1", text)
-    # Remove bold/italic: **text**, *text*, __text__, _text_
-    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
-    text = re.sub(r"\*(.+?)\*", r"\1", text)
-    # Use word boundaries to avoid corrupting dunder names (e.g. __init__) and snake_case
-    text = re.sub(r"(?<!\w)__(.+?)__(?!\w)", r"\1", text)
-    text = re.sub(r"(?<!\w)_(.+?)_(?!\w)", r"\1", text)
-    return text
 
 
 def slugify_heading(text: str) -> str:
@@ -740,13 +724,7 @@ def scan_journals(workspace: Path, limit: int = 30) -> list[dict]:
                 body = md_file.read_text(errors="replace")
             except OSError:
                 body = ""
-            # Extract first non-empty, non-heading line as preview
-            preview = ""
-            for line in body.splitlines():
-                stripped = line.strip()
-                if stripped and not stripped.startswith(("#", "---", "```")):
-                    preview = stripped[:120]
-                    break
+            preview = text_excerpt(body, limit=120, first_paragraph=True)
             page_url = journal_page_path(day_dir.name, md_file.stem)
             mtime = datetime.fromtimestamp(md_file.stat().st_mtime, tz=timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
@@ -779,12 +757,7 @@ def scan_journals(workspace: Path, limit: int = 30) -> list[dict]:
                 body = md_file.read_text(errors="replace")
             except OSError:
                 body = ""
-            preview = ""
-            for line in body.splitlines():
-                stripped = line.strip()
-                if stripped and not stripped.startswith(("#", "---", "```")):
-                    preview = stripped[:120]
-                    break
+            preview = text_excerpt(body, limit=120, first_paragraph=True)
             page_url = journal_page_path(stem[:10], stem)
             mtime = datetime.fromtimestamp(md_file.stat().st_mtime, tz=timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
@@ -914,6 +887,14 @@ def _task_to_dict(md_file: Path, store: str = "", workspace: Path | None = None)
     }
 
 
+def _task_store_dirs(workspace: Path, task_stores_from_env: bool) -> list[tuple[str, Path]]:
+    """The task directories to scan as ``(store, directory)``; the workspace's own is ``""``."""
+    stores = _get_task_stores() if task_stores_from_env else None
+    if stores is None:
+        stores = [("", workspace / "tasks")]
+    return [(name, d) for name, d in stores if d.is_dir()]
+
+
 def scan_tasks(workspace: Path, *, task_stores_from_env: bool = False) -> list[dict]:
     """Scan task files from the workspace tasks directory or configured task stores.
 
@@ -933,15 +914,7 @@ def scan_tasks(workspace: Path, *, task_stores_from_env: bool = False) -> list[d
     ``age_label``, ``path``, ``body``, and ``page_url`` keys, sorted by state
     priority then title.
     """
-    stores = _get_task_stores() if task_stores_from_env else None
-    if stores is not None:
-        store_dirs: list[tuple[str, Path]] = [(name, d) for name, d in stores if d.is_dir()]
-    else:
-        tasks_dir = workspace / "tasks"
-        if not tasks_dir.is_dir():
-            return []
-        store_dirs = [("", tasks_dir)]
-
+    store_dirs = _task_store_dirs(workspace, task_stores_from_env)
     tasks: list[dict] = []
 
     _gptodo_load_tasks = None
@@ -1244,11 +1217,8 @@ def scan_plugins(
         body = ""
         if readme.exists():
             _, body = parse_frontmatter(readme)
-            for line in body.splitlines():
-                line = line.strip()
-                if line and not line.startswith("#") and not re.match(r"^[-*]\s", line):
-                    description = strip_markdown_inline(line)[:200]
-                    break
+            prose = re.sub(r"(?m)^[ \t]*[-*]\s.*$", "", body)  # not a list of badges or features
+            description = text_excerpt(prose, limit=200, first_paragraph=True)
 
         # Derive the plugin module name: strip common prefix, convert hyphens
         # e.g. "gptme-consortium" -> "gptme_consortium", "user_memories" -> "user_memories"
@@ -2181,6 +2151,9 @@ def collect_workspace_data(
         "sessions": sessions,
         "journals": journals,
         "tasks": tasks,
+        "skipped_tasks": scan_skipped_tasks(
+            _task_store_dirs(workspace, task_stores_from_env), tasks
+        ),
         "tasks_index": tasks_index,
         "summaries": summaries,
         "stats": stats,
@@ -2549,6 +2522,9 @@ def generate(
         print(
             f"Generated Atom feed at {output / 'feed.xml'} ({effective_base_url})", file=sys.stderr
         )
+
+    for skipped in data["skipped_tasks"]:
+        print(f"Not shown: tasks/{skipped['name']} ({skipped['reason']})", file=sys.stderr)
 
     stats = data["stats"]
     journal_count = len(data["journals"])

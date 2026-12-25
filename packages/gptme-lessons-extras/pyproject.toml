@@ -1,7 +1,7 @@
 [project]
 name = "gptme-lessons-extras"
 version = "0.1.0"
-description = "Add your description here"
+description = "Validation, analysis and maintenance tools for gptme lessons"
 readme = "README.md"
 authors = [
     { name = "Erik Bjäreholt", email = "erik@bjareho.lt" }

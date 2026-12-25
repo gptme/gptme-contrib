@@ -1,0 +1,93 @@
+"""What the owner of a new agent sees: found by following the README with a fresh one."""
+
+import sys
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+from gptme_dashboard.cli import main
+from gptme_dashboard.generate import generate, scan_journals, scan_plugins
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _task(path: Path, title: str = "Good") -> None:
+    _write(path, f"---\nstate: active\n---\n# {title}\n")
+
+
+def test_task_files_that_are_left_out_are_named(tmp_path: Path, capsys) -> None:
+    tasks = tmp_path / "tasks"
+    _task(tasks / "good.md")
+    _write(tasks / "README.md", "# About tasks\n")
+    _write(tasks / "broken.md", "---\nstate: active\npriority: : high\n---\n# Broken\n")
+    _write(tasks / "note.md", "# Just a note\n")
+    _write(tasks / "empty.md", "---\n---\n# Empty\n")
+    generate(tmp_path, tmp_path / "_site")
+
+    err = capsys.readouterr().err
+    assert "Not shown: tasks/broken.md (frontmatter is not valid YAML, line 3)" in err
+    assert "Not shown: tasks/note.md (no frontmatter)" in err
+    assert "Not shown: tasks/empty.md (empty frontmatter)" in err
+    assert err.count("Not shown") == 3
+    page = (tmp_path / "_site/index.html").read_text(encoding="utf-8")
+    assert "<code>broken.md</code> (frontmatter is not valid YAML, line 3)" in page
+
+
+def test_nothing_is_said_when_every_task_is_shown(tmp_path: Path, capsys) -> None:
+    _task(tmp_path / "tasks/good.md")
+    generate(tmp_path, tmp_path / "_site")
+    assert "Not shown" not in capsys.readouterr().err
+    assert "Not shown" not in (tmp_path / "_site/index.html").read_text(encoding="utf-8")
+
+
+def test_skipped_tasks_of_a_named_store(tmp_path: Path, monkeypatch, capsys) -> None:
+    _task(tmp_path / "work/same.md")
+    _write(tmp_path / "home/same.md", "no frontmatter here\n")
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={tmp_path}/work:home={tmp_path}/home")
+    generate(tmp_path, tmp_path / "_site", task_stores_from_env=True)
+    err = capsys.readouterr().err
+    assert err.count("Not shown") == 1
+    assert "home/same.md (no frontmatter)" in err
+
+
+@pytest.mark.parametrize("name", ["2026-12-25/session.md", "2026-12-25.md"])
+def test_journal_preview_is_plain_text(tmp_path: Path, name: str) -> None:
+    _write(tmp_path / "journal" / name, "# Session\n\n**Outcome**: fixed [it](x.md)\n\nMore.\n")
+    assert scan_journals(tmp_path)[0]["preview"] == "Outcome: fixed it"
+
+
+def test_plugin_description_is_not_cut_at_the_line_end(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "plugins/a/README.md", "# a\n\nSearches your notes and\nshows them.\n\nMore.\n"
+    )
+    assert scan_plugins(tmp_path)[0]["description"] == "Searches your notes and shows them."
+
+
+def _package(root: Path, name: str) -> None:
+    _write(root / f"packages/{name}/pyproject.toml", f'[project]\nname = "{name}"\nversion = "1"\n')
+
+
+def test_shared_packages_are_folded_and_own_ones_are_not(tmp_path: Path) -> None:
+    _write(tmp_path / ".gitmodules", '[submodule "shared"]\n\tpath = shared\n\turl = ../shared\n')
+    _write(tmp_path / "shared/.git", "gitdir: elsewhere\n")
+    _package(tmp_path / "shared", "library")
+    generate(tmp_path, tmp_path / "_site")
+    page = (tmp_path / "_site/index.html").read_text(encoding="utf-8")
+    assert "<summary>All from shared</summary>" in page
+
+    _package(tmp_path, "mine")
+    generate(tmp_path, tmp_path / "_site")
+    page = (tmp_path / "_site/index.html").read_text(encoding="utf-8")
+    assert "<summary>All from" not in page
+
+
+def test_serve_without_flask_names_a_command_that_exists(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "flask", None)
+    result = CliRunner().invoke(main, ["serve", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "uv tool install --force 'gptme-dashboard[serve] @ git+https://" in result.output
+    assert "Traceback" not in result.output

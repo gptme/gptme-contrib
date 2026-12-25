@@ -446,7 +446,10 @@ def serve(
     site = Path(output) if output else None
     org = Path(org_config) if org_config else None
 
-    app = create_app(ws, site_dir=site, org_config=org)
+    try:
+        app = create_app(ws, site_dir=site, org_config=org)
+    except ImportError as e:
+        raise click.ClickException(str(e)) from e
     click.echo(f"Serving dashboard at http://{host}:{port}")
     click.echo(f"  Workspace: {ws.resolve()}")
     click.echo(f"  API: http://{host}:{port}/api/status")
