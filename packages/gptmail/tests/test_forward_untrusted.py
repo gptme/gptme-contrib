@@ -1015,3 +1015,31 @@ def test_stale_failed_rows_do_not_resurrect_old_mail(tmp_path, env):
     recorder = Recorder()
     assert mod.forward_untrusted(tmp_path, send=recorder, echo=lambda _: None) == 0
     assert recorder.sent == []
+
+
+@pytest.mark.parametrize("quarantined", [False, True])
+def test_sender_chosen_values_cannot_block_the_last_notice(tmp_path, env, quarantined):
+    """A secret-shaped Message-ID is also in the file name; the operator still hears."""
+    to = AGENT
+    if quarantined:
+        env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "canary+x@example.com")
+        to = "canary+x@example.com"
+    token = "SECRETSHAPED"
+    _write(tmp_path, f"{token}.md", f"{token}@example.net", to=to)
+    delivered: list[str] = []
+
+    def send(workspace, agent_email, to, subject, body):
+        if token in body:
+            raise ValueError("outbound secret gate")
+        delivered.append(body)
+        return "draft-notice"
+
+    for _ in range(3 * mod.MAX_DELIVERY_ATTEMPTS):
+        mod.forward_untrusted(tmp_path, max_age_days=None, send=send, echo=lambda _: None)
+
+    assert len(delivered) == 1
+    row = mod._ledger_rows(tmp_path / mod.DEFAULT_LEDGER)[-1]
+    assert row["status"] == ("quarantined" if quarantined else "failure-notice")
+    assert f'"ref": "{row["ref"]}"' in delivered[0].replace("&quot;", '"')
+    assert str(mod.DEFAULT_LEDGER) in delivered[0]
+    assert token in row["source_file"]
