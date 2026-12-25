@@ -1,10 +1,50 @@
 """Preserve sender syntax and evidence when importing maildir messages."""
 
+import hashlib
 import re
 import unicodedata
-from email.errors import ObsoleteHeaderDefect, UndecodableBytesDefect
-from email.message import Message
-from email.policy import default
+from email.errors import InvalidHeaderDefect, ObsoleteHeaderDefect, UndecodableBytesDefect
+from email.message import EmailMessage, Message
+from email.policy import EmailPolicy, default
+from typing import Any, cast
+
+
+class _UnparsedHeader(str):
+    """A header value the parser gave up on: its text, and a defect to say so."""
+
+    defects = (InvalidHeaderDefect("header cannot be parsed"),)
+
+
+class _ImportPolicy(EmailPolicy):
+    """``email.policy.default``, but a header that breaks the parser stays readable.
+
+    ``From: name@`` raises IndexError in the standard library, which made the
+    import drop the whole mail.
+    """
+
+    def header_fetch_parse(self, name: str, value: str) -> Any:
+        try:
+            return super().header_fetch_parse(name, value)
+        except Exception:
+            raw = value.encode("utf-8", errors="surrogateescape")
+            return _UnparsedHeader(raw.decode("utf-8", errors="replace"))
+
+
+IMPORT_POLICY = cast("EmailPolicy[EmailMessage]", _ImportPolicy())
+
+
+def generated_message_id(message: Message, raw: bytes) -> str:
+    """A Message-ID for a mail that came without one, the same in each run.
+
+    ``Received`` is part of it: a device that sends the same text again, without
+    a Date, has sent a second mail.
+    """
+    names = ("received", "from", "to", "date", "subject")
+    fields = [f"{k.lower()}:{v}" for k, v in message.raw_items() if k.lower() in names]
+    body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")[2]
+    head = "\n".join(fields).replace("\r\n", "\n").encode("utf-8", errors="surrogateescape")
+    digest = hashlib.sha256(hashlib.sha256(head).digest() + body).hexdigest()
+    return f"<no-id-{digest[:32]}@gptmail.invalid>"
 
 
 def _is_harmless(defect: Exception) -> bool:

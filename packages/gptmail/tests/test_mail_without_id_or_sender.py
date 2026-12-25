@@ -1,0 +1,133 @@
+"""Mail without a Message-ID or with a broken sender must reach the agent.
+
+Both were dropped at import with one line in the log and never tried again.
+"""
+
+from pathlib import Path
+
+import pytest
+from gptmail.lib import AgentEmail
+
+DATE = "Date: Mon, 01 Jan 2024 10:00:00 +0000\n"
+HEAD = "To: bob@example.com\n"
+
+
+@pytest.fixture
+def agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AgentEmail:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("EMAIL_ALLOWLIST", "alice@example.com")
+    monkeypatch.delenv("EMAIL_QUARANTINE_RECIPIENTS", raising=False)
+    monkeypatch.delenv("AGENT_EMAIL_ALIASES", raising=False)
+    for name in ("INBOX", "Sent"):
+        for subdir in ("new", "cur", "tmp"):
+            (tmp_path / "maildir" / name / subdir).mkdir(parents=True)
+    monkeypatch.setenv("MAILDIR_INBOX", str(tmp_path / "maildir" / "INBOX"))
+    monkeypatch.setenv("MAILDIR_SENT", str(tmp_path / "maildir" / "Sent"))
+    for folder in ("inbox", "sent", "archive", "drafts", "filters"):
+        (tmp_path / "workspace" / "email" / folder).mkdir(parents=True)
+    return AgentEmail(tmp_path / "workspace", "bob@example.com")
+
+
+def _drop(agent: AgentEmail, name: str, text: str) -> None:
+    (agent.external_maildir_inbox / "new" / name).write_bytes(text.encode())
+
+
+def _sync(agent: AgentEmail) -> list[str]:
+    fresh = AgentEmail(agent.workspace, "bob@example.com")
+    fresh.sync_from_maildir("inbox")
+    return sorted(m[0] for m in fresh.list_messages("inbox"))
+
+
+def _unreplied(agent: AgentEmail) -> set[str]:
+    return {
+        u.subject for u in AgentEmail(agent.workspace, "bob@example.com").get_unreplied_emails()
+    }
+
+
+@pytest.mark.parametrize("header", ["", "Message-ID:\n", "Message-ID:  \n"])
+def test_mail_without_id_is_imported_once(agent: AgentEmail, header: str) -> None:
+    _drop(
+        agent,
+        "1",
+        f"From: alice@example.com\n{HEAD}{DATE}{header}Subject: scan ready\n\nsee you\n",
+    )
+
+    first = _sync(agent)
+    assert len(first) == 1
+    assert _unreplied(agent) == {"scan ready"}
+    assert "see you" in agent.read_message(first[0])
+
+    # Neither the next run nor a lost sync state makes a second copy.
+    assert _sync(agent) == first
+    (agent.email_dir / ".sync_state_inbox.json").unlink()
+    assert _sync(agent) == first
+
+
+def test_same_text_delivered_twice_without_id_or_date_is_two_mails(agent: AgentEmail) -> None:
+    for minute in ("01", "02"):
+        _drop(
+            agent,
+            minute,
+            f"Received: from printer; Mon, 01 Jan 2024 10:{minute}:00 +0000\n"
+            f"From: alice@example.com\n{HEAD}Subject: paper jam\n\ntray 2\n",
+        )
+    assert len(_sync(agent)) == 2
+
+
+@pytest.mark.parametrize("wildcard", [False, True])
+@pytest.mark.parametrize(
+    "sender",
+    ["name@", "alice@example.com <name@>", '"alice@example.com" <x@', "alice@example.com, name@"],
+)
+def test_broken_sender_is_listed_but_never_trusted(
+    agent: AgentEmail, monkeypatch: pytest.MonkeyPatch, sender: str, wildcard: bool
+) -> None:
+    if wildcard:
+        monkeypatch.setenv("EMAIL_ALLOWLIST", "*")
+    _drop(agent, "1", f"From: {sender}\n{HEAD}{DATE}Message-ID: <broken@x>\nSubject: hi\n\nhello\n")
+    _drop(
+        agent,
+        "2",
+        f"From: alice@example.com\n{HEAD}{DATE}Message-ID: <ok@x>\nSubject: ok\n\nhello\n",
+    )
+
+    assert _sync(agent) == ["<broken@x>", "<ok@x>"]
+    assert _sync(agent) == ["<broken@x>", "<ok@x>"]
+    stored = agent.read_message("<broken@x>")
+    assert f"X-Original-From: {sender}\n" in stored
+    assert "\nFrom: \n" in f"\n{stored}"
+    assert _unreplied(agent) == {"ok"}
+
+
+def test_broken_recipient_beside_the_agent_is_imported(agent: AgentEmail) -> None:
+    _drop(
+        agent,
+        "1",
+        f"From: alice@example.com\nTo: bob@example.com, name@\n{DATE}"
+        "Message-ID: <to@x>\nSubject: to both\n\nhello\n",
+    )
+    assert _sync(agent) == ["<to@x>"]
+
+
+def test_one_unreadable_mail_does_not_stop_the_others(
+    agent: AgentEmail, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name in ("1", "2", "3"):
+        _drop(
+            agent,
+            name,
+            f"From: alice@example.com\n{HEAD}{DATE}Message-ID: <m{name}@x>\nSubject: {name}\n\n{name}\n",
+        )
+    real = AgentEmail._is_duplicate_message
+
+    def fails_for_two(self, message, folder):
+        if message["Subject"] == "2":
+            raise ValueError("unreadable")
+        return real(self, message, folder)
+
+    monkeypatch.setattr(AgentEmail, "_is_duplicate_message", fails_for_two)
+
+    assert _sync(agent) == ["<m1@x>", "<m3@x>"]
+    assert capsys.readouterr().out.count("Error processing") == 1
+    assert _sync(agent) == ["<m1@x>", "<m3@x>"]
+    assert "Error processing" not in capsys.readouterr().out
