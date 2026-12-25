@@ -4444,6 +4444,20 @@ class FilePreload:
         }
 
 
+def _contents_endpoint(repo: str, path: str, ref: str) -> str | None:
+    """The Contents API endpoint for exactly ``path`` at ``ref``.
+
+    Git allows ``?``, ``&`` and ``#`` in filenames, so both parts are quoted.
+    ``.`` and ``..`` are never Git tree entry names, and quoting does not change
+    them, so a path containing such a segment returns ``None``.
+    """
+    if any(segment in (".", "..") for segment in path.split("/")):
+        return None
+    quoted_path = urllib.parse.quote(path, safe="/")
+    quoted_ref = urllib.parse.quote(ref, safe="")
+    return f"repos/{repo}/contents/{quoted_path}?ref={quoted_ref}"
+
+
 def fetch_file_preload(
     repo: str,
     ref: str,
@@ -4469,17 +4483,20 @@ def fetch_file_preload(
         if budget <= 0:
             incomplete.add(path)
             continue
-        command = (
-            ["git", "-C", str(checkout), "show", f"{ref}:{path}"]
-            if checkout is not None
-            else [
+        if checkout is not None:
+            command = ["git", "-C", str(checkout), "show", f"{ref}:{path}"]
+        else:
+            endpoint = _contents_endpoint(repo, path, ref)
+            if endpoint is None:
+                incomplete.add(path)
+                continue
+            command = [
                 "gh",
                 "api",
-                f"repos/{repo}/contents/{path}?ref={ref}",
+                endpoint,
                 "-H",
                 "Accept: application/vnd.github.raw",
             ]
-        )
         proc = subprocess.run(
             command,
             capture_output=True,
@@ -4587,8 +4604,11 @@ def _pinned_submodule_sha(
             return m.group(3)
     if not head_sha:
         return None
+    endpoint = _contents_endpoint(repo, submodule_dir, head_sha)
+    if endpoint is None:
+        return None
     out = _gh_api_text(
-        f"repos/{repo}/contents/{submodule_dir}?ref={head_sha}",
+        endpoint,
         "--jq",
         'select(.type=="submodule") | .sha',
     )
@@ -4672,8 +4692,11 @@ def fetch_submodule_context(
         key = f"{child_repo}:{path}@{sha[:8]}"
         if key in fetched:
             return True
+        endpoint = _contents_endpoint(child_repo, path, sha)
+        if endpoint is None:
+            return False
         text = _gh_api_text(
-            f"repos/{child_repo}/contents/{path}?ref={sha}",
+            endpoint,
             "-H",
             "Accept: application/vnd.github.raw",
         )
