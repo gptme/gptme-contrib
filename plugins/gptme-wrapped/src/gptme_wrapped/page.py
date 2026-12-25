@@ -146,7 +146,8 @@ def _picture(stats: dict[str, Any]) -> str:
     seconds = stats["active_seconds"]
     minutes = max(round(seconds / 60), 1 if seconds else 0)
     # Half an hour rounds up (round() would round half to even).
-    time = ((minutes + 30) // 60, "hour") if minutes >= 60 else (minutes, "minute")
+    hours = minutes // 60 if minutes >= 6000 else (minutes + 30) // 60
+    time = (hours, "hour") if minutes >= 60 else (minutes, "minute")
     numbers = [
         (fmt_count(n), word if n == 1 else f"{word}s")
         for n, word in (

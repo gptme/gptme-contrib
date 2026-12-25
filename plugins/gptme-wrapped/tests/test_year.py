@@ -347,6 +347,15 @@ def test_picture_rounds_half_an_hour_up(tmp_path: Path) -> None:
     assert ">3</text>" in page and ">hours</text>" in page
 
 
+def test_picture_and_tile_agree_over_a_hundred_hours(tmp_path: Path) -> None:
+    write(tmp_path, "one", [msg("user", "2026-02-02T10:00:00")])
+    stats = wrapped_stats(2026, logs_dir=tmp_path)
+    stats["active_seconds"] = 6059 * 60  # 100 h 59 min: the tile drops the minutes
+    page = render_page(stats)
+    assert "100 h<" in page or "100 h " in page
+    assert ">100</text>" in page and ">hours</text>" in page
+
+
 def test_a_row_without_time_takes_the_files_first_time(tmp_path: Path) -> None:
     rows = [msg("user", "not a time"), msg("assistant", "2025-12-30T10:00:00")]
     path = write(tmp_path, "old", rows)
