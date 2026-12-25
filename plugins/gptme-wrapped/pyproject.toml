@@ -1,10 +1,10 @@
 [project]
 name = "gptme-wrapped"
-version = "0.1.0"
+version = "0.2.0"
 description = "gptme Wrapped - Year-end analytics for your gptme usage"
 requires-python = ">=3.10"
 dependencies = [
-    "gptme>=0.27.0",
+    "gptme>=0.30.0",
     "click>=8.0.0",
 ]
 
@@ -12,6 +12,9 @@ dependencies = [
 test = [
     "pytest>=8.0.0",
 ]
+
+[project.scripts]
+gptme-wrapped = "gptme_wrapped.__main__:main"
 
 [project.entry-points."gptme.plugins"]
 wrapped = "gptme_wrapped:plugin"

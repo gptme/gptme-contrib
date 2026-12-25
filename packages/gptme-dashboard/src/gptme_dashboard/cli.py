@@ -151,6 +151,14 @@ def main() -> None:
     default="",
     help="localStorage key for the light/dark choice, to share it with the host page.",
 )
+@click.option(
+    "--cache-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    help=(
+        "Keep rendered Markdown in this folder, so that the next build only renders what "
+        "changed. Entries a build does not use are deleted. Off by default."
+    ),
+)
 def generate(
     workspace: str,
     output: str | None,
@@ -169,6 +177,7 @@ def generate(
     header_file: Path | None,
     pages: tuple[str, ...],
     theme_key: str,
+    cache_dir: Path | None,
 ) -> None:
     """Generate a static dashboard and JSON data dump for a gptme workspace."""
     from gptme_dashboard.generate import generate as do_generate
@@ -247,6 +256,7 @@ def generate(
             header_html=header_file.read_text(encoding="utf-8") if header_file else "",
             theme_key=theme_key,
             pages=pages,
+            cache_dir=cache_dir,
         )
         json_str = generate_json(ws, out, _data=data)
     except TaskStoreConfigError as exc:

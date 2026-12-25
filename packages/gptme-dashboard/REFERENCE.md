@@ -8,6 +8,7 @@ Start with the [README](./README.md).
 |--------|-------------|
 | `--workspace PATH` | Workspace root (default `.`) |
 | `--output DIR` | Output directory (default `<workspace>/_site`) |
+| `--cache-dir DIR` | Keep rendered Markdown in this folder, so that the next build only renders what changed (off by default). The pages are the same with and without it. Use one folder per site: entries a build does not use are deleted. Its content goes onto the pages as it is, so nobody else should be able to write to it |
 | `--templates DIR` | Custom Jinja2 template directory (must provide every page template the generator loads: `index`, `guidance`, `task`, `tasks_index`, `journal`, `plugin`, `package` and `summary` `.html`; copy the bundled `templates/` dir as a starting point) |
 | `--json` | Print the JSON data dump to stdout. Without `--output`, HTML generation is skipped |
 | `--sessions / --no-sessions` | Include a snapshot of recent agent sessions (needs gptme-sessions; default off) |

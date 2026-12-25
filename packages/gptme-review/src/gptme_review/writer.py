@@ -94,6 +94,7 @@ from gptme_review.core import (
 )
 from gptme_review.demotions import demoted_thread_identities
 from gptme_review.disposition_race import dispositions_only_change
+from gptme_review.disposition_reply import thread_rejects_finding
 from gptme_review.disposition_stamps import collect_dispositions, disposition_after
 from gptme_review.file_level_threads import post_file_level_comments
 from gptme_review.finding_anchors import (
@@ -1546,11 +1547,11 @@ def _classify_review_comments(
 def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
     """Suppression entries for findings whose threads carry a *rejecting* reply.
 
-    The weaker of the two dismissal signals — it is substring matching on prose
-    — and the one that covers a human who argues back without touching the
-    resolve button. Unchanged by the resolution signal: a rejecting reply
-    dismisses on its own, resolved or not. See `filter_suppressed` for why
-    "raised once, never again" would hide real unfixed bugs behind a 5/5.
+    Stamp reason or, unstamped, wording (`thread_rejects_finding`) — the latter
+    covers a human who argues back without touching the resolve button. A
+    rejecting reply dismisses on its own, resolved or not. See
+    `filter_suppressed` for why "raised once, never again" would hide real
+    unfixed bugs behind a 5/5.
     """
     ours, _ = _classify_review_comments(comments)
     replies = trusted_reply_bodies(
@@ -1563,7 +1564,12 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
     posted_when = _comment_posting_times(comments)
     out: list[dict] = []
     for cid, entry in ours.items():
-        if not any(is_rejection(b) for b in replies.get(cid, ())):
+        if not thread_rejects_finding(
+            replies.get(cid, ()),
+            str(entry["fp"]),
+            stamp_re=_disposition_re(),
+            is_rejection=is_rejection,
+        ):
             continue
         dismissed = {**entry, "why": "dismissed"}
         # The entry's line anchor is in the coordinates of the commit the

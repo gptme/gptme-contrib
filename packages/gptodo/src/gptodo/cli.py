@@ -61,6 +61,17 @@ from gptodo.checker import (
     run_checker,
 )
 
+from gptodo import __version__
+from gptodo.hints import (
+    dependency_chain,
+    dependency_warnings,
+    has_task_files,
+    not_found_detail,
+    print_no_tasks,
+    print_nothing_ready,
+    title_slug,
+)
+
 # Import dependency tree visualization (Issue #255)
 from gptodo.deptree import (
     build_dependency_graph,
@@ -150,6 +161,7 @@ from gptodo.utils import (
     load_store_tasks,
     task_store_key,
     get_blocking_reasons,
+    _terminal_at_head,
     # Cache
     get_cache_path,
     has_new_activity,
@@ -196,10 +208,9 @@ console = Console()
 # Printed whenever a task is parked into waiting. A wait whose blocker is a step
 # the caller could take itself is a silent stall: ask before the park lands.
 PARK_SELF_CHECK = (
-    "Parked {name} as waiting. Can you do this yourself? If the blocker is a step "
-    "you could take (a check, a fix, a decision within your authority), take it and "
-    "set the task back to todo/active instead. Otherwise give it a wake that acts "
-    "(probe:, wait: or a delivered ask)."
+    "{name} is now waiting. Can you do this yourself? Then do it and set the task back "
+    "to todo. If not, record what ends the wait: --set waiting_for 'who or what', "
+    "--set wait DATE, or --set probe 'COMMAND' that succeeds once it is over."
 )
 
 
@@ -211,7 +222,8 @@ DEFAULT_LIST_LIMIT = 50
 
 
 @click.group()
-@click.option("-v", "--verbose", is_flag=True)
+@click.version_option(__version__, prog_name="gptodo")
+@click.option("-v", "--verbose", is_flag=True, help="Show debug messages.")
 @click.option(
     "--tasks-dir",
     type=click.Path(exists=False, file_okay=False, resolve_path=True),
@@ -219,8 +231,15 @@ DEFAULT_LIST_LIMIT = 50
     help="Path to tasks directory (overrides auto-detection). Can also be set via GPTODO_TASKS_DIR env var.",
 )
 def cli(verbose, tasks_dir):
-    """gptodo — task management CLI for gptme agent workspaces.
+    """gptodo: tasks as Markdown files in your git repository.
 
+    \b
+    First steps:
+      gptodo add "Write the README"            create tasks/write-the-readme.md
+      gptodo next                              what to work on
+      gptodo edit write-the-readme --set state done
+
+    \b
     Features:
     - Status views (list, show, status, next, ready)
     - Task metadata editing (edit): state, priority, tags, dependencies, and more
@@ -231,11 +250,12 @@ def cli(verbose, tasks_dir):
     - Task locking, claims, and stale detection
     - Link checking and task integrity verification
 
+    \b
     Frontmatter fields (set via `gptodo edit TASK --set field value`):
         state: backlog|todo|active|waiting|ready_for_review|done|cancelled|someday|draft
         priority: high|medium|low
         task_type: project|action
-        assigned_to: bob|erik|alice|gordon (or any string)
+        assigned_to: any name
         created: ISO 8601 date/datetime
         recur: 7d|14d|24h|weekly|monthly|cron-expression (recurring tasks)
         wait: ISO 8601 date/datetime (hide from queue until this date)
@@ -254,10 +274,10 @@ def cli(verbose, tasks_dir):
         related: list
         output_types: list
 
-    See https://github.com/gptme/gptme-contrib for full documentation.
+    Documentation: https://github.com/gptme/gptme-contrib/tree/master/packages/gptodo
     """
     log_level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(level=log_level)
+    logging.basicConfig(level=log_level, format="%(levelname)s: %(message)s")
 
     # Set GPTODO_TASKS_DIR if provided via CLI
     # This allows find_repo_root to pick it up.
@@ -361,8 +381,11 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
         direct_path = tasks_dir / f"{task_name}.md"
         if direct_path.is_file():
             direct_tasks = load_tasks(tasks_dir, single_file=direct_path)
-            if direct_tasks:
-                task = direct_tasks[0]
+            if not direct_tasks:  # the loader has logged why
+                detail = not_found_detail(task_id, tasks_dir)
+                console.print(f"[red]Error: Task {_plain(task_id)} not found{_plain(detail)}[/]")
+                sys.exit(1)
+            task = direct_tasks[0]
 
     if task is None:
         # Fall back to full task load for numeric IDs or unknown names.
@@ -393,7 +416,8 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
             task = (load_tasks(task.path.parent, single_file=task.path) or [task])[0]
 
     if not task:
-        console.print(f"[red]Error: Task {task_id} not found[/]")
+        detail = not_found_detail(task_id, tasks_dir)
+        console.print(f"[red]Error: Task {_plain(task_id)} not found{_plain(detail)}[/]")
         sys.exit(1)
 
     # Create rich table for metadata
@@ -418,6 +442,10 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
         table.add_row("Tags", markup_escape(", ".join(task.tags)))
     if task.requires:
         table.add_row("Requires", markup_escape(", ".join(task.requires)))
+    if task.metadata.get("waiting_for"):
+        table.add_row("Waiting for", _plain(task.metadata["waiting_for"]))
+    if task.wait:
+        table.add_row("Wait until", _plain(task.wait))
     if task.subtasks.total > 0:
         skipped_note = f", {task.subtasks.skipped} skipped" if task.subtasks.skipped else ""
         table.add_row(
@@ -469,7 +497,7 @@ def effective(task_id: str):
     tasks_dir = repo_root / "tasks"
 
     # Load all tasks
-    tasks = load_tasks(tasks_dir)
+    tasks = load_tasks(tasks_dir, include_subtasks=False)
     if not tasks:
         console.print("[red]No tasks found[/]")
         return
@@ -553,8 +581,7 @@ def explain_(task_id: str):
     Walks through each readiness filter in order and shows which ones pass
     or fail, so you can diagnose why 'gptodo ready' does not surface a task.
 
-    Note: cascade-claim blocking and live-dirty-file checks require
-    'ready-tasks.py --explain TASK_ID' (Bob-local script).
+    Leases of other sessions (``ready --skip-claimed``) are not checked here.
     """
     explain_readiness(task_id)
 
@@ -565,7 +592,7 @@ def explain_readiness(task_id: str) -> None:
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
 
-    tasks = load_tasks(tasks_dir)
+    tasks = load_tasks(tasks_dir, include_subtasks=False)
     if not tasks:
         console.print("[red]No tasks found[/]")
         sys.exit(1)
@@ -667,9 +694,6 @@ def explain_readiness(task_id: str) -> None:
         console.print()
         if all_pass:
             console.print("[green]VERDICT: READY[/] (gptodo-level filters pass)")
-            console.print(
-                "[dim]Note: cascade-claim and live-dirty checks require 'ready-tasks.py --explain'[/]"
-            )
         else:
             console.print("[red]VERDICT: NOT READY[/]")
         return
@@ -716,6 +740,8 @@ def explain_readiness(task_id: str) -> None:
                     missing.append(req)
                 elif dep_task.state not in ("done", "cancelled"):
                     blocked.append(f"{req} ({dep_task.state})")
+                elif not _terminal_at_head(Path(dep_task.path)):
+                    blocked.append(f"{req} ({dep_task.state}, but not committed to git yet)")
                 else:
                     resolved.append(f"{req} ({dep_task.state})")
 
@@ -743,9 +769,6 @@ def explain_readiness(task_id: str) -> None:
     console.print()
     if all_pass:
         console.print("[green]VERDICT: READY[/] (gptodo-level filters pass)")
-        console.print(
-            "[dim]Note: cascade-claim and live-dirty checks require 'ready-tasks.py --explain'[/]"
-        )
     else:
         console.print("[red]VERDICT: NOT READY[/]")
 
@@ -1758,6 +1781,9 @@ def status(
         )
         if results:
             all_results[type] = results
+        if type == "tasks" and not get_task_stores_or_usage_error():
+            if not has_task_files(repo_root / "tasks"):
+                print_no_tasks(console, repo_root / "tasks")
 
     # Additional filtering based on options
     if issues:
@@ -1811,7 +1837,13 @@ def check(fix: bool, done_unresolved: bool, task_files: list[str]):
     # fail to parse, e.g. broken YAML frontmatter, are otherwise silently dropped
     # by load_tasks and the user sees a misleading "All N tasks verified" report).
     global_load_errors: list[tuple[Path, str]] = []
-    all_tasks = load_tasks(tasks_dir, errors_out=global_load_errors)
+    all_tasks = load_tasks(
+        tasks_dir,
+        errors_out=global_load_errors,
+        # Only the full check and --done-unresolved read the subtask counts of
+        # this set; a scoped check counts its own files when it loads them.
+        include_subtasks=done_unresolved or not task_files,
+    )
     if not all_tasks and not global_load_errors:
         console.print("[yellow]No tasks found in tasks directory![/]")
         return
@@ -1944,7 +1976,9 @@ def check(fix: bool, done_unresolved: bool, task_files: list[str]):
     # Check for circular dependencies
     for task in tasks_with_deps:
         if has_cycle(task.id, set(), set()):
-            cycle_issues.append(f"Circular dependency detected involving task {task.id}")
+            circle = dependency_chain(task.id, task.id, dependency_universe)
+            chain = f": {' -> '.join(circle)}" if circle else ""
+            cycle_issues.append(f"Circular dependency detected involving task {task.id}{chain}")
 
     # Check for broken links in task content
     link_issues: list[str] = []
@@ -2644,7 +2678,7 @@ def edit(
     tasks_dir = repo_root / "tasks"
 
     # Load all tasks
-    tasks = load_tasks(tasks_dir)
+    tasks = load_tasks(tasks_dir, include_subtasks=False)
     if not tasks:
         refuse("No tasks found", click_error=bool(set_subtask))
 
@@ -3168,6 +3202,13 @@ def edit(
         for path in completion_paths:
             run_completion_effects(path)
 
+    added = [v for op, f, v in changes if op == "add" and f in ("requires", "depends") and v]
+    if added:
+        universe = build_dependency_universe({t.name: t for t in load_tasks(tasks_dir)}, tasks_dir)
+        for task in target_tasks:
+            for warning in dependency_warnings(task.name, added, universe, tasks_dir):
+                click.echo(f"Warning: {warning}", err=True)
+
     if output_json:
 
         def json_safe(value: Any) -> Any:
@@ -3289,7 +3330,7 @@ def claim(task_id: str, agent_override: str | None, force: bool):
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
 
-    tasks = load_tasks(tasks_dir)
+    tasks = load_tasks(tasks_dir, include_subtasks=False)
     if not tasks:
         console.print("[red]No tasks found[/]")
         sys.exit(1)
@@ -3297,7 +3338,7 @@ def claim(task_id: str, agent_override: str | None, force: bool):
     try:
         target_tasks = resolve_tasks([task_id], tasks, tasks_dir)
     except ValueError as e:
-        console.print(f"[red]{e}[/]")
+        console.print(f"[red]{_plain(e)}[/]")
         sys.exit(1)
 
     if len(target_tasks) != 1:
@@ -3682,7 +3723,7 @@ def ready(
         if output_jsonl:
             print("No tasks found", file=sys.stderr)
             return  # Empty output for JSONL
-        console.print("[yellow]No tasks found![/]")
+        print_no_tasks(console, *([d for _, d in stores] if stores else [tasks_dir]))
         return
 
     # Create task lookup dictionary
@@ -3771,7 +3812,7 @@ def ready(
             print("No ready tasks found", file=sys.stderr)
             return  # Empty output for JSONL
         console.print("[yellow]No ready tasks found![/]")
-        console.print("\n[dim]Tip: Try checking blocked tasks with --state to see dependencies[/]")
+        print_nothing_ready(console, filtered_tasks, dep_dict, issue_cache)
         return
 
     # Sort by priority (high to low) and then by creation date (oldest first)
@@ -3958,7 +3999,7 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
                 )
             )
             return
-        console.print("[yellow]No tasks found![/]")
+        print_no_tasks(console, *([d for _, d in stores] if stores else [tasks_dir]))
         return
 
     # Create task lookup dictionary
@@ -4031,8 +4072,7 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
             )
             return
         console.print("[yellow]No ready tasks found![/]")
-        console.print("\n[dim]All new/active tasks are blocked by dependencies.[/]")
-        console.print("[dim]Run [bold]gptodo ready --state both[/] to see all ready work[/]")
+        print_nothing_ready(console, workable_tasks, dep_dict, issue_cache)
         return
 
     # Compute unblocking power to use as a secondary sort key
@@ -5676,13 +5716,16 @@ def import_issues(
     to the source. Existing tasks with matching tracking URLs are skipped
     to avoid duplicates.
 
+    \b
     Examples:
         # Import open issues from a GitHub repo
         gptodo import --source github --repo gptme/gptme --state open
 
+    \b
         # Import issues with specific labels
         gptodo import --source github --repo gptme/gptme --label bug
 
+    \b
         # Import from Linear (requires LINEAR_API_KEY)
         gptodo import --source linear --team ENG
     """
@@ -5715,13 +5758,22 @@ def import_issues(
         existing_tracking.update(extract_tracking_urls(task))
 
     # Fetch issues based on source
+    fetch_errors: list[str] = []
     if source == "github":
         assert repo is not None  # Validated above
-        issues = fetch_github_issues(repo, state, list(label), assignee, limit)
+        issues = fetch_github_issues(
+            repo, state, list(label), assignee, limit, errors_out=fetch_errors
+        )
     else:  # linear
         assert team is not None  # Validated above
-        issues = fetch_linear_issues(team, state, limit)
+        issues = fetch_linear_issues(team, state, limit, errors_out=fetch_errors)
 
+    if fetch_errors:
+        message = "; ".join(fetch_errors)
+        if output_json:
+            print(json.dumps({"imported": [], "count": 0, "error": message}))
+            sys.exit(1)
+        raise click.ClickException(message)
     if not issues:
         if output_json:
             print(json.dumps({"imported": [], "count": 0, "message": "No issues found"}))
@@ -6010,8 +6062,7 @@ def add(
     # Generate slug from title. A title with no ASCII alphanumerics would give
     # an empty slug (hidden ".md" file, or an id starting with "-" that the CLI
     # parses as an option), so fall back to a stable base.
-    slug = re.sub(r"[^a-z0-9]+", "-", title.lower())
-    slug = slug.strip("-")[:50].rstrip("-") or "task"
+    slug = title_slug(title) or "task"
 
     # Build frontmatter
     now = datetime.now(timezone.utc)
@@ -7600,7 +7651,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
         if output_json:
             print(json.dumps({"findings": [], "count": 0}))
         else:
-            console.print("[yellow]No tasks found[/]")
+            print_no_tasks(console, *([] if task_files else [tasks_dir]))
         return
 
     # Explicit paths are reported the way the user named them (relative to
@@ -7687,7 +7738,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     if unknown_count:
         console.print(f"  [yellow]{unknown_count}[/] unknown field(s)")
     if waiting_count:
-        console.print(f"  [yellow]{waiting_count}[/] waiting-stock warning(s) (gate sweep)")
+        console.print(f"  [yellow]{waiting_count}[/] warning(s) about waiting tasks")
 
     # Group by path, not stem: one run may cover two repos holding same-named
     # files, and grouping by stem would merge their findings under one heading.
