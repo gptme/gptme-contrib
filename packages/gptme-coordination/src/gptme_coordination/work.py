@@ -262,7 +262,8 @@ class WorkClaimManager:
         Returns the WorkClaim if successful, None if another agent holds it
         or the task doesn't exist / is already completed without a reopen check.
         ``ttl_minutes`` defaults to ``default_ttl_minutes``; zero or negative
-        values raise ``ValueError``.
+        values raise ``ValueError``. Renewing a live claim you already hold keeps
+        the later of the two expiries; abandon and re-claim to shorten one.
 
         When ``dry_run`` is true, validates the claim path and returns the
         predicted claim without persisting it.
@@ -416,7 +417,12 @@ class WorkClaimManager:
                     finish(False)
                     return None
             elif row["status"] == "claimed" and row["claimer"] == agent_id:
-                # We already hold it — extend the claim
+                # We already hold it — extend the claim, and never cut it short:
+                # a routine renewal (the push guard's flat 60 minutes) must not
+                # shorten a longer lease. NULL means the claim never expires.
+                held_until = row["expires_at"]
+                if held_until is None or held_until > expires_str:
+                    expires_str = held_until
                 # Recompute HMAC when we have a secret (expiry changes, so old HMAC is stale)
                 hmac_val = None
                 if secret is not None:

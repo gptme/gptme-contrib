@@ -272,6 +272,38 @@ class TestHMACStaleOnReclaim:
         ), "stale HMAC should be cleared on secretless reclaim"
         assert reclaimed.verified is False
 
+    @pytest.mark.parametrize(("first", "second"), [(240, 60), (60, 240)])
+    def test_renewal_keeps_the_later_expiry(
+        self, work: WorkClaimManager, first: int, second: int
+    ) -> None:
+        a = work.claim("agent-1", "task-a", ttl_minutes=first)
+        b = work.claim("agent-1", "task-a", ttl_minutes=second)
+        assert a and b and a.expires_at and b.expires_at
+        assert b.epoch == a.epoch
+        if first > second:
+            assert b.expires_at == a.expires_at
+        else:
+            assert b.expires_at > a.expires_at
+
+    def test_renewal_keeps_a_claim_without_expiry(self, work: WorkClaimManager) -> None:
+        assert work.claim("agent-1", "task-a")
+        work.db.conn.execute("UPDATE work SET expires_at = NULL")
+        work.db.conn.commit()
+        renewed = work.claim("agent-1", "task-a", ttl_minutes=60)
+        assert renewed is not None
+        assert renewed.expires_at is None
+
+    def test_shorter_renewal_with_secret_still_verifies(
+        self, work: WorkClaimManager
+    ) -> None:
+        secret = b"k"
+        assert work.claim("agent-1", "task-a", ttl_minutes=240, secret=secret)
+        assert work.claim("agent-1", "task-a", ttl_minutes=60, secret=secret)
+        row = work.db.conn.execute("SELECT * FROM work").fetchone()
+        assert row["hmac"] == work.compute_hmac(
+            "agent-1", "task-a", row["epoch"], row["expires_at"], secret
+        )
+
     def test_reclaim_with_secret_refreshes_hmac(self, work: WorkClaimManager) -> None:
         """Reclaiming with a secret computes a fresh HMAC over the new claim fields."""
         secret = b"mysecret"
