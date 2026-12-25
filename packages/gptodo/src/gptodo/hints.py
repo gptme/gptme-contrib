@@ -133,8 +133,6 @@ def dependency_warnings(
         elif dep_task is None:
             reason = _missing_dependency(dep, tasks_dir)
             warnings.append(f"{task_name} stays blocked: {reason}")
-        elif dep_task.state in ("done", "cancelled"):
-            continue
         elif path := dependency_chain(dep, task_name, all_tasks):
             circle = " -> ".join([task_name, *path])
             warnings.append(f"these tasks now wait for each other: {circle}")
@@ -142,12 +140,17 @@ def dependency_warnings(
 
 
 def dependency_chain(start: str, goal: str, all_tasks: Dict[str, TaskInfo]) -> List[str]:
-    """The dependency chain from *start* to *goal*, or an empty list."""
+    """The chain of unfinished dependencies from *start* to *goal*, or an empty list.
+
+    A finished task waits for nothing, so no chain leads through one.
+    """
     stack, seen = [[start]], {start}
     while stack:
         path = stack.pop()
         task = all_tasks.get(path[-1])
-        for dep in (task.requires or []) if task else []:
+        if task is None or task.state in ("done", "cancelled"):
+            continue
+        for dep in task.requires or []:
             if dep == goal:
                 return [*path, dep]
             if dep not in seen:

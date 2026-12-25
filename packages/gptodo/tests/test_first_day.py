@@ -109,6 +109,7 @@ def test_blockers_agree_with_is_task_ready(workspace: Path) -> None:
         ("c", "a -> c -> b -> a"),
         ("free", None),
         ("finished", None),
+        ("behind-finished", None),
         ("team:elsewhere", None),
         ("https://github.com/o/r/issues/1", None),
     ],
@@ -122,6 +123,7 @@ def test_adding_a_dependency_that_cannot_resolve_warns(
     write(workspace, "c", extra="requires: [b]\n")
     write(workspace, "free")
     write(workspace, "finished", state="done", extra="requires: [a]\n")
+    write(workspace, "behind-finished", extra="requires: [finished]\n")
     result = run("edit", "a", "--add", "requires", added, *flags)
     assert result.exit_code == 0
     if flags:
