@@ -170,6 +170,7 @@ if TYPE_CHECKING:
     from gptme_review import merge_policy  # noqa: F401
     from gptme_review import release_notes_exemption as _release_notes
     from gptme_review.check_runs import latest_checks  # noqa: F401
+    from gptme_review.config_keys import adds_config_key
     from gptme_review.consensus_gate import consensus_shortfall  # noqa: F401
     from gptme_review.policy import (  # noqa: F401
         blocking_shortfall,
@@ -187,6 +188,7 @@ else:
     non_blocking_finding_fps = _load_review_module("policy").non_blocking_finding_fps
     merge_policy = _load_review_module("merge_policy")
     latest_checks = _load_review_module("check_runs").latest_checks
+    adds_config_key = _load_review_module("config_keys").adds_config_key
     consensus_shortfall = _load_review_module("consensus_gate").consensus_shortfall
     _release_notes = _load_review_module("release_notes_exemption")
     verbatim_release_notes = _release_notes.verbatim_release_notes
@@ -2841,12 +2843,6 @@ _SPEC_LIKE_DOC_REASON = "Touches spec-like documentation requiring human review"
 # levels down (gptme/hooks/tests/test_x.py — is_test_file already excludes
 # those, but the depth bound keeps this detector's own intent legible).
 _GPTME_CORE_NEW_MODULE_RE = re.compile(r"^gptme/(?:[^/]+/)?[^/]+\.py$")
-# A dataclass-style attribute declaration added inside gptme/config/ — how
-# gptme declares its config schema (gptme/config/models.py: `field_name: Type
-# = field(...)` at class scope, indented). Matched against the added line's
-# *own* indentation, so a top-level statement (import, function def) does not
-# false-positive.
-_GPTME_CORE_CONFIG_FIELD_RE = re.compile(r"^\s{4,}[A-Za-z_][A-Za-z0-9_]*\s*:\s*\S")
 _GPTME_CORE_ISSUE_REF_RE = re.compile(r"#\d+")
 # gptme/llm/ (model calls), gptme/server/ (HTTP surface + auth), gptme/oauth/
 # and gptme/credentials.py (auth), gptme/providers/ and gptme/cli/auth.py
@@ -3136,8 +3132,8 @@ def gptme_core_route_to_erik_reasons(
             for line in added_lines
         ):
             new_click_surface.add(path)
-        if path.startswith("gptme/config/") and any(
-            _GPTME_CORE_CONFIG_FIELD_RE.match(line) for line in added_lines
+        if path.startswith("gptme/config/") and adds_config_key(
+            cast("str | None", entry.get("patch"))
         ):
             new_config_keys.add(path)
         if (
