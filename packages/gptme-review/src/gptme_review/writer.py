@@ -422,17 +422,13 @@ def _legacy_marker_re() -> re.Pattern[str]:
 
 def marker_state(body: str) -> dict:
     """Machine-readable state embedded in the marker comment."""
-    m = _marker_re().search(body or "")
-    if not m:
-        legacy = _legacy_marker_re().search(body or "")
+    found = marker_store.last_state_marker(body or "", _io.MARKER_NAMESPACE)
+    if found is None:
+        legacy = _legacy_marker_re().findall(body or "")
         if legacy:
-            return {"sha": legacy.group(1), "history": []}
+            return {"sha": legacy[-1], "history": []}
         return {}
-    try:
-        parsed = json.loads(m.group(1))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+    return found[1] or {}
 
 
 def append_review_history(
@@ -581,10 +577,11 @@ def _unreviewable_note_re() -> re.Pattern[str]:
 def unreviewable_note(reason: str, detail: str) -> str:
     """The visible half of the notice — what a human reads on the PR."""
     start, end = unreviewable_note_markers()
+    detail = marker_store.defuse_markers(detail.strip()[-300:], _io.MARKER_NAMESPACE)
     return (
         f"{start}\n"
         f"⚠️ **This PR could not be reviewed automatically** ({reason}).\n\n"
-        f"> {detail.strip()[-300:]}\n\n"
+        f"> {detail}\n\n"
         "GitHub will not serve a diff this large over the API, so the reviewer "
         "has nothing to read. This head will not be retried; **push a smaller "
         "head, or split the PR, and the next sweep will pick it up "
@@ -627,12 +624,17 @@ def render_review_event_body(publication_id: str) -> str:
 
 def marker_body(body: str, state: Mapping[str, object]) -> str:
     """Attach one compact machine-readable state marker to a summary body."""
-    return f"{body}\n\n{_io.MARKER_PREFIX} {json.dumps(dict(state))} -->"
+    body = marker_store.defuse_markers(body, _io.MARKER_NAMESPACE)
+    return f"{body}\n\n{_io.MARKER_PREFIX} {marker_store.state_json(state)} -->"
 
 
 def provisional_marker_body(body: str, state: Mapping[str, object]) -> str:
     """Attach recoverable state that completed-review consumers ignore."""
-    return f"{body}\n\n{_io.PROVISIONAL_MARKER_PREFIX} {json.dumps(dict(state))} -->"
+    body = marker_store.defuse_markers(body, _io.MARKER_NAMESPACE)
+    return (
+        f"{body}\n\n{_io.PROVISIONAL_MARKER_PREFIX} "
+        f"{marker_store.state_json(state)} -->"
+    )
 
 
 def _parse_timestamp(value: object) -> datetime | None:
@@ -753,7 +755,7 @@ def record_unreviewable(
     }
     body = (
         render_unreviewable_body((existing or {}).get("body", ""), reason, detail)
-        + f"\n\n{_io.MARKER_PREFIX} {json.dumps(state_out)} -->"
+        + f"\n\n{_io.MARKER_PREFIX} {marker_store.state_json(state_out)} -->"
     )
 
     if existing:
@@ -2427,6 +2429,8 @@ def inline_finding_marker() -> str:
 def disposition_note(verdict: str, table: str) -> str:
     """The visible block spliced into the summary after a disposition."""
     start, end = disposition_note_markers()
+    # The table quotes finding titles and reply reasons.
+    table = marker_store.defuse_markers(table, _io.MARKER_NAMESPACE)
     lines = [
         start,
         f"### {verdict}",
