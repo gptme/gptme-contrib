@@ -4,6 +4,7 @@ import json
 import os
 import time
 from collections.abc import Iterator
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -140,8 +141,13 @@ def test_numbers_agree_with_chats_stats(
     assert stats["cost"] == pytest.approx(theirs["total_cost"], abs=1e-4)
     for key in ("input_tokens", "output_tokens", "cache_read_tokens"):
         assert stats[key] == theirs[f"total_{key}"]
-    for name, model in stats["models"].items():
-        assert model["cost"] == pytest.approx(theirs["by_model"][name]["cost"])
+    # Each request counts for its own model, not the conversation's.
+    assert stats["models"][SONNET]["cost"] == pytest.approx(0.0129)
+    assert stats["models"]["openai/gpt-5"]["cost"] == pytest.approx(5.0)
+    # gptme before 0.36 (gptme/gptme#4583) gave a chat's whole cost to one model.
+    if tuple(map(int, version("gptme").split(".")[:2])) >= (0, 36):
+        for name, model in stats["models"].items():
+            assert model["cost"] == pytest.approx(theirs["by_model"][name]["cost"])
 
 
 def test_what_the_year_holds(logs: Path) -> None:
