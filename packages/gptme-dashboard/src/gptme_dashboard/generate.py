@@ -23,6 +23,7 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Iterable
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from itertools import groupby, islice
 from pathlib import Path
@@ -47,6 +48,7 @@ from .embed import (
     write_assets,
 )
 from .excerpt import markdown_plain, text_excerpt
+from .render_cache import RenderCache
 from .task_stores import (
     build_dependency_maps,
     get_task_stores as _get_task_stores,
@@ -57,6 +59,8 @@ from .task_stores import (
 )
 
 logger = logging.getLogger(__name__)
+
+_render_cache: ContextVar[RenderCache | None] = ContextVar("render_cache", default=None)
 
 
 def _highlight_code(code: str, lang: str, attrs: str) -> str:
@@ -307,6 +311,11 @@ def render_markdown_to_html(md_text: str) -> str:
 
     Headings get GitHub-style ``id`` slugs so in-document fragment links resolve.
     """
+    cache = _render_cache.get()
+    return cache.render(md_text, _render_markdown) if cache else _render_markdown(md_text)
+
+
+def _render_markdown(md_text: str) -> str:
     env: dict = {}
     tokens = _md.parse(md_text, env)
     _add_heading_anchors(tokens)
@@ -2221,6 +2230,53 @@ def _priority_options(priorities: Iterable[str]) -> list[str]:
 
 
 def generate(
+    workspace: Path,
+    output: Path,
+    template_dir: Path | None = None,
+    include_sessions: bool = False,
+    sessions_days: int = 30,
+    base_url: str = "",
+    omit_terminal_tasks: bool = True,
+    *,
+    codesize: dict | None = None,
+    task_stores_from_env: bool = False,
+    stylesheets: Iterable[Path] = (),
+    header_html: str = "",
+    theme_key: str = "",
+    pages: Iterable[str] = (),
+    cache_dir: Path | None = None,
+) -> dict:
+    """Generate static HTML dashboard from workspace (see :func:`_generate`).
+
+    *cache_dir* keeps the rendered Markdown between builds, so that only changed
+    pages are rendered again. The output is the same with and without it.
+    """
+    cache = RenderCache(cache_dir, Path(__file__).read_bytes()) if cache_dir else None
+    token = _render_cache.set(cache)
+    try:
+        data = _generate(
+            workspace,
+            output,
+            template_dir,
+            include_sessions,
+            sessions_days,
+            base_url,
+            omit_terminal_tasks,
+            codesize=codesize,
+            task_stores_from_env=task_stores_from_env,
+            stylesheets=stylesheets,
+            header_html=header_html,
+            theme_key=theme_key,
+            pages=pages,
+        )
+    finally:
+        _render_cache.reset(token)
+    if cache:
+        cache.prune()
+    return data
+
+
+def _generate(
     workspace: Path,
     output: Path,
     template_dir: Path | None = None,
