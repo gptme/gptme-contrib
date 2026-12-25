@@ -1383,7 +1383,11 @@ def test_a_refused_key_is_said_on_the_page(
                 raise ConnectionError(reason)
             await self.on_session_failed(reason)
 
-    expected = pytest.raises(RuntimeError) if when == "runtime_error" else nullcontext()
+    expected = (
+        pytest.raises(RuntimeError)
+        if when == "runtime_error" and "Not connected" not in reason
+        else nullcontext()
+    )
     with expected:
         _run_browser_call(monkeypatch, server, websocket, _RefusedClient())
 

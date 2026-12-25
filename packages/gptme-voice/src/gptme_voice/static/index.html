@@ -124,10 +124,10 @@
     }
 
     function addTranscript(text, role, id = '') {
-      // Grok sends a turn again as it grows: update its line, never shorten it.
+      // Grok sends a user turn again as it grows: update its line, never shorten it.
       const last = transcriptEl.lastElementChild;
       const known = id ? [...transcriptEl.children].find(d => d.dataset.id === id)
-        : (last?.className === `turn turn-${role}` && !last.dataset.id &&
+        : (role === 'user' && last?.className === `turn turn-${role}` && !last.dataset.id &&
            (text.startsWith(last.textContent) || last.textContent.startsWith(text)) ? last : null);
       if (known) {
         if (text.length > known.textContent.length) known.textContent = text;
