@@ -14,23 +14,25 @@ _SUPPRESSING_REASONS = ("rejected", "wontfix")
 _DISPOSITION_REASONS = (*_SUPPRESSING_REASONS, "accepted-tradeoff", "fixed", "other")
 
 
-def _closing_stamp(body: str, stamp_re: re.Pattern[str]) -> dict:
-    """The disposition stamp a reply *ends* with, or ``{}``.
+def _closing_stamp(body: str, stamp_re: re.Pattern[str], fp: str) -> dict:
+    """The stamp for *fp* that a reply *ends* with, or ``{}``.
 
     The disposing tool appends its stamp after the prose. A stamp with prose
-    after it was pasted or quoted from elsewhere and decides nothing.
+    after it was pasted or quoted from elsewhere and decides nothing. A reply
+    may close with several stamps (one per finding), so each is checked on its
+    own: the one for *fp* counts even when another stamp follows it.
     """
-    matches = list(stamp_re.finditer(body))
-    if not matches:
-        return {}
-    # Trailing HTML comments are invisible (a host may sign comments with one).
-    if re.sub(r"<!--.*?-->", "", body[matches[-1].end() :], flags=re.DOTALL).strip():
-        return {}
-    try:
-        parsed = json.loads(matches[-1].group(1))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+    for match in reversed(list(stamp_re.finditer(body))):
+        # Trailing HTML comments (later stamps, a host signature) are invisible.
+        if re.sub(r"<!--.*?-->", "", body[match.end() :], flags=re.DOTALL).strip():
+            continue
+        try:
+            parsed = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and str(parsed.get("fp")) == fp:
+            return parsed
+    return {}
 
 
 def thread_rejects_finding(
@@ -49,9 +51,9 @@ def thread_rejects_finding(
     """
     rejected = False
     for body in replies:
-        stamp = _closing_stamp(body, stamp_re)
+        stamp = _closing_stamp(body, stamp_re, fp)
         reason = stamp.get("reason")
-        if str(stamp.get("fp")) == fp and reason in _DISPOSITION_REASONS:
+        if reason in _DISPOSITION_REASONS:
             if reason != "other":  # no decision: keep what was decided before
                 rejected = reason in _SUPPRESSING_REASONS
         elif is_rejection(stamp_re.sub("", body)):

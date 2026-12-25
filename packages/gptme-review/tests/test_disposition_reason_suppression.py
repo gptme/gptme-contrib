@@ -150,3 +150,20 @@ def test_other_stamp_keeps_an_earlier_rejection(w):
     """``other`` states no decision, so it does not reopen a rejected finding."""
     replies = ("This is a false positive.", f"Noted.\n\n{stamp('other')}")
     assert len(w.rejected_findings(thread(*replies))) == 1
+
+
+def test_reply_closing_with_two_stamps_decides_each_finding(w):
+    """One reply disposing two findings: the first stamp still counts for its fp."""
+    reply = (
+        f"Kept: the caller already bounds this.\n\n"
+        f"{stamp('rejected')}\n{stamp('rejected', fp='other0000000')}"
+    )
+    [entry] = w.rejected_findings(thread(reply))
+    assert entry["fp"] == FP
+
+
+def test_stamp_followed_by_prose_then_another_stamp_is_pasted(w):
+    reply = (
+        f"{stamp('rejected')} but see below.\n\n{stamp('rejected', fp='other0000000')}"
+    )
+    assert w.rejected_findings(thread(reply)) == []
