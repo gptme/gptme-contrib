@@ -179,13 +179,12 @@ def _splice_body(raw_body: str, old: str, new: str, *, in_place: bool) -> str:
     core = old.strip()
     if core and raw_body.strip() == core:
         start = raw_body.index(core)
-        # Compare new's first and last lines with the lines as raw_body has them, not
-        # with old: python-frontmatter strips old and the fallback loader does not,
-        # so old would give the two loaders different answers. An edge taken from
+        # Compare the first and last lines as text, ignoring indent: python-frontmatter
+        # strips old and the fallback loader does not, so a caller that builds new from
+        # old has the indent in one loader and not in the other. An edge taken from
         # raw_body replaces the one new came with.
-        first_old = raw_body[:start].rsplit("\n", 1)[-1] + core.split("\n")[0]
-        first_new = new.lstrip("\n").split("\n")[0]
-        if in_place or first_old == first_new:
+        first_new = new.lstrip().split("\n")[0].strip()
+        if in_place or core.split("\n")[0].strip() == first_new:
             lead, new = raw_body[:start], new.lstrip()
         if in_place or core.split("\n")[-1] == new.rstrip().split("\n")[-1]:
             trail, new = raw_body[start + len(core) :], new.rstrip()

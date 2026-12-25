@@ -183,3 +183,11 @@ def test_both_loaders_keep_the_indent_of_an_unchanged_first_line(loads) -> None:
     post = loads(raw)
     post.content = "    indented code\n\nnew last\n"
     assert render_update(raw, loads(raw), post) == HEAD + "\n    indented code\n\nnew last\n"
+
+
+@pytest.mark.parametrize("loads", [frontmatter.loads, compat_loads], ids=["default", "fallback"])
+def test_both_loaders_keep_the_indent_when_the_body_is_built_from_the_old_one(loads) -> None:
+    raw = HEAD + "\n    indented code\n\nlast\n"
+    post = loads(raw)
+    post.content = post.content.rstrip() + "\n\nmore\n"
+    assert render_update(raw, loads(raw), post) == HEAD + "\n    indented code\n\nlast\n\nmore\n"
