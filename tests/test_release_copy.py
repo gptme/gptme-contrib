@@ -440,13 +440,26 @@ def test_trouble_with_the_copy_alarms_once_not_for_two_weeks(run):
 
 def test_rate_limit_after_the_announcement_is_not_news(run):
     limited = rc.RateLimited("gh api x: gh: API rate limit exceeded (HTTP 403)")
-    assert run(limited, 7)[0] == 1  # not announced yet: the editor's text was lost
-    assert run(None, 8)[0] == 0
+    assert run(limited, 9)[0] == 1  # not announced yet: the editor's text was lost
+    assert run(None, 9)[0] == 0
     assert run(limited, 9)[0] == 0  # announced: a blip, not a broken file
     broken = rc.CopyUnavailable("gh api x: HTTP 404")
     assert run(broken, 10)[0] == 1
     assert run(limited, 11)[0] == 0
     assert run(broken, 12)[0] == 0  # the blip did not forget that this is known
+
+
+def test_rate_limit_at_the_deadline_does_not_lose_the_editors_text(run):
+    limited = rc.RateLimited("gh api x: gh: API rate limit exceeded (HTTP 403)")
+    assert run(limited, 6.5)[:2] == (1, [])
+    code, posts, _ = run(rc.ReleaseCopy(post="The editor's words."), 7)
+    assert code == 0 and posts[0].startswith("The editor's words.")
+
+
+def test_rate_limit_never_holds_a_release_for_good(run):
+    limited = rc.RateLimited("gh api x: gh: API rate limit exceeded (HTTP 403)")
+    assert run(limited, 7.9)[1] == []
+    assert len(run(limited, 8.1)[1]) == 2  # the default line, and the link
 
 
 def test_only_githubs_answer_counts_as_a_rate_limit(monkeypatch):
