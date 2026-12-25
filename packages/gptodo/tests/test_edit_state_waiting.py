@@ -468,3 +468,27 @@ def test_parking_an_erik_gated_task_leaves_wait_kind_to_the_author(
 
     assert result.exit_code == 0, f"edit failed: {result.output}"
     assert "wait_kind" not in load_tasks(tasks_dir)[0].metadata
+
+
+def test_add_waiting_with_a_probe_writes_a_machine_wait(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "tasks").mkdir()
+    monkeypatch.chdir(tmp_path)
+    args = ["add", "Test on v2", "--state", "waiting"]
+    args += ["--waiting-for", "live_event: v2 is out", "--probe", MERGE_PROBE]
+
+    result = CliRunner().invoke(cli, args, input="")
+
+    assert result.exit_code == 0, f"add failed: {result.output}"
+    meta = load_tasks(tmp_path / "tasks")[0].metadata
+    assert meta["probe"] == MERGE_PROBE
+    assert meta["wait_kind"] == "machine"
+
+
+def test_add_refuses_a_probe_on_a_task_that_is_not_waiting(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "tasks").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["add", "Test", "--probe", "true"], input="")
+
+    assert result.exit_code == 2
+    assert not list((tmp_path / "tasks").iterdir())

@@ -236,7 +236,7 @@ def _reads_only_pr_state(probe: str) -> bool:
     return bool(asked) and all(set(f.split(",")) <= _PR_STATE_FIELDS for f in asked)
 
 
-def _probe_releases_wait(metadata: dict[str, Any]) -> bool:
+def probe_releases_wait(metadata: dict[str, Any]) -> bool:
     """True when ``probe:`` alone ends this wait.
 
     Other labels and unlabelled prose may name a person who has to decide, and
@@ -374,7 +374,7 @@ def transform_post(
         and not any(field == "wait_kind" for _op, field, _value in changes)
         and post.metadata.get("state") == "waiting"
         and not post.metadata.get("wait_kind")
-        and _probe_releases_wait(post.metadata)
+        and probe_releases_wait(post.metadata)
     ):
         post.metadata["wait_kind"] = "machine"
     # Clearing wait: on a recurrence-gated waiting task means it is no longer

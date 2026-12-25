@@ -5948,6 +5948,11 @@ def import_issues(
     help="Hide the task from the queue until this date (YYYY-MM-DD or YYYY-MM-DDTHH:MM).",
 )
 @click.option(
+    "--probe",
+    default=None,
+    help="Shell command that succeeds once the wait is over (only with --state waiting)",
+)
+@click.option(
     "--body-stdin",
     is_flag=True,
     help="Read the complete body from stdin until EOF (including slow producers).",
@@ -5974,6 +5979,7 @@ def add(
     task_type: str,
     waiting_for: str | None,
     wait_value: str | None,
+    probe: str | None,
     body_stdin: bool,
     allow_frontmatter_body: bool,
     store_name: str | None,
@@ -6000,6 +6006,10 @@ def add(
         # Hidden from the queue until a date
         gptodo add --wait 2026-12-01 "Re-check after earnings"
 
+        # Waiting on an event a command can check
+        gptodo add --state waiting --waiting-for "live_event: v2 is out" \
+            --probe "gh release view v2" "Test on v2"
+
         # With body from stdin
         echo "Detailed description here" | gptodo add "Task with body"
 
@@ -6012,6 +6022,8 @@ def add(
     """
     import re
 
+    from gptodo.lifecycle import probe_releases_wait
+
     store = use_named_store(store_name)
 
     # Initial-state contract: write the canonical state (aliases normalized),
@@ -6023,6 +6035,9 @@ def add(
         raise click.UsageError("--state waiting requires --waiting-for")
     if waiting_for is not None and state != "waiting":
         raise click.UsageError("--waiting-for is only valid with --state waiting")
+    probe = probe.strip() if probe else None
+    if probe and state != "waiting":
+        raise click.UsageError("--probe is only valid with --state waiting")
 
     wait_iso: str | None = None
     if wait_value is not None:
@@ -6123,6 +6138,10 @@ def add(
         lines.append(f"waiting_since: {stamp}")
         lines.append(f"first_waiting_since: {stamp}")
         lines.append("waiting_spell_count: 1")
+        if probe:
+            lines.append(f"probe: {yaml_inline(probe)}")
+            if probe_releases_wait({"waiting_for": waiting_for, "probe": probe}):
+                lines.append("wait_kind: machine")
     elif state in ("done", "cancelled"):
         lines.append(f"completed: {stamp}")
     if wait_iso is not None:
