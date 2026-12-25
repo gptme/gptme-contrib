@@ -12,6 +12,9 @@ import re
 from dataclasses import dataclass
 
 _KINDS = {"@click.command(": "command", "@click.option(": "option"}
+# Keywords that can add an option, an alias or an environment variable, or show
+# a hidden one, while the names stay the same.
+_SURFACE_KEYWORDS = ("hidden", "params", "context_settings", "envvar", "aliases")
 _DEF_RE = re.compile(r"\s*(?:async\s+)?def\s+(\w+)")
 
 
@@ -19,7 +22,7 @@ _DEF_RE = re.compile(r"\s*(?:async\s+)?def\s+(\w+)")
 class _Decorator:
     kind: str
     names: frozenset[str]  # empty when they can't be read
-    hidden: str  # source of `hidden=`, "" when absent
+    surface: str  # source of its `_SURFACE_KEYWORDS`, "" when it has none
     command: str = ""  # function an option sits on, "" when out of the hunk
 
 
@@ -76,12 +79,16 @@ def _parse(kind: str, lines: list[str]) -> tuple[_Decorator, int]:
     if kind == "command" and not args:
         # Click takes the name from the function.
         names = {f"def {function}"} if found else set()
-    hidden = keywords.get("hidden")
+    surface = [
+        f"{key}={ast.dump(keywords[key])}"
+        for key in _SURFACE_KEYWORDS
+        if key in keywords
+    ]
     return (
         _Decorator(
             kind,
             frozenset(names),
-            ast.dump(hidden) if hidden else "",
+            " ".join(surface),
             function if kind == "option" else "",
         ),
         end,
@@ -136,8 +143,8 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
                         old
                         for old in removed
                         if new.names
-                        and (new.kind, new.hidden, new.command)
-                        == (old.kind, old.hidden, old.command)
+                        and (new.kind, new.surface, new.command)
+                        == (old.kind, old.surface, old.command)
                         and new.names <= old.names
                     ),
                     None,
@@ -172,8 +179,8 @@ def adds_click_surface(patch: str | None) -> bool:
 
     An added decorator is an edit, not an addition, when the same run of changed
     lines removes one with the same names. A new name or alias, a decorator moved
-    to another place, a changed `hidden=` and a name that can't be read all count
-    as added.
+    to another place, a changed `_SURFACE_KEYWORDS` value and a name that can't be
+    read all count as added.
     """
     hunks: list[list[str]] = [[]]
     for line in (patch or "").splitlines():

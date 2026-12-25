@@ -55,6 +55,11 @@ def _patch(*lines: str) -> str:
             "+    type=int,",
             " )",
         ],
+        # an environment variable that was there before
+        [
+            '-@click.option("--days", envvar="DAYS")',
+            '+@click.option("--days", envvar="DAYS", help="b")',
+        ],
         # an alias taken out of a multiline decorator
         [" @click.option(", '     "--days",', '-    "-d",', " )"],
         # a change outside the decorator that follows one
@@ -168,6 +173,14 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
             '+    "--weeks",',
             " )",
         ],
+        # keywords that add an option, an alias or a variable under the same name
+        ['-@click.command("stats")', '+@click.command("stats", params=[DAYS])'],
+        [
+            '-@click.command("stats")',
+            '+@click.command("stats", context_settings={"help_option_names": ["-h"]})',
+        ],
+        [" @click.option(", '     "--days",', '+    envvar="GPTME_DAYS",', " )"],
+        ['-@click.command("s")', '+@click.command("s", aliases=["st"])'],
     ],
 )
 def test_new_renamed_moved_or_unreadable_is_new(lines: list[str]) -> None:
