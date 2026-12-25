@@ -26,6 +26,7 @@ from ..cache import SmartRAGCache, CacheKey, CacheEntry
 from ..embeddings import (
     GenericSentenceTransformerEmbedding,
     ModernBERTEmbedding,
+    ONNXMiniLMEmbedding,
     OpenRouterEmbedding,
 )
 from .document import Document, PathEscapedRootsError
@@ -359,9 +360,7 @@ class Indexer:
     processor: DocumentProcessor
     is_persistent: bool = False
     persist_directory: Path | None
-    embedding_function: (
-        ModernBERTEmbedding | GenericSentenceTransformerEmbedding | OpenRouterEmbedding | None
-    )
+    embedding_function: Any
     cache: SmartRAGCache
     # Bumped by search_cache.invalidate; class default keeps ``object.__new__`` instances valid.
     _search_cache_generation: int = 0
@@ -451,15 +450,12 @@ class Indexer:
                 self.embedding_function = OpenRouterEmbedding()
             except ValueError:
                 logger.warning(
-                    "OpenRouter API key not configured; falling back to ModernBERT embeddings"
+                    "OpenRouter API key not configured; falling back to default ONNX embeddings"
                 )
                 _openrouter_fallback = True
-                self.embedding_function = ModernBERTEmbedding(device=device)
-                if self.embedding_function.is_msmarco:
-                    default_chunk_size = 512
-                    default_chunk_overlap = 64
+                self.embedding_function = ONNXMiniLMEmbedding()
         else:
-            self.embedding_function = None  # Use ChromaDB default
+            self.embedding_function = ONNXMiniLMEmbedding()  # Use ChromaDB ONNX default
 
         # Use provided values or defaults
         self.chunk_size = chunk_size if chunk_size is not None else default_chunk_size
@@ -491,23 +487,19 @@ class Indexer:
         # and re-initialize so the mismatch check below never triggers for read-only ops.
         # Also hold onto the peeked collection so we don't call get_collection again with
         # a mismatched embedding function (newer chromadb raises on that conflict).
+        self.recreated_reason: str | None = None
         _auto_peeked_collection = None
         reuse_auto_peeked_collection = False
+        _auto_rebuild_reason: str | None = None
         if embedding_function == "auto":
             try:
                 _auto_peeked_collection = self.client.get_collection(name=collection_name)
             except Exception:
-                # No existing collection — fall back to ModernBERT for new index creation.
-                # Only happens here (deferred from the eager-init block above) so that
-                # status/search/watch on non-ModernBERT collections never load the model.
-                self.embedding_function = ModernBERTEmbedding(device=device)
-                if self.embedding_function.is_msmarco and chunk_size is None:
-                    self.chunk_size = 512
-                    self.chunk_overlap = 64 if chunk_overlap is None else self.chunk_overlap
+                # No existing collection — default to ChromaDB's lightweight ONNX MiniLM
+                # model so first-time indexing needs no torch/sentence-transformers.
+                self.embedding_function = ONNXMiniLMEmbedding()
             else:
                 # Collection exists — detect its backend and rebind the embedding function.
-                # This block intentionally propagates model-loading errors rather than
-                # silently falling back to ModernBERT (which would cause a dimension mismatch).
                 metadata = _auto_peeked_collection.metadata or {}
                 detected = metadata.get("embedding_model", "default")
                 detected_backend = metadata.get("embedding_backend")
@@ -519,13 +511,21 @@ class Indexer:
                             self.chunk_size = 512
                             self.chunk_overlap = 64 if chunk_overlap is None else self.chunk_overlap
                     except Exception:
-                        reuse_auto_peeked_collection = True
-                        self.embedding_function = None
-                        self._stored_model_name = "modernbert"
-                        logger.warning(
-                            "Stored index uses ModernBERT model but it could not be loaded; "
-                            "preserving the existing collection without rebinding embeddings"
-                        )
+                        if allow_recreate:
+                            self.embedding_function = ONNXMiniLMEmbedding()
+                            _auto_rebuild_reason = (
+                                "Index was built with 'modernbert', which is unavailable; "
+                                "rebuilding with the default ONNX model."
+                            )
+                            logger.info(_auto_rebuild_reason)
+                        else:
+                            self.embedding_function = None
+                            reuse_auto_peeked_collection = True
+                            self._stored_model_name = "modernbert"
+                            logger.warning(
+                                "Stored index uses ModernBERT model but it could not be loaded; "
+                                "preserving the existing collection without rebinding embeddings"
+                            )
                 elif detected_backend == "sentence-transformers" or (
                     detected_backend is None
                     and detected not in ("modernbert", "default", "unknown")
@@ -536,14 +536,22 @@ class Indexer:
                             detected, device=device
                         )
                     except Exception:
-                        reuse_auto_peeked_collection = True
-                        self.embedding_function = None
-                        self._stored_model_name = detected
-                        logger.warning(
-                            "Stored index uses sentence-transformer model %r but it could not be "
-                            "loaded; preserving the existing collection without rebinding embeddings",
-                            detected,
-                        )
+                        if allow_recreate:
+                            self.embedding_function = ONNXMiniLMEmbedding()
+                            _auto_rebuild_reason = (
+                                f"Index was built with {detected!r}, which is unavailable; "
+                                "rebuilding with the default ONNX model."
+                            )
+                            logger.info(_auto_rebuild_reason)
+                        else:
+                            self.embedding_function = None
+                            reuse_auto_peeked_collection = True
+                            self._stored_model_name = detected
+                            logger.warning(
+                                "Stored index uses sentence-transformer model %r but it could not be "
+                                "loaded; preserving the existing collection without rebinding embeddings",
+                                detected,
+                            )
                 elif detected_backend == "openrouter" or (
                     detected_backend is None
                     and detected not in ("modernbert", "default", "unknown")
@@ -584,8 +592,7 @@ class Indexer:
                                 detected,
                             )
                 else:
-                    self.embedding_function = None
-                    reuse_auto_peeked_collection = True
+                    self.embedding_function = ONNXMiniLMEmbedding()
 
         need_recreate = False
         if self.embedding_function is None:
@@ -600,7 +607,10 @@ class Indexer:
         else:
             current_model = "default"
 
-        if _auto_peeked_collection is not None and reuse_auto_peeked_collection:
+        if _auto_rebuild_reason is not None:
+            self.recreated_reason = _auto_rebuild_reason
+            need_recreate = True
+        elif _auto_peeked_collection is not None and reuse_auto_peeked_collection:
             # Reuse the no-embedding-function collection handle from auto-detect;
             # only safe when the stored collection itself uses ChromaDB defaults or
             # when we deliberately preserve a foreign collection without rebinding.
@@ -685,6 +695,10 @@ class Indexer:
                             f"OpenRouter index)."
                         )
                     else:
+                        self.recreated_reason = (
+                            f"Index was built with {stored_model!r}; "
+                            f"rebuilding with {current_model!r}."
+                        )
                         logger.info(
                             "Model mismatch (stored: %r, current: %r)",
                             stored_model,
@@ -1119,7 +1133,7 @@ class Indexer:
         list(self.add_documents_progress(documents, batch_size=batch_size))
 
     def add_documents_progress(
-        self, documents: list[Document], batch_size: int = 10
+        self, documents: list[Document], batch_size: int = 32
     ) -> Generator[int, None, None]:
         n_files = len(set(doc.metadata["source"] for doc in documents))
         logger.debug(f"Adding {len(documents)} chunks from {n_files} files")

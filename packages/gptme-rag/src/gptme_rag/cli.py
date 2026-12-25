@@ -257,6 +257,8 @@ def index(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
         )
+        if indexer.recreated_reason:
+            console.print(indexer.recreated_reason, style="yellow")
 
         # Get existing files and their metadata from the index, using absolute paths
         existing_docs = indexer.get_all_documents()
@@ -460,13 +462,29 @@ def index(
             )
         stale_ids = stale_ids_for(current_hash_by_source) + leftover_stale_ids
 
+        is_tty = sys.stdout.isatty()
+        console.print(f"Indexing {n_files} files ({n_chunks} chunks)...")
+        indexed_sources: set[str] = set()
+        chunk_offset = 0
+        last_reported_files = 0
         with tqdm(
             total=n_chunks,
             desc="Indexing documents",
             unit="chunk",
-            disable=not sys.stdout.isatty(),
+            disable=not is_tty,
         ) as pbar:
             for progress in indexer.add_documents_progress(all_documents):
+                for doc in all_documents[chunk_offset : chunk_offset + progress]:
+                    indexed_sources.add(str(doc.metadata.get("source", "")))
+                chunk_offset += progress
+                files_left = max(0, n_files - len(indexed_sources))
+                if is_tty:
+                    pbar.set_postfix_str(f"{files_left} files left")
+                elif files_left > 0 and (len(indexed_sources) - last_reported_files >= 50):
+                    last_reported_files = len(indexed_sources)
+                    console.print(
+                        f"Indexed {len(indexed_sources)}/{n_files} files ({files_left} files left)"
+                    )
                 pbar.update(progress)
 
         if stale_ids:

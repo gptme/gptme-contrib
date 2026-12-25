@@ -11,15 +11,81 @@ import urllib.request
 import weakref
 from _thread import LockType
 from collections.abc import Callable
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from chromadb.api.types import Documents, EmbeddingFunction
-from sentence_transformers import SentenceTransformer
+from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
 
 logger = logging.getLogger(__name__)
 
-_REAL_SENTENCE_TRANSFORMER = SentenceTransformer
+
+def _effective_cpu_count(max_threads: int = 4) -> int:
+    """Return usable CPU count respecting Linux cgroup quotas, capped at ``max_threads``.
+
+    ONNXRuntime defaults to spawning one thread per host CPU and pinning affinity,
+    which causes severe thread contention and ``pthread_setaffinity_np`` errors
+    inside containers with CPU quotas.
+    """
+    quota_cpus: int | None = None
+    try:
+        cpu_max = Path("/sys/fs/cgroup/cpu.max").read_text(encoding="utf-8").strip().split()
+        if len(cpu_max) == 2 and cpu_max[0] != "max":
+            quota_us, period_us = int(cpu_max[0]), int(cpu_max[1])
+            if quota_us > 0 and period_us > 0:
+                quota_cpus = max(1, math.ceil(quota_us / period_us))
+    except OSError:
+        pass
+    if quota_cpus is None:
+        try:
+            quota_us = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text(encoding="utf-8"))
+            period_us = int(
+                Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text(encoding="utf-8")
+            )
+            if quota_us > 0 and period_us > 0:
+                quota_cpus = max(1, math.ceil(quota_us / period_us))
+        except OSError:
+            pass
+    try:
+        avail = len(os.sched_getaffinity(0))
+    except AttributeError:
+        avail = os.cpu_count() or 1
+    effective = min(avail, quota_cpus) if quota_cpus is not None else avail
+    return max(1, min(max_threads, effective))
+
+
+class ONNXMiniLMEmbedding(ONNXMiniLM_L6_V2):
+    """ChromaDB's built-in ONNX MiniLM-L6-v2 embedder with cgroup-aware thread caps."""
+
+    @staticmethod
+    def name() -> str:
+        return "default"
+
+    @cached_property
+    def model(self) -> Any:  # type: ignore[override]
+        self._download_model_if_not_exists()
+        so = self.ort.SessionOptions()
+        so.log_severity_level = 3
+        so.graph_optimization_level = self.ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so.intra_op_num_threads = _effective_cpu_count()
+        so.inter_op_num_threads = 1
+        providers = list(self._preferred_providers) if self._preferred_providers else None
+        if providers and "CoreMLExecutionProvider" in providers:
+            providers.remove("CoreMLExecutionProvider")
+        if not providers:
+            providers = ["CPUExecutionProvider"]
+        return self.ort.InferenceSession(
+            os.path.join(self.DOWNLOAD_PATH, self.EXTRACTED_FOLDER_NAME, "model.onnx"),
+            providers=providers,
+            sess_options=so,
+        )
+
+
+# Lazily imported so the default ONNX path never pays torch/sentence-transformers
+# import cost or requires the optional ``torch`` extra.
+SentenceTransformer: Any = None
+_REAL_SENTENCE_TRANSFORMER: Any = None
 # Weak values: a loaded model stays shared while any embedder holds it and is
 # freed once the last one is gone, so long-running processes do not pin every
 # model they ever loaded.
@@ -32,6 +98,23 @@ _SENTENCE_TRANSFORMER_ENCODE_LOCKS: weakref.WeakKeyDictionary[Any, LockType] = (
 _SENTENCE_TRANSFORMER_CACHE_LOCK = threading.Lock()
 
 
+def _load_sentence_transformer_cls() -> Any:
+    """Import and cache ``sentence_transformers.SentenceTransformer`` on demand."""
+    global SentenceTransformer, _REAL_SENTENCE_TRANSFORMER
+    if SentenceTransformer is None:
+        try:
+            from sentence_transformers import SentenceTransformer as _st
+        except ModuleNotFoundError as exc:
+            raise ImportError(
+                "This embedding model requires the optional 'torch' extra "
+                "(sentence-transformers). Install it with: "
+                'pipx install "gptme-rag[torch]" or uv tool install "gptme-rag[torch]"'
+            ) from exc
+        _REAL_SENTENCE_TRANSFORMER = _st
+        SentenceTransformer = _st
+    return SentenceTransformer
+
+
 def _get_sentence_transformer(model_name: str, device: str) -> tuple[Any, LockType]:
     """Return a shared SentenceTransformer for ``(model_name, device)`` and its encode lock.
 
@@ -42,13 +125,14 @@ def _get_sentence_transformer(model_name: str, device: str) -> tuple[Any, LockTy
     call ``encode`` under the returned lock. Monkeypatched ``SentenceTransformer``
     classes (used in tests) bypass the cache.
     """
-    if SentenceTransformer is not _REAL_SENTENCE_TRANSFORMER:
-        return SentenceTransformer(model_name, device=device), threading.Lock()
+    st_cls = _load_sentence_transformer_cls()
+    if st_cls is not _REAL_SENTENCE_TRANSFORMER:
+        return st_cls(model_name, device=device), threading.Lock()
     key = (model_name, device)
     with _SENTENCE_TRANSFORMER_CACHE_LOCK:
         model = _SENTENCE_TRANSFORMER_CACHE.get(key)
         if model is None:
-            model = SentenceTransformer(model_name, device=device)
+            model = st_cls(model_name, device=device)
             _SENTENCE_TRANSFORMER_CACHE[key] = model
             _SENTENCE_TRANSFORMER_ENCODE_LOCKS[model] = threading.Lock()
         return model, _SENTENCE_TRANSFORMER_ENCODE_LOCKS[model]
