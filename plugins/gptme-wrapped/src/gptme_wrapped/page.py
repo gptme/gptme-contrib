@@ -1,6 +1,5 @@
 """The year as one self-contained page, with a picture to post."""
 
-import re
 from calendar import month_abbr, monthrange
 from datetime import date
 from html import escape
@@ -37,9 +36,18 @@ def fmt_day(key: str) -> str:
     return f"{day.day} {month_abbr[day.month]}"
 
 
+_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+
 def short_model(name: str) -> str:
-    """The model without provider, routing or effort: `openrouter/a/b@c` is `b`."""
-    return re.split("[@:]", name)[0].rsplit("/", 1)[-1]
+    """The model without provider, routing or effort: `openrouter/a/b@c` is `b`.
+
+    Only an effort suffix (`gpt-5.6-sol:high`) goes; in `llama3:8b` and
+    `ft:gpt-4o-mini:org::abc` the part after `:` is the model itself.
+    """
+    base = name.split("@", 1)[0].rsplit("/", 1)[-1]
+    head, sep, tail = base.rpartition(":")
+    return head if sep and tail in _EFFORTS else base
 
 
 def plural(n: float, word: str) -> str:

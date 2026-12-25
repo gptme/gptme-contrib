@@ -28,7 +28,11 @@ import click
 def main(ctx: click.Context) -> None:
     """gptme Wrapped - Year-end analytics for your gptme usage."""
     # Old logs hold malformed tool calls; the parser's warnings are not for this reader.
-    logging.getLogger("gptme").setLevel(logging.CRITICAL)
+    # Restored on exit, so a caller in the same process keeps its logging.
+    gptme_log = logging.getLogger("gptme")
+    level = gptme_log.level
+    gptme_log.setLevel(logging.CRITICAL)
+    ctx.call_on_close(lambda: gptme_log.setLevel(level))
     if ctx.invoked_subcommand is None:
         ctx.invoke(page)
 

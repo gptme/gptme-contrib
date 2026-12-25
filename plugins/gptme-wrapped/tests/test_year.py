@@ -1,6 +1,7 @@
 """Five made-up conversations of 2026, compared with `gptme-util chats stats`."""
 
 import json
+import logging
 import os
 import time
 from collections.abc import Iterator
@@ -11,7 +12,7 @@ import pytest
 from click.testing import CliRunner
 from gptme.tools.chats import conversation_stats
 from gptme_wrapped.__main__ import main
-from gptme_wrapped.page import render_page
+from gptme_wrapped.page import render_page, short_model
 from gptme_wrapped.stats import wrapped_stats
 from gptme_wrapped.tools import wrapped_heatmap
 
@@ -258,12 +259,27 @@ def test_page_escapes_model_names(tmp_path: Path) -> None:
     assert "<img" not in render_page(wrapped_stats(2026, logs_dir=tmp_path))
 
 
+@pytest.mark.parametrize(
+    ("name", "short"),
+    [
+        ("openrouter/anthropic/claude-sonnet-4@bedrock", "claude-sonnet-4"),
+        ("openai-subscription/gpt-5.6-sol:high", "gpt-5.6-sol"),
+        ("local/llama3:8b", "llama3:8b"),
+        ("openai/ft:gpt-4o-mini:org::abc", "ft:gpt-4o-mini:org::abc"),
+    ],
+)
+def test_short_model_keeps_what_names_the_model(name: str, short: str) -> None:
+    assert short_model(name) == short
+
+
 def test_command_writes_the_page(logs: Path, tmp_path: Path) -> None:
     out = tmp_path / "year.html"
+    level = logging.getLogger("gptme").level
     result = CliRunner().invoke(
         main, ["page", "2026", "--no-open", "--output", str(out)]
     )
     assert result.exit_code == 0, result.output
+    assert logging.getLogger("gptme").level == level
     assert "5 conversations in 2026" in result.output
     assert out.read_text().startswith("<!DOCTYPE html>")
 
