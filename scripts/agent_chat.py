@@ -83,6 +83,10 @@ def split_message(text: str, limit: int) -> list[str]:
     return parts
 
 
+def _describe(tool: str, detail: str) -> str:
+    return f"{tool}: {detail[:100]}" if detail else tool
+
+
 def split_tool_calls(content: str) -> tuple[str, list[str]]:
     """Separate what the agent says from the tools it calls.
 
@@ -116,7 +120,7 @@ def split_tool_calls(content: str) -> tuple[str, list[str]]:
             args = info[len(lang) :].strip()
             body = [line for line in lines[i + 1 : end] if line.strip()]
             detail = args or (body[0].strip() if body else "")
-            calls.append(f"{lang}: {detail[:100]}" if detail else lang)
+            calls.append(_describe(lang, detail))
         else:
             kept.extend(lines[i : end + 1])
         i = end + 1
@@ -125,10 +129,12 @@ def split_tool_calls(content: str) -> tuple[str, list[str]]:
     decoder = json.JSONDecoder()
     while match := NATIVE_CALL.search(text):
         try:
-            _, stop = decoder.raw_decode(text, match.end())
+            args, stop = decoder.raw_decode(text, match.end())
         except ValueError:
             break
-        calls.append(match.group(1))
+        values = args.values() if isinstance(args, dict) else []
+        detail = next((v.strip() for v in values if isinstance(v, str)), "")
+        calls.append(_describe(match.group(1), detail.split("\n")[0]))
         text = text[: match.start()] + text[stop:]
     return re.sub(r"\n{3,}", "\n\n", text).strip(), calls
 
@@ -267,7 +273,7 @@ class AgentChats:
             k: v
             for k, v in os.environ.items()
             if k not in ("TELEGRAM_TOKEN", "DISCORD_TOKEN")
-        }
+        } | {"COLUMNS": "10000"}  # or the last line of an error is a fragment
         process = await asyncio.create_subprocess_exec(
             *command,
             "--",
@@ -328,7 +334,7 @@ class AgentChats:
                 return
             if returncode:
                 logger.error("gptme exited with %s: %s", returncode, list(errors))
-                detail = errors[-1][-500:] if errors else "no error message"
+                detail = errors[-1][:500] if errors else "no error message"
                 await say(f"❌ gptme stopped with an error: {detail}")
                 return
             if unconfirmed and split_tool_calls(unconfirmed)[1] != ["complete"]:

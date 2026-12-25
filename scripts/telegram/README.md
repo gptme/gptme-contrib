@@ -55,3 +55,24 @@ If you don't know your ID, start the bot and send it a message: it tells you.
 - `/stop` - stop what the agent is doing
 - `/clear` - start a new conversation (the old one is kept)
 - `/help` - show the commands
+
+## Keep it running
+
+To start the bot again after a reboot, save this as
+`~/.config/systemd/user/agent-telegram.service`, with your agent's folder in place
+of `my-agent`:
+
+```ini
+[Service]
+WorkingDirectory=%h/my-agent
+ExecStart=%h/.local/bin/uv run gptme-contrib/scripts/telegram/telegram_bot.py
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user enable --now agent-telegram
+loginctl enable-linger   # keep it running while you are logged out
+```

@@ -63,3 +63,24 @@ Its replies never ping anybody.
 - `!model [name]` - show or set the model for this channel
 - `!status` - show the conversation's name
 - `!help` - show the commands
+
+## Keep it running
+
+To start the bot again after a reboot, save this as
+`~/.config/systemd/user/agent-discord.service`, with your agent's folder in place
+of `my-agent`:
+
+```ini
+[Service]
+WorkingDirectory=%h/my-agent
+ExecStart=%h/.local/bin/uv run gptme-contrib/scripts/discord/discord_bot.py
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user enable --now agent-discord
+loginctl enable-linger   # keep it running while you are logged out
+```

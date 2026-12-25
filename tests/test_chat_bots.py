@@ -50,7 +50,7 @@ def test_split_tool_calls():
         '@read(call_1): {\n  "path": "a.md"\n}'
     )
     text, calls = split_tool_calls(content)
-    assert calls == ["save: a.md", "shell: ls -la", "read"]
+    assert calls == ["save: a.md", "shell: ls -la", "read: a.md"]
     assert text == "Saving.\nAn example:\n```text\nhi\n```"
 
 
