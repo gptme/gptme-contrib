@@ -15,13 +15,39 @@ from collections.abc import Iterator
 from pathlib import Path
 
 
+def _literal_dynamic_import(node: ast.Call) -> str | None:
+    """The module named by importlib.import_module("x") or __import__("x")."""
+    func = node.func
+    if not (
+        (isinstance(func, ast.Attribute) and func.attr == "import_module")
+        or (isinstance(func, ast.Name) and func.id == "__import__")
+    ):
+        return None
+    if not node.args:
+        return None
+    first = node.args[0]
+    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+        return first.value
+    return None
+
+
 def imported_modules(source: str) -> Iterator[str]:
     """Top-level names of the modules a file imports, at any nesting depth."""
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             yield from (alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-            yield node.module.split(".")[0]
+        elif isinstance(node, ast.ImportFrom):
+            # A relative import (level > 0) stays inside the same package, so
+            # it cannot make this package an importer of another one.
+            if node.module and not node.level:
+                yield node.module.split(".")[0]
+        elif isinstance(node, ast.Call):
+            # mypy does not follow importlib.import_module("x") or
+            # __import__("x"), but the package that names another workspace
+            # package this way is still an importer we must typecheck.
+            name = _literal_dynamic_import(node)
+            if name and not name.startswith("."):
+                yield name.split(".")[0]
 
 
 def importers(packages_dir: Path) -> dict[str, set[str]]:
@@ -31,18 +57,22 @@ def importers(packages_dir: Path) -> dict[str, set[str]]:
         for pkg in packages_dir.iterdir()
         if (pkg / "src").is_dir() and not pkg.is_symlink()
     }
-    owner = {
-        module.stem: name
-        for name, src in sources.items()
-        for module in src.iterdir()
-        if module.is_dir() or module.suffix == ".py"
-    }
+    # An import names a top-level module, which is a direct child of src/, so
+    # modules nested deeper are reached through their top-level name. Two
+    # packages can ship the same top-level name; treat both as imported rather
+    # than picking whichever came last.
+    owners: dict[str, set[str]] = {}
+    for name, src in sources.items():
+        for entry in src.iterdir():
+            if entry.is_dir() or entry.suffix == ".py":
+                owners.setdefault(entry.stem, set()).add(name)
     result: dict[str, set[str]] = {name: set() for name in sources}
     for name, src in sources.items():
         for path in src.rglob("*.py"):
-            for module in imported_modules(path.read_text(encoding="utf-8")):
-                if owner.get(module, name) != name:
-                    result[owner[module]].add(name)
+            for imported in imported_modules(path.read_text(encoding="utf-8")):
+                for owner in owners.get(imported, ()):
+                    if owner != name:
+                        result[owner].add(name)
     return result
 
 

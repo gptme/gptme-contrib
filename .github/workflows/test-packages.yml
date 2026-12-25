@@ -148,6 +148,7 @@ jobs:
           elif [[ "$GITHUB_EVENT_NAME" == "push" && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] \
               && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
             changed=$(git diff --name-only "$BEFORE" HEAD)
+            deleted=$(git diff --name-only --no-renames --diff-filter=D "$BEFORE" HEAD)
             full=0
           fi
 
@@ -170,8 +171,13 @@ jobs:
                 affected+=$'\ngptme-contrib-lib\ngptodo\ngptme-rag'
               fi
               # A removed module no longer shows which package owned it, so its
-              # importers can't be found: check everything then.
-              if ! grep -qE '^packages/[^/]+/src/' <<< "$deleted"; then
+              # importers can't be found: check everything then. A shared config
+              # change (uv.lock, pyproject.toml, the workflow itself) can break
+              # any package and leaves no import edge at all, so it typechecks
+              # everything on PRs too; the tests still use the smoke set.
+              if [[ "$shared" == "1" ]] || grep -qE '^packages/[^/]+/src/' <<< "$deleted"; then
+                typecheck_packages=all
+              else
                 typecheck_packages=$(sort -u <<< "$affected" | xargs)
               fi
               # Keep Makefile ordering; set membership deduplicates packages
