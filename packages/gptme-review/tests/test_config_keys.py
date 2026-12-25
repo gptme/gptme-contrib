@@ -65,6 +65,19 @@ def test_field_after_a_method_in_the_same_class_is_a_key() -> None:
     assert new_config_keys(patch) == ["enabled"]
 
 
+def test_def_inside_a_docstring_does_not_hide_a_field() -> None:
+    # A "def ..." line of docstring prose is not a function around the field.
+    patch = (
+        "@@ -10,4 +10,5 @@\n"
+        " class C:\n"
+        '     """Doc.\n'
+        " def thing\n"
+        '     """\n'
+        "+    enabled: bool = False\n"
+    )
+    assert new_config_keys(patch) == ["enabled"]
+
+
 def test_line_whose_enclosing_block_is_outside_the_hunk_still_counts() -> None:
     # Fail closed: without the class or def in view, it may be a field.
     patch = "@@ -30,2 +30,3 @@\n     stream: bool = True\n+    watch: bool = False\n"

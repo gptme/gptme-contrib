@@ -23,14 +23,18 @@ def _inside_function(before: list[str], indent: int) -> bool:
     """True when a `def` encloses the line before any `class` does.
 
     Walks up the enclosing blocks visible in the hunk. A class, or running out
-    of hunk, means it may be a field, so the caller keeps counting it.
+    of hunk, means it may be a field, so the caller keeps counting it. So does
+    a `def` that an open triple-quoted string above it may hold (docstring
+    prose such as "def thing").
     """
-    for line in reversed(before):
+    for i in range(len(before) - 1, -1, -1):
+        line = before[i]
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or _indent(line) >= indent:
             continue
         if _DEF_RE.match(line):
-            return True
+            quotes = sum(s.count('"""') + s.count("'''") for s in before[:i])
+            return quotes % 2 == 0
         if _CLASS_RE.match(line):
             return False
         indent = _indent(line)
