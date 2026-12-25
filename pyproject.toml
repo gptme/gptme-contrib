@@ -22,10 +22,13 @@ package-dir = { "" = "scripts/precommit/validators" }
 
 [dependency-groups]
 dev = [
-    # Direct only so [tool.uv.sources] can pin it to PyPI (uv ignores sources
-    # for transitive deps); see tests/test_lockfile_sources.py.
+    # filelock, jinja2 and markupsafe are direct only so [tool.uv.sources] can pin
+    # them to PyPI (uv ignores sources for transitive deps); see
+    # tests/test_lockfile_sources.py.
     "filelock>=3.0",
     "flask>=3.0.0",
+    "jinja2>=3.0",
+    "markupsafe>=2.0",
     "mcp>=1.0.0",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
@@ -62,6 +65,9 @@ numpy = { index = "pypi" }
 # Same registry drift for filelock (torch dependency). Sources only apply to
 # direct dependencies, so it is also listed in the dev group above.
 filelock = { index = "pypi" }
+# The PyTorch index serves these two without hashes, so uv could not verify them.
+jinja2 = { index = "pypi" }
+markupsafe = { index = "pypi" }
 gptme = { git = "https://github.com/gptme/gptme.git", branch = "master" }
 gptme-body-protocol = { workspace = true }
 gptme-rag = { workspace = true }
