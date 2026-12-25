@@ -58,6 +58,10 @@ class _NotFound(CopyUnavailable):
     """GitHub answered 404."""
 
 
+class RateLimited(CopyUnavailable):
+    """GitHub refused the read for now, which says nothing about the file."""
+
+
 @dataclass(frozen=True)
 class ReleaseCopy:
     post: str | None = None
@@ -119,7 +123,11 @@ def _gh_api(path: str, *extra: str, text: bool = True):
         raise CopyUnavailable(f"gh api {path}: {exc}") from exc
     if result.returncode != 0:
         stderr = result.stderr if text else result.stderr.decode(errors="replace")
-        error = _NotFound if "HTTP 404" in stderr else CopyUnavailable
+        error = CopyUnavailable
+        if "HTTP 404" in stderr:
+            error = _NotFound
+        elif "rate limit" in stderr.lower():
+            error = RateLimited
         raise error(f"gh api {path}: {stderr.strip()}")
     return result.stdout
 

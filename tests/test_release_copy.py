@@ -414,12 +414,27 @@ def test_trouble_with_the_copy_alarms_once_not_for_two_weeks(run):
 
 
 def test_rate_limit_after_the_announcement_is_not_news(run):
-    limited = rc.CopyUnavailable("gh api x: gh: API rate limit exceeded (HTTP 403)")
+    limited = rc.RateLimited("gh api x: gh: API rate limit exceeded (HTTP 403)")
     assert run(limited, 7)[0] == 1  # not announced yet: the editor's text was lost
     assert run(None, 8)[0] == 0
     assert run(limited, 9)[0] == 0  # announced: a blip, not a broken file
-    assert _record()["copy_trouble"] == []
-    assert run(rc.CopyUnavailable("gh api x: HTTP 404"), 10)[0] == 1
+    broken = rc.CopyUnavailable("gh api x: HTTP 404")
+    assert run(broken, 10)[0] == 1
+    assert run(limited, 11)[0] == 0
+    assert run(broken, 12)[0] == 0  # the blip did not forget that this is known
+
+
+def test_only_githubs_answer_counts_as_a_rate_limit(monkeypatch):
+    name = "a-b-v1.md"
+    limit = "gh: API rate limit exceeded for user ID 1. (HTTP 403)"
+    _gh(monkeypatch, {f"{FOLDER}/{name}": (1, limit)})
+    with pytest.raises(rc.RateLimited):
+        rc.fetch_copy("o/shared:editorial/releases", "a/b", "v1")
+    # The editor's own words about rate limits are a broken file, not a refusal.
+    _gh(monkeypatch, {f"{FOLDER}/{name}": (0, "## Rate limits\n\nx\n")})
+    with pytest.raises(rc.CopyUnavailable) as caught:
+        rc.fetch_copy("o/shared:editorial/releases", "a/b", "v1")
+    assert not isinstance(caught.value, rc.RateLimited)
 
 
 def test_a_late_summary_that_fails_alarms_once_each_time_it_starts(run, monkeypatch):
