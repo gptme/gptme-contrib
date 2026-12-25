@@ -69,13 +69,18 @@ from gptmail.communication_utils.outbound_redact import guard_outbound
 from gptmail.communication_utils.private_io import open_private, write_private_text
 from gptmail.communication_utils.rate_limiting.limiters import RateLimiter
 from gptmail.communication_utils.state.locks import FileLock, LockError
-from gptmail.communication_utils.state.tracking import ConversationTracker, MessageState
+from gptmail.communication_utils.state.tracking import (
+    ConversationTracker,
+    MessageInfo,
+    MessageState,
+)
 from gptmail.dedup import (
     _SAME_THREAD_DUP_WINDOW_S,
     _body_dedup_snippet,
     _dedup_date,
     _strip_send_audit,
 )
+from gptmail.from_header import single_sender
 from gptmail.maildir_headers import IMPORT_POLICY, generated_message_id, imported_from_headers
 from gptmail.message_ids import bare_message_id, header_message_ids
 
@@ -704,6 +709,15 @@ class AgentEmail:
         if not self.processed_state_file.exists():
             self.processed_state_file.write_text("")
 
+    def _tracked_state(self, message_id: str) -> MessageInfo | None:
+        """The recorded state, also under the key that earlier versions used."""
+        key = bare_message_id(message_id)
+        old_key = message_id.strip("<>")
+        info = self.tracker.get_message_state("email", key)
+        if info is None and old_key != key:
+            info = self.tracker.get_message_state("email", old_key)
+        return info
+
     def _is_replied(self, message_id: str) -> bool:
         """Check if we've already replied to this message.
 
@@ -713,11 +727,7 @@ class AgentEmail:
         Returns:
             True if the message has been replied to, False otherwise.
         """
-        # Normalize message ID format
-        normalized_id = bare_message_id(message_id)
-        conversation_id = "email"  # Single conversation for all emails
-
-        msg_info = self.tracker.get_message_state(conversation_id, normalized_id)
+        msg_info = self._tracked_state(message_id)
         return msg_info is not None and msg_info.state == MessageState.COMPLETED
 
     def _mark_replied(self, original_message_id: str, reply_message_id: str) -> None:
@@ -770,14 +780,10 @@ class AgentEmail:
         Raises:
             ReplyStateError: If the tracker cannot be read (corrupt, locked, ...).
         """
-        # Normalize message ID format
-        normalized_id = bare_message_id(message_id)
-        conversation_id = "email"  # Single conversation for all emails
-
         try:
-            msg_info = self.tracker.get_message_state(conversation_id, normalized_id)
+            msg_info = self._tracked_state(message_id)
         except Exception as e:
-            state_file = self.locks_dir / f"{conversation_id}.json"
+            state_file = self.locks_dir / "email.json"
             raise ReplyStateError(
                 f"Cannot read reply state for {message_id} from {state_file}: "
                 f"{type(e).__name__}: {e}"
@@ -884,11 +890,8 @@ class AgentEmail:
                     # Require exactly one mailbox even on Python versions whose
                     # parseaddr silently picks the first of several addresses.
                     # Never fall back to raw header text for allowlist matching.
-                    addresses = getaddresses([from_line])
-                    if len(addresses) != 1:
-                        continue
-                    sender = addresses[0][1]
-                    if sender.count("@") != 1 or not all(sender.split("@")):
+                    sender = single_sender(from_line)
+                    if not sender:
                         continue
 
                     # Skip if already completed (replied or marked as no reply needed)

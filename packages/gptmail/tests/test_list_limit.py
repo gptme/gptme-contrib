@@ -212,7 +212,16 @@ def test_agent_list_survives_an_mtime_past_year_9999(
     monkeypatch.setenv("GPTMAIL_FRONTMATTER_CACHE", "0")
     _seed(workspace, 0)
     odd = _seed(workspace, 1)
-    os.utime(workspace / "messages" / "inbox" / odd, (1e13, 1e13))
+    # Patched, not written: ext4 silently cuts an mtime at the year 2446.
+    real_stat = Path.stat
+
+    def stat(self: Path, **kwargs: bool) -> os.stat_result:
+        result = real_stat(self, **kwargs)
+        if self.name != odd:
+            return result
+        return os.stat_result((*result[:8], 10**13, result[9]))
+
+    monkeypatch.setattr(Path, "stat", stat)
     result = CliRunner().invoke(agent, ["list", "--limit", "1"])
     assert result.exit_code == 0, result.output
     assert odd not in result.stdout

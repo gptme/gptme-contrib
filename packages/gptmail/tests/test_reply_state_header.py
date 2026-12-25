@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from gptmail.communication_utils.state.tracking import MessageState
 from gptmail.lib import AgentEmail
 
 AGENT = "agent@example.org"
@@ -94,6 +95,19 @@ def test_a_reply_answers_one_message_whatever_its_id_says(workspace: Path, own_i
     assert email.is_handled(own_id)
     assert not email.is_handled(MESSAGE_ID)
     assert [m.message_id for m in email.get_unreplied_emails()] == [MESSAGE_ID]
+
+
+def test_a_state_recorded_under_the_old_key_still_counts(workspace: Path) -> None:
+    own_id = f"{MESSAGE_ID} (operator)"
+    email = AgentEmail(str(workspace))
+    email.tracker.set_message_state(
+        conversation_id="email",
+        message_id=own_id.strip("<>"),
+        state=MessageState.COMPLETED,
+    )
+
+    assert email.is_handled(own_id)
+    assert not email.is_handled(MESSAGE_ID)
 
 
 def test_a_sent_reply_counts_after_it_is_archived(workspace: Path) -> None:

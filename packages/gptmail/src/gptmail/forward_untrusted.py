@@ -555,6 +555,7 @@ def _forward_untrusted(
     echo: Callable[[str], None],
     send: Callable[[Path, str, str, str, str], str],
 ) -> int:
+    from gptmail.from_header import single_sender
     from gptmail.lib import quarantined_recipient_hit
 
     agent_email = os.getenv("AGENT_EMAIL", "").strip()
@@ -636,8 +637,7 @@ def _forward_untrusted(
         # A From that is not exactly one mailbox is never trusted: check-unreplied
         # skips it too, so a "first address" or empty sender here would drop mail
         # nobody reads. Forward it as untrusted with the raw header as the sender.
-        from_addresses = [a for _, a in getaddresses([from_header]) if a]
-        malformed_from = len(from_addresses) != 1 or from_addresses[0].count("@") != 1
+        malformed_from = not single_sender(from_header)
         if malformed_from:
             sender = " ".join(from_header.split()) or "(no valid From address)"
         else:

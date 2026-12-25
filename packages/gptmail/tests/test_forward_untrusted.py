@@ -1001,6 +1001,9 @@ def test_unattempted_old_mail_still_ages_out(tmp_path, env):
         "Mallory <mallory>",  # no domain
         "undisclosed",
         "a@b@evil.example",
+        "@evil.example",
+        "user@",
+        f"{OPERATOR}, ,",  # check-unreplied counts the empty entries
     ],
 )
 def test_from_that_is_not_exactly_one_mailbox_is_forwarded(env, tmp_path, sender):
