@@ -77,6 +77,7 @@ from gptmail.dedup import (
     _strip_send_audit,
 )
 from gptmail.maildir_headers import IMPORT_POLICY, generated_message_id, imported_from_headers
+from gptmail.message_ids import bare_message_id, header_message_ids
 
 logger = logging.getLogger(__name__)
 
@@ -799,38 +800,12 @@ class AgentEmail:
             except Exception:
                 continue
             value = headers.get("In-Reply-To", "").strip()
-            replied |= self._header_message_ids(value)
+            replied |= header_message_ids(value)
         return replied
-
-    @staticmethod
-    def _header_message_ids(value: str) -> set[str]:
-        """Message IDs in a header value, without brackets or (comments)."""
-        if "<" not in value:
-            return {value} if value else set()
-        ids: set[str] = set()
-        depth = 0
-        for token in re.findall(r"\\.|<[^<>]+>|[()]", value):
-            if token == "(":
-                depth += 1
-            elif token == ")":
-                depth = max(0, depth - 1)
-            elif token[0] == "<" and depth == 0:
-                ids.add(token[1:-1])
-        return ids
-
-    @staticmethod
-    def _bare_message_id(message_id: str) -> str:
-        """A message's own ID without brackets or the comment around it.
-
-        The sender chose the value, so it can name another message as well, as
-        in ``x <other@example.com>``. It is one ID all the same.
-        """
-        first = re.match(r"\s*(?:\([^()<>]*\)\s*)?<([^<>]+)>", message_id)
-        return first[1] if first else re.sub(r"[<>]", "", message_id).strip()
 
     def _has_sent_reply(self, message_id: str) -> bool:
         """Whether the sent folder holds a reply to this message."""
-        return self._bare_message_id(message_id) in self._replied_message_ids()
+        return bare_message_id(message_id) in self._replied_message_ids()
 
     def is_handled(self, message_id: str) -> bool:
         """Whether the message was replied to or marked as needing no reply.
@@ -943,7 +918,7 @@ class AgentEmail:
                     # (check sent folder for In-Reply-To pointing to this message)
                     if replied_ids is None:
                         replied_ids = self._replied_message_ids()
-                    if self._bare_message_id(message_id) in replied_ids:
+                    if bare_message_id(message_id) in replied_ids:
                         continue
 
                     sort_date = self._parse_email_date(date_header)
@@ -1352,7 +1327,7 @@ class AgentEmail:
         if reply_to:
             # One ID in one pair of brackets, or the draft would answer every
             # message that the original's sender named in its Message-ID.
-            headers.append(f"In-Reply-To: <{self._bare_message_id(reply_to)}>")
+            headers.append(f"In-Reply-To: <{bare_message_id(reply_to)}>")
         if references:
             # Ensure each reference has angle brackets
             formatted_refs = []

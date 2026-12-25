@@ -48,8 +48,8 @@ from .core import (
     MAX_SUMMARY_CHARS,
     consensus_state,
     deduplicate_findings,
-    strip_structured_fences,
 )
+from .untrusted_text import strip_structured_fences
 
 #: Above this many characters of reviewable diff, a single prompt would be
 #: truncated (``build_review_prompt`` and gptme's ``review pr`` both cut the

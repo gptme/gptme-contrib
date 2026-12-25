@@ -81,6 +81,10 @@ from gptme_block_registry import BlockRegistry  # noqa: E402
 
 from gptme_review.lockfile_diff import is_lockfile  # noqa: E402
 from gptme_review.policy import blocking_shortfall  # noqa: E402
+from gptme_review.untrusted_text import (  # noqa: E402
+    contents_endpoint,
+    strip_structured_fences,
+)
 
 FindingRow = Mapping[str, object]
 
@@ -710,32 +714,6 @@ _JSON_BLOCK_RE = re.compile(r"```json\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 # ---------------------------------------------------------------------------
 # Prompt construction (ported from gptme.cli.cmd_review_pr._build_review_prompt)
 # ---------------------------------------------------------------------------
-
-
-#: A backtick or tilde fence whose info string starts with json/yaml/yml,
-#: anywhere (a blockquote, list or prose prefix must not hide it), up to a line
-#: holding only the same fence (behind the same ``>`` prefix when the fence
-#: opened in a blockquote) or the end. An inline mention with no closer
-#: therefore removes the rest of the text: on untrusted input that is the safe
-#: side, and the marker says so. A match starts only where a run starts, so a
-#: long run of fence characters stays linear.
-_STRUCTURED_FENCE_RE = re.compile(
-    r"(?:(?:^|(?<=\n))(?P<q>[ \t]*>[ \t>]*))?"
-    r"(?:(?<!`)(?P<b>`{3,})|(?<!~)(?P<t>~{3,}))[ \t]*(?:json|yaml|yml).*?"
-    r"(?:\n(?(q)(?P=q)| {0,3})(?:(?P=b)`*|(?P=t)~*)[ \t]*(?=\n|\Z)|\Z)",
-    re.DOTALL | re.IGNORECASE,
-)
-
-
-def strip_structured_fences(text: str) -> str:
-    """Remove fenced JSON/YAML from untrusted PR text.
-
-    A PR body embedding a fake-clean findings block could otherwise be copied
-    verbatim into the review output. Line endings are normalised first, so a
-    CRLF body from GitHub's web editor is stripped the same as an LF one.
-    """
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return _STRUCTURED_FENCE_RE.sub("[code block removed]", text)
 
 
 def build_review_prompt(
@@ -4462,20 +4440,6 @@ class FilePreload:
         }
 
 
-def _contents_endpoint(repo: str, path: str, ref: str) -> str | None:
-    """The Contents API endpoint for exactly ``path`` at ``ref``.
-
-    Git allows ``?``, ``&`` and ``#`` in filenames, so both parts are quoted.
-    ``.`` and ``..`` are never Git tree entry names, and quoting does not change
-    them, so a path containing such a segment returns ``None``.
-    """
-    if any(segment in (".", "..") for segment in path.split("/")):
-        return None
-    quoted_path = urllib.parse.quote(path, safe="/")
-    quoted_ref = urllib.parse.quote(ref, safe="")
-    return f"repos/{repo}/contents/{quoted_path}?ref={quoted_ref}"
-
-
 def fetch_file_preload(
     repo: str,
     ref: str,
@@ -4504,7 +4468,7 @@ def fetch_file_preload(
         if checkout is not None:
             command = ["git", "-C", str(checkout), "show", f"{ref}:{path}"]
         else:
-            endpoint = _contents_endpoint(repo, path, ref)
+            endpoint = contents_endpoint(repo, path, ref)
             if endpoint is None:
                 incomplete.add(path)
                 continue
@@ -4622,7 +4586,7 @@ def _pinned_submodule_sha(
             return m.group(3)
     if not head_sha:
         return None
-    endpoint = _contents_endpoint(repo, submodule_dir, head_sha)
+    endpoint = contents_endpoint(repo, submodule_dir, head_sha)
     if endpoint is None:
         return None
     out = _gh_api_text(
@@ -4710,7 +4674,7 @@ def fetch_submodule_context(
         key = f"{child_repo}:{path}@{sha[:8]}"
         if key in fetched:
             return True
-        endpoint = _contents_endpoint(child_repo, path, sha)
+        endpoint = contents_endpoint(child_repo, path, sha)
         if endpoint is None:
             return False
         text = _gh_api_text(
