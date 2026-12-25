@@ -38,6 +38,7 @@ def test_feature_and_breaking_titles_are_not(title: str) -> None:
         "from gptme.hooks import register_hook as _add",
         "    ToolSpec as TS,",
         "Spec = ToolSpec",
+        "x = 1;\x0ctool = ToolSpec(name='x')",
         '@api.patch("/x")',
         '@sock.route("/live")',
         "@server.api.websocket(path)",

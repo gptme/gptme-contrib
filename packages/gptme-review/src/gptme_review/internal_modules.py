@@ -40,7 +40,7 @@ _NAMED_ENV_READ_RE = re.compile(
 def _lines(patch: str | None, sign: str) -> list[str]:
     return [
         line[1:]
-        for line in (patch or "").splitlines()
+        for line in (patch or "").split("\n")  # splitlines() also cuts at a form feed
         if line.startswith(sign) and not line.startswith(sign * 3)
     ]
 
