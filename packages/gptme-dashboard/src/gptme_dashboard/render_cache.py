@@ -9,6 +9,7 @@ import hashlib
 import logging
 import os
 import re
+import sys
 import tempfile
 from collections.abc import Callable
 from importlib.metadata import version
@@ -17,7 +18,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 _ENTRY = re.compile(r"[0-9a-f]{64}\.html")
-_RENDERERS = ("markdown-it-py", "Pygments", "nh3")
+_RENDERERS = ("markdown-it-py", "mdurl", "Pygments", "nh3")
 
 
 def _sha256(data: bytes) -> str:
@@ -38,6 +39,8 @@ class RenderCache:
         self._used: set[str] = set()
         self._writable = True
         versions = " ".join(f"{name}={version(name)}" for name in _RENDERERS)
+        # Python brings the Unicode tables that heading anchors depend on
+        versions += f" python={sys.version}"
         self._base = hashlib.sha256(f"{versions}\n{_sha256(code)}\n".encode())
 
     def render(self, text: str, render: Callable[[str], str]) -> str:

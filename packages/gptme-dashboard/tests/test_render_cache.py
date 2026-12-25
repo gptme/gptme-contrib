@@ -105,6 +105,9 @@ def test_a_change_in_the_code_or_a_library_empties_it(
     monkeypatch.setattr("gptme_dashboard.render_cache.version", lambda name: "0")
     RenderCache(tmp_path, b"code 1").render("x", render)
     assert len(calls) == 3
+    monkeypatch.setattr("gptme_dashboard.render_cache.sys.version", "3.99")
+    RenderCache(tmp_path, b"code 1").render("x", render)
+    assert len(calls) == 4
 
 
 def test_a_full_disk_costs_time_not_the_build(
