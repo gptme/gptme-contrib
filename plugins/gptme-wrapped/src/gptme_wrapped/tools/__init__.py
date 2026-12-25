@@ -131,7 +131,7 @@ def wrapped_heatmap(year: int | None = None, logs_dir: Path | None = None) -> st
     by_day = stats.get("by_day", {})
 
     # Find max activity for scaling
-    max_activity = max((d.get("conversations", 0) for d in by_day.values()), default=1)
+    max_activity = max((d.get("messages", 0) for d in by_day.values()), default=1)
 
     # Intensity characters (empty to full)
     chars = " ░▒▓█"
@@ -159,7 +159,7 @@ def wrapped_heatmap(year: int | None = None, logs_dir: Path | None = None) -> st
         for _ in range(7):  # Mon-Sun
             if current_date.year == year:
                 day_key = current_date.strftime("%Y-%m-%d")
-                count = by_day.get(day_key, {}).get("conversations", 0)
+                count = by_day.get(day_key, {}).get("messages", 0)
                 week.append(get_char(count))
             else:
                 week.append(" ")  # Outside year
@@ -196,7 +196,7 @@ def wrapped_heatmap(year: int | None = None, logs_dir: Path | None = None) -> st
         [
             "",
             f"Legend: {chars[0]}=0  {chars[1]}=low  {chars[2]}=med  {chars[3]}=high  {chars[4]}=max",
-            f"Total: {stats['conversations']:,} conversations | Max day: {max_activity}",
+            f"Total: {stats['conversations']:,} conversations | Max day: {max_activity:,} messages",
         ]
     )
 

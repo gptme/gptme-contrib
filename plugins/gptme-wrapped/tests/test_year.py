@@ -3,6 +3,7 @@
 import json
 import os
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from gptme.tools.chats import conversation_stats
 from gptme_wrapped.__main__ import main
 from gptme_wrapped.page import render_page
 from gptme_wrapped.stats import wrapped_stats
+from gptme_wrapped.tools import wrapped_heatmap
 
 SONNET = "anthropic/claude-sonnet-4-6"  # $3 in, $15 out, $0.30 cache read, $3.75 write
 
@@ -37,7 +39,7 @@ def write(logs: Path, name: str, rows: list[dict]) -> Path:
 
 
 @pytest.fixture
-def logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path / "logs"))
     monkeypatch.setenv("TZ", "UTC")
     time.tzset()
@@ -120,7 +122,9 @@ def logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     write(logs, "test-left-out", [msg("user", "2026-06-01T12:00:00")])
     old = write(logs, "2025-12-01-old", [msg("user", "2025-12-01T12:00:00")])
     os.utime(old, (1764590400, 1764590400))
-    return logs
+    yield logs
+    monkeypatch.undo()
+    time.tzset()
 
 
 def test_numbers_agree_with_chats_stats(
@@ -190,6 +194,23 @@ def test_page_has_no_private_text_and_loads_nothing(logs: Path) -> None:
     assert "$" not in picture
     for level in range(1, 5):  # four different days, four shades
         assert f'<b class="l{level}" title' in page
+
+
+def test_picture_rounds_the_hours(tmp_path: Path) -> None:
+    # 1.9 hours: a message every ten minutes, and a last one after four
+    times = [f"2026-02-02T{10 + n // 6}:{n % 6}0:00" for n in range(12)]
+    rows = [msg("user", at) for at in [*times, "2026-02-02T11:54:00"]]
+    write(tmp_path, "long", rows)
+    page = render_page(wrapped_stats(2026, logs_dir=tmp_path))
+    assert "1 h 54 min" in page
+    assert ">2</text>" in page and ">hours</text>" in page
+
+
+def test_heatmap_shows_every_active_day(tmp_path: Path) -> None:
+    rows = [msg("user", f"2026-03-0{day}T10:00:00") for day in (2, 3, 4)]
+    write(tmp_path, "three-days", rows)
+    grid = wrapped_heatmap(2026, logs_dir=tmp_path).split("Legend")[0]
+    assert grid.count("█") == 3
 
 
 def test_page_escapes_model_names(tmp_path: Path) -> None:

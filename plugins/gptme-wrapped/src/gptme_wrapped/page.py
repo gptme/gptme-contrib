@@ -123,9 +123,9 @@ def _picture(stats: dict[str, Any]) -> str:
             f'height="17" rx="4" fill="{color}"/>'
         )
     hours = stats["active_seconds"] / 3600
-    time = (hours, "hour") if hours >= 1 else (hours * 60, "minute")
+    time = (round(hours), "hour") if hours >= 1 else (round(hours * 60), "minute")
     numbers = [
-        (fmt_count(n), word if int(n) == 1 else f"{word}s")
+        (fmt_count(n), word if n == 1 else f"{word}s")
         for n, word in (
             (stats["conversations"], "conversation"),
             time,
