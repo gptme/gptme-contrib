@@ -41,7 +41,8 @@ Usage:
 
 An editor can write the text (``--copy-from``, format in ``release_copy.py``). A new
 release then waits for it for ``--copy-wait-hours``, and after that goes out with the
-factual default, so a late editor never holds up an announcement for good:
+factual default, so a late editor never holds up an announcement for good (two hours
+later if GitHub's rate limit is all that keeps the file from being read):
     release_announce.py --copy-from OWNER/REPO:editorial/releases
 """
 
@@ -605,6 +606,8 @@ def _keep_words(
 
 
 _RATE_LIMITED = "rate-limited"
+# GitHub's limit starts anew every hour, so this leaves a refused read two more chances.
+_RATE_LIMIT_GRACE = timedelta(hours=2)
 
 
 def _load_copy(
@@ -710,13 +713,24 @@ def _announce_with_editor(args: argparse.Namespace, rel: dict) -> int:
         # Already out, and nothing learned about the editor's file: neither an alarm
         # nor a reason to forget the trouble that is known.
         return _post_or_wait(args, rel, copy)
+    grace = _RATE_LIMIT_GRACE if trouble == [_RATE_LIMITED] else timedelta(0)
     if copy and not _add_summary(args, rel, copy):
         trouble.append("summary")
-    result = _post_or_wait(args, rel, copy)
+    result = _post_or_wait(args, rel, copy, grace)
     return 1 if _is_news(args, key, trouble) else result
 
 
-def _post_or_wait(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None) -> int:
+def _post_or_wait(
+    args: argparse.Namespace,
+    rel: dict,
+    copy: ReleaseCopy | None,
+    grace: timedelta = timedelta(0),
+) -> int:
+    """Announce, or wait for the editor until the deadline.
+
+    ``grace`` is added to the deadline when the editor's file may well be there but
+    could not be read just now.
+    """
     key = f"{args.repo}#{rel['tagName']}"
     state = load_state()
     record = state.get(key, {})
@@ -736,8 +750,9 @@ def _post_or_wait(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None)
     # A tag given by hand, or --force, is somebody announcing now: don't make them wait.
     if not decided and not started and not args.tag and not args.force:
         deadline = _copy_deadline(args, rel)
-        if deadline and datetime.now(timezone.utc) < deadline:
-            print(f"{key}: waiting for the editor until {deadline:%Y-%m-%d %H:%M} UTC")
+        if deadline and datetime.now(timezone.utc) < deadline + grace:
+            until = f"{deadline + grace:%Y-%m-%d %H:%M} UTC"
+            print(f"{key}: waiting for the editor until {until}")
             return 0
     return _main(args, rel, copy)
 
