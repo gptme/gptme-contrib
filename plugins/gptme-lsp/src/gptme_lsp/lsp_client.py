@@ -390,7 +390,7 @@ class LSPServer:
         start = time.time()
         while time.time() - start < timeout:
             if self.request_id in self._responses:
-                response = self._responses.pop(self.request_id)
+                response: dict = self._responses.pop(self.request_id)
                 if "error" in response:
                     logger.error(f"LSP error: {response['error']}")
                     return None
