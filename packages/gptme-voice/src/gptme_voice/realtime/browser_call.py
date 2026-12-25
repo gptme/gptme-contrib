@@ -99,7 +99,11 @@ def _probe_reporting(websocket, on_ai_transcript, on_user_transcript):
         on_user_transcript(text, item_id)
         # Keep a reference until sent (a bare task can be garbage-collected).
         task = asyncio.ensure_future(
-            _send({"type": "transcript", "role": "user", "text": text})
+            _send(
+                {"type": "transcript", "role": "user", "text": text}
+                # Grok repeats a turn as it grows; the id lets the page update it.
+                | ({"id": item_id} if item_id else {})
+            )
         )
         pending.add(task)
         task.add_done_callback(pending.discard)

@@ -123,8 +123,15 @@
       statusEl.className = cls;
     }
 
-    function addTranscript(text, role) {
+    function addTranscript(text, role, id = '') {
+      // Grok sends a turn again as it grows: update its line, never shorten it.
+      const known = id && [...transcriptEl.children].find(d => d.dataset.id === id);
+      if (known) {
+        if (text.length > known.textContent.length) known.textContent = text;
+        return;
+      }
       const div = document.createElement('div');
+      div.dataset.id = id;
       div.className = `turn turn-${role}`;
       div.textContent = text;
       transcriptEl.appendChild(div);
@@ -325,7 +332,7 @@ registerProcessor('pcm16-capture', PCM16CaptureProcessor);
             enqueueAudio(bytes.buffer, msg.sample_rate ?? OUT_RATE);
             onAudioEnd();
           } else if (msg.type === 'transcript') {
-            addTranscript(msg.text, msg.role ?? 'assistant');
+            addTranscript(msg.text, msg.role ?? 'assistant', msg.id);
           } else if (msg.type === 'hangup' || msg.type === 'disconnect') {
             addTranscript('Call ended.', 'system');
             endCall('Call ended.');

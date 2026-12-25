@@ -1332,6 +1332,7 @@ def test_plain_browser_call_sends_its_turns(monkeypatch: pytest.MonkeyPatch) -> 
         async def connect(self) -> None:
             await callbacks["on_ai_transcript"]("Hi there")
             callbacks["on_user_transcript"]("hello", None)
+            callbacks["on_user_transcript"]("hello again", "item-1")
             await asyncio.sleep(0)
 
     def _make_client(_cfg, **kw):
@@ -1350,6 +1351,8 @@ def test_plain_browser_call_sends_its_turns(monkeypatch: pytest.MonkeyPatch) -> 
     sent = [json.loads(m) for m in websocket.text_messages]
     assert {"type": "transcript", "role": "assistant", "text": "Hi there"} in sent
     assert {"type": "transcript", "role": "user", "text": "hello"} in sent
+    again = {"type": "transcript", "role": "user", "text": "hello again"}
+    assert again | {"id": "item-1"} in sent
     assert not any(m.get("type") == "tool_result" for m in sent)
 
 
