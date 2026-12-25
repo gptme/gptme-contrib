@@ -175,3 +175,11 @@ def test_both_loaders_replace_a_body_alike(loads) -> None:
     post = loads(raw)
     post.content = "\n# Old\n\nnew\n\nlast line\n"
     assert render_update(raw, loads(raw), post) == (HEAD + "\n\n\n# Old\n\nnew\n\nlast line   \n\n")
+
+
+@pytest.mark.parametrize("loads", [frontmatter.loads, compat_loads], ids=["default", "fallback"])
+def test_both_loaders_keep_the_indent_of_an_unchanged_first_line(loads) -> None:
+    raw = HEAD + "\n    indented code\n\nlast line   \n\n"
+    post = loads(raw)
+    post.content = "    indented code\n\nnew last\n"
+    assert render_update(raw, loads(raw), post) == HEAD + "\n    indented code\n\nnew last\n"

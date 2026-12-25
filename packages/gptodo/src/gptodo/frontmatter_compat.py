@@ -179,14 +179,15 @@ def _splice_body(raw_body: str, old: str, new: str, *, in_place: bool) -> str:
     core = old.strip()
     if core and raw_body.strip() == core:
         start = raw_body.index(core)
-        # Compare the first and last lines with text: the fallback loader does not
-        # strip old, and new often ends in a newline. An edge taken from raw_body
-        # replaces the one new came with.
-        first = [s.lstrip("\n").split("\n")[0] for s in (old, new)]
-        last = [s.rstrip().split("\n")[-1] for s in (old, new)]
-        if in_place or first[0] == first[1]:
+        # Compare new's first and last lines with the lines as raw_body has them, not
+        # with old: python-frontmatter strips old and the fallback loader does not,
+        # so old would give the two loaders different answers. An edge taken from
+        # raw_body replaces the one new came with.
+        first_old = raw_body[:start].rsplit("\n", 1)[-1] + core.split("\n")[0]
+        first_new = new.lstrip("\n").split("\n")[0]
+        if in_place or first_old == first_new:
             lead, new = raw_body[:start], new.lstrip()
-        if in_place or last[0] == last[1]:
+        if in_place or core.split("\n")[-1] == new.rstrip().split("\n")[-1]:
             trail, new = raw_body[start + len(core) :], new.rstrip()
     return lead + new + trail
 
