@@ -11,7 +11,9 @@ import os
 import re
 import sys
 import tempfile
+import time
 from collections.abc import Callable
+from contextlib import suppress
 from importlib.metadata import version
 from pathlib import Path
 
@@ -34,7 +36,8 @@ class RenderCache:
 
     def __init__(self, folder: Path, code: bytes) -> None:
         """*code*: the source of the renderer, so that a change in it empties the cache."""
-        folder.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):  # the first write says what is wrong
+            folder.mkdir(parents=True, exist_ok=True)
         self.folder = folder
         self._used: set[str] = set()
         self._writable = True
@@ -69,7 +72,7 @@ class RenderCache:
         tmp = None
         try:
             # renamed into place: another build may be reading the folder
-            fd, tmp = tempfile.mkstemp(dir=self.folder, suffix=".tmp")
+            fd, tmp = tempfile.mkstemp(dir=self.folder, prefix="render-", suffix=".tmp")
             with os.fdopen(fd, "wb") as f:
                 f.write(_sha256(body).encode() + b"\n" + body)
             os.replace(tmp, path)
@@ -80,10 +83,16 @@ class RenderCache:
                 Path(tmp).unlink(missing_ok=True)
 
     def prune(self) -> None:
-        """Delete the entries this build did not use, and nothing else in the folder."""
-        for path in self.folder.iterdir():
-            if _ENTRY.fullmatch(path.name) and path.name not in self._used:
-                try:
+        """Delete the entries this build did not use and what killed builds left behind."""
+        try:
+            for path in self.folder.iterdir():
+                if _ENTRY.fullmatch(path.name):
+                    unused = path.name not in self._used
+                else:  # half written; a younger one may belong to a running build
+                    unused = path.match("render-*.tmp") and (
+                        path.stat().st_mtime < time.time() - 24 * 3600
+                    )
+                if unused:
                     path.unlink(missing_ok=True)
-                except OSError as exc:
-                    logger.warning("Could not delete %s: %s", path, exc)
+        except OSError as exc:
+            logger.warning("Old rendered pages stay in %s: %s", self.folder, exc)

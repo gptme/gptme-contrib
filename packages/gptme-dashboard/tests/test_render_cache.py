@@ -1,5 +1,6 @@
 """``--cache-dir``: same pages, less work."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -126,3 +127,23 @@ def test_a_full_disk_costs_time_not_the_build(
 def test_the_next_build_without_a_cache_does_not_use_it(workspace: Path, tmp_path: Path) -> None:
     gen.generate(workspace, tmp_path / "o", base_url="-", cache_dir=tmp_path / "cache")
     assert gen._render_cache.get() is None
+
+
+def test_a_folder_that_cannot_be_made_costs_time_not_the_build(
+    workspace: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "file").write_text("")
+    plain = build(workspace, tmp_path / "o1")
+    got = build(workspace, tmp_path / "o2", "--cache-dir", str(tmp_path / "file" / "cache"))
+    assert got == plain
+    assert caplog.text.count("Rendered pages are not kept") == 1
+
+
+def test_leftovers_of_killed_builds_go_after_a_day(tmp_path: Path) -> None:
+    old, new, other = (tmp_path / n for n in ("render-a.tmp", "render-b.tmp", "mine.tmp"))
+    for path in (old, new, other):
+        path.write_text("half")
+    for path in (old, other):
+        os.utime(path, (0, 0))
+    RenderCache(tmp_path, b"").prune()
+    assert not old.exists() and new.exists() and other.exists()
