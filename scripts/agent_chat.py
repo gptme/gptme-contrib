@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import hashlib
 import json
 import logging
 import mimetypes
@@ -194,7 +195,12 @@ class AgentChats:
     def conversation(self, chat_id: int) -> str:
         """Name of the gptme conversation this chat is in."""
         agent = re.sub(r"[^\w]+", "-", self.workspace.name).strip("-") or "agent"
-        name = f"{self.channel}-{agent}-{chat_id}"
+        # gptme keeps all conversations in one folder: two agents in folders
+        # of the same name must not share one.
+        where = str(self.workspace.resolve()).encode()
+        name = (
+            f"{self.channel}-{agent}-{hashlib.sha256(where).hexdigest()[:6]}-{chat_id}"
+        )
         generation = self._load().get(str(chat_id), {}).get("generation", 0)
         return f"{name}-{generation}" if generation else name
 

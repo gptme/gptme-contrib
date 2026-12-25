@@ -55,6 +55,23 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("telegram_bot")
 
+
+def for_the_bot(
+    text: str, private: bool, username: str, reply_to_bot: bool
+) -> str | None:
+    """The text meant for the bot, or None if the message isn't for it.
+
+    In a group the bot answers only when it is named (@name) or replied to,
+    as the Discord bot does, not to every message people send each other.
+    """
+    mention = (
+        re.compile(rf"@{re.escape(username)}\b", re.IGNORECASE) if username else None
+    )
+    if mention and mention.search(text):
+        return mention.sub("", text).strip()
+    return text if private or reply_to_bot else None
+
+
 HELP = (
     "Send me a message, a photo or a file.\n\n"
     "/stop - stop what I am doing\n"
@@ -151,14 +168,22 @@ def main() -> None:
         )
 
     async def handle_message(update: Update, context: object) -> None:
-        if not await allowed(update):
-            return
         message = update.effective_message
+        if message is None:
+            return
+        reply = message.reply_to_message
+        text = for_the_bot(
+            message.text or message.caption or "",
+            message.chat.type == "private",
+            context.bot.username or "",
+            bool(reply and reply.from_user and reply.from_user.id == context.bot.id),
+        )
+        if text is None or not await allowed(update):
+            return
         chat_id = message.chat_id
         attachment = message.effective_attachment
         if isinstance(attachment, list | tuple):  # a photo comes in several sizes
             attachment = attachment[-1] if attachment else None
-        text = message.text or message.caption or ""
         if attachment is not None and not hasattr(attachment, "get_file"):
             await message.reply_text("I can't read that kind of message yet.")
             return

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -135,6 +136,35 @@ def test_error_is_told(tmp_path, monkeypatch):
     assert _ask(AgentChats("test", tmp_path)) == [
         "❌ gptme stopped with an error: no API key"
     ]
+
+
+def test_agents_in_folders_of_one_name_keep_their_own_conversations(tmp_path: Path):
+    first = AgentChats("telegram", tmp_path / "work" / "agent")
+    second = AgentChats("telegram", tmp_path / "home" / "agent")
+    assert first.conversation(5) != second.conversation(5)
+    assert first.conversation(5) == AgentChats(
+        "telegram", first.workspace
+    ).conversation(5)
+
+
+@pytest.mark.parametrize(
+    ("text", "private", "reply_to_bot", "expected"),
+    [
+        ("hello", True, False, "hello"),  # a private chat is always for the bot
+        ("hello", False, False, None),  # people talking in a group
+        ("@B_bot what now?", False, False, "what now?"),
+        ("what now @b_bot", False, False, "what now"),
+        ("@b_bots is someone else", False, False, None),
+        ("and then?", False, True, "and then?"),  # a reply to the bot
+    ],
+)
+def test_telegram_answers_in_a_group_only_when_addressed(
+    text, private, reply_to_bot, expected
+):
+    sys.path.insert(0, str(ROOT / "scripts" / "telegram"))
+    from telegram_bot import for_the_bot  # type: ignore[import-not-found]
+
+    assert for_the_bot(text, private, "b_bot", reply_to_bot) == expected
 
 
 def test_clear_starts_another_conversation_and_stays_so(tmp_path: Path):
@@ -320,6 +350,6 @@ def test_bot_answers_and_remembers_after_a_restart(app, tmp_path, standin):
         bot.stop()
 
     (conversation,) = bot.data.glob("gptme/logs/*/conversation.jsonl")
-    assert conversation.parent.name == f"{app}-agent-42"
+    assert re.fullmatch(rf"{app}-agent-[0-9a-f]{{6}}-42", conversation.parent.name)
     log = conversation.read_text()
     assert "marmalade" in log and "still there?" in log
