@@ -521,8 +521,13 @@ def execute(
         if len(lines) > 1:
             replies = [execute(line, None, None, confirm).content for line in lines]
             return Message("system", "\n\n".join(replies))
-        body_action, _, body_target = lines[0].partition(" ")
-        args = [body_action, *_split_target(body_action, body_target)]
+        parts = lines[0].split(None, 1)
+        if parts and parts[0].lower() == "lsp":
+            parts = parts[1].split(None, 1) if len(parts) > 1 else []
+        if parts:
+            body_action = parts[0]
+            body_target = parts[1] if len(parts) > 1 else ""
+            args = [body_action, *_split_target(body_action, body_target)]
     if args is None or not args:
         return Message(
             "system",

@@ -454,7 +454,12 @@ def test_execute_native_tokens_range(tmp_path, name):
 
 @pytest.mark.parametrize(
     "block",
-    ["diagnostics missing.py", "\n  diagnostics missing.py  \n"],
+    [
+        "diagnostics missing.py",
+        "\n  diagnostics missing.py  \n",
+        "lsp diagnostics missing.py",
+        "LSP diagnostics missing.py",
+    ],
 )
 def test_block_body_is_the_command(block):
     """```lsp blocks, as the README writes them, put the command in the body."""
