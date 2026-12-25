@@ -5,6 +5,7 @@ import base64
 import json
 import logging
 import socket
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -1358,6 +1359,7 @@ def test_plain_browser_call_sends_its_turns(monkeypatch: pytest.MonkeyPatch) -> 
         ("connect", "received 3000 (registered) invalid_request_error.invalid_api_key"),
         ("connect", "server rejected WebSocket connection: HTTP 401"),
         ("after_connect", "Incorrect API key provided: sk-secret."),
+        ("runtime_error", "Incorrect API key provided: sk-secret."),
     ],
 )
 def test_a_refused_key_is_said_on_the_page(
@@ -1371,11 +1373,15 @@ def test_a_refused_key_is_said_on_the_page(
         on_session_failed = None
 
         async def connect(self) -> None:
+            if when == "runtime_error":
+                raise RuntimeError(reason)
             if when == "connect":
                 raise ConnectionError(reason)
             await self.on_session_failed(reason)
 
-    _run_browser_call(monkeypatch, server, websocket, _RefusedClient())
+    expected = pytest.raises(RuntimeError) if when == "runtime_error" else nullcontext()
+    with expected:
+        _run_browser_call(monkeypatch, server, websocket, _RefusedClient())
 
     errors = [
         m for m in map(json.loads, websocket.text_messages) if m["type"] == "error"

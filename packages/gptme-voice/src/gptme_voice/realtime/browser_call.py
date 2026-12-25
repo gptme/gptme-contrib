@@ -588,6 +588,8 @@ async def _handle_browser_call(
         pass
     except RuntimeError as exc:
         if "not connected" not in str(exc).lower():
+            if gateway is None:
+                await _send_error(websocket, str(exc))
             raise
         _srv.logger.debug("Browser websocket already closed before receive: %s", exc)
     except Exception as e:

@@ -491,7 +491,7 @@ class GptmeToolBridge:
         )
         legacy_env_model = os.environ.get("GPTME_VOICE_SUBAGENT_MODEL")
         env_model_smart = os.environ.get("GPTME_VOICE_SUBAGENT_MODEL_SMART")
-        self.model_fast = fast_model(legacy_env_model, self.MODEL_FAST)
+        self.model_fast = fast_model(self, legacy_env_model)
         self.model_smart = env_model_smart or legacy_env_model or self.MODEL_SMART
         self.transcript_tail_turns = self._parse_env_int(
             "GPTME_VOICE_SUBAGENT_TRANSCRIPT_TAIL_TURNS",

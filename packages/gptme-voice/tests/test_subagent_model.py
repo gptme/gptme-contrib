@@ -24,5 +24,25 @@ def test_fast_model(monkeypatch, openrouter_key, env_fast, expected):
         monkeypatch.setenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", env_fast)
     else:
         monkeypatch.delenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_PATH", raising=False)
     monkeypatch.setattr(gptme.config, "get_config", lambda: _Config())
     assert GptmeToolBridge(workspace="/fake/workspace").model_fast == expected
+
+
+@pytest.mark.parametrize("where", ["workspace", "wrapper"])
+def test_a_key_only_the_subagent_sees_keeps_the_preset(monkeypatch, tmp_path, where):
+    class _NoKey:
+        def get_env(self, name):
+            return None
+
+    for name in ("", "_FAST"):
+        monkeypatch.delenv(f"GPTME_VOICE_SUBAGENT_MODEL{name}", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_PATH", raising=False)
+    monkeypatch.setattr(gptme.config, "get_config", lambda: _NoKey())
+    if where == "workspace":
+        toml = '[env]\nOPENROUTER_API_KEY = "sk-or-test"\n'
+        (tmp_path / "gptme.toml").write_text(toml)
+    else:
+        monkeypatch.setenv("GPTME_VOICE_SUBAGENT_PATH", "/opt/my-gptme")
+    bridge = GptmeToolBridge(workspace=str(tmp_path))
+    assert bridge.model_fast == GptmeToolBridge.MODEL_FAST
