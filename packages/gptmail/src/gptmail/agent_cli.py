@@ -1504,6 +1504,21 @@ def doctor() -> None:
     click.echo("outbound secret scanner: ok")
 
 
+def _arrival(path: Path, sort_ts: object) -> tuple[datetime, datetime]:
+    """Rank key for *path*: the receiver-stamped mtime, then the sender's field.
+
+    A peer chooses the frontmatter ``timestamp``, so ranking by it would let one
+    stamped in the future push real mail out of a ``--limit`` view. It only
+    breaks ties between messages that arrived in the same instant. A file
+    without a usable mtime ranks oldest rather than falling back to its claim.
+    """
+    claimed = AgentTransport._parse_ts(sort_ts)
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc), claimed
+    except (OSError, OverflowError, ValueError):
+        return datetime.min.replace(tzinfo=timezone.utc), claimed
+
+
 @agent.command(name="list")
 @click.argument("folder", default="inbox")
 @click.option("--all", "-a", "show_all", is_flag=True, help="Include already-read messages.")
@@ -1525,7 +1540,7 @@ def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool, lim
     Non-inbox folders (outbox/sent) always list everything. The line format
     ``  {marker} [{ts}] {sender}: {subject}  ({file})`` matches agent-msg.py so
     the planned thin shim is a faithful drop-in. ``--limit`` keeps the newest
-    N matches (by timestamp) in listing order and reports how many it hid.
+    N matches (by arrival here) in listing order and reports how many it hid.
 
     The "``... and N older``" footer goes to stderr, never stdout: it shares the
     two-space indent of the message rows, so on stdout a line-oriented consumer
@@ -1533,7 +1548,7 @@ def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool, lim
     """
     mailboxes = _selected_mailboxes(mailbox, all_mailboxes)
     unread_only = folder == "inbox" and not show_all
-    lines: list[tuple[datetime, str]] = []
+    lines: list[tuple[tuple[datetime, datetime], str]] = []
     show_prefix = all_mailboxes or any(name != "default" for name in mailboxes)
     for mailbox_name in mailboxes:
         folder_dir = _within(_mailbox_root(mailbox_name), folder)
@@ -1553,7 +1568,7 @@ def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool, lim
             prefix = _format_mailbox_prefix(mailbox_name, show=show_prefix)
             lines.append(
                 (
-                    AgentTransport._parse_ts(sort_ts),
+                    _arrival(folder_dir / message_id, sort_ts),
                     f"  {marker} {prefix}[{ts}] {sender}: {subject}  ({message_id})",
                 )
             )
