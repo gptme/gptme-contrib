@@ -223,6 +223,27 @@ def set_subtask_line_state(line: str, value: str) -> str:
     return f"{prefix}[{'x' if value == 'done' else ' '}]{title}"
 
 
+# waiting_for labels that never name a person's decision.
+_SELF_RELEASING_LABELS = ("live_event:", "task_dependency:", "time_gate:")
+_PR_STATE_PROBE_RE = re.compile(r"\bgh pr view\b[^|;&]*--json[ =][\w,]*\b(state|mergedAt)\b")
+
+
+def _probe_releases_wait(metadata: dict[str, Any]) -> bool:
+    """True when ``probe:`` alone ends this wait.
+
+    Other labels and unlabelled prose may name a person who has to decide, and
+    ``wait_kind: machine`` would take such a wait off the human-gate lane, so
+    the author declares those.
+    """
+    probe = str(metadata.get("probe") or "").strip()
+    if not probe or metadata.get("erik_gate_class") or metadata.get("gate"):
+        return False
+    label = str(metadata.get("waiting_for") or "").strip().lower()
+    if label.startswith(_SELF_RELEASING_LABELS):
+        return True
+    return label.startswith("external_review:") and bool(_PR_STATE_PROBE_RE.search(probe))
+
+
 def transform_post(
     prior: Any,
     changes: list[Change],
@@ -332,6 +353,15 @@ def transform_post(
         and post.metadata.get("state") == "waiting"
         and post.metadata.get("recur")
         and not post.metadata.get("waiting_for")
+    ):
+        post.metadata["wait_kind"] = "machine"
+    # A probe releases the wait, so declare it a machine wait: left blank, task
+    # schema checks refuse the file. An explicit wait_kind always wins.
+    if (
+        any(op == "set" and field in ("state", "probe") for op, field, _value in changes)
+        and post.metadata.get("state") == "waiting"
+        and not post.metadata.get("wait_kind")
+        and _probe_releases_wait(post.metadata)
     ):
         post.metadata["wait_kind"] = "machine"
     # Clearing wait: on a recurrence-gated waiting task means it is no longer
