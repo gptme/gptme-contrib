@@ -992,6 +992,30 @@ def test_unattempted_old_mail_still_ages_out(tmp_path, env):
     assert recorder.sent == []
 
 
+@pytest.mark.parametrize(
+    "sender",
+    [
+        f"{OPERATOR}, stranger@evil.example",  # two addresses, first is allowlisted
+        "stranger@evil.example, other@evil.example",
+        "",  # empty From (e.g. the stored form of a duplicated From header)
+    ],
+)
+def test_from_that_is_not_exactly_one_mailbox_is_forwarded(env, tmp_path, sender):
+    """check-unreplied skips such mail, so it must reach the operator instead."""
+    _write(tmp_path, "malformed.md", sender)
+    code, out, rec = _run(tmp_path)
+    assert code == 0
+    assert len(rec.sent) == 1
+    assert rec.sent[0][0] == OPERATOR
+    assert BODY_MARKER not in out
+
+
+def test_single_allowlisted_from_is_still_skipped(env, tmp_path):
+    _write(tmp_path, "ok.md", OPERATOR)
+    _, _, rec = _run(tmp_path)
+    assert rec.sent == []
+
+
 def test_stale_failed_rows_do_not_resurrect_old_mail(tmp_path, env):
     """Failures older than the window (e.g. a pre-#3097 ledger) stay aged out."""
     import os

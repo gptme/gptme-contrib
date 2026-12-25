@@ -632,10 +632,16 @@ def _forward_untrusted(
         )
         if not is_quarantined and not addressed_to_us:
             continue
-        sender = sender_address(headers.get("from", ""))
-        if not is_quarantined and not sender:
-            continue
-        if not is_quarantined:
+        from_header = headers.get("from", "")
+        # A From that is not exactly one mailbox is never trusted: check-unreplied
+        # skips it too, so a "first address" or empty sender here would drop mail
+        # nobody reads. Forward it as untrusted with the raw header as the sender.
+        malformed_from = len([a for _, a in getaddresses([from_header]) if a]) != 1
+        if malformed_from:
+            sender = " ".join(from_header.split()) or "(no valid From address)"
+        else:
+            sender = sender_address(from_header)
+        if not is_quarantined and not malformed_from:
             # Quarantine wins over the wildcard/allowlist/automated filters: a
             # quarantined recipient is a manual enrollment and must always be
             # observable to the operator.
