@@ -4082,6 +4082,14 @@ def main(
         output_speed=output_speed,
         enable_browser_transport=enable_browser_transport,
     )
+    if not server._api_key:
+        # Without it the server starts fine and every call dies at connect,
+        # with only a traceback in this log and a dropped socket in the browser.
+        key = "XAI_API_KEY" if provider == _PROVIDER_GROK else "OPENAI_API_KEY"
+        raise click.ClickException(
+            f"{key} is not set. Export it, or put it under [env] in "
+            "~/.config/gptme/config.toml. Every call needs it."
+        )
 
     logger.info(
         "Starting voice server on %s:%s (provider=%s, model=%s, reasoning_effort=%s)",

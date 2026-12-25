@@ -53,17 +53,23 @@ integrations (Twilio phone calls, callbacks, cross-agent handoff, physical
 ## Install
 
 `gptme-voice` depends on workspace-only packages (`gptme-body-protocol`), so
-install it from a gptme-contrib checkout with uv:
+install it from a gptme-contrib checkout with [uv](https://docs.astral.sh/uv/)
+(`curl -LsSf https://astral.sh/uv/install.sh | sh`):
 
 ```bash
 git clone https://github.com/gptme/gptme-contrib
 cd gptme-contrib
-uv sync --package gptme-voice                  # server + phone
-uv sync --package gptme-voice --extra local    # + PyAudio for gptme-voice-client
-uv sync --package gptme-voice --extra body     # + MAVSDK for drone/rover bodies
+uv sync --python 3.12 --package gptme-voice                  # server + phone
+uv sync --python 3.12 --package gptme-voice --extra local    # + PyAudio for gptme-voice-client
+uv sync --python 3.12 --package gptme-voice --extra body     # + MAVSDK for drone/rover bodies
 ```
 
-PyAudio needs PortAudio headers (`portaudio19-dev` on Debian/Ubuntu).
+Keep `--python 3.12`: without it uv picks the newest Python it can download
+(3.15 at the time of writing), several dependencies have no wheels for it, and
+the sync stops with `No such file or directory: 'cc'`.
+The commands are installed in `.venv`, so run them with `uv run` from the
+checkout, as below. PyAudio needs PortAudio headers (`portaudio19-dev` on
+Debian/Ubuntu).
 
 ### API keys
 
@@ -80,14 +86,25 @@ export them if gptme already has them:
   (`GPTME_VOICE_GATEWAY_REDEEM_URL` / `GPTME_VOICE_GATEWAY_USAGE_URL`): GPT-Live
   reports no per-reply usage and cannot cancel a reply that exceeds the cap.
 
+## Quickstart: talk to your agent in the browser
+
+```bash
+export OPENAI_API_KEY=sk-...
+uv run gptme-voice-server --workspace /path/to/agent-repo --enable-browser-transport
+```
+
+Then open <http://localhost:8080/browser>. Browsers give the page the
+microphone only on `localhost` or over https. Without the key the server
+stops at once with `OPENAI_API_KEY is not set`.
+
 ## Quickstart: talk to your agent locally
 
 ```bash
 # Terminal 1: start the server (auto-detects the agent workspace, see below)
-gptme-voice-server --workspace /path/to/agent-repo
+uv run gptme-voice-server --workspace /path/to/agent-repo
 
 # Terminal 2: local mic/speaker client (needs the `local` extra)
-gptme-voice-client
+uv run gptme-voice-client
 ```
 
 Use headphones. The local client mutes the mic while audio plays to avoid a
