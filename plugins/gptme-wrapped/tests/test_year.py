@@ -13,7 +13,7 @@ from click.testing import CliRunner
 from gptme.tools.chats import conversation_stats
 from gptme_wrapped.__main__ import main
 from gptme_wrapped.page import render_page, short_model
-from gptme_wrapped.stats import wrapped_stats
+from gptme_wrapped.stats import _price, wrapped_stats
 from gptme_wrapped.tools import wrapped_heatmap
 
 SONNET = "anthropic/claude-sonnet-4-6"  # $3 in, $15 out, $0.30 cache read, $3.75 write
@@ -162,6 +162,9 @@ def test_what_the_year_holds(logs: Path) -> None:
 
 
 def test_money_without_the_cache_only_at_a_known_price(logs: Path) -> None:
+    meta = _price(SONNET)
+    if meta is None or (meta.price_input, meta.price_output) != (3, 15):
+        pytest.skip("this gptme does not list Sonnet 4.6 at $3/$15")
     stats = wrapped_stats(2026)
     # 19000 * 3 + 100 * 15 = 58500 per million, and 1000 * 3 for the other request
     assert stats["models"][SONNET]["cost_uncached"] == pytest.approx(0.0615)
