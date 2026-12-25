@@ -187,8 +187,8 @@ text back to the agent from an allowlisted address.
 
 This message arrived at {agent_email} with {agent_name}'s own address
 ({sender}) as the sender, but the receiving mail server reports that it failed
-sender authentication (SPF/DMARC). The agent did not send it, so it did not
-read or reply to it, and forwards it to you unread.
+sender authentication (SPF/DMARC). The agent treats that as a possible
+forgery, so it did not read or reply to it, and forwards it to you unread.
 
   From:       {sender}
   Subject:    {subject}
