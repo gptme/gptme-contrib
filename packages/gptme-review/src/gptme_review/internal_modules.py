@@ -29,8 +29,9 @@ _SURFACE_RE = re.compile(
     r"@(?!functools\.|contextlib\.|dataclasses\.)\w+(?:\.\w+)+\(|\badd_url_rule\b|"
     r"\benviron\b|\bgetenv\b|\bget_env\w*\("
 )
+# `"module:function"` in any TOML form, or a table of scripts or plugins.
 _ENTRY_POINT_RE = re.compile(
-    r"^\s*[\"']?[\w.-]+[\"']?\s*=\s*[\"'][\w.]+:\w+|\bscripts\]|entry-points|plugins"
+    r"[\"'][\w.]+:[\w.]+(?:\s*\[[^\]]*\])?[\"']|\bscripts\b|entry-points|plugins"
 )
 _NAMED_ENTRY_RE = re.compile(r"""\s*[rf]?["'][^"']+["']\s*:""")
 _NAMED_ENV_READ_RE = re.compile(
