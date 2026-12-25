@@ -62,6 +62,7 @@ python3 -m http.server -d _site 8000
 |--------|-------------|
 | `--workspace PATH` | Workspace root (default `.`) |
 | `--output DIR` | Output directory (default `<workspace>/_site`) |
+| `--cache-dir DIR` | Keep rendered Markdown in this folder, so that the next build only renders what changed (off by default). The pages are the same with and without it. Use one folder per site: entries a build does not use are deleted. Its content goes onto the pages as it is, so nobody else should be able to write to it |
 | `--templates DIR` | Custom Jinja2 template directory (must provide every page template the generator loads: `index`, `guidance`, `task`, `tasks_index`, `journal`, `plugin`, `package` and `summary` `.html`; copy the bundled `templates/` dir as a starting point) |
 | `--json` | Print the JSON data dump to stdout. Without `--output`, HTML generation is skipped |
 | `--sessions / --no-sessions` | Include a snapshot of recent agent sessions (needs gptme-sessions; default off) |
@@ -73,7 +74,6 @@ python3 -m http.server -d _site 8000
 | `--header-file FILE` | Trusted HTML partial placed at the top of every page, e.g. the host's nav |
 | `--page GLOB` | Hand-made pages to publish and list, in addition to `[dashboard] pages` (repeatable) |
 | `--theme-key KEY` | `localStorage` key for the light/dark choice (default `gptme-dashboard-theme`) |
-| `--cache-dir DIR` | Keep rendered Markdown in this folder, so that the next build only renders what changed (off by default). The pages are the same with and without it. Use one folder per site: entries a build does not use are deleted. Its content goes onto the pages as it is, so nobody else should be able to write to it |
 
 ```bash
 gptme-dashboard generate --workspace . --json | jq '.stats'
