@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from .config import format_server_error, load_config
+from .workspace_files import tracked_files
 
 logger = logging.getLogger(__name__)
 
@@ -567,25 +568,13 @@ class LSPServer:
         """
         if self._opened_file:
             return
-        try:
-            listed = subprocess.run(
-                ["git", "ls-files", "-z", "--", *patterns],
-                cwd=self.workspace,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            ).stdout
-        except (OSError, subprocess.SubprocessError, UnicodeError) as e:
-            logger.debug(f"Could not list files for {self.name}: {e}")
+        for path in tracked_files(self.workspace, patterns):
+            try:
+                self._ensure_file_open(path)
+            except (OSError, UnicodeError) as e:
+                logger.debug(f"Could not open {path} for {self.name}: {e}")
+                continue
             return
-        for name in filter(None, listed.split("\0")):
-            if (self.workspace / name).is_file():
-                try:
-                    self._ensure_file_open(self.workspace / name)
-                except (OSError, UnicodeError) as e:
-                    logger.debug(f"Could not open {name} for {self.name}: {e}")
-                    continue
-                return
 
     def get_definition(self, file: Path, line: int, column: int) -> list[Location]:
         """Get definition location(s) for a symbol.
