@@ -89,6 +89,7 @@ gptodo edit send-the-newsletter --add requires write-the-landing-page
 ```bash
 gptodo add "Renew the domain" --wait 2027-01-15
 gptodo edit set-up-ci --set state waiting --set waiting_for "Anna's access token"
+gptodo add "Test on v2" --state waiting --waiting-for "live_event: v2 is out" --probe "gh release view v2"
 ```
 
 **Work and finish.**

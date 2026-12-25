@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from gptodo.cli import cli
@@ -404,3 +405,90 @@ def test_non_state_edit_on_waiting_task_keeps_blocker(tmp_path: Path, monkeypatc
     meta = load_tasks(tasks_dir)[0].metadata
     assert meta["waiting_for"] == "upstream PR merge"
     assert meta["wait_kind"] == "external"
+
+
+MERGE_PROBE = 'test "$(gh pr view 7 --repo o/r --json state --jq .state)" = MERGED'
+
+
+@pytest.mark.parametrize(
+    ("waiting_for", "probe", "extra", "expected"),
+    [
+        ("live_event: v2 is released", "gh release view v2", [], "machine"),
+        ("task_dependency: other-task", "test -f done", [], "machine"),
+        ("external_review: o/r#7 merges", MERGE_PROBE, [], "machine"),
+        # A probe that reads comments waits for a person's answer.
+        ("external_review: maintainer answers", "gh pr view 7 --json comments", [], None),
+        ("erik_decision: pick one", MERGE_PROBE, [], None),
+        ("upstream says yes", "test -f yes", [], None),
+        ("live_event: they reply", "test -f reply", ["wait_kind", "external"], "external"),
+        ("live_event: they reply", "test -f reply", ["wait_kind", "none"], None),
+        (
+            "external_review: o/r#7 approval",
+            "gh pr view 7 --json state,reviewDecision --jq .reviewDecision",
+            [],
+            None,
+        ),
+    ],
+)
+def test_parking_with_a_probe_declares_a_machine_wait(
+    tmp_path: Path, monkeypatch, waiting_for, probe, extra, expected
+) -> None:
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "my-task.md").write_text(
+        "---\nstate: active\ncreated: 2026-01-01T00:00:00+00:00\n---\n\n# My task\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    args = ["edit", "my-task", "--set", "state", "waiting"]
+    args += ["--set", "waiting_for", waiting_for, "--set", "probe", probe]
+    if extra:
+        args += ["--set", *extra]
+
+    result = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == 0, f"edit failed: {result.output}"
+    assert load_tasks(tasks_dir)[0].metadata.get("wait_kind") == expected
+
+
+def test_parking_an_erik_gated_task_leaves_wait_kind_to_the_author(
+    tmp_path: Path, monkeypatch
+) -> None:
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "my-task.md").write_text(
+        "---\nstate: active\ncreated: 2026-01-01T00:00:00+00:00\n"
+        "erik_gate_class: access\n---\n\n# My task\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    args = ["edit", "my-task", "--set", "state", "waiting"]
+    args += ["--set", "waiting_for", "external_review: o/r#7 merges"]
+    args += ["--set", "probe", MERGE_PROBE]
+
+    result = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == 0, f"edit failed: {result.output}"
+    assert "wait_kind" not in load_tasks(tasks_dir)[0].metadata
+
+
+def test_add_waiting_with_a_probe_writes_a_machine_wait(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "tasks").mkdir()
+    monkeypatch.chdir(tmp_path)
+    args = ["add", "Test on v2", "--state", "waiting"]
+    args += ["--waiting-for", "live_event: v2 is out", "--probe", MERGE_PROBE]
+
+    result = CliRunner().invoke(cli, args, input="")
+
+    assert result.exit_code == 0, f"add failed: {result.output}"
+    meta = load_tasks(tmp_path / "tasks")[0].metadata
+    assert meta["probe"] == MERGE_PROBE
+    assert meta["wait_kind"] == "machine"
+
+
+def test_add_refuses_a_probe_on_a_task_that_is_not_waiting(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "tasks").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["add", "Test", "--probe", "true"], input="")
+
+    assert result.exit_code == 2
+    assert not list((tmp_path / "tasks").iterdir())
