@@ -32,6 +32,7 @@ _SURFACE_RE = re.compile(
 _ENTRY_POINT_RE = re.compile(
     r"^\s*[\"']?[\w.-]+[\"']?\s*=\s*[\"'][\w.]+:\w+|\bscripts\]|entry-points|plugins"
 )
+_NAMED_ENTRY_RE = re.compile(r"""\s*[rf]?["'][^"']+["']\s*:""")
 _NAMED_ENV_READ_RE = re.compile(
     r"\b(?:environ(?:\.get\(|\[)|getenv\(|get_env\w*\()\s*([\"'])\w+\1"
 )
@@ -92,6 +93,14 @@ def new_modules_are_internal(
             continue
         for line in added:
             if path == "pyproject.toml" and _ENTRY_POINT_RE.search(line):
+                return False
+            # `commands={` can stay an unchanged line above the new entry, or lie
+            # outside the patch, so any named entry in a tool's file counts.
+            if (
+                path.startswith("gptme/tools/")
+                and path not in new_modules
+                and _NAMED_ENTRY_RE.match(line)
+            ):
                 return False
             if not _SURFACE_RE.search(line):
                 continue
