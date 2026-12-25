@@ -73,6 +73,7 @@ python3 -m http.server -d _site 8000
 | `--header-file FILE` | Trusted HTML partial placed at the top of every page, e.g. the host's nav |
 | `--page GLOB` | Hand-made pages to publish and list, in addition to `[dashboard] pages` (repeatable) |
 | `--theme-key KEY` | `localStorage` key for the light/dark choice (default `gptme-dashboard-theme`) |
+| `--cache-dir DIR` | Keep rendered Markdown in this folder, so that the next build only renders what changed (off by default). The pages are the same with and without it. Use one folder per site: entries a build does not use are deleted. Its content goes onto the pages as it is, so nobody else should be able to write to it |
 
 ```bash
 gptme-dashboard generate --workspace . --json | jq '.stats'
