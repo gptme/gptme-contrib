@@ -20,6 +20,8 @@ _INTERNAL_TITLE_RE = re.compile(
 )
 _SURFACE_RE = re.compile(
     r"\bToolSpec\(|\bHookSpec\b|\bregister\w*\(|\bdef register\b|@command\(|"
+    # Under another name the call itself no longer shows.
+    r"\bregister_\w+|\b(?:ToolSpec|register|command)\s+as\b|=\s*ToolSpec\b|"
     r"@click\.|\b(?:import|from) (?:click|argparse|typer)\b|\bBlueprint\(|"
     r"@\w+\.(?:route|get|post|put|delete)\(|"
     r"\benviron\b|\bgetenv\b|\bget_env\w*\("
