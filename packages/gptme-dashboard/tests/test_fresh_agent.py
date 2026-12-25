@@ -97,6 +97,8 @@ def test_plugin_description_is_not_cut_at_the_line_end(tmp_path: Path) -> None:
         "- Searches notes and\n  shows them.\n",
         "* Searches notes and\nshows them.\n",  # lazy continuation
         "-\nSearches notes.\n",
+        "```yaml\n- uses: x\n  with: y\n```\n",  # the closing fence stays
+        "~~~\n- uses: x\n~~~\n",
     ],
 )
 def test_plugin_description_skips_a_whole_list_item(tmp_path: Path, features: str) -> None:
