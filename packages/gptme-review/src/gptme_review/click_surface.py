@@ -20,6 +20,7 @@ class _Decorator:
     kind: str
     names: frozenset[str]  # empty when they can't be read
     hidden: str  # source of `hidden=`, "" when absent
+    command: str = ""  # function an option sits on, "" when out of the hunk
 
 
 def _kind(line: str) -> str | None:
@@ -70,12 +71,21 @@ def _parse(kind: str, lines: list[str]) -> tuple[_Decorator, int]:
     }
     if None in keywords or len(names) != len(args):
         return unreadable, end
+    found = next((m for m in map(_DEF_RE.match, lines[end:]) if m), None)
+    function = found[1] if found else ""
     if kind == "command" and not args:
         # Click takes the name from the function.
-        found = next((m for m in map(_DEF_RE.match, lines[end:]) if m), None)
-        names = {f"def {found[1]}"} if found else set()
+        names = {f"def {function}"} if found else set()
     hidden = keywords.get("hidden")
-    return _Decorator(kind, frozenset(names), ast.dump(hidden) if hidden else ""), end
+    return (
+        _Decorator(
+            kind,
+            frozenset(names),
+            ast.dump(hidden) if hidden else "",
+            function if kind == "option" else "",
+        ),
+        end,
+    )
 
 
 def _decorators(lines: list[str], other: str) -> dict[int, tuple[_Decorator, int]]:
@@ -106,7 +116,8 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
                         old
                         for old in removed
                         if new.names
-                        and (new.kind, new.hidden) == (old.kind, old.hidden)
+                        and (new.kind, new.hidden, new.command)
+                        == (old.kind, old.hidden, old.command)
                         and new.names <= old.names
                     ),
                     None,

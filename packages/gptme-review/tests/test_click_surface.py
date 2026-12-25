@@ -132,6 +132,15 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
             " )",
         ],
         [" @click.option(", "     # :)", '+    "-d",', '     "--days",', " )"],
+        # an option moved to another command in one run of changed lines
+        [
+            '-@click.option("--json")',
+            "-def a(json):",
+            "+def a():",
+            "+    pass",
+            '+@click.option("--json")',
+            "+def b(json):",
+        ],
         # a new alias, where the hunk ends before the call does
         [" @click.option(", '+    "-d",', '     "--days",', "     type=int,"],
         # the scan passes a decorator that closed before the changed line
