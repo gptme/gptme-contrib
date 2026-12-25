@@ -545,8 +545,17 @@ def test_execute_skips_transcript_tail_when_disabled() -> None:
     asyncio.run(_exercise())
 
 
-def test_subagent_status_shows_last_output() -> None:
+@pytest.mark.parametrize("model", [None, "openai/test-model"])
+def test_subagent_status_shows_last_output(monkeypatch, model) -> None:
     """subagent_status should include last_output once the subagent produces output."""
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_MODEL", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_PATH", raising=False)
+    monkeypatch.setattr(
+        "gptme_voice.realtime.subagent_model._has_openrouter_key", lambda _: False
+    )
+    if model:
+        monkeypatch.setenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", model)
 
     async def _exercise() -> None:
         class _SlowProcessWithOutput(_FakeProcess):
@@ -584,7 +593,7 @@ def test_subagent_status_shows_last_output() -> None:
             )
             assert entry is not None
             assert entry["stage"] == "running"
-            assert entry["model"] == bridge.model_fast
+            assert entry.get("model") == bridge.model_fast
             assert entry.get("last_output") is not None
             assert "Found 3 active tasks" in entry["last_output"]
             assert entry["lifecycle"] == "startup"
@@ -926,8 +935,17 @@ def test_subagent_status_empty_when_no_tasks() -> None:
     asyncio.run(_exercise())
 
 
-def test_subagent_status_lists_pending_dispatch() -> None:
+@pytest.mark.parametrize("model", [None, "openai/test-model"])
+def test_subagent_status_lists_pending_dispatch(monkeypatch, model) -> None:
     """After dispatching, status should show the task with metadata."""
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_MODEL", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_PATH", raising=False)
+    monkeypatch.setattr(
+        "gptme_voice.realtime.subagent_model._has_openrouter_key", lambda _: False
+    )
+    if model:
+        monkeypatch.setenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", model)
 
     async def _exercise() -> None:
         class _SlowProcess(_FakeProcess):
@@ -959,7 +977,7 @@ def test_subagent_status_lists_pending_dispatch() -> None:
             assert entry["task"] == "check one thing"
             assert entry["mode"] == "fast"
             assert entry["stage"] == "starting"
-            assert entry["model"] == bridge.model_fast
+            assert entry.get("model") == bridge.model_fast
             assert entry["elapsed_seconds"] >= 0
             assert entry.get("timings") is not None
             assert entry["timings"]["dispatch_to_spawn_seconds"] >= 0
@@ -1089,8 +1107,17 @@ def test_subagent_status_shows_asyncio_timeout() -> None:
     asyncio.run(_exercise())
 
 
-def test_subagent_dispatch_defaults_to_fast_mode() -> None:
+@pytest.mark.parametrize("model", [None, "openai/test-model"])
+def test_subagent_dispatch_defaults_to_fast_mode(monkeypatch, model) -> None:
     """Missing mode should still dispatch on the fast live-call path."""
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_MODEL", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_PATH", raising=False)
+    monkeypatch.setattr(
+        "gptme_voice.realtime.subagent_model._has_openrouter_key", lambda _: False
+    )
+    if model:
+        monkeypatch.setenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", model)
 
     async def _exercise() -> None:
         class _SlowProcess(_FakeProcess):
@@ -1119,7 +1146,7 @@ def test_subagent_dispatch_defaults_to_fast_mode() -> None:
             entry = status["pending"][0]
             assert entry["task_id"] == task_id
             assert entry["mode"] == "fast"
-            assert entry["model"] == bridge.model_fast
+            assert entry.get("model") == bridge.model_fast
 
             await bridge.handle_function_call("subagent_cancel", {"task_id": task_id})
 

@@ -29,7 +29,7 @@ def test_fast_model(monkeypatch, openrouter_key, env_fast, expected):
     assert GptmeToolBridge(workspace="/fake/workspace").model_fast == expected
 
 
-@pytest.mark.parametrize("where", ["workspace", "wrapper"])
+@pytest.mark.parametrize("where", ["workspace", "untrusted-workspace", "wrapper"])
 def test_a_key_only_the_subagent_sees_keeps_the_preset(monkeypatch, tmp_path, where):
     class _NoKey:
         def get_env(self, name):
@@ -39,13 +39,22 @@ def test_a_key_only_the_subagent_sees_keeps_the_preset(monkeypatch, tmp_path, wh
         monkeypatch.delenv(f"GPTME_VOICE_SUBAGENT_MODEL{name}", raising=False)
     monkeypatch.delenv("GPTME_VOICE_SUBAGENT_PATH", raising=False)
     monkeypatch.setattr(gptme.config, "get_config", lambda: _NoKey())
-    if where == "workspace":
+    monkeypatch.delenv("GPTME_TRUST_PROJECT_SHELL", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    if where in ("workspace", "untrusted-workspace"):
         toml = '[env]\nOPENROUTER_API_KEY = "sk-or-test"\n'
         (tmp_path / "gptme.toml").write_text(toml)
+        if where == "workspace":
+            from gptme.config.trust import _record, compute_project_hash, trust_source
+
+            project = gptme.config.get_project_config(tmp_path, quiet=True)
+            assert project is not None
+            _record(compute_project_hash(trust_source(project)), True, tmp_path)
     else:
         monkeypatch.setenv("GPTME_VOICE_SUBAGENT_PATH", "/opt/my-gptme")
     bridge = GptmeToolBridge(workspace=str(tmp_path))
-    assert bridge.model_fast == GptmeToolBridge.MODEL_FAST
+    expected = None if where == "untrusted-workspace" else GptmeToolBridge.MODEL_FAST
+    assert bridge.model_fast == expected
 
 
 def test_a_broken_gptme_toml_does_not_end_the_call(monkeypatch, tmp_path):
