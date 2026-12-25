@@ -57,7 +57,7 @@ class TestWrappedStats:
         stats = wrapped_stats(2025, logs_dir=tmp_path)
         assert stats["conversations"] == 1
         assert stats["messages"] == 2
-        assert stats["input_tokens"] == 100
+        assert stats["input_tokens"] == 180  # cached tokens included
         assert stats["output_tokens"] == 50
         assert stats["cache_read_tokens"] == 80
         assert stats["cost"] == 0.01

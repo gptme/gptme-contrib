@@ -53,7 +53,7 @@ Plugins that add tools and hooks to [gptme](https://github.com/gptme/gptme): age
 
 | Plugin | What it does | Package | Entry point |
 |--------|--------------|---------|-------------|
-| [gptme-wrapped](./gptme-wrapped/README.md) | Spotify-Wrapped-style yearly stats from local conversation logs: tokens, costs, top models, cache efficiency, activity heatmap | `gptme_wrapped` | yes |
+| [gptme-wrapped](./gptme-wrapped/README.md) | Your year with gptme on one page, from local logs: hours, calendar, tools, files changed, cost with and without the cache, and a picture to post | `gptme_wrapped` | yes |
 
 ## Installation
 

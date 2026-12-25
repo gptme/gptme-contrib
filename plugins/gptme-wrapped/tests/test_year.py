@@ -1,0 +1,219 @@
+"""Five made-up conversations of 2026, compared with `gptme-util chats stats`."""
+
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+from gptme.tools.chats import conversation_stats
+from gptme_wrapped.__main__ import main
+from gptme_wrapped.page import render_page
+from gptme_wrapped.stats import wrapped_stats
+
+SONNET = "anthropic/claude-sonnet-4-6"  # $3 in, $15 out, $0.30 cache read, $3.75 write
+
+
+def msg(role: str, at: str, content: str = "SECRET-TEXT", **metadata) -> dict:
+    row = {"role": role, "content": content, "timestamp": at}
+    return row | ({"metadata": metadata} if metadata else {})
+
+
+def usage(fresh: int, out: int, read: int = 0, written: int = 0) -> dict:
+    return {
+        "input_tokens": fresh,
+        "output_tokens": out,
+        "cache_read_tokens": read,
+        "cache_creation_tokens": written,
+    }
+
+
+def write(logs: Path, name: str, rows: list[dict]) -> Path:
+    path = logs / name / "conversation.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return path
+
+
+@pytest.fixture
+def logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path / "logs"))
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    logs = tmp_path / "logs"
+    save = '@save(call-1): {"path": "secret-plan.py", "content": "x"}'
+    write(
+        logs,
+        "2026-03-02-running-red-cat",
+        [
+            msg("user", "2026-03-02T10:00:00"),
+            # 1000 * 3 + 100 * 15 + 18000 * 0.3 + 0 = 9900 per million
+            msg(
+                "assistant",
+                "2026-03-02T10:10:00",
+                save,
+                model=SONNET,
+                cost=0.0099,
+                usage=usage(1000, 100, 18000),
+            ),
+            msg("system", "2026-03-02T10:10:05", "Saved to secret-plan.py"),
+            msg(
+                "system", "2026-03-02T10:10:09", "Saved to secret-plan.py (overwritten)"
+            ),
+            msg("user", "2026-03-02T15:00:00"),  # hours later: not time with gptme
+        ],
+    )
+    web = write(
+        logs,
+        "chat-2026-05-04T08-00-00-000Z",
+        [
+            msg("user", "2026-05-04T08:00:00Z"),
+            msg(
+                "assistant",
+                "2026-05-04T08:01:00+00:00",
+                "```shell\nls\n```",
+                model="openai-subscription/gpt-6.1-sol",
+                usage=usage(500, 50, 400),
+            ),
+        ],
+    )
+    (web.parent / "branches").mkdir()
+    (web.parent / "branches" / "main-edit-0.jsonl").write_text(web.read_text())
+    write(
+        logs,
+        "my-own-name",
+        [
+            msg("user", "2026-05-04T09:00:00"),
+            # Older gptme wrote the token fields without "usage".
+            msg(
+                "assistant",
+                "2026-05-04T09:02:00",
+                model="mycorp/secret-model@eu",
+                **usage(10, 5),
+            ),
+        ],
+    )
+    write(logs, "1767225600000", [msg("user", "2026-01-01T12:00:00")])
+    write(
+        logs,
+        "several-models",
+        [
+            msg("assistant", "2026-12-24T23:59:00", '@weird secret.csv(c-1): {"a": 1}'),
+            # Written by a gptme that knew other prices: not comparable.
+            msg(
+                "assistant",
+                "2026-12-24T23:59:30",
+                model="openai/gpt-5",
+                cost=5.0,
+                usage=usage(1000, 10, 100),
+            ),
+            msg(
+                "assistant",
+                "2026-12-24T23:59:40",
+                model=SONNET,
+                cost=0.003,
+                usage=usage(1000, 0),
+            ),
+        ],
+    )
+    write(logs, "test-left-out", [msg("user", "2026-06-01T12:00:00")])
+    old = write(logs, "2025-12-01-old", [msg("user", "2025-12-01T12:00:00")])
+    os.utime(old, (1764590400, 1764590400))
+    return logs
+
+
+def test_numbers_agree_with_chats_stats(
+    logs: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stats = wrapped_stats(2026)
+    capsys.readouterr()
+    conversation_stats(since="2026-01-01", as_json=True)
+    theirs = json.loads(capsys.readouterr().out)
+
+    assert stats["conversations"] == theirs["total_conversations"] == 5
+    assert stats["messages"] == theirs["total_messages"] == 13
+    assert stats["cost"] == pytest.approx(theirs["total_cost"], abs=1e-4)
+    for key in ("input_tokens", "output_tokens", "cache_read_tokens"):
+        assert stats[key] == theirs[f"total_{key}"]
+    for name, model in stats["models"].items():
+        assert model["cost"] == pytest.approx(theirs["by_model"][name]["cost"])
+
+
+def test_what_the_year_holds(logs: Path) -> None:
+    stats = wrapped_stats(2026)
+    assert stats["cache_hit_rate"] == pytest.approx(18500 / 22010)
+    assert stats["files_changed"] == 1
+    assert stats["tools"] == {"save": 1, "shell": 1, "other": 1}
+    assert stats["by_day"]["2026-05-04"]["conversations"] == 2
+    assert stats["active_seconds"] == 609 + 60 + 120 + 40
+    assert stats["longest"] == {"seconds": 609, "day": "2026-03-02", "tool_calls": 1}
+
+
+def test_money_without_the_cache_only_at_a_known_price(logs: Path) -> None:
+    stats = wrapped_stats(2026)
+    # 19000 * 3 + 100 * 15 = 58500 per million, and 1000 * 3 for the other request
+    assert stats["models"][SONNET]["cost_uncached"] == pytest.approx(0.0615)
+    assert stats["models"]["openai/gpt-5"]["cost_uncached"] is None
+    assert stats["cost_compared"] == pytest.approx(0.0129)
+    assert stats["cost_uncached"] == pytest.approx(0.0615)
+    pricing = {name: model["pricing"] for name, model in stats["models"].items()}
+    assert pricing["openai-subscription/gpt-6.1-sol"] == "subscription"
+    assert pricing["mycorp/secret-model@eu"] == "unknown"
+
+
+def test_a_conversation_over_new_year_counts_in_both(tmp_path: Path) -> None:
+    rows = [msg("user", "2025-12-31T23:59:00"), msg("user", "2026-01-01T00:01:00")]
+    write(tmp_path, "party", rows)
+    for year in (2025, 2026):
+        stats = wrapped_stats(year, logs_dir=tmp_path)
+        assert (stats["conversations"], stats["messages"]) == (1, 1)
+
+
+def test_broken_rows_do_not_stop_the_count(tmp_path: Path) -> None:
+    good = msg("user", "2026-02-02T10:00:00")
+    odd = {"role": "assistant", "content": None, "timestamp": 5, "metadata": "x"}
+    bad_usage = msg("assistant", "2026-02-02T10:00:01", cost="1", usage={"a": 1})
+    path = write(tmp_path, "broken", [good, odd, bad_usage])
+    with path.open("ab") as f:
+        f.write(b'[]\n{"role": "us\xff\n')
+    assert wrapped_stats(2026, logs_dir=tmp_path)["messages"] == 3
+
+
+def test_page_has_no_private_text_and_loads_nothing(logs: Path) -> None:
+    page = render_page(wrapped_stats(2026))
+    assert "Your 2026 with gptme" in page
+    for private in ("SECRET", "secret-plan", "secret.csv", "mycorp", "my-own-name"):
+        assert private not in page
+    assert "http" not in page.replace("http://www.w3.org/2000/svg", "")
+    picture = page[page.index("<svg") : page.index("</svg>")]
+    assert "$" not in picture
+    for level in range(1, 5):  # four different days, four shades
+        assert f'<b class="l{level}" title' in page
+
+
+def test_page_escapes_model_names(tmp_path: Path) -> None:
+    rows = [
+        msg(
+            "assistant",
+            "2026-02-02T10:00:00",
+            model="<img src=x>",
+            usage=usage(1, 1),
+        )
+    ]
+    write(tmp_path, "odd", rows)
+    assert "<img" not in render_page(wrapped_stats(2026, logs_dir=tmp_path))
+
+
+def test_command_writes_the_page(logs: Path, tmp_path: Path) -> None:
+    out = tmp_path / "year.html"
+    result = CliRunner().invoke(
+        main, ["page", "2026", "--no-open", "--output", str(out)]
+    )
+    assert result.exit_code == 0, result.output
+    assert "5 conversations in 2026" in result.output
+    assert out.read_text().startswith("<!DOCTYPE html>")
+
+    empty = CliRunner().invoke(main, ["page", "2019", "--no-open", "-o", str(out)])
+    assert empty.exit_code == 0
+    assert "No conversations from 2019" in out.read_text()
