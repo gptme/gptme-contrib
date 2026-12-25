@@ -7732,9 +7732,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     if unknown_count:
         console.print(f"  [yellow]{unknown_count}[/] unknown field(s)")
     if waiting_count:
-        console.print(
-            f"  [yellow]{waiting_count}[/] waiting task(s) with nothing that ends the wait"
-        )
+        console.print(f"  [yellow]{waiting_count}[/] warning(s) about waiting tasks")
 
     # Group by path, not stem: one run may cover two repos holding same-named
     # files, and grouping by stem would merge their findings under one heading.
