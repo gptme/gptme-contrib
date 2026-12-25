@@ -67,3 +67,14 @@ def test_a_broken_gptme_toml_does_not_end_the_call(monkeypatch, tmp_path):
     )
     (tmp_path / "gptme.toml").write_text("not [ toml")
     assert GptmeToolBridge(workspace=str(tmp_path)).model_fast is None
+
+
+def test_a_broken_user_config_does_not_end_the_call(monkeypatch, tmp_path):
+    for name in ("MODEL", "MODEL_FAST", "PATH"):
+        monkeypatch.delenv(f"GPTME_VOICE_SUBAGENT_{name}", raising=False)
+
+    def broken_config():
+        raise ValueError("malformed user config")
+
+    monkeypatch.setattr(gptme.config, "get_config", broken_config)
+    assert GptmeToolBridge(workspace=str(tmp_path)).model_fast is None

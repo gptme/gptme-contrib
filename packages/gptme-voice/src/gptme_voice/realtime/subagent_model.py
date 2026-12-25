@@ -36,13 +36,13 @@ def fast_model(bridge: GptmeToolBridge, legacy_env_model: str | None) -> str | N
 
 def _has_openrouter_key(workspace: str | None) -> bool:
     """As the subagent will see it: it also reads the workspace's ``[env]``."""
-    from gptme.config import get_config, get_project_config
-
-    if get_config().get_env("OPENROUTER_API_KEY"):
-        return True
     try:
+        from gptme.config import get_config, get_project_config
+
+        if get_config().get_env("OPENROUTER_API_KEY"):
+            return True
         project = get_project_config(Path(workspace), quiet=True) if workspace else None
     except Exception as exc:  # a broken gptme.toml must not end the call
-        logger.warning("Could not read the gptme.toml of %s: %s", workspace, exc)
+        logger.warning("Could not read gptme config for %s: %s", workspace, exc)
         return False
     return bool(project and project.env.get("OPENROUTER_API_KEY"))

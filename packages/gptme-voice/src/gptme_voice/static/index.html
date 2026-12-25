@@ -347,10 +347,11 @@ registerProcessor('pcm16-capture', PCM16CaptureProcessor);
       };
 
       // onclose always follows onerror, and knows more.
-      ws.onclose = () => {
+      ws.onclose = (evt) => {
         if (ws !== socket) return;  // we hung up ourselves
-        if (opened) endCall('Call ended.');
-        else endCall('Cannot reach the server. Is it running with --enable-browser-transport?', 'error');
+        if (!opened) endCall('Cannot reach the server. Is it running with --enable-browser-transport?', 'error');
+        else if (evt.code === 1000) endCall('Call ended.');
+        else endCall('The server ended the call unexpectedly. Check the server log.', 'error');
       };
     }
 
