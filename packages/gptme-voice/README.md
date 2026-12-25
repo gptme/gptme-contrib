@@ -123,10 +123,10 @@ export them if gptme already has them:
 
 ```bash
 # Terminal 1: start the server (auto-detects the agent workspace, see below)
-uv run gptme-voice-server --workspace /path/to/agent-repo
+uv run --no-sync gptme-voice-server --workspace /path/to/agent-repo
 
 # Terminal 2: local mic/speaker client (needs the `local` extra)
-uv run gptme-voice-client
+uv run --no-sync gptme-voice-client
 ```
 
 Use headphones. The local client mutes the mic while audio plays to avoid a
