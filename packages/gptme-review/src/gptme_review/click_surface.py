@@ -88,6 +88,8 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
         kind = _kind(line)
         if kind is None:
             continue
+        if sign == "-" and not line[1:].lstrip().startswith("@click."):
+            continue  # commented out: bringing it back adds surface
         other = "-" if sign == "+" else "+"
         side = [text[1:] for text in lines[i:] if not text.startswith(other)]
         (added if sign == "+" else removed).append(_parse(kind, side))

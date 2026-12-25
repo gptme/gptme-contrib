@@ -54,6 +54,9 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
         ['-@click.option("--days")', '+@click.option("--weeks")'],
         ['-@click.option("--days")', '+@click.option("-d", "--days")'],
         ['-@click.option("--color")', '+@click.option("--color/--no-color")'],
+        # commented out before, so it was no surface
+        ['-# @click.option("--secret")', '+@click.option("--secret")'],
+        ['-    #@click.command("deploy")', '+    @click.command("deploy")'],
         # one removal accounts for one addition
         ['-@click.option("--json")', '+@click.option("--json")']
         + ['+@click.option("--json")'],
