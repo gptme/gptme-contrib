@@ -1400,6 +1400,32 @@ def test_a_refused_key_is_said_on_the_page(
     assert "sk-secret" not in errors[0]["message"]
 
 
+def test_a_provider_drop_is_in_the_server_log(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The page says "the server log says why", so the log at INFO must say it."""
+    server = VoiceServer(enable_browser_transport=True)
+    websocket = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
+
+    class _DroppedClient(_FakeRealtimeClient):
+        async def connect(self) -> None:
+            raise RuntimeError("Not connected to OpenAI Realtime API")
+
+    with caplog.at_level(logging.INFO):
+        _run_browser_call(monkeypatch, server, websocket, _DroppedClient())
+
+    errors = [
+        m for m in map(json.loads, websocket.text_messages) if m["type"] == "error"
+    ]
+    assert [e["message"] for e in errors] == [
+        "The call failed. The server log says why."
+    ]
+    assert any(
+        r.levelno >= logging.INFO and "Not connected to OpenAI" in r.getMessage()
+        for r in caplog.records
+    )
+
+
 def test_other_failures_do_not_show_their_details(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

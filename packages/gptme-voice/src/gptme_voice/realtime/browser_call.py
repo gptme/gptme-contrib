@@ -597,7 +597,8 @@ async def _handle_browser_call(
                 "Browser websocket already closed before receive: %s", exc
             )
         elif "not connected" in msg:
-            _srv.logger.debug("Realtime provider disconnected: %s", exc)
+            # The page tells the user to read the server log, so say why here.
+            _srv.logger.warning("Realtime provider disconnected: %s", exc)
             if gateway is None:
                 await _send_error(websocket, str(exc))
         else:
