@@ -3126,7 +3126,6 @@ def gptme_core_route_to_erik_reasons(
     for entry in file_shapes:
         path = str(entry.get("path", "")).replace("\\", "/").removeprefix("./")
         status = entry.get("status", "")
-        added_lines = _gptme_core_added_lines(cast("str | None", entry.get("patch")))
 
         if status == "added" and path.startswith("gptme/cli/"):
             new_cli_files.add(path)

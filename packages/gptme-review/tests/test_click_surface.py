@@ -195,3 +195,17 @@ def test_hunks_are_separate() -> None:
 @pytest.mark.parametrize("patch", [None, ""])
 def test_no_patch_adds_nothing(patch: str | None) -> None:
     assert not adds_click_surface(patch)
+
+
+def test_unrelated_command_below_does_not_mask_renamed_function() -> None:
+    patch = (
+        "@@ -1,7 +1,7 @@\n"
+        ' @click.option("--x")\n'
+        "-def a(x):\n"
+        "+def b(x):\n"
+        "     pass\n"
+        " \n"
+        ' @click.command("other")\n'
+        " def other():\n"
+    )
+    assert adds_click_surface(patch)

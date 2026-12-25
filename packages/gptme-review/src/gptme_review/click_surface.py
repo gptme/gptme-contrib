@@ -24,6 +24,7 @@ class _Decorator:
     names: frozenset[str]  # empty when they can't be read
     surface: str  # source of its `_SURFACE_KEYWORDS`, "" when it has none
     command: str = ""  # function an option sits on, "" when out of the hunk
+    function: str = ""  # def below the decorator, "" when out of the hunk
 
 
 def _kind(line: str) -> str | None:
@@ -90,6 +91,7 @@ def _parse(kind: str, lines: list[str]) -> tuple[_Decorator, int]:
             frozenset(names),
             " ".join(surface),
             function if kind == "option" else "",
+            function,
         ),
         end,
     )
@@ -114,13 +116,15 @@ def _renames_a_command(
 
     A nameless `@click.command()` takes its CLI name from the function.
     """
-    command_seen = any(d.kind == "command" for d, _ in new.values())
+    command_functions = {
+        d.function for d, _ in new.values() if d.kind == "command" and d.function
+    }
     for start in new.keys() & old.keys():
         now, before = new[start][0], old[start][0]
         if now.kind == "command" and now.names != before.names:
             return True
         # Its command sits above the hunk and may be nameless.
-        if not command_seen and now.command != before.command:
+        if now.command != before.command and now.command not in command_functions:
             return True
     return False
 
