@@ -1,0 +1,301 @@
+"""The Telegram and Discord bots: what they share, and a start of each bot.
+
+The bot tests start the scripts as their READMEs say (``uv run`` with the
+dependencies listed in the script), against ``chat_standin.py`` instead of the
+real servers, with gptme's offline ``mock/echo`` model.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from agent_chat import (  # noqa: E402
+    AgentChats,
+    build_prompt,
+    refusal,
+    split_message,
+    split_tool_calls,
+)
+
+
+def test_split_message_keeps_everything_and_reopens_code():
+    text = "intro\n```py\n" + "x = 1\n" * 100 + "```\nend " + "y" * 300
+    parts = split_message(text, 200)
+    assert all(len(part) <= 200 for part in parts)
+    assert all(part.count("```") % 2 == 0 for part in parts)
+    assert "".join(parts).count("x = 1") == 100
+    assert "".join(parts).replace("```py", "").count("y") == 300
+
+
+def test_split_tool_calls():
+    content = (
+        "Saving.\n````save a.md\n# t\n```python\nx = 1\n```\n````\n"
+        "```shell\nls -la\n```\nAn example:\n```text\nhi\n```\n"
+        '@read(call_1): {\n  "path": "a.md"\n}'
+    )
+    text, calls = split_tool_calls(content)
+    assert calls == ["save: a.md", "shell: ls -la", "read"]
+    assert text == "Saving.\nAn example:\n```text\nhi\n```"
+
+
+def test_build_prompt_attaches_what_gptme_can_read(tmp_path: Path):
+    prompt = build_prompt("/exit", [tmp_path / "a.png", tmp_path / "b.ogg"])
+    assert prompt.startswith("Message: /exit\n")  # not run as a gptme command
+    assert f"\n@{tmp_path / 'a.png'}" in prompt
+    assert f"@{tmp_path / 'b.ogg'}" not in prompt
+    assert str(tmp_path / "b.ogg") in prompt
+
+
+def test_refusal_says_how_to_make_the_list(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("TRUSTED_USERS", raising=False)
+    assert "TRUSTED_USERS=7 to .env.telegram" in (refusal(7, ".env.telegram") or "")
+
+
+def _fake_gptme(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> None:
+    script = tmp_path / "gptme"
+    script.write_text(
+        f"#!{sys.executable}\nimport json, os, sys, time\n"
+        "def say(role, content, **metadata):\n"
+        "    print(json.dumps({'type': 'message', 'role': role,"
+        " 'content': content, 'metadata': metadata}), flush=True)\n" + body
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("GPTME_CMD", str(script))
+
+
+def _ask(chats: AgentChats) -> list[str]:
+    replies: list[str] = []
+
+    async def send(text: str) -> None:
+        replies.append(text)
+
+    asyncio.run(chats.ask(1, "hi", send))
+    return replies
+
+
+def test_reply_says_what_runs_and_hides_the_call(tmp_path, monkeypatch):
+    _fake_gptme(
+        tmp_path,
+        monkeypatch,
+        "say('assistant', '<think>hm</think>Looking.\\n```shell\\nls\\n```')\n"
+        "print('raw tool output')\n"
+        "say('system', 'ran', tool_call=0)\n"
+        "say('assistant', 'Done. Try:\\n```bash\\nls\\n```')\n",
+    )
+    # The last block was never run, so it is part of the answer.
+    assert _ask(AgentChats("test", tmp_path)) == [
+        "Looking.",
+        "⚙️ shell: ls",
+        "Done. Try:",
+        "⚙️ bash: ls",
+        "Done. Try:\n```bash\nls\n```",
+    ]
+
+
+def test_error_is_told(tmp_path, monkeypatch):
+    _fake_gptme(tmp_path, monkeypatch, "sys.exit('no API key')\n")
+    assert _ask(AgentChats("test", tmp_path)) == [
+        "❌ gptme stopped with an error: no API key"
+    ]
+
+
+def test_clear_starts_another_conversation_and_stays_so(tmp_path: Path):
+    chats = AgentChats("test", tmp_path)
+    first = chats.conversation(-100)
+    chats.clear(-100)
+    assert AgentChats("test", tmp_path).conversation(-100) == f"{first}-1"
+    assert chats.conversation(5) != chats.conversation(-100)
+
+
+def test_stop_ends_the_running_answer_and_drops_the_waiting(tmp_path, monkeypatch):
+    _fake_gptme(tmp_path, monkeypatch, "say('assistant', 'started')\ntime.sleep(60)\n")
+    chats = AgentChats("test", tmp_path)
+    replies: list[str] = []
+
+    async def send(text: str) -> None:
+        replies.append(text)
+
+    async def run() -> None:
+        first = asyncio.create_task(chats.ask(1, "one", send))
+        second = asyncio.create_task(chats.ask(1, "two", send))
+        while not replies:
+            await asyncio.sleep(0.05)
+        assert await chats.stop(1)
+        await asyncio.wait_for(asyncio.gather(first, second), 15)
+
+    asyncio.run(run())
+    assert replies == ["started"]
+    assert not chats.busy(1)
+
+
+SITECUSTOMIZE = """
+import os
+
+url = os.environ.get("CHAT_STANDIN")
+if url:
+    try:
+        from telegram.ext import ApplicationBuilder
+
+        init = ApplicationBuilder.__init__
+
+        def patched(self):
+            init(self)
+            self._base_url = url + "/bot"
+            self._base_file_url = url + "/file/bot"
+
+        ApplicationBuilder.__init__ = patched
+    except ImportError:
+        pass
+    try:
+        import discord.gateway
+        import discord.http
+        import yarl
+
+        discord.http.Route.BASE = url + "/api/v10"
+        discord.gateway.DiscordWebSocket.DEFAULT_GATEWAY = yarl.URL(
+            url.replace("http", "ws") + "/gateway"
+        )
+    except ImportError:
+        pass
+"""
+
+
+def _sleeping(seconds: str) -> bool:
+    command = ["pgrep", "-f", f"^sleep {seconds}$"]
+    return subprocess.run(command, capture_output=True).returncode == 0
+
+
+def _wait_until(condition, complaint: str) -> None:
+    end = time.time() + 30
+    while not condition():
+        assert time.time() < end, complaint
+        time.sleep(0.2)
+
+
+class Bot:
+    def __init__(self, app: str, tmp_path: Path, url: str):
+        self.app, self.url, self.seen = app, url, 0
+        self.workspace = tmp_path / "agent"
+        self.workspace.mkdir()
+        (self.workspace / "gptme.toml").write_text('[agent]\nname = "Walker"\n')
+        (self.workspace / f".env.{app}").write_text(
+            f"{app.upper()}_TOKEN=123:fake\nMODEL=mock/echo\nTRUSTED_USERS=42\n"
+        )
+        (tmp_path / "sitecustomize.py").write_text(SITECUSTOMIZE)
+        self.log = tmp_path / "bot.log"
+        self.data = tmp_path / "data"
+        self.env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("GPTME_", "OTLP_", "OTEL_"))
+            and k not in ("MODEL", "TRUSTED_USERS", "AGENT_WORKSPACE", "VIRTUAL_ENV")
+        } | {
+            "PYTHONPATH": str(tmp_path),
+            "CHAT_STANDIN": url,
+            "XDG_CONFIG_HOME": str(tmp_path / "config"),
+            "XDG_DATA_HOME": str(self.data),
+        }
+        self.process: subprocess.Popen | None = None
+
+    def start(self) -> None:
+        script = ROOT / "scripts" / self.app / f"{self.app}_bot.py"
+        with self.log.open("a") as log:
+            self.process = subprocess.Popen(
+                ["uv", "run", str(script)],
+                cwd=self.workspace,
+                env=self.env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+    def stop(self) -> None:
+        if self.process and self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGINT)
+            try:
+                self.process.wait(20)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            self.process = None
+
+    def say(self, **message) -> None:
+        body = json.dumps({"app": self.app, **message}).encode()
+        headers = {"Content-Type": "application/json"}
+        request = urllib.request.Request(f"{self.url}/inject", body, headers)
+        urllib.request.urlopen(request).close()
+
+    def expect(self, fragment: str, timeout: float = 240) -> str:
+        """Wait for a reply that contains ``fragment``."""
+        end = time.time() + timeout
+        while time.time() < end:
+            with urllib.request.urlopen(f"{self.url}/sent") as response:
+                replies = json.load(response)
+            for number in range(self.seen, len(replies)):
+                if fragment in replies[number]:
+                    self.seen = number + 1
+                    return str(replies[number])
+            assert self.process and self.process.poll() is None, self.log.read_text()
+            time.sleep(0.2)
+        raise AssertionError(f"no {fragment!r} in {replies}\n{self.log.read_text()}")
+
+
+@pytest.fixture
+def standin():
+    process = subprocess.Popen(
+        ["uv", "run", str(ROOT / "tests" / "chat_standin.py")],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert process.stdout
+    yield f"http://127.0.0.1:{int(process.stdout.readline())}"
+    process.terminate()
+    process.wait(20)
+
+
+@pytest.mark.skipif(not shutil.which("uv"), reason="needs uv")
+@pytest.mark.parametrize("app", ["telegram", "discord"])
+def test_bot_answers_and_remembers_after_a_restart(app, tmp_path, standin):
+    bot = Bot(app, tmp_path, standin)
+    bot.start()
+    try:
+        bot.say(text="the word is marmalade")
+        bot.expect("Echo: the word is marmalade")
+        bot.say(text="look", photo=True)
+        assert f"logs_{app}/files/42/" in bot.expect("Echo: look")
+        bot.say(text="let me in", user=7)
+        bot.expect("not on my list")
+
+        # A long job says what it is doing, and /stop ends it.
+        seconds = f"300.{os.getpid()}{len(app)}"  # to find this very process
+        bot.say(text=f"run it\n```shell\nsleep {seconds}\n```")
+        bot.expect(f"⚙️ shell: sleep {seconds}")
+        _wait_until(lambda: _sleeping(seconds), "the command never started")
+        bot.say(text="/stop" if app == "telegram" else "!stop")
+        bot.expect("Stopped", timeout=30)
+        _wait_until(lambda: not _sleeping(seconds), "the command outlived /stop")
+
+        bot.stop()
+        bot.start()
+        bot.say(text="still there?")
+        bot.expect("Echo: still there?")
+    finally:
+        bot.stop()
+
+    (conversation,) = bot.data.glob("gptme/logs/*/conversation.jsonl")
+    assert conversation.parent.name == f"{app}-agent-42"
+    log = conversation.read_text()
+    assert "marmalade" in log and "still there?" in log
