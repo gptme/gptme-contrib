@@ -2689,6 +2689,19 @@ def test_gptme_core_new_hook_module_and_config_routes() -> None:
     assert not any("no #issue reference" in r for r in reasons)
 
 
+def test_gptme_core_internal_new_module_does_not_route() -> None:
+    """Erik, 2026-12-24: plumbing in a new file no longer needs him."""
+    shape = {
+        "path": "gptme/guards/_brace_expand.py",
+        "status": "added",
+        "additions": 1,
+        "patch": "@@ -0,0 +1 @@\n+def expand(): ...\n",
+    }
+    assert not self_merge_check.gptme_core_route_to_erik_reasons(
+        "fix(guards): expand brace lists", "", [shape]
+    )
+
+
 def test_gptme_core_new_top_level_module_routes() -> None:
     """gptme#3706: new top-level gptme/error_hintkit.py module.
 

@@ -1,0 +1,165 @@
+"""Which new gptme modules may merge without Erik (gptme_review.internal_modules)."""
+
+from __future__ import annotations
+
+import pytest
+from gptme_review.internal_modules import MAX_ADDED_LINES, new_modules_are_internal
+
+NEW = "gptme/guards/_new.py"
+
+
+def _shape(line: str | None, added: int = 5) -> dict:
+    body = None if line is None else "\n".join([f"+{line}"] + ["+x"] * (added - 1))
+    patch = None if body is None else f"@@ -0,0 +1,{added} @@\n{body}"
+    return {"path": NEW, "status": "added", "additions": added, "patch": patch}
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["refactor(server): extract validation", "fix(guards): refuse secrets", "perf: x"],
+)
+def test_plain_plumbing_is_internal(title: str) -> None:
+    assert new_modules_are_internal(title, [_shape("def check(): ...")], {NEW})
+
+
+@pytest.mark.parametrize("title", ["feat(guards): ask first (#1)", "fix(api)!: drop x"])
+def test_feature_and_breaking_titles_are_not(title: str) -> None:
+    assert not new_modules_are_internal(title, [_shape("def check(): ...")], {NEW})
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    register_hook(remind)",
+        "tool = ToolSpec(",
+        '@api.route("/avatar")',
+        "import click",
+        "from click import option, command as cmd",
+        "from gptme.hooks import register_hook as _add",
+        "    ToolSpec as TS,",
+        "Spec = ToolSpec",
+        "x = 1;\x0ctool = ToolSpec(name='x')",
+        '@api.patch("/x")',
+        '@sock.route("/live")',
+        "@server.api.websocket(path)",
+        'api.add_url_rule("/x", view_func=x)',
+        '    commands={"foo": handle_foo},',
+        '    hooks={"check": (kind, check, 10)},',
+        '        "check": (HookType, check, 10),',
+        "import argparse",
+        'os.environ.get("GPTME_BASH")',
+        'config.get_env_bool("GPTME_X")',
+    ],
+)
+def test_user_visible_lines_are_not(line: str) -> None:
+    assert not new_modules_are_internal("fix(x): y", [_shape(line)], {NEW})
+
+
+def test_moved_lines_are_not_new_but_each_removal_counts_once() -> None:
+    line = 'config.get_env_bool("GPTME_X")'
+    old = {
+        "path": "gptme/old.py",
+        "status": "modified",
+        "additions": 0,
+        "patch": f"@@ @@\n-{line}",
+    }
+    assert new_modules_are_internal("refactor: move", [_shape(line), old], {NEW})
+    twice = _shape(f"{line}\n+{line}")
+    assert not new_modules_are_internal("refactor: move", [twice, old], {NEW})
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "tool = ToolSpec(",
+        "import click",
+        "@click.pass_context",
+        "    register_hook(remind)",
+        "value = os.environ.get(",  # the name is on the next line
+        "value = os.environ[name]",
+        'value = os.getenv(name, "GPTME_X")',
+        'register_hook(os.environ["GPTME_X"])',
+    ],
+)
+def test_a_removed_twin_does_not_clear_a_registration_or_unnamed_read(
+    line: str,
+) -> None:
+    old = {
+        "path": "gptme/tools/foo.py",
+        "status": "removed",
+        "additions": 0,
+        "patch": f"@@ @@\n-{line}",
+    }
+    assert not new_modules_are_internal("refactor: x", [_shape(line), old], {NEW})
+
+
+def _edit(path: str, line: str, sign: str) -> dict:
+    added = int(sign == "+")
+    patch = f"@@ @@\n{sign}{line}"
+    return {"path": path, "status": "modified", "additions": added, "patch": patch}
+
+
+@pytest.mark.parametrize(
+    ("path", "line", "internal"),
+    [
+        ("gptme/hooks/__init__.py", 'register_hook("x", kind, x)', False),
+        ("gptme/commands/__init__.py", 'register_command("x", cmd_x)', False),
+        ("gptme/chat.py", 'os.environ["GPTME_NEW"]', False),
+        ("pyproject.toml", 'gptme-foo = "gptme.foo:main"', False),
+        ("pyproject.toml", "[project.scripts]", False),
+        ("pyproject.toml", 'scripts = { gptme-foo = "gptme.foo:main" }', False),
+        ("pyproject.toml", 'x = { reference = "gptme.foo:main" }', False),
+        ("pyproject.toml", 'x = "gptme.foo:main [extra]"', False),
+        ("pyproject.toml", 'foo = "^1.2"', True),
+        ("gptme/tools/shell.py", '        "foo": handle_foo,', False),
+        ("gptme/tools/shell.py", "        'foo-bar': lambda ctx: None,", False),
+        ("gptme/tools/shell.py", '    raise ValueError("no: such")', True),
+        ("gptme/llm/models.py", '        "price": price,', True),
+        ("gptme/hooks/__init__.py", "from ._new import check", True),
+        ("tests/test_new.py", 'monkeypatch.setenv("X", os.environ["Y"])', True),
+    ],
+)
+def test_a_registration_beside_the_new_module_counts(
+    path: str, line: str, internal: bool
+) -> None:
+    shapes = [_shape("def check(): ..."), _edit(path, line, "+")]
+    assert new_modules_are_internal("fix(hooks): y", shapes, {NEW}) is internal
+
+
+@pytest.mark.parametrize(
+    ("path", "internal"),
+    [("gptme/old.py", True), ("docs/env.md", False), ("tests/test_x.py", False)],
+)
+def test_only_product_code_can_move_a_read(path: str, internal: bool) -> None:
+    line = 'os.environ.get("GPTME_X")'
+    shapes = [_shape(line), _edit(path, line, "-")]
+    assert new_modules_are_internal("refactor: move", shapes, {NEW}) is internal
+
+
+def test_size_bound_and_unreadable_patch_fail_closed() -> None:
+    ok, big = MAX_ADDED_LINES, MAX_ADDED_LINES + 1
+    assert new_modules_are_internal("fix: x", [_shape("y", ok)], {NEW})
+    assert not new_modules_are_internal("fix: x", [_shape("y", big)], {NEW})
+    assert not new_modules_are_internal("fix: x", [_shape(None)], {NEW})
+
+
+@pytest.mark.parametrize(
+    ("additions", "patch", "internal"),
+    [
+        (0, None, True),  # a binary, a pure rename or a deletion adds no line
+        (3, None, False),
+        (None, "@@ @@\n+x", False),
+        (MAX_ADDED_LINES, "@@ @@\n+x", False),  # GitHub's count, not the patch's
+    ],
+)
+def test_other_files_count_with_githubs_own_number(
+    additions: int | None, patch: str | None, internal: bool
+) -> None:
+    data = {"path": "gptme/data/models.json", "additions": additions, "patch": patch}
+    shapes = [_shape("def check(): ..."), data]
+    assert new_modules_are_internal("fix: x", shapes, {NEW}) is internal
+
+
+def test_a_library_decorator_registers_nothing() -> None:
+    shape = _shape("@functools.lru_cache(maxsize=8)")
+    assert new_modules_are_internal("fix: x", [shape], {NEW})

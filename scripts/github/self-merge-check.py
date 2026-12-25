@@ -171,6 +171,7 @@ if TYPE_CHECKING:
     from gptme_review import release_notes_exemption as _release_notes
     from gptme_review.check_runs import latest_checks  # noqa: F401
     from gptme_review.consensus_gate import consensus_shortfall  # noqa: F401
+    from gptme_review.internal_modules import new_modules_are_internal
     from gptme_review.policy import (  # noqa: F401
         blocking_shortfall,
         non_blocking_finding_fps,
@@ -188,6 +189,9 @@ else:
     merge_policy = _load_review_module("merge_policy")
     latest_checks = _load_review_module("check_runs").latest_checks
     consensus_shortfall = _load_review_module("consensus_gate").consensus_shortfall
+    new_modules_are_internal = _load_review_module(
+        "internal_modules"
+    ).new_modules_are_internal
     _release_notes = _load_review_module("release_notes_exemption")
     verbatim_release_notes = _release_notes.verbatim_release_notes
 
@@ -3168,7 +3172,7 @@ def gptme_core_route_to_erik_reasons(
             + "): core config surface is Erik's call, same cluster as new CLI "
             "flags (auto-merge-analysis §3 cluster 4)"
         )
-    if new_modules:
+    if new_modules and not new_modules_are_internal(title, file_shapes, new_modules):
         reasons.append(
             "New module under gptme/ ("
             + ", ".join(sorted(new_modules))
