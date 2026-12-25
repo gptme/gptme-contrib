@@ -4001,7 +4001,12 @@ class VoiceServer:
 @click.command()
 @click.option("--host", default="0.0.0.0", help="Host to bind to")
 @click.option("--port", default=8080, type=int, help="Port to bind to")
-@click.option("--workspace", default=None, help="Working directory for gptme commands")
+@click.option(
+    "--workspace",
+    default=None,
+    type=click.Path(exists=True, file_okay=False),
+    help="Working directory for gptme commands",
+)
 @click.option(
     "--provider",
     default=_PROVIDER_OPENAI,

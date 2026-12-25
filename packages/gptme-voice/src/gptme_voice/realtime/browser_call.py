@@ -474,9 +474,14 @@ async def _handle_browser_call(
         realtime_client.on_function_call = tool_bridge.handle_function_call
         # A rejected session.update must end the call instead of leaving
         # the caller with an unconfigured (or silent) provider session.
-        realtime_client.on_session_failed = _srv._hangup_on_session_failure(
-            _browser_hangup
-        )
+        hangup_after_failure = _srv._hangup_on_session_failure(_browser_hangup)
+
+        async def _on_session_failed(reason: str) -> None:
+            if gateway is None:
+                await _send_error(websocket, reason)
+            await hangup_after_failure(reason)
+
+        realtime_client.on_session_failed = _on_session_failed
 
         if gateway is not None:
             realtime_client.max_reply_audio_bytes = _gw.reply_audio_byte_budget(
@@ -587,6 +592,8 @@ async def _handle_browser_call(
         _srv.logger.debug("Browser websocket already closed before receive: %s", exc)
     except Exception as e:
         _srv.logger.exception("Error handling browser connection: %s", e)
+        if gateway is None:
+            await _send_error(websocket, str(e))
     finally:
         if resumable is not None:
             resumable.end()  # before teardown: no rejoining a call being closed
@@ -752,6 +759,21 @@ async def _close_revoked(websocket) -> None:
         await websocket.close(code=1008)
     except RuntimeError:
         pass  # already closed
+
+
+async def _send_error(websocket, reason: str) -> None:
+    """Tell the page why its call failed; otherwise only the log knows."""
+    if "api key" in reason.lower().replace("_", " ") or "HTTP 401" in reason:
+        # Our own words: the provider's repeat part of the key.
+        message = (
+            "The voice provider refused the API key. Check it and restart the server."
+        )
+    else:
+        message = f"The call failed: {reason or 'see the server log'}"
+    try:
+        await websocket.send_text(json.dumps({"type": "error", "message": message}))
+    except Exception:
+        pass  # the browser may already be gone
 
 
 async def _close_billing(websocket, reason: str) -> None:

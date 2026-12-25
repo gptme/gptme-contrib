@@ -6,6 +6,7 @@ import json
 import logging
 import socket
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import uvicorn
@@ -1341,6 +1342,7 @@ def test_plain_browser_call_sends_its_turns(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(server, "_build_session_instructions", _build)
     monkeypatch.setattr(server, "_make_client", _make_client)
+    monkeypatch.setattr(server, "_on_call_end", AsyncMock())
     monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
     asyncio.run(server.handle_browser_websocket(websocket))
 
@@ -1348,3 +1350,36 @@ def test_plain_browser_call_sends_its_turns(monkeypatch: pytest.MonkeyPatch) -> 
     assert {"type": "transcript", "role": "assistant", "text": "Hi there"} in sent
     assert {"type": "transcript", "role": "user", "text": "hello"} in sent
     assert not any(m.get("type") == "tool_result" for m in sent)
+
+
+@pytest.mark.parametrize(
+    ("when", "reason"),
+    [
+        ("connect", "received 3000 (registered) invalid_request_error.invalid_api_key"),
+        ("connect", "server rejected WebSocket connection: HTTP 401"),
+        ("after_connect", "Incorrect API key provided: sk-secret."),
+    ],
+)
+def test_a_refused_key_is_said_on_the_page(
+    monkeypatch: pytest.MonkeyPatch, when: str, reason: str
+) -> None:
+    """OpenAI refuses a wrong key only after the handshake, others during it."""
+    server = VoiceServer(enable_browser_transport=True)
+    websocket = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
+
+    class _RefusedClient(_FakeRealtimeClient):
+        on_session_failed = None
+
+        async def connect(self) -> None:
+            if when == "connect":
+                raise ConnectionError(reason)
+            await self.on_session_failed(reason)
+
+    _run_browser_call(monkeypatch, server, websocket, _RefusedClient())
+
+    errors = [
+        m for m in map(json.loads, websocket.text_messages) if m["type"] == "error"
+    ]
+    assert len(errors) == 1
+    assert "refused the API key" in errors[0]["message"]
+    assert "sk-secret" not in errors[0]["message"]
