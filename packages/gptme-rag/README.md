@@ -93,7 +93,8 @@ no PyTorch required), `modernbert`, `minilm`, `mpnet`, or `openrouter`.
   `GPTME_RAG_EMBEDDING_CACHE=/path/to/cache.sqlite` to move it, or `=off` to disable.
 - **OpenRouter API**: `OPENROUTER_API_KEY=... gptme-rag index DIR --embedding-function openrouter`.
   Model defaults to `openai/text-embedding-3-large`; override with `OPENROUTER_EMBEDDING_MODEL`.
-  Without an API key it falls back to the default ONNX backend.
+  Without an API key it falls back to the default ONNX backend; an index built with another
+  model is then left unchanged and the command says so.
 
 If an existing index was built with a torch model and `gptme-rag[torch]` is not installed,
 `auto` preserves the existing collection instead of deleting it; install `gptme-rag[torch]` or

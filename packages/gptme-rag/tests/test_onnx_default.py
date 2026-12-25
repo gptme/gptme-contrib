@@ -156,3 +156,44 @@ def test_status_on_fresh_persist_dir_reports_empty(tmp_path: Path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert "Error getting index status" not in result.output
     assert "Total Documents: 0" in result.output
+
+
+def test_openrouter_without_key_keeps_a_modernbert_index(tmp_path: Path, monkeypatch):
+    """A missing env var must not delete the index built by the old default."""
+    persist_dir = tmp_path / "idx"
+    _seed_modernbert_collection(persist_dir)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    with pytest.raises(ValueError, match="left unchanged"):
+        Indexer(
+            persist_directory=persist_dir,
+            enable_persist=True,
+            embedding_function="openrouter",
+        )
+
+    reopened = Indexer(persist_directory=persist_dir, enable_persist=True, allow_recreate=False)
+    assert reopened.collection.count() == 1
+
+
+def test_rebuild_after_embedding_conflict_says_why(tmp_path: Path, monkeypatch):
+    """ChromaDB can raise on an EF conflict instead of returning the collection."""
+    from chromadb.api.client import Client
+
+    persist_dir = tmp_path / "idx"
+    _seed_modernbert_collection(persist_dir)
+    real_get_collection = Client.get_collection
+
+    def conflicting_get_collection(self, *args, **kwargs):
+        if kwargs.get("embedding_function") is not None:
+            raise ValueError("Embedding function conflict")
+        return real_get_collection(self, *args, **kwargs)
+
+    monkeypatch.setattr(Client, "get_collection", conflicting_get_collection)
+
+    indexer = Indexer(
+        persist_directory=persist_dir, enable_persist=True, embedding_function="default"
+    )
+    assert indexer.recreated_reason == (
+        "Index was built with 'modernbert'; rebuilding with 'default'."
+    )
+    assert indexer.collection.count() == 0

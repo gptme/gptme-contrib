@@ -616,30 +616,25 @@ class Indexer:
             if force_recreate:
                 need_recreate = True
         else:
-            # Pre-flight guard: when the OpenRouter key is missing and we fell back to
-            # ModernBERT, check whether an existing collection was indexed with an OpenRouter
-            # model BEFORE attempting to open it with ModernBERT.  The subsequent
-            # get_collection() call below would either raise on the EF conflict or silently
-            # set need_recreate=True — both paths can destroy the user's OpenRouter index.
-            # We peek here (no EF → no conflict) so we can raise a clear error instead.
+            # A missing OpenRouter key must never delete an index: the fallback
+            # model is our choice, not the user's. Checked before the collection
+            # is opened, since both the mismatch and the EF-conflict path rebuild.
             if _openrouter_fallback and not force_recreate:
                 try:
-                    _peek = self.client.get_collection(name=collection_name)
-                    _stored_for_guard = (_peek.metadata or {}).get("embedding_model", "unknown")
-                    if _looks_like_openrouter_model(_stored_for_guard):
-                        raise ValueError(
-                            f"OPENROUTER_API_KEY is not set, but collection {collection_name!r} "
-                            f"was indexed with OpenRouter model {_stored_for_guard!r}. "
-                            f"Set OPENROUTER_API_KEY and retry, or use --force-recreate to "
-                            f"rebuild the index with ModernBERT (this will delete the existing "
-                            f"OpenRouter index)."
-                        )
-                except ValueError:
-                    raise  # propagate our data-loss guard
+                    peek = self.client.get_collection(name=collection_name)
                 except Exception:
-                    pass  # collection doesn't exist yet — creating fresh is safe
+                    if not self._collection_confirmed_missing(collection_name):
+                        raise
+                else:
+                    stored = (peek.metadata or {}).get("embedding_model", "unknown")
+                    if stored != current_model:
+                        raise ValueError(
+                            f"OPENROUTER_API_KEY is not set, and collection {collection_name!r} "
+                            f"was built with {stored!r}, so it was left unchanged. Set the key, "
+                            "drop --embedding-function openrouter to keep using that model, or "
+                            "add --force-recreate to rebuild it with the default model."
+                        )
 
-            _guard_raised = False  # sentinel for re-raise of inner guard (belt+suspenders)
             try:
                 # Try to get existing collection
                 self.collection = self.client.get_collection(
@@ -677,26 +672,7 @@ class Indexer:
                         self.embedding_function = None
                         self._stored_model_name = stored_model
                         need_recreate = False
-                    elif _openrouter_fallback and _looks_like_openrouter_model(stored_model):
-                        # OPENROUTER_API_KEY is missing, so we fell back to ModernBERT,
-                        # but the existing collection was indexed with an OpenRouter model.
-                        # Silently recreating would destroy the user's data — raise a clear
-                        # error explaining what happened and how to resolve it.
-                        # Note: _guard_raised ensures the broad except below re-raises this
-                        # intentional error rather than treating it as a ChromaDB failure.
-                        _guard_raised = True
-                        raise ValueError(
-                            f"OPENROUTER_API_KEY is not set, but collection {collection_name!r} "
-                            f"was indexed with OpenRouter model {stored_model!r}. "
-                            f"Set OPENROUTER_API_KEY and retry, or use --force-recreate to "
-                            f"rebuild the index with ModernBERT (this will delete the existing "
-                            f"OpenRouter index)."
-                        )
                     else:
-                        self.recreated_reason = (
-                            f"Index was built with {stored_model!r}; "
-                            f"rebuilding with {current_model!r}."
-                        )
                         logger.info(
                             "Model mismatch (stored: %r, current: %r)",
                             stored_model,
@@ -705,10 +681,6 @@ class Indexer:
                         need_recreate = True
 
             except (ValueError, Exception) as e:
-                if _guard_raised:
-                    # This is our intentional data-loss guard, not a ChromaDB failure —
-                    # propagate it without attempting collection creation.
-                    raise
                 if embedding_function == "auto" and _auto_peeked_collection is not None:
                     logger.warning(
                         "Auto mode could not rebind collection %r with the detected embedding "
@@ -824,6 +796,20 @@ class Indexer:
                     "creating or deleting it."
                 )
             with self._index_writer_lock():
+                # Say why, whichever path above asked for the rebuild.
+                if not force_recreate:
+                    try:
+                        old = self.client.get_collection(name=collection_name)
+                    except Exception:
+                        pass  # nothing to replace
+                    else:
+                        stored = (old.metadata or {}).get("embedding_model", "unknown")
+                        if stored != current_model:
+                            self.recreated_reason = (
+                                f"Index was built with {stored!r}; "
+                                f"rebuilding with {current_model!r}."
+                            )
+
                 # Delete if exists
                 try:
                     self.client.delete_collection(collection_name)
