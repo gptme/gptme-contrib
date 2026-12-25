@@ -383,8 +383,9 @@ def _live_context(conn: sqlite3.Connection, path: str) -> _Context:
     The session directory (gptme's model) and the working directory (the repo
     of a bare ``gh`` command) are usually gone by the time a bundle is re-read.
     The project of a Claude Code session is worse than missing: without the
-    file it falls back to a lossy decoding of the directory name. So the
-    carried project and name win over the re-read ones.
+    file it falls back to a lossy decoding of the directory name. A gptme
+    directory may even hold another session by now, with its own model. So the
+    carried project, name and gptme model win over the re-read ones.
     """
     key, *fields = conn.execute(
         "SELECT key, model, project, session_name FROM sessions WHERE path = ?", (path,)
@@ -400,11 +401,12 @@ def _live_context(conn: sqlite3.Connection, path: str) -> _Context:
 
 
 def _restore_context(conn: sqlite3.Connection, path: str, context: _Context) -> None:
-    fields, refs = context
+    (model, *names), refs = context
     conn.execute(
-        "UPDATE sessions SET model = COALESCE(model, ?), project = COALESCE(?, project),"
+        "UPDATE sessions SET model = CASE harness WHEN 'gptme' THEN COALESCE(?, model)"
+        " ELSE COALESCE(model, ?) END, project = COALESCE(?, project),"
         " session_name = COALESCE(?, session_name) WHERE path = ?",
-        (*fields, path),
+        (model, model, *names, path),
     )
     for rowid, *ref in conn.execute(
         "SELECT r.rowid, r.seq, r.kind, r.action, r.number, r.branch FROM session_refs r"

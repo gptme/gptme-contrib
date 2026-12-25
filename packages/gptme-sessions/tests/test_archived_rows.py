@@ -318,6 +318,46 @@ def test_reparse_keeps_values_read_from_beside_the_transcript(
     assert _rows(index, "SELECT repo, number FROM session_refs") == [("o/r", 7)]
 
 
+def test_reparse_does_not_take_the_model_of_a_new_session_in_the_directory(env: dict) -> None:
+    index, victim = env["index"], env["paths"][0]
+    config = victim.parent / "config.toml"
+    config.write_text('[chat]\nmodel = "some/model"\n')
+    build_index(index, paths=[victim], archives=[env["bundles"]])
+    victim.unlink()
+    build_index(index, paths=[], archives=[env["bundles"]])
+    config.write_text('[chat]\nmodel = "other/model"\n')
+
+    stats = build_index(index, rebuild=True, paths=[], archives=[env["bundles"]])
+
+    assert stats.reparsed == 1
+    assert _rows(index, "SELECT model FROM sessions") == [("some/model",)]
+
+
+def test_reparse_accepts_a_parser_that_writes_timestamps_differently(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bundle bytes are verified, so nothing in the old rows has to match."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    real = session_index.read_transcript
+
+    def reformatted(*args, **kwargs):
+        transcript = real(*args, **kwargs)
+        for m in transcript.messages:
+            m.timestamp = m.timestamp and m.timestamp.replace("+00:00", "Z")
+        return transcript
+
+    monkeypatch.setattr(session_index, "read_transcript", reformatted)
+    stats = build_index(index, rebuild=True, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert stats.reparsed == 1
+    assert _citations(index, "zebra")
+    assert _rows(index, "SELECT count(*) FROM turn_rows WHERE ts LIKE '%+00:00'") == [(0,)]
+
+
 def test_unreadable_manifest_is_an_error_not_a_silent_drop(env: dict) -> None:
     (manifest,) = env["bundles"].glob(f"*{archive.MANIFEST_SUFFIX}")
     manifest.chmod(0o644)

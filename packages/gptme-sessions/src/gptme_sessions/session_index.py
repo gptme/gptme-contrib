@@ -650,7 +650,7 @@ def _delete_session(conn: sqlite3.Connection, path: str) -> None:
 
 
 def _carried_join(
-    conn: sqlite3.Connection, path: Path, transcript: SessionTranscript
+    conn: sqlite3.Connection, path: Path, transcript: SessionTranscript, *, verified: bool = False
 ) -> tuple[Any, ...] | None:
     """Ledger columns of the row at *path*, if *transcript* is the same session.
 
@@ -658,6 +658,9 @@ def _carried_join(
     title, so a deleted one can be replaced by an unrelated one at the same
     path. The two share no message timestamp, while an append, undo or edit
     keeps at least one. Without timestamps on both sides, the session id decides.
+
+    *verified* bytes are the ones the row was read from, so nothing is compared:
+    a new parser may write every timestamp differently.
     """
     row = conn.execute(
         f"SELECT key, session_id, harness, {', '.join(_JOIN_FIELDS)}"  # noqa: S608
@@ -667,6 +670,8 @@ def _carried_join(
     if row is None:
         return None
     key, session_id, harness, *joined = row
+    if verified:
+        return tuple(joined)
     before = {
         ts
         for (ts,) in conn.execute(
@@ -696,7 +701,8 @@ def _index_file(
 
     ``file_id`` comes from :func:`_source_identity`, taken by the caller before
     the read along with (size, mtime_ns), so a rewrite during the read shows up
-    as a change on the next build.
+    as a change on the next build. ``data`` is the sealed copy of the bytes the
+    row at ``path`` was read from, checked by the caller.
     """
     error = None
     refs_error = None
@@ -724,7 +730,7 @@ def _index_file(
     # A record-less build then still has something to copy onto the next
     # successful INSERT. Only replace the row after a successful parse.
     if transcript is not None and error is None:
-        joined = _carried_join(conn, path, transcript)
+        joined = _carried_join(conn, path, transcript, verified=data is not None)
         if (
             joined is None
             and conn.execute(
