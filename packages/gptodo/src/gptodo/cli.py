@@ -69,6 +69,7 @@ from gptodo.hints import (
     not_found_detail,
     print_no_tasks,
     print_nothing_ready,
+    title_slug,
 )
 
 # Import dependency tree visualization (Issue #255)
@@ -6055,8 +6056,7 @@ def add(
     # Generate slug from title. A title with no ASCII alphanumerics would give
     # an empty slug (hidden ".md" file, or an id starting with "-" that the CLI
     # parses as an option), so fall back to a stable base.
-    slug = re.sub(r"[^a-z0-9]+", "-", title.lower())
-    slug = slug.strip("-")[:50].rstrip("-") or "task"
+    slug = title_slug(title) or "task"
 
     # Build frontmatter
     now = datetime.now(timezone.utc)

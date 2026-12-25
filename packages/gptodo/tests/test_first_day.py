@@ -234,3 +234,19 @@ def test_import_without_gh_fails_and_says_why(
     as_json = run(*args, "--json")
     assert as_json.exit_code == 1
     assert "not installed" in json.loads(as_json.stdout)["error"]
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Investigate why the nightly backup job fails on the staging cluster",
+        "Fix the import/export page",
+    ],
+)
+def test_title_instead_of_id_names_the_id_that_add_gave(workspace: Path, title: str) -> None:
+    added = CliRunner().invoke(cli, ["add", title], input="")
+    assert added.exit_code == 0, added.output
+    (file,) = (workspace / "tasks").glob("*.md")
+    result = run("show", title)
+    assert result.exit_code != 0
+    assert f"did you mean {file.stem}?" in result.output

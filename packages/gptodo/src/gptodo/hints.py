@@ -101,15 +101,20 @@ def _missing_dependency(dep: str, tasks_dir: Path) -> str:
     return f"{dep} does not exist (renamed or deleted?)"
 
 
+def title_slug(title: str) -> str:
+    """The id ``gptodo add`` gives a title; empty without ASCII letters or digits."""
+    return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:50].rstrip("-")
+
+
 def not_found_detail(task_id: str, tasks_dir: Path) -> str:
     """What to add to "not found": the file cannot be read, or the id was a title."""
     name = Path(task_id).name.removesuffix(".md")
     file = tasks_dir / f"{name}.md"
     if file.is_file() and file.name != "README.md":  # a README is not a task
         return f" ({file} exists but could not be read; run: gptodo lint)"
-    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
-    if slug and slug != name and (tasks_dir / f"{slug}.md").is_file():
-        return f" (did you mean {slug}?)"
+    for slug in (title_slug(task_id), title_slug(name)):  # a title may contain "/"
+        if slug and slug != name and (tasks_dir / f"{slug}.md").is_file():
+            return f" (did you mean {slug}?)"
     return ""
 
 
