@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -646,5 +647,8 @@ def test_apply_summarization_keeps_a_result_for_every_tool_call() -> None:
     assert [m.call_id for m in results] == ["call_1", "call_2", "call_3"]
     assert results[0].content.startswith(SUMMARIZATION_MARKER)
     assert [m.content for m in results[1:]] == [SUMMARIZED_STUB] * 2
-    # The stubs are not tool output any more, so a second pass leaves them alone.
-    assert not _find_evictable_tool_output_indices(rewritten, _default_trimmer_config())
+    # The stubs don't read as tool output, so a second pass leaves them alone even
+    # when the size limit is below their length.
+    tiny_limit = replace(_default_trimmer_config(), max_output_chars=1)
+    assert _find_evictable_tool_output_indices(messages, tiny_limit) == [2, 3, 4]
+    assert not _find_evictable_tool_output_indices(rewritten, tiny_limit)
