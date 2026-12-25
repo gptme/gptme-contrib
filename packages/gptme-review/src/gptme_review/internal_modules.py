@@ -25,7 +25,8 @@ _SURFACE_RE = re.compile(
     # A tool declares hooks and commands as entries of its ToolSpec.
     r"\bHookType\b|\b(?:hooks|commands)\s*(?::[^=]*)?=|[\"'](?:hooks|commands)[\"']|"
     r"@click\.|\b(?:import|from) (?:click|argparse|typer)\b|\bBlueprint\(|"
-    r"@\w+\.(?:route|get|post|put|delete)\(|"
+    # A decorator called on an object registers something: a route, a command.
+    r"@(?!functools\.|contextlib\.|dataclasses\.)\w+(?:\.\w+)+\(|\badd_url_rule\b|"
     r"\benviron\b|\bgetenv\b|\bget_env\w*\("
 )
 _ENTRY_POINT_RE = re.compile(

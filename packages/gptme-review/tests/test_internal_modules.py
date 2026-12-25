@@ -38,6 +38,10 @@ def test_feature_and_breaking_titles_are_not(title: str) -> None:
         "from gptme.hooks import register_hook as _add",
         "    ToolSpec as TS,",
         "Spec = ToolSpec",
+        '@api.patch("/x")',
+        '@sock.route("/live")',
+        "@server.api.websocket(path)",
+        'api.add_url_rule("/x", view_func=x)',
         '    commands={"foo": handle_foo},',
         '    hooks={"check": (kind, check, 10)},',
         '        "check": (HookType, check, 10),',
@@ -146,3 +150,8 @@ def test_other_files_count_with_githubs_own_number(
     data = {"path": "gptme/data/models.json", "additions": additions, "patch": patch}
     shapes = [_shape("def check(): ..."), data]
     assert new_modules_are_internal("fix: x", shapes, {NEW}) is internal
+
+
+def test_a_library_decorator_registers_nothing() -> None:
+    shape = _shape("@functools.lru_cache(maxsize=8)")
+    assert new_modules_are_internal("fix: x", [shape], {NEW})
