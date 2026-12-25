@@ -28,6 +28,7 @@ from ..embeddings import (
     ModernBERTEmbedding,
     ONNXMiniLMEmbedding,
     OpenRouterEmbedding,
+    onnx_chunks,
 )
 from .document import Document, PathEscapedRootsError
 from .document_processor import DocumentProcessor
@@ -456,12 +457,10 @@ class Indexer:
                 )
                 _openrouter_fallback = True
                 self.embedding_function = ONNXMiniLMEmbedding()
-                default_chunk_size = 512
-                default_chunk_overlap = 64
+                default_chunk_size, default_chunk_overlap = onnx_chunks(None, None)
         else:
             self.embedding_function = ONNXMiniLMEmbedding()  # Use ChromaDB ONNX default
-            default_chunk_size = 512
-            default_chunk_overlap = 64
+            default_chunk_size, default_chunk_overlap = onnx_chunks(None, None)
 
         # Use provided values or defaults
         self.chunk_size = chunk_size if chunk_size is not None else default_chunk_size
@@ -493,7 +492,6 @@ class Indexer:
         # and re-initialize so the mismatch check below never triggers for read-only ops.
         # Also hold onto the peeked collection so we don't call get_collection again with
         # a mismatched embedding function (newer chromadb raises on that conflict).
-        self.recreated_reason: str | None = None
         _auto_peeked_collection = None
         reuse_auto_peeked_collection = False
         if embedding_function == "auto":
@@ -503,10 +501,7 @@ class Indexer:
                 # No existing collection — default to ChromaDB's lightweight ONNX MiniLM
                 # model so first-time indexing needs no torch/sentence-transformers.
                 self.embedding_function = ONNXMiniLMEmbedding()
-                if chunk_size is None:
-                    self.chunk_size = 512
-                if chunk_overlap is None:
-                    self.chunk_overlap = 64
+                self.chunk_size, self.chunk_overlap = onnx_chunks(chunk_size, chunk_overlap)
             else:
                 # Collection exists — detect its backend and rebind the embedding function.
                 metadata = _auto_peeked_collection.metadata or {}
@@ -591,10 +586,7 @@ class Indexer:
                     # all on legacy indexes): the same MiniLM model, so keep it and only
                     # swap in our thread-capped embedder.
                     self.embedding_function = ONNXMiniLMEmbedding()
-                    if chunk_size is None:
-                        self.chunk_size = 512
-                    if chunk_overlap is None:
-                        self.chunk_overlap = 64
+                    self.chunk_size, self.chunk_overlap = onnx_chunks(chunk_size, chunk_overlap)
                     reuse_auto_peeked_collection = True
 
         need_recreate = False

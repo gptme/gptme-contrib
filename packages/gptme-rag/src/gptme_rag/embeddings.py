@@ -55,6 +55,18 @@ def _effective_cpu_count(max_threads: int = 4) -> int:
     return max(1, min(max_threads, effective))
 
 
+def onnx_chunks(chunk_size: int | None, chunk_overlap: int | None) -> tuple[int, int]:
+    """Chunk defaults for ONNXMiniLMEmbedding, keeping explicitly given values.
+
+    The model truncates input at 256 wordpieces, so a 512-token chunk would only
+    have its first half embedded; 192 tiktoken tokens stays under the limit.
+    """
+    return (
+        192 if chunk_size is None else chunk_size,
+        32 if chunk_overlap is None else chunk_overlap,
+    )
+
+
 class ONNXMiniLMEmbedding(ONNXMiniLM_L6_V2):
     """ChromaDB's built-in ONNX MiniLM-L6-v2 embedder with cgroup-aware thread caps."""
 

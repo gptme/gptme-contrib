@@ -42,8 +42,8 @@ def test_new_auto_index_uses_onnx_default_without_modernbert(tmp_path: Path, mon
     monkeypatch.setattr(emb_mod.ModernBERTEmbedding, "__init__", fail_modernbert)
     indexer = Indexer(persist_directory=tmp_path / "idx", enable_persist=True)
     assert isinstance(indexer.embedding_function, ONNXMiniLMEmbedding)
-    assert indexer.chunk_size == 512
-    assert indexer.chunk_overlap == 64
+    assert indexer.chunk_size == 192
+    assert indexer.chunk_overlap == 32
     assert indexer.recreated_reason is None
     assert (indexer.collection.metadata or {}).get("embedding_model") == "default"
 
