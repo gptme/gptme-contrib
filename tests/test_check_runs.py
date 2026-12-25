@@ -568,4 +568,25 @@ def test_latest_checks_keeps_a_nameless_matrix_job_without_a_run_id() -> None:
 
 def test_latest_checks_keeps_a_failed_matrix_job_whatever_its_name() -> None:
     failed = _job(SHELL, "FAILURE", 1)
-    assert failed in latest_checks([failed, _job("Test (1/4)", "SUCCESS", 2)])
+    newer = _job("Test without API keys (1/4)", "SUCCESS", 2)
+    assert failed in latest_checks([failed, newer])
+
+
+def test_latest_checks_keeps_a_nameless_matrix_job_until_the_newer_run_has_it() -> None:
+    # The matrix waits for "Detect changes" in the newer run, so its jobs don't exist
+    # yet. Dropping the old one here would show a green head without a single test.
+    shell = _job(SHELL, "CANCELLED", 1)
+    waiting = [shell, _job("Detect changes", "SUCCESS", 2)]
+    assert shell in latest_checks(waiting)
+
+    # The jobs of the other matrix don't stand in for this one either.
+    no_extras = _job("Test without API keys or extras (1/2)", "SUCCESS", 2)
+    assert shell in latest_checks([*waiting, no_extras])
+
+    there = [*waiting, _job("Test without API keys (1/4)", "", 2)]
+    assert shell not in latest_checks(there)
+
+
+def test_latest_checks_keeps_a_matrix_job_whose_raw_name_says_nothing() -> None:
+    shell = _job("${{ matrix.name }}", "CANCELLED", 1)
+    assert shell in latest_checks([shell, _job("Detect changes", "SUCCESS", 2)])

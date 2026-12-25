@@ -193,15 +193,25 @@ def _workflow_run(check: dict[str, Any]) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _is_unexpanded_cancel(check: dict[str, Any]) -> bool:
-    """A matrix job cancelled before GitHub had filled in its name."""
-    return _is_cancelled(check) and "${{" in str(check.get("name") or "")
+_EXPRESSION_RE = re.compile(r"\$\{\{.*?\}\}")
+
+
+def _matrix_job_names(raw_name: str) -> re.Pattern[str] | None:
+    """What a matrix job is called once ``Test (${{ matrix.shard }}/4)`` is filled in.
+
+    ``None`` for a name without an expression, and for one that consists of nothing
+    else: any job of the workflow would fit that.
+    """
+    parts = _EXPRESSION_RE.split(raw_name)
+    if len(parts) == 1 or not any(char.isalpha() for part in parts for char in part):
+        return None
+    return re.compile(".+".join(re.escape(part) for part in parts))
 
 
 def _drop_replaced_matrix_shells(
     checks: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Drop cancelled matrix jobs that never got a name, once their run is replaced.
+    """Drop cancelled matrix jobs that never got a name, once a newer run has them.
 
     A matrix job is called ``Test (1/4)`` only when its run gets that far. A run
     cancelled earlier leaves the raw ``Test (${{ matrix.shard }}/4)`` on the head. No
@@ -209,21 +219,23 @@ def _drop_replaced_matrix_shells(
     head would stay red for good. ``gh pr ready`` does this to every PR whose draft run
     was still waiting (gptme/gptme#7163).
 
-    It stops counting only when a newer run of the same workflow is on the head: that
-    run's jobs are then judged by themselves. Without one it is kept and fails closed.
+    It stops counting only when a newer run of the same workflow has the jobs that it
+    stood for: they are then judged by themselves. Until they exist (they can wait for
+    another job first) it is kept and fails closed.
     """
-    newest: dict[str, int] = {}
-    for check in checks:
-        run = _workflow_run(check)
-        if run is not None:
-            workflow = str(check.get("workflowName") or "")
-            newest[workflow] = max(run, newest.get(workflow, 0))
 
     def replaced(check: dict[str, Any]) -> bool:
         run = _workflow_run(check)
-        workflow = str(check.get("workflowName") or "")
-        return (
-            _is_unexpanded_cancel(check) and run is not None and newest[workflow] > run
+        names = _matrix_job_names(str(check["name"]))
+        if run is None or names is None or not _is_cancelled(check):
+            return False
+        return any(
+            (_workflow_run(other) or 0) > run
+            and str(other.get("workflowName") or "")
+            == str(check.get("workflowName") or "")
+            and "${{" not in str(other["name"])
+            and names.fullmatch(str(other["name"]))
+            for other in checks
         )
 
     return [check for check in checks if not replaced(check)]
