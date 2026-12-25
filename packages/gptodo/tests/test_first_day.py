@@ -147,6 +147,25 @@ def test_unreadable_file_is_not_called_missing(workspace: Path, args: list[str])
     assert "exists but could not be read" in result.output
 
 
+def test_unreadable_file_with_brackets_in_its_name(workspace: Path) -> None:
+    write(workspace, "fix-[x]-x", extra="tags:\n\t- x\n")
+    write(workspace, "a[red]b", extra="tags:\n\t- x\n")
+    for name in ("fix-[x]-x", "a[red]b"):
+        assert f"Task {name} not found" in run("show", name).output
+
+
+def test_the_readme_is_not_called_unreadable(workspace: Path) -> None:
+    (workspace / "tasks" / "README.md").write_text("# About these tasks\n")
+    result = run("show", "README")
+    assert result.exit_code == 1
+    assert "could not be read" not in result.output
+
+
+@pytest.mark.parametrize("command", [[], ["import"]])
+def test_help_has_no_control_characters(command: list[str]) -> None:
+    assert "\b" not in run(*command, "--help").output
+
+
 def test_a_title_in_place_of_the_id_gets_a_suggestion(workspace: Path) -> None:
     write(workspace, "buy-a-domain")
     result = run("show", "Buy a domain")

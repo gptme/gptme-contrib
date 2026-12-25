@@ -381,7 +381,7 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
             direct_tasks = load_tasks(tasks_dir, single_file=direct_path)
             if not direct_tasks:  # the loader has logged why
                 detail = not_found_detail(task_id, tasks_dir)
-                console.print(f"[red]Error: Task {task_id} not found{_plain(detail)}[/]")
+                console.print(f"[red]Error: Task {_plain(task_id)} not found{_plain(detail)}[/]")
                 sys.exit(1)
             task = direct_tasks[0]
 
@@ -3331,7 +3331,7 @@ def claim(task_id: str, agent_override: str | None, force: bool):
     try:
         target_tasks = resolve_tasks([task_id], tasks, tasks_dir)
     except ValueError as e:
-        console.print(f"[red]{e}[/]")
+        console.print(f"[red]{_plain(e)}[/]")
         sys.exit(1)
 
     if len(target_tasks) != 1:
@@ -5713,9 +5713,11 @@ def import_issues(
     Examples:
         # Import open issues from a GitHub repo
         gptodo import --source github --repo gptme/gptme --state open
+
     \b
         # Import issues with specific labels
         gptodo import --source github --repo gptme/gptme --label bug
+
     \b
         # Import from Linear (requires LINEAR_API_KEY)
         gptodo import --source linear --team ENG

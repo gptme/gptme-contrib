@@ -94,7 +94,7 @@ def not_found_detail(task_id: str, tasks_dir: Path) -> str:
     """What to add to "not found": the file cannot be read, or the id was a title."""
     name = Path(task_id).name.removesuffix(".md")
     file = tasks_dir / f"{name}.md"
-    if file.is_file():
+    if file.is_file() and file.name != "README.md":  # a README is not a task
         return f" ({file} exists but could not be read; run: gptodo lint)"
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
     if slug and slug != name and (tasks_dir / f"{slug}.md").is_file():
