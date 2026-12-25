@@ -47,7 +47,10 @@ def test_version() -> None:
 
 
 @pytest.mark.parametrize("command", ["status", "ready", "next", "lint"])
-def test_empty_workspace_says_how_to_start(workspace: Path, command: str) -> None:
+@pytest.mark.parametrize("readme", [False, True])
+def test_empty_workspace_says_how_to_start(workspace: Path, command: str, readme: bool) -> None:
+    if readme:
+        (workspace / "tasks" / "README.md").write_text("# About these tasks\n")
     result = run(command)
     assert result.exit_code == 0
     assert str(workspace / "tasks") in result.output
@@ -105,22 +108,34 @@ def test_blockers_agree_with_is_task_ready(workspace: Path) -> None:
         ("a", "a now depends on itself"),
         ("c", "a -> c -> b -> a"),
         ("free", None),
+        ("finished", None),
+        ("team:elsewhere", None),
         ("https://github.com/o/r/issues/1", None),
     ],
 )
+@pytest.mark.parametrize("flags", [[], ["--json"]])
 def test_adding_a_dependency_that_cannot_resolve_warns(
-    workspace: Path, added: str, warning: str | None
+    workspace: Path, added: str, warning: str | None, flags: list[str]
 ) -> None:
     write(workspace, "a")
     write(workspace, "b", extra="requires: [a]\n")
     write(workspace, "c", extra="requires: [b]\n")
     write(workspace, "free")
-    result = run("edit", "a", "--add", "requires", added)
+    write(workspace, "finished", state="done", extra="requires: [a]\n")
+    result = run("edit", "a", "--add", "requires", added, *flags)
     assert result.exit_code == 0
+    if flags:
+        json.loads(result.stdout)
     if warning is None:
         assert "Warning" not in result.stderr
     else:
         assert warning in result.stderr
+
+
+def test_no_warning_for_depends_that_requires_overrides(workspace: Path) -> None:
+    write(workspace, "free")
+    write(workspace, "a", extra="requires: [free]\n")
+    assert "Warning" not in run("edit", "a", "--add", "depends", "nowhere").stderr
 
 
 @pytest.mark.parametrize("folder", ["tasks", "tasks/archive/2026"])

@@ -74,6 +74,11 @@ def print_nothing_ready(
         console.print(f"  … and {len(blocked) - MAX_BLOCKED_SHOWN} more")
 
 
+def has_task_files(tasks_dir: Path) -> bool:
+    """Whether *tasks_dir* holds a file that is meant to be a task, readable or not."""
+    return any(p.name != "README.md" for p in tasks_dir.glob("*.md"))
+
+
 def print_no_tasks(console: Console, *tasks_dirs: Path) -> None:
     """An empty workspace: where gptodo looked, and how to make the first task.
 
@@ -82,7 +87,7 @@ def print_no_tasks(console: Console, *tasks_dirs: Path) -> None:
     """
     where = f" in {escape(', '.join(map(str, tasks_dirs)))}" if tasks_dirs else ""
     console.print(f"[yellow]No tasks found[/]{where}", soft_wrap=True)
-    if any(p.name != "README.md" for d in tasks_dirs for p in d.glob("*.md")):
+    if any(map(has_task_files, tasks_dirs)):
         console.print("Some files there could not be read. Run: gptodo lint")
     elif tasks_dirs:
         console.print('Create the first one: gptodo add "My first task"')
@@ -111,16 +116,25 @@ def not_found_detail(task_id: str, tasks_dir: Path) -> str:
 def dependency_warnings(
     task_name: str, added: Iterable[str], all_tasks: Dict[str, TaskInfo], tasks_dir: Path
 ) -> List[str]:
-    """Problems with dependencies just added: unknown, itself, or a circle."""
+    """Problems with dependencies just added: unknown, itself, or a circle.
+
+    Only for those that count (``depends`` is not read beside ``requires``) and
+    that this workspace can judge: not URLs or ids of another store.
+    """
+    task = all_tasks.get(task_name)
+    counted = task.requires if task else []
     warnings = []
     for dep in added:
-        if dep.startswith(("http://", "https://")):
+        if dep not in counted or ":" in dep:
             continue
+        dep_task = all_tasks.get(dep)
         if dep == task_name:
             warnings.append(f"{task_name} now depends on itself and can never become ready")
-        elif all_tasks.get(dep) is None:
+        elif dep_task is None:
             reason = _missing_dependency(dep, tasks_dir)
             warnings.append(f"{task_name} stays blocked: {reason}")
+        elif dep_task.state in ("done", "cancelled"):
+            continue
         elif path := dependency_chain(dep, task_name, all_tasks):
             circle = " -> ".join([task_name, *path])
             warnings.append(f"these tasks now wait for each other: {circle}")

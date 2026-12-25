@@ -65,6 +65,7 @@ from gptodo import __version__
 from gptodo.hints import (
     dependency_chain,
     dependency_warnings,
+    has_task_files,
     not_found_detail,
     print_no_tasks,
     print_nothing_ready,
@@ -1780,7 +1781,7 @@ def status(
         if results:
             all_results[type] = results
         if type == "tasks" and not get_task_stores_or_usage_error():
-            if not any((repo_root / "tasks").glob("*.md")):
+            if not has_task_files(repo_root / "tasks"):
                 print_no_tasks(console, repo_root / "tasks")
 
     # Additional filtering based on options
@@ -3194,6 +3195,13 @@ def edit(
         for path in completion_paths:
             run_completion_effects(path)
 
+    added = [v for op, f, v in changes if op == "add" and f in ("requires", "depends") and v]
+    if added:
+        universe = build_dependency_universe({t.name: t for t in load_tasks(tasks_dir)}, tasks_dir)
+        for task in target_tasks:
+            for warning in dependency_warnings(task.name, added, universe, tasks_dir):
+                click.echo(f"Warning: {warning}", err=True)
+
     if output_json:
 
         def json_safe(value: Any) -> Any:
@@ -3217,14 +3225,6 @@ def edit(
             json.dumps(json_safe({"tasks": task_results, "exit": 0}), default=str, allow_nan=False)
         )
     else:
-        added = [v for op, f, v in changes if op == "add" and f in ("requires", "depends") and v]
-        if added:
-            universe = build_dependency_universe(
-                {t.name: t for t in load_tasks(tasks_dir)}, tasks_dir
-            )
-            for task in target_tasks:
-                for warning in dependency_warnings(task.name, added, universe, tasks_dir):
-                    click.echo(f"Warning: {warning}", err=True)
         # Show success message
         count = len(target_tasks)
         console.print(f"[green]✓ Updated {count} task{'s' if count > 1 else ''}[/]")
