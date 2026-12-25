@@ -281,10 +281,9 @@ def wrapped_stats(
         # Trust the price list only where it explains what was really paid.
         known = listed > 0 and 0.8 < model["cost"] / listed < 1.25
         model["cost_uncached"] = model["cost"] * uncached / listed if known else None
-        price = prices[name]
         if model["cost"]:
             model["pricing"] = "paid"
-        elif getattr(price, "pricing_type", "") == "subscription":
+        elif name.partition("/")[0].endswith("-subscription"):
             model["pricing"] = "subscription"
         elif name.startswith("local/"):
             model["pricing"] = "local"

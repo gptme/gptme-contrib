@@ -228,12 +228,18 @@ def _money(stats: dict[str, Any]) -> str:
         for name, m in models[:8]
     ]
     if len(models) > 8:
-        rest = [m for _, m in models[8:]]
-        tokens = sum(m["tokens"] for m in rest)
-        cost = fmt_cost(sum(m["cost"] for m in rest))
-        rows.append(
-            (f"{len(rest)} more", tokens, f"{fmt_count(tokens)} tokens · {cost}")
-        )
+        tail = [m for _, m in models[8:]]
+        rest: dict[str, Any] = {
+            key: sum(m[key] for m in tail)
+            for key in ("tokens", "cost", "without_price")
+        }
+        pricings = {m["pricing"] for m in tail}
+        if rest["cost"]:
+            rest["pricing"] = "paid"
+        else:
+            rest["pricing"] = pricings.pop() if len(pricings) == 1 else "unknown"
+        text = f"{fmt_count(rest['tokens'])} tokens · {model_cost(rest)}"
+        rows.append((f"{len(tail)} more", rest["tokens"], text))
     note = ""
     if any(m["pricing"] == "unknown" for m in stats["models"].values()):
         note = (

@@ -206,6 +206,32 @@ def test_picture_rounds_the_hours(tmp_path: Path) -> None:
     assert ">2</text>" in page and ">hours</text>" in page
 
 
+@pytest.mark.parametrize(
+    ("tail", "text"),
+    [
+        (["openai-subscription/a", "openai-subscription/b"], "subscription"),
+        (["mycorp/a", "openai-subscription/b"], "cost unknown"),
+        (["mycorp/a", SONNET], "at least $0.50"),
+    ],
+)
+def test_the_other_models_never_cost_zero(
+    tmp_path: Path, tail: list[str], text: str
+) -> None:
+    models = [f"mycorp/big-{n}" for n in range(8)]
+    rows = [
+        msg("assistant", "2026-02-02T10:00:00", model=m, usage=usage(9000, 0))
+        for m in models
+    ]
+    for m in tail:
+        cost = {"cost": 0.5} if m == SONNET else {}
+        rows.append(
+            msg("assistant", "2026-02-02T10:00:01", model=m, usage=usage(10, 0), **cost)
+        )
+    write(tmp_path, "many-models", rows)
+    page = render_page(wrapped_stats(2026, logs_dir=tmp_path))
+    assert f'2 more</span><span class="value">20 tokens · {text}</span>' in page
+
+
 def test_heatmap_shows_every_active_day(tmp_path: Path) -> None:
     rows = [msg("user", f"2026-03-0{day}T10:00:00") for day in (2, 3, 4)]
     write(tmp_path, "three-days", rows)
