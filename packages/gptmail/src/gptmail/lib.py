@@ -714,7 +714,7 @@ class AgentEmail:
             True if the message has been replied to, False otherwise.
         """
         # Normalize message ID format
-        normalized_id = message_id.strip("<>")
+        normalized_id = bare_message_id(message_id)
         conversation_id = "email"  # Single conversation for all emails
 
         msg_info = self.tracker.get_message_state(conversation_id, normalized_id)
@@ -728,7 +728,7 @@ class AgentEmail:
             reply_message_id: The message ID of the reply message.
         """
         # Normalize message ID format
-        normalized_id = original_message_id.strip("<>")
+        normalized_id = bare_message_id(original_message_id)
         conversation_id = "email"  # Single conversation for all emails
 
         # Set state to COMPLETED with reply info
@@ -747,7 +747,7 @@ class AgentEmail:
             reason: Optional reason for not replying (default: "no reply needed").
         """
         # Normalize message ID format
-        normalized_id = message_id.strip("<>")
+        normalized_id = bare_message_id(message_id)
         conversation_id = "email"  # Single conversation for all emails
 
         # Set state to NO_REPLY_NEEDED
@@ -771,7 +771,7 @@ class AgentEmail:
             ReplyStateError: If the tracker cannot be read (corrupt, locked, ...).
         """
         # Normalize message ID format
-        normalized_id = message_id.strip("<>")
+        normalized_id = bare_message_id(message_id)
         conversation_id = "email"  # Single conversation for all emails
 
         try:

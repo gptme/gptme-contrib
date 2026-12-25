@@ -94,3 +94,15 @@ def test_a_reply_answers_one_message_whatever_its_id_says(workspace: Path, own_i
     assert email.is_handled(own_id)
     assert not email.is_handled(MESSAGE_ID)
     assert [m.message_id for m in email.get_unreplied_emails()] == [MESSAGE_ID]
+
+
+def test_a_sent_reply_counts_after_it_is_archived(workspace: Path) -> None:
+    """Archiving empties sent/, so the recorded state must find the same message."""
+    own_id = f"{MESSAGE_ID} (operator)"
+    received = workspace / "email" / "inbox" / "op-1.md"
+    received.write_text(received.read_text().replace(MESSAGE_ID, own_id))
+    email = AgentEmail(str(workspace))
+    email._mark_replied("op-1@example.com", "<reply@example.org>")
+
+    assert email.get_unreplied_emails() == []
+    assert email.is_handled(own_id)

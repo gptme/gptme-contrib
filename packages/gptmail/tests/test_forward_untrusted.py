@@ -998,6 +998,9 @@ def test_unattempted_old_mail_still_ages_out(tmp_path, env):
         f"{OPERATOR}, stranger@evil.example",  # two addresses, first is allowlisted
         "stranger@evil.example, other@evil.example",
         "",  # empty From (e.g. the stored form of a duplicated From header)
+        "Mallory <mallory>",  # no domain
+        "undisclosed",
+        "a@b@evil.example",
     ],
 )
 def test_from_that_is_not_exactly_one_mailbox_is_forwarded(env, tmp_path, sender):

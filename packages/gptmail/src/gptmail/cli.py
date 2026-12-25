@@ -25,6 +25,7 @@ import click
 
 from gptmail.communication_utils.state.tracking import MessageState
 from gptmail.lib import AgentEmail, ReplyStateError, UnrepliedEmail
+from gptmail.message_ids import bare_message_id
 
 
 def _version_string() -> str:
@@ -827,7 +828,7 @@ def check_completion_status(message_id: str) -> None:
     email = AgentEmail(workspace_dir)
 
     # Show various formats to help debug
-    normalized_id = message_id.strip("<>")
+    normalized_id = bare_message_id(message_id)
     with_brackets = f"<{normalized_id}>"
 
     click.echo(f"Checking completion status for: {message_id}")
