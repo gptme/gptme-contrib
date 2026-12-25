@@ -110,6 +110,14 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
         ],
         # a new alias inside a multiline decorator
         [" @click.option(", '     "--days",', '+    "-d",', " )"],
+        # the scan passes a decorator that closed before the changed line
+        [
+            " @click.option(",
+            '     "--days",',
+            '     @click.option("--x")',
+            '+    "-d",',
+            " )",
+        ],
         # the multiline decorator itself is replaced around a changed argument
         [
             "-@click.option(",

@@ -50,7 +50,10 @@ def _enclosing_decorator(lines: list[str], index: int, other: str) -> int | None
             if text.startswith(other):
                 continue
             depth += text.count("(") - text.count(")")
-        return start if depth > 0 else None
+        if depth > 0:
+            return start
+        # That decorator's call closed before the changed line; an earlier one
+        # may still be open over it.
     return None
 
 
