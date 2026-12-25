@@ -22,6 +22,8 @@ _SURFACE_RE = re.compile(
     r"\bToolSpec\(|\bHookSpec\b|\bregister\w*\(|\bdef register\b|@command\(|"
     # Under another name the call itself no longer shows.
     r"\bregister_\w+|\b(?:ToolSpec|register|command)\s+as\b|=\s*ToolSpec\b|"
+    # A tool declares hooks and commands as entries of its ToolSpec.
+    r"\bHookType\b|\b(?:hooks|commands)\s*(?::[^=]*)?=|[\"'](?:hooks|commands)[\"']|"
     r"@click\.|\b(?:import|from) (?:click|argparse|typer)\b|\bBlueprint\(|"
     r"@\w+\.(?:route|get|post|put|delete)\(|"
     r"\benviron\b|\bgetenv\b|\bget_env\w*\("
