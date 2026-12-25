@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from collections.abc import Iterator
+from datetime import datetime
 from importlib.metadata import version
 from pathlib import Path
 
@@ -329,3 +330,27 @@ def test_command_writes_the_page(logs: Path, tmp_path: Path) -> None:
     empty = CliRunner().invoke(main, ["page", "2019", "--no-open", "-o", str(out)])
     assert empty.exit_code == 0
     assert "No conversations from 2019" in out.read_text()
+
+
+def test_a_token_count_too_large_for_a_float_counts_as_zero(tmp_path: Path) -> None:
+    huge = msg("assistant", "2026-02-02T10:00:00", usage={"input_tokens": 10**400})
+    write(tmp_path, "huge", [msg("user", "2026-02-02T09:59:00"), huge])
+    assert wrapped_stats(2026, logs_dir=tmp_path)["messages"] == 2
+
+
+def test_picture_rounds_half_an_hour_up(tmp_path: Path) -> None:
+    # 2 h 30 min: a message every ten minutes from 10:00 to 12:30
+    times = [f"2026-02-02T{10 + n // 6}:{n % 6}0:00" for n in range(16)]
+    write(tmp_path, "long", [msg("user", at) for at in times])
+    page = render_page(wrapped_stats(2026, logs_dir=tmp_path))
+    assert "2 h 30 min" in page
+    assert ">3</text>" in page and ">hours</text>" in page
+
+
+def test_a_row_without_time_takes_the_files_first_time(tmp_path: Path) -> None:
+    rows = [msg("user", "not a time"), msg("assistant", "2025-12-30T10:00:00")]
+    path = write(tmp_path, "old", rows)
+    jan_2 = datetime(2026, 1, 2, 12).timestamp()
+    os.utime(path, (jan_2, jan_2))  # last written in the new year
+    assert wrapped_stats(2026, logs_dir=tmp_path)["messages"] == 0
+    assert wrapped_stats(2025, logs_dir=tmp_path)["messages"] == 2

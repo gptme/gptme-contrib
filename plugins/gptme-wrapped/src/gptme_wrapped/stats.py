@@ -46,7 +46,10 @@ def _logs_dir() -> Path:
 def _num(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return 0
-    return value if math.isfinite(value) else 0
+    try:
+        return value if math.isfinite(value) else 0
+    except OverflowError:  # a JSON int too large for a float
+        return 0
 
 
 def _local_time(value: Any) -> datetime | None:
@@ -182,10 +185,14 @@ def wrapped_stats(
         if _is_test(path.parent.name):
             continue
         try:
-            fallback = datetime.fromtimestamp(path.stat().st_mtime)
+            mtime = datetime.fromtimestamp(path.stat().st_mtime)
             rows = list(_rows(path))
         except OSError:
             continue
+        # A row without a usable time takes the one before it, or else the
+        # file's first real time; the file's mtime only if it has none at all.
+        times = (_local_time(row.get("timestamp")) for row in rows)
+        fallback = next((t for t in times if t), mtime)
         workspace = os.path.realpath(path.parent / "workspace")
         previous: datetime | None = None
         first_day = ""

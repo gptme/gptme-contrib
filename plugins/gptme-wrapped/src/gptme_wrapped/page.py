@@ -145,7 +145,8 @@ def _picture(stats: dict[str, Any]) -> str:
     # Rounded like the tile above (fmt_duration); "under a minute" reads 1 here.
     seconds = stats["active_seconds"]
     minutes = max(round(seconds / 60), 1 if seconds else 0)
-    time = (round(minutes / 60), "hour") if minutes >= 60 else (minutes, "minute")
+    # Half an hour rounds up (round() would round half to even).
+    time = ((minutes + 30) // 60, "hour") if minutes >= 60 else (minutes, "minute")
     numbers = [
         (fmt_count(n), word if n == 1 else f"{word}s")
         for n, word in (
