@@ -67,6 +67,7 @@ from release_copy import (  # type: ignore[import-not-found]  # noqa: E402
     CopyUnavailable,
     RateLimited,
     ReleaseCopy,
+    SummaryRefused,
     fetch_copy,
     fetch_picture,
     has_summary,
@@ -667,7 +668,18 @@ def _add_summary(args: argparse.Namespace, rel: dict, copy: ReleaseCopy) -> bool
     if args.dry_run:
         print(f"--- summary for the release page ---\n{copy.summary}\n")
         return True
-    added, message = publish_summary(args.repo, rel["tagName"], copy.summary)
+    state = load_state()
+    record = state.get(key, {})
+    if "summary_refused" in record:
+        print(f"{key}: summary not tried again, refused: {record['summary_refused']}")
+        return True
+    try:
+        added, message = publish_summary(args.repo, rel["tagName"], copy.summary)
+    except SummaryRefused as exc:
+        added, message = False, str(exc)
+        record["summary_refused"] = message
+        state[key] = record
+        save_state(state)
     if added:
         print(f"{key}: summary added to the page")
         return True
@@ -689,15 +701,17 @@ def _is_news(args: argparse.Namespace, key: str, trouble: list[str]) -> bool:
 
     Until the release is announced, always. After that only a late summary is left to
     do, so trouble fails the first run that has it: the same alarm every half hour for
-    two weeks would hide the next real failure.
+    two weeks would hide the next real failure. What was reported stays known until a
+    run without any trouble: an unusable file says nothing about the summary.
     """
     state = load_state()
     record = state.get(key, {})
     if args.dry_run or not _is_announced(args, record):
         return bool(trouble)
     known = record.get("copy_trouble", [])
-    if trouble != known:
-        record["copy_trouble"] = trouble
+    reported = sorted({*known, *trouble}) if trouble else []
+    if reported != known:
+        record["copy_trouble"] = reported
         save_state(state)
     return bool(set(trouble) - set(known))
 

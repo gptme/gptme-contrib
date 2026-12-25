@@ -249,6 +249,31 @@ def test_publish_summary_reports_a_refusal(monkeypatch):
     assert rc.publish_summary("a/b", "v1", " - a") == (False, "HTTP 403")
 
 
+@pytest.mark.parametrize(
+    "stderr, refused",
+    [
+        ("HTTP 404: Not Found (https://api.github.com/repos/a/b/releases/1)", True),
+        ("HTTP 403: Resource not accessible by personal access token", True),
+        ("HTTP 403: API rate limit exceeded for user ID 1.", False),
+        ("HTTP 502", False),
+    ],
+)
+def test_publish_summary_tells_no_write_access_from_a_bad_moment(
+    monkeypatch, stderr, refused
+):
+    def fake_run(cmd, **kw):
+        if "edit" in cmd:
+            raise subprocess.CalledProcessError(1, cmd, stderr=stderr)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"body": ""}), "")
+
+    monkeypatch.setattr(rc.subprocess, "run", fake_run)
+    if refused:
+        with pytest.raises(rc.SummaryRefused, match=stderr[:8]):
+            rc.publish_summary("a/b", "v1", " - a")
+    else:
+        assert rc.publish_summary("a/b", "v1", " - a") == (False, stderr)
+
+
 # --- the announcer --------------------------------------------------------
 
 
@@ -456,6 +481,34 @@ def test_a_second_kind_of_trouble_alarms_too(run, monkeypatch):
     assert run(long, 8)[0] == 0
     monkeypatch.setattr(ra, "publish_summary", lambda *a: (False, "HTTP 403"))
     assert [run(long, hours)[0] for hours in (9, 10)] == [1, 0]
+
+
+def test_alternating_kinds_of_trouble_alarm_once_each(run, monkeypatch):
+    late = rc.ReleaseCopy(summary=" - a")
+    broken = rc.CopyUnavailable("gh api x: HTTP 502")
+    assert run(None, 7)[0] == 0
+    monkeypatch.setattr(ra, "publish_summary", lambda *a: (False, "HTTP 502"))
+    copies = [late, broken, late, broken, late]
+    assert [run(copy, 9)[0] for copy in copies] == [1, 1, 0, 0, 0]
+
+
+def test_a_refused_summary_is_reported_once_and_not_tried_again(
+    run, monkeypatch, capsys
+):
+    late = rc.ReleaseCopy(summary=" - a")
+    tries = []
+
+    def refuse(*args):
+        tries.append(args)
+        raise rc.SummaryRefused("HTTP 404: Not Found")
+
+    monkeypatch.setattr(ra, "publish_summary", refuse)
+    # The refusal comes while the release still waits for its post.
+    assert [run(late, hours)[0] for hours in (1, 2)] == [1, 0]
+    code, posts, _ = run(late, 7)
+    assert code == 0 and len(posts) == 2 and len(tries) == 1
+    assert _record()["summary_refused"] == "HTTP 404: Not Found"
+    assert "refused: HTTP 404: Not Found" in capsys.readouterr().out
 
 
 def test_until_the_release_is_announced_trouble_fails_every_run(run):
