@@ -192,6 +192,26 @@ def test_auth_failed_allowlisted_sender_is_forwarded_with_its_banner(tmp_path, e
     assert "dmarc=fail" in recorder.sent[0][2]
 
 
+def test_auth_failed_own_address_sender_is_forwarded_with_its_banner(tmp_path, env):
+    _write(
+        tmp_path,
+        "forged-own.md",
+        f"Agent <{AGENT}>",
+        extra="Authentication-Results: mx.example; dmarc=fail header.from=example.org\n",
+    )
+    _write(
+        tmp_path,
+        "authentic-own.md",
+        f"Agent <{AGENT}>",
+        extra="Authentication-Results: mx.example; spf=pass; dmarc=pass\n",
+    )
+    code, out, recorder = _run(tmp_path)
+    assert code == 0
+    assert "[auth failed]" in out and BODY_MARKER not in out
+    assert [s[1] for s in recorder.sent] == ["[AUTH-FAILED FWD] Subject of forged-own.md"]
+    assert "dmarc=fail" in recorder.sent[0][2]
+
+
 def test_auth_failed_mail_already_replied_is_skipped(tmp_path, env):
     _write(
         tmp_path,

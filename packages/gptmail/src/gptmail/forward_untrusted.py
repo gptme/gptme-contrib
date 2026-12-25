@@ -583,23 +583,34 @@ def _forward_untrusted(
         if not is_quarantined and not addressed_to_us:
             continue
         sender = sender_address(headers.get("from", ""))
-        if not is_quarantined and (not sender or sender in own_addresses):
+        if not is_quarantined and not sender:
             continue
         if not is_quarantined:
             # Quarantine wins over the wildcard/allowlist/automated filters: a
             # quarantined recipient is a manual enrollment and must always be
             # observable to the operator.
-            if is_automated(sender, skip_domains):
-                continue
-            if wildcard_allowlist or is_allowlisted(sender, allowlist):
-                # check-unreplied drops an allowlisted From that failed
-                # SPF/DMARC, so it is ours to announce.
+            if sender in own_addresses:
+                # Legitimate self-mail is skipped, but a spoofed From naming
+                # the agent's own address that fails SPF/DMARC must still be
+                # announced to the operator.
                 auth_values = auth_results_values(path)
                 if not sender_auth_failed(auth_values):
                     continue
                 if already_handled(workspace, message_id, agent_email):
                     continue
                 auth_failed[message_id] = auth_values[0]
+            else:
+                if is_automated(sender, skip_domains):
+                    continue
+                if wildcard_allowlist or is_allowlisted(sender, allowlist):
+                    # check-unreplied drops an allowlisted From that failed
+                    # SPF/DMARC, so it is ours to announce.
+                    auth_values = auth_results_values(path)
+                    if not sender_auth_failed(auth_values):
+                        continue
+                    if already_handled(workspace, message_id, agent_email):
+                        continue
+                    auth_failed[message_id] = auth_values[0]
         # Arrival time, not the sender-controlled Date header: a forged old
         # Date must not skip the forward, and a missing one must not drop it.
         try:
