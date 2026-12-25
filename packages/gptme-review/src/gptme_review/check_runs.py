@@ -208,6 +208,24 @@ def _matrix_job_names(raw_name: str) -> re.Pattern[str] | None:
     return re.compile(".+".join(re.escape(part) for part in parts))
 
 
+def _started_matrix_jobs(raw_names: set[str], names: set[str]) -> set[str]:
+    """Which of these raw matrix names have a job among ``names``.
+
+    A job can fit two of them: ``Test (3.12, extras)`` fits ``Test (${{ matrix.py }})``
+    and ``Test (${{ matrix.py }}, extras)``. The one with more fixed text is meant.
+    """
+    started: set[str] = set()
+    for name in names:
+        fits = [
+            raw
+            for raw in raw_names
+            if (pattern := _matrix_job_names(raw)) and pattern.fullmatch(name)
+        ]
+        if fits and "${{" not in name:
+            started.add(max(fits, key=lambda raw: len(_EXPRESSION_RE.sub("", raw))))
+    return started
+
+
 def _drop_replaced_matrix_shells(
     checks: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -234,16 +252,14 @@ def _drop_replaced_matrix_shells(
 
     def replaced(check: dict[str, Any]) -> bool:
         run = _workflow_run(check)
-        names = _matrix_job_names(str(check["name"]))
-        if run is None or names is None or not _is_cancelled(check):
+        if run is None or not _is_cancelled(check) or "${{" not in str(check["name"]):
             return False
         workflow = str(check.get("workflowName") or "")
+        own = jobs[workflow, run]
         return any(
-            names.fullmatch(name)
+            check["name"] in _started_matrix_jobs(own, there - own)
             for (other, newer), there in jobs.items()
             if other == workflow and newer > run
-            for name in there - jobs[workflow, run]
-            if "${{" not in name
         )
 
     return [check for check in checks if not replaced(check)]

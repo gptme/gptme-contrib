@@ -600,6 +600,17 @@ def test_latest_checks_does_not_take_a_plain_job_for_a_matrix_job() -> None:
     assert shell not in latest_checks([*waiting, _job("Test 3.12", "", 2)])
 
 
+def test_latest_checks_does_not_take_a_sibling_matrix_for_this_one() -> None:
+    # "Test (3.12, extras)" fits both raw names; it belongs to the one with more text.
+    plain = _job("Test (${{ matrix.py }})", "CANCELLED", 1)
+    extras = _job("Test (${{ matrix.py }}, extras)", "CANCELLED", 1)
+    runs = [plain, extras, _job("Test (3.12, extras)", "SUCCESS", 2)]
+    kept = latest_checks(runs)
+    assert plain in kept
+    assert extras not in kept
+    assert plain not in latest_checks([*runs, _job("Test (3.12)", "", 2)])
+
+
 def test_latest_checks_keeps_a_matrix_job_whose_raw_name_says_nothing() -> None:
     shell = _job("${{ matrix.name }}", "CANCELLED", 1)
     assert shell in latest_checks([shell, _job("Detect changes", "SUCCESS", 2)])
