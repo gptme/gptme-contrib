@@ -480,15 +480,24 @@ def test_open_any_file_skips_an_unreadable_file(tmp_path):
     assert notify.call_args.args[1]["textDocument"]["uri"].endswith("/b.py")
 
 
-@pytest.mark.parametrize("reply,expected", [([], []), (None, None)])
-def test_format_tells_no_edits_from_no_formatter(tmp_path, reply, expected):
+@pytest.mark.parametrize(
+    "response,expected",
+    [
+        ({"result": []}, []),
+        ({"result": None}, []),  # rust-analyzer, for a formatted file
+        ({"error": {"code": -32601, "message": "Unhandled method"}}, None),
+    ],
+)
+def test_format_tells_no_edits_from_no_formatter(tmp_path, response, expected):
     source = tmp_path / "main.go"
     source.write_text("package main\n", encoding="utf-8")
     server = LSPServer(name="gopls", command=[], workspace=tmp_path)
     server._initialized = True
     server.process = MagicMock()
-    with (
-        patch.object(server, "_send_notification"),
-        patch.object(server, "_send_request", return_value=reply),
-    ):
+
+    def reply(message):
+        if "id" in message:
+            server._responses[message["id"]] = response
+
+    with patch.object(server, "_write_message", side_effect=reply):
         assert server.format_document(source) == expected

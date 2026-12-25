@@ -361,7 +361,15 @@ class LSPServer:
         return False
 
     def _send_request(self, method: str, params: dict) -> Any:
-        """Send a JSON-RPC request and wait for response."""
+        """Send a JSON-RPC request and return its result, None on failure."""
+        response = self._send_request_raw(method, params)
+        return None if response is None else response.get("result")
+
+    def _send_request_raw(self, method: str, params: dict) -> dict | None:
+        """Send a JSON-RPC request and return the response, None on failure.
+
+        Unlike ``_send_request`` this tells a null result from an error or timeout.
+        """
         if self.process is None or self.process.stdin is None:
             return None
 
@@ -385,7 +393,7 @@ class LSPServer:
                 if "error" in response:
                     logger.error(f"LSP error: {response['error']}")
                     return None
-                return response.get("result")
+                return response
             time.sleep(0.1)
 
         logger.warning(f"Request {method} timed out")
@@ -783,7 +791,7 @@ class LSPServer:
         except Exception:
             return None
 
-        result = self._send_request(
+        response = self._send_request_raw(
             "textDocument/formatting",
             {
                 "textDocument": {"uri": uri},
@@ -794,10 +802,10 @@ class LSPServer:
             },
         )
 
-        if result is None:  # an empty list means already formatted
+        if response is None:
             return None
-
-        return self._parse_text_edits(file, result)
+        # Null and an empty list both mean there is nothing to change.
+        return self._parse_text_edits(file, response.get("result") or [])
 
     def get_signature_help(
         self, file: Path, line: int, column: int

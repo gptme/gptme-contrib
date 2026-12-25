@@ -803,10 +803,11 @@ def execute(
 
         if edits_result is None:
             suffix = file.suffix.lower()
+            hint = " Pyright cannot; use `ruff format`." if suffix == ".py" else ""
             return Message(
                 "system",
                 f"No formatting available for {suffix} files: the language server "
-                "is missing or cannot format (pyright cannot; use `ruff format`).",
+                f"is missing, did not answer or cannot format.{hint}",
             )
 
         edits = edits_result  # Type narrowing: edits is now list[TextEdit]
