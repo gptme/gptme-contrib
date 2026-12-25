@@ -10,9 +10,10 @@ _PICTURE_RAMP = ["#2b2f36", "#184f95", "#2a78d6", "#6da7ec", "#cde2fb"]
 
 
 def fmt_count(n: float) -> str:
-    for size, unit in ((1e9, "B"), (1e6, "M"), (1e4, "K")):
-        if n >= size:
-            return f"{n / (1e3 if unit == 'K' else size):.1f}{unit}"
+    # The unit follows the rounded figure, so 999,960 is "1.0M", not "1000.0K".
+    for size, unit, least in ((1e9, "B", 1e3), (1e6, "M", 1e3), (1e3, "K", 1e4)):
+        if round(n / size * 1e3, 1) >= least:
+            return f"{n / size:.1f}{unit}"
     return f"{int(n):,}"
 
 
@@ -141,8 +142,10 @@ def _picture(stats: dict[str, Any]) -> str:
             f'<rect x="{70 + week * 20}" y="{370 + weekday * 20}" width="17" '
             f'height="17" rx="4" fill="{color}"/>'
         )
-    hours = stats["active_seconds"] / 3600
-    time = (round(hours), "hour") if hours >= 1 else (round(hours * 60), "minute")
+    # Rounded like the tile above (fmt_duration); "under a minute" reads 1 here.
+    seconds = stats["active_seconds"]
+    minutes = max(round(seconds / 60), 1 if seconds else 0)
+    time = (round(minutes / 60), "hour") if minutes >= 60 else (minutes, "minute")
     numbers = [
         (fmt_count(n), word if n == 1 else f"{word}s")
         for n, word in (

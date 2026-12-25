@@ -12,7 +12,7 @@ import pytest
 from click.testing import CliRunner
 from gptme.tools.chats import conversation_stats
 from gptme_wrapped.__main__ import main
-from gptme_wrapped.page import render_page, short_model
+from gptme_wrapped.page import fmt_count, render_page, short_model
 from gptme_wrapped.stats import _price, wrapped_stats
 from gptme_wrapped.tools import wrapped_heatmap
 
@@ -214,6 +214,23 @@ def test_picture_rounds_the_hours(tmp_path: Path) -> None:
     page = render_page(wrapped_stats(2026, logs_dir=tmp_path))
     assert "1 h 54 min" in page
     assert ">2</text>" in page and ">hours</text>" in page
+
+
+def test_picture_and_tile_agree_just_under_an_hour(tmp_path: Path) -> None:
+    times = [f"2026-02-02T10:{n}0:00" for n in range(6)]
+    write(tmp_path, "hour", [msg("user", at) for at in [*times, "2026-02-02T10:59:50"]])
+    page = render_page(wrapped_stats(2026, logs_dir=tmp_path))
+    assert "1 h 0 min" in page
+    assert ">1</text>" in page and ">hour</text>" in page
+
+
+@pytest.mark.parametrize(
+    ("n", "text"),
+    [(9_999, "9,999"), (10_000, "10.0K"), (999_940, "999.9K"), (999_960, "1.0M")]
+    + [(999_960_000, "1.0B")],
+)
+def test_fmt_count_never_says_1000(n: int, text: str) -> None:
+    assert fmt_count(n) == text
 
 
 @pytest.mark.parametrize(
