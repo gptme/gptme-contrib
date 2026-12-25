@@ -37,8 +37,21 @@ def yaml_inline(value: Any) -> str:
     ).rstrip("\n")
 
 
+def _fetch_failed(message: str, errors_out: List[str] | None) -> None:
+    """Hand a fetch failure to the caller, or log it when nobody asked for it."""
+    if errors_out is None:
+        logging.error(message)
+    else:
+        errors_out.append(message)
+
+
 def fetch_github_issues(
-    repo: str, state: str, labels: List[str], assignee: str | None, limit: int
+    repo: str,
+    state: str,
+    labels: List[str],
+    assignee: str | None,
+    limit: int,
+    errors_out: List[str] | None = None,
 ) -> List[Dict[str, Any]]:
     """Fetch issues from GitHub using gh CLI.
 
@@ -48,6 +61,7 @@ def fetch_github_issues(
         labels: List of labels to filter by
         assignee: Filter by assignee (use 'me' for authenticated user)
         limit: Maximum number of issues to fetch
+        errors_out: Collects why nothing could be fetched, in place of the log
 
     Returns:
         List of issue dicts with keys: number, title, state, labels, url, body, tracking_ref, source
@@ -76,7 +90,7 @@ def fetch_github_issues(
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         if result.returncode != 0:
-            logging.error(f"GitHub CLI failed: {result.stderr}")
+            _fetch_failed(f"GitHub CLI failed: {result.stderr}", errors_out)
             return []
 
         issues_data = json.loads(result.stdout)
@@ -95,18 +109,26 @@ def fetch_github_issues(
                 }
             )
         return issues
+    except FileNotFoundError:
+        _fetch_failed(
+            "the GitHub CLI (gh) is not installed: https://cli.github.com, then gh auth login",
+            errors_out,
+        )
+        return []
     except subprocess.TimeoutExpired:
-        logging.error("GitHub CLI timed out")
+        _fetch_failed("GitHub CLI timed out", errors_out)
         return []
     except json.JSONDecodeError as e:
-        logging.error(f"Failed to parse GitHub response: {e}")
+        _fetch_failed(f"Failed to parse GitHub response: {e}", errors_out)
         return []
     except Exception as e:
-        logging.error(f"Error fetching GitHub issues: {e}")
+        _fetch_failed(f"Error fetching GitHub issues: {e}", errors_out)
         return []
 
 
-def fetch_linear_issues(team: str, state: str, limit: int) -> List[Dict[str, Any]]:
+def fetch_linear_issues(
+    team: str, state: str, limit: int, errors_out: List[str] | None = None
+) -> List[Dict[str, Any]]:
     """Fetch issues from Linear using GraphQL API.
 
     Requires LINEAR_API_KEY environment variable.
@@ -124,7 +146,7 @@ def fetch_linear_issues(team: str, state: str, limit: int) -> List[Dict[str, Any
 
     token = os.environ.get("LINEAR_API_KEY")
     if not token:
-        logging.warning("LINEAR_API_KEY not set")
+        _fetch_failed("LINEAR_API_KEY not set", errors_out)
         return []
 
     # Build state filter
@@ -171,12 +193,12 @@ def fetch_linear_issues(team: str, state: str, limit: int) -> List[Dict[str, Any
             data = json.loads(response.read().decode("utf-8"))
 
         if "errors" in data:
-            logging.error(f"Linear API errors: {data['errors']}")
+            _fetch_failed(f"Linear API errors: {data['errors']}", errors_out)
             return []
 
         team_data = data.get("data", {}).get("team")
         if not team_data:
-            logging.error(f"Team '{team}' not found in Linear")
+            _fetch_failed(f"Team '{team}' not found in Linear", errors_out)
             return []
 
         issues = []
@@ -201,13 +223,13 @@ def fetch_linear_issues(team: str, state: str, limit: int) -> List[Dict[str, Any
         return issues
 
     except urllib.error.URLError as e:
-        logging.error(f"Linear API request failed: {e}")
+        _fetch_failed(f"Linear API request failed: {e}", errors_out)
         return []
     except json.JSONDecodeError as e:
-        logging.error(f"Failed to parse Linear response: {e}")
+        _fetch_failed(f"Failed to parse Linear response: {e}", errors_out)
         return []
     except Exception as e:
-        logging.error(f"Error fetching Linear issues: {e}")
+        _fetch_failed(f"Error fetching Linear issues: {e}", errors_out)
         return []
 
 
