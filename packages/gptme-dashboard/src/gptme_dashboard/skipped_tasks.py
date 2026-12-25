@@ -8,10 +8,14 @@ from gptme_agent_utils.frontmatter import split_frontmatter
 
 def _problem(path: Path) -> str:
     try:
-        frontmatter, _ = split_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "cannot be read"
+    try:
+        frontmatter, _ = split_frontmatter(text)
     except ValueError:
+        if text.lstrip("\ufeff").startswith("---"):
+            return "frontmatter is not closed with ---"
         return "no frontmatter"
     try:
         parsed = yaml.safe_load(frontmatter)

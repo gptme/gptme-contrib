@@ -26,13 +26,15 @@ def test_task_files_that_are_left_out_are_named(tmp_path: Path, capsys) -> None:
     _write(tasks / "broken.md", "---\nstate: active\npriority: : high\n---\n# Broken\n")
     _write(tasks / "note.md", "# Just a note\n")
     _write(tasks / "empty.md", "---\n---\n# Empty\n")
+    _write(tasks / "unclosed.md", "---\nstate: active\n# Unclosed\n")
     generate(tmp_path, tmp_path / "_site")
 
     err = capsys.readouterr().err
     assert "Not shown: tasks/broken.md (frontmatter is not valid YAML, line 3)" in err
     assert "Not shown: tasks/note.md (no frontmatter)" in err
     assert "Not shown: tasks/empty.md (empty frontmatter)" in err
-    assert err.count("Not shown") == 3
+    assert "Not shown: tasks/unclosed.md (frontmatter is not closed with ---)" in err
+    assert err.count("Not shown") == 4
     page = (tmp_path / "_site/index.html").read_text(encoding="utf-8")
     assert "<code>tasks/broken.md</code> (frontmatter is not valid YAML, line 3)" in page
 
@@ -46,6 +48,10 @@ def test_the_only_open_task_is_broken(tmp_path: Path, other: str | None) -> None
     page = (tmp_path / "_site/index.html").read_text(encoding="utf-8")
     assert "<code>tasks/broken.md</code>" in page
     assert page.count('<section id="tasks">') == 1
+    assert '<a href="#tasks">' in page
+    if other:  # the finished task exists: say so and link to it
+        assert '<span class="count-badge">(0 of 1)</span>' in page
+        assert "Browse all 1 tasks" in page
 
 
 def test_a_file_only_gptodo_refuses_is_not_called_malformed(tmp_path: Path) -> None:
