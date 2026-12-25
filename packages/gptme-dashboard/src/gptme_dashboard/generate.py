@@ -2524,8 +2524,7 @@ def generate(
             f"Generated Atom feed at {output / 'feed.xml'} ({effective_base_url})", file=sys.stderr
         )
 
-    for skipped in data["skipped_tasks"]:
-        print(f"Not shown: {skipped['name']} ({skipped['reason']})", file=sys.stderr)
+    _report_skipped(data)
 
     stats = data["stats"]
     journal_count = len(data["journals"])
@@ -2548,6 +2547,11 @@ def generate(
     )
 
     return data
+
+
+def _report_skipped(data: dict) -> None:
+    for skipped in data["skipped_tasks"]:
+        print(f"Not shown: {skipped['name']} ({skipped['reason']})", file=sys.stderr)
 
 
 def generate_json(
@@ -2582,6 +2586,8 @@ def generate_json(
             task_stores_from_env=task_stores_from_env,
         )
     )
+    if _data is None:  # a caller that hands in data has already reported it
+        _report_skipped(data)
     if pages:
         listed, _ = resolve_extra_pages(
             workspace, read_workspace_config(workspace).get("dashboard", {}).get("pages"), pages

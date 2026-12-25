@@ -754,7 +754,7 @@ def test_dashboard_codesize_uses_matrix_and_distinct_agent_checkouts(
         main, ["generate", "--workspace", str(repo), "--codesize", "--json"]
     )
     assert public.exit_code == 0, public.output
-    rows = {row["name"]: row for row in json.loads(public.output)["codesize"]["packages"]}
+    rows = {row["name"]: row for row in json.loads(public.stdout)["codesize"]["packages"]}
     assert rows["old"]["external_dependents"] is None
     assert rows["old"]["ci_selected"] is None
     assert rows["old"]["flags"] == []

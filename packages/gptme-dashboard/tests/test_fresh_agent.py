@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 from gptme_dashboard.cli import main
-from gptme_dashboard.generate import generate, scan_journals, scan_plugins
+from gptme_dashboard.generate import generate, generate_json, scan_journals, scan_plugins
 from gptme_dashboard.skipped_tasks import scan_skipped_tasks
 
 
@@ -108,6 +108,12 @@ def test_an_impossible_date_is_not_called_malformed_yaml(tmp_path: Path) -> None
     _write(tmp_path / "late.md", "---\nstate: active\ncreated: 2026-02-30\n---\n# Late\n")
     (skipped,) = scan_skipped_tasks([("", tmp_path)], [])
     assert skipped["reason"].startswith("frontmatter has an impossible value (day ")
+
+
+def test_the_json_dump_names_skipped_files_too(tmp_path: Path, capsys) -> None:
+    _write(tmp_path / "tasks/note.md", "# Just a note\n")
+    generate_json(tmp_path)
+    assert capsys.readouterr().err.count("Not shown: tasks/note.md (no frontmatter)") == 1
 
 
 def _package(root: Path, name: str) -> None:
