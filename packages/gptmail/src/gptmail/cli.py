@@ -24,7 +24,7 @@ import importlib.metadata
 import click
 
 from gptmail.communication_utils.state.tracking import MessageState
-from gptmail.lib import AgentEmail, ReplyStateError
+from gptmail.lib import AgentEmail, ReplyStateError, UnrepliedEmail
 
 
 def _version_string() -> str:
@@ -767,29 +767,16 @@ def process_unreplied(dry_run: bool, folders: tuple[str, ...] | None) -> None:
 
     # Convert tuple to list, or None if empty (uses library default)
     folders_list = list(folders) if folders else None
-    # For file search, default to inbox only if not specified
-    search_folders = folders_list if folders_list else ["inbox"]
 
-    def process_email(message_id: str, subject: str, sender: str) -> None:
+    def process_email(
+        message_id: str, subject: str, sender: str, *, email_item: UnrepliedEmail
+    ) -> None:
         if dry_run:
             click.echo(f"Would process: {sender} - {subject}")
             return
 
-        # Find the email file in the specified folders
-        email_file = None
-        for folder in search_folders:
-            folder_dir = workspace_dir / "email" / folder
-            if not folder_dir.exists():
-                continue
-            for f in folder_dir.glob("*.md"):
-                content = f.read_text()
-                if message_id in content:
-                    email_file = f
-                    break
-            if email_file:
-                break
-
-        if not email_file:
+        email_file = email_item.path
+        if not email_file.is_file():
             click.echo(f"Could not find email file for {message_id}", err=True)
             return
 

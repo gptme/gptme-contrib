@@ -533,6 +533,8 @@ class UnrepliedEmail(NamedTuple):
         date: Parsed Date header as a timezone-aware datetime, or
             datetime.min if the header was missing or unparseable.
         folder: The folder the email was found in (e.g. "inbox", "archive").
+        path: The stored file that passed the sender checks. Consumers must read
+            this file: searching again by ``message_id`` can find another one.
     """
 
     message_id: str
@@ -540,6 +542,7 @@ class UnrepliedEmail(NamedTuple):
     sender: str
     date: datetime
     folder: str
+    path: Path
 
 
 def _decoded_text(part: Message) -> str:
@@ -822,7 +825,9 @@ class AgentEmail:
             folders = ["inbox"]
 
         unreplied_with_dates: list[tuple[datetime, str, UnrepliedEmail]] = []
-        seen_message_ids: set[str] = set()  # Avoid duplicates across folders
+        # Only admitted mail counts as seen: a rejected file claiming the same
+        # ID must not hide the real one.
+        seen_message_ids: set[str] = set()
 
         for folder in folders:
             folder_dir = self.email_dir / folder
@@ -849,7 +854,6 @@ class AgentEmail:
                     # Skip if we've already seen this message in another folder
                     if message_id in seen_message_ids:
                         continue
-                    seen_message_ids.add(message_id)
 
                     # Recipient-scoped quarantine outranks sender trust: the
                     # forwarder announces these messages to the operator, so
@@ -904,6 +908,7 @@ class AgentEmail:
                         continue
 
                     sort_date = self._parse_email_date(date_header)
+                    seen_message_ids.add(message_id)
                     unreplied_with_dates.append(
                         (
                             sort_date,
@@ -914,6 +919,7 @@ class AgentEmail:
                                 sender=sender,
                                 date=sort_date,
                                 folder=folder,
+                                path=email_file,
                             ),
                         )
                     )
