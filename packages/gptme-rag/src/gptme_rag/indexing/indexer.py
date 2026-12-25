@@ -610,6 +610,7 @@ class Indexer:
         else:
             current_model = "default"
 
+        need_create_fresh = False
         if _auto_peeked_collection is not None and reuse_auto_peeked_collection:
             # Reuse the no-embedding-function collection handle from auto-detect;
             # only safe when the stored collection itself uses ChromaDB defaults or
@@ -744,16 +745,19 @@ class Indexer:
                     try:
                         self.collection = self.client.get_collection(name=collection_name)
                     except Exception as peek_err:
-                        # Missing *or* temporarily unreadable (sqlite lock
-                        # during a concurrent write). Creating would be a write;
-                        # the later need_recreate block deletes first, so a
-                        # transient peek failure would wipe a live collection
-                        # from search/status. Fail loud instead.
-                        raise RuntimeError(
-                            f"Collection {collection_name!r} could not be opened "
-                            "and recreation is disabled for this command; not "
-                            f"creating or deleting it. Error: {peek_err}"
-                        ) from peek_err
+                        if self._collection_confirmed_missing(collection_name):
+                            # Brand-new persist_dir with no collection yet: safe to
+                            # bootstrap an empty collection without deleting anything.
+                            need_create_fresh = True
+                        else:
+                            # Temporarily unreadable (e.g. sqlite lock during a
+                            # concurrent write). Never delete or overwrite a live
+                            # collection from a read-only caller.
+                            raise RuntimeError(
+                                f"Collection {collection_name!r} could not be opened "
+                                "and recreation is disabled for this command; not "
+                                f"creating or deleting it. Error: {peek_err}"
+                            ) from peek_err
                     else:
                         # Null out the mismatched embedding function so search() does not
                         # use it and produce a cryptic ChromaDB InvalidDimensionException.
@@ -804,6 +808,21 @@ class Indexer:
                                 need_recreate = False
                             else:
                                 need_recreate = True
+
+        if need_create_fresh:
+            with self._index_writer_lock():
+                metadata = {
+                    "hnsw:space": "cosine",
+                    "embedding_model": current_model,
+                    "embedding_backend": self.embedding_backend_name,
+                }
+                logger.info(f"Creating new collection with {current_model} embeddings")
+                self.collection = self.client.get_or_create_collection(
+                    name=collection_name,
+                    metadata=metadata,
+                    embedding_function=self.embedding_function,
+                )
+                self._stored_model_name = None
 
         if need_recreate:
             if not allow_recreate:

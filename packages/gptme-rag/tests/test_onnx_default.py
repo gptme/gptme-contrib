@@ -130,3 +130,29 @@ def test_transient_model_load_failure_keeps_the_index(tmp_path: Path, monkeypatc
     indexer = Indexer(persist_directory=persist_dir, enable_persist=True, allow_recreate=True)
     assert indexer.recreated_reason is None
     assert indexer.collection.count() == 1
+
+
+def test_allow_recreate_false_bootstraps_empty_persist_dir(tmp_path: Path):
+    """MCP and read-only callers with allow_recreate=False can bootstrap a fresh index dir."""
+    persist_dir = tmp_path / "fresh_idx"
+    persist_dir.mkdir()
+
+    indexer = Indexer(persist_directory=persist_dir, enable_persist=True, allow_recreate=False)
+    assert indexer.collection.count() == 0
+    assert indexer.get_status()["document_count"] == 0
+
+
+def test_status_on_fresh_persist_dir_reports_empty(tmp_path: Path, monkeypatch):
+    """First-time `gptme-rag status` with no index yet reports 0 documents, not an error."""
+    from click.testing import CliRunner
+
+    from gptme_rag import cli as cli_mod
+
+    persist_dir = tmp_path / "fresh_status_idx"
+    persist_dir.mkdir()
+    monkeypatch.setattr(cli_mod, "default_persist_dir", persist_dir)
+
+    result = CliRunner().invoke(cli_mod.cli, ["status"])
+    assert result.exit_code == 0, result.output
+    assert "Error getting index status" not in result.output
+    assert "Total Documents: 0" in result.output
