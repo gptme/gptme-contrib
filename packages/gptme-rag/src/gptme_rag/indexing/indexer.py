@@ -456,8 +456,12 @@ class Indexer:
                 )
                 _openrouter_fallback = True
                 self.embedding_function = ONNXMiniLMEmbedding()
+                default_chunk_size = 512
+                default_chunk_overlap = 64
         else:
             self.embedding_function = ONNXMiniLMEmbedding()  # Use ChromaDB ONNX default
+            default_chunk_size = 512
+            default_chunk_overlap = 64
 
         # Use provided values or defaults
         self.chunk_size = chunk_size if chunk_size is not None else default_chunk_size
@@ -492,7 +496,6 @@ class Indexer:
         self.recreated_reason: str | None = None
         _auto_peeked_collection = None
         reuse_auto_peeked_collection = False
-        _auto_rebuild_reason: str | None = None
         if embedding_function == "auto":
             try:
                 _auto_peeked_collection = self.client.get_collection(name=collection_name)
@@ -500,6 +503,10 @@ class Indexer:
                 # No existing collection — default to ChromaDB's lightweight ONNX MiniLM
                 # model so first-time indexing needs no torch/sentence-transformers.
                 self.embedding_function = ONNXMiniLMEmbedding()
+                if chunk_size is None:
+                    self.chunk_size = 512
+                if chunk_overlap is None:
+                    self.chunk_overlap = 64
             else:
                 # Collection exists — detect its backend and rebind the embedding function.
                 metadata = _auto_peeked_collection.metadata or {}
@@ -512,25 +519,15 @@ class Indexer:
                         if self.embedding_function.is_msmarco and chunk_size is None:
                             self.chunk_size = 512
                             self.chunk_overlap = 64 if chunk_overlap is None else self.chunk_overlap
-                    except Exception as exc:
-                        # Rebuild only when the torch extra is missing: that does not
-                        # go away by retrying. A transient failure (offline Hub,
-                        # network, device) keeps the index.
-                        if allow_recreate and isinstance(exc, ImportError):
-                            self.embedding_function = ONNXMiniLMEmbedding()
-                            _auto_rebuild_reason = (
-                                "Index was built with 'modernbert', which is unavailable; "
-                                "rebuilding with the default ONNX model."
-                            )
-                            logger.info(_auto_rebuild_reason)
-                        else:
-                            self.embedding_function = None
-                            reuse_auto_peeked_collection = True
-                            self._stored_model_name = "modernbert"
-                            logger.warning(
-                                "Stored index uses ModernBERT model but it could not be loaded; "
-                                "preserving the existing collection without rebinding embeddings"
-                            )
+                    except Exception:
+                        self.embedding_function = None
+                        reuse_auto_peeked_collection = True
+                        self._stored_model_name = "modernbert"
+                        logger.warning(
+                            "Stored index uses ModernBERT model but it could not be loaded "
+                            "(install gptme-rag[torch] or rebuild explicitly with "
+                            "--embedding-function default); preserving the existing collection"
+                        )
                 elif detected_backend == "sentence-transformers" or (
                     detected_backend is None
                     and detected not in ("modernbert", "default", "unknown")
@@ -540,23 +537,16 @@ class Indexer:
                         self.embedding_function = GenericSentenceTransformerEmbedding(
                             detected, device=device
                         )
-                    except Exception as exc:
-                        if allow_recreate and isinstance(exc, ImportError):
-                            self.embedding_function = ONNXMiniLMEmbedding()
-                            _auto_rebuild_reason = (
-                                f"Index was built with {detected!r}, which is unavailable; "
-                                "rebuilding with the default ONNX model."
-                            )
-                            logger.info(_auto_rebuild_reason)
-                        else:
-                            self.embedding_function = None
-                            reuse_auto_peeked_collection = True
-                            self._stored_model_name = detected
-                            logger.warning(
-                                "Stored index uses sentence-transformer model %r but it could not be "
-                                "loaded; preserving the existing collection without rebinding embeddings",
-                                detected,
-                            )
+                    except Exception:
+                        self.embedding_function = None
+                        reuse_auto_peeked_collection = True
+                        self._stored_model_name = detected
+                        logger.warning(
+                            "Stored index uses sentence-transformer model %r but it could not be "
+                            "loaded (install gptme-rag[torch] or rebuild explicitly with "
+                            "--embedding-function default); preserving the existing collection",
+                            detected,
+                        )
                 elif detected_backend == "openrouter" or (
                     detected_backend is None
                     and detected not in ("modernbert", "default", "unknown")
@@ -601,6 +591,10 @@ class Indexer:
                     # all on legacy indexes): the same MiniLM model, so keep it and only
                     # swap in our thread-capped embedder.
                     self.embedding_function = ONNXMiniLMEmbedding()
+                    if chunk_size is None:
+                        self.chunk_size = 512
+                    if chunk_overlap is None:
+                        self.chunk_overlap = 64
                     reuse_auto_peeked_collection = True
 
         need_recreate = False
@@ -616,10 +610,7 @@ class Indexer:
         else:
             current_model = "default"
 
-        if _auto_rebuild_reason is not None:
-            self.recreated_reason = _auto_rebuild_reason
-            need_recreate = True
-        elif _auto_peeked_collection is not None and reuse_auto_peeked_collection:
+        if _auto_peeked_collection is not None and reuse_auto_peeked_collection:
             # Reuse the no-embedding-function collection handle from auto-detect;
             # only safe when the stored collection itself uses ChromaDB defaults or
             # when we deliberately preserve a foreign collection without rebinding.

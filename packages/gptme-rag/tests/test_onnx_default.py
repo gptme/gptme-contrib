@@ -42,26 +42,16 @@ def test_new_auto_index_uses_onnx_default_without_modernbert(tmp_path: Path, mon
     monkeypatch.setattr(emb_mod.ModernBERTEmbedding, "__init__", fail_modernbert)
     indexer = Indexer(persist_directory=tmp_path / "idx", enable_persist=True)
     assert isinstance(indexer.embedding_function, ONNXMiniLMEmbedding)
+    assert indexer.chunk_size == 512
+    assert indexer.chunk_overlap == 64
     assert indexer.recreated_reason is None
     assert (indexer.collection.metadata or {}).get("embedding_model") == "default"
 
 
-def test_auto_index_rebuilds_with_sentence_when_stored_model_unavailable(
-    tmp_path: Path, monkeypatch
-):
+def test_auto_index_preserves_collection_when_stored_model_unavailable(tmp_path: Path, monkeypatch):
+    """Auto mode must not silently wipe an existing torch collection when torch is missing."""
     persist_dir = tmp_path / "idx"
-    # Seed a collection claiming it was built with modernbert.
-    import chromadb
-    from chromadb.config import Settings
-
-    client = chromadb.PersistentClient(
-        path=str(persist_dir),
-        settings=Settings(allow_reset=True, is_persistent=True, anonymized_telemetry=False),
-    )
-    client.create_collection(
-        name="default",
-        metadata={"embedding_model": "modernbert", "embedding_backend": "modernbert"},
-    )
+    _seed_modernbert_collection(persist_dir)
 
     def unavailable_modernbert(*_args, **_kwargs):
         raise ImportError("sentence-transformers not installed")
@@ -74,10 +64,20 @@ def test_auto_index_rebuilds_with_sentence_when_stored_model_unavailable(
         embedding_function="auto",
         allow_recreate=True,
     )
-    assert isinstance(indexer.embedding_function, ONNXMiniLMEmbedding)
-    assert indexer.recreated_reason is not None
-    assert "modernbert" in indexer.recreated_reason
-    assert (indexer.collection.metadata or {}).get("embedding_model") == "default"
+    assert indexer.recreated_reason is None
+    assert indexer.collection.count() == 1
+    assert indexer._stored_model_name == "modernbert"
+
+    # Explicit --embedding-function default with allow_recreate=True rebuilds on request.
+    rebuilt = Indexer(
+        persist_directory=persist_dir,
+        enable_persist=True,
+        embedding_function="default",
+        allow_recreate=True,
+    )
+    assert isinstance(rebuilt.embedding_function, ONNXMiniLMEmbedding)
+    assert rebuilt.recreated_reason is not None
+    assert (rebuilt.collection.metadata or {}).get("embedding_model") == "default"
 
 
 def _seed_modernbert_collection(persist_dir: Path) -> None:

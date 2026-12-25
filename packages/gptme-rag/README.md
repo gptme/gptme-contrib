@@ -95,8 +95,9 @@ no PyTorch required), `modernbert`, `minilm`, `mpnet`, or `openrouter`.
   Model defaults to `openai/text-embedding-3-large`; override with `OPENROUTER_EMBEDDING_MODEL`.
   Without an API key it falls back to the default ONNX backend.
 
-If an existing index was built with a different or unavailable model, `gptme-rag index` notices
-the mismatch and rebuilds the index with a one-line message.
+If an existing index was built with a torch model and `gptme-rag[torch]` is not installed,
+`auto` preserves the existing collection instead of deleting it; install `gptme-rag[torch]` or
+pass `--embedding-function default` to `gptme-rag index` to rebuild.
 
 ## MCP server
 
