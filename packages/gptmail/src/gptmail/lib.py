@@ -76,7 +76,7 @@ from gptmail.dedup import (
     _dedup_date,
     _strip_send_audit,
 )
-from gptmail.maildir_headers import imported_from_headers
+from gptmail.maildir_headers import IMPORT_POLICY, generated_message_id, imported_from_headers
 
 logger = logging.getLogger(__name__)
 
@@ -2671,17 +2671,16 @@ class AgentEmail:
 
                     # Read message with proper policy
                     msg_bytes = msg_path.read_bytes()
-                    email_msg = message_from_bytes(msg_bytes, policy=default)
+                    email_msg = message_from_bytes(msg_bytes, policy=IMPORT_POLICY)
 
                     # Get Message-ID
                     raw_message_id = email_msg["Message-ID"]
                     message_id = _single_line_header(raw_message_id) if raw_message_id else ""
                     if not message_id:
-                        print(f"Warning: No Message-ID in {msg_path}")
-                        failed += 1
-                        # Still mark as processed to avoid re-trying
-                        processed_files.add(maildir_filename)
-                        continue
+                        # Common from devices, scripts and web forms.
+                        message_id = generated_message_id(email_msg, msg_bytes)
+                        del email_msg["Message-ID"]
+                        email_msg["Message-ID"] = message_id
 
                     # Check if we already have this message in any folder
                     filename = self._format_filename(message_id)
