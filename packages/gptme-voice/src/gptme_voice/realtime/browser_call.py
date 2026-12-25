@@ -416,11 +416,13 @@ async def _handle_browser_call(
             on_ai_transcript, on_user_transcript = _notify_after(
                 live_sink, on_ai_transcript, on_user_transcript
             )
-        wrap_result = None
-        if probe:
-            on_ai_transcript, on_user_transcript, wrap_result = _probe_reporting(
-                websocket, on_ai_transcript, on_user_transcript
-            )
+        # Every browser call shows its turns (the /browser page has a box for
+        # them, and the webui ignores types it does not know); only a probe
+        # also gets its tool results.
+        on_ai_transcript, on_user_transcript, probe_wrap = _probe_reporting(
+            websocket, on_ai_transcript, on_user_transcript
+        )
+        wrap_result = probe_wrap if probe else None
         if gateway is not None:
             # Bound what one reply can bill so the cloud credit hold can be
             # sized against it. Only the OpenAI GA session shape sends these.

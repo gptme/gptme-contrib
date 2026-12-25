@@ -1318,3 +1318,33 @@ def test_operator_invalid_config_closes_explicitly(monkeypatch, config):
     ws.query_params = {"conversation_id": "c"}
     asyncio.run(server.handle_browser_websocket(ws))
     assert ws.close_code == 1011
+
+
+def test_plain_browser_call_sends_its_turns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not only probes: the /browser page shows spoken turns as they happen."""
+    server = VoiceServer(enable_browser_transport=True)
+    websocket = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
+    callbacks: dict = {}
+
+    class _SpeakingClient(_FakeRealtimeClient):
+        async def connect(self) -> None:
+            await callbacks["on_ai_transcript"]("Hi there")
+            callbacks["on_user_transcript"]("hello", None)
+            await asyncio.sleep(0)
+
+    def _make_client(_cfg, **kw):
+        callbacks.update(kw)
+        return _SpeakingClient()
+
+    async def _build(*, caller_id: str, handoff_id: str | None) -> str:
+        return "You are Bob."
+
+    monkeypatch.setattr(server, "_build_session_instructions", _build)
+    monkeypatch.setattr(server, "_make_client", _make_client)
+    monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
+    asyncio.run(server.handle_browser_websocket(websocket))
+
+    sent = [json.loads(m) for m in websocket.text_messages]
+    assert {"type": "transcript", "role": "assistant", "text": "Hi there"} in sent
+    assert {"type": "transcript", "role": "user", "text": "hello"} in sent
+    assert not any(m.get("type") == "tool_result" for m in sent)
