@@ -23,6 +23,7 @@ import pytest
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import agent_chat  # noqa: E402
 from agent_chat import (  # noqa: E402
     AgentChats,
     build_prompt,
@@ -90,20 +91,24 @@ def _ask(chats: AgentChats) -> list[str]:
 
 
 def test_reply_says_what_runs_and_hides_the_call(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_chat, "ANNOUNCE_AFTER", 0.2)
     _fake_gptme(
         tmp_path,
         monkeypatch,
         "say('assistant', '<think>hm</think>Looking.\\n```shell\\nls\\n```')\n"
         "print('raw tool output')\n"
+        "time.sleep(1)\n"
+        "say('system', 'ran', tool_call=0)\n"
+        "say('assistant', 'Quick.\\n```shell\\npwd\\n```')\n"
         "say('system', 'ran', tool_call=0)\n"
         "say('assistant', 'Done. Try:\\n```bash\\nls\\n```')\n",
     )
-    # The last block was never run, so it is part of the answer.
+    # Only a tool that takes a while is announced. The last block was never
+    # run, so it is part of the answer.
     assert _ask(AgentChats("test", tmp_path)) == [
         "Looking.",
         "⚙️ shell: ls",
-        "Done. Try:",
-        "⚙️ bash: ls",
+        "Quick.",
         "Done. Try:\n```bash\nls\n```",
     ]
 
@@ -300,8 +305,8 @@ def test_bot_answers_and_remembers_after_a_restart(app, tmp_path, standin):
 
         # A long job says what it is doing, and /stop ends it.
         seconds = f"300.{os.getpid()}{len(app)}"  # to find this very process
-        bot.say(text=f"run it\n```shell\nsleep {seconds}\n```")
-        bot.expect(f"⚙️ shell: sleep {seconds}")
+        bot.say(text=f"run it\n```shell\ntrap '' TERM\nsleep {seconds}\n```")
+        bot.expect("⚙️ shell: trap '' TERM")
         _wait_until(lambda: _sleeping(seconds), "the command never started")
         bot.say(text="/stop" if app == "telegram" else "!stop")
         bot.expect("Stopped", timeout=30)

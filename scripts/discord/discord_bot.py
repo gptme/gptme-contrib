@@ -90,7 +90,7 @@ async def only_trusted_users(ctx: commands.Context) -> bool:
 async def on_command_error(ctx: commands.Context, error: Exception) -> None:
     if isinstance(error, commands.CheckFailure):
         await ctx.send(refusal(ctx.author.id, ".env.discord"))
-    elif not isinstance(error, commands.CommandNotFound):
+    else:
         logger.error("Command failed", exc_info=error)
         await ctx.send(f"❌ Something went wrong: {error}")
 
@@ -158,8 +158,10 @@ async def on_message(message: discord.Message) -> None:
     """Answer direct messages, and messages that mention the bot."""
     if message.author.bot or not bot.user:
         return
-    if message.content.startswith("!"):
-        await bot.process_commands(message)
+    # "!important: ..." is a message, only real commands are commands
+    context = await bot.get_context(message)
+    if context.valid:
+        await bot.invoke(context)
         return
     is_dm = isinstance(message.channel, discord.DMChannel)
     if not (is_dm or bot.user in message.mentions):

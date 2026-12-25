@@ -24,6 +24,8 @@ logger = logging.getLogger("agent_chat")
 Send = Callable[[str], Awaitable[None]]
 Fetch = Callable[[], Awaitable[list[Path]]]
 
+# Seconds a tool runs before the chat is told about it
+ANNOUNCE_AFTER = 3.0
 # Seconds a stopped gptme gets to clean up its shell jobs before it is killed
 STOP_GRACE = 10
 # Longest JSON line read from gptme (a message with a large tool output)
@@ -268,7 +270,8 @@ class AgentChats:
         ]
         if model := self.model(chat_id):
             command += ["--model", model]
-        # The agent has a shell; it has no business with the bot's token.
+        # Keeps the bot's token out of `env` output. It is not isolation: the
+        # agent runs as the same user and can read the .env files.
         env = {
             k: v
             for k, v in os.environ.items()
@@ -297,9 +300,6 @@ class AgentChats:
 
         reader = asyncio.create_task(read_errors())
         said = False
-        # A message with tool calls, until we have seen that they ran: a code
-        # block in a final answer looks like one and must not get lost.
-        unconfirmed = ""
 
         async def say(text: str) -> None:
             nonlocal said
@@ -310,24 +310,47 @@ class AgentChats:
                 except Exception:  # a lost message must not end the agent's work
                     logger.exception("Could not send a reply")
 
+        # A message with tool calls, until we have seen that they ran: a code
+        # block in a final answer looks like one and must not get lost.
+        held = ""
+        announce_at: float | None = None  # None once the chat was told
+        clock = asyncio.get_running_loop().time
+
         try:
             assert process.stdout
-            async for line in process.stdout:
-                event = _parse_event(line)
-                if not event:
-                    continue  # tools print their output here too
-                if event.get("role") == "system":
-                    if "tool_call" in event.get("metadata", {}):
-                        unconfirmed = ""
-                elif event.get("role") == "assistant":
-                    await say(unconfirmed)
-                    content = THINKING.sub("", event.get("content") or "").strip()
-                    text, calls = split_tool_calls(content)
-                    unconfirmed = content if calls else ""
+            while True:
+                wait = None
+                if held and announce_at is not None:
+                    wait = max(0, announce_at - clock())
+                try:
+                    line = await asyncio.wait_for(process.stdout.readline(), wait)
+                except asyncio.TimeoutError:  # a long job: say what it is doing
+                    text, calls = split_tool_calls(held)
                     await say(text)
                     for call in calls:
                         if call != "complete":
                             await say(f"⚙️ {call}")
+                    announce_at = None
+                    continue
+                if not line:
+                    break
+                event = _parse_event(line)
+                if not event:
+                    continue  # tools print their output here too
+                if event.get("role") == "system":
+                    if held and "tool_call" in event.get("metadata", {}):
+                        if announce_at is not None:  # quick, only say the text
+                            await say(split_tool_calls(held)[0])
+                        held = ""
+                elif event.get("role") == "assistant":
+                    await say(held)
+                    content = THINKING.sub("", event.get("content") or "").strip()
+                    text, calls = split_tool_calls(content)
+                    if calls:
+                        held, announce_at = content, clock() + ANNOUNCE_AFTER
+                    else:
+                        held = ""
+                        await say(text)
             returncode = await process.wait()
             await reader
             if self._stops.get(key, 0) != stops:
@@ -337,12 +360,14 @@ class AgentChats:
                 detail = errors[-1][:500] if errors else "no error message"
                 await say(f"❌ gptme stopped with an error: {detail}")
                 return
-            if unconfirmed and split_tool_calls(unconfirmed)[1] != ["complete"]:
-                await say(unconfirmed)
+            if held:
+                text, calls = split_tool_calls(held)
+                await say(text if set(calls) == {"complete"} else held)
             if not said:
                 await send("(Done, without anything to say.)")
         finally:
-            _signal_group(process, signal.SIGKILL)
+            # Also what outlived gptme, such as a command that ignores SIGTERM
+            _kill_group(process.pid, signal.SIGKILL)
             reader.cancel()
             del self._running[key]
 
@@ -358,9 +383,12 @@ def _parse_event(line: bytes) -> dict | None:
 
 
 def _signal_group(process: asyncio.subprocess.Process, signum: int) -> None:
-    if process.returncode is not None:
-        return
+    if process.returncode is None:
+        _kill_group(process.pid, signum)
+
+
+def _kill_group(pid: int, signum: int) -> None:
     try:
-        os.killpg(process.pid, signum)
+        os.killpg(pid, signum)
     except ProcessLookupError:
         pass

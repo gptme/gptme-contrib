@@ -38,7 +38,8 @@ agent's model and API key come from your gptme configuration.
 **The agent runs tools, including a shell, without asking for confirmation.**
 Only people in `TRUSTED_USERS` (user names or IDs, comma-separated) are
 answered. With an empty list the bot answers nobody, and tells whoever writes
-what to add. IDs are safer than user names, which can change hands.
+what to add. IDs are safer than user names, which can change hands. The agent
+runs as your user, so it can read the bot's token and everything else you can.
 
 ## Settings
 
