@@ -40,6 +40,25 @@ def _patch(*lines: str) -> str:
         ],
         ['-@click.option("--gone")', " def main():"],
         ["+    x = 1"],
+        # a change inside a multiline decorator that keeps its names
+        [
+            " @click.option(",
+            '-    "--days", type=int,',
+            '+    "--days", type=str,',
+            " )",
+        ],
+        # one changed argument spread over several lines (a reformat)
+        [
+            " @click.option(",
+            '-    "--days", type=int,',
+            '+    "--days",',
+            "+    type=int,",
+            " )",
+        ],
+        # an alias taken out of a multiline decorator
+        [" @click.option(", '     "--days",', '-    "-d",', " )"],
+        # a change outside the decorator that follows one
+        [' @click.command("run")', "-def main():", "+def main(x):"],
     ],
 )
 def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
@@ -81,6 +100,24 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
         ["-@click.option(NAME)", "+@click.option(NAME, is_flag=True)"],
         ['-@click.option("--a", *X)', '+@click.option("--a", *Y)'],
         ["-@click.option(", "+@click.option(  # x"],
+        # a rename inside a multiline decorator, whose @click. line is context
+        [
+            " @click.option(",
+            '-    "--days",',
+            '+    "--weeks",',
+            "     type=int,",
+            " )",
+        ],
+        # a new alias inside a multiline decorator
+        [" @click.option(", '     "--days",', '+    "-d",', " )"],
+        # the multiline decorator itself is replaced around a changed argument
+        [
+            "-@click.option(",
+            '-    "--days",',
+            "+@click.option(",
+            '+    "--weeks",',
+            " )",
+        ],
     ],
 )
 def test_new_renamed_moved_or_unreadable_is_new(lines: list[str]) -> None:
