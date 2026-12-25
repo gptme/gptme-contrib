@@ -296,7 +296,13 @@ registerProcessor('pcm16-capture', PCM16CaptureProcessor);
       }
       micStream = stream;
       setStatus(`Connecting to ${WS_URL}…`);
-      const socket = ws = new WebSocket(WS_URL);
+      let socket;
+      try {
+        socket = ws = new WebSocket(WS_URL);
+      } catch (err) {  // a malformed ?host= or ?port=
+        endCall(`Cannot connect: ${err.message}`, 'error');
+        return;
+      }
       let opened = false;
       ws.binaryType = 'arraybuffer';
 
