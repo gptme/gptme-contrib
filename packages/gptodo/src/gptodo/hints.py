@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
@@ -36,7 +37,7 @@ def dependency_blockers(
             continue
         dep = all_tasks.get(req)
         if dep is None:
-            reasons.append(f"{req} does not exist (renamed or deleted?)")
+            reasons.append(_missing_dependency(req, task.path.parent))
         elif req == task.name:
             reasons.append("it depends on itself")
         elif dep.state not in ("done", "cancelled"):
@@ -73,21 +74,26 @@ def print_nothing_ready(
         console.print(f"  … and {len(blocked) - MAX_BLOCKED_SHOWN} more")
 
 
-def print_no_tasks(console: Console, tasks_dir: Path | None) -> None:
+def print_no_tasks(console: Console, *tasks_dirs: Path) -> None:
     """An empty workspace: where gptodo looked, and how to make the first task.
 
-    Without *tasks_dir* (the caller was given files, none of them a task) only
+    Without a directory (the caller was given files, none of them a task) only
     the fact is printed.
     """
-    if tasks_dir is None:
-        console.print("[yellow]No tasks found[/]")
-        return
-    console.print(f"[yellow]No tasks found[/] in {escape(str(tasks_dir))}", soft_wrap=True)
-    unread = [p for p in sorted(tasks_dir.glob("*.md")) if p.name != "README.md"]
-    if unread:
+    where = f" in {escape(', '.join(map(str, tasks_dirs)))}" if tasks_dirs else ""
+    console.print(f"[yellow]No tasks found[/]{where}", soft_wrap=True)
+    if any(p.name != "README.md" for d in tasks_dirs for p in d.glob("*.md")):
         console.print("Some files there could not be read. Run: gptodo lint")
-    else:
+    elif tasks_dirs:
         console.print('Create the first one: gptodo add "My first task"')
+
+
+def _missing_dependency(dep: str, tasks_dir: Path) -> str:
+    """Why the loader does not know *dep*: no such file, or one it cannot read."""
+    file = f"{glob.escape(dep.rpartition(':')[2])}.md"  # store:id with GPTODO_TASKS_PATH
+    if any(tasks_dir.glob(file)) or any(tasks_dir.glob(f"archive/**/{file}")):
+        return f"{dep} could not be read (run: gptodo lint)"
+    return f"{dep} does not exist (renamed or deleted?)"
 
 
 def not_found_detail(task_id: str, tasks_dir: Path) -> str:
@@ -103,7 +109,7 @@ def not_found_detail(task_id: str, tasks_dir: Path) -> str:
 
 
 def dependency_warnings(
-    task_name: str, added: Iterable[str], all_tasks: Dict[str, TaskInfo]
+    task_name: str, added: Iterable[str], all_tasks: Dict[str, TaskInfo], tasks_dir: Path
 ) -> List[str]:
     """Problems with dependencies just added: unknown, itself, or a circle."""
     warnings = []
@@ -113,7 +119,8 @@ def dependency_warnings(
         if dep == task_name:
             warnings.append(f"{task_name} now depends on itself and can never become ready")
         elif all_tasks.get(dep) is None:
-            warnings.append(f"there is no task {dep}: {task_name} stays blocked until there is one")
+            reason = _missing_dependency(dep, tasks_dir)
+            warnings.append(f"{task_name} stays blocked: {reason}")
         elif path := dependency_chain(dep, task_name, all_tasks):
             circle = " -> ".join([task_name, *path])
             warnings.append(f"these tasks now wait for each other: {circle}")

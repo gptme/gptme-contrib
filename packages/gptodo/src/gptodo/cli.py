@@ -3223,7 +3223,7 @@ def edit(
                 {t.name: t for t in load_tasks(tasks_dir)}, tasks_dir
             )
             for task in target_tasks:
-                for warning in dependency_warnings(task.name, added, universe):
+                for warning in dependency_warnings(task.name, added, universe, tasks_dir):
                     click.echo(f"Warning: {warning}", err=True)
         # Show success message
         count = len(target_tasks)
@@ -3716,7 +3716,7 @@ def ready(
         if output_jsonl:
             print("No tasks found", file=sys.stderr)
             return  # Empty output for JSONL
-        print_no_tasks(console, tasks_dir)
+        print_no_tasks(console, *([d for _, d in stores] if stores else [tasks_dir]))
         return
 
     # Create task lookup dictionary
@@ -3992,7 +3992,7 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
                 )
             )
             return
-        print_no_tasks(console, tasks_dir)
+        print_no_tasks(console, *([d for _, d in stores] if stores else [tasks_dir]))
         return
 
     # Create task lookup dictionary
@@ -7645,7 +7645,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
         if output_json:
             print(json.dumps({"findings": [], "count": 0}))
         else:
-            print_no_tasks(console, tasks_dir if not task_files else None)
+            print_no_tasks(console, *([] if task_files else [tasks_dir]))
         return
 
     # Explicit paths are reported the way the user named them (relative to

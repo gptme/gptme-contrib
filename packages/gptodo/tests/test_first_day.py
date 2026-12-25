@@ -101,7 +101,7 @@ def test_blockers_agree_with_is_task_ready(workspace: Path) -> None:
 @pytest.mark.parametrize(
     ("added", "warning"),
     [
-        ("nowhere", "there is no task nowhere"),
+        ("nowhere", "a stays blocked: nowhere does not exist"),
         ("a", "a now depends on itself"),
         ("c", "a -> c -> b -> a"),
         ("free", None),
@@ -121,6 +121,32 @@ def test_adding_a_dependency_that_cannot_resolve_warns(
         assert "Warning" not in result.stderr
     else:
         assert warning in result.stderr
+
+
+@pytest.mark.parametrize("folder", ["tasks", "tasks/archive/2026"])
+def test_an_unreadable_dependency_is_not_called_missing(workspace: Path, folder: str) -> None:
+    write(workspace, "a")
+    broken = write(workspace, "broken", extra="tags:\n\t- x\n")
+    (workspace / folder).mkdir(parents=True, exist_ok=True)
+    broken.rename(workspace / folder / "broken.md")
+    result = run("edit", "a", "--add", "requires", "broken")
+    assert "a stays blocked: broken could not be read" in result.stderr
+    assert "a: broken could not be read" in run("ready").output
+
+
+@pytest.mark.parametrize("command", ["ready", "next"])
+def test_empty_stores_are_named_instead_of_the_default_directory(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    write(workspace, "tabbed", extra="tags:\n\t- x\n")  # not in any store
+    for name in ("mine", "team"):
+        (workspace / name / "tasks").mkdir(parents=True)
+    stores = [workspace / name / "tasks" for name in ("mine", "team")]
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"mine={stores[0]}:team={stores[1]}")
+    output = run(command).output
+    assert all(str(store) in output for store in stores)
+    assert "could not be read" not in output
+    assert "gptodo add" in output
 
 
 def test_check_names_the_circle(workspace: Path) -> None:
