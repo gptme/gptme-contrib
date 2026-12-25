@@ -786,15 +786,51 @@ class AgentEmail:
             MessageState.NO_REPLY_NEEDED,
         )
 
-    def _has_sent_reply(self, message_id: str) -> bool:
-        """Whether the sent folder holds a reply to this message."""
+    def _replied_message_ids(self) -> set[str]:
+        """Message IDs, without brackets, that the sent mail replies to.
+
+        Reads the ``In-Reply-To`` header only. The same text in a Subject or in
+        a quoted body does not make a message a reply.
+        """
+        replied: set[str] = set()
         for sent_file in (self.email_dir / "sent").glob("*.md"):
             try:
-                if f"In-Reply-To: {message_id}" in sent_file.read_text():
-                    return True
+                headers, _body = self._markdown_to_email(sent_file.read_text())
             except Exception:
                 continue
-        return False
+            value = headers.get("In-Reply-To", "").strip()
+            replied |= self._header_message_ids(value)
+        return replied
+
+    @staticmethod
+    def _header_message_ids(value: str) -> set[str]:
+        """Message IDs in a header value, without brackets or (comments)."""
+        if "<" not in value:
+            return {value} if value else set()
+        ids: set[str] = set()
+        depth = 0
+        for token in re.findall(r"\\.|<[^<>]+>|[()]", value):
+            if token == "(":
+                depth += 1
+            elif token == ")":
+                depth = max(0, depth - 1)
+            elif token[0] == "<" and depth == 0:
+                ids.add(token[1:-1])
+        return ids
+
+    @staticmethod
+    def _bare_message_id(message_id: str) -> str:
+        """A message's own ID without brackets or the comment around it.
+
+        The sender chose the value, so it can name another message as well, as
+        in ``x <other@example.com>``. It is one ID all the same.
+        """
+        first = re.match(r"\s*(?:\([^()<>]*\)\s*)?<([^<>]+)>", message_id)
+        return first[1] if first else re.sub(r"[<>]", "", message_id).strip()
+
+    def _has_sent_reply(self, message_id: str) -> bool:
+        """Whether the sent folder holds a reply to this message."""
+        return self._bare_message_id(message_id) in self._replied_message_ids()
 
     def is_handled(self, message_id: str) -> bool:
         """Whether the message was replied to or marked as needing no reply.
@@ -824,6 +860,7 @@ class AgentEmail:
             # Default to inbox only - caller can pass ["inbox", "archive"] if needed
             folders = ["inbox"]
 
+        replied_ids: set[str] | None = None  # Read from sent/ when first needed
         unreplied_with_dates: list[tuple[datetime, str, UnrepliedEmail]] = []
         # Only admitted mail counts as seen: a rejected file claiming the same
         # ID must not hide the real one.
@@ -904,7 +941,9 @@ class AgentEmail:
 
                     # Skip if we already replied to this email
                     # (check sent folder for In-Reply-To pointing to this message)
-                    if self._has_sent_reply(message_id):
+                    if replied_ids is None:
+                        replied_ids = self._replied_message_ids()
+                    if self._bare_message_id(message_id) in replied_ids:
                         continue
 
                     sort_date = self._parse_email_date(date_header)
@@ -1311,9 +1350,9 @@ class AgentEmail:
 
         # Add threading headers if needed
         if reply_to:
-            # Ensure reply_to has angle brackets
-            reply_to_formatted = reply_to if reply_to.startswith("<") else f"<{reply_to}>"
-            headers.append(f"In-Reply-To: {reply_to_formatted}")
+            # One ID in one pair of brackets, or the draft would answer every
+            # message that the original's sender named in its Message-ID.
+            headers.append(f"In-Reply-To: <{self._bare_message_id(reply_to)}>")
         if references:
             # Ensure each reference has angle brackets
             formatted_refs = []
