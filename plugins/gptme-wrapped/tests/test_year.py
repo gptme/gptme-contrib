@@ -219,6 +219,7 @@ def test_picture_rounds_the_hours(tmp_path: Path) -> None:
         (["openai-subscription/a", "openai-subscription/b"], "subscription"),
         (["mycorp/a", "openai-subscription/b"], "cost unknown"),
         (["mycorp/a", SONNET], "at least $0.50"),
+        (["local/a", "openai-subscription/b"], "local or subscription"),
     ],
 )
 def test_the_other_models_never_cost_zero(
@@ -257,6 +258,28 @@ def test_page_escapes_model_names(tmp_path: Path) -> None:
     ]
     write(tmp_path, "odd", rows)
     assert "<img" not in render_page(wrapped_stats(2026, logs_dir=tmp_path))
+
+
+def test_one_row_for_a_model_with_and_without_a_recorded_cost(tmp_path: Path) -> None:
+    rows = [
+        msg(
+            "assistant",
+            "2026-02-02T10:00:00",
+            model=SONNET,
+            usage=usage(10, 0),
+            cost=0.5,
+        ),
+        msg(
+            "assistant",
+            "2026-02-02T10:00:01",
+            model=f"openrouter/{SONNET}",
+            usage=usage(10, 0),
+        ),
+    ]
+    write(tmp_path, "two-routes", rows)
+    page = render_page(wrapped_stats(2026, logs_dir=tmp_path))
+    assert page.count(">claude-sonnet-4-6<") == 1
+    assert "20 tokens · at least $0.50" in page
 
 
 @pytest.mark.parametrize(

@@ -59,18 +59,29 @@ def busiest_day(stats: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     return max(days, key=lambda d: d[1]["messages"], default=None)
 
 
+def _pricing(pricings: set[str]) -> str:
+    """One pricing for several models or routes shown as one row."""
+    if len(pricings) == 1:
+        return next(iter(pricings))
+    if "paid" in pricings:
+        return "paid"  # a lower bound: the other requests carry no cost
+    return "unknown" if "unknown" in pricings else " or ".join(sorted(pricings))
+
+
 def top_models(stats: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     """Models by tokens; one entry for the same model over several routes."""
-    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    merged: dict[str, dict[str, Any]] = {}
     for name, model in stats["models"].items():
-        key = (short_model(name), model["pricing"])
         into = merged.setdefault(
-            key, {"tokens": 0, "cost": 0.0, "without_price": 0, "pricing": key[1]}
+            short_model(name),
+            {"tokens": 0, "cost": 0.0, "without_price": 0, "pricings": set()},
         )
         for field in ("tokens", "cost", "without_price"):
             into[field] += model[field]
-    rows = [(name, model) for (name, _), model in merged.items()]
-    return sorted(rows, key=lambda m: -m[1]["tokens"])
+        into["pricings"].add(model["pricing"])
+    for model in merged.values():
+        model["pricing"] = _pricing(model.pop("pricings"))
+    return sorted(merged.items(), key=lambda m: -m[1]["tokens"])
 
 
 def model_cost(model: dict[str, Any]) -> str:
@@ -242,10 +253,8 @@ def _money(stats: dict[str, Any]) -> str:
             for key in ("tokens", "cost", "without_price")
         }
         pricings = {m["pricing"] for m in tail}
-        if rest["cost"]:
-            rest["pricing"] = "paid"
-        else:
-            rest["pricing"] = pricings.pop() if len(pricings) == 1 else "unknown"
+        free = pricings - {"paid"} or pricings
+        rest["pricing"] = "paid" if rest["cost"] else _pricing(free)
         text = f"{fmt_count(rest['tokens'])} tokens · {model_cost(rest)}"
         rows.append((f"{len(tail)} more", rest["tokens"], text))
     note = ""
