@@ -1217,7 +1217,8 @@ def scan_plugins(
         body = ""
         if readme.exists():
             _, body = parse_frontmatter(readme)
-            prose = re.sub(r"(?m)^[ \t]*[-*]\s.*$", "", body)  # not a list of badges or features
+            # Drop lists (badges, features) with the lines an item wraps onto.
+            prose = re.sub(r"(?m)^[ \t]*[-*+](?:[ \t].*)?$(?:\n(?![ \t]*(?:$|#)).+)*", "", body)
             description = text_excerpt(prose, limit=200, first_paragraph=True)
 
         # Derive the plugin module name: strip common prefix, convert hyphens

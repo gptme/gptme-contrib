@@ -91,6 +91,25 @@ def test_plugin_description_is_not_cut_at_the_line_end(tmp_path: Path) -> None:
     assert scan_plugins(tmp_path)[0]["description"] == "Searches your notes and shows them."
 
 
+@pytest.mark.parametrize(
+    "features",
+    [
+        "- Searches notes and\n  shows them.\n",
+        "* Searches notes and\nshows them.\n",  # lazy continuation
+        "-\nSearches notes.\n",
+    ],
+)
+def test_plugin_description_skips_a_whole_list_item(tmp_path: Path, features: str) -> None:
+    _write(tmp_path / "plugins/a/README.md", f"# a\n\n{features}\nReal description.\n")
+    assert scan_plugins(tmp_path)[0]["description"] == "Real description."
+
+
+def test_an_impossible_date_is_not_called_malformed_yaml(tmp_path: Path) -> None:
+    _write(tmp_path / "late.md", "---\nstate: active\ncreated: 2026-02-30\n---\n# Late\n")
+    (skipped,) = scan_skipped_tasks([("", tmp_path)], [])
+    assert skipped["reason"].startswith("frontmatter has an impossible value (day ")
+
+
 def _package(root: Path, name: str) -> None:
     _write(root / f"packages/{name}/pyproject.toml", f'[project]\nname = "{name}"\nversion = "1"\n')
 

@@ -23,8 +23,10 @@ def _problem(path: Path) -> str:
         # +2: marks count from 0, and the opening fence is line 1 of the file.
         line = f", line {e.problem_mark.line + 2}" if e.problem_mark else ""
         return f"frontmatter is not valid YAML{line}"
-    except (yaml.YAMLError, ValueError):
+    except yaml.YAMLError:
         return "frontmatter is not valid YAML"
+    except ValueError as e:  # well-formed YAML, such as ``created: 2026-02-30``
+        return f"frontmatter has an impossible value ({e})"
     if not parsed:
         return "empty frontmatter"
     if not isinstance(parsed, dict):
