@@ -59,6 +59,8 @@ def _patch(*lines: str) -> str:
         [" @click.option(", '     "--days",', '-    "-d",', " )"],
         # a change outside the decorator that follows one
         [' @click.command("run")', "-def main():", "+def main(x):"],
+        # a change in the body below a complete decorator
+        [" @click.command()", " def cmd():", "-    x = 1", "+    y = 2"],
     ],
 )
 def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
