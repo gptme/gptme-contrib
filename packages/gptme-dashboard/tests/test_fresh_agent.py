@@ -7,6 +7,7 @@ import pytest
 from click.testing import CliRunner
 from gptme_dashboard.cli import main
 from gptme_dashboard.generate import generate, scan_journals, scan_plugins
+from gptme_dashboard.skipped_tasks import scan_skipped_tasks
 
 
 def _write(path: Path, text: str) -> None:
@@ -33,7 +34,24 @@ def test_task_files_that_are_left_out_are_named(tmp_path: Path, capsys) -> None:
     assert "Not shown: tasks/empty.md (empty frontmatter)" in err
     assert err.count("Not shown") == 3
     page = (tmp_path / "_site/index.html").read_text(encoding="utf-8")
-    assert "<code>broken.md</code> (frontmatter is not valid YAML, line 3)" in page
+    assert "<code>tasks/broken.md</code> (frontmatter is not valid YAML, line 3)" in page
+
+
+@pytest.mark.parametrize("other", [None, "---\nstate: done\n---\n# Finished\n"])
+def test_the_only_open_task_is_broken(tmp_path: Path, other: str | None) -> None:
+    _write(tmp_path / "tasks/broken.md", "---\npriority: : high\n---\n# Broken\n")
+    if other:
+        _write(tmp_path / "tasks/finished.md", other)
+    generate(tmp_path, tmp_path / "_site")
+    page = (tmp_path / "_site/index.html").read_text(encoding="utf-8")
+    assert "<code>tasks/broken.md</code>" in page
+    assert page.count('<section id="tasks">') == 1
+
+
+def test_a_file_only_gptodo_refuses_is_not_called_malformed(tmp_path: Path) -> None:
+    _task(tmp_path / "good.md")
+    skipped = scan_skipped_tasks([("", tmp_path)], [])
+    assert skipped == [{"name": "tasks/good.md", "reason": "could not be loaded"}]
 
 
 def test_nothing_is_said_when_every_task_is_shown(tmp_path: Path, capsys) -> None:
@@ -51,7 +69,7 @@ def test_skipped_tasks_of_a_named_store(tmp_path: Path, monkeypatch, capsys) -> 
     generate(tmp_path, tmp_path / "_site", task_stores_from_env=True)
     err = capsys.readouterr().err
     assert err.count("Not shown") == 1
-    assert "home/same.md (no frontmatter)" in err
+    assert "Not shown: home:same.md (no frontmatter)" in err
 
 
 @pytest.mark.parametrize("name", ["2026-12-25/session.md", "2026-12-25.md"])

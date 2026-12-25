@@ -21,18 +21,25 @@ def _problem(path: Path) -> str:
         return f"frontmatter is not valid YAML{line}"
     except (yaml.YAMLError, ValueError):
         return "frontmatter is not valid YAML"
-    return "empty frontmatter" if not parsed else "frontmatter is not a list of fields"
+    if not parsed:
+        return "empty frontmatter"
+    if not isinstance(parsed, dict):
+        return "frontmatter is not a list of fields"
+    return "could not be loaded"  # readable here, but not for gptodo
 
 
 def scan_skipped_tasks(store_dirs: list[tuple[str, Path]], tasks: list[dict]) -> list[dict]:
     """List the task files in *store_dirs* that *tasks* does not contain.
 
     Only those are read again, so a workspace without broken files pays nothing.
-    Returns dicts with ``name`` (``store/file.md`` for a named store) and ``reason``.
+    Returns dicts with ``name`` (``tasks/file.md``, or ``store:file.md`` for a named store) and ``reason``.
     """
     shown = {(t["store"], t["id"]) for t in tasks}
     return [
-        {"name": f"{store}/{path.name}" if store else path.name, "reason": _problem(path)}
+        {
+            "name": f"{store}:{path.name}" if store else f"tasks/{path.name}",
+            "reason": _problem(path),
+        }
         for store, tasks_dir in store_dirs
         for path in sorted(tasks_dir.glob("*.md"))
         if path.name.lower() not in ("readme.md", "index.md") and (store, path.stem) not in shown

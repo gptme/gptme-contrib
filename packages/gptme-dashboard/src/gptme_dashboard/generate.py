@@ -2524,7 +2524,7 @@ def generate(
         )
 
     for skipped in data["skipped_tasks"]:
-        print(f"Not shown: tasks/{skipped['name']} ({skipped['reason']})", file=sys.stderr)
+        print(f"Not shown: {skipped['name']} ({skipped['reason']})", file=sys.stderr)
 
     stats = data["stats"]
     journal_count = len(data["journals"])

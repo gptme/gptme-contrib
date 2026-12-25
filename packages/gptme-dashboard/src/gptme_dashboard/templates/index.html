@@ -280,12 +280,19 @@
 </section>
 {% endif %}
 
+{% set skipped_note %}{% if skipped_tasks %}<p class="filter-note">Not shown: {% for f in skipped_tasks[:5] %}<code>{{ f.name }}</code> ({{ f.reason }}){{ ", " if not loop.last }}{% endfor %}{% if skipped_tasks | length > 5 %} and {{ skipped_tasks | length - 5 }} more{% endif %}</p>{% endif %}{% endset %}
+{% if skipped_tasks and not tasks %}
+<section id="tasks">
+  <h2>Tasks <span class="count-badge">(0)</span></h2>
+  {{ skipped_note }}
+</section>
+{% endif %}
 {% if tasks %}
 <!-- Tasks -->
 <section id="tasks">
   <h2>Tasks <span class="count-badge">({{ stats.total_tasks }}{% if stats.tasks_filtered %} of {{ stats.total_tasks_all }}{% endif %})</span></h2>
   {% if stats.tasks_filtered %}<p class="filter-note">Showing active tasks only (done/cancelled excluded). <a href="tasks/">Browse all {{ stats.total_tasks_all }} tasks →</a></p>{% endif %}
-  {% if skipped_tasks %}<p class="filter-note">Not shown: {% for f in skipped_tasks[:5] %}<code>{{ f.name }}</code> ({{ f.reason }}){{ ", " if not loop.last }}{% endfor %}{% if skipped_tasks | length > 5 %} and {{ skipped_tasks | length - 5 }} more{% endif %}</p>{% endif %}
+  {{ skipped_note }}
   {% if stats.task_states %}
   <div class="filter-row" id="task-state-filters">
     <button class="filter-btn active" data-state="all">All <span class="chip-count">{{ stats.total_tasks }}</span></button>
