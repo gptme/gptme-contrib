@@ -421,6 +421,13 @@ MERGE_PROBE = 'test "$(gh pr view 7 --repo o/r --json state --jq .state)" = MERG
         ("erik_decision: pick one", MERGE_PROBE, [], None),
         ("upstream says yes", "test -f yes", [], None),
         ("live_event: they reply", "test -f reply", ["wait_kind", "external"], "external"),
+        ("live_event: they reply", "test -f reply", ["wait_kind", "none"], None),
+        (
+            "external_review: o/r#7 approval",
+            "gh pr view 7 --json state,reviewDecision --jq .reviewDecision",
+            [],
+            None,
+        ),
     ],
 )
 def test_parking_with_a_probe_declares_a_machine_wait(

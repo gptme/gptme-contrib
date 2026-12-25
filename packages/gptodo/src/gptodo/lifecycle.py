@@ -225,7 +225,15 @@ def set_subtask_line_state(line: str, value: str) -> str:
 
 # waiting_for labels that never name a person's decision.
 _SELF_RELEASING_LABELS = ("live_event:", "task_dependency:", "time_gate:")
-_PR_STATE_PROBE_RE = re.compile(r"\bgh pr view\b[^|;&]*--json[ =][\w,]*\b(state|mergedAt)\b")
+_PR_STATE_FIELDS = {"state", "mergedAt"}
+
+
+def _reads_only_pr_state(probe: str) -> bool:
+    """True for a probe that asks GitHub about a PR's state and nothing else."""
+    if "gh pr view" not in probe or "gh api" in probe:
+        return False
+    asked = re.findall(r"--json[ =]+([\w,]+)", probe)
+    return bool(asked) and all(set(f.split(",")) <= _PR_STATE_FIELDS for f in asked)
 
 
 def _probe_releases_wait(metadata: dict[str, Any]) -> bool:
@@ -233,15 +241,18 @@ def _probe_releases_wait(metadata: dict[str, Any]) -> bool:
 
     Other labels and unlabelled prose may name a person who has to decide, and
     ``wait_kind: machine`` would take such a wait off the human-gate lane, so
-    the author declares those.
+    the author declares those. So do tasks carrying a typed ``gate:`` or a
+    workspace ``*_gate_class`` field.
     """
     probe = str(metadata.get("probe") or "").strip()
-    if not probe or metadata.get("erik_gate_class") or metadata.get("gate"):
+    if not probe or metadata.get("gate"):
+        return False
+    if any(str(key).endswith("_gate_class") for key in metadata):
         return False
     label = str(metadata.get("waiting_for") or "").strip().lower()
     if label.startswith(_SELF_RELEASING_LABELS):
         return True
-    return label.startswith("external_review:") and bool(_PR_STATE_PROBE_RE.search(probe))
+    return label.startswith("external_review:") and _reads_only_pr_state(probe)
 
 
 def transform_post(
@@ -356,9 +367,11 @@ def transform_post(
     ):
         post.metadata["wait_kind"] = "machine"
     # A probe releases the wait, so declare it a machine wait: left blank, task
-    # schema checks refuse the file. An explicit wait_kind always wins.
+    # schema checks refuse the file. An edit that names wait_kind (even to clear
+    # it) always wins.
     if (
         any(op == "set" and field in ("state", "probe") for op, field, _value in changes)
+        and not any(field == "wait_kind" for _op, field, _value in changes)
         and post.metadata.get("state") == "waiting"
         and not post.metadata.get("wait_kind")
         and _probe_releases_wait(post.metadata)
