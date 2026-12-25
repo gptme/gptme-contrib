@@ -77,7 +77,7 @@ def split_message(text: str, limit: int) -> list[str]:
             cut = room
         part = head + text[:cut]
         text = text[cut:].removeprefix("\n")
-        fences = re.findall(r"^```[^\n]*", part, re.MULTILINE)
+        fences = re.findall(r"^```[\w+-]{0,20}", part, re.MULTILINE)
         fence = fences[-1] if len(fences) % 2 else ""
         parts.append(f"{part}\n```" if fence else part)
     return parts
@@ -299,7 +299,10 @@ class AgentChats:
             nonlocal said
             if text:
                 said = True
-                await send(text)
+                try:
+                    await send(text)
+                except Exception:  # a lost message must not end the agent's work
+                    logger.exception("Could not send a reply")
 
         try:
             assert process.stdout

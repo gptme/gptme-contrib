@@ -39,6 +39,8 @@ def test_split_message_keeps_everything_and_reopens_code():
     assert all(part.count("```") % 2 == 0 for part in parts)
     assert "".join(parts).count("x = 1") == 100
     assert "".join(parts).replace("```py", "").count("y") == 300
+    one_line = "```" + "z" * 5000
+    assert all(len(part) <= 100 for part in split_message(one_line, 100))
 
 
 def test_split_tool_calls():
@@ -104,6 +106,23 @@ def test_reply_says_what_runs_and_hides_the_call(tmp_path, monkeypatch):
         "⚙️ bash: ls",
         "Done. Try:\n```bash\nls\n```",
     ]
+
+
+def test_a_failed_send_does_not_end_the_work(tmp_path, monkeypatch):
+    _fake_gptme(
+        tmp_path,
+        monkeypatch,
+        "say('assistant', 'first')\nsay('assistant', 'second')\n",
+    )
+    replies: list[str] = []
+
+    async def send(text: str) -> None:
+        if text == "first":
+            raise ConnectionError("chat server away")
+        replies.append(text)
+
+    asyncio.run(AgentChats("test", tmp_path).ask(1, "hi", send))
+    assert replies == ["second"]
 
 
 def test_error_is_told(tmp_path, monkeypatch):

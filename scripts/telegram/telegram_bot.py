@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#   "python-telegram-bot>=21.0",
+#   "python-telegram-bot[rate-limiter]>=21.0",
 #   "rich>=13.0.0",
 #   "python-dotenv",
 #   "gptme[telemetry] @ git+https://github.com/gptme/gptme.git",
@@ -89,6 +89,7 @@ def main() -> None:
         from telegram.constants import ChatAction, ParseMode
         from telegram.error import BadRequest, TelegramError
         from telegram.ext import (
+            AIORateLimiter,
             Application,
             CommandHandler,
             MessageHandler,
@@ -176,17 +177,14 @@ def main() -> None:
             if attachment is None:
                 return []
             name = getattr(attachment, "file_name", None)
-            try:
-                file = await attachment.get_file()
-                if not name:
-                    name = Path(file.file_path or "file").name
-                folder = chats.directory / "files" / str(chat_id)
-                folder.mkdir(parents=True, exist_ok=True)
-                path = folder / f"{message.message_id}-{safe_filename(name)}"
-                await file.download_to_drive(path)
-            except TelegramError as e:  # e.g. larger than the 20 MB bots may get
-                await message.reply_text(f"I couldn't download that file: {e}")
-                raise
+            # Fails for files over 20 MB; error_handler tells the user.
+            file = await attachment.get_file()
+            if not name:
+                name = Path(file.file_path or "file").name
+            folder = chats.directory / "files" / str(chat_id)
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"{message.message_id}-{safe_filename(name)}"
+            await file.download_to_drive(path)
             return [path]
 
         async def typing() -> None:
@@ -225,6 +223,7 @@ def main() -> None:
         .application_class(StoppingApplication)
         .token(token)
         .concurrent_updates(True)
+        .rate_limiter(AIORateLimiter(max_retries=3))  # many steps, many messages
         .build()
     )
     application.add_handler(CommandHandler(["start", "help"], help_command))
