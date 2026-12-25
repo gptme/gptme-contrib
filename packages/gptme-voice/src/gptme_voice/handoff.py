@@ -96,9 +96,9 @@ def get_valid_agents() -> frozenset[str]:
     if raw is None:
         if not _warned_unset_roster:
             _log.warning(
-                "GPTME_VOICE_AGENTS is not set — the handoff roster is empty "
-                "(lockdown): every handoff name is rejected. Configure "
-                "GPTME_VOICE_AGENTS for this deployment."
+                "GPTME_VOICE_AGENTS is not set, so cross-agent handoff is off "
+                "and every handoff name is rejected. With one agent nothing is "
+                "missing; for handoff, list every agent, including this one."
             )
             _warned_unset_roster = True
         return frozenset()

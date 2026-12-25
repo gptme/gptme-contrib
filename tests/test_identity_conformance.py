@@ -597,6 +597,7 @@ def test_voice_cli_identity(identity: Identity, declared: bool) -> None:
         """,
         env={
             "GPTME_VOICE_STATE_DIR": str(identity.workspace / "state" / "voice"),
+            "OPENAI_API_KEY": "unused",  # the server does not start without one
             # Ensure the voice server resolves to the test identity's name
             # rather than falling back to the deployment-specific default.
             "GPTME_VOICE_AGENT_NAME": identity.agent,

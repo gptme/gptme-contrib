@@ -99,7 +99,11 @@ def _probe_reporting(websocket, on_ai_transcript, on_user_transcript):
         on_user_transcript(text, item_id)
         # Keep a reference until sent (a bare task can be garbage-collected).
         task = asyncio.ensure_future(
-            _send({"type": "transcript", "role": "user", "text": text})
+            _send(
+                {"type": "transcript", "role": "user", "text": text}
+                # Grok repeats a turn as it grows; the id lets the page update it.
+                | ({"id": item_id} if item_id else {})
+            )
         )
         pending.add(task)
         task.add_done_callback(pending.discard)
@@ -416,11 +420,13 @@ async def _handle_browser_call(
             on_ai_transcript, on_user_transcript = _notify_after(
                 live_sink, on_ai_transcript, on_user_transcript
             )
-        wrap_result = None
-        if probe:
-            on_ai_transcript, on_user_transcript, wrap_result = _probe_reporting(
-                websocket, on_ai_transcript, on_user_transcript
-            )
+        # Every browser call shows its turns (the /browser page has a box for
+        # them, and the webui ignores types it does not know); only a probe
+        # also gets its tool results.
+        on_ai_transcript, on_user_transcript, probe_wrap = _probe_reporting(
+            websocket, on_ai_transcript, on_user_transcript
+        )
+        wrap_result = probe_wrap if probe else None
         if gateway is not None:
             # Bound what one reply can bill so the cloud credit hold can be
             # sized against it. Only the OpenAI GA session shape sends these.
@@ -472,9 +478,14 @@ async def _handle_browser_call(
         realtime_client.on_function_call = tool_bridge.handle_function_call
         # A rejected session.update must end the call instead of leaving
         # the caller with an unconfigured (or silent) provider session.
-        realtime_client.on_session_failed = _srv._hangup_on_session_failure(
-            _browser_hangup
-        )
+        hangup_after_failure = _srv._hangup_on_session_failure(_browser_hangup)
+
+        async def _on_session_failed(reason: str) -> None:
+            if gateway is None:
+                await _send_error(websocket, reason)
+            await hangup_after_failure(reason)
+
+        realtime_client.on_session_failed = _on_session_failed
 
         if gateway is not None:
             realtime_client.max_reply_audio_bytes = _gw.reply_audio_byte_budget(
@@ -580,11 +591,24 @@ async def _handle_browser_call(
     except WebSocketDisconnect:
         pass
     except RuntimeError as exc:
-        if "not connected" not in str(exc).lower():
+        msg = str(exc).lower()
+        if "websocket is not connected" in msg:
+            _srv.logger.debug(
+                "Browser websocket already closed before receive: %s", exc
+            )
+        elif "not connected" in msg:
+            # The page tells the user to read the server log, so say why here.
+            _srv.logger.warning("Realtime provider disconnected: %s", exc)
+            if gateway is None:
+                await _send_error(websocket, str(exc))
+        else:
+            if gateway is None:
+                await _send_error(websocket, str(exc))
             raise
-        _srv.logger.debug("Browser websocket already closed before receive: %s", exc)
     except Exception as e:
         _srv.logger.exception("Error handling browser connection: %s", e)
+        if gateway is None:
+            await _send_error(websocket, str(e))
     finally:
         if resumable is not None:
             resumable.end()  # before teardown: no rejoining a call being closed
@@ -750,6 +774,22 @@ async def _close_revoked(websocket) -> None:
         await websocket.close(code=1008)
     except RuntimeError:
         pass  # already closed
+
+
+async def _send_error(websocket, reason: str) -> None:
+    """Tell the page why its call failed; otherwise only the log knows."""
+    # Our own words only: *reason* may hold part of the key, or a path or URL, and
+    # whoever reaches the port can open the page.
+    if "api key" in reason.lower().replace("_", " ") or "HTTP 401" in reason:
+        message = (
+            "The voice provider refused the API key. Check it and restart the server."
+        )
+    else:
+        message = "The call failed. The server log says why."
+    try:
+        await websocket.send_text(json.dumps({"type": "error", "message": message}))
+    except Exception:
+        pass  # the browser may already be gone
 
 
 async def _close_billing(websocket, reason: str) -> None:

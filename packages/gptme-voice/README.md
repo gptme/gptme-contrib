@@ -9,6 +9,42 @@ reads files, checks tasks and runs commands in its workspace.
 integrations (Twilio phone calls, callbacks, cross-agent handoff, physical
 "body" control). The core path is a local mic or phone conversation.
 
+## Quickstart: talk to your agent in the browser
+
+You need [uv](https://docs.astral.sh/uv/)
+(`curl -LsSf https://astral.sh/uv/install.sh | sh`), an OpenAI API key, and an
+agent workspace. No agent yet? Take the template:
+`git clone --recurse-submodules https://github.com/gptme/gptme-agent-template`.
+
+```bash
+git clone https://github.com/gptme/gptme-contrib && cd gptme-contrib
+uv sync --python 3.12 --package gptme-voice
+OPENAI_API_KEY=sk-... uv run --no-sync gptme-voice-server --host 127.0.0.1 --enable-browser-transport --workspace /path/to/agent
+```
+
+Open <http://localhost:8080/browser>, click **Connect**, allow the microphone,
+wait for "Connected — speak freely", and ask "What is on my task list?". You can
+talk over the agent to interrupt it; use headphones if it interrupts itself
+because the microphone hears it. Say goodbye or click **Disconnect** to hang up.
+
+- **It can act.** The agent answers questions about the workspace and does small
+  jobs by running gptme there, without asking for confirmation. Anyone who can
+  reach the port can use it, so keep `--host 127.0.0.1` unless you mean to share
+  it (the default is all interfaces).
+- **What it costs.** The call is billed by OpenAI's Realtime API; each lookup or
+  job is also a gptme session with gptme's default model (or Claude Haiku when
+  `OPENROUTER_API_KEY` is set). To pick a cheaper one, see
+  `GPTME_VOICE_SUBAGENT_MODEL` below.
+- **If something is missing**, the server or the page says so: no key, a refused
+  key, no such workspace, port in use, no microphone. Browsers give a page the
+  microphone only on `localhost` or over https.
+- **Your `gptme.toml` settings.** Prompt files load as they are. If the agent's
+  `gptme.toml` sets `[env]`, MCP servers or plugins, run `gptme` once in the
+  workspace and approve them; until then its jobs run without them.
+- **After you hang up**, the call's transcript is in
+  `/tmp/gptme-voice-call-state/archive/` (`GPTME_VOICE_STATE_DIR` moves it),
+  and each job is a normal gptme conversation.
+
 ## How it fits
 
 - Runs next to an agent workspace (a repo with `gptme.toml`, for example one
@@ -53,17 +89,20 @@ integrations (Twilio phone calls, callbacks, cross-agent handoff, physical
 ## Install
 
 `gptme-voice` depends on workspace-only packages (`gptme-body-protocol`), so
-install it from a gptme-contrib checkout with uv:
+install it from a gptme-contrib checkout, with the extras you need:
 
 ```bash
-git clone https://github.com/gptme/gptme-contrib
-cd gptme-contrib
-uv sync --package gptme-voice                  # server + phone
-uv sync --package gptme-voice --extra local    # + PyAudio for gptme-voice-client
-uv sync --package gptme-voice --extra body     # + MAVSDK for drone/rover bodies
+uv sync --python 3.12 --package gptme-voice                  # server + phone
+uv sync --python 3.12 --package gptme-voice --extra local    # + PyAudio for gptme-voice-client
+uv sync --python 3.12 --package gptme-voice --extra body     # + MAVSDK for drone/rover bodies
 ```
 
-PyAudio needs PortAudio headers (`portaudio19-dev` on Debian/Ubuntu).
+Keep `--python 3.12`: without it uv picks the newest Python it can download
+(3.15 at the time of writing), several dependencies have no wheels for it, and
+the sync stops with `No such file or directory: 'cc'`.
+The commands are installed in `.venv`, so run them with `uv run` from the
+checkout, as below. PyAudio needs PortAudio headers (`portaudio19-dev` on
+Debian/Ubuntu).
 
 ### API keys
 
@@ -80,14 +119,14 @@ export them if gptme already has them:
   (`GPTME_VOICE_GATEWAY_REDEEM_URL` / `GPTME_VOICE_GATEWAY_USAGE_URL`): GPT-Live
   reports no per-reply usage and cannot cancel a reply that exceeds the cap.
 
-## Quickstart: talk to your agent locally
+## Talk without a browser (local mic client)
 
 ```bash
 # Terminal 1: start the server (auto-detects the agent workspace, see below)
-gptme-voice-server --workspace /path/to/agent-repo
+uv run --no-sync gptme-voice-server --workspace /path/to/agent-repo
 
 # Terminal 2: local mic/speaker client (needs the `local` extra)
-gptme-voice-client
+uv run --no-sync gptme-voice-client
 ```
 
 Use headphones. The local client mutes the mic while audio plays to avoid a
@@ -291,7 +330,7 @@ emits one JSONL `utterance_trace` with `asr_ms` (speech stopped → transcript),
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `GPTME_VOICE_SUBAGENT_MODEL_FAST` / `_SMART` | `openrouter/anthropic/claude-haiku-4.5` / gptme default | Subagent models (`GPTME_VOICE_SUBAGENT_MODEL` sets both) |
+| `GPTME_VOICE_SUBAGENT_MODEL_FAST` / `_SMART` | `openrouter/anthropic/claude-haiku-4.5` with an `OPENROUTER_API_KEY`, else gptme default / gptme default | Subagent models (`GPTME_VOICE_SUBAGENT_MODEL` sets both) |
 | `GPTME_VOICE_SUBAGENT_TIMEOUT_FAST_SECONDS` / `_SMART_SECONDS` | `60` / `120` | Subagent timeouts |
 | `GPTME_VOICE_SUBAGENT_PATH` | `gptme` on `PATH` | gptme binary used for subagents |
 | `GPTME_VOICE_SUBAGENT_LOG_NAME_MODE` | automatic for `gptme`, off for custom paths | Set `flags` for a custom binary/wrapper that accepts and forwards `--name`. This enables recorded subagent log links; otherwise custom wrappers keep their existing argv and records omit the uncreated log link |
