@@ -59,6 +59,17 @@ def _patch(*lines: str) -> str:
         [" @click.option(", '     "--days",', '-    "-d",', " )"],
         # a change outside the decorator that follows one
         [' @click.command("run")', "-def main():", "+def main(x):"],
+        # a keyword added to, or taken from, an option whose first line is unchanged
+        [" @click.option(", '     "--days",', "+    show_default=True,", " )"],
+        [" @click.option(", '     "--days",', "-    show_default=True,", " )"],
+        # the same, where the hunk ends before the call does
+        [
+            " @click.option(",
+            '     "--days",',
+            "+    show_default=True,",
+            "     type=int,",
+            '     help="Days (0 = all)",',
+        ],
         # a change in the body below a complete decorator
         [" @click.command()", " def cmd():", "-    x = 1", "+    y = 2"],
     ],
@@ -112,6 +123,17 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
         ],
         # a new alias inside a multiline decorator
         [" @click.option(", '     "--days",', '+    "-d",', " )"],
+        # a parenthesis in a string or a comment does not end the call
+        [
+            " @click.option(",
+            '     "--days",  # was :)',
+            '     help="smile :)",',
+            "+    hidden=False,",
+            " )",
+        ],
+        [" @click.option(", "     # :)", '+    "-d",', '     "--days",', " )"],
+        # a new alias, where the hunk ends before the call does
+        [" @click.option(", '+    "-d",', '     "--days",', "     type=int,"],
         # the scan passes a decorator that closed before the changed line
         [
             " @click.option(",

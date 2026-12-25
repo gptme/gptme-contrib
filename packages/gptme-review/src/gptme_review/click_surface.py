@@ -33,36 +33,13 @@ def _decorator_kind(line: str) -> str | None:
     return _kind(line)
 
 
-def _enclosing_decorator(lines: list[str], index: int, other: str) -> int | None:
-    """Start index of the multiline click decorator whose call spans `index`.
+def _parse(kind: str, lines: list[str]) -> tuple[_Decorator, int]:
+    """Read the decorator that starts at `lines[0]`, one side of a hunk.
 
-    A change to one argument of a decorator that is split over several lines
-    (a renamed option, an added alias) carries no `@click.` on the changed
-    line. It still belongs to the decorator above it.
+    Also returns how many lines its call spans.
     """
-    for start in range(index - 1, -1, -1):
-        if lines[start].startswith(other):
-            continue
-        if _decorator_kind(lines[start]) is None:
-            continue
-        depth = 0
-        for text in lines[start : index + 1]:
-            if text.startswith(other):
-                continue
-            depth += text.count("(") - text.count(")")
-            if depth <= 0:
-                break  # the call closed before the changed line
-        if depth > 0:
-            return start
-        # That decorator's call closed before the changed line; an earlier one
-        # may still be open over it.
-    return None
-
-
-def _parse(kind: str, lines: list[str]) -> _Decorator:
-    """Read the decorator that starts at `lines[0]`, one side of a hunk."""
-    unreadable = _Decorator(kind, frozenset(), "")
     source = lines[0][lines[0].index("@click.") + 1 :]
+    call: ast.expr | None = None
     end = 1
     while True:
         try:
@@ -70,11 +47,18 @@ def _parse(kind: str, lines: list[str]) -> _Decorator:
             break
         except (SyntaxError, ValueError):
             if end == len(lines):
-                return unreadable
+                break
             source += "\n" + lines[end]
             end += 1
+    if call is None:
+        # The hunk ends inside the call. What it cuts off is unchanged.
+        try:
+            call = ast.parse(source + "\n)", mode="eval").body
+        except (SyntaxError, ValueError):
+            pass
+    unreadable = _Decorator(kind, frozenset(), "")
     if not isinstance(call, ast.Call):
-        return unreadable
+        return unreadable, end
     keywords = {kw.arg: kw.value for kw in call.keywords}
     args = list(call.args)
     if kind == "command":
@@ -85,20 +69,33 @@ def _parse(kind: str, lines: list[str]) -> _Decorator:
         if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
     }
     if None in keywords or len(names) != len(args):
-        return unreadable
+        return unreadable, end
     if kind == "command" and not args:
         # Click takes the name from the function.
         found = next((m for m in map(_DEF_RE.match, lines[end:]) if m), None)
         names = {f"def {found[1]}"} if found else set()
     hidden = keywords.get("hidden")
-    return _Decorator(kind, frozenset(names), ast.dump(hidden) if hidden else "")
+    return _Decorator(kind, frozenset(names), ast.dump(hidden) if hidden else ""), end
+
+
+def _decorators(lines: list[str], other: str) -> dict[int, tuple[_Decorator, int]]:
+    """Each decorator on one side of a hunk: start index -> (it, last index)."""
+    indexes = [i for i, line in enumerate(lines) if not line.startswith(other)]
+    side = [lines[i][1:] for i in indexes]
+    found = {}
+    for pos, start in enumerate(indexes):
+        if kind := _decorator_kind(lines[start]):
+            decorator, span = _parse(kind, side[pos:])
+            found[start] = decorator, indexes[pos + span - 1]
+    return found
 
 
 def _hunk_adds_surface(lines: list[str]) -> bool:
     lines = [line for line in lines if not line.startswith("\\")]
+    sides = {"+": _decorators(lines, "-"), "-": _decorators(lines, "+")}
     removed: list[_Decorator] = []
     added: list[_Decorator] = []
-    seen: dict[str, set[int]] = {"+": set(), "-": set()}
+    seen: set[int] = set()
     for i, line in enumerate([*lines, " "]):
         sign = line[:1]
         if sign not in ("+", "-"):
@@ -119,26 +116,23 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
                 removed.remove(old)
             removed, added = [], []
             continue
-        other = "-" if sign == "+" else "+"
-        start = i
-        kind = _decorator_kind(line)
-        if kind is None:
+        if "@click." in line and i not in sides[sign]:
             # A commented-out decorator is no surface, and bringing one back is
             # new surface; neither has a call of its own.
-            if "@click." in line:
-                continue
-            enclosing = _enclosing_decorator(lines, i, other)
-            if enclosing is None:
-                continue
-            start = enclosing
-            kind = _decorator_kind(lines[start])
-            if kind is None:
-                continue
-        if start in seen[sign]:
-            continue  # one decorator, several changed arguments
-        seen[sign].add(start)
-        side = [text[1:] for text in lines[start:] if not text.startswith(other)]
-        (added if sign == "+" else removed).append(_parse(kind, side))
+            continue
+        # A changed argument carries no `@click.`; it belongs to the innermost
+        # decorator whose call spans it.
+        start = max(
+            (s for s, (_, last) in sides[sign].items() if s <= i <= last), default=None
+        )
+        if start is None or start in seen:
+            continue  # outside any decorator, or one with several changed lines
+        seen.add(start)
+        # An unchanged first line starts the decorator on both sides.
+        if start in sides["+"]:
+            added.append(sides["+"][start][0])
+        if start in sides["-"]:
+            removed.append(sides["-"][start][0])
     return False
 
 
