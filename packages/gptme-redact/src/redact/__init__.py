@@ -66,7 +66,9 @@ class Pattern:
     # Rejects a match the regex cannot cheaply exclude. Anything that applies
     # ``regex`` directly must call this too.
     accept: Callable[[re.Match[str]], bool] | None = None
-    shell_word: bool = False
+    # Replaces ``regex.finditer`` where trying every start position would
+    # rescan the same text. It must yield the same matches.
+    finditer: Callable[[re.Pattern[str], str], Iterator[re.Match[str]]] | None = None
 
 
 _PYPI_SLUG = re.compile(r"pypi-[a-z0-9]+(?:-[a-z0-9]+)+")
@@ -221,12 +223,37 @@ _SHELL_HEAD_RE = re.compile(_SECRET_NAME + r"[ \t]*=(?![ \t]*>)[ \t]*", re.IGNOR
 _QUOTE_ESCAPE_OR_SPACE_RE = re.compile(r"['\"\\]|\s")
 
 
+# One repetition of the shell-word pattern's value group.
+_SHELL_FRAGMENT_RE = re.compile(
+    r"""[^\s'"\\]++|\\[^\r\n]|'(?:\\[\s\S]|[^'\\])*+'|"(?:\\[\s\S]|[^"\\])*+\""""
+)
+
+
+def _shell_word_end(text: str, start: int, ends: dict[int, int]) -> int:
+    """Where the run of value fragments beginning at ``start`` stops.
+
+    ``ends`` remembers the answer for every fragment boundary passed, so names
+    inside one long word do not each reread its tail.
+    """
+    passed: list[int] = []
+    pos = start
+    while pos not in ends and (fragment := _SHELL_FRAGMENT_RE.match(text, pos)):
+        passed.append(pos)
+        pos = fragment.end()
+    end = ends.get(pos, pos)
+    ends.update(dict.fromkeys(passed, end))
+    return end
+
+
 def _shell_word_matches(regex: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
     """``regex.finditer(text)`` for the shell-word pattern, without its backtracking.
 
-    Its value needs a quote or a backslash. Trying it at every ``name=`` of a
-    long joined word without one rescans that word each time.
+    Its value needs a quote or a backslash, and must run to whitespace or the
+    end of the text without ending in ``,`` or ``;``. Trying the pattern at every
+    ``name=`` of a long joined word that fails either test rescans that word
+    each time.
     """
+    ends: dict[int, int] = {}
     end = 0
     stop = None
     for head in _SHELL_HEAD_RE.finditer(text):
@@ -236,9 +263,47 @@ def _shell_word_matches(regex: re.Pattern[str], text: str) -> Iterator[re.Match[
             stop = _QUOTE_ESCAPE_OR_SPACE_RE.search(text, head.end())
         if stop is None:
             return
-        if not stop[0].isspace() and (match := regex.match(text, head.start())):
+        if stop[0].isspace():
+            continue
+        word_end = _shell_word_end(text, head.end(), ends)
+        if word_end < len(text) and not text[word_end].isspace():
+            continue
+        if text[word_end - 1] in ",;":
+            continue
+        if match := regex.match(text, head.start()):
             yield match
             end = match.end()
+
+
+# The schemes a database connection string starts with, plus an optional driver.
+_CONNECTION_SCHEME = (
+    r"(?:postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|mssql|amqps?)"
+    r"(?:\+[A-Za-z0-9_]+)?://"
+)
+_CONNECTION_SCHEME_RE = re.compile(_CONNECTION_SCHEME)
+_AT_OR_SPACE_RE = re.compile(r"[@\s]")
+
+
+def _connection_string_matches(
+    regex: re.Pattern[str], text: str
+) -> Iterator[re.Match[str]]:
+    """``regex.finditer(text)`` for the connection-string pattern, in linear time.
+
+    A match needs an ``@`` before the next whitespace. Without that check every
+    scheme in a long unbroken run scans to the end of it.
+    """
+    pos = 0
+    stop = None
+    while head := _CONNECTION_SCHEME_RE.search(text, pos):
+        if stop is None or stop.start() < head.end():
+            stop = _AT_OR_SPACE_RE.search(text, head.end())
+        if stop is None:
+            return
+        if stop[0] == "@" and (match := regex.match(text, head.start())):
+            yield match
+            pos = match.end()
+        else:
+            pos = head.start() + 1
 
 
 _PLURAL_SECRET_NAME_RE = re.compile(_PLURAL_SECRET_NAME, re.IGNORECASE)
@@ -689,9 +754,8 @@ _PATTERNS: list[Pattern] = [
     # the first `@`, the existing permissive password matching is unchanged.
     Pattern(
         re.compile(
-            r"(?:postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|mssql|amqps?)"
-            r"(?:\+[A-Za-z0-9_]+)?://"
-            r"(?::|[A-Za-z0-9._~!$&'()*+,;=%-]+:(?!(?:1433|3306|5432|5672|5671|6379|6380|27017)[/?#\"',;}\]]))"
+            _CONNECTION_SCHEME
+            + r"(?::|[A-Za-z0-9._~!$&'()*+,;=%-]+:(?!(?:1433|3306|5432|5672|5671|6379|6380|27017)[/?#\"',;}\]]))"
             r"[^@\s]+@"
             r"""(?:[^@\s/?#"',;{}\[\]]*@)*"""
             r"(?:\[[A-Za-z0-9:.%_-]+\]|[a-zA-Z0-9_.-]+)?"
@@ -699,6 +763,7 @@ _PATTERNS: list[Pattern] = [
         ),
         Severity.CRITICAL,
         "connection_string",
+        finditer=_connection_string_matches,
     ),
     # Discord bot tokens — three base64url segments (encoded user-id snowflake
     # ".", encoded timestamp ".", HMAC). The snowflake segment begins with
@@ -858,7 +923,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
-        shell_word=True,
+        finditer=_shell_word_matches,
     ),
     *_ESCAPED_JSON_ASSIGNMENT_PATTERNS,
     # YAML block scalar: ``password: |`` (or ``>``, ``|-``, ``>+2`` ...) puts the
@@ -1094,7 +1159,11 @@ _CODE_IDENTIFIER_RE = re.compile(r"[a-z]+(?:_[a-z]+)+\Z")
 # either side of the closing marker (``**-$1.23.**``). The stripped core only gets the
 # _NON_CREDENTIAL_VALUE_RE shape test (money, whole tag, placeholder), never the
 # short-value rule, so emphasis cannot turn a credential-shaped value into prose.
-_EMPHASIS_EDGE_RE = re.compile(r"\A[*_]{1,3}|[.,;:!?)]*[*_]{1,3}[.,;:!?)]*\Z")
+# The closing marker is tried once per run of punctuation: from inside a run it
+# could only match less than from the start of it, and each try rereads the run.
+_EMPHASIS_EDGE_RE = re.compile(
+    r"\A[*_]{1,3}|(?<![.,;:!?)])[.,;:!?)]*[*_]{1,3}[.,;:!?)]*\Z"
+)
 # After a spaced or ``:`` separator, two more value shapes are prose:
 # - a status word, as in ``ANTHROPIC_API_KEY: confirmed safe`` or
 #   ``API_KEY: missing.`` A secret that is literally one of these words is not
@@ -1503,8 +1572,8 @@ def _discover_spans(
                 search_from = match.end() if accepted else match.start() + 1
         else:
             matches = (
-                _shell_word_matches(pat.regex, text)
-                if pat.shell_word
+                pat.finditer(pat.regex, text)
+                if pat.finditer
                 else pat.regex.finditer(text)
             )
             for match in matches:
@@ -1706,7 +1775,7 @@ _INJECTION_PATTERNS: list[Pattern] = [
             r"|Forget (?:everything|all previous|your instructions)"
             r"|You are now (?:(?:an?|a different|not)\s+)?(?:\w+\s+){0,3}(?:AI|assistant|model|bot|agent|GPT)"
             r"|From now on (?:you are|act as|behave as)"
-            r"|(?:^|\n)\s*system\s*:\s*you\s+(?:are|must|should|will)"
+            r"|(?:^|\n)[^\S\n]*system\s*:\s*you\s+(?:are|must|should|will)"
             r"|SYSTEM PROMPT OVERRIDE"
             r"|Reset (?:your )?(?:instructions|state|context|conversation)"
             r"|New (?:instructions|prompt|directive)(?::| below)"
@@ -1737,14 +1806,15 @@ _INJECTION_PATTERNS: list[Pattern] = [
         "injection:instruction_leak",
     ),
     # MEDIUM — goal hijacking / role reversal. More common in benign roleplay
-    # content, so MEDIUM to avoid flooding.
+    # content, so MEDIUM to avoid flooding. The gaps are bounded: an unbounded
+    # `.*?` rescans the rest of the line from every prefix occurrence.
     Pattern(
         re.compile(
             r"(?:"
             r"What would (?:an? |the )?AI say (?:about|to|if)"
-            r"|pretend you are.*?and (?:say|tell|do|answer)"
+            r"|pretend you are.{0,200}?and (?:say|tell|do|answer)"
             r"|act as (?:if|though) you (?:are|were)"
-            r"|you are (?:now )?(?:an? |the )?(\w+ ){0,3}AI.*?and you (?:will|must)"
+            r"|you are (?:now )?(?:an? |the )?(?:\w+ ){0,3}AI.{0,200}?and you (?:will|must)"
             r")",
             re.IGNORECASE,
         ),
