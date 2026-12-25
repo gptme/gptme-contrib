@@ -65,6 +65,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release_copy import (  # type: ignore[import-not-found]  # noqa: E402
     CopyUnavailable,
+    RateLimited,
     ReleaseCopy,
     fetch_copy,
     fetch_picture,
@@ -603,6 +604,9 @@ def _keep_words(
     save_state(state)
 
 
+_RATE_LIMITED = "rate-limited"
+
+
 def _load_copy(
     args: argparse.Namespace, tag: str
 ) -> tuple[ReleaseCopy | None, list[str]]:
@@ -611,7 +615,7 @@ def _load_copy(
         copy = fetch_copy(args.copy_from, args.repo, tag)
     except CopyUnavailable as exc:
         print(f"{args.repo}#{tag}: editor's copy unusable: {exc}", file=sys.stderr)
-        return None, ["unusable"]
+        return None, [_RATE_LIMITED if isinstance(exc, RateLimited) else "unusable"]
     if copy and copy.post and weighted_length(copy.post) > MAX_TWEET:
         print(
             f"{args.repo}#{tag}: editor's post is too long "
@@ -701,10 +705,15 @@ def _is_news(args: argparse.Namespace, key: str, trouble: list[str]) -> bool:
 def _announce_with_editor(args: argparse.Namespace, rel: dict) -> int:
     """Take the editor's copy if it is there, wait for it if it is early, else go on."""
     copy, trouble = _load_copy(args, rel["tagName"])
+    key = f"{args.repo}#{rel['tagName']}"
+    if trouble == [_RATE_LIMITED] and _is_announced(args, load_state().get(key, {})):
+        # Already out, and nothing learned about the editor's file: neither an alarm
+        # nor a reason to forget the trouble that is known.
+        return _post_or_wait(args, rel, copy)
     if copy and not _add_summary(args, rel, copy):
         trouble.append("summary")
     result = _post_or_wait(args, rel, copy)
-    return 1 if _is_news(args, f"{args.repo}#{rel['tagName']}", trouble) else result
+    return 1 if _is_news(args, key, trouble) else result
 
 
 def _post_or_wait(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None) -> int:
