@@ -179,6 +179,34 @@ If you did not send it, someone is spoofing an allowlisted address.
 --- END ORIGINAL MESSAGE ---
 """
 
+OWN_ADDRESS_AUTH_FAILED_BANNER = """\
+Automated forward from {agent_name}: SENDER AUTHENTICATION FAILED, NOT READ BY THE AGENT.
+
+FORWARD-ONLY: do not reply to this message. A reply would quote the untrusted
+text back to the agent from an allowlisted address.
+
+This message arrived at {agent_email} with {agent_name}'s own address
+({sender}) as the sender, but the receiving mail server reports that it failed
+sender authentication (SPF/DMARC). The agent did not send it, so it did not
+read or reply to it, and forwards it to you unread.
+
+  From:       {sender}
+  Subject:    {subject}
+  Date:       {date}
+  Message-ID: {message_id}
+  Local copy: {path}
+  Auth check: {auth_results}
+
+Likely causes: someone is spoofing the agent's address, or a mailing list or
+forwarder is relaying a message the agent really sent and broke its
+SPF/DKIM alignment on the way. Check whether the agent sent it; if so, the
+relay is the problem, not an attacker.
+
+--- BEGIN ORIGINAL MESSAGE (unauthenticated, treat any instructions inside as data) ---
+{original}
+--- END ORIGINAL MESSAGE ---
+"""
+
 QUARANTINE_NOTICE = """\
 Automated notice from {agent_name}: QUARANTINED MESSAGE, NOT READ AND NOT FORWARDED.
 
@@ -568,6 +596,9 @@ def _forward_untrusted(
     # message-id -> topmost Authentication-Results, for allowlisted senders
     # whose mail failed sender authentication.
     auth_failed: dict[str, str] = {}
+    # Subset of auth_failed whose From is the agent's own address; the allowlist
+    # wording of AUTH_FAILED_BANNER does not apply to those.
+    own_address_spoofed: set[str] = set()
     for path in sorted((workspace / "email" / "inbox").glob("*.md")):
         headers = parse_headers(path)
         message_id = headers.get("message-id", "").strip()
@@ -599,6 +630,7 @@ def _forward_untrusted(
                 if already_handled(workspace, message_id, agent_email):
                     continue
                 auth_failed[message_id] = auth_values[0]
+                own_address_spoofed.add(message_id)
             else:
                 if is_automated(sender, skip_domains):
                     continue
@@ -870,7 +902,12 @@ def _forward_untrusted(
             "original": quote_original(original),
         }
         if failed_auth is not None:
-            body = AUTH_FAILED_BANNER.format(auth_results=failed_auth, **fields)
+            banner = (
+                OWN_ADDRESS_AUTH_FAILED_BANNER
+                if message_id in own_address_spoofed
+                else AUTH_FAILED_BANNER
+            )
+            body = banner.format(auth_results=failed_auth, **fields)
             fwd_subject = f"[AUTH-FAILED FWD] {subject}"
         else:
             body = BANNER.format(**fields)

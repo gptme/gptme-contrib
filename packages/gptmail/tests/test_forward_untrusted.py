@@ -209,7 +209,12 @@ def test_auth_failed_own_address_sender_is_forwarded_with_its_banner(tmp_path, e
     assert code == 0
     assert "[auth failed]" in out and BODY_MARKER not in out
     assert [s[1] for s in recorder.sent] == ["[AUTH-FAILED FWD] Subject of forged-own.md"]
-    assert "dmarc=fail" in recorder.sent[0][2]
+    body = recorder.sent[0][2]
+    assert "dmarc=fail" in body
+    # Own-address banner, not the allowlisted-sender one (the agent's own
+    # address is not on EMAIL_ALLOWLIST and a Gmail alias hint would mislead).
+    assert "own address" in body
+    assert "which IS" not in body and "Send mail as" not in body
 
 
 def test_auth_failed_mail_already_replied_is_skipped(tmp_path, env):
