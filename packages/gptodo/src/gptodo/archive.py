@@ -50,6 +50,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
+from gptodo.frontmatter_compat import read_text_newline
 from gptodo.utils import EXCLUDED_TASK_DIRS, TaskInfo, load_tasks
 
 ARCHIVE_STATES: List[str] = ["done", "cancelled", "expired"]
@@ -521,7 +522,7 @@ def _move(src: Path, dest: Path, tasks_dir: Path, use_git: bool) -> Optional[str
     return None
 
 
-def _replace_text(path: Path, text: str) -> None:
+def _replace_text(path: Path, text: str, newline: str) -> None:
     """Write ``text`` to a temporary file next to ``path``, then replace ``path``.
 
     A failed write leaves the original file untouched.
@@ -529,7 +530,7 @@ def _replace_text(path: Path, text: str) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
             handle.write(text)
         os.chmod(tmp, path.stat().st_mode & 0o7777)
         os.replace(tmp, path)
@@ -618,11 +619,11 @@ def apply_archive(plan: ArchivePlan, tasks_dir: Path, *, repo_root: Optional[Pat
     for cand, dest, record in moved.values():
         plan.moved.append(record)
         try:
-            text = dest.read_text(encoding="utf-8")
+            text, newline = read_text_newline(dest)
             new_text = rebase_links(text, cand.task.path.parent, archive_dir, move_map, repo_root)
             if new_text == text:
                 continue
-            _replace_text(dest, new_text)
+            _replace_text(dest, new_text, newline)
         except OSError as exc:
             plan.errors.append({"id": record["id"], "error": f"moved, links not rebased: {exc}"})
             continue
@@ -659,13 +660,13 @@ def _relink_archived(
         ):
             continue
         try:
-            text = path.read_text(encoding="utf-8")
+            text, newline = read_text_newline(path)
             if not any(name in text for name in names):
                 continue
             new_text = rebase_links(text, path.parent, path.parent, move_map, repo_root)
             if new_text == text:
                 continue
-            _replace_text(path, new_text)
+            _replace_text(path, new_text, newline)
         except (OSError, UnicodeDecodeError) as exc:
             plan.errors.append(
                 {"id": path.stem, "error": f"links to moved tasks not updated in {rel}: {exc}"}
