@@ -59,6 +59,9 @@ from .task_stores import (
 
 logger = logging.getLogger(__name__)
 
+# Backwards-compatible alias for callers importing strip_markdown_inline from generate.
+strip_markdown_inline = markdown_plain
+
 
 def _highlight_code(code: str, lang: str, attrs: str) -> str:
     """Syntax-highlight a fenced code block using pygments."""

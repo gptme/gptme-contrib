@@ -30,7 +30,7 @@ def _problem(path: Path) -> str:
     if not parsed:
         return "empty frontmatter"
     if not isinstance(parsed, dict):
-        return "frontmatter is not a list of fields"
+        return "frontmatter is not key: value fields"
     return "could not be loaded"  # readable here, but not for gptodo
 
 
