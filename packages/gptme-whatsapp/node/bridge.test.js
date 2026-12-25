@@ -1,9 +1,9 @@
-import { test } from 'node:test';
+import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-    readFileSync, mkdtempSync, writeFileSync, existsSync,
+    readFileSync, mkdtempSync, writeFileSync, existsSync, rmSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,11 +12,24 @@ import { extractReply } from './gptme-reply.js';
 import { createKeyedQueue } from './serial-queue.js';
 import { sessionArgs, sessionName } from './claude-session.js';
 
+const tempDirs = [];
+function makeTempDir(prefix) {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+}
+
+afterEach(() => {
+    while (tempDirs.length > 0) {
+        rmSync(tempDirs.pop(), { recursive: true, force: true });
+    }
+});
+
 // Exercise the actual bridge functions without installing Chromium or contacting
 // WhatsApp. Only imports and `process` are replaced; the message handler,
 // callGptme and spawnAndCapture run unchanged.
 function bridge(env = {}, overrides = {}) {
-    const logs = mkdtempSync(join(tmpdir(), 'whatsapp-bridge-'));
+    const logs = makeTempDir('whatsapp-bridge-');
     const environment = { HOME: logs, GPTME_AGENT: 'test', GPTME_LOGS_HOME: logs, ...env };
     const children = [];
     const timers = new Set();
@@ -151,7 +164,7 @@ test('a timed-out run that never closes is abandoned after the grace period', as
 test('a timeout also kills what a wrapper command started', {
     skip: process.platform === 'win32', timeout: 10_000,
 }, async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'whatsapp-wrapper-'));
+    const dir = makeTempDir('whatsapp-wrapper-');
     const wrapper = join(dir, 'gptme-wrapper');
     const pidFile = join(dir, 'agent.pid');
     // The background sleep inherits stdout/stderr, like gptme under a wrapper.
@@ -168,10 +181,12 @@ test('a timeout also kills what a wrapper command started', {
     );
     const agentPid = () => (existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : 0);
     t.after(() => {
-        if (!agentPid()) return;
-        try {
-            process.kill(agentPid(), 'SIGKILL');
-        } catch { /* already gone */ }
+        if (agentPid()) {
+            try {
+                process.kill(agentPid(), 'SIGKILL');
+            } catch { /* already gone */ }
+        }
+        rmSync(dir, { recursive: true, force: true });
     });
     const reply = context.callGptme('123', 'hi');
     while (!agentPid()) await new Promise((resolve) => setTimeout(resolve, 10));
@@ -194,7 +209,7 @@ test('shutdown signals are forwarded to running agent process groups', async () 
 });
 
 test('gptme runs with structured JSON stdout', async () => {
-    const workspace = mkdtempSync(join(tmpdir(), 'whatsapp-agent-'));
+    const workspace = makeTempDir('whatsapp-agent-');
     const { context, children } = bridge({ AGENT_WORKSPACE: workspace });
     const reply = context.callGptme('123', 'hi');
     await tick();
@@ -264,7 +279,7 @@ test('the bridge refuses to start when gptme is not found', () => {
 test('a workspace-relative wrapper works for both the probe and message runs', {
     skip: process.platform === 'win32', timeout: 10_000,
 }, async () => {
-    const workspace = mkdtempSync(join(tmpdir(), 'whatsapp-relative-wrapper-'));
+    const workspace = makeTempDir('whatsapp-relative-wrapper-');
     writeFileSync(join(workspace, 'gptme-wrapper'), `#!/bin/sh
 if [ "$1" = "--help" ]; then
     echo '--output-format [text|json]'
