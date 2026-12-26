@@ -138,6 +138,13 @@ def index_command(
     click.echo(f"Index: {session_index.default_index_path()}")
 
 
+def _note_stale() -> None:
+    """Tell the user an older index answered, until a rebuild replaces it."""
+    note = session_index.stale_index_note()
+    if note:
+        click.echo(note, err=True)
+
+
 @click.command("read")
 @click.argument("ref")
 @click.option("--around", type=click.IntRange(min=0), default=None, help="Turn to center on")
@@ -183,6 +190,7 @@ def read_command(
         )
     except SessionIndexError as exc:
         raise click.ClickException(_safe(str(exc)))
+    _note_stale()
     # Trim from the edges inwards so the centered turn survives the output cap.
     _, cited = session_index.parse_citation(ref)
     center = around if around is not None else (cited or 0)
@@ -256,6 +264,7 @@ def sql_command(query: str, limit: int, max_chars: int, as_json: bool) -> None:
         columns, rows, truncated = session_index.run_sql(query, limit=limit, max_chars=max_chars)
     except SessionIndexError as exc:
         raise click.ClickException(str(exc))
+    _note_stale()
     printed: list[list[Any]] = []
     used = 0
     for row in rows:
@@ -286,6 +295,7 @@ def schema_command(as_json: bool) -> None:
         tables = session_index.describe()
     except SessionIndexError as exc:
         raise click.ClickException(str(exc))
+    _note_stale()
     for table in tables:
         for sample in table.get("samples", ()):
             for name, value in sample.items():
@@ -400,6 +410,7 @@ def refs_command(
             hits = session_index.refs_of(session_id, min_action=min_act, since=since_iso)
         except SessionIndexError as exc:
             raise click.ClickException(_safe(str(exc)))
+        _note_stale()
         if as_json:
             click.echo(json.dumps([dataclasses.asdict(h) for h in hits], indent=2))
             return
@@ -445,6 +456,7 @@ def refs_command(
                 )
     except SessionIndexError as exc:
         raise click.ClickException(_safe(str(exc)))
+    _note_stale()
 
     if as_json:
         click.echo(

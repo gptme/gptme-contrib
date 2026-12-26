@@ -646,7 +646,7 @@ def search(
         gptme-sessions search "refactor" --file src/mymodule.py
     """
     from .search import search_sessions, strip_controls
-    from .session_index import IndexMissing, search_index
+    from .session_index import IndexMissing, search_index, stale_index_note
 
     results = None
     if not (scan or case_sensitive):
@@ -665,6 +665,9 @@ def search(
             click.echo(f"{exc} (scanning instead)", err=True)
         else:
             results = found.results
+            note = stale_index_note()
+            if note:
+                click.echo(note, err=True)
             click.echo(
                 f"Searched the index for {query!r} (updated {found.updated_at or 'never'})",
                 err=True,
