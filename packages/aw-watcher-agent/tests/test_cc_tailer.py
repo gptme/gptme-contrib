@@ -9,10 +9,12 @@ from aw_watcher_agent import cc_tailer, core
 from aw_watcher_agent.client import AWClient
 
 
-def _row(ts: str, *, sid: str = "s1", cwd: str = "/work/proj", **extra) -> str:
+def _row(
+    ts: str, *, sid: str = "s1", cwd: str = "/work/proj", ensure_ascii: bool = True, **extra
+) -> str:
     rec = {"type": "user", "timestamp": ts, "sessionId": sid, "cwd": cwd}
     rec.update(extra)
-    return json.dumps(rec)
+    return json.dumps(rec, ensure_ascii=ensure_ascii)
 
 
 def _dt(ts: str) -> datetime:
@@ -573,6 +575,7 @@ def test_shared_reader_parity_over_recorded_transcript_shape(tmp_path, monkeypat
             sid="sess-2",
             cwd="/work/repo",
             uuid="u3",
+            ensure_ascii=False,
             message={"content": "line1\u2028line2"},
         ),
         json.dumps(
@@ -590,6 +593,9 @@ def test_shared_reader_parity_over_recorded_transcript_shape(tmp_path, monkeypat
         _row("2026-11-10T11:00:00Z", sid="sess-2", cwd="/work/repo2", uuid="u5"),
         _row("2026-11-10T11:04:00Z", sid="sess-2", cwd="/work/repo2", type="assistant", uuid="u6"),
     ]
+
+    # Exercise the literal separator emitted by JSON.stringify, not an ASCII escape.
+    assert b"\xe2\x80\xa8" in rows[3].encode("utf-8")
 
     # Without owner: all three blocks (sess-1 + two sess-2 blocks)
     unowned = cc_tailer.parse_session(rows)
