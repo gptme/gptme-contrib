@@ -156,6 +156,8 @@ def test_unsafe_workspace_changes_are_refused_by_gate(pristine, code):
     ids=["fifo", "dotgit", "nested-dotgit-case", "unreadable-dir"],
 )
 def test_special_or_git_entries_fail_closed_without_hanging(pristine, code):
+    if "chmod" in code and os.geteuid() == 0:
+        pytest.skip("root ignores directory modes, so the dir stays readable")
     start = time.monotonic()
     with pytest.raises(GenerationError):
         run_generation(pristine, agent(code))

@@ -47,6 +47,8 @@ STATUS_KEYS = frozenset({"status", "exit_code", "base_sha", "requests_used"})
 MAX_STATUS_BYTES = 4096
 MAX_PATCH_BYTES = 4_000_000
 MAX_PROMPT_CHARS = 64_000
+# One argv entry may not exceed 128 KiB (MAX_ARG_STRLEN); 4-byte chars would.
+MAX_PROMPT_BYTES = 100_000
 SOCKET_INSIDE = "/run/llm.sock"
 FORWARD_PORT = 18080
 
@@ -237,7 +239,8 @@ def issue_prompt(event: dict) -> str:
     if not isinstance(number, int) or not isinstance(title, str):
         raise JobError("event payload has a malformed issue")
     text = f"Resolve issue #{number}: {title}\n\n{body}"
-    return text[:MAX_PROMPT_CHARS]
+    text = text[:MAX_PROMPT_CHARS]
+    return text.encode()[:MAX_PROMPT_BYTES].decode(errors="ignore")
 
 
 def _cli_generate(args: argparse.Namespace) -> int:

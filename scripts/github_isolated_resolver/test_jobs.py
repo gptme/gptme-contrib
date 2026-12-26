@@ -229,6 +229,13 @@ def test_issue_prompt_is_agent_input_only():
     assert jobs.issue_prompt(ev) == "Resolve issue #7: Crash\n\n@/etc/passwd /shell"
     long = {"issue": {"number": 7, "title": "t", "body": "x" * 100_000}}
     assert len(jobs.issue_prompt(long)) == jobs.MAX_PROMPT_CHARS
+
+
+def test_issue_prompt_stays_under_the_argv_entry_limit():
+    event = {"issue": {"number": 1, "title": "t", "body": "\U0001f600" * 40_000}}
+    prompt = jobs.issue_prompt(event)
+    assert len(prompt.encode()) <= jobs.MAX_PROMPT_BYTES
+    assert prompt.startswith("Resolve issue #1: t")
     for bad in ({}, {"issue": {"number": "7", "title": "t"}}, {"issue": None}):
         with pytest.raises(jobs.JobError):
             jobs.issue_prompt(bad)
