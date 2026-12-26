@@ -449,6 +449,31 @@ def test_index_deleted_during_a_rebuild_keeps_the_archived_rows(
     assert not stage.exists() and not carry.exists()
 
 
+def test_session_archived_after_an_interrupted_rebuild_is_kept(env: dict) -> None:
+    """``prune`` marks sessions in the live index, which the unfinished build lacks."""
+    index = env["index"]
+    build_index(index, paths=env["paths"])
+
+    def crash(done: int, total: int) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        build_index(index, rebuild=True, paths=env["paths"], progress=crash)
+    stage = index.with_name(index.name + session_index.STAGE_SUFFIX)
+    assert stage.exists()
+    with closing(sqlite3.connect(index)) as conn:
+        conn.execute(
+            "UPDATE sessions SET archived_at = '2026-03-02' WHERE path = ?", (str(env["paths"][0]),)
+        )
+        conn.commit()
+    env["paths"][0].unlink()
+
+    build_index(index, paths=env["paths"][1:])
+
+    assert _citations(index, "zebra")
+    assert not stage.exists()
+
+
 def test_kept_copy_of_the_index_is_private(env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
     index = env["index"]
     build_index(index, paths=env["paths"], archives=[env["bundles"]])

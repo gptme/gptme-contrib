@@ -350,7 +350,8 @@ Subagent transcripts that discovery does not list are not indexed.
   index and swapped in when complete, so `search`, `read` and `sql` keep answering from the old
   index meanwhile (they print a note when it is from an older version; an index more than one
   version back is refused). That needs room for two indexes. A run that stops part-way leaves the
-  file and the next `index` run continues it; `--rebuild` starts over.
+  file and the next `index` run continues it, or starts over if the old index was changed since
+  (by `prune`, say); `--rebuild` always starts over.
 - **Citations**: `<session_id>:<seq>`, where `seq` is the turn's position in the normalized
   transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
   only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.
@@ -395,9 +396,9 @@ sealed nothing yet) cannot vouch for anything. While any indexed session has no 
 and no mark, `index --archive` (rebuild included) refuses before touching the index and says so;
 nothing is dropped. Drop `--archive` until the first `seal` has written a bundle.
 
-`index --rebuild` and an index version change would normally discard the index, which holds the
-only copy of an archived session's rows. They park the old index, carry every session
-whose transcript is gone across (columns the two versions share), and only then remove it. When `--archive` is given, each
+`index --rebuild` and an index version change replace the index, which holds the only copy of an
+archived session's rows. Every session whose transcript is gone is first copied into the new index
+(columns the two versions share); the old one stays in place until the new one is complete. When `--archive` is given, each
 carried session is then re-read from its bundle (sha256 verified) so a parser change reaches it; a
 session whose bundle no longer verifies keeps its carried rows. Values that came from beside the
 transcript (the model in a gptme session directory, the repo of a bare `gh` command) are kept when
