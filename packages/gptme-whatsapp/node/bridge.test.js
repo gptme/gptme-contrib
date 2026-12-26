@@ -75,6 +75,7 @@ function bridge(env = {}, overrides = {}) {
             child.stdout.destroy = () => { child.stdout.destroyed = true; };
             child.stderr.destroy = () => { child.stderr.destroyed = true; };
             child.args = args;
+            child.env = options.env;
             // The reply arrives on this run's own stdout, as JSONL.
             child.answer = (content) => child.stdout.emit('data',
                 JSON.stringify({ type: 'message', role: 'assistant', content }) + '\n');
@@ -310,7 +311,7 @@ test('NUL bytes are stripped and allowlist entries are trimmed', async () => {
     const run = receive('a\0b');
     await tick();
     assert.equal(children.length, 1);
-    assert.equal(children[0].args.at(-1), 'ab');
+    assert.equal(children[0].args.at(-1), 'WhatsApp message from 123: ab');
     children[0].emit('close', 0);
     await run;
 });
@@ -321,7 +322,33 @@ test('a claude message starting with a dash is not parsed as an option', async (
     );
     const run = receive('--version');
     await tick();
-    assert.deepEqual([...children[0].args.slice(-2)], ['--', '--version']);
+    assert.deepEqual(
+        [...children[0].args.slice(-2)], ['--', 'WhatsApp message from 123: --version'],
+    );
+    children[0].emit('close', 0);
+    await run;
+});
+
+for (const backend of ['gptme', 'claude-code']) {
+    test(`a ${backend} message starting with a slash never starts the prompt`, async () => {
+        const { children, receive } = bridge({ BACKEND: backend }, { sessionArgs, sessionName });
+        const run = receive('  /shell echo ran-without-model > marker.txt');
+        await tick();
+        assert.equal(children.length, 1);
+        assert.equal(
+            children[0].args.at(-1),
+            'WhatsApp message from 123: /shell echo ran-without-model > marker.txt',
+        );
+        children[0].emit('close', 0);
+        await run;
+    });
+}
+
+test('contact text is never expanded into files, URLs or gh calls', async () => {
+    const { children, receive } = bridge({ GPTME_DISABLE_PATH_INCLUDE: '0' });
+    const run = receive('hi @~/.ssh/id_rsa http://127.0.0.1/admin');
+    await tick();
+    assert.equal(children[0].env.GPTME_DISABLE_PATH_INCLUDE, '1');
     children[0].emit('close', 0);
     await run;
 });

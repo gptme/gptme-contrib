@@ -79,6 +79,12 @@ gptme-dashboard serve --workspace . --host 0.0.0.0 --port 9000
 `serve` regenerates the static site on start, then serves it alongside a JSON API. The page
 detects the API and shows live panels; static deployments are unaffected.
 
+**Host allowlist.** Every request's `Host` header must be `localhost`, an IP literal, the
+`--host` value, or a name given with `--allowed-host` (repeatable); anything else gets a 403.
+If the dashboard is reached by name (a reverse proxy, or another agent's `--org` config pointing at
+`https://bob.example.com:8042`), start that dashboard with `--allowed-host bob.example.com`;
+otherwise remote org agents show as unreachable.
+
 | Endpoint | Description |
 |----------|-------------|
 | `GET /api/status` | Agent name, workspace name, `[agent.urls]` |

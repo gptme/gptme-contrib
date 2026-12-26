@@ -89,6 +89,7 @@ gptodo edit send-the-newsletter --add requires write-the-landing-page
 ```bash
 gptodo add "Renew the domain" --wait 2027-01-15
 gptodo edit set-up-ci --set state waiting --set waiting_for "Anna's access token"
+gptodo add "Test on v2" --state waiting --waiting-for "live_event: v2 is out" --probe "gh release view v2"
 ```
 
 **Work and finish.**
@@ -250,7 +251,7 @@ Every command has `--help`. The top-level options are `-v/--verbose` and
 | `next [--limit N] [--order priority\|unblock] [--json]` | The highest-priority ready task, or a simulated sequence of N tasks (see [more pages](#more-pages)). |
 | `show <id> [--render]` | One task's metadata and body. |
 | `browse [--all] [--state S] [--project P] [--no-fzf]` | Interactive browser (fzf, or a pager). |
-| `tags [--state S] [--list] [TAG...]` | Tag counts and the tasks under each tag. |
+| `tags [--state S] [--list] [TAG...]` | Tag counts; `--list` also lists the tasks under each tag. |
 | `stale [--days 30] [--state active\|backlog\|waiting\|all]` | Tasks not modified recently. |
 | `effective <id>` / `explain <id>` | Why a task is or isn't ready: its effective state, and each readiness filter in turn. |
 | `plan <id>` | What finishing this task would unblock. |

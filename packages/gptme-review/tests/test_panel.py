@@ -783,6 +783,25 @@ class TestCopilotTransport:
         result = panel.run_reviewer(COPILOT_GEMINI, "P", timeout=5)
         assert not result.ok
 
+    def test_session_error_is_the_recorded_cause(self, monkeypatch):
+        self.fake_transport(
+            monkeypatch,
+            [
+                {
+                    "type": "session.error",
+                    "data": {
+                        "message": 'Execution failed: Model "x" is not available.'
+                    },
+                },
+                self.checkpoint(tool_count=None),
+                {"type": "result", "sessionId": "s" * 400, "exitCode": 1},
+            ],
+            rc=1,
+        )
+        result = panel.run_reviewer(COPILOT_GEMINI, "P", timeout=5)
+        assert not result.ok
+        assert 'copilot rc=1: Execution failed: Model "x" is not' in result.error
+
     @pytest.mark.parametrize(
         "states",
         [

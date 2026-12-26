@@ -1,10 +1,16 @@
 """Fakes shared by the voice server test modules."""
 
 import json
+from collections.abc import Mapping
 
 
 class _DummyBrowserWebSocket:
-    def __init__(self, incoming: list[dict[str, object]]) -> None:
+    def __init__(
+        self, incoming: list[dict[str, object]], host: str | None = "127.0.0.1"
+    ) -> None:
+        self.client = None if host is None else (host, 12345)
+        self.close_code: int | None = None
+        self.headers: Mapping[str, str] = {}
         self.query_params: dict[str, str] = {}
         self._incoming = incoming
         self.accepted = False
@@ -13,6 +19,9 @@ class _DummyBrowserWebSocket:
 
     async def accept(self) -> None:
         self.accepted = True
+
+    async def close(self, code: int = 1000) -> None:
+        self.close_code = code
 
     async def receive(self) -> dict[str, object]:
         if self._incoming:
@@ -31,6 +40,7 @@ class _PeerWebSocket:
         self, host: str | None, incoming: list[dict[str, object]] | None = None
     ) -> None:
         self.client = None if host is None else (host, 12345)
+        self.headers: Mapping[str, str] = {}
         self.query_params: dict[str, str] = {}
         self._incoming = [json.dumps(message) for message in incoming or []]
         self.accepted = False

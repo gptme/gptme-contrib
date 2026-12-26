@@ -30,15 +30,15 @@ class TranscriptSource:
         return "claude-code" if self.format == "claude_code" else self.format
 
 
-def read_transcript_source(path: Path) -> TranscriptSource:
-    if path.is_dir():
+def read_transcript_source(path: Path, data: bytes | None = None) -> TranscriptSource:
+    if data is None and path.is_dir():
         jsonl = path / "conversation.jsonl"
         if not jsonl.is_file():
             raise FileNotFoundError(
                 f"{path} is a directory and does not contain conversation.jsonl"
             )
         path = jsonl
-    rows = parse_trajectory(path)
+    rows = parse_trajectory(path, data)
     # A fork's first header may omit originator, before a replayed parent header.
     fork = bool(rows and _is_codex_child(rows[0]))
     fmt = "codex" if fork else detect_format(rows)

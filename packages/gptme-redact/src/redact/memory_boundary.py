@@ -70,7 +70,7 @@ CONFIDENCE_FLOOR = 0.6
 # *pattern*, not real secrets — the fixture uses placeholders and the auditor
 # must still refuse the file.
 _CREDENTIAL_ASSIGNMENT = re.compile(
-    r"(?im)^\s*(?:"
+    r"(?im)^[^\S\n]*(?:"
     r"api[_-]?key|secret|token|password|passwd|passphrase|"
     r"github[_-]?pat|openrouter[_-]?key|anthropic[_-]?key|openai[_-]?key|"
     r"aws[_-]?(?:access|secret)[_-]?key|access[_-]?key[_-]?id|"
@@ -92,7 +92,7 @@ _CREDENTIAL_SHAPE = re.compile(
 # Report fields may embed assignments in prose or paths rather than at a line
 # start. Reuse the auditor's strict vocabulary without another vendor deny-list.
 _METADATA_ASSIGNMENT = re.compile(
-    _CREDENTIAL_ASSIGNMENT.pattern.replace(r"^\s*", r"\b")
+    _CREDENTIAL_ASSIGNMENT.pattern.replace(r"^[^\S\n]*", r"\b")
 )
 
 

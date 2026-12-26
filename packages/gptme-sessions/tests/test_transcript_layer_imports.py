@@ -24,6 +24,8 @@ PKG = Path(__file__).resolve().parents[1] / "src" / "gptme_sessions"
 TRANSCRIPT_LAYER = {
     "agy",
     "agy_transcript",
+    "archive",
+    "archived_rows",
     "atif",
     "cc_usage",
     "discovery",

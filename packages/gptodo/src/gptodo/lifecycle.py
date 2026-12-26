@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterator, Literal
 
 import yaml
 
-from gptodo.frontmatter_compat import frontmatter, render_update
+from gptodo.frontmatter_compat import frontmatter, read_text_newline, render_update
 from gptodo.fences import unfenced_lines
 from gptodo.gate import check_gate_change, stamp_deadline_push
 from gptodo.utils import (
@@ -223,6 +223,38 @@ def set_subtask_line_state(line: str, value: str) -> str:
     return f"{prefix}[{'x' if value == 'done' else ' '}]{title}"
 
 
+# waiting_for labels that never name a person's decision.
+_SELF_RELEASING_LABELS = ("live_event:", "task_dependency:", "time_gate:")
+_PR_STATE_FIELDS = {"state", "mergedAt"}
+
+
+def _reads_only_pr_state(probe: str) -> bool:
+    """True for a probe that asks GitHub about a PR's state and nothing else."""
+    if "gh pr view" not in probe or "gh api" in probe:
+        return False
+    asked = re.findall(r"--json[ =]+([\w,]+)", probe)
+    return bool(asked) and all(set(f.split(",")) <= _PR_STATE_FIELDS for f in asked)
+
+
+def probe_releases_wait(metadata: dict[str, Any]) -> bool:
+    """True when ``probe:`` alone ends this wait.
+
+    Other labels and unlabelled prose may name a person who has to decide, and
+    ``wait_kind: machine`` would take such a wait off the human-gate lane, so
+    the author declares those. So do tasks carrying a typed ``gate:`` or a
+    workspace ``*_gate_class`` field.
+    """
+    probe = str(metadata.get("probe") or "").strip()
+    if not probe or metadata.get("gate"):
+        return False
+    if any(str(key).endswith("_gate_class") for key in metadata):
+        return False
+    label = str(metadata.get("waiting_for") or "").strip().lower()
+    if label.startswith(_SELF_RELEASING_LABELS):
+        return True
+    return label.startswith("external_review:") and _reads_only_pr_state(probe)
+
+
 def transform_post(
     prior: Any,
     changes: list[Change],
@@ -332,6 +364,17 @@ def transform_post(
         and post.metadata.get("state") == "waiting"
         and post.metadata.get("recur")
         and not post.metadata.get("waiting_for")
+    ):
+        post.metadata["wait_kind"] = "machine"
+    # A probe releases the wait, so declare it a machine wait: left blank, task
+    # schema checks refuse the file. An edit that names wait_kind (even to clear
+    # it) always wins.
+    if (
+        any(op == "set" and field in ("state", "probe") for op, field, _value in changes)
+        and not any(field == "wait_kind" for _op, field, _value in changes)
+        and post.metadata.get("state") == "waiting"
+        and not post.metadata.get("wait_kind")
+        and probe_releases_wait(post.metadata)
     ):
         post.metadata["wait_kind"] = "machine"
     # Clearing wait: on a recurrence-gated waiting task means it is no longer
@@ -657,11 +700,11 @@ def mutation_lock(path: Path) -> Iterator[None]:
         os.close(fd)  # releases the lock
 
 
-def _write_atomic(path: Path, text: str) -> None:
+def _write_atomic(path: Path, text: str, newline: str) -> None:
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
@@ -694,7 +737,7 @@ def mutate_task(
     """
     path = Path(path).resolve()
     with mutation_lock(path):
-        raw_text = path.read_text(encoding="utf-8")
+        raw_text, newline = read_text_newline(path)
         prior = frontmatter.loads(raw_text)
         old = normalize_state(str(prior.metadata.get("state") or "backlog"), warn=False)
         if expected_state is not None and old != normalize_state(expected_state, warn=False):
@@ -727,7 +770,9 @@ def mutate_task(
         effective = normalize_state(str(post.metadata.get("state") or old), warn=False)
         result = MutationResult(old, requested, effective, fields, post, changed and not dry_run)
         if result.written:
-            _write_atomic(path, render_update(raw_text, prior, post))
+            in_place = all(op != "set_body" for op, _field, _value in operations)
+            text = render_update(raw_text, prior, post, in_place=in_place)
+            _write_atomic(path, text, newline)
     if (
         not dry_run
         and completion_effects

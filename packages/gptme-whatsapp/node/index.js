@@ -140,12 +140,21 @@ async function handleMessage(msg) {
     // One conversation per sender, so a sender's messages must not overlap:
     // they would race for the same session (see serial-queue.js).
     await senderQueue.run(sender, async () => {
-        const response = await callAgent(sender, body);
+        const response = await callAgent(sender, contactPrompt(sender, body));
         if (response) {
             await msg.reply(response);
             console.log(`[${new Date().toISOString()}] Replied to ${sender}`);
         }
     });
+}
+
+/**
+ * The prompt for a contact's message. Contact text never starts the prompt:
+ * gptme reads a leading `/` as a command (`/shell` runs without a model call),
+ * and Claude Code's print mode does the same for its slash commands.
+ */
+function contactPrompt(sender, body) {
+    return `WhatsApp message from ${sender}: ${body}`;
 }
 
 /**
@@ -267,6 +276,10 @@ function spawnAndCapture(cmd, args, responseExtractor) {
                 // Prevent nested Claude Code sessions if running under CC
                 CLAUDECODE: undefined,
                 CLAUDE_CODE_ENTRYPOINT: undefined,
+                // The prompt carries a contact's text. gptme would otherwise read
+                // each @path and URL in it, and run gh for GitHub links, before
+                // the model sees the message.
+                GPTME_DISABLE_PATH_INCLUDE: '1',
             },
             stdio: ['pipe', 'pipe', 'pipe'],
             // Lead a new process group, which signalTree() can target.

@@ -244,6 +244,25 @@ Open it by hand in the mail client. Do not forward it to an agent.
 """
 
 
+# Last attempt for either notice above. The sender chooses the From, the
+# Message-ID and (through the Message-ID) the file name, so any of them can trip
+# the outbound secret gate and block every notice that names them. Only values
+# this tool generated may appear here.
+BARE_NOTICE = """\
+Automated notice from {agent_name}: MESSAGE HELD, NOT READ BY THE AGENT.
+
+A message could not be forwarded or described: sending failed, or the outbound
+secret gate blocked a notice naming the sender. Nothing from it is included here.
+
+  Reference: {ref}
+  Received:  {date}
+  Record:    the row with "ref": "{ref}" in {ledger}; "source_file" names the message
+
+Open it by hand in the mail client. Do not forward it to an agent, or paste its
+links into a prompt, chat, issue, commit or report.
+"""
+
+
 def quote_original(text: str) -> str:
     """Prefix every original line with ``> `` so none can pose as a fence marker."""
     return "\n".join("> " + line for line in text.splitlines())
@@ -536,6 +555,7 @@ def _forward_untrusted(
     echo: Callable[[str], None],
     send: Callable[[Path, str, str, str, str], str],
 ) -> int:
+    from gptmail.from_header import single_sender
     from gptmail.lib import quarantined_recipient_hit
 
     agent_email = os.getenv("AGENT_EMAIL", "").strip()
@@ -613,10 +633,16 @@ def _forward_untrusted(
         )
         if not is_quarantined and not addressed_to_us:
             continue
-        sender = sender_address(headers.get("from", ""))
-        if not is_quarantined and not sender:
-            continue
-        if not is_quarantined:
+        from_header = headers.get("from", "")
+        # A From that is not exactly one mailbox is never trusted: check-unreplied
+        # skips it too, so a "first address" or empty sender here would drop mail
+        # nobody reads. Forward it as untrusted with the raw header as the sender.
+        malformed_from = not single_sender(from_header)
+        if malformed_from:
+            sender = " ".join(from_header.split()) or "(no valid From address)"
+        else:
+            sender = sender_address(from_header)
+        if not is_quarantined and not malformed_from:
             # Quarantine wins over the wildcard/allowlist/automated filters: a
             # quarantined recipient is a manual enrollment and must always be
             # observable to the operator.
@@ -715,6 +741,12 @@ def _forward_untrusted(
     def message_ref(message_id: str) -> str:
         return hashlib.sha256(message_id.encode()).hexdigest()[:16]
 
+    def bare_notice(ref: str, date: datetime) -> str:
+        shown = rel(ledger) if ledger.is_relative_to(workspace) else str(ledger)
+        return BARE_NOTICE.format(
+            agent_name=agent_name, ref=ref, date=date.isoformat(), ledger=shown
+        )
+
     failures = 0
 
     def deliver(subject: str, body: str, ref: str) -> str | None:
@@ -767,14 +799,17 @@ def _forward_untrusted(
             echo(f"  (limit {limit} reached; rerun for the rest)")
             break
         # The body is never read: this is the difference from forwarding.
-        body = QUARANTINE_NOTICE.format(
-            agent_name=agent_name,
-            sender=sender,
-            date=headers.get("date", "(unknown)"),
-            message_id=message_id,
-            path=rel(path),
-            recipients=", ".join(sorted(quarantine)),
-        )
+        if attempts >= MAX_DELIVERY_ATTEMPTS - 1:
+            body = bare_notice(ref, date)
+        else:
+            body = QUARANTINE_NOTICE.format(
+                agent_name=agent_name,
+                sender=sender,
+                date=headers.get("date", "(unknown)"),
+                message_id=message_id,
+                path=rel(path),
+                recipients=", ".join(sorted(quarantine)),
+            )
         draft_id = deliver("[QUARANTINED] message held for manual inspection", body, ref)
         if draft_id is None:
             record_forward(
@@ -792,6 +827,7 @@ def _forward_untrusted(
             ledger,
             {
                 "message_id": message_id,
+                "ref": ref,
                 "status": "quarantined",
                 "sender": sender,
                 "source_file": rel(path),
@@ -844,14 +880,17 @@ def _forward_untrusted(
             echo(f"  (limit {limit} reached; rerun to forward the rest)")
             break
         if attempts >= MAX_DELIVERY_ATTEMPTS:
-            body = DELIVERY_FAILED_NOTICE.format(
-                agent_name=agent_name,
-                attempts=attempts,
-                sender=sender,
-                date=headers.get("date", "(unknown)"),
-                message_id=message_id,
-                path=rel(path),
-            )
+            if notice_attempts >= MAX_DELIVERY_ATTEMPTS - 1:
+                body = bare_notice(ref, date)
+            else:
+                body = DELIVERY_FAILED_NOTICE.format(
+                    agent_name=agent_name,
+                    attempts=attempts,
+                    sender=sender,
+                    date=headers.get("date", "(unknown)"),
+                    message_id=message_id,
+                    path=rel(path),
+                )
             draft_id = deliver("[FORWARD FAILED] message held for manual inspection", body, ref)
             if draft_id is None:
                 record_forward(
@@ -869,6 +908,7 @@ def _forward_untrusted(
                 ledger,
                 {
                     "message_id": message_id,
+                    "ref": ref,
                     "status": "failure-notice",
                     "sender": sender,
                     "source_file": rel(path),

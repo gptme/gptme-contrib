@@ -69,14 +69,20 @@ from gptmail.communication_utils.outbound_redact import guard_outbound
 from gptmail.communication_utils.private_io import open_private, write_private_text
 from gptmail.communication_utils.rate_limiting.limiters import RateLimiter
 from gptmail.communication_utils.state.locks import FileLock, LockError
-from gptmail.communication_utils.state.tracking import ConversationTracker, MessageState
+from gptmail.communication_utils.state.tracking import (
+    ConversationTracker,
+    MessageInfo,
+    MessageState,
+)
 from gptmail.dedup import (
     _SAME_THREAD_DUP_WINDOW_S,
     _body_dedup_snippet,
     _dedup_date,
     _strip_send_audit,
 )
+from gptmail.from_header import single_sender
 from gptmail.maildir_headers import IMPORT_POLICY, generated_message_id, imported_from_headers
+from gptmail.message_ids import bare_message_id, header_message_ids
 
 logger = logging.getLogger(__name__)
 
@@ -533,6 +539,8 @@ class UnrepliedEmail(NamedTuple):
         date: Parsed Date header as a timezone-aware datetime, or
             datetime.min if the header was missing or unparseable.
         folder: The folder the email was found in (e.g. "inbox", "archive").
+        path: The stored file that passed the sender checks. Consumers must read
+            this file: searching again by ``message_id`` can find another one.
     """
 
     message_id: str
@@ -540,6 +548,7 @@ class UnrepliedEmail(NamedTuple):
     sender: str
     date: datetime
     folder: str
+    path: Path
 
 
 def _decoded_text(part: Message) -> str:
@@ -700,6 +709,15 @@ class AgentEmail:
         if not self.processed_state_file.exists():
             self.processed_state_file.write_text("")
 
+    def _tracked_state(self, message_id: str) -> MessageInfo | None:
+        """The recorded state, also under the key that earlier versions used."""
+        key = bare_message_id(message_id)
+        old_key = message_id.strip("<>")
+        info = self.tracker.get_message_state("email", key)
+        if info is None and old_key != key:
+            info = self.tracker.get_message_state("email", old_key)
+        return info
+
     def _is_replied(self, message_id: str) -> bool:
         """Check if we've already replied to this message.
 
@@ -709,11 +727,7 @@ class AgentEmail:
         Returns:
             True if the message has been replied to, False otherwise.
         """
-        # Normalize message ID format
-        normalized_id = message_id.strip("<>")
-        conversation_id = "email"  # Single conversation for all emails
-
-        msg_info = self.tracker.get_message_state(conversation_id, normalized_id)
+        msg_info = self._tracked_state(message_id)
         return msg_info is not None and msg_info.state == MessageState.COMPLETED
 
     def _mark_replied(self, original_message_id: str, reply_message_id: str) -> None:
@@ -724,7 +738,7 @@ class AgentEmail:
             reply_message_id: The message ID of the reply message.
         """
         # Normalize message ID format
-        normalized_id = original_message_id.strip("<>")
+        normalized_id = bare_message_id(original_message_id)
         conversation_id = "email"  # Single conversation for all emails
 
         # Set state to COMPLETED with reply info
@@ -743,7 +757,7 @@ class AgentEmail:
             reason: Optional reason for not replying (default: "no reply needed").
         """
         # Normalize message ID format
-        normalized_id = message_id.strip("<>")
+        normalized_id = bare_message_id(message_id)
         conversation_id = "email"  # Single conversation for all emails
 
         # Set state to NO_REPLY_NEEDED
@@ -766,14 +780,10 @@ class AgentEmail:
         Raises:
             ReplyStateError: If the tracker cannot be read (corrupt, locked, ...).
         """
-        # Normalize message ID format
-        normalized_id = message_id.strip("<>")
-        conversation_id = "email"  # Single conversation for all emails
-
         try:
-            msg_info = self.tracker.get_message_state(conversation_id, normalized_id)
+            msg_info = self._tracked_state(message_id)
         except Exception as e:
-            state_file = self.locks_dir / f"{conversation_id}.json"
+            state_file = self.locks_dir / "email.json"
             raise ReplyStateError(
                 f"Cannot read reply state for {message_id} from {state_file}: "
                 f"{type(e).__name__}: {e}"
@@ -783,15 +793,25 @@ class AgentEmail:
             MessageState.NO_REPLY_NEEDED,
         )
 
-    def _has_sent_reply(self, message_id: str) -> bool:
-        """Whether the sent folder holds a reply to this message."""
+    def _replied_message_ids(self) -> set[str]:
+        """Message IDs, without brackets, that the sent mail replies to.
+
+        Reads the ``In-Reply-To`` header only. The same text in a Subject or in
+        a quoted body does not make a message a reply.
+        """
+        replied: set[str] = set()
         for sent_file in (self.email_dir / "sent").glob("*.md"):
             try:
-                if f"In-Reply-To: {message_id}" in sent_file.read_text():
-                    return True
+                headers, _body = self._markdown_to_email(sent_file.read_text())
             except Exception:
                 continue
-        return False
+            value = headers.get("In-Reply-To", "").strip()
+            replied |= header_message_ids(value)
+        return replied
+
+    def _has_sent_reply(self, message_id: str) -> bool:
+        """Whether the sent folder holds a reply to this message."""
+        return bare_message_id(message_id) in self._replied_message_ids()
 
     def is_handled(self, message_id: str) -> bool:
         """Whether the message was replied to or marked as needing no reply.
@@ -821,8 +841,11 @@ class AgentEmail:
             # Default to inbox only - caller can pass ["inbox", "archive"] if needed
             folders = ["inbox"]
 
+        replied_ids: set[str] | None = None  # Read from sent/ when first needed
         unreplied_with_dates: list[tuple[datetime, str, UnrepliedEmail]] = []
-        seen_message_ids: set[str] = set()  # Avoid duplicates across folders
+        # Only admitted mail counts as seen: a rejected file claiming the same
+        # ID must not hide the real one.
+        seen_message_ids: set[str] = set()
 
         for folder in folders:
             folder_dir = self.email_dir / folder
@@ -849,7 +872,6 @@ class AgentEmail:
                     # Skip if we've already seen this message in another folder
                     if message_id in seen_message_ids:
                         continue
-                    seen_message_ids.add(message_id)
 
                     # Recipient-scoped quarantine outranks sender trust: the
                     # forwarder announces these messages to the operator, so
@@ -868,11 +890,8 @@ class AgentEmail:
                     # Require exactly one mailbox even on Python versions whose
                     # parseaddr silently picks the first of several addresses.
                     # Never fall back to raw header text for allowlist matching.
-                    addresses = getaddresses([from_line])
-                    if len(addresses) != 1:
-                        continue
-                    sender = addresses[0][1]
-                    if sender.count("@") != 1 or not all(sender.split("@")):
+                    sender = single_sender(from_line)
+                    if not sender:
                         continue
 
                     # Skip if already completed (replied or marked as no reply needed)
@@ -900,10 +919,13 @@ class AgentEmail:
 
                     # Skip if we already replied to this email
                     # (check sent folder for In-Reply-To pointing to this message)
-                    if self._has_sent_reply(message_id):
+                    if replied_ids is None:
+                        replied_ids = self._replied_message_ids()
+                    if bare_message_id(message_id) in replied_ids:
                         continue
 
                     sort_date = self._parse_email_date(date_header)
+                    seen_message_ids.add(message_id)
                     unreplied_with_dates.append(
                         (
                             sort_date,
@@ -914,6 +936,7 @@ class AgentEmail:
                                 sender=sender,
                                 date=sort_date,
                                 folder=folder,
+                                path=email_file,
                             ),
                         )
                     )
@@ -1305,9 +1328,9 @@ class AgentEmail:
 
         # Add threading headers if needed
         if reply_to:
-            # Ensure reply_to has angle brackets
-            reply_to_formatted = reply_to if reply_to.startswith("<") else f"<{reply_to}>"
-            headers.append(f"In-Reply-To: {reply_to_formatted}")
+            # One ID in one pair of brackets, or the draft would answer every
+            # message that the original's sender named in its Message-ID.
+            headers.append(f"In-Reply-To: <{bare_message_id(reply_to)}>")
         if references:
             # Ensure each reference has angle brackets
             formatted_refs = []

@@ -150,7 +150,25 @@ gptme-voice-server [--host 0.0.0.0] [--port 8080] [--workspace PATH]
 
 Endpoints: `GET /` (health), `WS /local` (local and embedded clients),
 `POST /incoming` + `WS /twilio` (phone), and with `--enable-browser-transport`
-also `WS /voice` + `GET /browser`.
+also `WS /voice` + `GET /browser`. `/local` accepts loopback clients only, and so
+does `/voice` unless `GPTME_VOICE_BROWSER_SECRET` or a gateway is configured. A web
+page counts as local only if it is served from this machine (its `Origin`), and a
+caller behind a proxy or tunnel only if the proxy names a local address
+(`X-Forwarded-For` and the like). Don't put the server behind one that names nobody,
+such as a plain TCP tunnel: every caller would look local.
+
+### Preflight probe
+
+`gptme-voice-probe` sends the provider the same `session.update` the server
+would (same workspace instructions, provider, model, voice and options) and
+waits for `session.updated` or `error`. No audio is sent, so it costs one
+websocket handshake. Run it before pointing a deployment at a new
+provider or model: it exits 1 on a rejected, timed-out or failed connection.
+
+```bash
+uv run --no-sync gptme-voice-probe --provider openai --model gpt-realtime-2 --voice cedar
+uv run --no-sync gptme-voice-probe --provider grok --json
+```
 
 ## Phone calls via Twilio
 
