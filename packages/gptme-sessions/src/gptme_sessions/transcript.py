@@ -771,6 +771,16 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     return normalized
 
 
+def _is_codex_result(entry: object) -> bool:
+    """Whether an array entry is a command result, and not JSON a script printed."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("status") == "rejected":
+        return "reason" in entry
+    result = entry.get("value") if entry.get("status") == "fulfilled" else entry
+    return isinstance(result, dict) and "chunk_id" in result and "output" in result
+
+
 def _codex_output_text(output: object) -> tuple[str, bool]:
     """Unwrap exec JSON chunks without dropping plain-text tool results."""
     lines: list[str] = []
@@ -782,25 +792,35 @@ def _codex_output_text(output: object) -> tuple[str, bool]:
         is_error = output.startswith("Script failed")
     for line in str(output).splitlines():
         try:
-            chunk = json.loads(line)
+            parsed = json.loads(line)
         except (json.JSONDecodeError, ValueError):
             lines.append(line)
             continue
-        if not isinstance(chunk, dict):
-            lines.append(line)
-            continue
-        inner = chunk.get("value")
-        if not isinstance(inner, dict):
-            inner = chunk
-        if "output" not in inner:
-            lines.append(line)
-            continue
-        lines.append(str(inner["output"]))
-        exit_code = inner.get("exit_code")
-        if inner.get("session_id") is not None and exit_code is None:
-            # Keep async completion evidence when unwrapping the JSON output.
-            lines.append(f"Process running with session ID {inner['session_id']}")
-        is_error |= isinstance(exit_code, int) and exit_code != 0
+        # Commands run in parallel can arrive as one array.
+        is_array = isinstance(parsed, list) and any(map(_is_codex_result, parsed))
+        for chunk in parsed if is_array else [parsed]:
+            raw = json.dumps(chunk, ensure_ascii=False) if is_array else line
+            if not isinstance(chunk, dict):
+                lines.append(raw)
+                continue
+            if chunk.get("status") == "rejected" and "reason" in chunk:
+                # The command could not run at all, so there is no exit code.
+                reason = chunk["reason"]
+                lines.append(reason if isinstance(reason, str) else json.dumps(reason))
+                is_error = True
+                continue
+            inner = chunk.get("value")
+            if not isinstance(inner, dict):
+                inner = chunk
+            if "output" not in inner:
+                lines.append(raw)
+                continue
+            lines.append(str(inner["output"]))
+            exit_code = inner.get("exit_code")
+            if inner.get("session_id") is not None and exit_code is None:
+                # Keep async completion evidence when unwrapping the JSON output.
+                lines.append(f"Process running with session ID {inner['session_id']}")
+            is_error |= isinstance(exit_code, int) and exit_code != 0
     return "\n".join(lines), is_error
 
 
