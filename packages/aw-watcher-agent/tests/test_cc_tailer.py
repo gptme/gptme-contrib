@@ -557,3 +557,63 @@ def test_explicit_file_keeps_rows_from_another_session_id(tmp_path, monkeypatch)
     client = _Client()
     assert cc_tailer.emit_file(client, "host", transcript, now=_dt("2026-11-10T13:00:00Z")) == 1
     assert [e.data["session_id"] for _, e in client.posted] == ["abc"]
+
+
+def test_shared_reader_parity_over_recorded_transcript_shape(tmp_path, monkeypatch):
+    """Shared transcript reader produces identical blocks and tail behavior as legacy parsing."""
+    monkeypatch.setattr(core, "state_dir", lambda: tmp_path / "state")
+    rows = [
+        json.dumps({"type": "file-history-snapshot", "timestamp": "2026-11-10T08:59:00Z"}),
+        # Copied rows from an earlier session before resume
+        _row("2026-11-10T09:00:00Z", sid="sess-1", cwd="/work/old", uuid="u1"),
+        _row("2026-11-10T09:05:00Z", sid="sess-1", cwd="/work/old", type="assistant", uuid="u2"),
+        # Owned session block 1 (includes U+2028 in content and interleaved sidechain/progress)
+        _row(
+            "2026-11-10T10:00:00Z",
+            sid="sess-2",
+            cwd="/work/repo",
+            uuid="u3",
+            message={"content": "line1\u2028line2"},
+        ),
+        json.dumps(
+            {"type": "progress", "timestamp": "2026-11-10T10:02:00Z", "sessionId": "sess-2"}
+        ),
+        _row(
+            "2026-11-10T10:03:00Z",
+            sid="sess-2",
+            cwd="/work/repo",
+            isSidechain=True,
+            uuid="u-sub",
+        ),
+        _row("2026-11-10T10:08:00Z", sid="sess-2", cwd="/work/repo", type="assistant", uuid="u4"),
+        # Owned session block 2 after >15m gap
+        _row("2026-11-10T11:00:00Z", sid="sess-2", cwd="/work/repo2", uuid="u5"),
+        _row("2026-11-10T11:04:00Z", sid="sess-2", cwd="/work/repo2", type="assistant", uuid="u6"),
+    ]
+
+    # Without owner: all three blocks (sess-1 + two sess-2 blocks)
+    unowned = cc_tailer.parse_session(rows)
+    assert [(b.session_id, b.workspace, b.start, b.end) for b in unowned] == [
+        ("sess-1", "/work/old", _dt("2026-11-10T09:00:00Z"), _dt("2026-11-10T09:05:00Z")),
+        ("sess-2", "/work/repo", _dt("2026-11-10T10:00:00Z"), _dt("2026-11-10T10:08:00Z")),
+        ("sess-2", "/work/repo2", _dt("2026-11-10T11:00:00Z"), _dt("2026-11-10T11:04:00Z")),
+    ]
+
+    # With owner="sess-2": only owned blocks, matching emit_file
+    owned = cc_tailer.parse_session(rows, owner="sess-2")
+    assert [b.session_id for b in owned] == ["sess-2", "sess-2"]
+
+    transcript = tmp_path / "sess-2.jsonl"
+    # Truncated foreign trailing row must not hold back sess-2's finished blocks.
+    transcript.write_text(
+        "\n".join(rows) + '\n{"type":"user","sessionId":"sess-1","message":',
+        encoding="utf-8",
+    )
+    client = _Client()
+    assert (
+        cc_tailer.emit_file(
+            client, "host", transcript, now=_dt("2026-11-10T12:00:00Z"), owner="sess-2"
+        )
+        == 2
+    )
+    assert [e.to_payload() for _, e in client.posted] == [b.to_event().to_payload() for b in owned]
