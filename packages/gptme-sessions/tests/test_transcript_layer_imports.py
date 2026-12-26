@@ -29,6 +29,7 @@ TRANSCRIPT_LAYER = {
     "atif",
     "cc_usage",
     "discovery",
+    "fences",
     "github_refs",
     "letta",
     "pi",

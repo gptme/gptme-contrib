@@ -1781,14 +1781,14 @@ def annotate(
             )
 
         # A session can have several rows. All get the correction, or `query` and
-        # `stats` would still count the old value; merges start from the newest.
+        # `stats` would still count the old value. What merges, merges per row.
         record = matches[-1]
 
-        def set_annotated(field: str, value: object) -> None:
+        def set_annotated(field: str, value: object, rows: list[SessionRecord] = matches) -> None:
             """Apply an explicit override and retain its operator provenance."""
             if field not in ANNOTATABLE_FIELDS:
                 raise ValueError(f"unsupported annotation field: {field}")
-            for row in matches:
+            for row in rows:
                 setattr(row, field, value)
                 if field not in row.annotated_fields:
                     row.annotated_fields.append(field)
@@ -1835,20 +1835,17 @@ def annotate(
                 )
             # Merge into the extracted summary so a partial correction does
             # not silently drop the other extracted counters.
-            merged_summary: dict[str, Any] = dict(record.subagent_summary or {})
-            merged_summary.update(parsed_summary)
-            set_annotated("subagent_summary", merged_summary)
-        if parsed_extra_costs:
-            merged_extra: dict[str, float] = dict(record.extra_costs or {})
-            merged_extra.update(parsed_extra_costs)
-            set_annotated("extra_costs", merged_extra)
-        if add_deliverable:
-            existing = list(record.deliverables or [])
-            for d in add_deliverable:
-                if d not in existing:
-                    existing.append(d)
             for row in matches:
-                row.deliverables = list(existing)
+                merged_summary = {**(row.subagent_summary or {}), **parsed_summary}
+                set_annotated("subagent_summary", merged_summary, [row])
+        if parsed_extra_costs:
+            for row in matches:
+                merged_extra = {**(row.extra_costs or {}), **parsed_extra_costs}
+                set_annotated("extra_costs", merged_extra, [row])
+        if add_deliverable:
+            for row in matches:
+                existing = list(row.deliverables or [])
+                row.deliverables = list(dict.fromkeys([*existing, *add_deliverable]))
 
         store.rewrite(records)
 

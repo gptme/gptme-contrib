@@ -361,8 +361,16 @@ class TestNormalizeGptme:
             {"role": "assistant", "content": "```save README.md\n```\nfoo\n```\n```"},
         ]
         (call,) = [m for m in _normalize_gptme(records) if m.tool_name]
-        assert call.tool_input["path"] == "README.md"
-        assert "foo" in call.tool_input["content"]
+        assert call.tool_input == {"path": "README.md", "content": "```\nfoo\n```"}
+
+    def test_saving_an_empty_file_does_not_swallow_the_next_call(self):
+        content = "```save pkg/__init__.py\n```\nDone\n```shell\nls\n```"
+        records = [{"role": "assistant", "content": content}]
+        calls = [(m.tool_name, m.tool_input) for m in _normalize_gptme(records) if m.tool_name]
+        assert calls == [
+            ("save", {"path": "pkg/__init__.py", "content": ""}),
+            ("shell", {"content": "ls"}),
+        ]
 
     def test_markdown_bash_alias(self):
         """```bash maps to tool_name='shell'."""

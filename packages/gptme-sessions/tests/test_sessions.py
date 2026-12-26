@@ -8210,14 +8210,16 @@ def test_annotate_changes_every_row_of_a_session(tmp_path: Path):
     from gptme_sessions.cli import cli
 
     store = SessionStore(sessions_dir=tmp_path)
-    store.append(SessionRecord(session_id="abcd", outcome="unknown"))
+    store.append(SessionRecord(session_id="abcd", outcome="unknown", deliverables=["a"]))
     store.append(SessionRecord(session_id="abcd", outcome="productive"))
 
     args = ["--sessions-dir", str(tmp_path), "annotate", "abcd", "--category", "code"]
+    args += ["--add-deliverable", "b"]
     result = CliRunner().invoke(cli, args)
     assert result.exit_code == 0, result.output
     rows = [(r.outcome, r.category) for r in store.load_all()]
     assert rows == [("unknown", "code"), ("productive", "code")]
+    assert [r.deliverables for r in store.load_all()] == [["a", "b"], ["b"]]
 
 
 def test_show_json_output(tmp_path: Path, capsys, monkeypatch):

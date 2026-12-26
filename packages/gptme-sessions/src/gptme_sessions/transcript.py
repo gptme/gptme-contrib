@@ -23,6 +23,7 @@ from .discovery import (
     extract_project,
     extract_session_name,
 )
+from .fences import CLOSE, OPEN, fence_roles
 from .pi import active_pi_records, pi_content_text
 from .pi import extract_usage_pi
 from .trajectory import _codex_output_text as _codex_raw_output_text
@@ -258,16 +259,24 @@ _NATIVE_TOOL_RE = re.compile(
 # Tools whose fence holds file content after a path: ```save path/to/file.py
 _FILE_CONTENT_TOOLS = ("save", "append", "patch", "morph", "hashline_edit")
 
-# Markdown fenced code block.  Group 1 = fence, then lang tag and body: 2 and 3
-# for a file-content tool, 4 and 5 for anything else. The lang tag may contain
-# spaces. The body may be missing altogether: gptme's ``complete`` call is a fence
-# with nothing in it. File content is tried with a body first, because a Markdown
-# file can start with a bare fence.
-_FENCE_RE = re.compile(
-    r"^(`{3,})(?:((?:" + "|".join(_FILE_CONTENT_TOOLS) + r")\b[\w .\-/]*)\n(.*?)\n"
-    r"|([\w][\w .\-/]*)?\n(?:(.*?)\n)??)\1[ \t]*$",
-    re.DOTALL | re.MULTILINE,
-)
+
+def _fenced_blocks(content: str) -> list[tuple[int, int, str, str]]:
+    """``(start, end, lang tag, body)`` of each closed top-level fenced block.
+
+    Where a block ends follows gptme's own rule, so a block may be empty and may
+    hold other fences.
+    """
+    blocks = []
+    lines = content.split("\n")
+    pos = start = first = 0
+    for i, (line, (role, info)) in enumerate(zip(lines, fence_roles(lines))):
+        if role == OPEN:
+            start, first = pos, i + 1
+        elif role == CLOSE:
+            blocks.append((start, pos + len(line), info, "\n".join(lines[first:i])))
+        pos += len(line) + 1
+    return blocks
+
 
 # Harness-injected context blocks. gptme appends these as ``system`` records
 # that are *not* tool results (token budget, elapsed time, workspace events,
@@ -390,7 +399,7 @@ def _parse_gptme_toolcalls(content: str) -> list[dict[str, Any]]:
     # ``@tool(id): {...}`` syntax inside a fence is example text (docs, quoted
     # transcripts), not an invocation — gptme's own parser skips these ranges
     # too. Without this, a ```txt example would be exported as a real call.
-    fence_ranges = [(m.start(), m.end()) for m in _FENCE_RE.finditer(content)]
+    fence_ranges = [(start, end) for start, end, _, _ in _fenced_blocks(content)]
 
     # --- Native @tool(id): {json} ---
     search_from = 0
@@ -426,15 +435,13 @@ def _parse_gptme_toolcalls(content: str) -> list[dict[str, Any]]:
         search_from = json_end
 
     # --- Markdown fenced code blocks ---
-    for m in _FENCE_RE.finditer(content):
-        lang_tag = (m.group(2) or m.group(4) or "").strip()
+    for start, end, lang_tag, body in _fenced_blocks(content):
         if not lang_tag:
             continue
         lang_first = lang_tag.split()[0].lower()
         if lang_first not in _KNOWN_TOOL_LANGS:
             continue
         tool_name = _LANG_TO_TOOL.get(lang_first, lang_first)
-        body = m.group(3) or m.group(5) or ""
         if tool_name in _FILE_CONTENT_TOOLS:
             path = lang_tag[len(lang_first) :].strip()
             tool_input: dict[str, Any] = (
@@ -448,8 +455,8 @@ def _parse_gptme_toolcalls(content: str) -> list[dict[str, Any]]:
                 "tool_name": tool_name,
                 "tool_input": tool_input,
                 "call_id": None,
-                "start": m.start(),
-                "end": m.end(),
+                "start": start,
+                "end": end,
             }
         )
 
