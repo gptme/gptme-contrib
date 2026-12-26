@@ -337,7 +337,9 @@ gptme-sessions sql "SELECT harness, count(*) FROM sessions GROUP BY 1"
 ```
 
 `index` puts every discovered transcript (gptme, Claude Code, Codex, Copilot, Pi, agy) into a SQLite
-FTS5 database, one row per turn. It is a cache: delete it, or pass `--rebuild`, at any time.
+FTS5 database, one row per turn. It is a cache of the transcripts on disk: delete it, or pass
+`--rebuild`, at any time. The exception is a session whose transcript has been pruned: once its bundle
+is gone too, its rows in the index are the last local copy, so a rebuild cannot bring them back.
 Subagent transcripts that discovery does not list are not indexed.
 
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
@@ -355,6 +357,89 @@ Subagent transcripts that discovery does not list are not indexed.
 - **`read`**: verbatim except that long base64 runs are replaced by their length.
 - **`sql`**: one statement on a read-only connection whose authorizer denies writes, `ATTACH` and
   state-changing pragmas, with a time limit and row/value caps. `turns_fts.rowid = turns.id`.
+
+### Sealing finished transcripts
+
+```bash
+gptme-sessions seal --out ~/archive/sessions --older-than 14 --dry-run   # count only
+gptme-sessions seal --out ~/archive/sessions --older-than 14
+```
+
+`seal` packs transcripts with no writes for `--older-than` days into xz-compressed tar bundles
+(new bundle past `--max-bundle-mb` uncompressed). Each bundle gets a read-only
+`<bundle>.manifest.json` listing every member's original path, size, sha256, mtime and inode.
+Transcripts already listed in a manifest under `--out` are skipped, and a file that changes while it
+is read is left out. Sealing deletes nothing: the raw transcripts stay where they are.
+
+### Archived sessions
+
+```bash
+gptme-sessions index --archive ~/archive/sessions   # repeatable; the directories passed to 'seal --out'
+```
+
+When a transcript has left the disk but a sealed bundle holds the exact file the index read (same
+size, mtime and inode, and the member's sha256 still verifies), `index --archive` keeps the
+session's turns, refs and citations and sets `sessions.archived_at`. `search`, `read` and `sql`
+work on it as before. A session with no such bundle is dropped, as it always was. A transcript that
+reappears on disk is re-read and is no longer archived. An unreadable manifest is an error rather
+than a silent drop, and when the bundle itself cannot be read or verified (an unmounted drive, a
+damaged file) the rows stay and the next run checks again.
+
+An `--archive` directory with no manifest (an unmounted drive, or a `seal --out` directory that has
+sealed nothing yet) cannot vouch for anything. While any indexed session has no transcript on disk
+and no mark, `index --archive` (rebuild included) refuses before touching the index and says so;
+nothing is dropped. Drop `--archive` until the first `seal` has written a bundle.
+
+`index --rebuild` and an index version change would normally discard the index, which holds the
+only copy of an archived session's rows. They park the old index, carry every session
+whose transcript is gone across (columns the two versions share), and only then remove it. When `--archive` is given, each
+carried session is then re-read from its bundle (sha256 verified) so a parser change reaches it; a
+session whose bundle no longer verifies keeps its carried rows. Values that came from beside the
+transcript (the model in a gptme session directory, the repo of a bare `gh` command) are kept when
+the re-read cannot find them any more.
+
+### Replacing raw transcripts with their bundle
+
+```bash
+gptme-sessions prune --local-bundle ~/archive/sessions/sessions-X.tar.xz            # dry run
+gptme-sessions prune --local-bundle ~/archive/sessions/sessions-X.tar.xz --apply
+```
+
+`prune --local-bundle` (repeatable) first re-reads every member of the given bundles against its
+manifest sha256; one mismatch removes nothing. A raw transcript is then removed only if it still is
+the sealed file (size, mtime, inode and sha256) and the index holds that same version, so run
+`index` first. Its session is marked archived and stays searchable. The bundle becomes the only copy
+of the bytes on this host.
+
+All hard links go together. When a transcript has a link outside the bundle, name its directory with
+`--link-dir`; if a link is still not found, the transcript stays. The reported bytes are the
+allocated blocks, counted once per inode. Keep passing `--archive` to `index` so a later parser
+change can re-read the pruned sessions.
+
+### Pruning by receipt
+
+```bash
+gptme-sessions prune --receipt /path/to/receipt.json            # dry run
+gptme-sessions prune --receipt /path/to/receipt.json --apply
+```
+
+A receipt says that something outside gptme-sessions, such as an off-host backup, holds a copy.
+gptme-sessions only reads it and never writes one:
+
+```json
+{"version": 1, "files": [{"path": "/abs/path.jsonl", "size": 1234, "sha256": "..."}]}
+```
+
+A listed file is removed only if its size and sha256 match now and it is either a transcript the
+index is up to date with or a sealed bundle. A transcript with a write in the last `--older-than`
+days (default 7, as in `seal`) stays: the backup may have copied a session that is still running,
+and a harness that appends after the file is unlinked would lose those turns. Anything else is kept and reported,
+including a listed symlink, which does not vouch for its target. Hard links follow
+the rules above. Pruned sessions stay searchable. Once neither a raw file nor a bundle is left, a
+later parser change cannot re-read them, so their rows are carried across unchanged. A pruned
+bundle's manifest is renamed to `*.manifest.json.removed`: it stays as the record of what the
+bundle held, but no longer counts as a seal, so transcripts it covered that are still on disk can be
+sealed again.
 
 ### Scoped index API for tool integrations
 
