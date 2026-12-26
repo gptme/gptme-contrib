@@ -42,15 +42,15 @@ summaries rather than raw transcripts.
 
 ## Install
 
-The package depends on `gptme-wisdom`, which lives in the same monorepo. The
-most reliable install is from a checkout of
-[gptme-contrib](https://github.com/gptme/gptme-contrib), installing both
-packages together:
+The package depends on `gptme-wisdom` and the `gptme-sessions` transcript
+reader, which live in the same monorepo. The reader is not published on PyPI;
+install all three packages from the same checkout of
+[gptme-contrib](https://github.com/gptme/gptme-contrib):
 
 ```bash
 git clone https://github.com/gptme/gptme-contrib
 cd gptme-contrib
-pip install ./packages/gptme-wisdom ./packages/gptme-wisdom-mcp
+pip install ./packages/gptme-wisdom ./packages/gptme-sessions ./packages/gptme-wisdom-mcp
 ```
 
 Inside the uv workspace (contributors) you can instead run
@@ -134,13 +134,19 @@ Windows):
 
 There is no CLI for this yet; use the Python API. `index_all_sessions` is
 incremental (already-indexed paths are skipped), so it is safe to re-run from
-a cron job or timer:
+a cron job or timer. Parser upgrades do not rewrite existing rows. To apply the
+shared parent-view filtering to an older index, build a **new database path**
+with the API below, verify its search results, then point `--sessions-db` at it.
+Keep the old database as a backup; no automatic deletion or migration runs.
+This is required to remove child/replayed content already indexed by older
+versions, not just to ingest new sessions:
 
 ```python
 from pathlib import Path
 from gptme_wisdom_mcp.indexer import SessionIndex, index_all_sessions
 
-with SessionIndex() as idx:  # default: ~/.local/share/gptme/session-index.db
+# A first build can use the default path; to rebuild an older index, use a NEW path.
+with SessionIndex(Path("~/.local/share/gptme/session-index-v2.db").expanduser()) as idx:
     counts = index_all_sessions(
         idx,
         journal_dir=Path("~/my-agent/journal").expanduser(),        # YYYY-MM-DD*.md or YYYY-MM-DD/*.md

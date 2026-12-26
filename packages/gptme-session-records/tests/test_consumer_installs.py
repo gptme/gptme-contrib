@@ -101,6 +101,18 @@ def _run(*args: str | Path, cwd: Path) -> subprocess.CompletedProcess[str]:
 
 def _check(*args: str | Path, cwd: Path) -> str:
     result = _run(*args, cwd=cwd)
+    # Only uv dependency downloads may skip. Never hide build, resolver or
+    # installed-import regressions behind a generic nonzero exit status.
+    downloads = args[:2] == ("uv", "build") or args[:3] == ("uv", "pip", "install")
+    if (
+        result.returncode
+        and downloads
+        and any(
+            message in result.stderr
+            for message in ("client error (Connect)", "operation timed out", "network was disabled")
+        )
+    ):
+        pytest.skip(f"uv dependency download unavailable: {result.stderr}")
     assert result.returncode == 0, f"{args}\n{result.stdout}\n{result.stderr}"
     return result.stdout
 
@@ -122,6 +134,8 @@ def _with_siblings(package: str) -> set[str]:
 def wheels(tmp_path_factory: pytest.TempPathFactory) -> Path:
     if shutil.which("uv") is None:
         pytest.skip("needs uv to build wheels")
+    if os.environ.get("UV_OFFLINE", "").lower() in {"1", "true"}:
+        pytest.skip("wheel-install tests resolve dependencies from PyPI (UV_OFFLINE)")
     out = tmp_path_factory.mktemp("wheels")
     # The ledger is built even if no one asks for it, so a consumer that drops the
     # declaration fails on the import, not on a missing wheel.
@@ -163,3 +177,34 @@ def test_consumer_wheel_brings_the_ledger(wheels: Path, tmp_path: Path) -> None:
     _check(python, "-c", code, cwd=tmp_path)
     _check(python.parent / "gptme-sessions", "stats", "--help", cwd=tmp_path)
     _check(python, "-m", "gptme_sessions.journal_path", "--help", cwd=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "error",
+    ["client error (Connect): dns error", "operation timed out", "network was disabled"],
+)
+def test_dependency_transport_failure_skips(monkeypatch, tmp_path: Path, error: str) -> None:
+    monkeypatch.setitem(
+        _check.__globals__, "_run", lambda *a, **kw: subprocess.CompletedProcess(a, 2, "", error)
+    )
+    with pytest.raises(pytest.skip.Exception, match="dependency download unavailable"):
+        _check("uv", "build", cwd=tmp_path)
+    with pytest.raises(pytest.skip.Exception, match="dependency download unavailable"):
+        _check("uv", "pip", "install", cwd=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("command", "error"),
+    [
+        (("uv", "build"), "Failed to build: invalid project metadata"),
+        (("uv", "pip", "install"), "No solution found: incompatible requirements"),
+        (("python", "-c", "import broken"), "ImportError: operation timed out"),
+        (("uv", "venv"), "operation timed out"),
+    ],
+)
+def test_package_failures_do_not_skip(monkeypatch, tmp_path: Path, command, error: str) -> None:
+    monkeypatch.setitem(
+        _check.__globals__, "_run", lambda *a, **kw: subprocess.CompletedProcess(a, 2, "", error)
+    )
+    with pytest.raises(AssertionError, match=error):
+        _check(*command, cwd=tmp_path)

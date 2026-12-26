@@ -216,6 +216,7 @@ class SessionTranscript:
     title_source: str | None = None
     pr_links: list[dict[str, Any]] = field(default_factory=list)
     git_branch: str | None = None
+    incomplete_trailing_row: bool = False
 
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict."""
@@ -1580,6 +1581,7 @@ def read_transcript(
     include_reasoning: bool = False,
     data: bytes | None = None,
     mtime_ns: int | None = None,
+    owner: str | None = None,
 ) -> SessionTranscript:
     """Read a trajectory file and return a normalized SessionTranscript.
 
@@ -1600,13 +1602,18 @@ def read_transcript(
     include_reasoning:
         Include available thinking text for gptme, Claude Code and Pi, or
         summary text for Codex. Existing agy and Grok events are unchanged.
+    owner:
+        When set for Claude Code transcripts, drop rows whose ``sessionId``
+        differs from ``owner`` (e.g. rows copied from an earlier session into a
+        resumed transcript) and ignore incomplete trailing rows belonging to
+        another session.
 
     Returns
     -------
     SessionTranscript
         Normalized transcript with schema_version=1.
     """
-    source = read_transcript_source(path, data)
+    source = read_transcript_source(path, data, owner=owner)
     path, fmt, msgs, harness = source.path, source.format, source.rows, source.harness
 
     # Normalize messages
@@ -1710,6 +1717,7 @@ def read_transcript(
         capabilities=capabilities,
         messages=norm_msgs,
         session_end=parse_session_end_block(msgs) if fmt == "gptme" else None,
+        incomplete_trailing_row=source.incomplete_trailing_row,
         **(cc_session_metadata(msgs) if fmt == "claude_code" else {}),
     )
 

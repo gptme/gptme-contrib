@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .pi import active_pi_records
-from .trajectory import detect_format, parse_trajectory
+from .trajectory import _parse_trajectory_with_tail, detect_format
 
 
 @dataclass
@@ -24,13 +24,75 @@ class TranscriptSource:
     rows: list[dict]
     active_rows: list[dict]
     is_child: bool
+    incomplete_trailing_row: bool = False
 
     @property
     def harness(self) -> str:
         return "claude-code" if self.format == "claude_code" else self.format
 
 
-def read_transcript_source(path: Path, data: bytes | None = None) -> TranscriptSource:
+def _cc_trailing_row_is_ours(line: str, owner: str | None) -> bool:
+    """Whether a partially written Claude Code trailing row can belong to ``owner``.
+
+    A resumed transcript can end in a half-written row copied from the earlier
+    session. That row is filtered out of the parse anyway, so it must not mark
+    the transcript as having an incomplete trailing row for ``owner``. When the
+    session id cannot be read from the fragment, assume it is ours.
+    """
+    if owner is None:
+        return True
+    row_owner = _top_level_session_id(line)
+    return row_owner is None or row_owner == owner
+
+
+_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+_COLON_RE = re.compile(r"\s*:\s*")
+_SESSION_KEYS = ("sessionId", "session_id")
+
+
+def _decoded(literal: re.Match[str]) -> str | None:
+    """The string a matched JSON literal stands for, as a complete row would have it."""
+    try:
+        value = json.loads(literal.group(0))
+    except ValueError:
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _top_level_session_id(fragment: str) -> str | None:
+    """The complete string value of a top-level session id key, else None.
+
+    Scans the fragment of a torn JSON object while tracking nesting, so a
+    ``sessionId`` inside ``message`` or a tool ``input`` is never mistaken for
+    the row's own. Returns None when the key is missing or its value is cut off.
+    """
+    depth = 0
+    pos = 0
+    n = len(fragment)
+    while pos < n:
+        ch = fragment[pos]
+        if ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        elif ch == '"':
+            m = _STRING_RE.match(fragment, pos)
+            if m is None:
+                return None  # string cut off by the tear
+            pos = m.end()
+            if depth == 1 and _decoded(m) in _SESSION_KEYS:
+                colon = _COLON_RE.match(fragment, pos)
+                if colon:  # a key; otherwise this string is a value
+                    value = _STRING_RE.match(fragment, colon.end())
+                    return _decoded(value) if value else None
+            continue
+        pos += 1
+    return None
+
+
+def read_transcript_source(
+    path: Path, data: bytes | None = None, *, owner: str | None = None
+) -> TranscriptSource:
     if data is None and path.is_dir():
         jsonl = path / "conversation.jsonl"
         if not jsonl.is_file():
@@ -38,7 +100,8 @@ def read_transcript_source(path: Path, data: bytes | None = None) -> TranscriptS
                 f"{path} is a directory and does not contain conversation.jsonl"
             )
         path = jsonl
-    rows = parse_trajectory(path, data)
+    rows, incomplete_trailing_line = _parse_trajectory_with_tail(path, data)
+    no_complete_row = not rows
     # A fork's first header may omit originator, before a replayed parent header.
     fork = bool(rows and _is_codex_child(rows[0]))
     fmt = "codex" if fork else detect_format(rows)
@@ -56,12 +119,17 @@ def read_transcript_source(path: Path, data: bytes | None = None) -> TranscriptS
         # Explicit child reads (including read_session_tree) must keep the
         # child's own messages. In a parent, ignore interleaved child results
         # before computing adjacency, model identity or tool error state.
-        turns = [r for r in rows if r.get("type") in ("user", "assistant")]
+        # Foreign sessions' turns must not decide whether the owner's are a child's.
+        turns = [
+            r for r in rows if r.get("type") in ("user", "assistant") and _cc_row_is_owned(r, owner)
+        ]
         child = child or (bool(turns) and all(_cc_child(r) for r in turns))
         kept = []
         seen: set[str] = set()
         for row in rows:
             if not child and _cc_child(row):
+                continue
+            if not _cc_row_is_owned(row, owner):
                 continue
             uid = row.get("uuid")
             if isinstance(uid, str) and uid and row.get("type") in ("assistant", "user"):
@@ -73,7 +141,25 @@ def read_transcript_source(path: Path, data: bytes | None = None) -> TranscriptS
     if fmt == "codex":
         rows = _codex_messages(rows)
     active = active_pi_records(rows) if fmt == "pi" else rows
-    return TranscriptSource(path, fmt, rows, active, child)
+    incomplete = False
+    if incomplete_trailing_line is not None:
+        # Without a complete row the format is unknown, so the id decides if the
+        # fragment has one.
+        if fmt == "claude_code" or no_complete_row:
+            incomplete = _cc_trailing_row_is_ours(incomplete_trailing_line, owner)
+        else:
+            incomplete = True
+    return TranscriptSource(path, fmt, rows, active, child, incomplete_trailing_row=incomplete)
+
+
+def _cc_row_is_owned(row: dict, owner: str | None) -> bool:
+    if owner is None:
+        return True
+    # ``claude -p --output-format stream-json`` writes session_id.
+    row_sid = row.get("sessionId") or row.get("session_id")
+    if row.get("type") in ("user", "assistant"):
+        return row_sid == owner
+    return not (isinstance(row_sid, str) and row_sid and row_sid != owner)
 
 
 def _cc_child(row: dict) -> bool:

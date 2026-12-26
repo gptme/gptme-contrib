@@ -230,6 +230,43 @@ def test_auth_failed_mail_already_replied_is_skipped(tmp_path, env):
     assert _run(tmp_path)[2].sent == []
 
 
+def _sent(workspace: Path, name: str, message_id: str) -> None:
+    sent_dir = workspace / "email" / "sent"
+    sent_dir.mkdir(parents=True, exist_ok=True)
+    (sent_dir / name).write_text(
+        f"From: {AGENT}\nTo: list@l.org\nMessage-ID: {message_id}\n\nmy post\n"
+    )
+
+
+def test_own_post_echoed_by_a_list_is_forwarded_with_explanation(tmp_path, env):
+    """A sent Message-ID cannot authenticate a returning list copy."""
+    echo = "Authentication-Results: mx.example; dmarc=fail header.from=example.org\n"
+    _write(tmp_path, "echo.md", f"Agent <{AGENT}>", extra="List-Id: <list.l.org>\n" + echo)
+    _write(tmp_path, "forged.md", f"Agent <{AGENT}>", extra=echo)
+    _sent(tmp_path, "post.md", "<echo.md@example.com>")
+    code, out, recorder = _run(tmp_path)
+    assert code == 0
+    assert [s[1] for s in recorder.sent] == [
+        "[AUTH-FAILED FWD] Subject of echo.md",
+        "[AUTH-FAILED FWD] Subject of forged.md",
+    ]
+    assert "A matching sent Message-ID does not authenticate this copy" in recorder.sent[0][2]
+    assert BODY_MARKER not in out
+    assert _run(tmp_path)[2].sent == []
+
+
+def test_list_id_alone_does_not_skip_own_address_auth_failure(tmp_path, env):
+    """A spoofer can add List-Id; the header does not authenticate a copy."""
+    _write(
+        tmp_path,
+        "spoof.md",
+        f"Agent <{AGENT}>",
+        extra="List-Id: <list.l.org>\nAuthentication-Results: mx; dmarc=fail\n",
+    )
+    _sent(tmp_path, "post.md", "<other@example.com>")
+    assert len(_run(tmp_path)[2].sent) == 1
+
+
 def test_quarantine_sends_header_only_notice_even_under_wildcard(tmp_path, env):
     env.setenv("EMAIL_ALLOWLIST", "*")
     env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "agent+canary@example.org")
@@ -1073,3 +1110,21 @@ def test_sender_chosen_values_cannot_block_the_last_notice(tmp_path, env, quaran
     assert f'"ref": "{row["ref"]}"' in delivered[0].replace("&quot;", '"')
     assert str(mod.DEFAULT_LEDGER) in delivered[0]
     assert token in row["source_file"]
+
+
+@pytest.mark.parametrize("list_header", ["", "List-Id: <list.l.org>\n"])
+def test_replayed_sent_id_cannot_suppress_own_address_auth_failure(tmp_path, env, list_header):
+    """The gate finding's input: unrelated content reuses a known sent ID."""
+    _sent(tmp_path, "post.md", "<replay.md@example.com>")
+    _write(
+        tmp_path,
+        "replay.md",
+        f"Agent <{AGENT}>",
+        extra=list_header + "Authentication-Results: mx.example; dmarc=fail\n",
+    )
+    code, out, recorder = _run(tmp_path)
+    assert code == 0
+    assert [s[1] for s in recorder.sent] == ["[AUTH-FAILED FWD] Subject of replay.md"]
+    assert BODY_MARKER in recorder.sent[0][2]
+    assert BODY_MARKER not in out
+    assert mod.load_forwarded_ids(tmp_path / mod.DEFAULT_LEDGER) == {"<replay.md@example.com>"}

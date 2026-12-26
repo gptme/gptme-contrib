@@ -29,6 +29,13 @@ pip install "gptme-imagen[all] @ git+https://github.com/gptme/gptme-contrib.git#
 pip install "gptme-imagen[cli,gemini] @ git+https://github.com/gptme/gptme-contrib.git#subdirectory=plugins/gptme-imagen"
 ```
 
+If gptme was installed with pipx, a plain `pip install` does not reach it. Add
+the plugin to gptme's own environment instead:
+
+```bash
+pipx inject gptme "gptme-imagen[all] @ git+https://github.com/gptme/gptme-contrib.git#subdirectory=plugins/gptme-imagen"
+```
+
 Extras: `gptme` (plugin), `cli` (click), `gemini` (google-genai), `dalle`
 (openai), `a1111` (requests), `all`. Reference images additionally need Pillow, and DALL-E
 URL responses need `requests`.

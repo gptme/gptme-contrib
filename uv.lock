@@ -2998,6 +2998,7 @@ name = "gptme-wisdom-mcp"
 version = "0.1.0"
 source = { editable = "packages/gptme-wisdom-mcp" }
 dependencies = [
+    { name = "gptme-sessions" },
     { name = "gptme-wisdom" },
     { name = "mcp" },
 ]
@@ -3013,6 +3014,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "gptme-sessions", editable = "packages/gptme-sessions" },
     { name = "gptme-wisdom", editable = "packages/gptme-wisdom" },
     { name = "mcp", specifier = ">=1.0,<2" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },

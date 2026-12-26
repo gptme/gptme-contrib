@@ -683,7 +683,8 @@ The package has two sides. Only the first is a dependency of gptme core and the 
 adapters:
 
 - **Transcript layer (read-only).** Finds harness session files and reads them:
-  `discovery`, `trajectory` (`parse_trajectory`, `detect_format`), `transcript`
+  `discovery`, `trajectory` (`parse_trajectory`, `detect_format`, and `read_trajectory_tail`
+  for the last records of a file), `transcript`
   (`read_transcript`), `transcript_source`, `session_tree`, `search`, `session_index`,
   `github_refs`, `shell_parse`, the per-harness readers
   `agy`/`agy_transcript`/`pi`, and the `atif`/`letta` exporters. It never writes a

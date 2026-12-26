@@ -776,8 +776,8 @@ def mutate_task(
     if (
         not dry_run
         and completion_effects
-        and requested == "done"
-        and result.effective_state == "done"
+        and requested in ("done", "cancelled")
+        and result.effective_state in ("done", "cancelled")
     ):
         run_completion_effects(path)
     return result
@@ -815,16 +815,18 @@ def _run_completion_effects(path: Path) -> None:
         return
     tasks = load_tasks(tasks_dir)
     completed = next((task for task in tasks if task.path.resolve() == path), None)
-    if completed is None or _current_state(path) != "done":
+    if completed is None or _current_state(path) not in ("done", "cancelled"):
         return
     hook = os.environ.get("HOOK_TASK_DONE")
-    if hook:
+    if hook and _current_state(path) == "done":
         try:
             subprocess.run([hook, completed.id, completed.name, str(repo_root)], check=False)
         except Exception as exc:
             warnings.warn(f"Task completion hook error: {exc}", stacklevel=2)
     # A hook can itself reopen the task. Do not propagate stale completion.
-    if _current_state(path) == "done":
+    # Both done and cancelled are terminal: a cancelled dependency must release
+    # its dependents too (gptme/gptme-contrib#3905).
+    if _current_state(path) in ("done", "cancelled"):
         auto_unblock_with_fan_in([completed.id], tasks, tasks_dir)
 
 

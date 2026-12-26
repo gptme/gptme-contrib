@@ -246,8 +246,9 @@ def execute_gptme(
         # this line is essential for the prompt file path to not be mistaken for a command
         cmd.append("'Here is the prompt to follow:'")
 
-        # mentioning the file here includes its contents in the initial message
-        cmd.append(str(prompt_file))
+        # The @ includes the file's contents in the initial message. Without it,
+        # gptme 0.36 and later send only the path.
+        cmd.append(f"@{prompt_file}")
 
         # Set up environment
         run_env = os.environ.copy()

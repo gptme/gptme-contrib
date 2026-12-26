@@ -726,3 +726,13 @@ def test_post_call_flag_matches_dispatcher_emptiness(callback_case, command):
     assert server._post_call_configured() is False
     server.post_call_command = "/bin/true --flag"
     assert server._post_call_configured() is True
+
+
+def test_post_call_external_owner_promises_follow_up(callback_case):
+    """Follow-up owned outside the server (no command) still counts as configured."""
+    _, server, _, _, _, _, _ = callback_case
+    server.post_call_command = ""
+    server.post_call_external = False
+    assert server._post_call_configured() is False
+    server.post_call_external = True
+    assert server._post_call_configured() is True

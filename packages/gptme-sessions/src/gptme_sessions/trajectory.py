@@ -178,6 +178,19 @@ def parse_trajectory(jsonl_path: Path, data: bytes | None = None) -> list[dict]:
     warning, because the same symptom also covers a file that is not UTF-8 at
     all (for example a Latin-1 log), where real non-ASCII records are lost.
     """
+    msgs, _ = _parse_trajectory_with_tail(jsonl_path, data)
+    return msgs
+
+
+def _parse_trajectory_with_tail(
+    jsonl_path: Path, data: bytes | None = None
+) -> tuple[list[dict], str | None]:
+    """Parse a JSONL trajectory and return any incomplete trailing line.
+
+    The second element is the stripped text of the final physical line when the
+    file does not end with ``\\n`` and that line failed to decode/parse as a
+    JSON object (indicating a writer may still be appending to it).
+    """
     msgs: list[dict] = []
     pi_session = False
     undecodable_header = False
@@ -191,8 +204,10 @@ def parse_trajectory(jsonl_path: Path, data: bytes | None = None) -> list[dict]:
     # up later, the file is Pi and that skip must surface instead of returning
     # partial records.
     skipped_malformed: tuple[int, str] | None = None
+    incomplete_trailing_line: str | None = None
     with io.BytesIO(data) if data is not None else open(jsonl_path, "rb") as f:
         for line_number, raw_line in enumerate(f, start=1):
+            incomplete_trailing_line = None
             record: dict | None = None
             try:
                 line = raw_line.decode("utf-8").strip()
@@ -203,6 +218,10 @@ def parse_trajectory(jsonl_path: Path, data: bytes | None = None) -> list[dict]:
                 decode_error = exc
                 undecodable_lines += 1
                 last_bad_line = line_number
+                if not raw_line.endswith(b"\n"):
+                    decoded = raw_line.decode("utf-8", errors="replace").strip()
+                    if decoded:
+                        incomplete_trailing_line = decoded
                 # The torn bytes may be a format header. Dropping it would
                 # silently reclassify the file as another harness, so recognize
                 # it and stay strict, as for any undecodable header before this
@@ -228,6 +247,8 @@ def parse_trajectory(jsonl_path: Path, data: bytes | None = None) -> list[dict]:
                         ) from exc
                     if skipped_malformed is None:
                         skipped_malformed = (line_number, exc.msg)
+                    if not raw_line.endswith(b"\n"):
+                        incomplete_trailing_line = line
                     continue
                 except (ValueError, RecursionError) as exc:
                     if pi_session:
@@ -236,6 +257,8 @@ def parse_trajectory(jsonl_path: Path, data: bytes | None = None) -> list[dict]:
                         ) from exc
                     if skipped_malformed is None:
                         skipped_malformed = (line_number, str(exc))
+                    if not raw_line.endswith(b"\n"):
+                        incomplete_trailing_line = line
                     continue
                 if not isinstance(record, dict):
                     # A bare array/string/number line is not a trajectory
@@ -247,6 +270,8 @@ def parse_trajectory(jsonl_path: Path, data: bytes | None = None) -> list[dict]:
                         )
                     if skipped_malformed is None:
                         skipped_malformed = (line_number, "non-object record")
+                    if not raw_line.endswith(b"\n"):
+                        incomplete_trailing_line = line
                     continue
             msgs.append(record)
             # Only the first parsed record can make the file Pi: _detect_format
@@ -279,7 +304,7 @@ def parse_trajectory(jsonl_path: Path, data: bytes | None = None) -> list[dict]:
         msgs = restore_truncated_fields(msgs, jsonl_path)
     elif msgs and is_agy_wrapper_meta(msgs[0]):
         msgs = restore_cut_commands(msgs)
-    return msgs
+    return msgs, incomplete_trailing_line
 
 
 def _detect_format(msgs: list[dict]) -> str:
@@ -352,6 +377,55 @@ def detect_format(msgs: list[dict]) -> str:
     internal callers and backward compatibility.
     """
     return _detect_format(msgs)
+
+
+def parse_trajectory_tail(text: str) -> list[dict] | None:
+    """Parse the last part of a JSONL trajectory, or return None if it is not one.
+
+    For callers that hold only the end of a file and don't know whether it is a
+    trajectory or a plain log. The first line may be a fragment cut mid-record
+    and is then dropped. Any later line that is not a JSON object means the text
+    is not a trajectory. :func:`parse_trajectory` skips such lines instead, so it
+    cannot tell the two apart.
+    """
+    lines = [line for line in text.split("\n") if line.strip()]
+    records: list[dict] = []
+    for index, line in enumerate(lines):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            if index == 0:
+                continue
+            return None
+        if not isinstance(record, dict):
+            return None
+        records.append(record)
+    return records or None
+
+
+def read_trajectory_tail(jsonl_path: Path, block_size: int = 4096) -> list[dict] | None:
+    """Return the records in the last *block_size* bytes, without reading the whole file.
+
+    The read grows backwards to the start of the record it cuts into, so a last
+    record longer than *block_size* is returned whole. Returns None when the tail
+    is not a trajectory, see :func:`parse_trajectory_tail`.
+    """
+    if block_size < 1:
+        raise ValueError(f"block_size must be positive, got {block_size}")
+    with jsonl_path.open("rb") as f:
+        start = max(0, f.seek(0, io.SEEK_END) - block_size)
+        f.seek(start)
+        chunks = [f.read()]
+        while start:
+            previous = max(0, start - block_size)
+            f.seek(previous)
+            prefix = f.read(start - previous)
+            if b"\n" in prefix:
+                chunks.append(prefix.rsplit(b"\n", 1)[-1])
+                break
+            chunks.append(prefix)
+            start = previous
+    return parse_trajectory_tail(b"".join(reversed(chunks)).decode("utf-8", errors="replace"))
 
 
 def _parse_timestamp(ts_str: str) -> datetime | None:

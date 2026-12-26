@@ -59,7 +59,7 @@ def test_old_path_fails_as_missing_when_records_are_absent() -> None:
     assert result.stdout.strip() == "gptme_sessions.store"
 
 
-def test_sibling_fallback_requires_the_checkout_layout(tmp_path: Path) -> None:
+def test_sibling_fallback_requires_the_checkout_layout(tmp_path: Path, monkeypatch) -> None:
     """A non-checkout install must not append an arbitrary ancestor to sys.path.
 
     ``pip install --target /tmp/deps/vendor`` puts ``_moved.py`` at
@@ -76,6 +76,8 @@ def test_sibling_fallback_requires_the_checkout_layout(tmp_path: Path) -> None:
     trap.mkdir(parents=True)
     (trap / "__init__.py").write_text("")
 
+    # The copied module installs its own finder; restore meta_path at teardown.
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
     spec = importlib.util.spec_from_file_location("_moved_noncheckout", module)
     assert spec is not None and spec.loader is not None
     vendored = importlib.util.module_from_spec(spec)

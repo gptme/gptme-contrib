@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TextIO
+from typing import BinaryIO, TextIO
 
 from .record import ATTEMPT_KINDS, SessionRecord
 
@@ -34,6 +34,63 @@ def _fsync_directory(path: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+#: The largest common file system block (ZFS). Smaller blocks divide it.
+_SHARE_BLOCK = 128 * 1024
+
+
+def _write_sharing_blocks(path: Path, lines: list[str], old: Path) -> None:
+    """Write ``lines`` to the new file ``path`` and fsync it.
+
+    A field update changes a few rows near the end of a file of many megabytes.
+    Blocks that equal the same block of ``old`` are copied with
+    ``copy_file_range``, which ZFS, Btrfs and XFS can do by reference instead of
+    writing the data again. ``old`` must not change meanwhile (hold the lock).
+    """
+    with open(path, "wb") as out, _open_or_none(old) as source:
+        offset = 0
+
+        def put(block: bytes) -> None:
+            nonlocal offset
+            if source is None or not _copy_equal_block(source, out, block, offset):
+                out.write(block)
+            offset += len(block)
+
+        pending = bytearray()
+        for line in lines:
+            pending += line.encode("utf-8", errors="surrogateescape")
+            while len(pending) >= _SHARE_BLOCK:
+                put(bytes(pending[:_SHARE_BLOCK]))
+                del pending[:_SHARE_BLOCK]
+        out.write(pending)
+        out.flush()
+        os.fsync(out.fileno())
+
+
+@contextmanager
+def _open_or_none(path: Path) -> Iterator[BinaryIO | None]:
+    """``path`` for reading; None if it is missing or blocks cannot be shared."""
+    if not hasattr(os, "copy_file_range") or not path.exists():
+        yield None
+        return
+    with open(path, "rb") as f:
+        yield f
+
+
+def _copy_equal_block(source: BinaryIO, out: BinaryIO, block: bytes, offset: int) -> bool:
+    """Copy ``block`` from ``source`` if it is there at ``offset``; else do nothing."""
+    source.seek(offset)
+    if source.read(len(block)) != block:
+        return False
+    out.flush()  # so the descriptor stands at ``offset``
+    try:
+        copied = os.copy_file_range(source.fileno(), out.fileno(), len(block), offset, offset)
+    except OSError:  # not supported here
+        copied = 0
+    # After a short copy the whole block is written over it.
+    out.seek(offset + len(block) if copied == len(block) else offset)
+    return copied == len(block)
 
 
 def _ensure_trailing_newline(path: Path) -> None:
@@ -580,16 +637,7 @@ class SessionStore:
                 f"{self.path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
             )
             try:
-                with open(
-                    tmp_path,
-                    "w",
-                    encoding="utf-8",
-                    errors="surrogateescape",
-                    newline="",
-                ) as f:
-                    f.writelines(out_lines)
-                    f.flush()
-                    os.fsync(f.fileno())
+                _write_sharing_blocks(tmp_path, out_lines, self.path)
                 _ensure_trailing_newline(tmp_path)
                 tmp_path.replace(self.path)
                 _fsync_directory(self.sessions_dir)

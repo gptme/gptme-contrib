@@ -524,3 +524,61 @@ def test_short_flag_after_escaped_space_is_still_masked() -> None:
     result = redact("mysql foo\\ -pSecretPw9x")
     assert result.blocked
     assert "SecretPw9x" not in result.redacted
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r'{"cmd": "mysql --password \"\" db"}',
+        r'{"cmd": "app --token \"\""}',
+        r'{"cmd": "app --token \"\"; ls"}',
+        r'{"cmd": "docker login -u bob -p \"\" ghcr.io"}',
+        r"app --token \"\"",
+    ],
+)
+def test_empty_json_escaped_value_is_not_a_secret(text: str) -> None:
+    # Same as plain ``--password "" db`` (gptme/gptme-contrib#3901).
+    result = redact(text)
+    assert result.redacted == text
+    assert result.findings == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r'{"cmd": "app --token \"\"Zq8xK2mP9vLw db"}',
+        r'{"cmd": "app --token \"\"\"Zq8xK2mP9vLw\" db"}',
+        r"""{"cmd": "app --token \"\"'Zq8xK2mP9vLw' db"}""",
+        # In plain shell text ``\n`` is an escaped ``n``, not the end of the word.
+        r"app --token \"\"\nZq8xK2mP9vLw",
+        r'{"cmd": "app --token \"\" --password \"Zq8xK2mP9vLw\""}',
+    ],
+)
+def test_secret_next_to_an_empty_json_escaped_value_is_masked(text: str) -> None:
+    result = redact(text)
+    assert "Zq8xK2mP9vLw" not in result.redacted
+    assert result.blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r'app --token \"\""Zq8xK2mP9vLw"',
+        r'app --token \"\""Zq8xK2mP9vLw" db',
+        r'app --token \"\"" Zq8xK2mP9vLw"',
+        r'app --token \"\"";Zq8xK2mP9vLw"',
+        r'app --token \"\"",Zq8xK2mP9vLw"',
+        r'app --token \"\""}Zq8xK2mP9vLw"',
+        r'app --token \"\"":Zq8xK2mP9vLw"',
+        r'app --token \"\"":tZq8xK2mP9vLw"',
+        r'app --token \"\"", "Zq8xK2mP9vLw',
+        r'app --token \"\""}]Zq8xK2mP9vLw"',
+        r'app --token \"\"",{Zq8xK2mP9vLw"',
+        r'app --token \"\"", "k":Zq8xK2mP9vLw"',
+        r'{"cmd": "app --token \"\""}, {"x": "Zq8xK2mP9vLw"}',
+    ],
+)
+def test_raw_quote_after_empty_escaped_quotes_still_flags_the_flag(text: str) -> None:
+    # In plain shell text the raw ``"`` opens a quote that continues the word, so
+    # the word is not empty. The flag is still flagged as before the exemption.
+    assert redact(text).findings

@@ -139,7 +139,7 @@ _RAW_PATTERNS: list[tuple[str, int, str, str]] = [
     (
         "parallelism",
         3,
-        r"\bthe (?:answer|question|problem|point|issue) (?:isn(?:'t| not)|is not) .{1,40}?[,.] it(?:'s| is)\b",
+        r"\bthe (?:answer|question|problem|point|issue) (?:isn(?:'t| not)|is not) [^.!?\n]{1,40}?, it(?:'s| is)\b",
         "the answer isn't X, it's Y",
     ),
     (
@@ -183,6 +183,9 @@ _WORD = re.compile(r"\b\w+\b")
 # density metric like em-dash abuse rather than a phrase pattern.
 _STACCATO_MAX_WORDS = 6  # a sentence this short or shorter is "punchy"
 _STACCATO_MIN_RUN = 3  # this many short sentences in a row = one staccato run
+# A single three-sentence status signoff ("Tests pass. CI is green. Merged the
+# PR.") in a short journal is not a recurring staccato cadence.
+_STACCATO_MIN_RUNS = 2
 # Cadence needs a passage to be meaningful. On a short status note ("Tests pass.
 # CI is green. Merged the PR.") one three-sentence run is the whole text, so the
 # per-1000-words normalisation would saturate the score at the "heavy LLM voice"
@@ -481,7 +484,7 @@ def detect_smells(text: str, *, em_dash_tolerance: float = 1.0) -> dict:
     staccato_runs = (
         _count_staccato_runs(text) if _prose_word_count(text) >= _STACCATO_MIN_PROSE_WORDS else 0
     )
-    if staccato_runs:
+    if staccato_runs >= _STACCATO_MIN_RUNS:
         weighted_total += staccato_runs * 2  # moderate-confidence tell
         hits.append(
             {
