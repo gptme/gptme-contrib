@@ -166,8 +166,8 @@ websocket handshake. Run it before pointing a deployment at a new
 provider or model: it exits 1 on a rejected, timed-out or failed connection.
 
 ```bash
-gptme-voice-probe --provider openai --model gpt-realtime-2 --voice cedar
-gptme-voice-probe --provider grok --json
+uv run --no-sync gptme-voice-probe --provider openai --model gpt-realtime-2 --voice cedar
+uv run --no-sync gptme-voice-probe --provider grok --json
 ```
 
 ## Phone calls via Twilio
