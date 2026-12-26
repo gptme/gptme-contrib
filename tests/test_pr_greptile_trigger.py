@@ -149,6 +149,41 @@ def test_main_returns_2_when_all_pr_status_checks_error(
     assert "could not determine greptile status" in captured.err.lower()
 
 
+@pytest.mark.parametrize("status_flag", [[], ["--status"]])
+def test_backoff_is_a_skip_not_a_helper_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status_flag: list[str],
+) -> None:
+    """A PR whose trigger caps are spent is skipped, next to one that errored."""
+    monkeypatch.setattr(
+        pr_greptile_trigger,
+        "fetch_prs",
+        lambda repo, author: [
+            {"number": i, "title": "t", "url": "u", "createdAt": None} for i in (1, 2)
+        ],
+    )
+    monkeypatch.setattr(
+        pr_greptile_trigger,
+        "review_state_for_pr",
+        lambda repo, num: "backoff" if num == 1 else "error",
+    )
+    trigger = MagicMock()
+    monkeypatch.setattr(pr_greptile_trigger, "trigger_greptile", trigger)
+    args = pr_greptile_trigger._parse_args(
+        [*status_flag, "--author", "bot", "--repo", "o/r"]
+    )
+    assert pr_greptile_trigger._run(args) == 0
+    output = capsys.readouterr().out
+    if status_flag:
+        assert "Trigger cap reached: 1" in output
+        assert "o/r#1: 🛑 trigger cap reached (backoff)" in output
+    else:
+        assert "1 PR(s) used up their Greptile requests" in output
+        assert "All PRs are" not in output
+    trigger.assert_not_called()
+
+
 # --- exit code semantics ---
 
 

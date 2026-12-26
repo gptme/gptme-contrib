@@ -335,6 +335,9 @@ def _run(args: argparse.Namespace) -> int:
         if p.review_state == "awaiting-initial-review" and not is_actionable(p, now)
     ]
     none_state = [p for p in all_prs if p.review_state == "none"]
+    # The helper's trigger caps are spent: nothing is running and nothing may be
+    # posted, so this is a deliberate skip, not an error.
+    backoff = [p for p in all_prs if p.review_state == "backoff"]
     errors = [p for p in all_prs if p.review_state == "error"]
 
     if args.status:
@@ -347,6 +350,8 @@ def _run(args: argparse.Namespace) -> int:
         print(f"  🆕 Awaiting initial: {len(awaiting)}")
         if none_state:
             print(f"  ⬜ Legacy (none): {len(none_state)}")
+        if backoff:
+            print(f"  🛑 Trigger cap reached: {len(backoff)}")
         print(f"  ❌ Errors: {len(errors)}")
         print()
         for pr in all_prs:
@@ -367,6 +372,8 @@ def _run(args: argparse.Namespace) -> int:
                 status = "⚠️ stale trigger"
             elif state == "none":
                 status = "⬜ no review (legacy)"
+            elif state == "backoff":
+                status = "🛑 trigger cap reached (backoff)"
             else:
                 status = "❌ helper error"
             print(f"  {pr.repo}#{pr.number}: {status} — {pr.title[:60]}")
@@ -379,14 +386,20 @@ def _run(args: argparse.Namespace) -> int:
                 "(helper missing or errored).",
                 file=sys.stderr,
             )
-            if not reviewed and not in_progress and not awaiting:
+            if not reviewed and not in_progress and not awaiting and not backoff:
                 return 2
+        subject = "All other PRs are" if backoff else "All PRs are"
+        if backoff:
+            print(
+                f"{len(backoff)} PR(s) used up their Greptile requests and get no "
+                "further review; a person has to look at them."
+            )
         if awaiting:
             error_note = (
                 f"; {len(errors)} PR(s) had errors (see stderr)" if errors else ""
             )
             print(
-                f"All PRs are either already reviewed, in-flight, or awaiting Greptile "
+                f"{subject} either already reviewed, in-flight, or awaiting Greptile "
                 f"auto-review ({len(awaiting)} awaiting{error_note}). Nothing to trigger manually."
             )
         else:
@@ -394,7 +407,7 @@ def _run(args: argparse.Namespace) -> int:
                 f"; {len(errors)} PR(s) had errors (see stderr)" if errors else ""
             )
             print(
-                f"All PRs are already reviewed or currently in-flight{error_note}. Nothing to trigger."
+                f"{subject} already reviewed or currently in-flight{error_note}. Nothing to trigger."
             )
         return 0
 

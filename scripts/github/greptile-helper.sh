@@ -44,6 +44,12 @@
 
 set -euo pipefail
 
+# Anchored trigger-comment matcher: a real trigger body starts with the command,
+# so a reply that merely quotes it must not count as a trigger. Keep every
+# consumer (per-cycle cap, no-new-commit guard, marker scan, minimize sweep) on
+# this one regex so they cannot disagree about which comment was our last trigger.
+_TRIGGER_BODY_RE='^@greptileai review( comment)?(\s|$)'
+
 REPO="${2:-}"
 PR_NUMBER="${3:-}"
 TRIGGER_GRACE_SECONDS="${TRIGGER_GRACE_SECONDS:-900}"
@@ -139,7 +145,7 @@ _no_new_commit_since_our_last_trigger() {
         cycle_filter="| select(.created_at > \"$review_cutoff\")"
     fi
     last_trigger=$(_issue_comments_json \
-        | jq -c "[.[][] | select(.user.login == \"$GITHUB_AUTHOR\" and (.body | test(\"@greptileai review\"))) $cycle_filter] | sort_by(.created_at) | last // {}" 2>/dev/null) || last_trigger="{}"
+        | jq -c --arg re "$_TRIGGER_BODY_RE" "[.[][] | select(.user.login == \"$GITHUB_AUTHOR\" and (.body | test(\$re))) $cycle_filter] | sort_by(.created_at) | last // {}" 2>/dev/null) || last_trigger="{}"
     last_trigger_date=$(printf '%s' "$last_trigger" | jq -r '.created_at // ""' 2>/dev/null) || last_trigger_date=""
     [ -z "$last_trigger_date" ] && return 1   # no in-cycle trigger → allow (nothing to gate against)
     head_sha=$(_current_head_sha) || return 1 # can't read head → allow (fail-open)
@@ -466,7 +472,7 @@ _total_trigger_count() {
     # known-unanswered.
     local triggers count=0 id created_at age
     triggers=$(_issue_comments_json \
-        | jq -c '[.[][] | select(.user.login == "'"${GITHUB_AUTHOR}"'" and (.body | test("^@greptileai review( comment)?(\\s|$)"))) | {id, created_at}]' 2>/dev/null) || triggers='[]'
+        | jq -c --arg re "$_TRIGGER_BODY_RE" '[.[][] | select(.user.login == "'"${GITHUB_AUTHOR}"'" and (.body | test($re))) | {id, created_at}]' 2>/dev/null) || triggers='[]'
     while IFS=$'\t' read -r id created_at; do
         [ -z "$id" ] && continue
         age=$(_age_seconds "$created_at" 2>/dev/null) || age=0
@@ -486,7 +492,7 @@ _any_trigger_count() {
     # manual trigger must suppress our fallback too.
     local count
     count=$(_issue_comments_json \
-        | jq -r '[.[][] | select(.body | test("^@greptileai review( comment)?(\\s|$)"))] | length' 2>/dev/null) || count=0
+        | jq -r --arg re "$_TRIGGER_BODY_RE" '[.[][] | select(.body | test($re))] | length' 2>/dev/null) || count=0
     printf '%s\n' "${count:-0}"
 }
 
@@ -532,7 +538,7 @@ _marker_sha_from_body() {
 # --- Helper: our most recent @greptileai trigger comment (JSON object or {}) ---
 _our_last_trigger_json() {
     trap - EXIT
-    _issue_comments_json | jq "[.[][] | select(.user.login == \"$GITHUB_AUTHOR\" and (.body | test(\"@greptileai review\")))] | sort_by(.created_at) | last // {}" 2>/dev/null || echo "{}"
+    _issue_comments_json | jq --arg re "$_TRIGGER_BODY_RE" "[.[][] | select(.user.login == \"$GITHUB_AUTHOR\" and (.body | test(\$re)))] | sort_by(.created_at) | last // {}" 2>/dev/null || echo "{}"
 }
 
 # --- Helper: collapse our superseded trigger comments ---
@@ -556,9 +562,9 @@ _minimize_superseded_triggers() {
         gh api graphql \
             -f query='mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { minimizedComment { isMinimized } } }' \
             -f id="$node_id" --silent >/dev/null 2>&1 || true
-    done < <(_issue_comments_json | jq -r '
+    done < <(_issue_comments_json | jq -r --arg re "$_TRIGGER_BODY_RE" '
         .[][] | select(.user.login == "'"${GITHUB_AUTHOR}"'"
-            and ((.body // "") | test("^@greptileai review( comment)?(\\s|$)"))
+            and ((.body // "") | test($re))
             and ((.body // "") | test("greptile-helper head-sha: "))
             and (.node_id // "") != "")
         | .node_id' 2>/dev/null)
@@ -701,11 +707,13 @@ _needs_re_review() {
 }
 
 # --- Helper: check our last trigger comment + its reactions ---
-# Returns: "none" | "in-progress" | "stale" | "stale-acked"
+# Returns: "none" | "in-progress" | "stale" | "stale-acked" | "capped"
 # "in-progress"  = recent trigger (< 15min), or Greptile acked it within ACK_GRACE_SECONDS and hasn't reviewed yet
 # "stale"        = trigger was never acked by Greptile; old (> TRIGGER_GRACE_SECONDS). Apply no-new-commit guard.
 # "stale-acked"  = Greptile acked our trigger but never posted a review after ACK_GRACE_SECONDS. Truly stuck;
 #                  callers should bypass the no-new-commit guard to unstick it.
+# "capped"       = would be stale or stale-acked, but this review cycle already used MAX_RE_TRIGGERS.
+#                  Never trigger again; nothing is running, so callers must not wait either.
 _our_trigger_status() {
     local review_cutoff="${1:-}"
 
@@ -751,8 +759,12 @@ _our_trigger_status() {
     local comment_info
     # Paginate first, then filter (--paginate + --jq applies per-page).
     # Also compute count_since_review = number of our triggers after review_cutoff (for max-retries guard).
-    comment_info=$(_issue_comments_json | jq '
-          [.[][] | select(.user.login == "'"${GITHUB_AUTHOR}"'" and (.body | test("greptileai"; "i")))]
+    # Match the anchored trigger regex, not any comment mentioning "greptileai".
+    # The loose match counted our own replies (which quote the command) and other
+    # mentions, so three of those could exhaust MAX_RE_TRIGGERS without a single
+    # real trigger. _total_trigger_count already uses this anchored form.
+    comment_info=$(_issue_comments_json | jq --arg re "$_TRIGGER_BODY_RE" '
+          [.[][] | select(.user.login == "'"${GITHUB_AUTHOR}"'" and (.body | test($re)))]
           | sort_by(.created_at)
           | {
               last: last,
@@ -790,9 +802,12 @@ _our_trigger_status() {
     # Max-retries guard: if we've already triggered N times since the last Greptile review
     # without a new review landing, stop retrying. Prevents infinite loops when Greptile
     # acks (reacts with +1) but never posts a review (e.g., gptme#1651: 7 triggers, 0 reviews).
+    # The grace checks below still apply first: the newest trigger may really be in flight.
+    # Once they expire this is "capped", not "in-progress", or merge gates wait forever
+    # for a review that nobody is running (gptme-contrib#3334).
+    local capped=0
     if [ -n "$review_cutoff" ] && [ "${count_since_review:-0}" -ge "${MAX_RE_TRIGGERS:-3}" ]; then
-        echo "in-progress"
-        return 0
+        capped=1
     fi
 
     # Check age of trigger comment
@@ -804,6 +819,14 @@ _our_trigger_status() {
             echo "in-progress"
             return 0
         fi
+    fi
+
+    # Past ACK_GRACE_SECONDS a used-up cap is "capped" whether or not Greptile
+    # acked, so skip the reactions lookup: an API error there would otherwise
+    # report "in-progress" and block callers again.
+    if [ "$capped" -eq 1 ] && [ "${comment_age_seconds:-9999}" -ge "$ACK_GRACE_SECONDS" ]; then
+        echo "capped"
+        return 0
     fi
 
     # Comment is older — check for any Greptile bot acknowledgement.
@@ -825,6 +848,8 @@ _our_trigger_status() {
             # no-new-commit guard and re-trigger to unstick it.
             echo "stale-acked"
         fi
+    elif [ "$capped" -eq 1 ]; then
+        echo "capped"
     else
         # Greptile never acked this trigger. Return plain "stale" so callers still
         # apply the no-new-commit guard — only re-trigger if a new commit exists.
@@ -927,9 +952,21 @@ check)
             # without new commits so the acked-but-not-reviewed failure mode (gptme#1651)
             # can escape. Plain "stale" (never acked) still applies the no-new-commit guard.
             trigger_status=$(_our_trigger_status "$reviewed_at" || echo "in-progress")
-            if [ "$trigger_status" = "in-progress" ]; then
-                exit 1  # Re-review trigger in-flight
-            fi
+            # Closed set: none | in-progress | stale | stale-acked | capped. An
+            # unrecognized value must never fall through to "ok to trigger", so the
+            # case has an explicit fail-closed arm.
+            case "$trigger_status" in
+                in-progress)
+                    exit 1 ;;  # Re-review trigger in-flight
+                capped)
+                    echo "  [greptile] BACKOFF: $REPO#$PR_NUMBER used all $MAX_RE_TRIGGERS triggers since the last review. Skipping." >&2
+                    exit 2 ;;  # Ceiling hit — skip
+                none|stale|stale-acked)
+                    : ;;
+                *)
+                    echo "  [greptile] Unknown trigger status '$trigger_status' for $REPO#$PR_NUMBER — skipping (fail closed)." >&2
+                    exit 2 ;;
+            esac
             # Root guard: no new commit since our last in-cycle trigger → not safe to trigger.
             # ONLY bypass for "stale-acked" (Greptile acked but never reviewed = truly stuck).
             # "stale" (never acked) must NOT bypass this guard: re-trigger only with new commits.
@@ -1000,10 +1037,23 @@ trigger)
             # without new commits so the acked-but-not-reviewed failure mode (gptme#1651)
             # can escape. Plain "stale" (never acked) still applies the no-new-commit guard.
             trigger_status=$(_our_trigger_status "$reviewed_at" || echo "in-progress")
-            if [ "$trigger_status" = "in-progress" ]; then
-                echo "  [greptile] Re-review trigger in-flight on $REPO#$PR_NUMBER. Skipping."
-                exit 0
-            fi
+            # Closed set: none | in-progress | stale | stale-acked | capped. Every arm
+            # that must not post exits 0 (the documented "handled, possibly skipped"
+            # trigger contract) and prints why, so an unrecognized value cannot fall
+            # through to a post.
+            case "$trigger_status" in
+                in-progress)
+                    echo "  [greptile] Re-review trigger in-flight on $REPO#$PR_NUMBER. Skipping."
+                    exit 0 ;;
+                capped)
+                    echo "  [greptile] BACKOFF: $REPO#$PR_NUMBER used all $MAX_RE_TRIGGERS triggers since the last review. Not re-triggering."
+                    exit 0 ;;
+                none|stale|stale-acked)
+                    : ;;
+                *)
+                    echo "  [greptile] Unknown trigger status '$trigger_status' for $REPO#$PR_NUMBER — not re-triggering (fail closed)."
+                    exit 0 ;;
+            esac
             # ROOT GUARD: never re-review without a new commit since OUR last in-cycle trigger.
             # _needs_re_review (SHA-based) stays true when Greptile acks but doesn't advance
             # its review commit_id to head, so this catches the "re-reviewing without pushing"
@@ -1207,19 +1257,26 @@ status)
                 reviewed_at=$(_greptile_review_info | _json_field "reviewed_at") || reviewed_at=""
                 # Check trigger status BEFORE the no-new-commit guard (mirrors check/trigger ordering).
                 trigger_status=$(_our_trigger_status "$reviewed_at" || echo "in-progress")
-                if [ "$trigger_status" = "in-progress" ]; then
-                    echo "in-progress"
-                # Root guard: no new commit since our last in-cycle trigger → report as up-to-date.
-                # Exception: stale-acked means Greptile acked but never reviewed → needs-re-review.
-                # "stale-acked" is the internal name; the status command normalizes it to "stale"
-                # for callers (pr-greptile-trigger.py checks for ACTIONABLE_STATES = {"stale", ...}).
-                elif [ "$trigger_status" != "stale-acked" ] && _no_new_commit_since_our_last_trigger "$reviewed_at"; then
-                    echo "already-reviewed"
-                elif [ "$trigger_status" = "stale-acked" ]; then
-                    echo "stale"
-                else
-                    echo "needs-re-review"
-                fi
+                # Closed set: none | in-progress | stale | stale-acked | capped, as in
+                # check/trigger. An unrecognized value must not read as actionable or as
+                # already-reviewed; report an error state so callers skip.
+                case "$trigger_status" in
+                    in-progress) echo "in-progress" ;;
+                    capped) echo "backoff" ;;
+                    # Greptile acked but never reviewed: actionable even with no new commit.
+                    # "stale-acked" is internal; callers see "stale" (ACTIONABLE_STATES in
+                    # pr-greptile-trigger.py).
+                    stale-acked) echo "stale" ;;
+                    none|stale)
+                        # Root guard: no new commit since our last in-cycle trigger.
+                        if _no_new_commit_since_our_last_trigger "$reviewed_at"; then
+                            echo "already-reviewed"
+                        else
+                            echo "needs-re-review"
+                        fi
+                        ;;
+                    *) echo "error" ;;
+                esac
             fi
         else
             echo "already-reviewed"
