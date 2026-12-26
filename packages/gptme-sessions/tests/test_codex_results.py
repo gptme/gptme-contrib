@@ -137,3 +137,10 @@ def test_a_truncation_warning_below_an_older_header_marks_the_cut():
     assert result.cut
     whole = decode_codex_result([{"type": "input_text", "text": old_header + truncated(done())}])
     assert not whole.cut
+
+
+def test_stdout_that_starts_with_script_failed_is_not_a_failed_script():
+    printed = json.dumps({"chunk_id": "a", "exit_code": 0, "output": "Script failed is a message"})
+    result = decode_codex_result([{"type": "input_text", "text": printed}])
+    assert not result.script_failed
+    assert result.exit_code == 0

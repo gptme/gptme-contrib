@@ -281,5 +281,5 @@ def decode_codex_result(output: object) -> CodexResult:
     header = first[1:2] if first and _TRUNCATED_RE.match(first[0].text + "\n") else first[:1]
     return CodexResult(
         first + rest,
-        script_failed=any(p.text.startswith("Script failed") for p in header),
+        script_failed=any(not p.structured and p.text.startswith("Script failed") for p in header),
     )
