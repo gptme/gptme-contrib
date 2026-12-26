@@ -381,7 +381,7 @@ def test_publish_policy_rejects_invalid_source(installation, text, mode, message
 
 
 ALLOWED = "dotfiles/.config/git/allowed-repos.conf"
-ALLOWED_TEXT = 'ALLOWED_PATTERNS=(\n    "gptme/gptme-superuser"\n    "ActivityWatch/activitywatch-slop"\n)\n'
+ALLOWED_TEXT = 'ALLOWED_PATTERNS=(\n    "example/shared-repo"\n    "ActivityWatch/activitywatch-slop"\n)\n'
 ALLOWED_DRIFT = (
     "installed allowed-repos.conf differs from the workspace's committed list"
 )
@@ -428,7 +428,7 @@ def test_allowed_repos_overlay_replaces_contrib_template_and_survives_reinstall(
     assert "ActivityWatch/activitywatch-slop" in patterns
 
     # Reinstall keeps the recorded SHA; a newer committed list is flagged.
-    _commit_allowlist(bob, 'ALLOWED_PATTERNS=("gptme/gptme-superuser")\n')
+    _commit_allowlist(bob, 'ALLOWED_PATTERNS=("example/shared-repo")\n')
     assert install().returncode == 0
     assert (installed / ALLOWED).read_text() == ALLOWED_TEXT
     assert any(ALLOWED_DRIFT in msg for _, msg in checker.check(installed)[0])

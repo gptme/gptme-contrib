@@ -71,14 +71,14 @@ fi
 
 The `check-*` commands above are abstractions — implement them as simple scripts with no LLM cost:
 
-**File-based signal (standup or event file appeared):**
+**File-based signal (event file appeared):**
 ```bash
-check_standup_ready() {
+check_event_ready() {
     local agent="$1" date="$2"
-    [[ -f "gptme-superuser/standups/${date}/${agent}.md" ]] && echo 1 || echo 0
+    [[ -f "state/events/${date}/${agent}.md" ]] && echo 1 || echo 0
 }
 AGENT_NAME="your-agent"  # Replace with your agent's identifier
-EVENTS=$(check_standup_ready "$AGENT_NAME" "$(date +%Y-%m-%d)")
+EVENTS=$(check_event_ready "$AGENT_NAME" "$(date +%Y-%m-%d)")
 ```
 
 **Price proximity check (external API + arithmetic):**
@@ -97,7 +97,7 @@ SIGNALS=$(check_price_near_strike "$BTC_PRICE" 72000 0.01)
 **New message check (file modification time):**
 ```bash
 check_new_messages() {
-    find gptme-superuser/messages/ -newer .last-check -name "to-*.md" 2>/dev/null | wc -l
+    find messages/inbox/ -newer .last-check -name "*.md" 2>/dev/null | wc -l
 }
 MESSAGES=$(check_new_messages)
 touch .last-check  # update watermark after checking

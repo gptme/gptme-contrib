@@ -33,7 +33,7 @@ Scans the workspace and produces `_site/`:
 - `plugins/` → detected + enabled status from `gptme.toml`
 - `packages/*/pyproject.toml` → package metadata
 - `knowledge/summaries/` → journal summaries
-- Nested submodules with `gptme.toml` (e.g. gptme-contrib, gptme-superuser) → merged in with source label
+- Nested submodules with `gptme.toml` (e.g. gptme-contrib) → merged in with source label
 
 **Output modes**:
 - `--output <dir>` — write to directory (default: `<workspace>/_site/`)

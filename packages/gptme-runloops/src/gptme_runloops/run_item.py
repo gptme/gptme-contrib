@@ -404,7 +404,6 @@ class RunItemConfig:
     agent_name: str = "Agent"
     operator_name: str = "the operator"
     twitter_handle: str = ""
-    forum_handle: str = ""
     peer_agents: str = "other agents"
     agent_msg_policy_note: str = ""
 
@@ -547,7 +546,6 @@ class RunItemConfig:
             agent_name=self.agent_name,
             operator_name=self.operator_name,
             twitter_handle=self.twitter_handle,
-            forum_handle=self.forum_handle,
             peer_agents=self.peer_agents,
             agent_msg_policy_note=self.agent_msg_policy_note,
             poll_budget_sec=self.poll_budget_sec,

@@ -1,6 +1,6 @@
 """Core forum data structures and file operations.
 
-Forum layout (within a shared git repo like gptme-superuser):
+Forum layout (within a shared git repo):
 
     forum/
       projects/
@@ -421,7 +421,7 @@ class Post:
 
 
 class Forum:
-    """Forum rooted at a directory (e.g. gptme-superuser/forum/)."""
+    """Forum rooted at a directory (e.g. shared-repo/forum/)."""
 
     def __init__(self, root: Path):
         self.root = root
