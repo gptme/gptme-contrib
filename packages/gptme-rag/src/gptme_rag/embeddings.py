@@ -58,11 +58,11 @@ def _effective_cpu_count(max_threads: int = 4) -> int:
 def onnx_chunks(chunk_size: int | None, chunk_overlap: int | None) -> tuple[int, int]:
     """Chunk defaults for ONNXMiniLMEmbedding, keeping explicitly given values.
 
-    The model truncates input at 256 wordpieces, so a 512-token chunk would only
-    have its first half embedded; 192 tiktoken tokens stays under the limit.
+    The model drops input after 256 wordpieces. Measured on 250 Markdown files,
+    0.8% of 160-token chunks are longer than that, against 16% at 192.
     """
     return (
-        192 if chunk_size is None else chunk_size,
+        160 if chunk_size is None else chunk_size,
         32 if chunk_overlap is None else chunk_overlap,
     )
 

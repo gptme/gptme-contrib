@@ -42,7 +42,7 @@ def test_new_auto_index_uses_onnx_default_without_modernbert(tmp_path: Path, mon
     monkeypatch.setattr(emb_mod.ModernBERTEmbedding, "__init__", fail_modernbert)
     indexer = Indexer(persist_directory=tmp_path / "idx", enable_persist=True)
     assert isinstance(indexer.embedding_function, ONNXMiniLMEmbedding)
-    assert indexer.chunk_size == 192
+    assert indexer.chunk_size == 160
     assert indexer.chunk_overlap == 32
     assert indexer.recreated_reason is None
     assert (indexer.collection.metadata or {}).get("embedding_model") == "default"
@@ -251,3 +251,12 @@ def test_progress_counts_a_file_only_after_its_last_chunk(tmp_path: Path, monkey
     assert result.exit_code == 0, result.output
     assert done
     assert "Indexed 50/60 files (10 files left)" in result.output
+
+
+def test_other_model_on_a_default_index_says_to_drop_the_flag(tmp_path: Path):
+    indexer = Indexer(persist_directory=tmp_path / "idx", enable_persist=True)
+    # State after a read-only command asked for a different model.
+    indexer.embedding_function = None
+    indexer._stored_model_name = "default"
+    with pytest.raises(RuntimeError, match="Leave out --embedding-function"):
+        indexer.search("content")

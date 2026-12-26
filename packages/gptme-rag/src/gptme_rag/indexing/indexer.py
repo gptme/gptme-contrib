@@ -1075,11 +1075,14 @@ class Indexer:
 
     def _model_not_loaded(self, problem: str) -> RuntimeError:
         name = self._stored_model_name or ""
-        remedy = (
-            "Set OPENROUTER_API_KEY"
-            if self._stored_backend() == "openrouter"
-            else "Install gptme-rag[torch]"
-        )
+        backend = self._stored_backend()
+        if backend == "default":
+            # Always installed: another model was asked for, or rebinding failed.
+            return RuntimeError(
+                f"{problem}: the stored embedding model {name!r} is not in use. Leave out "
+                "--embedding-function to use it, or rebuild the index with --force-recreate."
+            )
+        remedy = "Set OPENROUTER_API_KEY" if backend == "openrouter" else "Install gptme-rag[torch]"
         return RuntimeError(
             f"{problem}: the stored embedding model {name!r} could not be loaded. "
             f"{remedy} to keep using it, or rebuild the index with "
