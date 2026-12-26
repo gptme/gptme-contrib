@@ -67,3 +67,5 @@ Turning a broken guard into a task or a page is up to the caller.
 - **The two test guards need junit artifacts** and read them within a day, before they expire.
   `missed_faults` works for pytest only and reports the pull requests it could not check as
   `unknown`.
+  `slower_tests` skips runs that were started again: their artifacts mix the reports of all
+  attempts.

@@ -347,11 +347,13 @@ def _read_test_times(db: sqlite3.Connection, repo: Repo, since: str, most: int) 
     # Where no workflow is named, any queue run may have junit files.
     marks = ", ".join("?" * len(repo.partial_on_pr))
     named = f"AND workflow IN ({marks}) " if marks else ""
+    # A run's artifacts list the reports of every attempt, so the times of a run
+    # that was started again would add up: only first attempts are measurements.
     full = [
         row["id"]
         for row in db.execute(
             "SELECT id FROM runs WHERE repo = ? AND created >= ? AND tests_read = 0 "
-            "AND stage = 'queue' AND conclusion = 'success' "
+            "AND stage = 'queue' AND conclusion = 'success' AND attempt = 1 "
             f"{named}ORDER BY created DESC LIMIT ?",
             (repo.name, since, *repo.partial_on_pr, most),
         )

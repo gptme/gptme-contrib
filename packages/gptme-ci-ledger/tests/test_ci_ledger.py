@@ -531,6 +531,16 @@ def test_test_times_are_read_with_and_without_a_named_workflow(
     assert db.execute("SELECT count(*) FROM test_times").fetchone()[0] == 2
 
 
+def test_a_run_started_again_is_no_test_time_measurement(db, monkeypatch) -> None:
+    """Its artifacts hold the reports of both attempts: 90 s would read as 180 s."""
+    add_run(db, 1, ago(hours=5), attempt=2)
+    monkeypatch.setattr(github, "run_test_times", lambda *_: {"tests.test_a::x": 180.0})
+    collect._read_test_times(db, REPO, ago(days=1), most=5)
+    assert db.execute("SELECT count(*) FROM test_times").fetchone()[0] == 0
+    # The slowdown guard only looks at runs whose times were read.
+    assert db.execute("SELECT tests_read FROM runs").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize(
     "text", [b"{", b"{}", b'{"runner_minutes_per_merged_pr": null}', b"[]"]
 )
