@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .pi import active_pi_records
-from .trajectory import detect_format, parse_trajectory
+from .trajectory import _parse_trajectory_with_tail, detect_format
 
 
 @dataclass
@@ -24,13 +24,30 @@ class TranscriptSource:
     rows: list[dict]
     active_rows: list[dict]
     is_child: bool
+    incomplete_trailing_row: bool = False
 
     @property
     def harness(self) -> str:
         return "claude-code" if self.format == "claude_code" else self.format
 
 
-def read_transcript_source(path: Path, data: bytes | None = None) -> TranscriptSource:
+def _cc_trailing_row_is_ours(line: str, owner: str | None) -> bool:
+    """Whether a partially written Claude Code trailing row can belong to ``owner``.
+
+    A resumed transcript can end in a half-written row copied from the earlier
+    session. That row is filtered out of the parse anyway, so it must not mark
+    the transcript as having an incomplete trailing row for ``owner``. When the
+    session id cannot be read from the fragment, assume it is ours.
+    """
+    if owner is None:
+        return True
+    match = re.search(r'"sessionId"\s*:\s*"([^"]+)"', line)
+    return match is None or match.group(1) == owner
+
+
+def read_transcript_source(
+    path: Path, data: bytes | None = None, *, owner: str | None = None
+) -> TranscriptSource:
     if data is None and path.is_dir():
         jsonl = path / "conversation.jsonl"
         if not jsonl.is_file():
@@ -38,7 +55,7 @@ def read_transcript_source(path: Path, data: bytes | None = None) -> TranscriptS
                 f"{path} is a directory and does not contain conversation.jsonl"
             )
         path = jsonl
-    rows = parse_trajectory(path, data)
+    rows, incomplete_trailing_line = _parse_trajectory_with_tail(path, data)
     # A fork's first header may omit originator, before a replayed parent header.
     fork = bool(rows and _is_codex_child(rows[0]))
     fmt = "codex" if fork else detect_format(rows)
@@ -63,6 +80,13 @@ def read_transcript_source(path: Path, data: bytes | None = None) -> TranscriptS
         for row in rows:
             if not child and _cc_child(row):
                 continue
+            if owner is not None:
+                row_sid = row.get("sessionId")
+                if row.get("type") in ("user", "assistant"):
+                    if row_sid != owner:
+                        continue
+                elif isinstance(row_sid, str) and row_sid and row_sid != owner:
+                    continue
             uid = row.get("uuid")
             if isinstance(uid, str) and uid and row.get("type") in ("assistant", "user"):
                 if uid in seen:
@@ -73,7 +97,13 @@ def read_transcript_source(path: Path, data: bytes | None = None) -> TranscriptS
     if fmt == "codex":
         rows = _codex_messages(rows)
     active = active_pi_records(rows) if fmt == "pi" else rows
-    return TranscriptSource(path, fmt, rows, active, child)
+    incomplete = False
+    if incomplete_trailing_line is not None:
+        if fmt == "claude_code":
+            incomplete = _cc_trailing_row_is_ours(incomplete_trailing_line, owner)
+        else:
+            incomplete = True
+    return TranscriptSource(path, fmt, rows, active, child, incomplete_trailing_row=incomplete)
 
 
 def _cc_child(row: dict) -> bool:
