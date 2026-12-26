@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#   "python-telegram-bot>=21.0",
+#   "python-telegram-bot[rate-limiter]>=21.0",
 #   "rich>=13.0.0",
 #   "python-dotenv",
 #   "gptme[telemetry] @ git+https://github.com/gptme/gptme.git",
@@ -11,10 +11,8 @@
 # ruff: noqa: E402
 # mypy: ignore-errors
 """
-Telegram bot for gptme - allows interaction with gptme through Telegram.
-
-This bot shares infrastructure patterns with the Discord bot, using
-the communication_utils module for state tracking.
+Telegram bot for a gptme agent. Each chat is a gptme conversation, see
+``scripts/agent_chat.py``.
 
 Note: mypy errors are ignored because python-telegram-bot types are not
 available in the pre-commit environment.
@@ -22,83 +20,95 @@ available in the pre-commit environment.
 
 from __future__ import annotations
 
+import asyncio
+import html
 import logging
 import os
-
-# Add these imports
 import re
 import sys
-import time
 from pathlib import Path
-from typing import Dict
 
 # Add scripts directory to path for imports
-SCRIPTS_DIR = Path(__file__).parent.parent
-sys.path.append(str(SCRIPTS_DIR))
+sys.path.append(str(Path(__file__).resolve().parent.parent))
 
+from agent_chat import (
+    AgentChats,
+    get_workspace,
+    refusal,
+    safe_filename,
+    split_message,
+    trusted_users,
+)
 from dotenv import load_dotenv
-from gptme.config import get_project_config
 from rich.logging import RichHandler
 
-os.environ["GPTME_CHECK"] = "false"
+# Telegram allows 4096 characters
+TELEGRAM_MSG_LIMIT = 4000
+# Telegram sends an album as separate updates; they arrive within this time
+ALBUM_WAIT = 1.5
 
-# Max chars in a Telegram message
-TELEGRAM_MSG_LIMIT = 4096
-
-# Type aliases
-ChatID = int
-UserID = str
-
-# Configure logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(message)s",
     datefmt="[%X]",
     handlers=[RichHandler(rich_tracebacks=True)],
 )
+# httpx logs every request URL, and the URL contains the bot token
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("telegram_bot")
 
 
-# Add regex pattern for thinking tags (same as Discord bot)
-re_thinking = re.compile(r"<think(ing)?>.*?(\n</think(ing)?>|$)", flags=re.DOTALL)
+def for_the_bot(
+    text: str, private: bool, username: str, reply_to_bot: bool
+) -> str | None:
+    """The text meant for the bot, or None if the message isn't for it.
+
+    In a group the bot answers only when it is named (@name) or replied to,
+    as the Discord bot does, not to every message people send each other.
+    """
+    mention = (
+        re.compile(rf"@{re.escape(username)}\b", re.IGNORECASE) if username else None
+    )
+    if mention and mention.search(text):
+        return mention.sub("", text).strip()
+    return text if private or reply_to_bot else None
 
 
-class SimpleRateLimiter:
-    """Simple per-user rate limiter for Telegram."""
+HELP = (
+    "Send me a message, a photo or a file.\n\n"
+    "/stop - stop what I am doing\n"
+    "/clear - start a new conversation\n"
+    "/help - show this"
+)
 
-    def __init__(self, rate_limit: float):
-        """Initialize rate limiter.
 
-        Args:
-            rate_limit: Minimum seconds between messages per user
-        """
-        self.rate_limit = rate_limit
-        self._last_message: Dict[UserID, float] = {}
-
-    def check_rate_limit(self, user_id: UserID) -> bool:
-        """Check if user is within rate limit.
-
-        Args:
-            user_id: User identifier
-
-        Returns:
-            True if request can proceed, False if rate limited
-        """
-        now = time.time()
-        last_time = self._last_message.get(user_id, 0)
-        if now - last_time < self.rate_limit:
-            return False
-        self._last_message[user_id] = now
-        return True
+def to_html(text: str) -> str:
+    """The Markdown an agent usually writes, as Telegram's HTML."""
+    parts = re.split(r"^```[^\n]*\n(.*?)^```[ \t]*$", text, flags=re.M | re.S)
+    for i, part in enumerate(parts):
+        part = html.escape(part, quote=False)
+        if i % 2:
+            parts[i] = f"<pre>{part.removesuffix(chr(10))}</pre>"
+            continue
+        spans = re.split(r"`([^`\n]+)`", part)
+        for j, span in enumerate(spans):
+            if j % 2:
+                spans[j] = f"<code>{span}</code>"
+                continue
+            span = re.sub(r"^#{1,6} +(.+)$", r"<b>\1</b>", span, flags=re.M)
+            spans[j] = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", span)
+        parts[i] = "".join(spans)
+    return "".join(parts)
 
 
 def main() -> None:
     """Run the bot."""
-    # Import telegram here to avoid issues with type checking in pre-commit
     try:
         from telegram import Update
-        from telegram.constants import ChatAction
+        from telegram.constants import ChatAction, ParseMode
+        from telegram.error import BadRequest, TelegramError
         from telegram.ext import (
+            AIORateLimiter,
             Application,
             CommandHandler,
             MessageHandler,
@@ -110,340 +120,210 @@ def main() -> None:
         )
         sys.exit(1)
 
-    from gptmail.communication_utils.state.tracking import (  # type: ignore[import-not-found]
-        ConversationTracker,
-    )
-    from gptmail.communication_utils.state.tracking import (
-        MessageState as MsgState,
-    )
-    from gptme.chat import step
-    from gptme.dirs import get_project_gptme_dir
-    from gptme.init import init
-    from gptme.logmanager import Log, LogManager
-    from gptme.message import Message
-    from gptme.prompts import get_prompt
-    from gptme.telemetry import init_telemetry, shutdown_telemetry
-    from gptme.tools import ToolSpec, ToolUse, get_tools, init_tools
-
-    # Get workspace folder
-    workspace_root = get_project_gptme_dir()
-    logsdir = (
-        workspace_root / "logs_telegram" if workspace_root else Path("logs_telegram")
-    )
-    # Ensure logs directory exists
-    logsdir.mkdir(parents=True, exist_ok=True)
-
-    # Load environment variables
-    env_files = [".env", ".env.telegram"]
-    for env_file in env_files:
-        if workspace_root and (workspace_root / env_file).exists():
-            load_dotenv(workspace_root / env_file, override=True)
+    workspace = get_workspace()
+    for env_file in (".env", ".env.telegram"):
+        if (workspace / env_file).exists():
+            load_dotenv(workspace / env_file, override=True)
             logger.info(f"Loaded environment from {env_file}")
 
-    MODEL = os.getenv("MODEL", "anthropic")
-    TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-    RATE_LIMIT = float(os.getenv("RATE_LIMIT", "1.0"))
-    TRUSTED_USERS = [
-        u.strip() for u in os.getenv("TRUSTED_USERS", "").split(",") if u.strip()
-    ]
-
-    if not TELEGRAM_TOKEN:
+    token = os.getenv("TELEGRAM_TOKEN")
+    if not token:
         logger.error("TELEGRAM_TOKEN not set. Please set it in .env or .env.telegram")
         sys.exit(1)
 
-    # Log configuration
-    logger.info("Configuration:")
-    logger.info(f"  Rate limit: {RATE_LIMIT}s")
-    logger.info(f"  Default model: {MODEL}")
-    logger.info(f"  Logs directory: {logsdir}")
-    logger.info(f"  Trusted users: {TRUSTED_USERS}")
+    chats = AgentChats("telegram", workspace)
+    logger.info(f"Agent folder: {workspace}")
+    if trusted_users():
+        logger.info(f"Trusted users: {sorted(trusted_users())}")
+    else:
+        logger.warning("TRUSTED_USERS is empty: I will not answer anybody")
 
-    def get_bot_name() -> str:
-        """Get agent name from gptme.toml config, fallback to environment or default."""
-        try:
-            # Try to get agent name from gptme.toml
-            project_config = get_project_config(workspace_root)
-            if project_config and project_config.agent and project_config.agent.name:
-                return project_config.agent.name
-        except Exception:
-            pass
-
-        # Fallback to environment variable
-        return os.environ.get("AGENT_NAME", "Agent")
-
-    bot_name = get_bot_name()
-
-    # Basic tools only for safety
-    tool_allowlist = ["read", "save", "append", "patch", "shell"]
-
-    # Initialize gptme
-    init(
-        MODEL, interactive=False, tool_allowlist=tool_allowlist, tool_format="markdown"
-    )
-    init_tools(tool_allowlist)
-    tools: list[ToolSpec] = get_tools()
-    init_telemetry(
-        service_name="gptme-telegram",
-        agent_name="telegram-bot",
-        interactive=False,  # Telegram bot runs non-interactively
-    )
-
-    logger.info(f"Initialized with {len(tools)} tools")
-
-    # Initialize shared utilities
-    state_dir = logsdir / "state"
-    conversation_tracker = ConversationTracker(state_dir)
-    rate_limiter = SimpleRateLimiter(RATE_LIMIT)
-
-    # Global state
-    conversations: dict[ChatID, Log] = {}
-
-    def get_conversation(chat_id: ChatID) -> Log:
-        """Get or create a conversation log for a chat."""
-        if chat_id not in conversations:
-            log_path = logsdir / f"chat_{chat_id}"
-            log_path.mkdir(parents=True, exist_ok=True)
-            initial_msgs = get_prompt(tools=tools, interactive=False)
-            logmanager = LogManager.load(
-                log_path, initial_msgs=initial_msgs, create=True
-            )
-            conversations[chat_id] = logmanager.log
-            logger.info(f"Created new conversation for chat {chat_id}")
-        return conversations[chat_id]
-
-    def split_message(text: str, limit: int = TELEGRAM_MSG_LIMIT) -> list[str]:
-        """Split a message into chunks that fit within Telegram's limit."""
-        if len(text) <= limit:
-            return [text]
-
-        chunks = []
-        while text:
-            if len(text) <= limit:
-                chunks.append(text)
-                break
-
-            # Find a good split point (newline or space)
-            split_point = text.rfind("\n", 0, limit)
-            if split_point == -1:
-                split_point = text.rfind(" ", 0, limit)
-            if split_point == -1:
-                split_point = limit
-
-            chunks.append(text[:split_point])
-            text = text[split_point:].lstrip()
-
-        return chunks
-
-    async def start_command(update: Update, context: object) -> None:
-        """Handle /start command."""
-        if update.message is None:
-            return
-
-        await update.message.reply_text(
-            f"👋 Hello! I'm {bot_name}, a gptme-powered assistant.\n\n"
-            "Send me a message and I'll help you with coding, questions, and more.\n\n"
-            "Commands:\n"
-            "/start - Show this message\n"
-            "/clear - Clear conversation history\n"
-            "/help - Show help"
-        )
-
-    async def clear_command(update: Update, context: object) -> None:
-        """Handle /clear command."""
-        if update.message is None:
-            return
-
-        chat_id = update.message.chat_id
-        if chat_id in conversations:
-            del conversations[chat_id]
-            await update.message.reply_text("🗑️ Conversation cleared!")
-        else:
-            await update.message.reply_text("No conversation to clear.")
+    async def allowed(update: Update) -> bool:
+        message, user = update.effective_message, update.effective_user
+        if message is None or user is None:
+            return False
+        trusted = trusted_users()
+        if str(user.id) in trusted or (user.username or "").lower() in trusted:
+            return True
+        logger.warning(f"Refused @{user.username} (ID {user.id})")
+        await message.reply_text(refusal(user.id, ".env.telegram"))
+        return False
 
     async def help_command(update: Update, context: object) -> None:
-        """Handle /help command."""
-        if update.message is None:
-            return
+        if await allowed(update):
+            await update.effective_message.reply_text(HELP)
 
-        await update.message.reply_text(
-            f"🤖 {bot_name} Help\n\n"
-            "I'm an AI assistant powered by gptme. I can help with:\n"
-            "• Answering questions\n"
-            "• Writing and reviewing code\n"
-            "• Explaining concepts\n"
-            "• General assistance\n\n"
-            "Just send me a message to get started!"
+    async def clear_command(update: Update, context: object) -> None:
+        if not await allowed(update):
+            return
+        chat_id = update.effective_chat.id
+        # The new conversation first: stop() waits, and a message that comes in
+        # meanwhile must already start in it.
+        chats.clear(chat_id)
+        await chats.stop(chat_id)
+        await update.effective_message.reply_text("🗑️ New conversation.")
+
+    async def stop_command(update: Update, context: object) -> None:
+        if not await allowed(update):
+            return
+        stopped = await chats.stop(update.effective_chat.id)
+        await update.effective_message.reply_text(
+            "🛑 Stopped." if stopped else "I'm not doing anything right now."
         )
+
+    albums: dict[tuple[int, str], list] = {}
+
+    def caption(messages: list) -> str:
+        return next((m.text or m.caption for m in messages if m.text or m.caption), "")
 
     async def handle_message(update: Update, context: object) -> None:
-        """Handle incoming messages."""
-        if update.message is None or update.message.text is None:
+        message = update.effective_message
+        if message is None:
             return
-
-        message = update.message
-        user = message.from_user
+        # An album (several photos sent together) is one message to the agent:
+        # the first update takes its place in the chat and collects the others,
+        # which carry no caption.
+        album = [message]
+        key = (message.chat_id, str(message.media_group_id or message.message_id))
+        if message.media_group_id:
+            if key in albums:
+                albums[key].append(message)
+                return
+            albums[key] = album
+        private = message.chat.type == "private"
+        reply = message.reply_to_message
+        reply_to_bot = bool(
+            reply and reply.from_user and reply.from_user.id == context.bot.id
+        )
+        text = for_the_bot(
+            caption(album), private, context.bot.username or "", reply_to_bot
+        )
+        if text is None or not await allowed(update):
+            if message.media_group_id:  # the rest of the album is not for the bot
+                await asyncio.sleep(ALBUM_WAIT)
+                albums.pop(key, None)
+            return
         chat_id = message.chat_id
 
-        if user is None:
+        def attachment_of(m):
+            attachment = m.effective_attachment
+            if isinstance(attachment, list | tuple):  # a photo comes in several sizes
+                attachment = attachment[-1] if attachment else None
+            return attachment
+
+        if (first := attachment_of(message)) is not None and not hasattr(
+            first, "get_file"
+        ):
+            albums.pop(key, None)
+            await message.reply_text("I can't read that kind of message yet.")
             return
+        if not text and first is None:
+            albums.pop(key, None)
+            return
+        logger.info(f"[message] @{update.effective_user.username}: {text}")
 
-        username = user.username or str(user.id)
-        user_id = str(user.id)
-        logger.info(f"[message] @{username}: {message.text}")
+        async def send(reply: str) -> None:
+            for part in split_message(reply, TELEGRAM_MSG_LIMIT):
+                try:
+                    await message.reply_text(to_html(part), parse_mode=ParseMode.HTML)
+                except BadRequest:  # markup Telegram can't parse
+                    await message.reply_text(part)
 
-        # Track message state using conversation tracker
-        conversation_id = f"telegram_{chat_id}"
-        message_id = str(message.message_id)
-        conversation_tracker.track_message(
-            conversation_id=conversation_id,
-            message_id=message_id,
-        )
-        conversation_tracker.set_message_state(
-            conversation_id=conversation_id,
-            message_id=message_id,
-            state=MsgState.IN_PROGRESS,
-        )
+        async def fetch() -> list[Path]:
+            if message.media_group_id:
+                # In the chat's turn, so that /stop ends the wait and a message
+                # sent after the album is answered after it
+                try:
+                    await asyncio.sleep(ALBUM_WAIT)
+                finally:
+                    albums.pop(key, None)
+                album.sort(key=lambda m: m.message_id)
+            paths = []
+            folder = chats.directory / "files" / str(chat_id)
+            for m in album:
+                attachment = attachment_of(m)
+                if attachment is None or not hasattr(attachment, "get_file"):
+                    continue
+                name = getattr(attachment, "file_name", None)
+                # Fails for files over 20 MB; error_handler tells the user.
+                file = await attachment.get_file()
+                if not name:
+                    name = Path(file.file_path or "file").name
+                folder.mkdir(parents=True, exist_ok=True)
+                path = folder / f"{m.message_id}-{safe_filename(name)}"
+                await file.download_to_drive(path)
+                paths.append(path)
+            return paths
 
-        # Check if user is trusted
-        is_trusted = username in TRUSTED_USERS or user_id in TRUSTED_USERS
-        if TRUSTED_USERS and not is_trusted:
-            await message.reply_text(
-                "🔒 Sorry, I'm currently only responding to trusted users.\n"
-                "This is a temporary security measure."
+        def prompt_text() -> str:  # the caption may be on any photo of an album
+            return (
+                for_the_bot(
+                    caption(album),
+                    private,
+                    context.bot.username or "",
+                    reply_to_bot,
+                )
+                or ""
             )
-            return
 
-        # Rate limiting
-        if not rate_limiter.check_rate_limit(user_id):
-            await message.reply_text(
-                "⏳ Please wait a moment before sending another message."
-            )
-            return
+        waits = chats.busy(chat_id)
 
-        # Get or create conversation
-        log = get_conversation(chat_id)
-
-        # Add user message to log
-        # Log.append() returns a NEW Log (immutable), so we must capture it
-        log = log.append(Message(role="user", content=message.text))
-
-        # Persist updated log immediately to prevent data loss on exception
-        conversations[chat_id] = log
-
-        try:
-            # Process responses and execute tools in a loop (like Discord bot)
-            response_parts = []
-
+        async def indicate() -> None:
+            if waits:
+                try:
+                    await message.reply_text(
+                        "I'm still on your earlier message, this one comes next. "
+                        "/stop drops both."
+                    )
+                except TelegramError as e:
+                    logger.debug(f"Could not say that it waits: {e}")
             while True:
-                # Show typing indicator
-                await context.bot.send_chat_action(
-                    chat_id=chat_id, action=ChatAction.TYPING
-                )
+                try:
+                    await context.bot.send_chat_action(chat_id, ChatAction.TYPING)
+                except TelegramError as e:
+                    logger.debug(f"Typing indicator failed: {e}")
+                await asyncio.sleep(4)
 
-                # Run step and collect all messages (assistant + tool results)
-                for msg in step(
-                    log,
-                    stream=True,
-                    tool_format="markdown",
-                    workspace=workspace_root,
-                    model=MODEL,
-                ):
-                    # Append ALL messages to log (including tool results)
-                    # Log.append() returns a NEW Log (immutable), so we must capture it
-                    log = log.append(msg)
-
-                    # Only collect assistant messages for response display
-                    if msg.role == "assistant" and msg.content:
-                        # Clean thinking tags and normalize newlines for display only
-                        cleaned_content = re_thinking.sub("", msg.content)
-                        cleaned_content = re.sub(r"\n\n+", "\n", cleaned_content)
-                        if cleaned_content.strip():
-                            response_parts.append(cleaned_content)
-
-                # Check if there are any runnable tools left in the last assistant message
-                last_content = next(
-                    (
-                        m.content
-                        for m in reversed(log.messages)
-                        if m.role == "assistant"
-                    ),
-                    "",
-                )
-                has_runnable = any(
-                    tooluse.is_runnable
-                    for tooluse in ToolUse.iter_from_content(last_content)
-                )
-
-                if not has_runnable:
-                    break  # No more tools to run, we're done
-
-            # Update conversations with the accumulated log
-            conversations[chat_id] = log
-
-            # Combine response
-            full_response = (
-                "\n".join(response_parts)
-                if response_parts
-                else "I couldn't generate a response."
-            )
-
-            # Split and send response
-            for chunk in split_message(full_response):
-                await message.reply_text(chunk)
-
-            # Update state
-            conversation_tracker.set_message_state(
-                conversation_id=conversation_id,
-                message_id=message_id,
-                state=MsgState.COMPLETED,
-            )
-
-        except Exception as e:
-            logger.exception(f"Error processing message: {e}")
-            conversation_tracker.set_message_state(
-                conversation_id=conversation_id,
-                message_id=message_id,
-                state=MsgState.FAILED,
-                error=str(e),
-            )
-            await message.reply_text(
-                "❌ Sorry, I encountered an error processing your message. "
-                "Please try again."
-            )
+        # In the background: a message must queue before the next one arrives
+        indicator = asyncio.create_task(indicate())
+        try:
+            await chats.ask(chat_id, prompt_text, send, fetch)
         finally:
-            # Ensure log is always persisted, even on exception
-            # This prevents losing user messages on error
-            conversations[chat_id] = log
+            indicator.cancel()
+            albums.pop(key, None)
 
     async def error_handler(update: object, context: object) -> None:
-        """Handle errors."""
         err = context.error
-        logger.error(
-            f"Exception while handling an update: {err}",
-            exc_info=(type(err), err, err.__traceback__) if err else None,
-        )
+        logger.error(f"Exception while handling an update: {err}", exc_info=err)
+        if isinstance(update, Update) and update.effective_message:
+            await update.effective_message.reply_text(f"❌ Something went wrong: {err}")
 
-    # Create application
-    application = Application.builder().token(TELEGRAM_TOKEN).build()
+    class StoppingApplication(Application):
+        async def stop(self) -> None:
+            chats.kill_all()  # or stopping would wait for the running answers
+            await super().stop()
 
-    # Add handlers
-    application.add_handler(CommandHandler("start", start_command))
-    application.add_handler(CommandHandler("clear", clear_command))
-    application.add_handler(CommandHandler("help", help_command))
-    application.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message)
+    # Updates run concurrently, or /stop would wait for the answer it should stop
+    application = (
+        Application.builder()
+        .application_class(StoppingApplication)
+        .token(token)
+        .concurrent_updates(True)
+        .rate_limiter(AIORateLimiter(max_retries=3))  # many steps, many messages
+        .build()
     )
-
-    # Add error handler
+    application.add_handler(CommandHandler(["start", "help"], help_command))
+    application.add_handler(CommandHandler("clear", clear_command))
+    application.add_handler(CommandHandler("stop", stop_command))
+    application.add_handler(
+        MessageHandler(
+            filters.UpdateType.MESSAGE & ~filters.StatusUpdate.ALL, handle_message
+        )
+    )
     application.add_error_handler(error_handler)
 
     logger.info("Starting Telegram bot...")
-
-    # Run the bot
     application.run_polling(allowed_updates=Update.ALL_TYPES)
-
-    # Cleanup
-    shutdown_telemetry()
 
 
 if __name__ == "__main__":

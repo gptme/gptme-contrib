@@ -1,100 +1,80 @@
-# Telegram Bot for gptme
+# Telegram bot for gptme
 
-A Telegram bot that provides access to gptme's AI assistant capabilities through Telegram.
+Talk to your gptme agent from Telegram.
 
-## Features
+## Create the bot
 
-- 💬 Natural conversation with gptme
-- 🔧 Access to gptme tools (read, save, append, patch, shell)
-- 📊 Per-user rate limiting
-- 🔒 Trusted user allowlist for security
-- 📝 Conversation history per chat
-- 🔄 State tracking (shared with Discord bot via `ConversationTracker`)
+Open [@BotFather](https://t.me/BotFather), send `/newbot`, and copy the token.
 
-## Setup
+## Run it
 
-### 1. Create a Telegram Bot
+Start the bot from your agent's folder (the one with `gptme.toml`), or set
+`AGENT_WORKSPACE` to it:
 
-1. Open Telegram and search for [@BotFather](https://t.me/BotFather)
-2. Send `/newbot` and follow the prompts
-3. Copy the bot token provided
+```bash
+cd ~/my-agent
+./gptme-contrib/scripts/telegram/telegram_bot.py
+```
 
-### 2. Configure Environment
+The script installs what it needs with [uv](https://docs.astral.sh/uv/). The
+agent's model and API key come from your gptme configuration.
 
-Create a `.env.telegram` file in your gptme workspace:
+## What you get
+
+- Each chat is an ordinary gptme conversation named `telegram-<folder>-<id>`,
+  with the agent's tools, memory and settings. It goes on after a restart, and
+  you can open it with `gptme-server`'s web interface or
+  `gptme --name <name>`.
+- Photos, PDFs and text files are attached to the message (all of an album,
+  with its caption). Other files (voice
+  messages too) are saved in `logs_telegram/files/`, and the agent gets the path.
+- While it works, the agent says which tool it is running. A second message
+  waits for its turn.
+
+## Who can use it
+
+**The agent runs tools, including a shell, without asking for confirmation.**
+Only people in `TRUSTED_USERS` (user names or IDs, comma-separated) are
+answered. With an empty list the bot answers nobody, and tells whoever writes
+what to add. IDs are safer than user names, which can change hands. The agent
+runs as your user, so it can read the bot's token and everything else you can.
+
+## Settings
+
+In `.env.telegram` in the agent's folder:
 
 ```bash
 TELEGRAM_TOKEN=your_bot_token_here
-MODEL=anthropic  # or openai, etc.
-RATE_LIMIT=1.0  # seconds between messages
-TRUSTED_USERS=username1,username2  # comma-separated usernames or user IDs
-AGENT_NAME=Agent  # bot display name
+TRUSTED_USERS=123456789
+# MODEL=anthropic              # default: the agent's own setting
+# GPTME_CMD=/path/to/gptme     # default: the gptme installed with the script (needs 0.40 or later)
 ```
 
-### 3. Run the Bot
-
-```bash
-# Direct execution (uses uv for dependencies)
-./telegram_bot.py
-
-# Or with uv explicitly
-uv run telegram_bot.py
-```
+If you don't know your ID, start the bot and send it a message: it tells you.
 
 ## Commands
 
-- `/start` - Welcome message and introduction
-- `/clear` - Clear conversation history
-- `/help` - Show help information
+- `/stop` - stop what the agent is doing
+- `/clear` - start a new conversation (the old one is kept)
+- `/help` - show the commands
 
-## Architecture
+## Keep it running
 
-This bot shares some infrastructure with the Discord bot through `communication_utils/`:
+To start the bot again after a reboot, save this as
+`~/.config/systemd/user/agent-telegram.service`, with your agent's folder in place
+of `my-agent`:
 
-- **State Tracking**: `ConversationTracker` - Conversation state management (shared)
-- **Rate Limiting**: Simple local implementation (not shared)
+```ini
+[Service]
+WorkingDirectory=%h/my-agent
+ExecStart=%h/.local/bin/uv run gptme-contrib/scripts/telegram/telegram_bot.py
+Restart=on-failure
 
-### Shared vs Bot-Specific Code
+[Install]
+WantedBy=default.target
+```
 
-| Component | Location | Shared? |
-|-----------|----------|---------|
-| State tracking | `communication_utils/state/` | ✅ Yes |
-| Rate limiting | `scripts/telegram/telegram_bot.py` | ❌ Simple local implementation |
-| Bot logic | `scripts/telegram/` | ❌ Telegram-specific |
-| Bot logic | `scripts/discord/` | ❌ Discord-specific |
-
-**Note**: The rate limiter could be moved to `communication_utils/rate_limiting/` in a follow-up PR if desired. The current implementation uses a simple local rate limiter for simplicity.
-
-## Security
-
-By default, the bot only responds to users in the `TRUSTED_USERS` list. This is a security measure to prevent unauthorized access to gptme's capabilities.
-
-To allow all users (not recommended for public bots):
-- Leave `TRUSTED_USERS` empty or unset
-
-## Logs
-
-Conversation logs are stored in:
-- `logs_telegram/chat_{chat_id}/` - Per-chat conversation logs
-- `logs_telegram/state/` - State tracking data
-
-## Comparison with Discord Bot
-
-| Feature | Telegram | Discord |
-|---------|----------|---------|
-| Message limit | 4096 chars | 2000 chars |
-| Rate limiting | ✅ Local implementation | ✅ Local implementation |
-| State tracking | ✅ Shared `ConversationTracker` | ✅ Shared `ConversationTracker` |
-| Trusted users | ✅ | ✅ |
-| Commands | /start, /clear, /help | !help, !clear, etc. |
-
-## Development
-
-The bot uses the same patterns as the Discord bot:
-- `python-telegram-bot` library for Telegram API
-- gptme for AI capabilities
-- Shared utilities from `communication_utils/`
-
-To add new features, consider whether they should be:
-1. Telegram-specific (add to this bot)
-2. Shared (add to `communication_utils/`)
+```bash
+systemctl --user enable --now agent-telegram
+loginctl enable-linger   # keep it running while you are logged out
+```
