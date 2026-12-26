@@ -482,7 +482,7 @@ def _open_build_writer(
     resume = False
     if stage.exists():
         resume = (
-            not rebuild and _is_current_stage(stage) and _stage_source(stage) == _index_state(path)
+            not rebuild and _is_current_stage(stage) and _is_unchanged(path, _stage_source(stage))
         )
         if not resume:
             _remove_db(stage)
@@ -533,6 +533,19 @@ def _index_state(path: Path) -> str:
         # An empty WAL comes and goes with readers and holds nothing.
         state.append([stat.st_ino, stat.st_size, stat.st_mtime_ns] if stat and stat.st_size else [])
     return json.dumps(state)
+
+
+def _is_unchanged(path: Path, state: str | None) -> bool:
+    """Whether the index at *path* still holds what it held at *state*.
+
+    A WAL that is gone while the main file is the same is no change: SQLite had
+    already copied it, or :func:`_publish_stage` was stopped after removing it.
+    """
+    if state is None:
+        return False
+    main, wal = json.loads(state)
+    main_now, wal_now = json.loads(_index_state(path))
+    return bool(main_now == main and wal_now in ([], wal))
 
 
 def _stage_source(stage: Path) -> str | None:
@@ -605,7 +618,7 @@ def stale_index_note(path: Path | None = None) -> str | None:
             version = _stored_version(conn)
     except (OSError, sqlite3.Error):
         return None
-    if version is None or version == INDEX_VERSION:
+    if version is None or not MIN_READABLE_VERSION <= version < INDEX_VERSION:
         return None
     return (
         f"note: the session index is from version {version}, this is {INDEX_VERSION}; "

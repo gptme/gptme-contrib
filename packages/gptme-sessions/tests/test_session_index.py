@@ -357,9 +357,52 @@ def test_finished_rebuild_that_could_not_be_swapped_in_is_kept(
         with pytest.raises(KeyboardInterrupt):
             build_index(paths=corpus, rebuild=True)
 
+    stage = default_index_path().with_name(default_index_path().name + ".new")
+    finished = stage.stat().st_ino
     stats = build_index(paths=corpus)
     assert (stats.indexed, stats.unchanged) == (0, 3)
-    assert not default_index_path().with_name(default_index_path().name + ".new").exists()
+    assert not stage.exists()
+    assert default_index_path().stat().st_ino == finished
+
+
+def test_finished_rebuild_is_kept_when_the_old_index_had_a_wal(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_index(paths=corpus)
+    path = default_index_path()
+
+    def killed(src: Path, dst: Path) -> None:
+        raise KeyboardInterrupt
+
+    # An open reader keeps the last writer from emptying the WAL.
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM meta").fetchone()
+        writer.execute("INSERT INTO meta VALUES ('later', '1')")
+        writer.commit()
+        with monkeypatch.context() as patch:
+            patch.setattr(session_index.os, "replace", killed)
+            with pytest.raises(KeyboardInterrupt):
+                build_index(paths=corpus, rebuild=True)
+        stage = path.with_name(path.name + ".new")
+        with closing(sqlite3.connect(stage)) as conn:
+            source = conn.execute("SELECT value FROM meta WHERE key = 'stage_source'").fetchone()
+        assert json.loads(source[0])[1], "the old index should have had a WAL"
+        finished = stage.stat().st_ino
+
+        stats = build_index(paths=corpus)
+        assert (stats.indexed, stats.unchanged) == (0, 3)
+        assert path.stat().st_ino == finished
+
+
+def test_refused_index_is_not_said_to_be_answering(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    for version in (session_index.MIN_READABLE_VERSION - 1, session_index.INDEX_VERSION + 1):
+        _downgrade(default_index_path(), version)
+        result = CliRunner().invoke(cli, ["sql", "SELECT 1"])
+        assert result.exit_code != 0
+        assert f"was built by version {version}" in result.output
+        assert "answering from it" not in result.output
 
 
 def test_failed_query_on_an_older_index_says_that_it_is_older(corpus: list[Path]) -> None:
