@@ -93,6 +93,8 @@ def _patch(*lines: str) -> str:
         # a comment inside a decorator, or a decorator commented out
         [" @click.option(", '+    # like @click.option("-d")', '     "--days",', " )"],
         ['-@click.option("--a")', '+# @click.option("--a")'],
+        # a bare decorator is the same as an empty call
+        ["-@click.command()", "+@click.command", " def stats():"],
         # the same class as before
         [
             '-@click.command("stats", cls=X)',
@@ -202,6 +204,11 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
         ['-@click.command("stats")', '+@click.command("stats", cls=X)'],
         ['-@click.command("stats")', '+@click.command("stats", X)'],
         ['-@click.option("--days")', '+@click.option("--days", cls=X)'],
+        # a bare decorator is named by its function
+        ['-@click.command("stats")', "+@click.command", " def cmd_stats():"],
+        ["+@click.command", "+def cmd_stats():"],
+        [" @click.command", "-def a():", "+def b():"],
+        ['-@click.command("stats")', '+@click.command ("usage")'],
         # --help itself
         [
             '-@click.command("stats", add_help_option=False)',

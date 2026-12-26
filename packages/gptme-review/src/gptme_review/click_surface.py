@@ -10,7 +10,7 @@ import ast
 import re
 from dataclasses import dataclass
 
-_DECORATOR_RE = re.compile(r"\s*@click\.(?:command|option)\(")
+_DECORATOR_RE = re.compile(r"\s*@click\.(?:command|option)\b")
 # Keywords that can add an option, an alias or an environment variable, or show
 # a hidden one, while the names stay the same. A class can add parameters.
 _SURFACE_KEYWORDS = (
@@ -56,6 +56,8 @@ def _parse(lines: list[str]) -> tuple[_Decorator, int]:
             call = ast.parse(source + "\n)", mode="eval").body
         except (SyntaxError, ValueError):
             pass
+    if isinstance(call, ast.Attribute):
+        call = ast.Call(call, [], [])  # a bare `@click.command`
     unreadable = _Decorator("", frozenset(), "")
     if not (
         isinstance(call, ast.Call)
