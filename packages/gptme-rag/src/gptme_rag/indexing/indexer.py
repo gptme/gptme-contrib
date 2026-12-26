@@ -29,6 +29,7 @@ from ..embeddings import (
     ONNXMiniLMEmbedding,
     OpenRouterEmbedding,
     onnx_chunks,
+    stored_model_error,
 )
 from .document import Document, PathEscapedRootsError
 from .document_processor import DocumentProcessor
@@ -1075,27 +1076,10 @@ class Indexer:
 
     def _model_not_loaded(self, problem: str) -> RuntimeError:
         name = self._stored_model_name or ""
-        backend = self._stored_backend()
-        if backend == "default":
-            # Always installed: another model was asked for, or rebinding failed.
-            return RuntimeError(
-                f"{problem}: the stored embedding model {name!r} is not in use. Leave out "
-                "--embedding-function to use it, or rebuild the index with --force-recreate."
-            )
-        remedy = "Set OPENROUTER_API_KEY" if backend == "openrouter" else "Install gptme-rag[torch]"
-        return RuntimeError(
-            f"{problem}: the stored embedding model {name!r} could not be loaded. "
-            f"{remedy} to keep using it, or rebuild the index with "
-            "`gptme-rag index DIR --embedding-function default --force-recreate`."
-        )
-
-    def _stored_backend(self) -> str:
-        """Backend of the stored model; indexes without the key are judged by name."""
         backend = (self.collection.metadata or {}).get("embedding_backend")
-        if backend:
-            return str(backend)
-        looks_remote = _looks_like_openrouter_model(self._stored_model_name or "")
-        return "openrouter" if looks_remote else "sentence-transformers"
+        if not backend and _looks_like_openrouter_model(name):
+            backend = "openrouter"
+        return stored_model_error(problem, name, backend)
 
     def add_document(self, document: Document) -> None:
         """Add a single document to the index."""

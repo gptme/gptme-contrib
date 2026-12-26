@@ -67,6 +67,22 @@ def onnx_chunks(chunk_size: int | None, chunk_overlap: int | None) -> tuple[int,
     )
 
 
+def stored_model_error(problem: str, name: str, backend: str | None) -> RuntimeError:
+    """Why an index cannot be used with its stored model, and what to do about it."""
+    if backend == "default":
+        # Always installed: another model was asked for, or rebinding failed.
+        return RuntimeError(
+            f"{problem}: the stored embedding model {name!r} is not in use. Leave out "
+            "--embedding-function to use it, or rebuild the index with --force-recreate."
+        )
+    remedy = "Set OPENROUTER_API_KEY" if backend == "openrouter" else "Install gptme-rag[torch]"
+    return RuntimeError(
+        f"{problem}: the stored embedding model {name!r} could not be loaded. "
+        f"{remedy} to keep using it, or rebuild the index with "
+        "`gptme-rag index DIR --embedding-function default --force-recreate`."
+    )
+
+
 class ONNXMiniLMEmbedding(ONNXMiniLM_L6_V2):
     """ChromaDB's built-in ONNX MiniLM-L6-v2 embedder with cgroup-aware thread caps."""
 
