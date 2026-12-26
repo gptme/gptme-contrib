@@ -54,3 +54,11 @@ def test_empty_and_missing_files(tmp_path):
     assert read_trajectory_tail(path) is None
     with pytest.raises(FileNotFoundError):
         read_trajectory_tail(tmp_path / "gone.jsonl")
+
+
+@pytest.mark.parametrize("block_size", [0, -1])
+def test_block_size_must_be_positive(tmp_path, block_size):
+    path = tmp_path / "conversation.jsonl"
+    path.write_text('{"a": 1}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="block_size"):
+        read_trajectory_tail(path, block_size=block_size)

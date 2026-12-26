@@ -385,6 +385,8 @@ def read_trajectory_tail(jsonl_path: Path, block_size: int = 4096) -> list[dict]
     record longer than *block_size* is returned whole. Returns None when the tail
     is not a trajectory, see :func:`parse_trajectory_tail`.
     """
+    if block_size < 1:
+        raise ValueError(f"block_size must be positive, got {block_size}")
     with jsonl_path.open("rb") as f:
         start = max(0, f.seek(0, io.SEEK_END) - block_size)
         f.seek(start)
