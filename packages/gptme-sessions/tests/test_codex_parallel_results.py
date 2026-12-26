@@ -82,11 +82,38 @@ def test_json_a_script_printed_stays_as_it_was(tmp_path, printed):
     assert message.content.endswith(json.dumps(printed))
 
 
+@pytest.mark.parametrize("suffix", ["", "\n", "\n\n"])
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_a_failure_in_a_later_multiline_result_block_is_an_error(tmp_path, wrapped):
+def test_a_failure_in_a_later_multiline_result_block_is_an_error(tmp_path, wrapped, suffix):
     entries = [done("two"), done("boom", exit_code=2)]
     if wrapped:
         entries = [fulfilled(entry) for entry in entries]
-    message = result_of(tmp_path, json.dumps(done("one")), "\n".join(map(json.dumps, entries)))
+    message = result_of(
+        tmp_path, json.dumps(done("one")), "\n".join(map(json.dumps, entries)) + suffix
+    )
     assert message.is_error
     assert message.content.endswith("one\ntwo\nboom")
+
+
+@pytest.mark.parametrize("reason", [{}, "sandbox denied git push"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_rejected_entry_in_a_separate_block_is_an_error(tmp_path, reason, reverse):
+    entries = [fulfilled(done("one")), {"status": "rejected", "reason": reason}]
+    if reverse:
+        entries.reverse()
+    message = result_of(tmp_path, *map(json.dumps, entries))
+    assert message.is_error
+
+
+def test_a_legacy_fulfilled_result_in_a_separate_block_is_an_error(tmp_path):
+    entry = fulfilled({"exit_code": 2, "output": "boom"})
+    message = result_of(tmp_path, json.dumps(entry))
+    assert message.is_error
+    assert message.content.endswith("boom")
+
+
+def test_a_rejection_printed_inside_successful_stdout_is_not_an_error(tmp_path):
+    stdout = json.dumps({"status": "rejected", "reason": {}})
+    message = result_of(tmp_path, json.dumps(fulfilled(done(stdout))))
+    assert not message.is_error
+    assert message.content.endswith(stdout)

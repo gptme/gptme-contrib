@@ -611,8 +611,9 @@ def test_a_script_that_threw_after_a_command_is_a_failure():
     assert _codex_status(decode_codex_result(out)) == 1
 
 
+@pytest.mark.parametrize("suffix", ["", "\n", "\n\n"])
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_later_multiline_results_cannot_announce_a_failed_commit(ex, wrapped):
+def test_later_multiline_results_cannot_announce_a_failed_commit(ex, wrapped, suffix):
     ex.feed(call(cmd="git commit -m x; git push"))
     success = {"chunk_id": "a", "exit_code": 0, "output": "[main abc1234] x"}
     failure = {"chunk_id": "b", "exit_code": 2, "output": "push failed"}
@@ -623,7 +624,7 @@ def test_later_multiline_results_cannot_announce_a_failed_commit(ex, wrapped):
         blocks=[
             "Script completed\nWall time 1.0 seconds\nOutput:\n",
             json.dumps(success),
-            "\n".join(map(json.dumps, entries)),
+            "\n".join(map(json.dumps, entries)) + suffix,
         ]
     )
     assert kinds(ex.feed(out)) == ["error"]

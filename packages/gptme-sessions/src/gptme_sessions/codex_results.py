@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 _EXIT_RE = re.compile(r"(?:exited with code|exit_code[\"']?\s*:|Exit code:)\s*(-?\d+)", re.I)
@@ -103,7 +103,7 @@ def _loads(text: str) -> Any:
 def _settled(entry: Any) -> Any:
     """The value of a fulfilled ``Promise.allSettled`` entry that holds a result."""
     if isinstance(entry, dict) and entry.get("status") == "fulfilled":
-        if _has_result_keys(entry.get("value")):
+        if _has_result_keys(entry.get("value")) or _older_result(entry.get("value")) is not None:
             return entry["value"]
     return entry
 
@@ -161,7 +161,7 @@ def _exit_code(framing: str) -> int | None:
 def _entries(data: Any, raw: str) -> list[CodexPart] | None:
     """Parts of a JSON value that holds Codex results, or None if it holds none."""
     entries = data if isinstance(data, list) else [data]
-    has_result = any(_has_result_keys(_settled(e)) for e in entries)
+    has_result = any(_has_result_keys(_settled(e)) or _settled(e) is not e for e in entries)
     rejections = [_rejection(e, raw) for e in entries if _is_rejection(e)]
     if not has_result and not any(r.could_not_run for r in rejections):
         # At most rows that a script printed: keep them as they are.
@@ -172,7 +172,7 @@ def _entries(data: Any, raw: str) -> list[CodexPart] | None:
         value = _settled(entry)
         if _is_rejection(entry):
             parts.append(_rejection(entry, text, beside_results=has_result))
-        elif _has_result_keys(value):
+        elif _has_result_keys(value) or value is not entry:
             parts.append(_result(value, text))
         else:
             parts.append(CodexPart(text))
@@ -240,7 +240,7 @@ def _block(block: Any, first: bool) -> Iterator[CodexPart]:
     if not first:
         # A block of serialized results can hold several lines. Mixed prose
         # stays stdout: a result-shaped line in a script's log is not status.
-        parts = list(_scan_lines(text))
+        parts = list(_scan_lines(text.strip()))
         if parts and all(p.structured for p in parts):
             yield from parts
         else:
@@ -286,6 +286,10 @@ def decode_codex_result(output: object) -> CodexResult:
     blocks = output if isinstance(output, list) else [output]
     first = tuple(_block(blocks[0], True)) if blocks else ()
     rest = tuple(p for block in blocks[1:] for p in _block(block, False))
+    # allSettled entries may be printed in separate blocks, in either order.
+    # A decoded sibling establishes the same result context as an array does.
+    if any(p.structured for p in first + rest):
+        rest = tuple(replace(p, could_not_run=True) if p.rejected else p for p in rest)
     # The header is the first part, or the second one below a truncation warning.
     header = first[1:2] if first and _TRUNCATED_RE.match(first[0].text + "\n") else first[:1]
     return CodexResult(
