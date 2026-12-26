@@ -8188,6 +8188,21 @@ def test_exact_id_wins_over_longer_ids(tmp_path: Path, command: list[str]):
     assert "abcd1234" not in result.output
 
 
+def test_show_takes_the_newest_of_two_rows_for_one_session(tmp_path: Path):
+    from click.testing import CliRunner
+
+    from gptme_sessions import SessionRecord, SessionStore
+    from gptme_sessions.cli import cli
+
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(SessionRecord(session_id="abcd", outcome="unknown"))
+    store.append(SessionRecord(session_id="abcd", outcome="productive"))
+
+    result = CliRunner().invoke(cli, ["--sessions-dir", str(tmp_path), "show", "abcd", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["outcome"] == "productive"
+
+
 def test_show_json_output(tmp_path: Path, capsys, monkeypatch):
     """show --json outputs valid JSON with all session fields."""
     import sys

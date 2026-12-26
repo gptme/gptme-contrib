@@ -37,13 +37,15 @@ def resolve_session_record_prefix(records: list[SessionRecord], prefix: str) -> 
             f"No session found matching '{prefix}'. "
             "Run 'gptme-sessions query' to list available session IDs."
         )
-    if len(matches) > 1:
+    unique_ids = list(dict.fromkeys(record.session_id for record in matches))
+    if len(unique_ids) > 1:
         raise ValueError(
-            f"Ambiguous prefix '{prefix}' matches {len(matches)} sessions: "
-            + ", ".join(record.session_id for record in matches)
+            f"Ambiguous prefix '{prefix}' matches {len(unique_ids)} sessions: "
+            + ", ".join(unique_ids)
             + ". Run 'gptme-sessions query' to list available session IDs."
         )
-    return matches[0]
+    # A session can have several rows; the one appended last is the newest.
+    return matches[-1]
 
 
 def resolve_replay_target(target: str, *, sessions_dir: Path) -> SessionTranscript:
