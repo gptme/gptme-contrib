@@ -33,7 +33,8 @@ _TRUNCATED_RE = re.compile(
 # How the status header above ``Output:`` starts.
 _HEADER_RE = re.compile(r"(?:Chunk ID:|Wall time|Process |Exit code:|Script )")
 # Codex's own reason for a command it could not run: ``exec_command failed: ...``.
-_CODEX_REASON_RE = re.compile(r"\w+ failed\b")
+# Tool names have an underscore; a script's own "Upload failed" does not.
+_CODEX_REASON_RE = re.compile(r"[a-z]+(?:_[a-z]+)+ failed\b")
 
 
 @dataclass(frozen=True)

@@ -101,3 +101,10 @@ def test_a_failed_script_is_seen_below_a_truncation_warning():
     assert result.script_failed
     assert result.exit_code == 0
     assert result.cut
+
+
+def test_a_rejection_with_a_scripts_own_wording_does_not_fail_the_result():
+    row = json.dumps({"status": "rejected", "reason": "Upload failed: 403"})
+    text, failed = _codex_output_text(blocks(row))
+    assert not failed
+    assert text.endswith(row)
