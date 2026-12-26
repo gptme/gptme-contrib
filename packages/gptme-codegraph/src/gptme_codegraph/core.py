@@ -1162,12 +1162,19 @@ def _strip_include_delimiters(text: str) -> str:
 
 
 def _iter_python_module_statements(root):
-    """Yield module-level statements, including those inside if/try/loop blocks."""
+    """Yield module-level statements, then those inside if/try/loop blocks.
+
+    Plain statements come first, so an unconditional import keeps winning over
+    a conditional one of the same name.
+    """
+    nested = []
     for node in root.named_children:
         if node.type in _PYTHON_COMPOUND_NODES:
-            yield from _iter_python_module_statements(node)
+            nested.append(node)
         else:
             yield node
+    for node in nested:
+        yield from _iter_python_module_statements(node)
 
 
 def _extract_imports(root) -> list[ImportInfo]:
@@ -3362,14 +3369,16 @@ def _drop_repeated_branch_definitions(symbols: list[Symbol]) -> list[Symbol]:
 
     A fallback defined in both arms is one symbol to a reader. Definitions in
     the same block stay separate (``@overload`` stubs, property setters), as do
-    plain redefinitions and overloads in other languages.
+    plain redefinitions, ones in separate statements that all run, and overloads
+    in other languages.
     """
     kept: list[Symbol] = []
     seen: dict[str, set[tuple[tuple[int, int], ...]]] = {}
     for sym in symbols:
         qid = f"{sym.kind}:{sym.qualified_id()}"
         arms = seen.setdefault(qid, set())
-        if sym.branch and arms and sym.branch not in arms:
+        # Arms of one statement share their outermost block span.
+        if any(a != sym.branch and a[:1] == sym.branch[:1] != () for a in arms):
             continue
         arms.add(sym.branch)
         kept.append(sym)

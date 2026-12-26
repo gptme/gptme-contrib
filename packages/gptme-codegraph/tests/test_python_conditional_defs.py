@@ -241,6 +241,24 @@ def test_java_overloads_keep_each_overloads_calls(tmp_path: Path):
     assert callees["A::A.f"] == {"A::A.first", "A::A.second"}
 
 
+def test_defs_in_separate_statements_that_all_run_are_not_alternatives(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "with first:\n    def f(): ...\nwith second:\n    def f(): ...\n"
+    )
+    assert len(lookup_index_entries(build_index(tmp_path), "f")) == 2
+
+
+def test_an_unconditional_import_wins_over_a_conditional_one(tmp_path: Path):
+    (tmp_path / "alpha.py").write_text("def helper(): pass\n")
+    (tmp_path / "zeta.py").write_text("def helper(): pass\n")
+    (tmp_path / "mod.py").write_text(
+        "if TYPE_CHECKING:\n    from alpha import helper\n"
+        "from zeta import helper\ndef run():\n    helper()\n"
+    )
+    callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callees["mod::run"] == {"zeta::helper"}
+
+
 def test_overloads_in_other_languages_keep_every_definition(tmp_path: Path):
     (tmp_path / "A.java").write_text(
         "class A {\n  void f(int x) {}\n  void f(String s) {}\n}\n"
