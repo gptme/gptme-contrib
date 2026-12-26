@@ -202,6 +202,11 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
         ['-@click.command("stats")', '+@click.command("stats", cls=X)'],
         ['-@click.command("stats")', '+@click.command("stats", X)'],
         ['-@click.option("--days")', '+@click.option("--days", cls=X)'],
+        # --help itself
+        [
+            '-@click.command("stats", add_help_option=False)',
+            '+@click.command("stats", add_help_option=True)',
+        ],
         # a new name on a line whose comment mentions a decorator
         [
             " @click.option(",

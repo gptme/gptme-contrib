@@ -20,6 +20,7 @@ _SURFACE_KEYWORDS = (
     "envvar",
     "aliases",
     "cls",
+    "add_help_option",
 )
 _DEF_RE = re.compile(r"\s*(?:async\s+)?def\s+(\w+)")
 
@@ -178,6 +179,9 @@ def adds_click_surface(patch: str | None) -> bool:
     lines removes one with the same names. A new name or alias, a decorator moved
     to another function, a changed `_SURFACE_KEYWORDS` value, and a decorator that
     can't be read all count as added.
+
+    A change more than three lines below the start of a decorator is not seen: the
+    patch doesn't show which call it is in.
     """
     hunks: list[list[str]] = [[]]
     # Not splitlines(): git ends a line only at a newline, not at a form feed.
