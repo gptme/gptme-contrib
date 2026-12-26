@@ -777,6 +777,9 @@ class Symbol:
     docstring: str | None = None
     calls: list[str] = field(default_factory=list)  # symbols called by this one
     module_path: str = ""  # dotted module path, set by build_index
+    # Python only: defined under an if/try/with/loop block. Internal; it is
+    # left out of the JSON output.
+    in_branch: bool = field(default=False, repr=False, compare=False)
 
     def qualified_id(self) -> str:
         """Return a stable qualified ID for this symbol.
@@ -1479,10 +1482,10 @@ def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
     """Extract functions, classes, and methods from a Python parse tree."""
     symbols: list[Symbol] = []
 
-    def walk(node, parent_class: str | None = None):
+    def walk(node, parent_class: str | None = None, in_branch: bool = False):
         if node.type in _PYTHON_COMPOUND_NODES:
             for child in node.named_children:
-                walk(child, parent_class=parent_class)
+                walk(child, parent_class=parent_class, in_branch=True)
             return
 
         unwrapped = _unwrap_python_definition(node)
@@ -1512,6 +1515,7 @@ def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
                         parent_class=parent_class,
                         docstring=docstring,
                         calls=list(set(calls)),
+                        in_branch=in_branch,
                     )
                 )
             return
@@ -1530,11 +1534,12 @@ def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
                         start_line=start_node.start_point[0] + 1,
                         end_line=unwrapped.end_point[0] + 1,
                         docstring=docstring,
+                        in_branch=in_branch,
                     )
                 )
                 if body_node:
                     for child in body_node.named_children:
-                        walk(child, parent_class=name)
+                        walk(child, parent_class=name, in_branch=in_branch)
             return
 
     for child in root.named_children:
@@ -3342,6 +3347,27 @@ def extract_symbols(filepath: Path) -> list[Symbol]:
     return parse_file(filepath).symbols
 
 
+def _first_definition(sym: Symbol, seen_ids: set[str]) -> bool:
+    """False for a branch definition that repeats one already seen in the file.
+
+    A fallback defined in both arms of an ``if``/``try`` is one symbol to a
+    reader. Definitions at the same level stay separate (``@overload`` stubs,
+    property setters), as do overloads in other languages.
+    """
+    qid = f"{sym.kind}:{sym.qualified_id()}"
+    if sym.in_branch and qid in seen_ids:
+        return False
+    seen_ids.add(qid)
+    return True
+
+
+def _symbol_dict(sym: Symbol) -> dict[str, object]:
+    """JSON-ready view of a symbol, without internal flags."""
+    data = asdict(sym)
+    data.pop("in_branch", None)
+    return data
+
+
 def build_index(directory: str | Path) -> SymbolIndex:
     """Build a cross-file symbol index for supported source files in a directory."""
     index = SymbolIndex()
@@ -3350,7 +3376,12 @@ def build_index(directory: str | Path) -> SymbolIndex:
     for fp in _iter_source_files(directory):
         result = parse_file(fp)
         mp = _module_path(str(fp), dir_str)
+        # A fallback defined in both branches of an if/try is one symbol to
+        # a reader: keep the first definition per qualified ID.
+        seen_ids: set[str] = set()
         for sym in result.symbols:
+            if not _first_definition(sym, seen_ids):
+                continue
             entry = IndexEntry(
                 name=sym.name,
                 kind=sym.kind,
@@ -3974,8 +4005,11 @@ def _build_file_outline(symbols: list[Symbol]) -> list[dict[str, object]]:
     """Group class methods under their parent class for repo-map output."""
     outline: list[dict[str, object]] = []
     classes: dict[str, dict[str, object]] = {}
+    seen_ids: set[str] = set()
 
     for sym in symbols:
+        if not _first_definition(sym, seen_ids):
+            continue
         if sym.kind == "class":
             item: dict[str, object] = {
                 "kind": "class",
@@ -4530,7 +4564,7 @@ def main():
 
     if args.command == "parse":
         if args.json:
-            print(format_json([asdict(s) for s in symbols]))
+            print(format_json([_symbol_dict(s) for s in symbols]))
         else:
             print(format_symbols(symbols))
 
@@ -4697,7 +4731,7 @@ def main():
                 ]
                 print(format_json(all_defs if len(all_defs) > 1 else all_defs[0]))
             else:
-                print(format_json(asdict(found)))
+                print(format_json(_symbol_dict(found)))
         else:
             qual = f" (in class {found.parent_class})" if found.parent_class else ""
             print(

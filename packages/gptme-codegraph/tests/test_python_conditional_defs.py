@@ -1,5 +1,7 @@
 """Python defs nested in compound statements are extracted (gptme/gptme-contrib#2356, C5)."""
 
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -9,7 +11,9 @@ from gptme_codegraph.core import (
     build_call_graph,
     build_cross_file_call_graph,
     build_index,
+    build_repo_map,
     extract_symbols,
+    lookup_index_entries,
 )
 
 SOURCE = """\
@@ -144,18 +148,76 @@ def test_calls_from_every_branch_definition_are_kept(tmp_path: Path, cross_file:
     assert callees[f"{prefix}B.log"] == {f"{prefix}slow"}
 
 
+def test_a_fallback_defined_twice_is_one_symbol_in_the_index_and_repo_map(
+    tmp_path: Path,
+):
+    (tmp_path / "mod.py").write_text(BRANCHES)
+
+    entries = lookup_index_entries(build_index(tmp_path), "run")
+    assert len(entries) == 1
+
+    repo_map = build_repo_map(tmp_path)
+    (file_info,) = repo_map["files"]  # type: ignore[misc]
+    names = [e["name"] for e in file_info["outline"]]  # type: ignore[index]
+    assert names.count("run") == 1
+
+
+def test_overload_stubs_and_implementation_stay_separate(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "from typing import overload\n\n"
+        "@overload\ndef f(x: int) -> int: ...\n\n"
+        "def f(x):\n    return x\n"
+    )
+    assert len(lookup_index_entries(build_index(tmp_path), "f")) == 2
+
+
+def test_methods_of_a_class_defined_in_both_branches_are_listed_once(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "try:\n    class C:\n        def m(self): ...\n"
+        "except ImportError:\n    class C:\n        def m(self): ...\n"
+    )
+    assert len(lookup_index_entries(build_index(tmp_path), "m")) == 1
+    assert len(lookup_index_entries(build_index(tmp_path), "C")) == 1
+
+
+def test_parse_json_has_no_internal_flags(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "try:\n    def f(): ...\nexcept Exception:\n    pass\n"
+    )
+    assert "in_branch" not in core._symbol_dict(extract_symbols(tmp_path / "mod.py")[0])
+
+
+def test_overloads_in_other_languages_keep_every_definition(tmp_path: Path):
+    (tmp_path / "A.java").write_text(
+        "class A {\n  void f(int x) {}\n  void f(String s) {}\n}\n"
+    )
+    assert len(lookup_index_entries(build_index(tmp_path), "f")) == 2
+
+
 def test_index_cached_by_previous_extractor_is_discarded(tmp_path: Path, monkeypatch):
     """Schema 5 was the last one without the conditional defs: never serve it."""
     monkeypatch.setattr(core, "_CODEGRAPH_STATE_DIR", tmp_path / "state")
     project = tmp_path / "project"
     project.mkdir()
-    (project / "mod.py").write_text("def plain():\n    pass\n")
+    source = project / "mod.py"
+    source.write_text("def plain():\n    pass\n")
+    # Outside the racily-clean window, so only the schema decides freshness.
+    os.utime(source, (time.time() - 60, time.time() - 60))
     old = SqliteIndexCache(str(project))
     monkeypatch.setattr(old, "SCHEMA_VERSION", 5)
     old.save(build_index(project))
     old.close()
 
+    same = SqliteIndexCache(str(project))
+    same_loaded = same.load()
+    same.close()
+    assert same_loaded is None
+
     current = SqliteIndexCache(str(project))
-    loaded = current.load()
+    current.save(build_index(project))
     current.close()
-    assert loaded is None or not loaded.has("plain")
+    fresh = SqliteIndexCache(str(project))
+    fresh_loaded = fresh.load()
+    fresh.close()
+    # Control: the same file is served once saved with the current schema.
+    assert fresh_loaded is not None and fresh_loaded.has("plain")
