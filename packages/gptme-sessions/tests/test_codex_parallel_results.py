@@ -128,3 +128,15 @@ def test_a_rejected_entry_in_a_multiline_block_is_an_error(tmp_path, reason):
     entries = [fulfilled(done("two")), {"status": "rejected", "reason": reason}]
     message = result_of(tmp_path, json.dumps(done("one")), "\n".join(map(json.dumps, entries)))
     assert message.is_error
+
+
+@pytest.mark.parametrize("reason", [{}, "sandbox denied git push"])
+def test_a_rejected_entry_in_the_header_block_is_an_error(tmp_path, reason):
+    entries = [fulfilled(done("one")), {"status": "rejected", "reason": reason}]
+    path = tmp_path / "rollout-1.jsonl"
+    result_of(tmp_path)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[-1]["payload"]["output"] = HEADER + "\n".join(map(json.dumps, entries))
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    (message,) = read_transcript(path).messages
+    assert message.is_error

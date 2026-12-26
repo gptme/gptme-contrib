@@ -289,6 +289,7 @@ def decode_codex_result(output: object) -> CodexResult:
     # allSettled entries may be printed in separate blocks, in either order.
     # A decoded sibling establishes the same result context as an array does.
     if any(p.structured for p in first + rest):
+        first = tuple(replace(p, could_not_run=True) if p.rejected else p for p in first)
         rest = tuple(replace(p, could_not_run=True) if p.rejected else p for p in rest)
     # The header is the first part, or the second one below a truncation warning.
     header = first[1:2] if first and _TRUNCATED_RE.match(first[0].text + "\n") else first[:1]
