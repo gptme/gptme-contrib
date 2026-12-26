@@ -1,0 +1,177 @@
+"""Codex signals follow command results across exec cells without mixing their outputs."""
+
+import json
+
+import pytest
+
+from gptme_sessions.signals import extract_signals_codex
+
+HEADER = "Script completed\nWall time 0.1 seconds\nOutput:\n"
+PR_URL = "https://github.com/example/project/pull/42"
+OTHER_URL = "https://github.com/example/project/pull/99"
+
+
+def result(output="", code=0, *, session=None):
+    value = {"chunk_id": "a1", "output": output, "exit_code": code}
+    if session is not None:
+        value["session_id"] = session
+    return value
+
+
+def cell(call_id, source, *results):
+    return [
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": call_id,
+                "input": source,
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": call_id,
+                "output": HEADER + "\n".join(json.dumps(value) for value in results),
+            },
+        },
+    ]
+
+
+def create(*, partial=""):
+    return cell(
+        "create",
+        'text(await tools.exec_command({cmd: "gh pr create --repo example/project"}));',
+        result(partial, code=None, session=123),
+    )
+
+
+def poll(chars=""):
+    return f"text(await tools.write_stdin({{session_id:123,chars:{json.dumps(chars)}}}));"
+
+
+@pytest.mark.parametrize("partial", ["", PR_URL])
+def test_pr_create_finishes_in_an_exec_poll(partial):
+    messages = create(partial=partial) + cell("poll", poll(), result("" if partial else PR_URL))
+    signals = extract_signals_codex(messages)
+    assert signals["prs_submitted"] == ["PR #42"]
+    assert PR_URL in signals["deliverables"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_exec_poll_credits_its_own_result_beside_another_pr_url(reverse):
+    invocations = [
+        (poll(), result(PR_URL)),
+        ('text(await tools.exec_command({cmd: "gh pr view 99 --json url"}));', result(OTHER_URL)),
+    ]
+    if reverse:
+        invocations.reverse()
+    source = "\n".join(source for source, _ in invocations)
+    messages = create() + cell("poll", source, *(output for _, output in invocations))
+    signals = extract_signals_codex(messages)
+    assert signals["prs_submitted"] == ["PR #42"]
+    assert PR_URL in signals["deliverables"]
+    assert OTHER_URL not in signals["deliverables"]
+
+
+def test_reordered_variable_results_do_not_guess_poll_attribution():
+    messages = create() + cell(
+        "poll",
+        'const p = await tools.write_stdin({session_id:123,chars:""});'
+        'const r = await tools.exec_command({cmd:"gh pr view 99 --json url"});'
+        "text(r); text(p);",
+        result(OTHER_URL),
+        result(PR_URL),
+    )
+    assert extract_signals_codex(messages)["prs_submitted"] == []
+
+
+def test_nonempty_stdin_retires_pr_creation_ownership():
+    messages = (
+        create()
+        + cell("input", poll("gh pr view 99\n"), result("", code=None, session=123))
+        + cell("poll", poll(), result(PR_URL))
+    )
+    assert extract_signals_codex(messages)["prs_submitted"] == []
+
+
+def test_still_running_rebase_does_not_credit_a_rewritten_commit():
+    messages = cell(
+        "rebase",
+        'text(await tools.exec_command({cmd:"git rebase upstream/master"}));',
+        result(
+            "Preparing rebase\nRebasing (2/10)\r\n"
+            "[detached HEAD abcdef1234] feat: existing commit\n",
+            code=None,
+            session=456,
+        ),
+    )
+    assert extract_signals_codex(messages)["git_commits"] == []
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "abcdef1234 docs: an existing commit\n",
+        "[in-session-review] checkout /tmp/worktree @ abcdef123456 (fix/example): current\n",
+        "[in-session-review] checkout /tmp/worktree @ 1234567abcde (fix/another): current\n",
+    ],
+)
+def test_log_and_review_checkout_lines_are_not_new_commits(output):
+    messages = cell(
+        "inspect", 'text(await tools.exec_command({cmd:"git log -1 --oneline"}));', result(output)
+    )
+    assert extract_signals_codex(messages)["git_commits"] == []
+
+
+def test_real_commit_beside_a_review_checkout_line_is_still_credited():
+    messages = cell(
+        "commit",
+        'text(await tools.exec_command({cmd:"git commit -m fix"}));',
+        result(
+            "[in-session-review] checkout /tmp/worktree @ abcdef123456 (fix/example): current\n"
+            "[fix/example abcdef1234] fix: actual new commit\n 2 files changed, 3 insertions(+)\n"
+        ),
+    )
+    assert extract_signals_codex(messages)["git_commits"] == ["fix: actual new commit (abcdef1234)"]
+
+
+def test_parallel_results_count_a_failure_before_a_success():
+    messages = cell(
+        "parallel",
+        "const results = await Promise.allSettled(["
+        'tools.exec_command({cmd:"false"}),tools.exec_command({cmd:"true"})]); text(results);',
+        [
+            {"status": "fulfilled", "value": result("failed", code=1)},
+            {"status": "fulfilled", "value": result("success")},
+        ],
+    )
+    assert extract_signals_codex(messages)["error_count"] == 1
+
+
+def test_plain_other_tool_output_keeps_its_position_beside_a_poll():
+    messages = create() + cell(
+        "poll",
+        "text(await tools.clock__curr_time({}));" + poll(),
+        {"current_time": "2026-12-26 12:00:00 UTC"},
+        result(PR_URL),
+    )
+    assert extract_signals_codex(messages)["prs_submitted"] == ["PR #42"]
+
+
+def test_shell_text_that_resembles_a_property_is_unchanged():
+    source = 'text(await tools.exec_command({cmd:"gh pr create --body \\"{session_id:123}\\""}));'
+    assert extract_signals_codex(cell("create", source, result(PR_URL)))["prs_submitted"] == [
+        "PR #42"
+    ]
+
+
+def test_cut_output_does_not_pair_a_poll_with_another_commands_result():
+    messages = create() + cell(
+        "poll",
+        poll() + 'text(await tools.exec_command({cmd:"gh pr view 99 --json url"}));',
+        result(OTHER_URL),
+    )
+    assert extract_signals_codex(messages)["prs_submitted"] == []

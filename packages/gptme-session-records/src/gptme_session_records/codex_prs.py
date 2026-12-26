@@ -1,0 +1,117 @@
+"""Keep Codex PR creation evidence with the command that produced it."""
+
+from __future__ import annotations
+
+import json
+import re
+
+from gptme_sessions.codex_results import CodexResult
+from gptme_sessions.shell_parse import has_pr_create_command
+
+# Deliberately a small supported JS form, not a general JavaScript parser.
+# Direct, sequential prints preserve invocation order. Variables, loops and
+# reordered prints cannot establish which result belongs to a poll.
+_STRING = r'"(?:[^"\\]|\\.)*"'
+_DIRECT = re.compile(
+    r"\s*text\(\s*await\s+tools\.(\w+)\s*\(\s*"
+    r"(\{(?:" + _STRING + r"|[^{}\"])*\})\s*\)\s*\)\s*;?"
+)
+_PROPERTY = re.compile(r"([,{]\s*)([A-Za-z_]\w*)(\s*:)")
+
+
+def _literal_args(source: str) -> dict | None:
+    # Quote JS property names only outside string literals: shell commands
+    # can themselves contain text such as {session_id:123}.
+    pieces = re.split("(" + _STRING + ")", source)
+    for i in range(0, len(pieces), 2):
+        pieces[i] = _PROPERTY.sub(r'\1"\2"\3', pieces[i])
+    try:
+        value = json.loads("".join(pieces))
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+class CodexPRTracker:
+    """Associate read-only polls with their original PR creation command."""
+
+    def __init__(self) -> None:
+        self.sessions: dict[str, str] = {}
+        self.calls: dict[str, list[tuple[str, str | None]]] = {}
+
+    def _operation(self, tool: str, args: dict) -> tuple[str, str | None]:
+        if (
+            tool == "exec_command"
+            and isinstance(args.get("cmd"), str)
+            and has_pr_create_command(args["cmd"])
+        ):
+            return "create", None
+        if tool == "write_stdin":
+            session = str(args.get("session_id"))
+            if session in self.sessions:
+                if args.get("chars", ""):
+                    self.sessions.pop(session)
+                else:
+                    return "poll", session
+        return "other", None
+
+    def call(self, call_id: str, tool: str, args: object) -> None:
+        if isinstance(args, dict):
+            self.calls[call_id] = [self._operation(tool, args)]
+
+    def exec(self, call_id: str, source: str) -> None:
+        operations = []
+        position = 0
+        while match := _DIRECT.match(source, position):
+            args = _literal_args(match[2])
+            if args is None:
+                break
+            operations.append(self._operation(match[1], args))
+            position = match.end()
+        if operations and not source[position:].strip():
+            self.calls[call_id] = operations
+            return
+        # Unsupported source can still write into a tracked shell. Its future
+        # polls no longer prove that the original create command produced them.
+        if "tools.write_stdin" in source:
+            self.sessions.clear()
+        # Retain the historical single-command wrapper, e.g. const r = await
+        # tools.exec_command(...); text(r). Multiple tools require direct prints.
+        if len(re.findall(r"tools\.\w+\s*\(", source)) == 1:
+            match = re.search(
+                r"tools\.exec_command\s*\(\s*(\{(?:" + _STRING + r"|[^{}\"])*\})", source
+            )
+            if match and (args := _literal_args(match[1])) is not None:
+                self.call(call_id, "exec_command", args)
+
+    def outputs(self, call_id: str, result: CodexResult) -> list[str]:
+        operations = self.calls.pop(call_id, [])
+        if not operations or result.script_failed or result.cut:
+            return []
+        # The exec wrapper's own status-less header is not a command result.
+        parts = [
+            p
+            for p in result.parts
+            if (p.structured or p.handles or p.exit_code is not None or p.text.strip())
+            and not (
+                not p.structured
+                and p.exit_code is None
+                and not p.handles
+                and re.fullmatch(r"Script completed\n[^\n]*\nOutput:\s*", p.text)
+            )
+        ]
+        if len(parts) != len(operations):
+            return []
+        created = []
+        for (operation, session), part in zip(operations, parts):
+            if operation == "other":
+                continue
+            previous = self.sessions.pop(session, "") if session else ""
+            text = previous + "\n" + part.text
+            if part.handles:
+                for handle in part.handles:
+                    if handle.startswith("session:"):
+                        self.sessions[handle.removeprefix("session:")] = text
+            elif part.exit_code == 0:
+                created.append(text)
+        return created

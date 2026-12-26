@@ -43,6 +43,11 @@ or footers between entries or after the last one.
 
 ## Entries
 
+## 2026-12-26 - Codex signals use the shared result decoder
+
+- **Action:** recommended
+- **Do:** Treat installation of this change as a Codex grade/reward boundary. Signals now count failures in all command results, recover PR creation completed by polls inside `exec`, and decode commit output consistently. A later successful command no longer hides an earlier failed command, so historical heuristic grades may decrease even without a behavior change. Before comparing across the boundary, back up the session store and refresh the full comparison window with `gptme-sessions regrade --harness codex --outcome all --since ...`, or keep the regimes separate. See `packages/gptme-sessions/README.md` (Codex signal semantics).
+
 ## 2026-12-20 - session ledger moved to gptme-session-records
 
 - **Action:** required

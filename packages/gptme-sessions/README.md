@@ -56,8 +56,12 @@ Gptme and Codex signal extraction emits `pull_request` deliverables for PR URLs
 returned by a matching `gh pr create` tool call, with `gh_pr_create` action evidence.
 This covers gptme's `shell` and native `gh` tools and Codex's `exec_command` and
 JS-wrapped `exec` calls. Codex shell-session polling via `write_stdin` retains the
-creation association, including a structured running-session result from custom
-`exec`. Non-empty stdin invalidates that association. Custom `exec` results require
+creation association, including polls inside later `exec` cells. Sequential
+`text(await tools.NAME({...}));` calls pair with their individual printed results,
+so a neighboring command cannot contribute its PR URL. Multiple-command scripts
+using variables, loops or reordered prints are not paired by guesswork. A structured
+running-session result from custom `exec` retains the association too. Non-empty
+stdin invalidates that association. Custom `exec` results require
 a parsed zero exit code before credit; `Script completed` alone confirms the JS
 wrapper finished, not that its shell command succeeded. Duplicate result URLs are
 counted once per session. A shell creation must stand alone or follow only a silent
@@ -77,6 +81,24 @@ gptme-sessions regrade --harness codex --outcome all --since 7d
 `regrade` also refreshes other extractor-owned fields and outcomes, while preserving
 manual annotations and process-level failures. Back up the store before a broad
 historical refresh.
+
+## Codex signal semantics (2026-12-26)
+
+Signals now use the same `codex_results` decoder as transcripts and live events.
+A failed script, a command that could not run, or any nonzero command exit counts
+as one failed tool result, including arrays and `Promise.allSettled` results.
+A later successful command no longer hides an earlier failure. Truncated results
+cannot establish successful PR creation. Decoded command text also fixes commit
+subjects containing escaped JSON and avoids crediting rebase rewrites as new work.
+
+This changes Codex heuristic grades even for unchanged trajectories: the error
+rate penalties in `grade_signals` can increase, while recovered commits and PRs
+can increase delivery credit. Consumers comparing grades or fitting rewards must
+use one extractor version across the comparison window, or keep the deployment
+of this change as a boundary. The date above describes the semantics change;
+the actual boundary is when the consumer installs the commit. Back up the store
+and use `regrade --harness codex --outcome all --since ...` to refresh a historical
+window consistently; this does not happen automatically.
 
 ## Native gptme child sessions
 

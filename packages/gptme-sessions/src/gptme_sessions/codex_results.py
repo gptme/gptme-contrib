@@ -205,7 +205,9 @@ def _scan_lines(text: str, *, older: bool = False) -> Iterator[CodexPart]:
         yield CodexPart("\n".join(plain))
 
 
-def _block(block: Any, first: bool) -> Iterator[CodexPart]:
+def _block(
+    block: Any, first: bool, *, allow_legacy_shell_result: bool = True
+) -> Iterator[CodexPart]:
     if isinstance(block, dict) and "type" in block and not isinstance(block.get("text"), str):
         yield CodexPart("")  # an image, for example
         return
@@ -217,7 +219,11 @@ def _block(block: Any, first: bool) -> Iterator[CodexPart]:
     if found is not None:
         yield from found
         return
-    if isinstance(data, dict) and data.keys() & {"exit_code", "output", "metadata", "session_id"}:
+    if (
+        allow_legacy_shell_result
+        and isinstance(data, dict)
+        and data.keys() & {"exit_code", "output", "metadata", "session_id"}
+    ):
         yield _result(data, text)
         return
     truncated = _TRUNCATED_RE.match(text)
@@ -229,7 +235,7 @@ def _block(block: Any, first: bool) -> Iterator[CodexPart]:
         if first and _HEADER_RE.match(body) and _OUTPUT_LINE_RE.search(body):
             # The warning can stand above the header. A status in that header is
             # the command's own, so lines missing from its output don't matter.
-            parts = list(_framed(body))
+            parts = list(_framed(body, allow_legacy_shell_result=allow_legacy_shell_result))
             known = parts[0].exit_code is not None or bool(parts[0].handles)
             yield CodexPart(warning, cut=cut and not known)
             yield from parts
@@ -247,7 +253,7 @@ def _block(block: Any, first: bool) -> Iterator[CodexPart]:
         else:
             yield CodexPart(text)
         return
-    yield from _framed(text)
+    yield from _framed(text, allow_legacy_shell_result=allow_legacy_shell_result)
 
 
 def _below_header(body: str) -> Iterator[CodexPart]:
@@ -263,11 +269,14 @@ def _below_header(body: str) -> Iterator[CodexPart]:
     yield from _scan_lines(rest, older=True)
 
 
-def _framed(text: str) -> Iterator[CodexPart]:
+def _framed(text: str, *, allow_legacy_shell_result: bool = True) -> Iterator[CodexPart]:
     """The first block of an output: Codex's header, then what was printed."""
     # Only Codex's own status header (before ``Output:``) counts; plain tool
     # payloads (e.g. MCP results) that merely mention an exit code stay text.
     if not _HEADER_RE.match(text.lstrip()):
+        yield CodexPart(text)
+        return
+    if not allow_legacy_shell_result and text.lstrip().startswith("Process "):
         yield CodexPart(text)
         return
     end = _OUTPUT_LINE_RE.search(text)
@@ -275,6 +284,10 @@ def _framed(text: str) -> Iterator[CodexPart]:
     handles = tuple(
         f"{m.group(1) or m.group(2)}:{m.group(3)}" for m in _RUNNING_RE.finditer(framing.lstrip())
     )
+    # A malformed completed-script frame proves neither status nor handles.
+    if end is None and text.lstrip().startswith("Script completed"):
+        yield CodexPart(text)
+        return
     code = _exit_code(framing)
     if end and code is None and not handles and _SCRIPT_RE.match(text):
         # Older rollouts put the results in the same block as the header.
@@ -286,10 +299,19 @@ def _framed(text: str) -> Iterator[CodexPart]:
     yield CodexPart(text, exit_code=code, handles=handles)
 
 
-def decode_codex_result(output: object) -> CodexResult:
-    """Decode the ``output`` of a Codex ``*_call_output`` record."""
+def decode_codex_result(output: object, *, allow_legacy_shell_result: bool = True) -> CodexResult:
+    """Decode the ``output`` of a Codex ``*_call_output`` record.
+
+    Set ``allow_legacy_shell_result=False`` for JS ``exec``/``wait`` cells:
+    their own header starts with Script, so bare Process lines and legacy
+    result-shaped JSON without chunk identity are application stdout.
+    """
     blocks = output if isinstance(output, list) else [output]
-    first = tuple(_block(blocks[0], True)) if blocks else ()
+    first = (
+        tuple(_block(blocks[0], True, allow_legacy_shell_result=allow_legacy_shell_result))
+        if blocks
+        else ()
+    )
     rest = tuple(p for block in blocks[1:] for p in _block(block, False))
     # allSettled entries may be printed in separate blocks, in either order.
     # A decoded sibling establishes the same result context as an array does.
