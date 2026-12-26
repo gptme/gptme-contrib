@@ -420,6 +420,9 @@ class TestTransports:
             return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
 
         monkeypatch.setenv("CLAUDECODE", "1")
+        # Claude Code prefers these over its login: the review would be billed.
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "metered")
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "metered")
         monkeypatch.setattr(panel, "_run_bounded", fake)
         text, tokens, cost = panel.claude_transport(CLAUDE_SONNET, "P", 5)
         cmd = seen["cmd"]
@@ -427,6 +430,8 @@ class TestTransports:
         assert cmd[cmd.index("--setting-sources") + 1] == ""
         assert "--no-session-persistence" not in cmd
         assert "CLAUDECODE" not in seen["env"]
+        assert "ANTHROPIC_API_KEY" not in seen["env"]
+        assert "ANTHROPIC_AUTH_TOKEN" not in seen["env"]
         assert (text, cost, tokens["input_tokens"], tokens["output_tokens"]) == (
             "ok",
             0.05,
