@@ -1,0 +1,80 @@
+"""Status and text of Codex tool results, shared by transcripts and event streams."""
+
+import json
+
+import pytest
+
+from gptme_sessions.codex_results import decode_codex_result
+from gptme_sessions.transcript import _codex_output_text
+
+HEADER = "Script completed\nWall time 1.0 seconds\nOutput:\n"
+
+
+def done(output="x", exit_code=0):
+    return json.dumps({"chunk_id": "a", "exit_code": exit_code, "output": output})
+
+
+def blocks(*texts):
+    return [{"type": "input_text", "text": t} for t in (HEADER, *texts)]
+
+
+def truncated(*lines, total=None):
+    total = len(lines) if total is None else total
+    return (
+        "Warning: truncated output (original token count: 10906)\n"
+        f"Total output lines: {total}\n\n" + "\n".join(lines)
+    )
+
+
+def test_results_below_the_truncation_warning_carry_their_status():
+    result = decode_codex_result(blocks(truncated(done("one"), done("two", 3))))
+    assert result.exit_code == 3
+    assert not result.cut
+    assert result.text.endswith("one\ntwo")
+
+
+def test_a_running_command_below_the_warning_keeps_its_handle():
+    running = json.dumps({"chunk_id": "b", "session_id": 7, "output": ""})
+    result = decode_codex_result(blocks(truncated(done(), running)))
+    assert result.handles == {"session:7"}
+
+
+def test_a_result_that_codex_cut_out_is_reported():
+    result = decode_codex_result(blocks(truncated(done(), total=2)))
+    assert result.exit_code == 0
+    assert result.cut
+
+
+def test_a_failure_without_an_output_field_is_an_error():
+    status = json.dumps({"chunk_id": "a", "wall_time_seconds": 0.1, "exit_code": 1})
+    text, failed = _codex_output_text(blocks(status, "refused"))
+    assert failed
+    assert text.endswith("refused")
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "Process exited with code 1",
+        "log line\n" + done(exit_code=1),
+        "log line\nWarning: truncated output (original token count: 1)\n" + done(exit_code=1),
+    ],
+)
+def test_text_a_script_printed_has_no_status(stdout):
+    result = decode_codex_result(blocks(stdout))
+    assert result.exit_code is None
+    assert result.text.endswith(stdout)
+
+
+def test_stdout_of_a_finished_command_is_not_searched_for_results():
+    text = "Process exited with code 0\nOutput:\n" + done(exit_code=1)
+    result = decode_codex_result(text)
+    assert result.exit_code == 0
+    assert result.text == text
+
+
+def test_an_image_block_adds_no_text():
+    image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+    result = decode_codex_result([*blocks(done("x", 2)), image])
+    assert result.exit_code == 2
+    assert "AAAA" not in result.text

@@ -1,0 +1,249 @@
+"""Decode the result of a Codex tool call (transcript layer).
+
+One ``exec`` cell can run several commands and print each result as JSON: one
+per content block, all of them in one array, or wrapped by
+``Promise.allSettled``. Older rollouts hold plain text with a status header.
+:func:`decode_codex_result` reads all of these. Transcripts and live event
+streams both use it, so they agree on which commands failed.
+
+A command can print anything, including text that looks like a status. Only
+Codex's own framing counts: the header before ``Output:`` in the first block,
+and JSON with the keys of a Codex result.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
+
+_EXIT_RE = re.compile(r"(?:exited with code|exit_code[\"']?\s*:|Exit code:)\s*(-?\d+)", re.I)
+_RUNNING_RE = re.compile(
+    r"^(?:Script running with (cell) ID|Process running with (session) ID)\s+([\w.-]+)",
+    re.MULTILINE,
+)
+_OUTPUT_LINE_RE = re.compile(r"^Output:\s*$", re.MULTILINE)
+_SCRIPT_RE = re.compile(r"Script (?:completed|failed)\b")
+# Put in front of a block that Codex shortened; whole results can follow it.
+_TRUNCATED_RE = re.compile(
+    r"Warning: truncated output \([^\n]*\n(?:Total output lines: (\d+)\n)?\n?"
+)
+# Codex's own reason for a command it could not run: ``exec_command failed: ...``.
+_CODEX_REASON_RE = re.compile(r"\w+ failed\b")
+
+
+@dataclass(frozen=True)
+class CodexPart:
+    """One command result, or one piece of plain text, of a tool call's output."""
+
+    text: str
+    exit_code: int | None = None
+    #: ``session:<id>`` / ``cell:<id>`` of commands that are still running.
+    handles: tuple[str, ...] = ()
+    #: A ``rejected`` entry with a reason: the command threw and never ran.
+    #: A script may print rows of its own that look the same.
+    rejected: bool = False
+    #: The rejection carries Codex's own wording, so it is not a script's row.
+    could_not_run: bool = False
+    #: Whether this is a decoded result and not plain text.
+    structured: bool = False
+    #: Codex cut lines out of this block, so a result may be missing from it.
+    cut: bool = False
+
+
+@dataclass(frozen=True)
+class CodexResult:
+    """The decoded output of one Codex tool call."""
+
+    parts: tuple[CodexPart, ...]
+    #: The script of the ``exec`` cell itself failed.
+    script_failed: bool = False
+
+    @property
+    def exit_code(self) -> int | None:
+        """The first failure, else 0 if a command reported success, else None."""
+        codes = [p.exit_code for p in self.parts if p.exit_code is not None]
+        return next((c for c in codes if c != 0), codes[0] if codes else None)
+
+    @property
+    def handles(self) -> frozenset[str]:
+        return frozenset(h for p in self.parts for h in p.handles)
+
+    @property
+    def rejected(self) -> bool:
+        return any(p.rejected for p in self.parts)
+
+    @property
+    def cut(self) -> bool:
+        """A result may be missing: an exit code of 0 does not cover every command."""
+        return any(p.cut for p in self.parts)
+
+    @property
+    def could_not_run(self) -> bool:
+        return any(p.could_not_run for p in self.parts)
+
+    @property
+    def text(self) -> str:
+        return "\n".join(p.text for p in self.parts)
+
+
+def _loads(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def _settled(entry: Any) -> Any:
+    """The value of a fulfilled ``Promise.allSettled`` entry that holds a result."""
+    if isinstance(entry, dict) and entry.get("status") == "fulfilled":
+        if _has_result_keys(entry.get("value")):
+            return entry["value"]
+    return entry
+
+
+def _has_result_keys(value: Any) -> bool:
+    return isinstance(value, dict) and "chunk_id" in value and "output" in value
+
+
+def _is_rejection(entry: Any) -> bool:
+    return isinstance(entry, dict) and entry.get("status") == "rejected" and "reason" in entry
+
+
+def _rejection(entry: dict[str, Any], raw: str) -> CodexPart:
+    reason = entry["reason"]
+    if isinstance(reason, str) and _CODEX_REASON_RE.match(reason):
+        return CodexPart(reason, rejected=True, could_not_run=True, structured=True)
+    return CodexPart(raw, rejected=True)
+
+
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    return int(value) if re.fullmatch(r"-?\d+", str(value).strip()) else None
+
+
+def _result(data: dict[str, Any], raw: str) -> CodexPart:
+    """A result object. Its ``output`` is stdout and never read for a status."""
+    raw_code = data.get("exit_code")
+    if raw_code is None and isinstance(data.get("metadata"), dict):
+        raw_code = data["metadata"].get("exit_code")
+    session = data.get("session_id")
+    running = raw_code is None and session is not None
+    code = _as_int(raw_code)
+    if code is None and not running and "output" not in data:
+        code = _exit_code(raw)
+    output = data.get("output")
+    return CodexPart(
+        output if isinstance(output, str) else raw,
+        exit_code=code,
+        handles=(f"session:{session}",) if running else (),
+        structured=True,
+    )
+
+
+def _exit_code(framing: str) -> int | None:
+    match = _EXIT_RE.search(framing)
+    return int(match.group(1)) if match else None
+
+
+def _entries(data: Any, raw: str) -> list[CodexPart] | None:
+    """Parts of a JSON value that holds Codex results, or None if it holds none."""
+    entries = data if isinstance(data, list) else [data]
+    has_result = any(_has_result_keys(_settled(e)) for e in entries)
+    rejections = [_rejection(e, raw) for e in entries if _is_rejection(e)]
+    if not has_result and not any(r.could_not_run for r in rejections):
+        # At most rows that a script printed: keep them as they are.
+        return [CodexPart(raw, rejected=True)] if rejections else None
+    parts = []
+    for entry in entries:
+        text = json.dumps(entry, ensure_ascii=False) if isinstance(data, list) else raw
+        value = _settled(entry)
+        if _is_rejection(entry):
+            parts.append(_rejection(entry, text))
+        elif _has_result_keys(value):
+            parts.append(_result(value, text))
+        else:
+            parts.append(CodexPart(text))
+    return parts
+
+
+def _older_result(data: Any) -> dict[str, Any] | None:
+    """A result without a ``chunk_id``, as older rollouts print it below the header."""
+    if isinstance(data, dict) and isinstance(data.get("value"), dict):
+        data = data["value"]
+    return data if isinstance(data, dict) and "output" in data else None
+
+
+def _scan_lines(text: str, *, older: bool = False) -> Iterator[CodexPart]:
+    """Results that stand on a line of their own, and the text between them."""
+    plain: list[str] = []
+    for line in text.split("\n"):
+        data = _loads(line) if line[:1] in ("{", "[") else None
+        found = _entries(data, line)
+        if found is None and older and (result := _older_result(data)) is not None:
+            found = [_result(result, line)]
+        if found is None:
+            plain.append(line)
+            continue
+        if plain:
+            yield CodexPart("\n".join(plain))
+            plain = []
+        yield from found
+    if plain:
+        yield CodexPart("\n".join(plain))
+
+
+def _block(block: Any, first: bool) -> Iterator[CodexPart]:
+    if isinstance(block, dict) and "type" in block and not isinstance(block.get("text"), str):
+        yield CodexPart("")  # an image, for example
+        return
+    if isinstance(block, dict) and isinstance(block.get("text"), str):
+        block = block["text"]
+    text = block if isinstance(block, str) else json.dumps(block, ensure_ascii=False)
+    data = _loads(text)
+    found = _entries(data, text)
+    if found is not None:
+        yield from found
+        return
+    if isinstance(data, dict) and data.keys() & {"exit_code", "output", "metadata", "session_id"}:
+        yield _result(data, text)
+        return
+    truncated = _TRUNCATED_RE.match(text)
+    if truncated:
+        body = text[truncated.end() :]
+        total = truncated.group(1)
+        cut = total is None or len(body.splitlines()) < int(total)
+        yield CodexPart(text[: truncated.end()].removesuffix("\n"), cut=cut)
+        yield from _scan_lines(body)
+        return
+    if not first:
+        yield CodexPart(text)  # what the script printed: no status in it
+        return
+    # Only the text before ``Output:`` is Codex's own.
+    end = _OUTPUT_LINE_RE.search(text)
+    framing = text[: end.start()] if end else text
+    handles = tuple(
+        f"{m.group(1) or m.group(2)}:{m.group(3)}" for m in _RUNNING_RE.finditer(framing.lstrip())
+    )
+    code = _exit_code(framing)
+    if end and code is None and not handles and _SCRIPT_RE.match(text):
+        # Older rollouts put the results in the same block as the header.
+        yield CodexPart(text[: end.end()])
+        body = text[end.end() :]
+        if body:
+            yield from _scan_lines(body[1:] if body[0] == "\n" else body, older=True)
+        return
+    yield CodexPart(text, exit_code=code, handles=handles)
+
+
+def decode_codex_result(output: object) -> CodexResult:
+    """Decode the ``output`` of a Codex ``*_call_output`` record."""
+    blocks = output if isinstance(output, list) else [output]
+    parts = tuple(p for i, block in enumerate(blocks) for p in _block(block, i == 0))
+    return CodexResult(
+        parts,
+        script_failed=bool(parts) and parts[0].text.startswith("Script failed"),
+    )

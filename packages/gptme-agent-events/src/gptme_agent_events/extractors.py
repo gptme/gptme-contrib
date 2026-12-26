@@ -20,6 +20,7 @@ from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from gptme_sessions.codex_results import CodexResult, decode_codex_result
 from gptme_sessions.shell_parse import command_repo_dir
 
 from .classify import classify_tool, landing_kinds
@@ -408,18 +409,11 @@ class GptmeExtractor(Extractor):
 
 
 _CODEX_CMD_RE = re.compile(r"""\bcmd["']?\s*:\s*(["'`])((?:\\.|(?!\1).)*)\1""", re.DOTALL)
-_CODEX_EXIT_RE = re.compile(
-    r"(?:exited with code|exit_code[\"']?\s*:|Exit code:)\s*(-?\d+)", re.IGNORECASE
-)
 _CODEX_PATCH_PATH_RE = re.compile(r"^\*\*\* (?:Add|Update) File: (.+)$", re.MULTILINE)
 # Shorthand properties also supply a directory, but cannot be resolved here.
 _CODEX_WORKDIR_KEY_RE = re.compile(r"""\bworkdir["']?\s*(?=:|[,}])""")
 _CODEX_WORKDIR_RE = re.compile(
     r"""\bworkdir["']?\s*:\s*(["'])((?:\\.|(?!\1).)*)\1\s*(?=[,}])""", re.DOTALL
-)
-_CODEX_RUNNING_RE = re.compile(
-    r"^(?:Script running with (cell) ID|Process running with (session) ID)\s+([\w.-]+)",
-    re.MULTILINE,
 )
 # A continuation poll names the handle it resumes: write_stdin(session_id) or wait(cell_id).
 _CODEX_HANDLE_RE = re.compile(r"""\b(session|cell)_id["']?\s*:\s*["']?([\w.-]+)""")
@@ -430,115 +424,19 @@ _YIELDED_TTL_S = 30 * 60
 _SHELL_WRAPPERS = {"bash", "sh", "zsh", "dash"}
 
 
-def _codex_output(out: Any) -> tuple[int | None, bool, str]:
-    """Decode a Codex tool result into (exit code, running, stdout)."""
-    code, running, text, _ = _codex_decode(out)
-    return code, running, text
+def _codex_status(result: CodexResult) -> int | None:
+    """Exit code of a cell. Any failure wins over the siblings that succeeded.
 
-
-def _unwrap_settled(block: Any) -> list[Any]:
-    """Split a block of Promise.allSettled entries into the results inside.
-
-    Parallel cells print one entry per block, or all of them as one array.
-    Scripts can print such wrappers too, so only values with the keys of a
-    Codex result are unwrapped; any other block is returned unchanged.
-    A rejected sibling is left as-is so ``_codex_decode`` can count it as a
-    failure rather than skipping it. Rejected-with-reason also counts as a
-    Codex allSettled entry so an all-rejected array is split — otherwise
-    ``_codex_decode`` sees a list and the throw is dropped.
+    A rejected entry counts even when a script may have printed it: a sibling's
+    exit 0 must not publish a push or commit that never ran. For the same reason
+    exit 0 says nothing when Codex cut lines out: a failure may be among them.
     """
-    try:
-        data = json.loads(block["text"] if isinstance(block, dict) else block)
-    except (KeyError, TypeError, ValueError):
-        return [block]
-    entries = data if isinstance(data, list) else [data]
-    unwrapped = []
-    found = False
-    for entry in entries:
-        if isinstance(entry, dict) and entry.get("status") == "fulfilled":
-            value = entry.get("value")
-            if isinstance(value, dict) and "chunk_id" in value and "output" in value:
-                entry = value
-                found = True
-        elif isinstance(entry, dict) and entry.get("status") == "rejected" and "reason" in entry:
-            found = True
-        unwrapped.append(entry)
-    return unwrapped if found else [block]
-
-
-def _codex_decode(out: Any) -> tuple[int | None, bool, str, set[str]]:
-    """Decode status and stdout without hiding them inside an escaped JSON dump.
-
-    An exec cell may return several text blocks containing JSON.stringify'd
-    exec_command results. Any failure wins over sibling successes; any running
-    command makes the cell's landing unknown, even if a sibling has finished.
-    Also returns the handles (``session:<id>``/``cell:<id>``) still running.
-    """
-    blocks = [
-        b for block in (out if isinstance(out, list) else [out]) for b in _unwrap_settled(block)
-    ]
-    code: int | None = None
-    running = False
-    handles: set[str] = set()
-    texts: list[str] = []
-    for index, block in enumerate(blocks):
-        if isinstance(block, dict) and isinstance(block.get("text"), str):
-            block = block["text"]
-        text = block if isinstance(block, str) else json.dumps(block)
-        try:
-            data = json.loads(text)
-        except ValueError:
-            data = None
-        if isinstance(data, dict) and data.get("status") == "rejected" and "reason" in data:
-            # Promise.allSettled rejection: the exec threw (sandbox, timeout,
-            # tool error). Count as failure so a sibling exit 0 cannot publish
-            # a push/commit that never ran. Require `reason`, matching
-            # aw-watcher-agent: a bare `{"status":"rejected"}` is not a throw.
-            if code in (None, 0):
-                code = 1
-            reason = data["reason"]
-            texts.append(reason if isinstance(reason, str) else json.dumps(reason))
-            continue
-        raw_code = None
-        status_text = text
-        if isinstance(data, dict) and any(
-            k in data for k in ("exit_code", "output", "metadata", "session_id")
-        ):
-            raw_code = data.get("exit_code")
-            if raw_code is None and isinstance(data.get("metadata"), dict):
-                raw_code = data["metadata"].get("exit_code")
-            if isinstance(data.get("output"), str):
-                text = data["output"]
-            block_running = raw_code is None and data.get("session_id") is not None
-            running |= block_running
-            if block_running:
-                handles.add(f"session:{data['session_id']}")
-            # Structured output is stdout, not fallback status framing. Keep
-            # legacy status-only dicts usable when they have no stdout field.
-            status_text = "" if block_running or "output" in data else text
-        else:
-            # Only the first raw block is tool framing. Later raw blocks are
-            # script stdout; structured sibling results above still carry status.
-            header = (
-                re.split(r"^Output:\s*$", text, maxsplit=1, flags=re.MULTILINE)[0]
-                if index == 0
-                else ""
-            )
-            for m_run in _CODEX_RUNNING_RE.finditer(header.lstrip()):
-                running = True
-                handles.add(f"{m_run.group(1) or m_run.group(2)}:{m_run.group(3)}")
-            status_text = header
-        block_code = None
-        if not isinstance(raw_code, bool) and isinstance(raw_code, (int, str)):
-            if re.fullmatch(r"-?\d+", str(raw_code).strip()):
-                block_code = int(raw_code)
-        if block_code is None:
-            m = _CODEX_EXIT_RE.search(status_text)
-            block_code = int(m.group(1)) if m else None
-        if block_code is not None and code in (None, 0):
-            code = block_code
-        texts.append(text)
-    return code, running, "\n".join(texts), handles
+    code: int | None = result.exit_code
+    if code in (None, 0) and result.rejected:
+        return 1
+    if code == 0 and result.cut:
+        return None
+    return code
 
 
 class CodexExtractor(Extractor):
@@ -647,20 +545,21 @@ class CodexExtractor(Extractor):
                     ev.detail["path"] = m.group(1).strip()
             return [ev]
         if ptype in ("function_call_output", "custom_tool_call_output") and call_id:
-            code, running, text, handles = _codex_decode(payload.get("output"))
+            result = decode_codex_result(payload.get("output"))
+            code, text, handles = _codex_status(result), result.text, result.handles
             self._poll_started.pop(call_id, None)
             mixed = call_id in self._mixed_calls
             self._mixed_calls.discard(call_id)
             if code is not None and code != 0:
                 return self._result(ts, call_id, True, text)
-            if running:
+            if handles:
                 # No success evidence yet. A single running handle is resumed by
                 # a later poll with a new call id; carry the command over to it.
                 # Several handles cannot be attributed to one poll: leave those
                 # landings to reflogs rather than guessing.
                 entry = self._pending.pop(call_id, None)
                 if len(handles) == 1 and entry is not None and not mixed:
-                    self._yielded[handles.pop()] = (entry, time.monotonic())
+                    self._yielded[next(iter(handles))] = (entry, time.monotonic())
                 return []
             if code is None:
                 # Missing status proves neither success nor failure, whether

@@ -19,13 +19,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .agy import agy_model, agy_session_id
+from .codex_results import decode_codex_result
 from .discovery import (
     extract_project,
     extract_session_name,
 )
 from .pi import active_pi_records, pi_content_text
 from .pi import extract_usage_pi
-from .trajectory import _codex_output_text as _codex_raw_output_text
 from .trajectory import _parse_timestamp
 from .transcript_source import (
     claude_injected,
@@ -771,67 +771,23 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     return normalized
 
 
-def _codex_rejection(entry: dict) -> str | None:
-    """Why Codex could not run a command, or None if *entry* does not say so.
-
-    A script may print its own ``rejected`` rows. Codex's reason starts with the
-    name of the tool: ``exec_command failed: ...``.
-    """
-    reason = entry.get("reason") if entry.get("status") == "rejected" else None
-    return reason if isinstance(reason, str) and re.match(r"\w+ failed\b", reason) else None
-
-
-def _is_codex_result(entry: object) -> bool:
-    """Whether an array entry is a command result, and not JSON a script printed."""
-    if not isinstance(entry, dict):
-        return False
-    if _codex_rejection(entry) is not None:
-        return True
-    result = entry.get("value") if entry.get("status") == "fulfilled" else entry
-    return isinstance(result, dict) and "chunk_id" in result and "output" in result
-
-
 def _codex_output_text(output: object) -> tuple[str, bool]:
-    """Unwrap exec JSON chunks without dropping plain-text tool results."""
+    """The text of a Codex tool result, and whether a command in it failed."""
+    result = decode_codex_result(output)
     lines: list[str] = []
-    is_error = False
-    if isinstance(output, list):
-        # Current codex-cli: a list of input_text blocks, headed by
-        # "Script completed|failed" and followed by exec JSON chunks.
-        output = _codex_raw_output_text(output)
-        is_error = output.startswith("Script failed")
-    for line in str(output).splitlines():
-        try:
-            parsed = json.loads(line)
-        except (json.JSONDecodeError, ValueError):
-            lines.append(line)
-            continue
-        # Commands run in parallel can arrive as one array.
-        is_array = isinstance(parsed, list) and any(map(_is_codex_result, parsed))
-        for chunk in parsed if is_array else [parsed]:
-            raw = json.dumps(chunk, ensure_ascii=False) if is_array else line
-            if not isinstance(chunk, dict):
-                lines.append(raw)
-                continue
-            rejection = _codex_rejection(chunk)
-            if rejection is not None:
-                # The command could not run at all, so there is no exit code.
-                lines.append(rejection)
-                is_error = True
-                continue
-            inner = chunk.get("value")
-            if not isinstance(inner, dict):
-                inner = chunk
-            if "output" not in inner:
-                lines.append(raw)
-                continue
-            lines.append(str(inner["output"]))
-            exit_code = inner.get("exit_code")
-            if inner.get("session_id") is not None and exit_code is None:
-                # Keep async completion evidence when unwrapping the JSON output.
-                lines.append(f"Process running with session ID {inner['session_id']}")
-            is_error |= isinstance(exit_code, int) and exit_code != 0
-    return "\n".join(lines), is_error
+    for part in result.parts:
+        lines.append(part.text)
+        if part.structured:
+            # Keep async completion evidence when unwrapping the JSON output.
+            lines += [
+                f"Process running with session ID {handle.partition(':')[2]}"
+                for handle in part.handles
+            ]
+    text = "\n".join(lines)
+    if result.parts and not result.parts[-1].structured:
+        text = text.removesuffix("\n")
+    failed = result.exit_code not in (None, 0) or result.script_failed or result.could_not_run
+    return text, failed
 
 
 def _normalize_codex(
