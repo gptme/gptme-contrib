@@ -354,6 +354,55 @@ def detect_format(msgs: list[dict]) -> str:
     return _detect_format(msgs)
 
 
+def parse_trajectory_tail(text: str) -> list[dict] | None:
+    """Parse the last part of a JSONL trajectory, or return None if it is not one.
+
+    For callers that hold only the end of a file and don't know whether it is a
+    trajectory or a plain log. The first line may be a fragment cut mid-record
+    and is then dropped. Any later line that is not a JSON object means the text
+    is not a trajectory. :func:`parse_trajectory` skips such lines instead, so it
+    cannot tell the two apart.
+    """
+    lines = [line for line in text.split("\n") if line.strip()]
+    records: list[dict] = []
+    for index, line in enumerate(lines):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            if index == 0:
+                continue
+            return None
+        if not isinstance(record, dict):
+            return None
+        records.append(record)
+    return records or None
+
+
+def read_trajectory_tail(jsonl_path: Path, block_size: int = 4096) -> list[dict] | None:
+    """Return the records in the last *block_size* bytes, without reading the whole file.
+
+    The read grows backwards to the start of the record it cuts into, so a last
+    record longer than *block_size* is returned whole. Returns None when the tail
+    is not a trajectory, see :func:`parse_trajectory_tail`.
+    """
+    if block_size < 1:
+        raise ValueError(f"block_size must be positive, got {block_size}")
+    with jsonl_path.open("rb") as f:
+        start = max(0, f.seek(0, io.SEEK_END) - block_size)
+        f.seek(start)
+        chunks = [f.read()]
+        while start:
+            previous = max(0, start - block_size)
+            f.seek(previous)
+            prefix = f.read(start - previous)
+            if b"\n" in prefix:
+                chunks.append(prefix.rsplit(b"\n", 1)[-1])
+                break
+            chunks.append(prefix)
+            start = previous
+    return parse_trajectory_tail(b"".join(reversed(chunks)).decode("utf-8", errors="replace"))
+
+
 def _parse_timestamp(ts_str: str) -> datetime | None:
     """Parse an ISO 8601 timestamp string, returning None on failure."""
     if not ts_str:
