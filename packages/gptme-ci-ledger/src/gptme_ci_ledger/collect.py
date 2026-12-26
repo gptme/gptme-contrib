@@ -261,7 +261,11 @@ def module_of(test: str) -> str:
 
 
 def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
-    """For each test that failed in the queue: had the pull request run it?"""
+    """For each test that failed in the queue: had the pull request run it?
+
+    Only pytest names in a log can be matched with those in a junit file. Failures of
+    other test runners stay unknown.
+    """
     if not (repo.partial_on_pr and repo.junit_artifacts):
         return
     marks = ", ".join("?" * len(repo.partial_on_pr))
@@ -269,6 +273,7 @@ def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
         "SELECT DISTINCT runs.id, runs.pr, runs.workflow, runs.created FROM failures "
         "JOIN runs ON runs.repo = failures.repo AND runs.id = failures.run "
         "WHERE failures.repo = ? AND left_out IS NULL AND stage = 'queue' "
+        "AND test LIKE '%.py::%' "
         f"AND pr IS NOT NULL AND runs.created >= ? AND workflow IN ({marks})",
         (repo.name, since, *repo.partial_on_pr),
     ).fetchall()
@@ -294,7 +299,8 @@ def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
         if modules is None:
             continue
         for failure in db.execute(
-            "SELECT DISTINCT test FROM failures WHERE repo = ? AND run = ?",
+            "SELECT DISTINCT test FROM failures WHERE repo = ? AND run = ? "
+            "AND test LIKE '%.py::%'",
             (repo.name, row["id"]),
         ).fetchall():
             db.execute(
@@ -324,13 +330,15 @@ def store_test_times(
 def _read_test_times(db: sqlite3.Connection, repo: Repo, since: str, most: int) -> None:
     if not repo.junit_artifacts:
         return
+    # Where no workflow is named, any queue run may have junit files.
     marks = ", ".join("?" * len(repo.partial_on_pr))
+    named = f"AND workflow IN ({marks}) " if marks else ""
     full = [
         row["id"]
         for row in db.execute(
             "SELECT id FROM runs WHERE repo = ? AND created >= ? AND tests_read = 0 "
             "AND stage = 'queue' AND conclusion = 'success' "
-            f"AND workflow IN ({marks}) ORDER BY created DESC LIMIT ?",
+            f"{named}ORDER BY created DESC LIMIT ?",
             (repo.name, since, *repo.partial_on_pr, most),
         )
     ]

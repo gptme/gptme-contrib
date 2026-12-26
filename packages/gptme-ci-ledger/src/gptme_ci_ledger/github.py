@@ -172,7 +172,10 @@ def budget(repo: str) -> float | None:
         if "404" in str(exc):
             return None
         raise
-    return float(json.loads(raw)["runner_minutes_per_merged_pr"])
+    try:
+        return float(json.loads(raw)["runner_minutes_per_merged_pr"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ApiError(f"{repo}: .github/ci-budget.json is not valid: {exc!r}") from exc
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")

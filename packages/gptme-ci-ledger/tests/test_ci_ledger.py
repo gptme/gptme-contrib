@@ -488,6 +488,37 @@ def test_left_out_reads_the_pull_requests_own_run(
     assert db.execute("SELECT left_out FROM failures").fetchone()[0] == expected
 
 
+def test_other_test_runners_stay_unknown(db, monkeypatch) -> None:
+    add_run(db, 1, ago(hours=5), stage="pr", pr=4)
+    add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
+    add_failure(db, 2, "src/a.test.ts > group > works")
+    add_failure(db, 2, "tests/test_a.py::x")
+    monkeypatch.setattr(github, "run_test_times", lambda *_: {"tests.test_a::x": 1.0})
+    collect._read_left_out(db, REPO, ago(days=1))
+    rows = db.execute("SELECT left_out FROM failures ORDER BY test").fetchall()
+    assert [row[0] for row in rows] == [None, 0]
+
+
+@pytest.mark.parametrize("partial", [(), ("test.yml",)])
+def test_test_times_are_read_with_and_without_a_named_workflow(
+    db, monkeypatch, partial
+) -> None:
+    add_run(db, 1, ago(hours=5))
+    monkeypatch.setattr(github, "run_test_times", lambda *_: {"tests.test_a::x": 2.0})
+    repo = Repo("o/r", junit_artifacts=("junit-*",), partial_on_pr=partial)
+    collect._read_test_times(db, repo, ago(days=1), most=5)
+    assert db.execute("SELECT count(*) FROM test_times").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize(
+    "text", [b"{", b"{}", b'{"runner_minutes_per_merged_pr": null}', b"[]"]
+)
+def test_a_bad_budget_file_is_an_api_error(monkeypatch, text) -> None:
+    monkeypatch.setattr(github, "_gh", lambda *_: text)
+    with pytest.raises(github.ApiError, match="ci-budget.json"):
+        github.budget("o/r")
+
+
 # --- configuration -------------------------------------------------------------
 
 

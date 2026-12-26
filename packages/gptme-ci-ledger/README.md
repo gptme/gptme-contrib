@@ -57,4 +57,5 @@ Turning a broken guard into a task or a page is up to the caller.
   later run a repeat, because many workflows skip their long jobs on drafts.
 - **Failed tests come from the log**: pytest, vitest and playwright are understood.
 - **The two test guards need junit artifacts** and read them within a day, before they expire.
-  `missed_faults` reports the pull requests it could not check as `unknown`.
+  `missed_faults` works for pytest only and reports the pull requests it could not check as
+  `unknown`.
