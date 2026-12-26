@@ -39,8 +39,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
+      actions: read
       pull-requests: read
     outputs:
+      queue_passed: ${{ steps.queue.outputs.passed }}
       packages: ${{ steps.filter.outputs.packages }}
       rag: ${{ steps.filter.outputs.rag }}
     steps:
@@ -70,6 +73,14 @@ jobs:
             - 'pyproject.toml'
             - 'uv.lock'
             - '.github/workflows/test-packages.yml'
+
+    # What the merge queue already passed is not tested again on master.
+    - name: Check whether the merge queue passed this push
+      id: queue
+      if: github.event_name == 'push'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: echo "passed=$(scripts/github/push-passed-in-queue.sh test-packages.yml)" >> "$GITHUB_OUTPUT"
 
   # Discovery job - outputs package matrix dynamically using Makefile (single source of truth)
   # On PRs, test changed packages plus a small smoke set for shared changes.
@@ -298,8 +309,8 @@ jobs:
   # Test the packages in a few shards (see "Shard packages" in discover)
   test:
     name: test (${{ matrix.python-version }}, shard ${{ matrix.shard.id }}/${{ matrix.shard.of }})
-    needs: discover
-    if: needs.discover.result == 'success' && needs.discover.outputs.packages != '[]'
+    needs: [changes, discover]
+    if: needs.changes.outputs.queue_passed != 'true' && needs.discover.result == 'success' && needs.discover.outputs.packages != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.shard.timeout }}
     strategy:
@@ -377,7 +388,7 @@ jobs:
     # Installs only packages/gptme-rag and runs the lesson-match hook, so PRs
     # that touch neither skip it (same in the merge queue). Push, schedule and
     # dispatch always run it.
-    if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.rag == 'true'
+    if: needs.changes.outputs.queue_passed != 'true' && ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.rag == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -540,7 +551,7 @@ jobs:
     needs: [changes, discover]
     # Always run on push to master; on PRs and in the merge queue, only when
     # package code changed
-    if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.packages == 'true'
+    if: needs.changes.outputs.queue_passed != 'true' && ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.packages == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -590,9 +601,12 @@ jobs:
   # Skipped in the merge queue (metric only; the queue branch is temporary).
   type-coverage:
     needs: [typecheck, changes]
-    # Same gate as `typecheck`: a skipped dependency counts as success(), so
-    # without this the metric would run on PRs that changed no package code.
-    if: github.event_name != 'merge_group' && (github.event_name != 'pull_request' || needs.changes.outputs.packages == 'true')
+    # Same gate as `typecheck`, so the metric does not run on PRs that changed no
+    # package code. !failure(), not success(): on master it also runs when
+    # `typecheck` was skipped because the merge queue had passed it.
+    if: >-
+      ${{ !cancelled() && !failure() && github.event_name != 'merge_group' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.packages == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true
@@ -630,7 +644,7 @@ jobs:
     needs: changes
     # Always run on push to master; on PRs and in the merge queue, only when
     # package code changed
-    if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.packages == 'true'
+    if: needs.changes.outputs.queue_passed != 'true' && ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.packages == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -646,7 +660,7 @@ jobs:
 
       - name: Run script tests
         run: |
-          uv run --with pytest --with pyyaml pytest tests/test_check_install_size.py tests/test_ci_python_runtime.py tests/test_ci_test_shards.py tests/test_ci_coalesced_push.py -v
+          uv run --with pytest --with pyyaml pytest tests/test_check_install_size.py tests/test_ci_python_runtime.py tests/test_ci_test_shards.py tests/test_ci_coalesced_push.py tests/test_ci_push_passed_in_queue.py -v
 
       - name: Run install-size check
         run: |
