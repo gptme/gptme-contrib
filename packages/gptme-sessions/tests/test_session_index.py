@@ -282,7 +282,7 @@ def test_older_index_keeps_answering_during_and_until_the_rebuild(
         seen.append(search_index("websocket").results)
 
     assert build_index(paths=corpus, progress=during).indexed == 3
-    assert seen
+    assert seen and all(seen)
     assert session_index.stale_index_note() is None
     assert not path.with_name(path.name + ".new").exists()
     assert _digest() == before
