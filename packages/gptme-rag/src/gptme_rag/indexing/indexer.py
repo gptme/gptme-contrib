@@ -1073,14 +1073,31 @@ class Indexer:
         )
         logger.debug(f"Refreshed collection handle: {self.collection_name}")
 
+    def _model_not_loaded(self, problem: str) -> RuntimeError:
+        name = self._stored_model_name or ""
+        remedy = (
+            "Set OPENROUTER_API_KEY"
+            if self._stored_backend() == "openrouter"
+            else "Install gptme-rag[torch]"
+        )
+        return RuntimeError(
+            f"{problem}: the stored embedding model {name!r} could not be loaded. "
+            f"{remedy} to keep using it, or rebuild the index with "
+            "`gptme-rag index DIR --embedding-function default --force-recreate`."
+        )
+
+    def _stored_backend(self) -> str:
+        """Backend of the stored model; indexes without the key are judged by name."""
+        backend = (self.collection.metadata or {}).get("embedding_backend")
+        if backend:
+            return str(backend)
+        looks_remote = _looks_like_openrouter_model(self._stored_model_name or "")
+        return "openrouter" if looks_remote else "sentence-transformers"
+
     def add_document(self, document: Document) -> None:
         """Add a single document to the index."""
         if self._stored_model_name is not None:
-            raise RuntimeError(
-                f"Cannot add documents: the stored embedding model {self._stored_model_name!r} could "
-                "not be loaded (API key missing or model weights unavailable).  "
-                "Re-index with a model that is available, or provide the required credentials."
-            )
+            raise self._model_not_loaded("Cannot add documents")
         document = self._generate_doc_id(document)
         assert document.doc_id is not None
 
@@ -1160,11 +1177,7 @@ class Indexer:
 
     def _add_documents(self, documents: list[Document]) -> None:
         if self._stored_model_name is not None:
-            raise RuntimeError(
-                f"Cannot add documents: the stored embedding model {self._stored_model_name!r} could "
-                "not be loaded (API key missing or model weights unavailable).  "
-                "Re-index with a model that is available, or provide the required credentials."
-            )
+            raise self._model_not_loaded("Cannot add documents")
         try:
             contents = []
             metadatas = []
@@ -1460,11 +1473,7 @@ class Indexer:
         # deleting any documents — otherwise the delete succeeds but the subsequent
         # add_documents call fails, leaving the index permanently empty.
         if self._stored_model_name is not None:
-            raise RuntimeError(
-                f"Cannot index directory: the stored embedding model {self._stored_model_name!r} could "
-                "not be loaded (API key missing or model weights unavailable).  "
-                "Re-index with a model that is available, or provide the required credentials."
-            )
+            raise self._model_not_loaded("Cannot index directory")
 
         # Empty and binary files yield a content-less tombstone; the tombstone
         # itself is not a document to store, and it leaves its source with no new
@@ -1825,11 +1834,7 @@ class Indexer:
                 where=search_where or None,  # chromadb 1.x rejects empty dict
             )
         elif self._stored_model_name is not None:
-            raise RuntimeError(
-                f"Cannot search: the stored embedding model {self._stored_model_name!r} could "
-                "not be loaded (API key missing or model weights unavailable).  "
-                "Re-index with a model that is available, or provide the required credentials."
-            )
+            raise self._model_not_loaded("Cannot search")
         else:
             results = self.collection.query(
                 query_texts=[query],

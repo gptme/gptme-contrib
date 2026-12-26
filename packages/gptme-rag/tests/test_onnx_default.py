@@ -67,6 +67,8 @@ def test_auto_index_preserves_collection_when_stored_model_unavailable(tmp_path:
     assert indexer.recreated_reason is None
     assert indexer.collection.count() == 1
     assert indexer._stored_model_name == "modernbert"
+    with pytest.raises(RuntimeError, match=r"Install gptme-rag\[torch\] to keep using it"):
+        indexer.search("content")
 
     # Explicit --embedding-function default with allow_recreate=True rebuilds on request.
     rebuilt = Indexer(
