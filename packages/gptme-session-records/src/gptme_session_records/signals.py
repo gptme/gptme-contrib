@@ -686,12 +686,14 @@ def _cc_reasoning_telemetry(msgs: list[dict]) -> tuple[str | None, int | None]:
 
     ``reasoning_effort`` is the dominant top-level ``effort`` across assistant
     records (ties → first seen).  ``thinking_tokens`` sums
-    ``message.usage.output_tokens_details.thinking_tokens`` and is ``None``
-    when no assistant record carried the detail block.
+    ``message.usage.output_tokens_details.thinking_tokens`` once per reply: a
+    reply is written as one record per content block, each repeating its usage.
+    It is ``None`` when no assistant record carried the detail block.
     """
     efforts: list[str] = []
     thinking_total = 0
     thinking_seen = False
+    prior_key = None
     for record in msgs:
         if record.get("type") != "assistant":
             continue
@@ -708,7 +710,10 @@ def _cc_reasoning_telemetry(msgs: list[dict]) -> tuple[str | None, int | None]:
         if not isinstance(details, dict):
             continue
         thinking = _as_int(details.get("thinking_tokens"))
-        if thinking is not None:
+        key = CCUsage.parse(usage).key(message.get("id"))
+        repeated = key is not None and key == prior_key
+        prior_key = key
+        if thinking is not None and not repeated:
             thinking_total += thinking
             thinking_seen = True
     return _dominant_value(efforts), (thinking_total if thinking_seen else None)

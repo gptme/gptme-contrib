@@ -1,0 +1,136 @@
+"""What a harness recorded about a message, in the shape every reader shares.
+
+Usage counters, models, compactions, permission decisions and the parent session.
+A value that was not recorded stays absent; nothing here adds or moves a message.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from .cc_usage import token_counter
+
+if TYPE_CHECKING:
+    from .transcript import NormalizedMessage
+
+CC_USAGE_FIELDS: dict[str, str] = {
+    "input_tokens": "input_tokens",
+    "output_tokens": "output_tokens",
+    "cache_creation_input_tokens": "cache_creation_tokens",
+    "cache_read_input_tokens": "cache_read_tokens",
+}
+
+CC_REASONING_FIELDS: dict[str, str] = {"thinking_tokens": "reasoning_tokens"}
+
+CODEX_USAGE_FIELDS: dict[str, str] = {
+    "input_tokens": "input_tokens",
+    "output_tokens": "output_tokens",
+    "cached_input_tokens": "cache_read_tokens",
+    "reasoning_output_tokens": "reasoning_tokens",
+}
+
+
+def normalize_usage(raw: object, field_map: dict[str, str]) -> dict[str, int] | None:
+    """Normalize a provider usage dict into gptme's per-message usage shape."""
+    if not isinstance(raw, dict):
+        return None
+    usage: dict[str, int] = {}
+    for source, target in field_map.items():
+        val = token_counter(raw.get(source))
+        if val is not None and val >= 0:
+            usage[target] = val
+    return usage or None
+
+
+def attach_usage(fragments: list[NormalizedMessage], usage: dict | None) -> None:
+    """Put one source record's usage on the first visible message it became."""
+    if usage is None or not fragments:
+        return
+    target = next((m for m in fragments if not m.is_reasoning), fragments[0])
+    target.usage = usage
+    for message in fragments:
+        message.usage_carried = message is not target
+
+
+def annotate_models(messages: list[NormalizedMessage], starts: list[tuple[int, object]]) -> None:
+    """Set ``model`` on assistant messages from ``(first index, model)`` spans."""
+    from .discovery import _SENTINEL_MODELS
+
+    for n, (start, model) in enumerate(starts):
+        if not isinstance(model, str) or not model or model in _SENTINEL_MODELS:
+            continue
+        end = starts[n + 1][0] if n + 1 < len(starts) else len(messages)
+        for message in messages[start:end]:
+            if message.role == "assistant":
+                message.model = model
+
+
+def annotate_compactions(
+    messages: list[NormalizedMessage], compactions: dict[int, dict[str, Any]]
+) -> None:
+    """Attach each compaction to the message that follows it."""
+    for index, info in compactions.items():
+        if index < len(messages):
+            messages[index].compaction = info
+
+
+def known(**values: object) -> dict[str, Any]:
+    """Keep the values a harness recorded; a missing one stays absent."""
+    return {k: v for k, v in values.items() if v is not None}
+
+
+def cc_approval(record: dict) -> dict[str, Any] | None:
+    """Permission decision of a Claude Code tool-result record, if recorded."""
+    raw = record.get("permissionDecision")
+    details = raw if isinstance(raw, dict) else {}
+    denial = record.get("toolDenialKind")
+    denial = denial if isinstance(denial, str) and denial else None
+    decision = details.get("decision")
+    if not isinstance(decision, str) or not decision:
+        if denial is None:
+            return None
+        decision = "reject"
+    source = details.get("source")
+    who = source if isinstance(source, str) and source else denial
+    reason = details.get("reasonCode") or details.get("reasonType") or denial
+    return known(
+        decision={"accept": "approved", "reject": "rejected"}.get(decision, decision),
+        authority=None if who is None else "user" if who.startswith("user") else "policy",
+        reason=reason if isinstance(reason, str) else None,
+    )
+
+
+def parent_session(fmt: str, msgs: list[dict], path: Path) -> tuple[str | None, str | None]:
+    """``(parent session ID, reason)`` when the harness recorded one."""
+    if fmt == "claude_code":
+        # A child's records carry the parent's sessionId next to their own agentId.
+        if not path.stem.startswith("agent-"):
+            return None, None
+        for record in msgs:
+            parent = record.get("sessionId")
+            if record.get("agentId") and isinstance(parent, str) and parent:
+                return parent, "subagent"
+    elif fmt == "codex":
+        # Only the first header is the session's own; a fork copies its parent's.
+        header = next((m for m in msgs if m.get("type") == "session_meta"), {})
+        payload = header.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
+        node: object = payload.get("source")
+        for key in ("subagent", "thread_spawn", "parent_thread_id"):
+            node = node.get(key) if isinstance(node, dict) else None
+        if isinstance(node, str) and node:
+            return node, "subagent"
+        fork = payload.get("forked_from_id")
+        if isinstance(fork, str) and fork:
+            return fork, "fork"
+    elif fmt == "gptme" and path.name == "conversation.jsonl":
+        try:
+            meta = json.loads((path.parent / "subagent-meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, None
+        logdir = meta.get("parent_logdir") if isinstance(meta, dict) else None
+        if isinstance(logdir, str) and Path(logdir).name:
+            return Path(logdir).name, "subagent"
+    return None, None

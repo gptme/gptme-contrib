@@ -26,7 +26,18 @@ from .discovery import (
     extract_session_name,
 )
 from .gptme_fences import CLOSE, OPEN, fence_roles
-from .pi import active_pi_records, extract_usage_pi, pi_content_text
+from .pi import active_pi_records, extract_usage_pi
+from .source_evidence import (
+    CC_REASONING_FIELDS,
+    CC_USAGE_FIELDS,
+    CODEX_USAGE_FIELDS,
+    annotate_compactions,
+    annotate_models,
+    cc_approval,
+    known,
+    normalize_usage,
+    parent_session,
+)
 from .trajectory import _parse_timestamp
 from .transcript_source import (
     claude_injected,
@@ -80,6 +91,20 @@ class NormalizedMessage:
         True for a fragment of one source record that was split into several
         messages when the record's usage sits on another fragment, so a missing
         ``usage`` here is not an unknown cost.
+    model : str | None
+        Model the harness recorded for this assistant message. ``None`` means
+        not recorded, not "same as the session's".
+    compaction : dict | None
+        The context was compacted just before this message. Known keys only:
+        ``trigger`` (the harness's word), ``tokens_before``, ``tokens_after``,
+        ``summary`` (when it is not a message of its own) and ``is_summary``
+        (this message is the summary). It annotates an existing message so row
+        numbers, which citations use, do not move; a compaction with no later
+        message is therefore not represented.
+    approval : dict | None
+        Permission decision recorded with a tool result: ``decision``
+        (``"approved"``/``"rejected"``), ``authority`` (``"user"``/``"policy"``)
+        and ``reason``, the harness's own code.
     """
 
     role: str
@@ -95,6 +120,9 @@ class NormalizedMessage:
     cwd: str | None = None
     origin: str | None = None
     usage_carried: bool = False
+    model: str | None = None
+    compaction: dict | None = None
+    approval: dict | None = None
 
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict (omits ``None`` and ``False`` values)."""
@@ -199,6 +227,12 @@ class SessionTranscript:
         by URL in first-seen order: ``{"url", "number", "repo"}``.
     git_branch : str | None
         Latest ``gitBranch`` recorded on a message (Claude Code).
+    parent_session_id : str | None
+        Harness ID of the session this one was started from, when the
+        transcript (Claude Code, Codex) or its sidecar (gptme) names it. Codex
+        IDs are thread IDs, the last part of the rollout file name.
+    parent_reason : str | None
+        ``"subagent"`` or ``"fork"``, matching ``parent_session_id``.
     """
 
     schema_version: int
@@ -222,6 +256,8 @@ class SessionTranscript:
     title_source: str | None = None
     pr_links: list[dict[str, Any]] = field(default_factory=list)
     git_branch: str | None = None
+    parent_session_id: str | None = None
+    parent_reason: str | None = None
     incomplete_trailing_row: bool = False
 
     def to_dict(self) -> dict:
@@ -544,6 +580,7 @@ def _normalize_gptme(
     """
     normalized: list[NormalizedMessage] = []
     implicit_tool_window = False  # True after an assistant step with tool calls
+    model_starts: list[tuple[int, object]] = []
 
     for msg in msgs:
         role = msg.get("role", "")
@@ -553,7 +590,13 @@ def _normalize_gptme(
         if not isinstance(content, str):
             content = json.dumps(content)
         ts = _ts_str(_parse_timestamp(msg.get("timestamp", "")))
-        usage = msg.get("metadata", {}).get("usage") or None
+        metadata = msg.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        usage = metadata.get("usage") or None
+        # gptme records the cost next to the counters, not among them.
+        if isinstance(usage, dict) and "cost" not in usage and metadata.get("cost") is not None:
+            usage = {**usage, "cost": metadata["cost"]}
+        model_starts.append((len(normalized), metadata.get("model")))
         call_id: str | None = msg.get("call_id") or None  # set on system msgs (native fmt)
 
         if role == "system":
@@ -653,6 +696,7 @@ def _normalize_gptme(
 
         implicit_tool_window = True
 
+    annotate_models(normalized, model_starts)
     return normalized
 
 
@@ -707,33 +751,6 @@ def cc_session_metadata(msgs: list[dict]) -> dict[str, Any]:
     }
 
 
-_CC_USAGE_FIELDS: dict[str, str] = {
-    "input_tokens": "input_tokens",
-    "output_tokens": "output_tokens",
-    "cache_creation_input_tokens": "cache_creation_tokens",
-    "cache_read_input_tokens": "cache_read_tokens",
-}
-
-_CODEX_USAGE_FIELDS: dict[str, str] = {
-    "input_tokens": "input_tokens",
-    "output_tokens": "output_tokens",
-    "cached_input_tokens": "cache_read_tokens",
-    "reasoning_output_tokens": "reasoning_tokens",
-}
-
-
-def _normalize_usage(raw: object, field_map: dict[str, str]) -> dict[str, int] | None:
-    """Normalize a provider usage dict into gptme's per-message usage shape."""
-    if not isinstance(raw, dict):
-        return None
-    usage: dict[str, int] = {}
-    for source, target in field_map.items():
-        val = token_counter(raw.get(source))
-        if val is not None and val >= 0:
-            usage[target] = val
-    return usage or None
-
-
 def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[NormalizedMessage]:
     """Normalize Claude Code .jsonl messages.
 
@@ -742,6 +759,9 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     - user: message.content is a prompt string, or a list of text/tool_result blocks
     """
     normalized: list[NormalizedMessage] = []
+    model_starts: list[tuple[int, object]] = []
+    model_by_msg_id: dict[str, object] = {}
+    compactions: dict[int, dict[str, Any]] = {}
     usage_target_by_msg_id: dict[str, NormalizedMessage] = {}
     pending_usage_by_msg_id: dict[
         str, tuple[int, dict[str, int], str | None, str | None, bool]
@@ -763,9 +783,18 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
             if not isinstance(content_list, list):
                 continue
             raw_usage = msg_obj.get("usage")
-            usage = _normalize_usage(raw_usage, _CC_USAGE_FIELDS)
+            usage = normalize_usage(raw_usage, CC_USAGE_FIELDS)
+            if usage is not None and isinstance(raw_usage, dict):
+                usage.update(
+                    normalize_usage(raw_usage.get("output_tokens_details"), CC_REASONING_FIELDS)
+                    or {}
+                )
             raw_msg_id = msg_obj.get("id")
             msg_id = raw_msg_id if isinstance(raw_msg_id, str) and raw_msg_id else None
+
+            model_starts.append((len(normalized), msg_obj.get("model")))
+            if msg_id is not None:
+                model_by_msg_id[msg_id] = msg_obj.get("model")
 
             emitted: list[NormalizedMessage] = []
             thought, has_thinking = thinking_blocks(content_list)
@@ -862,7 +891,20 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                         )
             normalized.extend(emitted)
 
+        elif rec_type == "system" and record.get("subtype") == "compact_boundary":
+            raw_meta = record.get("compactMetadata")
+            meta = raw_meta if isinstance(raw_meta, dict) else {}
+            trigger = meta.get("trigger")
+            compactions[len(normalized)] = known(
+                trigger=trigger if isinstance(trigger, str) else None,
+                tokens_before=token_counter(meta.get("preTokens")),
+                tokens_after=token_counter(meta.get("postTokens")),
+            )
+
         elif rec_type == "user":
+            if record.get("isCompactSummary") is True:
+                compactions.setdefault(len(normalized), {})["is_summary"] = True
+            approval = cc_approval(record)
             content_list = record.get("message", {}).get("content", [])
             origin = _cc_origin(record)
             injected = origin != "human"
@@ -901,6 +943,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                             tool_result=result_str,
                             is_error=bool(item.get("is_error")),
                             tool_call_id=item.get("tool_use_id") or None,
+                            approval=approval,
                         )
                     )
                 elif item.get("type") == "text":
@@ -921,22 +964,28 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
             if result and isinstance(result, str):
                 normalized.append(NormalizedMessage(role="system", content=result, timestamp=ts))
 
-    for _, (insert_idx, pending_usage, pending_ts, pending_cwd, is_reasoning) in sorted(
-        enumerate(pending_usage_by_msg_id.values()),
-        key=lambda item: (item[1][0], item[0]),
+    # Before the inserts below, which move the recorded indexes.
+    annotate_models(normalized, model_starts)
+    annotate_compactions(normalized, compactions)
+
+    for _, (
+        msg_id,
+        (insert_idx, pending_usage, pending_ts, pending_cwd, is_reasoning),
+    ) in sorted(
+        enumerate(pending_usage_by_msg_id.items()),
+        key=lambda item: (item[1][1][0], item[0]),
         reverse=True,
     ):
-        normalized.insert(
-            insert_idx,
-            NormalizedMessage(
-                role="assistant",
-                content="",
-                timestamp=pending_ts,
-                cwd=pending_cwd,
-                is_reasoning=is_reasoning,
-                usage=pending_usage,
-            ),
+        placeholder = NormalizedMessage(
+            role="assistant",
+            content="",
+            timestamp=pending_ts,
+            cwd=pending_cwd,
+            is_reasoning=is_reasoning,
+            usage=pending_usage,
         )
+        annotate_models([placeholder], [(0, model_by_msg_id.get(msg_id))])
+        normalized.insert(insert_idx, placeholder)
 
     return normalized
 
@@ -977,6 +1026,8 @@ def _normalize_codex(
     pending_hidden_reasoning: tuple[int, str | None] | None = None
     reply_ended = False
     last_total_usage: dict | None = None
+    model_starts: list[tuple[int, object]] = []
+    compactions: dict[int, dict[str, Any]] = {}
 
     for record in msgs:
         rec_type = record.get("type", "")
@@ -987,6 +1038,16 @@ def _normalize_codex(
             raw_cwd = payload.get("cwd")
             if isinstance(raw_cwd, str) and raw_cwd:
                 current_cwd = raw_cwd
+            if payload.get("model"):
+                model_starts.append((len(normalized), payload["model"]))
+            continue
+
+        if rec_type == "compacted":
+            payload = record.get("payload")
+            summary = payload.get("message") if isinstance(payload, dict) else None
+            compactions[len(normalized)] = known(
+                summary=summary if isinstance(summary, str) and summary else None
+            )
             continue
 
         if rec_type == "event_msg":
@@ -999,7 +1060,7 @@ def _normalize_codex(
                         continue
                     if isinstance(total, dict):
                         last_total_usage = total
-                    usage = _normalize_usage(info.get("last_token_usage"), _CODEX_USAGE_FIELDS)
+                    usage = normalize_usage(info.get("last_token_usage"), CODEX_USAGE_FIELDS)
                     if usage is not None and (
                         pending_assistant_idx is not None or pending_hidden_reasoning is not None
                     ):
@@ -1129,6 +1190,8 @@ def _normalize_codex(
                 )
                 reply_ended = True
 
+    annotate_models(normalized, model_starts)
+    annotate_compactions(normalized, compactions)
     return normalized
 
 
@@ -1204,118 +1267,9 @@ def _normalize_copilot(msgs: list[dict]) -> list[NormalizedMessage]:
 
 def _normalize_pi(msgs: list[dict]) -> list[NormalizedMessage]:
     """Normalize the active branch of a Pi native v3 tree session."""
-    return _normalize_pi_active(active_pi_records(msgs))
+    from .pi_transcript import normalize_pi_active
 
-
-def _normalize_pi_active(
-    entries: list[dict], *, include_reasoning: bool = False
-) -> list[NormalizedMessage]:
-    normalized: list[NormalizedMessage] = []
-    for entry in entries:
-        entry_type = entry.get("type")
-        ts = _ts_str(_parse_timestamp(entry.get("timestamp", "")))
-
-        if entry_type in ("compaction", "branch_summary"):
-            summary = entry.get("summary")
-            if isinstance(summary, str) and summary:
-                normalized.append(NormalizedMessage(role="system", content=summary, timestamp=ts))
-            continue
-
-        if entry_type == "custom_message":
-            content = pi_content_text(entry.get("content"))
-            if content:
-                normalized.append(NormalizedMessage(role="system", content=content, timestamp=ts))
-            continue
-
-        if entry_type != "message":
-            continue
-        message = entry.get("message") or {}
-        if not isinstance(message, dict):
-            continue
-        role = message.get("role")
-
-        if role == "user":
-            content = pi_content_text(message.get("content"))
-            if content:
-                normalized.append(NormalizedMessage(role="user", content=content, timestamp=ts))
-
-        elif role == "assistant":
-            content_blocks = message.get("content")
-            if not isinstance(content_blocks, list):
-                continue
-            if include_reasoning:
-                thought, _ = thinking_blocks(content_blocks)
-                if thought:
-                    normalized.append(
-                        NormalizedMessage(
-                            role="assistant", content=thought, timestamp=ts, is_reasoning=True
-                        )
-                    )
-            text = pi_content_text(content_blocks).strip()
-            if text:
-                normalized.append(NormalizedMessage(role="assistant", content=text, timestamp=ts))
-            for block in content_blocks:
-                if not isinstance(block, dict) or block.get("type") != "toolCall":
-                    continue
-                tool_name = block.get("name")
-                if not isinstance(tool_name, str) or not tool_name:
-                    continue
-                arguments = block.get("arguments")
-                normalized.append(
-                    NormalizedMessage(
-                        role="assistant",
-                        content="",
-                        timestamp=ts,
-                        tool_name=tool_name,
-                        tool_input=arguments if isinstance(arguments, dict) else {},
-                        tool_call_id=block.get("id") or None,
-                    )
-                )
-
-        elif role == "toolResult":
-            content = pi_content_text(message.get("content"))
-            normalized.append(
-                NormalizedMessage(
-                    role="tool_result",
-                    content=content,
-                    timestamp=ts,
-                    tool_result=content,
-                    is_error=message.get("isError") is True,
-                    tool_call_id=message.get("toolCallId") or None,
-                )
-            )
-
-        elif role == "bashExecution":
-            command = message.get("command")
-            output = message.get("output")
-            normalized.append(
-                NormalizedMessage(
-                    role="assistant",
-                    content="",
-                    timestamp=ts,
-                    tool_name="bash",
-                    tool_input={"command": command} if isinstance(command, str) else {},
-                )
-            )
-            output_text = output if isinstance(output, str) else ""
-            exit_code = message.get("exitCode")
-            normalized.append(
-                NormalizedMessage(
-                    role="tool_result",
-                    content=output_text,
-                    timestamp=ts,
-                    tool_result=output_text,
-                    is_error=(isinstance(exit_code, int) and exit_code != 0)
-                    or message.get("cancelled") is True,
-                )
-            )
-
-        elif role == "custom":
-            content = pi_content_text(message.get("content"))
-            if content:
-                normalized.append(NormalizedMessage(role="system", content=content, timestamp=ts))
-
-    return normalized
+    return normalize_pi_active(active_pi_records(msgs))
 
 
 # Nested Grok variants (FileContent, TodosUpdated) put the prompt text on
@@ -1487,7 +1441,7 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
         delta_type = None
 
         if rec_type == "usage":
-            usage = _normalize_usage(record.get("usage"), _CC_USAGE_FIELDS)
+            usage = normalize_usage(record.get("usage"), CC_USAGE_FIELDS)
             if usage is not None and pending_assistant_idx is not None:
                 normalized[pending_assistant_idx].usage = usage
                 pending_assistant_idx = None
@@ -1869,7 +1823,9 @@ def read_transcript(
     if fmt == "claude_code":
         norm_msgs = _normalize_cc(msgs, include_reasoning=include_reasoning)
     elif fmt == "pi":
-        norm_msgs = _normalize_pi_active(source.active_rows, include_reasoning=include_reasoning)
+        from .pi_transcript import normalize_pi_active
+
+        norm_msgs = normalize_pi_active(source.active_rows, include_reasoning=include_reasoning)
     elif fmt == "codex":
         norm_msgs = _normalize_codex(msgs, include_reasoning=include_reasoning)
     elif fmt == "copilot":
@@ -1948,10 +1904,14 @@ def read_transcript(
     if norm_msgs:
         capabilities.append("view_transcript")
 
+    parent_session_id, parent_reason = parent_session(fmt, msgs, path)
+
     return SessionTranscript(
         schema_version=TRANSCRIPT_SCHEMA_VERSION,
         session_id=session_id,
         harness=harness,
+        parent_session_id=parent_session_id,
+        parent_reason=parent_reason,
         session_name=session_name,
         project=project,
         model=model,
