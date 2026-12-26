@@ -35,8 +35,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
+      actions: read
       pull-requests: read
     outputs:
+      queue_passed: ${{ steps.queue.outputs.passed }}
       code: ${{ steps.filter.outputs.code }}
     steps:
     - uses: actions/checkout@v4
@@ -60,11 +63,19 @@ jobs:
             - 'Makefile'
             - '.github/workflows/test-integration.yml'
 
+    # What the merge queue already passed is not tested again on master.
+    - name: Check whether the merge queue passed this push
+      id: queue
+      if: github.event_name == 'push'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: echo "passed=$(scripts/github/push-passed-in-queue.sh test-integration.yml)" >> "$GITHUB_OUTPUT"
+
   integration-tests:
     needs: changes
     # Always run on push to master; on PRs and in the merge queue, only when
     # code changed
-    if: github.event_name == 'push' || needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.queue_passed != 'true' && (github.event_name == 'push' || needs.changes.outputs.code == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
