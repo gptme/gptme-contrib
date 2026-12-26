@@ -349,7 +349,8 @@ Subagent transcripts that discovery does not list are not indexed.
 - **Rebuilds**: a `--rebuild` or an index version change is built in `index.db.new` next to the
   index and swapped in when complete, so `search`, `read` and `sql` keep answering from the old
   index meanwhile (they print a note when it is from an older version; an index more than one
-  version back is refused). That needs room for two indexes. A run that stops part-way leaves the
+  version back is refused). That needs room for two indexes (three where the disk refuses
+  hard links). A run that stops part-way leaves the
   file and the next `index` run continues it, or starts over if the old index was changed since
   (by `prune`, say); `--rebuild` always starts over.
 - **Citations**: `<session_id>:<seq>`, where `seq` is the turn's position in the normalized

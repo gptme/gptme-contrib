@@ -263,6 +263,7 @@ def sql_command(query: str, limit: int, max_chars: int, as_json: bool) -> None:
     try:
         columns, rows, truncated = session_index.run_sql(query, limit=limit, max_chars=max_chars)
     except SessionIndexError as exc:
+        _note_stale()  # the query may name a column that only the newer version has
         raise click.ClickException(str(exc))
     _note_stale()
     printed: list[list[Any]] = []

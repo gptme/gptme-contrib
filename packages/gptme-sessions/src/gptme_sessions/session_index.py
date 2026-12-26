@@ -551,8 +551,6 @@ def _is_current_stage(stage: Path) -> bool:
 
 def _publish_stage(conn: sqlite3.Connection, stage: Path, path: Path) -> None:
     """Replace the index at *path* by the finished build at *stage*."""
-    conn.execute("DELETE FROM meta WHERE key = ?", (_STAGE_SOURCE,))
-    conn.commit()
     busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
     conn.close()
     stage_wal = stage.with_name(stage.name + "-wal")
