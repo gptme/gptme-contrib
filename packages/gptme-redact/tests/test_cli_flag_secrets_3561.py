@@ -558,3 +558,16 @@ def test_secret_next_to_an_empty_json_escaped_value_is_masked(text: str) -> None
     result = redact(text)
     assert "Zq8xK2mP9vLw" not in result.redacted
     assert result.blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r'app --token \"\""Zq8xK2mP9vLw"',
+        r'app --token \"\""Zq8xK2mP9vLw" db',
+    ],
+)
+def test_raw_quote_after_empty_escaped_quotes_still_flags_the_flag(text: str) -> None:
+    # In plain shell text the raw ``"`` opens a quote that continues the word, so
+    # the word is not empty. The flag is still flagged as before the exemption.
+    assert redact(text).findings
