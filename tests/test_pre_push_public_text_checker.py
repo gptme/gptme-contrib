@@ -331,6 +331,25 @@ def test_public_tip_need_not_have_a_local_tracking_ref(tmp_path: Path):
     )
 
 
+def test_public_exclusions_ignore_local_replacement_ancestry(tmp_path: Path):
+    repo = _repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    private = _commit(repo, "BADWORD\n", "fix: unpublished work")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    public = _git(repo, "commit-tree", tree, "-p", base, "-m", "public side branch")
+    replacement = _git(repo, "commit-tree", tree, "-p", private, "-m", "local ancestry")
+    _git(repo, "replace", public, replacement)
+    result = _push(
+        tmp_path,
+        repo,
+        private,
+        upstream="Upstream/Repo",
+        public_tips={"master": public},
+    )
+    assert result.returncode == 1, result.stderr
+    assert "BADWORD" in (tmp_path / "check.log.in").read_text()
+
+
 def test_own_commits_on_top_of_public_upstream_are_scanned(tmp_path: Path):
     repo = _repo(tmp_path)
     _merged_upstream(repo, UPSTREAM)

@@ -928,6 +928,9 @@ except (ValueError, KeyError, TypeError):
 _text_repo="$(_github_slug "${2:-}")"
 if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
     [ "${SKIP_PUBLIC_TEXT_CHECK:-}" != "1" ]; then
+    # Publication evidence applies to immutable objects, not local ancestry
+    # overrides; all availability checks and scans must stay local as well.
+    export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
     _text_public=()
     while IFS= read -r _ref; do
         _text_public+=("$_ref")
