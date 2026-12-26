@@ -440,14 +440,15 @@ def session_transcript_to_atif_v2(
                     _append_output(
                         action, result_text, is_error=bool(msg.is_error), ts=msg.timestamp
                     )
-                implicit_target = None
                 continue
 
-            # ID-less results follow call order. Never assign a second result to
-            # an already completed action; preserve unmatched observations instead.
+            # ID-less results follow call order, ID-less calls first: a call with an
+            # ID is normally answered by it. Never assign a second result to an
+            # already completed action; preserve unmatched observations instead.
             if implicit_target is None:
                 continue
-            action = next((a for a in implicit_target["actions"] if "output" not in a), None)
+            unanswered = [a for a in implicit_target["actions"] if "output" not in a]
+            action = min(unanswered, key=lambda a: a["action_id"] in source_call_ids, default=None)
             if action is not None:
                 _append_output(
                     action,

@@ -143,6 +143,33 @@ def test_v2_explicit_and_unlinked_tool_results():
     assert a2.error is not None and a2.error.message == "exit 1"
 
 
+@pytest.mark.parametrize("linked_first", [True, False])
+def test_v2_batched_linked_and_idless_results_are_both_kept(linked_first):
+    linked = NormalizedMessage(
+        role="tool_result", content="linked", tool_result="linked", tool_call_id="call-1"
+    )
+    idless = NormalizedMessage(role="tool_result", content="idless", tool_result="idless")
+    extra = NormalizedMessage(role="tool_result", content="extra", tool_result="extra")
+    t = _make_transcript(
+        [
+            NormalizedMessage(
+                role="assistant", content="", tool_name="shell", tool_call_id="call-1"
+            ),
+            NormalizedMessage(role="assistant", content="", tool_name="shell"),
+            *([linked, idless] if linked_first else [idless, linked]),
+            extra,
+        ]
+    )
+    doc = session_transcript_to_atif_v2(t)
+    assert atif.validate_document(doc) == []
+    (step,) = doc.trajectories[0].steps
+    assert [[p.text for p in a.output or []] for a in step.actions or []] == [
+        ["linked"],
+        ["idless"],
+    ]
+    assert '"extra"' in transcript_to_atif_v2_ndjson(t)
+
+
 def test_v2_duplicate_tool_call_id_raises():
     t = _make_transcript(
         [
