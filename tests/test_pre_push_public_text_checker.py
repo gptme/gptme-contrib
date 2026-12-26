@@ -70,6 +70,8 @@ def _push(
     *,
     configure: bool = True,
     url: str = URL,
+    upstream: str = "",
+    remote_sha: str = ZERO,
     **extra: str,
 ) -> subprocess.CompletedProcess[str]:
     gitconfig = tmp_path / "gitconfig"
@@ -97,11 +99,20 @@ def _push(
             ],
             check=True,
         )
+    if upstream:
+        _git(
+            repo,
+            "config",
+            "--file",
+            str(gitconfig),
+            "pre-push.publicUpstream",
+            upstream,
+        )
     return subprocess.run(
         [str(HOOK), "origin", url],
         cwd=repo,
         env=env,
-        input=f"refs/heads/feature {sha} refs/heads/feature {ZERO}\n",
+        input=f"refs/heads/feature {sha} refs/heads/feature {remote_sha}\n",
         capture_output=True,
         text=True,
     )
@@ -208,6 +219,66 @@ def test_new_branch_skips_commits_the_destination_already_has(tmp_path: Path):
     sha = _commit(repo, "y\n", "fix: fine")
     _git(repo, "update-ref", "refs/remotes/origin/main", bad)
     assert _push(tmp_path, repo, sha).returncode == 0
+
+
+def _merged_upstream(repo: Path, url: str) -> tuple[str, str]:
+    """A branch on a fork that merges upstream's master, which has BADWORD.
+
+    Returns the branch tip before the merge and the merge commit."""
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "theirs")
+    (repo / "theirs.txt").write_text("BADWORD\n")
+    _git(repo, "add", "theirs.txt")
+    _git(repo, "commit", "-q", "-m", "feat: upstream work")
+    _git(repo, "remote", "add", "up", url)
+    _git(repo, "update-ref", "refs/remotes/up/master", "HEAD")
+    _git(repo, "checkout", "-q", "feature")
+    _git(repo, "reset", "-q", "--hard", base)
+    tip = _commit(repo, "mine\n", "fix: my own work")
+    _git(repo, "merge", "-q", "--no-edit", "refs/remotes/up/master")
+    return tip, _git(repo, "rev-parse", "HEAD")
+
+
+UPSTREAM = "git@github.com:Upstream/Repo.git"
+
+
+@pytest.mark.parametrize("new_branch", [True, False])
+def test_public_upstream_history_is_not_scanned(tmp_path: Path, new_branch: bool):
+    repo = _repo(tmp_path)
+    tip, sha = _merged_upstream(repo, UPSTREAM)
+    remote_sha = ZERO if new_branch else tip
+    assert _push(tmp_path, repo, sha, remote_sha=remote_sha).returncode == 1
+    result = _push(tmp_path, repo, sha, remote_sha=remote_sha, upstream="upstream/repo")
+    assert result.returncode == 0, result.stderr
+
+
+def test_own_commits_on_top_of_public_upstream_are_scanned(tmp_path: Path):
+    repo = _repo(tmp_path)
+    _merged_upstream(repo, UPSTREAM)
+    sha = _commit(repo, "BADWORD\n", "fix: clean message")
+    assert _push(tmp_path, repo, sha, upstream="Upstream/Repo").returncode == 1
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "git@github.com:Upstream/Repo-ghsa-1234.git",
+        "git@github.com:Other/Upstream/Repo.git",
+        "https://example.com/Upstream/Repo.git",
+    ],
+)
+def test_only_the_named_repository_counts_as_public(tmp_path: Path, url: str):
+    repo = _repo(tmp_path)
+    _, sha = _merged_upstream(repo, url)
+    assert _push(tmp_path, repo, sha, upstream="Upstream/Repo").returncode == 1
+
+
+def test_other_branches_of_the_upstream_are_scanned(tmp_path: Path):
+    repo = _repo(tmp_path)
+    _, sha = _merged_upstream(repo, UPSTREAM)
+    _git(repo, "update-ref", "refs/remotes/up/topic", "refs/remotes/up/master")
+    _git(repo, "update-ref", "-d", "refs/remotes/up/master")
+    assert _push(tmp_path, repo, sha, upstream="Upstream/Repo").returncode == 1
 
 
 def test_clean_push_passes(tmp_path: Path):
