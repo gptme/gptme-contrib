@@ -46,6 +46,7 @@ class GptmeAdapter:
         return (
             isinstance(rec, dict)
             and not _OTHER_HARNESS_KEYS.intersection(rec)
+            and isinstance(rec.get("role"), str)
             and rec.get("role") in _GPTME_ROLES
             and "content" in rec
         )

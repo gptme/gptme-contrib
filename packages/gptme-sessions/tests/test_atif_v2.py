@@ -403,3 +403,9 @@ def test_v2_complete_cost_is_summed(cost):
         )
     )
     assert doc.trajectories[0].trajectory.final_metrics.total_cost_usd == pytest.approx(2 * cost)
+
+
+@pytest.mark.parametrize("role", [[], {}, None, 1])
+def test_gptme_adapter_rejects_non_string_roles(role):
+    sample = (json.dumps({"role": role, "content": "hello"}) + "\n").encode()
+    assert GptmeAdapter().detect(sample) is False
