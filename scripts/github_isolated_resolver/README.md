@@ -72,10 +72,19 @@ self-hosted/ARC runners, and a trigger attempt from a non-member account.
 
 - The provider key can still be *used* by the agent, within the proxy's
   model/token/request budget. It cannot be read.
-- The agent can write anything into the patch that the gate accepts. Review the
-  PR as untrusted code, before CI runs on it: the branch is in the repository
-  itself, so CI treats it like a branch of your own. `.github/` changes are
-  refused outright.
+- The agent can write anything into the patch that the gate accepts, including
+  files your workflows execute (`conftest.py`, test files, `package.json`
+  scripts, a Makefile). `.github/` changes are refused outright, but that does
+  not make the patch safe to run. Treat the PR as untrusted code.
+- The branch is in the repository itself. The publish job pushes and opens the
+  PR with the workflow's `GITHUB_TOKEN`, and GitHub does not start `push` or
+  `pull_request` workflow runs for events made with that token, so CI does not
+  run on the patch by itself. Anything that does start it (a push or "Update
+  branch" by a person, closing and reopening the PR, a `workflow_dispatch` on the
+  branch) runs the patch with the repository's CI secrets. Review the diff
+  first. As defense in depth, exclude `gptme-bot/**` from secret-holding
+  `push`/`pull_request` workflows, or keep those secrets behind an environment
+  that requires approval.
 - Two `/gptme-resolve` comments on one issue are serialized per job, not as a
   pipeline: if run A's publisher is delayed past run B's whole generation, A
   force-pushes `gptme-bot/issue-N` after B and the PR shows the older request.
