@@ -137,6 +137,16 @@ def test_false_alarm_three_times(db) -> None:
     assert broken(db) == {"false_alarms"}
 
 
+def test_parameters_of_one_test_count_together(db) -> None:
+    for i in range(3):
+        add_run(db, i, ago(days=i + 1), attempt=2)
+        add_failure(db, i, f"tests/test_a.py::flaky[{i}]")
+        add_failure(db, i, f"tests/test_a.py::flaky[{i}-b]")
+    config = Config((REPO,), DEFAULT_LIMITS)
+    alarms = measure.report(db, config, NOW)["repos"]["o/r"]["false_alarms"]
+    assert alarms["tests"] == {"tests/test_a.py::flaky": 3}
+
+
 def test_false_alarm_seen_in_a_new_run_of_the_same_tree(db) -> None:
     for i in range(3):
         add_run(db, i, ago(days=i + 1), conclusion="failure", tree=f"t{i}")
@@ -422,6 +432,7 @@ def test_failed_tests_of_three_runners() -> None:
     log = (
         "2026-03-01T10:00:00.1Z FAILED tests/test_a.py::T::test_x[a b] - assert 1\n"
         "2026-03-01T10:00:00.1Z \x1b[31mFAILED\x1b[0m tests/test_b.py::test_y\n"
+        "2026-03-01T10:00:00.1Z [gw2] [ 9%] FAILED tests/test_c.py::test_z[a-b] \n"
         "2026-03-01T10:00:00.1Z  FAIL  src/a.test.ts > group > works\n"
         "2026-03-01T10:00:00.1Z   1) [chromium] › e2e/a.spec.ts:12:3 › opens ─────\n"
         "2026-03-01T10:00:00.1Z the build FAILED badly\n"
@@ -429,6 +440,7 @@ def test_failed_tests_of_three_runners() -> None:
     assert github.failed_tests(log) == {
         "tests/test_a.py::T::test_x[a b]",
         "tests/test_b.py::test_y",
+        "tests/test_c.py::test_z[a-b]",
         "src/a.test.ts > group > works",
         "[chromium] › e2e/a.spec.ts › opens",
     }

@@ -191,7 +191,7 @@ def failed_tests(log: str) -> set[str]:
     """The names of the tests a job log reports as failed."""
     found = set()
     for line in log.splitlines():
-        line = _ANSI.sub("", line)
+        line = _ANSI.sub("", line).rstrip()
         for pattern in _FAILED:
             if match := pattern.search(line):
                 found.add("".join(match.groups()).strip()[:200])

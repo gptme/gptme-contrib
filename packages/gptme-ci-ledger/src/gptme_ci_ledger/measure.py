@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import statistics
 from collections import defaultdict
@@ -159,7 +160,10 @@ def false_alarms(
                 or (moved_on and test not in failed[run_id, run["attempt"]])
             ):
                 alarms.add((run_id, test))
-    for _, test in alarms:
+    # Per test function: the parameters of an unstable test fail in turn.
+    for _, test in {
+        (run, re.sub(r"(\.py::[^\[]+)\[.*", r"\1", t)) for run, t in alarms
+    }:
         count[test] += 1
     worst = dict(sorted(count.items(), key=lambda kv: (-kv[1], kv[0]))[:10])
     return {
