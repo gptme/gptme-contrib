@@ -117,6 +117,15 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
         # commented out before, so it was no surface
         ['-# @click.option("--secret")', '+@click.option("--secret")'],
         ['-    #@click.command("deploy")', '+    @click.command("deploy")'],
+        # the same with a string around it
+        [
+            '-"""',
+            '-@click.option("--secret")',
+            '-"""',
+            '+@click.option("--secret")',
+            ' @click.command("run")',
+            " def run(secret):",
+        ],
         # one removal accounts for one addition
         ['-@click.option("--json")', '+@click.option("--json")']
         + ['+@click.option("--json")'],

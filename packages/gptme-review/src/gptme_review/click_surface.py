@@ -129,11 +129,18 @@ def _renames_a_command(
     return False
 
 
+def _string_quotes(lines: list[str], sign: str) -> int:
+    changed = "\n".join(line for line in lines if line.startswith(sign))
+    return changed.count('"""') + changed.count("'''")
+
+
 def _hunk_adds_surface(lines: list[str]) -> bool:
     lines = [line for line in lines if not line.startswith("\\")]
     sides = {"+": _decorators(lines, "-"), "-": _decorators(lines, "+")}
     if _renames_a_command(sides["+"], sides["-"]):
         return True
+    # A decorator may have left or entered a string, so a removed one is no proof.
+    requoted = _string_quotes(lines, "+") != _string_quotes(lines, "-")
     removed: list[_Decorator] = []
     added: list[_Decorator] = []
     seen: set[int] = set()
@@ -153,7 +160,7 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
                     ),
                     None,
                 )
-                if old is None:
+                if old is None or requoted:
                     return True
                 removed.remove(old)
             removed, added = [], []
