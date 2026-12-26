@@ -494,8 +494,7 @@ def session_transcript_to_atif_v2(
             action_by_id[identifier] = action_dict
             pending["actions"].append(action_dict)
 
-            if msg.usage:
-                _accumulate_v2_metrics(pending["metrics"], msg.usage)
+            _accumulate_v2_metrics(pending["metrics"], msg.usage or {})
             implicit_target = pending
             continue
 
@@ -519,8 +518,7 @@ def session_transcript_to_atif_v2(
             elif msg.content:
                 pending["content"].append({"type": "text", "text": msg.content})
 
-            if msg.usage:
-                _accumulate_v2_metrics(pending["metrics"], msg.usage)
+            _accumulate_v2_metrics(pending["metrics"], msg.usage or {})
             continue
 
         # ---- User / system messages ------------------------------------
@@ -564,17 +562,18 @@ def session_transcript_to_atif_v2(
         if rs["actions"]:
             step_kwargs["actions"] = [v2.Action.model_validate(a) for a in rs["actions"]]
         if rs["metrics"]:
-            has_any_metrics = True
             m = dict(rs["metrics"])
             if m.pop("_cost_incomplete", False) or "cost_usd" not in m:
                 cost_complete = False
+            has_any_metrics = has_any_metrics or bool(m)
             tot_in += int(m.get("input_tokens") or 0)
             tot_out += int(m.get("output_tokens") or 0)
             tot_read += int(m.get("cache_read_tokens") or 0)
             tot_write += int(m.get("cache_write_tokens") or 0)
             if "cost_usd" in m:
                 tot_cost = (tot_cost or 0.0) + float(m["cost_usd"])
-            step_kwargs["metrics"] = v2.StepMetrics.model_validate(m)
+            if m:
+                step_kwargs["metrics"] = v2.StepMetrics.model_validate(m)
         if rs["extensions"]:
             step_kwargs["extensions"] = rs["extensions"]
         steps.append(v2.Step(**step_kwargs))

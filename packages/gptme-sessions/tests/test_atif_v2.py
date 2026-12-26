@@ -369,8 +369,9 @@ def test_gptme_adapter_pairs_idless_results_in_call_order(interleaved):
 
 @pytest.mark.parametrize("separate_steps", [False, True])
 @pytest.mark.parametrize("unknown_first", [False, True])
-def test_v2_partial_cost_is_unknown(separate_steps, unknown_first):
-    usages = [{"input_tokens": 10, "cost": 0.01}, {"input_tokens": 20}]
+@pytest.mark.parametrize("unknown_usage", [{"input_tokens": 20}, None, {}])
+def test_v2_partial_cost_is_unknown(separate_steps, unknown_first, unknown_usage):
+    usages = [{"input_tokens": 10, "cost": 0.01}, unknown_usage]
     if unknown_first:
         usages.reverse()
     messages = [NormalizedMessage(role="assistant", content="first", usage=usages[0])]
@@ -380,7 +381,7 @@ def test_v2_partial_cost_is_unknown(separate_steps, unknown_first):
     doc = session_transcript_to_atif_v2(_make_transcript(messages))
     assert atif.validate_document(doc) == []
     fm = doc.trajectories[0].trajectory.final_metrics
-    assert fm.total_input_tokens == 30
+    assert fm.total_input_tokens == (30 if unknown_usage else 10)
     assert fm.total_cost_usd is None
     if not separate_steps:
         assert doc.trajectories[0].steps[0].metrics.cost_usd is None
