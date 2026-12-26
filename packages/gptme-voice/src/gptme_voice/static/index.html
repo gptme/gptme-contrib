@@ -103,11 +103,11 @@
 
     // --- State ---
     let ws = null;
+    let callAttempt = 0;
     let audioCtx = null;
     let micStream = null;
     let workletNode = null;
-    let outputQueue = [];
-    let isPlaying = false;
+    let playing = new Set();   // scheduled output, so an interruption can stop it
     let playbackScheduledUntil = 0;
     let audioEndTimer = null;
     let vuRafId = null;
@@ -123,8 +123,20 @@
       statusEl.className = cls;
     }
 
-    function addTranscript(text, role) {
+    function addTranscript(text, role, id = '') {
+      // Grok sends a user turn again as it grows: update its line. Only a text
+      // that extends the line counts (as on the server); a shorter new utterance
+      // ("Yes" after "Yes please") is its own turn.
+      const last = transcriptEl.lastElementChild;
+      const known = id ? [...transcriptEl.children].find(d => d.dataset.id === id)
+        : (role === 'user' && last?.className === `turn turn-${role}` && !last.dataset.id &&
+           text.startsWith(last.textContent) ? last : null);
+      if (known) {
+        if (text.length > known.textContent.length) known.textContent = text;
+        return;
+      }
       const div = document.createElement('div');
+      div.dataset.id = id;
       div.className = `turn turn-${role}`;
       div.textContent = text;
       transcriptEl.appendChild(div);
@@ -153,10 +165,16 @@ class PCM16CaptureProcessor extends AudioWorkletProcessor {
 registerProcessor('pcm16-capture', PCM16CaptureProcessor);
 `;
 
-    async function startMic() {
-      micStream = await navigator.mediaDevices.getUserMedia({
+    async function openMic() {
+      if (!navigator.mediaDevices) {
+        throw new Error('the browser gives a page the microphone only on http://localhost or over https');
+      }
+      return navigator.mediaDevices.getUserMedia({
         audio: { sampleRate: MIC_RATE, channelCount: 1, echoCancellation: true, noiseSuppression: true }
       });
+    }
+
+    async function startMic() {
       audioCtx = new AudioContext({ sampleRate: MIC_RATE });
       const workletBlob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
       const workletUrl = URL.createObjectURL(workletBlob);
@@ -174,7 +192,9 @@ registerProcessor('pcm16-capture', PCM16CaptureProcessor);
       workletNode.connect(audioCtx.destination); // silent passthrough
 
       workletNode.port.onmessage = (e) => {
-        if (!isPlaying && ws && ws.readyState === WebSocket.OPEN) {
+        // Also while the agent speaks: the server hears an interruption and
+        // answers with 'clear'. echoCancellation keeps the agent's voice out.
+        if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(e.data);
         }
       };
@@ -223,42 +243,81 @@ registerProcessor('pcm16-capture', PCM16CaptureProcessor);
 
       const startAt = Math.max(playCtx.currentTime + 0.02, playbackScheduledUntil);
       src.start(startAt);
+      playing.add(src);
+      src.onended = () => playing.delete(src);
       playbackScheduledUntil = startAt + buf.duration;
 
-      isPlaying = true;
       playingIndicator.classList.remove('hidden');
     }
 
+    // The caller started talking: drop what is still queued.
+    function clearPlayback() {
+      for (const src of playing) src.stop();
+      playing.clear();
+      clearTimeout(audioEndTimer);
+      audioEndTimer = null;
+      playbackScheduledUntil = 0;
+      playingIndicator.classList.add('hidden');
+    }
+
     function onAudioEnd() {
-      // Cancel the previous timer so only the last audio_end controls isPlaying.
-      // Without this, consecutive audio responses (e.g. tool-call + reply) cause
-      // the first timer to fire while the second stream is still playing.
+      // Only the last audio_end hides the indicator: a tool call and its reply
+      // are two streams, and the first must not hide it for the second.
       if (audioEndTimer !== null) {
         clearTimeout(audioEndTimer);
       }
       const remaining = (playbackScheduledUntil - (playCtx?.currentTime ?? 0)) * 1000;
       audioEndTimer = setTimeout(() => {
         audioEndTimer = null;
-        isPlaying = false;
         playingIndicator.classList.add('hidden');
-        // Commit any buffered audio after playback completes
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'commit' }));
-        }
       }, Math.max(0, remaining) + 200);
     }
 
     // --- WebSocket ---
-    function connect() {
+    // Ends the call and leaves *msg* on the page, so a failure stays readable.
+    function endCall(msg, cls = '') {
+      disconnect();
+      setStatus(msg, cls);
+      connectBtn.textContent = 'Connect';
+      connectBtn.classList.remove('disconnect');
+    }
+
+    async function connect() {
+      connectBtn.textContent = 'Disconnect';
+      connectBtn.classList.add('disconnect');
+      setStatus('Waiting for the microphone…');
+      // Before the call: without a microphone there is nothing to pay for.
+      const attempt = ++callAttempt;
+      let stream;
+      try {
+        stream = await openMic();
+      } catch (err) {
+        if (attempt === callAttempt) endCall(`No microphone: ${err.message}`, 'error');
+        return;
+      }
+      if (attempt !== callAttempt) {  // clicked Disconnect while the browser asked
+        stream.getTracks().forEach(t => t.stop());
+        return;
+      }
+      micStream = stream;
       setStatus(`Connecting to ${WS_URL}…`);
-      ws = new WebSocket(WS_URL);
+      let socket;
+      try {
+        socket = ws = new WebSocket(WS_URL);
+      } catch (err) {  // a malformed ?host= or ?port=
+        endCall(`Cannot connect: ${err.message}`, 'error');
+        return;
+      }
+      let opened = false;
       ws.binaryType = 'arraybuffer';
 
       ws.onopen = () => {
+        opened = true;
         setStatus('Connected — waiting for server ready…');
       };
 
       ws.onmessage = async (evt) => {
+        if (ws !== socket) return;
         if (evt.data instanceof ArrayBuffer) {
           enqueueAudio(evt.data);
           return;
@@ -270,8 +329,12 @@ registerProcessor('pcm16-capture', PCM16CaptureProcessor);
             try {
               await startMic();
             } catch (err) {
-              setStatus(`Mic error: ${err.message}`, 'error');
+              if (ws === socket) endCall(`Mic error: ${err.message}`, 'error');
             }
+          } else if (msg.type === 'clear') {
+            clearPlayback();
+          } else if (msg.type === 'error') {
+            endCall(msg.message, 'error');
           } else if (msg.type === 'audio_end') {
             onAudioEnd();
           } else if (msg.type === 'sound_cue' && msg.audio) {
@@ -280,44 +343,37 @@ registerProcessor('pcm16-capture', PCM16CaptureProcessor);
             enqueueAudio(bytes.buffer, msg.sample_rate ?? OUT_RATE);
             onAudioEnd();
           } else if (msg.type === 'transcript') {
-            addTranscript(msg.text, msg.role ?? 'assistant');
+            addTranscript(msg.text, msg.role ?? 'assistant', msg.id);
           } else if (msg.type === 'hangup' || msg.type === 'disconnect') {
             addTranscript('Call ended.', 'system');
-            disconnect();
+            endCall('Call ended.');
           }
         } catch { /* binary frame handled above */ }
       };
 
-      ws.onerror = () => setStatus('WebSocket error. Is the server running with --enable-browser-transport?', 'error');
-      ws.onclose = () => {
-        if (connectBtn.classList.contains('disconnect')) {
-          setStatus('Disconnected.');
-          connectBtn.textContent = 'Connect';
-          connectBtn.classList.remove('disconnect');
-          stopMic();
-        }
+      // onclose always follows onerror, and knows more.
+      ws.onclose = (evt) => {
+        if (ws !== socket) return;  // we hung up ourselves
+        if (!opened) endCall('Cannot reach the server. Is it running with --enable-browser-transport?', 'error');
+        else if (evt.code === 1000) endCall('Call ended.');
+        else endCall('The server ended the call unexpectedly. Check the server log.', 'error');
       };
-
-      connectBtn.textContent = 'Disconnect';
-      connectBtn.classList.add('disconnect');
     }
 
     function disconnect() {
-      ws?.close();
+      callAttempt++;
+      const socket = ws;
+      ws = null;
+      socket?.close();
       stopMic();
-      if (audioEndTimer !== null) {
-        clearTimeout(audioEndTimer);
-        audioEndTimer = null;
-      }
-      isPlaying = false;
-      playingIndicator.classList.add('hidden');
+      clearPlayback();
       playCtx?.close().catch(() => {});
       playCtx = null;
     }
 
     connectBtn.addEventListener('click', () => {
       if (connectBtn.classList.contains('disconnect')) {
-        disconnect();
+        endCall('Disconnected.');
       } else {
         transcriptEl.innerHTML = '';
         connect();

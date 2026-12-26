@@ -1,0 +1,96 @@
+# Isolated issue resolver
+
+An issue-resolver whose model-driven agent never shares a process, user,
+filesystem or token with the step that publishes its work. It replaces
+"agent and publisher in one job" designs, where the agent runs next to a
+`contents: write` token.
+
+## Design
+
+```txt
+issue_comment (/gptme-resolve, OWNER/MEMBER/COLLABORATOR)
+  generate job   contents: read, no GitHub token
+    bwrap --unshare-all --disable-userns, minimal root, no host /proc, empty env
+    agent --TCP 127.0.0.1--> loopback_forward --unix socket--> llm_proxy --> provider
+    output: patch.diff + status.json (nothing else)
+  publish job    contents: write, pull-requests: write, persist-credentials: false
+    fresh checkout at GITHUB_SHA + tools at a pinned contrib SHA
+    patch_gate (patch as data) -> write-tree/commit-tree -> push gptme-bot/issue-N
+    PR title/body/branch from the trigger, never from agent text
+```
+
+| Module | Role |
+|---|---|
+| `isolated_generate.py` | bubblewrap sandbox over a workspace copy. Only the patch and status come back. |
+| `llm_proxy.py` | Unix-socket proxy with a fixed upstream, exact path/model/key allowlists, max_tokens clamp and request budget. It injects the provider key. Only tools the agent runs itself and inline content pass, nothing the provider would fetch. |
+| `loopback_forward.py` | Binds 127.0.0.1 inside the sandbox netns, relays to the proxy socket, then execs the agent. If the relay dies, connections are refused (fail closed). |
+| `patch_gate.py` | Deny-by-default patch parser. It accepts only mode-100644 text modify/add/delete and refuses `.git*`, `.github/`, symlinks, submodules, renames, binary or quoted paths, and lines smuggled past a hunk's count. |
+| `publish.py` | Trusted publisher. Trigger-derived metadata; refuses a dirty or off-base checkout, auth persisted in local config, URL rewrites, and its own code inside the checkout. Hooks are off and auth lives only in the push env. |
+| `jobs.py` | One CLI entry point per job: `generate` (bwrap preflight that refuses without a working sandbox, `git archive` export with the repository's export attributes off) and `publish` (artifact as bounded data, `base_sha` must equal `GITHUB_SHA`). |
+| `agent-requirements.txt` | Hash-locked, wheels-only agent install (`gptme==0.39.0`, 79 pins), compiled from `agent-requirements.in` with `uv pip compile --generate-hashes --python-version 3.12 --python-platform x86_64-manylinux_2_39`. |
+| `resolve-workflow.template.yml` | The two-job workflow. Copy it into the target repository. |
+
+## Deploying to a repository
+
+1. Copy `resolve-workflow.template.yml` to `.github/workflows/`. Set
+   `PIN-TOOLS-SHA` to a gptme-contrib commit that contains this directory.
+2. Add the `ISOLATED_RESOLVER_SCOPED_INFERENCE_KEY` secret: a dedicated key with
+   a provider-side spend limit. It reaches only the proxy process in the
+   generate job.
+3. Enable **Settings → Actions → General → Allow GitHub Actions to create and
+   approve pull requests**. Without it, the publish job pushes the branch, but
+   `gh pr create` is refused.
+4. Remove or disable any older resolver workflow that runs an agent next to a
+   write token.
+
+The runner must be GitHub-hosted `ubuntu-24.04`, or another host where
+unprivileged user namespaces work. The workflow relaxes
+`kernel.apparmor_restrict_unprivileged_userns` on the ephemeral VM, and the
+preflight refuses to start an agent if the sandbox fails. There is no
+unsandboxed fallback.
+
+## Verification
+
+- `pytest scripts/github_isolated_resolver`: 166 passed, 1 skipped. No network,
+  no model, temp Git repos and a local bare remote only. Most tests need `bwrap`
+  and are skipped without it.
+- Live smoke (2026-12-14, private disposable repository, GitHub-hosted
+  ubuntu-24.04): real gptme 0.39.0 in the sandbox reached
+  `deepseek/deepseek-v4-flash` through the proxy (3 requests). The publish job
+  opened a PR whose diff was exactly the requested one-line file, and the key
+  never entered the sandbox. An earlier live run whose agent failed to start
+  published nothing. Fake-agent runs of the same workflow showed that a plain
+  comment skips both jobs and that a repeat trigger updates the same branch
+  without opening a second PR.
+
+Not yet exercised: the hash-locked install on a runner (the smoke installed
+unhashed `gptme==0.39.0`; all 79 locked wheels download with the workflow's pip
+flags for Python 3.12),
+self-hosted/ARC runners, and a trigger attempt from a non-member account.
+
+## Limits
+
+- The provider key can still be *used* by the agent, within the proxy's
+  model/token/request budget. It cannot be read.
+- The agent can write anything into the patch that the gate accepts, including
+  files your workflows execute (`conftest.py`, test files, `package.json`
+  scripts, a Makefile). `.github/` changes are refused outright, but that does
+  not make the patch safe to run. Treat the PR as untrusted code.
+- The branch is in the repository itself. The publish job pushes and opens the
+  PR with the workflow's `GITHUB_TOKEN`, and GitHub does not start `push` or
+  `pull_request` workflow runs for events made with that token, so CI does not
+  run on the patch by itself. Anything that does start it (a push or "Update
+  branch" by a person, closing and reopening the PR, a `workflow_dispatch` on the
+  branch) runs the patch with the repository's CI secrets. Review the diff
+  first. As defense in depth, exclude `gptme-bot/**` from secret-holding
+  `push`/`pull_request` workflows, or keep those secrets behind an environment
+  that requires approval.
+- Two `/gptme-resolve` comments on one issue are serialized per job, not as a
+  pipeline: if run A's publisher is delayed past run B's whole generation, A
+  force-pushes `gptme-bot/issue-N` after B and the PR shows the older request.
+  The newest comment's run normally publishes last; re-comment to repeat it.
+- Files with CRLF line endings (or any CR or NUL byte in the changed lines or
+  their context) cannot be changed. The generate job refuses such a patch and
+  names the file.
+- Visible prompt injection is not prevented. The boundary is authority, not
+  text filtering.

@@ -41,7 +41,8 @@ Usage:
 
 An editor can write the text (``--copy-from``, format in ``release_copy.py``). A new
 release then waits for it for ``--copy-wait-hours``, and after that goes out with the
-factual default, so a late editor never holds up an announcement for good:
+factual default, so a late editor never holds up an announcement for good (two hours
+later if GitHub's rate limit is all that keeps the file from being read):
     release_announce.py --copy-from OWNER/REPO:editorial/releases
 """
 
@@ -65,7 +66,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release_copy import (  # type: ignore[import-not-found]  # noqa: E402
     CopyUnavailable,
+    RateLimited,
     ReleaseCopy,
+    SummaryRefused,
     fetch_copy,
     fetch_picture,
     has_summary,
@@ -603,6 +606,11 @@ def _keep_words(
     save_state(state)
 
 
+_RATE_LIMITED = "rate-limited"
+# GitHub's limit starts anew every hour, so this leaves a refused read two more chances.
+_RATE_LIMIT_GRACE = timedelta(hours=2)
+
+
 def _load_copy(
     args: argparse.Namespace, tag: str
 ) -> tuple[ReleaseCopy | None, list[str]]:
@@ -611,7 +619,7 @@ def _load_copy(
         copy = fetch_copy(args.copy_from, args.repo, tag)
     except CopyUnavailable as exc:
         print(f"{args.repo}#{tag}: editor's copy unusable: {exc}", file=sys.stderr)
-        return None, ["unusable"]
+        return None, [_RATE_LIMITED if isinstance(exc, RateLimited) else "unusable"]
     if copy and copy.post and weighted_length(copy.post) > MAX_TWEET:
         print(
             f"{args.repo}#{tag}: editor's post is too long "
@@ -663,7 +671,18 @@ def _add_summary(args: argparse.Namespace, rel: dict, copy: ReleaseCopy) -> bool
     if args.dry_run:
         print(f"--- summary for the release page ---\n{copy.summary}\n")
         return True
-    added, message = publish_summary(args.repo, rel["tagName"], copy.summary)
+    state = load_state()
+    record = state.get(key, {})
+    if "summary_refused" in record:
+        print(f"{key}: summary not tried again, refused: {record['summary_refused']}")
+        return True
+    try:
+        added, message = publish_summary(args.repo, rel["tagName"], copy.summary)
+    except SummaryRefused as exc:
+        added, message = False, str(exc)
+        record["summary_refused"] = message
+        state[key] = record
+        save_state(state)
     if added:
         print(f"{key}: summary added to the page")
         return True
@@ -685,15 +704,17 @@ def _is_news(args: argparse.Namespace, key: str, trouble: list[str]) -> bool:
 
     Until the release is announced, always. After that only a late summary is left to
     do, so trouble fails the first run that has it: the same alarm every half hour for
-    two weeks would hide the next real failure.
+    two weeks would hide the next real failure. What was reported stays known until a
+    run without any trouble: an unusable file says nothing about the summary.
     """
     state = load_state()
     record = state.get(key, {})
     if args.dry_run or not _is_announced(args, record):
         return bool(trouble)
     known = record.get("copy_trouble", [])
-    if trouble != known:
-        record["copy_trouble"] = trouble
+    reported = sorted({*known, *trouble}) if trouble else []
+    if reported != known:
+        record["copy_trouble"] = reported
         save_state(state)
     return bool(set(trouble) - set(known))
 
@@ -701,13 +722,29 @@ def _is_news(args: argparse.Namespace, key: str, trouble: list[str]) -> bool:
 def _announce_with_editor(args: argparse.Namespace, rel: dict) -> int:
     """Take the editor's copy if it is there, wait for it if it is early, else go on."""
     copy, trouble = _load_copy(args, rel["tagName"])
+    key = f"{args.repo}#{rel['tagName']}"
+    if trouble == [_RATE_LIMITED] and _is_announced(args, load_state().get(key, {})):
+        # Already out, and nothing learned about the editor's file: neither an alarm
+        # nor a reason to forget the trouble that is known.
+        return _post_or_wait(args, rel, copy)
+    grace = _RATE_LIMIT_GRACE if trouble == [_RATE_LIMITED] else timedelta(0)
     if copy and not _add_summary(args, rel, copy):
         trouble.append("summary")
-    result = _post_or_wait(args, rel, copy)
-    return 1 if _is_news(args, f"{args.repo}#{rel['tagName']}", trouble) else result
+    result = _post_or_wait(args, rel, copy, grace)
+    return 1 if _is_news(args, key, trouble) else result
 
 
-def _post_or_wait(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None) -> int:
+def _post_or_wait(
+    args: argparse.Namespace,
+    rel: dict,
+    copy: ReleaseCopy | None,
+    grace: timedelta = timedelta(0),
+) -> int:
+    """Announce, or wait for the editor until the deadline.
+
+    ``grace`` is added to the deadline when the editor's file may well be there but
+    could not be read just now.
+    """
     key = f"{args.repo}#{rel['tagName']}"
     state = load_state()
     record = state.get(key, {})
@@ -727,8 +764,9 @@ def _post_or_wait(args: argparse.Namespace, rel: dict, copy: ReleaseCopy | None)
     # A tag given by hand, or --force, is somebody announcing now: don't make them wait.
     if not decided and not started and not args.tag and not args.force:
         deadline = _copy_deadline(args, rel)
-        if deadline and datetime.now(timezone.utc) < deadline:
-            print(f"{key}: waiting for the editor until {deadline:%Y-%m-%d %H:%M} UTC")
+        if deadline and datetime.now(timezone.utc) < deadline + grace:
+            until = f"{deadline + grace:%Y-%m-%d %H:%M} UTC"
+            print(f"{key}: waiting for the editor until {until}")
             return 0
     return _main(args, rel, copy)
 
@@ -940,7 +978,8 @@ def main() -> int:
         type=float,
         default=6,
         help="with --copy-from: how long after its publication a release waits for the "
-        "editor before it goes out with the default text (default 6)",
+        "editor before it goes out with the default text (default 6); up to two hours "
+        "more while GitHub's rate limit keeps the file from being read",
     )
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument(

@@ -32,6 +32,7 @@ from gptme_review.core import (
     is_review_only_blocker,
 )
 from gptme_review.logins import author_matches, bare_login
+from gptme_review.marker_store import last_state_marker
 from gptme_review.round_cap import adjudication_spent
 
 # Re-exported: one classifier for hosts that import it from either module.
@@ -357,17 +358,14 @@ def marker_payload(
     comments: Sequence[Mapping[str, object]], identity: SweepIdentity
 ) -> tuple[dict, dict | None]:
     """``(parsed marker JSON, the comment carrying it)`` — ``({}, None)`` if absent."""
-    marker_re = identity.marker_re()
     for comment in _newest_comments(comments):
         if not _is_reviewer_comment(comment, identity):
             continue
-        match = marker_re.search(str(comment.get("body") or ""))
-        if match:
-            try:
-                parsed = json.loads(match.group(1))
-            except json.JSONDecodeError:
-                return {}, dict(comment)
-            return (parsed if isinstance(parsed, dict) else {}), dict(comment)
+        found = last_state_marker(
+            str(comment.get("body") or ""), identity.marker_prefix
+        )
+        if found and not found[0]:
+            return found[1] or {}, dict(comment)
     return {}, None
 
 
@@ -375,19 +373,17 @@ def marker_state(
     comments: Sequence[Mapping[str, object]], identity: SweepIdentity
 ) -> tuple[str | None, str | None]:
     """``(reviewed head SHA, explicit requests served through timestamp)``."""
-    marker_re = identity.marker_re()
-    provisional_re = identity.provisional_marker_re()
     for comment in _newest_comments(comments):
         if not _is_reviewer_comment(comment, identity):
             continue
-        body = str(comment.get("body") or "")
-        match = marker_re.search(body) or provisional_re.search(body)
-        if match:
-            try:
-                state = json.loads(match.group(1))
-                sha = str(state.get("sha") or "") or None
-            except json.JSONDecodeError:
+        found = last_state_marker(
+            str(comment.get("body") or ""), identity.marker_prefix
+        )
+        if found:
+            state = found[1]
+            if state is None:
                 return None, None
+            sha = str(state.get("sha") or "") or None
             served = state.get("served_through")
             if isinstance(served, str) and served:
                 return sha, served

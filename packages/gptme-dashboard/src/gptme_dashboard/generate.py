@@ -23,6 +23,7 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Iterable
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from itertools import groupby, islice
 from pathlib import Path
@@ -47,6 +48,8 @@ from .embed import (
     write_assets,
 )
 from .excerpt import markdown_plain, text_excerpt
+from .render_cache import RenderCache
+from .skipped_tasks import scan_skipped_tasks
 from .task_stores import (
     build_dependency_maps,
     get_task_stores as _get_task_stores,
@@ -57,6 +60,11 @@ from .task_stores import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Backwards-compatible alias for callers importing strip_markdown_inline from generate.
+strip_markdown_inline = markdown_plain
+
+_render_cache: ContextVar[RenderCache | None] = ContextVar("render_cache", default=None)
 
 
 def _highlight_code(code: str, lang: str, attrs: str) -> str:
@@ -123,23 +131,6 @@ _STATE_ORDER = {
     "done": 7,
     "cancelled": 8,
 }
-
-
-def strip_markdown_inline(text: str) -> str:
-    """Strip inline markdown formatting for use in plain-text contexts (table cells, etc.)
-
-    Removes bold/italic markers (**, *, __, _) and inline code backticks.
-    Does not process links or headings — just inline emphasis.
-    """
-    # Remove inline code first to avoid mangling dunder names inside code spans (e.g. `__init__`)
-    text = re.sub(r"`(.+?)`", r"\1", text)
-    # Remove bold/italic: **text**, *text*, __text__, _text_
-    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
-    text = re.sub(r"\*(.+?)\*", r"\1", text)
-    # Use word boundaries to avoid corrupting dunder names (e.g. __init__) and snake_case
-    text = re.sub(r"(?<!\w)__(.+?)__(?!\w)", r"\1", text)
-    text = re.sub(r"(?<!\w)_(.+?)_(?!\w)", r"\1", text)
-    return text
 
 
 def slugify_heading(text: str) -> str:
@@ -307,6 +298,11 @@ def render_markdown_to_html(md_text: str) -> str:
 
     Headings get GitHub-style ``id`` slugs so in-document fragment links resolve.
     """
+    cache = _render_cache.get()
+    return cache.render(md_text, _render_markdown) if cache else _render_markdown(md_text)
+
+
+def _render_markdown(md_text: str) -> str:
     env: dict = {}
     tokens = _md.parse(md_text, env)
     _add_heading_anchors(tokens)
@@ -740,13 +736,7 @@ def scan_journals(workspace: Path, limit: int = 30) -> list[dict]:
                 body = md_file.read_text(errors="replace")
             except OSError:
                 body = ""
-            # Extract first non-empty, non-heading line as preview
-            preview = ""
-            for line in body.splitlines():
-                stripped = line.strip()
-                if stripped and not stripped.startswith(("#", "---", "```")):
-                    preview = stripped[:120]
-                    break
+            preview = text_excerpt(body, limit=120, first_paragraph=True)
             page_url = journal_page_path(day_dir.name, md_file.stem)
             mtime = datetime.fromtimestamp(md_file.stat().st_mtime, tz=timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
@@ -779,12 +769,7 @@ def scan_journals(workspace: Path, limit: int = 30) -> list[dict]:
                 body = md_file.read_text(errors="replace")
             except OSError:
                 body = ""
-            preview = ""
-            for line in body.splitlines():
-                stripped = line.strip()
-                if stripped and not stripped.startswith(("#", "---", "```")):
-                    preview = stripped[:120]
-                    break
+            preview = text_excerpt(body, limit=120, first_paragraph=True)
             page_url = journal_page_path(stem[:10], stem)
             mtime = datetime.fromtimestamp(md_file.stat().st_mtime, tz=timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
@@ -914,6 +899,14 @@ def _task_to_dict(md_file: Path, store: str = "", workspace: Path | None = None)
     }
 
 
+def _task_store_dirs(workspace: Path, task_stores_from_env: bool) -> list[tuple[str, Path]]:
+    """The task directories to scan as ``(store, directory)``; the workspace's own is ``""``."""
+    stores = _get_task_stores() if task_stores_from_env else None
+    if stores is None:
+        stores = [("", workspace / "tasks")]
+    return [(name, d) for name, d in stores if d.is_dir()]
+
+
 def scan_tasks(workspace: Path, *, task_stores_from_env: bool = False) -> list[dict]:
     """Scan task files from the workspace tasks directory or configured task stores.
 
@@ -933,15 +926,7 @@ def scan_tasks(workspace: Path, *, task_stores_from_env: bool = False) -> list[d
     ``age_label``, ``path``, ``body``, and ``page_url`` keys, sorted by state
     priority then title.
     """
-    stores = _get_task_stores() if task_stores_from_env else None
-    if stores is not None:
-        store_dirs: list[tuple[str, Path]] = [(name, d) for name, d in stores if d.is_dir()]
-    else:
-        tasks_dir = workspace / "tasks"
-        if not tasks_dir.is_dir():
-            return []
-        store_dirs = [("", tasks_dir)]
-
+    store_dirs = _task_store_dirs(workspace, task_stores_from_env)
     tasks: list[dict] = []
 
     _gptodo_load_tasks = None
@@ -1244,11 +1229,11 @@ def scan_plugins(
         body = ""
         if readme.exists():
             _, body = parse_frontmatter(readme)
-            for line in body.splitlines():
-                line = line.strip()
-                if line and not line.startswith("#") and not re.match(r"^[-*]\s", line):
-                    description = strip_markdown_inline(line)[:200]
-                    break
+            # Drop lists (badges, features) with the lines an item wraps onto.
+            prose = re.sub(
+                r"(?m)^[ \t]*[-*+](?:[ \t].*)?$(?:\n(?![ \t]*(?:$|#|```|~~~)).+)*", "", body
+            )
+            description = text_excerpt(prose, limit=200, first_paragraph=True)
 
         # Derive the plugin module name: strip common prefix, convert hyphens
         # e.g. "gptme-consortium" -> "gptme_consortium", "user_memories" -> "user_memories"
@@ -2181,6 +2166,9 @@ def collect_workspace_data(
         "sessions": sessions,
         "journals": journals,
         "tasks": tasks,
+        "skipped_tasks": scan_skipped_tasks(
+            _task_store_dirs(workspace, task_stores_from_env), tasks
+        ),
         "tasks_index": tasks_index,
         "summaries": summaries,
         "stats": stats,
@@ -2221,6 +2209,53 @@ def _priority_options(priorities: Iterable[str]) -> list[str]:
 
 
 def generate(
+    workspace: Path,
+    output: Path,
+    template_dir: Path | None = None,
+    include_sessions: bool = False,
+    sessions_days: int = 30,
+    base_url: str = "",
+    omit_terminal_tasks: bool = True,
+    *,
+    codesize: dict | None = None,
+    task_stores_from_env: bool = False,
+    stylesheets: Iterable[Path] = (),
+    header_html: str = "",
+    theme_key: str = "",
+    pages: Iterable[str] = (),
+    cache_dir: Path | None = None,
+) -> dict:
+    """Generate static HTML dashboard from workspace (see :func:`_generate`).
+
+    *cache_dir* keeps the rendered Markdown between builds, so that only changed
+    pages are rendered again. The output is the same with and without it.
+    """
+    cache = RenderCache(cache_dir, Path(__file__).read_bytes()) if cache_dir else None
+    token = _render_cache.set(cache)
+    try:
+        data = _generate(
+            workspace,
+            output,
+            template_dir,
+            include_sessions,
+            sessions_days,
+            base_url,
+            omit_terminal_tasks,
+            codesize=codesize,
+            task_stores_from_env=task_stores_from_env,
+            stylesheets=stylesheets,
+            header_html=header_html,
+            theme_key=theme_key,
+            pages=pages,
+        )
+    finally:
+        _render_cache.reset(token)
+    if cache:
+        cache.prune()
+    return data
+
+
+def _generate(
     workspace: Path,
     output: Path,
     template_dir: Path | None = None,
@@ -2550,6 +2585,8 @@ def generate(
             f"Generated Atom feed at {output / 'feed.xml'} ({effective_base_url})", file=sys.stderr
         )
 
+    _report_skipped(data)
+
     stats = data["stats"]
     journal_count = len(data["journals"])
     plugin_page_count = len(plugins_with_pages)
@@ -2571,6 +2608,11 @@ def generate(
     )
 
     return data
+
+
+def _report_skipped(data: dict) -> None:
+    for skipped in data["skipped_tasks"]:
+        print(f"Not shown: {skipped['name']} ({skipped['reason']})", file=sys.stderr)
 
 
 def generate_json(
@@ -2605,6 +2647,8 @@ def generate_json(
             task_stores_from_env=task_stores_from_env,
         )
     )
+    if _data is None:  # a caller that hands in data has already reported it
+        _report_skipped(data)
     if pages:
         listed, _ = resolve_extra_pages(
             workspace, read_workspace_config(workspace).get("dashboard", {}).get("pages"), pages

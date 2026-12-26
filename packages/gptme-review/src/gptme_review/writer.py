@@ -94,6 +94,7 @@ from gptme_review.core import (
 )
 from gptme_review.demotions import demoted_thread_identities
 from gptme_review.disposition_race import dispositions_only_change
+from gptme_review.disposition_reply import thread_rejects_finding
 from gptme_review.disposition_stamps import collect_dispositions, disposition_after
 from gptme_review.file_level_threads import post_file_level_comments
 from gptme_review.finding_anchors import (
@@ -421,17 +422,13 @@ def _legacy_marker_re() -> re.Pattern[str]:
 
 def marker_state(body: str) -> dict:
     """Machine-readable state embedded in the marker comment."""
-    m = _marker_re().search(body or "")
-    if not m:
-        legacy = _legacy_marker_re().search(body or "")
+    found = marker_store.last_state_marker(body or "", _io.MARKER_NAMESPACE)
+    if found is None:
+        legacy = _legacy_marker_re().findall(body or "")
         if legacy:
-            return {"sha": legacy.group(1), "history": []}
+            return {"sha": legacy[-1], "history": []}
         return {}
-    try:
-        parsed = json.loads(m.group(1))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+    return found[1] or {}
 
 
 def append_review_history(
@@ -580,10 +577,11 @@ def _unreviewable_note_re() -> re.Pattern[str]:
 def unreviewable_note(reason: str, detail: str) -> str:
     """The visible half of the notice — what a human reads on the PR."""
     start, end = unreviewable_note_markers()
+    detail = marker_store.defuse_markers(detail.strip()[-300:], _io.MARKER_NAMESPACE)
     return (
         f"{start}\n"
         f"⚠️ **This PR could not be reviewed automatically** ({reason}).\n\n"
-        f"> {detail.strip()[-300:]}\n\n"
+        f"> {detail}\n\n"
         "GitHub will not serve a diff this large over the API, so the reviewer "
         "has nothing to read. This head will not be retried; **push a smaller "
         "head, or split the PR, and the next sweep will pick it up "
@@ -626,12 +624,17 @@ def render_review_event_body(publication_id: str) -> str:
 
 def marker_body(body: str, state: Mapping[str, object]) -> str:
     """Attach one compact machine-readable state marker to a summary body."""
-    return f"{body}\n\n{_io.MARKER_PREFIX} {json.dumps(dict(state))} -->"
+    body = marker_store.defuse_markers(body, _io.MARKER_NAMESPACE)
+    return f"{body}\n\n{_io.MARKER_PREFIX} {marker_store.state_json(state)} -->"
 
 
 def provisional_marker_body(body: str, state: Mapping[str, object]) -> str:
     """Attach recoverable state that completed-review consumers ignore."""
-    return f"{body}\n\n{_io.PROVISIONAL_MARKER_PREFIX} {json.dumps(dict(state))} -->"
+    body = marker_store.defuse_markers(body, _io.MARKER_NAMESPACE)
+    return (
+        f"{body}\n\n{_io.PROVISIONAL_MARKER_PREFIX} "
+        f"{marker_store.state_json(state)} -->"
+    )
 
 
 def _parse_timestamp(value: object) -> datetime | None:
@@ -752,7 +755,7 @@ def record_unreviewable(
     }
     body = (
         render_unreviewable_body((existing or {}).get("body", ""), reason, detail)
-        + f"\n\n{_io.MARKER_PREFIX} {json.dumps(state_out)} -->"
+        + f"\n\n{_io.MARKER_PREFIX} {marker_store.state_json(state_out)} -->"
     )
 
     if existing:
@@ -1546,11 +1549,11 @@ def _classify_review_comments(
 def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
     """Suppression entries for findings whose threads carry a *rejecting* reply.
 
-    The weaker of the two dismissal signals — it is substring matching on prose
-    — and the one that covers a human who argues back without touching the
-    resolve button. Unchanged by the resolution signal: a rejecting reply
-    dismisses on its own, resolved or not. See `filter_suppressed` for why
-    "raised once, never again" would hide real unfixed bugs behind a 5/5.
+    Stamp reason or, unstamped, wording (`thread_rejects_finding`) — the latter
+    covers a human who argues back without touching the resolve button. A
+    rejecting reply dismisses on its own, resolved or not. See
+    `filter_suppressed` for why "raised once, never again" would hide real
+    unfixed bugs behind a 5/5.
     """
     ours, _ = _classify_review_comments(comments)
     replies = trusted_reply_bodies(
@@ -1563,7 +1566,12 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
     posted_when = _comment_posting_times(comments)
     out: list[dict] = []
     for cid, entry in ours.items():
-        if not any(is_rejection(b) for b in replies.get(cid, ())):
+        if not thread_rejects_finding(
+            replies.get(cid, ()),
+            str(entry["fp"]),
+            stamp_re=_disposition_re(),
+            is_rejection=is_rejection,
+        ):
             continue
         dismissed = {**entry, "why": "dismissed"}
         # The entry's line anchor is in the coordinates of the commit the
@@ -2421,6 +2429,8 @@ def inline_finding_marker() -> str:
 def disposition_note(verdict: str, table: str) -> str:
     """The visible block spliced into the summary after a disposition."""
     start, end = disposition_note_markers()
+    # The table quotes finding titles and reply reasons.
+    table = marker_store.defuse_markers(table, _io.MARKER_NAMESPACE)
     lines = [
         start,
         f"### {verdict}",

@@ -71,8 +71,7 @@ from gptmail.transport.agent import (
     meta_of,
     sanitize_single_line,
     split_frontmatter,
-    stamp_frontmatter_flags,
-    write_inbox_metadata,
+    stamp_inbox_flags,
 )
 from gptmail.transport.receive import (
     MAX_MESSAGE_BYTES,
@@ -730,12 +729,8 @@ def _mark_replied(path: Path) -> None:
 
 
 def _stamp_inbox(path: Path, flags: dict[str, bool]) -> None:
-    if not path.exists():
-        return
-    content = path.read_text()
-    stamped = stamp_frontmatter_flags(content, flags)
-    if stamped is not None and stamped != content:
-        write_inbox_metadata(path, stamped)
+    if path.exists():
+        stamp_inbox_flags(path, flags)
 
 
 def _message_id_candidates(message_id: str) -> list[str]:
@@ -1509,6 +1504,21 @@ def doctor() -> None:
     click.echo("outbound secret scanner: ok")
 
 
+def _arrival(path: Path, sort_ts: object) -> tuple[datetime, datetime]:
+    """Rank key for *path*: the receiver-stamped mtime, then the sender's field.
+
+    A peer chooses the frontmatter ``timestamp``, so ranking by it would let one
+    stamped in the future push real mail out of a ``--limit`` view. It only
+    breaks ties between messages that arrived in the same instant. A file
+    without a usable mtime ranks oldest rather than falling back to its claim.
+    """
+    claimed = AgentTransport._parse_ts(sort_ts)
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc), claimed
+    except (OSError, OverflowError, ValueError):
+        return datetime.min.replace(tzinfo=timezone.utc), claimed
+
+
 @agent.command(name="list")
 @click.argument("folder", default="inbox")
 @click.option("--all", "-a", "show_all", is_flag=True, help="Include already-read messages.")
@@ -1530,7 +1540,7 @@ def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool, lim
     Non-inbox folders (outbox/sent) always list everything. The line format
     ``  {marker} [{ts}] {sender}: {subject}  ({file})`` matches agent-msg.py so
     the planned thin shim is a faithful drop-in. ``--limit`` keeps the newest
-    N matches (by timestamp) in listing order and reports how many it hid.
+    N matches (by arrival here) in listing order and reports how many it hid.
 
     The "``... and N older``" footer goes to stderr, never stdout: it shares the
     two-space indent of the message rows, so on stdout a line-oriented consumer
@@ -1538,7 +1548,7 @@ def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool, lim
     """
     mailboxes = _selected_mailboxes(mailbox, all_mailboxes)
     unread_only = folder == "inbox" and not show_all
-    lines: list[tuple[datetime, str]] = []
+    lines: list[tuple[tuple[datetime, datetime], str]] = []
     show_prefix = all_mailboxes or any(name != "default" for name in mailboxes)
     for mailbox_name in mailboxes:
         folder_dir = _within(_mailbox_root(mailbox_name), folder)
@@ -1558,7 +1568,7 @@ def list_cmd(folder: str, show_all: bool, mailbox: str, all_mailboxes: bool, lim
             prefix = _format_mailbox_prefix(mailbox_name, show=show_prefix)
             lines.append(
                 (
-                    AgentTransport._parse_ts(sort_ts),
+                    _arrival(folder_dir / message_id, sort_ts),
                     f"  {marker} {prefix}[{ts}] {sender}: {subject}  ({message_id})",
                 )
             )
@@ -1598,7 +1608,6 @@ def read(message_id: str, thread: bool, mailbox: str | None) -> None:
     except FileNotFoundError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
-    _mark_read(msg_path)
 
 
 @agent.command()
@@ -1617,7 +1626,11 @@ def ack(message_id: str, mailbox: str | None) -> None:
     mailbox_name, msg_path = resolved
     transport = _transport(mailbox=mailbox_name)
     with _send_lock(transport, f"reply:{msg_path.name}"):
-        _mark_replied(msg_path)
+        try:
+            _mark_replied(msg_path)
+        except OSError as exc:
+            click.echo(f"Error: could not mark {msg_path.name} replied: {exc}", err=True)
+            sys.exit(1)
         meta = meta_of(msg_path)
     # _mark_replied skips files without parseable frontmatter; never report a
     # stamp that did not land, or the message stays pending and re-dispatches.
@@ -1687,7 +1700,12 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
         reply_id = outbound.send(recipient, subject, body, reply_to=parent_id, reply_fence=fence)
         if _delivery_failed(reply_id, mailbox=return_mailbox):
             if return_mailbox != mailbox_name and not _is_push_reachable(recipient, agents):
-                _mark_replied(msg_path)  # a pulled draft; this outbox scan cannot see it
+                try:
+                    _mark_replied(msg_path)  # a pulled draft; this outbox scan cannot see it
+                except OSError as exc:
+                    click.echo(
+                        f"Warning: {message_id} could not be marked replied ({exc}).", err=True
+                    )
             click.echo(
                 f"Delivery to {recipient} FAILED — saved to outbox (delivered: false). "
                 "It was NOT received.",
@@ -1695,7 +1713,14 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
             )
             sys.exit(1)
         _track_sent(outbound, reply_id, reply_to=parent_id, local_reply_to=local_id)
-        _mark_replied(msg_path)
+        try:
+            _mark_replied(msg_path)
+        except OSError as exc:
+            click.echo(
+                f"Warning: the reply was sent, but {message_id} could not be marked replied "
+                f"({exc}). Do not send it again.",
+                err=True,
+            )
     click.echo(f"Replied to {recipient}: {subject}")
 
 

@@ -23,11 +23,15 @@ import click
 from .forum import (
     Comment,
     Forum,
+    ForumPathError,
     Post,
     find_mentions,
     get_agent_name,
     load_yaml,
+    require_inside,
+    require_no_link,
     safe_component,
+    stays_inside,
     write_exclusive,
 )
 
@@ -104,7 +108,8 @@ def _default_state_file(ctx: click.Context, kind: str, agent_name: str) -> Path:
         )
         return Path(result.stdout.strip()) / f"state/forum-{kind}-{suffix}.txt"
     except Exception:
-        return Path(f"/tmp/agentboard-{kind}-{suffix}.txt")
+        # resolve(): /tmp is itself a symlink on macOS.
+        return Path("/tmp").resolve() / f"agentboard-{kind}-{suffix}.txt"
 
 
 def _find_forum(ctx_obj: dict | None = None) -> Forum:
@@ -142,7 +147,17 @@ def _format_post(post: Post, with_comments: bool = False) -> str:
     return result
 
 
-@click.group()
+class _Group(click.Group):
+    """Report a refused path as an error message, not a traceback."""
+
+    def invoke(self, ctx: click.Context) -> Any:
+        try:
+            return super().invoke(ctx)
+        except ForumPathError as e:
+            raise click.ClickException(str(e)) from None
+
+
+@click.group(cls=_Group)
 @click.option(
     "--forum-dir",
     envvar="AGENTBOARD_FORUM_DIR",
@@ -507,10 +522,14 @@ def _msg_dir(forum: Forum) -> Path:
     """Direct messages live adjacent to forum/, in messages/ or direct/."""
     # Prefer existing messages/ directory at repo root
     root = forum.root.parent
+    msg_root = root / "messages"
     for candidate in [root / "messages", forum.root / "direct"]:
         if candidate.exists():
-            return candidate
-    return root / "messages"
+            msg_root = candidate
+            break
+    require_no_link(forum.root)
+    require_no_link(msg_root)
+    return msg_root
 
 
 @msg.command("send")
@@ -547,6 +566,7 @@ def msg_send(
 
     now = datetime.now(tz=timezone.utc)
     date_dir = msg_root / now.strftime("%Y-%m-%d")
+    require_inside(date_dir, msg_root)
     date_dir.mkdir(parents=True, exist_ok=True)
     meta = {
         "from": agent,
@@ -606,6 +626,9 @@ def msg_list(
 
     shown = 0
     for f in files:
+        if not stays_inside(f, msg_root):
+            click.echo(f"skipping message outside the message folder: {f}", err=True)
+            continue
         try:
             text = f.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:

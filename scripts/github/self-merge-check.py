@@ -170,7 +170,10 @@ if TYPE_CHECKING:
     from gptme_review import merge_policy  # noqa: F401
     from gptme_review import release_notes_exemption as _release_notes
     from gptme_review.check_runs import latest_checks  # noqa: F401
+    from gptme_review.click_surface import adds_click_surface
+    from gptme_review.config_keys import adds_config_key
     from gptme_review.consensus_gate import consensus_shortfall  # noqa: F401
+    from gptme_review.internal_modules import new_modules_are_internal
     from gptme_review.policy import (  # noqa: F401
         blocking_shortfall,
         non_blocking_finding_fps,
@@ -187,7 +190,12 @@ else:
     non_blocking_finding_fps = _load_review_module("policy").non_blocking_finding_fps
     merge_policy = _load_review_module("merge_policy")
     latest_checks = _load_review_module("check_runs").latest_checks
+    adds_click_surface = _load_review_module("click_surface").adds_click_surface
+    adds_config_key = _load_review_module("config_keys").adds_config_key
     consensus_shortfall = _load_review_module("consensus_gate").consensus_shortfall
+    new_modules_are_internal = _load_review_module(
+        "internal_modules"
+    ).new_modules_are_internal
     _release_notes = _load_review_module("release_notes_exemption")
     verbatim_release_notes = _release_notes.verbatim_release_notes
 
@@ -2841,12 +2849,6 @@ _SPEC_LIKE_DOC_REASON = "Touches spec-like documentation requiring human review"
 # levels down (gptme/hooks/tests/test_x.py — is_test_file already excludes
 # those, but the depth bound keeps this detector's own intent legible).
 _GPTME_CORE_NEW_MODULE_RE = re.compile(r"^gptme/(?:[^/]+/)?[^/]+\.py$")
-# A dataclass-style attribute declaration added inside gptme/config/ — how
-# gptme declares its config schema (gptme/config/models.py: `field_name: Type
-# = field(...)` at class scope, indented). Matched against the added line's
-# *own* indentation, so a top-level statement (import, function def) does not
-# false-positive.
-_GPTME_CORE_CONFIG_FIELD_RE = re.compile(r"^\s{4,}[A-Za-z_][A-Za-z0-9_]*\s*:\s*\S")
 _GPTME_CORE_ISSUE_REF_RE = re.compile(r"#\d+")
 # gptme/llm/ (model calls), gptme/server/ (HTTP surface + auth), gptme/oauth/
 # and gptme/credentials.py (auth), gptme/providers/ and gptme/cli/auth.py
@@ -3087,17 +3089,6 @@ def _pr_diff_proves_no_gitlinks(repo: str, number: int, file_count: int) -> bool
     return True
 
 
-def _gptme_core_added_lines(patch: str | None) -> list[str]:
-    """Added (`+`-prefixed, non-hunk-header) lines of a unified diff patch."""
-    if not patch:
-        return []
-    return [
-        line[1:]
-        for line in patch.splitlines()
-        if line.startswith("+") and not line.startswith("+++")
-    ]
-
-
 def gptme_core_route_to_erik_reasons(
     title: str,
     body: str,
@@ -3124,20 +3115,16 @@ def gptme_core_route_to_erik_reasons(
     for entry in file_shapes:
         path = str(entry.get("path", "")).replace("\\", "/").removeprefix("./")
         status = entry.get("status", "")
-        added_lines = _gptme_core_added_lines(cast("str | None", entry.get("patch")))
 
         if status == "added" and path.startswith("gptme/cli/"):
             new_cli_files.add(path)
         # A test that builds a throwaway Click command to exercise the real
         # ``--tools`` option type is not new CLI surface. Only product code
         # counts, same exclusion the new-module rule below applies.
-        if not is_test_file(path) and any(
-            "@click.option(" in line or "@click.command(" in line
-            for line in added_lines
-        ):
+        if not is_test_file(path) and adds_click_surface(entry.get("patch")):
             new_click_surface.add(path)
-        if path.startswith("gptme/config/") and any(
-            _GPTME_CORE_CONFIG_FIELD_RE.match(line) for line in added_lines
+        if path.startswith("gptme/config/") and adds_config_key(
+            cast("str | None", entry.get("patch"))
         ):
             new_config_keys.add(path)
         if (
@@ -3168,7 +3155,7 @@ def gptme_core_route_to_erik_reasons(
             + "): core config surface is Erik's call, same cluster as new CLI "
             "flags (auto-merge-analysis §3 cluster 4)"
         )
-    if new_modules:
+    if new_modules and not new_modules_are_internal(title, file_shapes, new_modules):
         reasons.append(
             "New module under gptme/ ("
             + ", ".join(sorted(new_modules))

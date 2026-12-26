@@ -36,6 +36,7 @@ from .call_record import (
 )
 from .planned_calls import DeferOnce
 from .session_operator import NAMES, SessionOperator
+from .subagent_model import fast_model
 from .subagent_progress import (
     MAX_PROGRESS_LINES,
     append_progress,
@@ -44,6 +45,7 @@ from .subagent_progress import (
     is_meaningful_progress,
     seed_completions_from_timings,
 )
+from .tool_call_records import close_call_record, track_call_record
 
 if TYPE_CHECKING:
     from ..body import BodyAdapter
@@ -488,9 +490,8 @@ class GptmeToolBridge:
             "GPTME_VOICE_BODY_CALL_TIMEOUT_S", default=12.0, minimum=0.1
         )
         legacy_env_model = os.environ.get("GPTME_VOICE_SUBAGENT_MODEL")
-        env_model_fast = os.environ.get("GPTME_VOICE_SUBAGENT_MODEL_FAST")
         env_model_smart = os.environ.get("GPTME_VOICE_SUBAGENT_MODEL_SMART")
-        self.model_fast = env_model_fast or legacy_env_model or self.MODEL_FAST
+        self.model_fast = fast_model(self, legacy_env_model)
         self.model_smart = env_model_smart or legacy_env_model or self.MODEL_SMART
         self.transcript_tail_turns = self._parse_env_int(
             "GPTME_VOICE_SUBAGENT_TRANSCRIPT_TAIL_TURNS",
@@ -906,6 +907,7 @@ class GptmeToolBridge:
                         "output": None,
                     }
                 )
+                close_call_record(self, task_id, "cancelled", pending)
             if self.on_result:
                 try:
                     # Bound this delivery too: an unbounded await here would
@@ -976,6 +978,8 @@ class GptmeToolBridge:
                 else None,
             }
         )
+
+        close_call_record(self, task_id, completion_status, pending)
 
         # Announce the same outcome reported by subagent_status exactly once,
         # before result delivery. Explicit cancellation has its own receipt.
@@ -1450,6 +1454,7 @@ class GptmeToolBridge:
                         item["log"] = self.subagent_log_name(task_id)
                     pending = self._pending_tasks.get(task_id)
                     if pending is not None:
+                        track_call_record(self, item, pending)
                         item["mode"] = pending.mode
                         if pending.model is not None:
                             item["model"] = pending.model

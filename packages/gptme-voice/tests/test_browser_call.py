@@ -5,7 +5,9 @@ import base64
 import json
 import logging
 import socket
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import uvicorn
@@ -14,6 +16,7 @@ from gptme_voice.realtime.server import (
     TranscriptTurn,
     VoiceServer,
 )
+from starlette.datastructures import Headers
 
 from .voice_fakes import (
     _DummyBrowserWebSocket,
@@ -106,6 +109,123 @@ def test_browser_typed_message_goes_to_the_call_and_the_transcript(
     # Playback is always cleared: the provider may have finished streaming a
     # reply the browser is still playing.
     assert {"type": "clear"} in [json.loads(m) for m in websocket.text_messages]
+
+
+@pytest.mark.parametrize("path", ["/voice", "/local"])
+@pytest.mark.parametrize(
+    ("peer", "secret", "admitted"),
+    [
+        ("127.0.0.1", "", True),
+        ("::ffff:127.0.0.1", "", True),
+        ("203.0.113.7", "", False),
+        (None, "", False),
+        # A configured secret still has to match, whatever the peer.
+        ("127.0.0.1", "s3cret", False),
+    ],
+)
+def test_browser_call_without_credentials_is_loopback_only(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    peer: str | None,
+    secret: str,
+    admitted: bool,
+) -> None:
+    if path == "/local" and secret:
+        pytest.skip("/local has no secret")
+    server = VoiceServer(enable_browser_transport=True)
+    server.browser_secret = secret
+    fake_client = _FakeRealtimeClient()
+    if path == "/local":
+        websocket = _PeerWebSocket(peer)
+        monkeypatch.setattr(
+            server, "handle_browser_websocket", server.handle_local_websocket
+        )
+    else:
+        websocket = _DummyBrowserWebSocket([], host=peer)
+    websocket.query_params = {"caller_id": "+15550100"}
+
+    seen = _run_browser_call(monkeypatch, server, websocket, fake_client)
+
+    assert websocket.accepted is admitted
+    assert websocket.close_code == (None if admitted else 1008)
+    assert bool(seen) is admitted
+
+
+@pytest.mark.parametrize("path", ["/voice", "/local"])
+@pytest.mark.parametrize(
+    ("origin", "admitted"),
+    [
+        ("http://127.0.0.1:8080", True),
+        ("http://localhost:5700", True),
+        ("http://[::1]:8080", True),
+        ("https://example.com", False),
+        ("http://localhost.example.com:8080", False),
+        # Sandboxed frames of any site say this.
+        ("null", False),
+        ("http://[broken", False),
+    ],
+)
+def test_a_web_page_from_elsewhere_cannot_call_through_the_browser(
+    monkeypatch: pytest.MonkeyPatch, path: str, origin: str, admitted: bool
+) -> None:
+    """The operator's browser is a loopback peer for every page it shows."""
+    server = VoiceServer(enable_browser_transport=True)
+    server.browser_secret = ""
+    websocket: _PeerWebSocket | _DummyBrowserWebSocket
+    if path == "/local":
+        websocket = _PeerWebSocket("127.0.0.1")
+        monkeypatch.setattr(
+            server, "handle_browser_websocket", server.handle_local_websocket
+        )
+    else:
+        websocket = _DummyBrowserWebSocket([], host="127.0.0.1")
+    websocket.headers = {"origin": origin}
+
+    seen = _run_browser_call(monkeypatch, server, websocket, _FakeRealtimeClient())
+
+    assert websocket.accepted is admitted
+    assert bool(seen) is admitted
+
+
+@pytest.mark.parametrize("path", ["/voice", "/local"])
+@pytest.mark.parametrize(
+    ("headers", "admitted"),
+    [
+        ([("X-Forwarded-For", "203.0.113.7")], False),
+        # The caller wrote the first address, the tunnel added its own after it.
+        ([("x-forwarded-for", "127.0.0.1, 203.0.113.7")], False),
+        ([("x-forwarded-for", "203.0.113.7"), ("x-forwarded-for", "::1")], False),
+        ([("x-real-ip", "203.0.113.7")], False),
+        ([("cf-connecting-ip", "2001:db8::7")], False),
+        ([("forwarded", "for=203.0.113.7;proto=https")], False),
+        ([("x-forwarded-for", "127.0.0.1, ::1"), ("x-real-ip", "127.0.0.1")], True),
+    ],
+)
+def test_a_caller_behind_a_tunnel_on_this_machine_is_not_local(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    headers: list[tuple[str, str]],
+    admitted: bool,
+) -> None:
+    """ngrok and the like connect from this machine for everyone on the internet."""
+    server = VoiceServer(enable_browser_transport=True)
+    server.browser_secret = ""
+    websocket: _PeerWebSocket | _DummyBrowserWebSocket
+    if path == "/local":
+        websocket = _PeerWebSocket("::1")
+        monkeypatch.setattr(
+            server, "handle_browser_websocket", server.handle_local_websocket
+        )
+    else:
+        websocket = _DummyBrowserWebSocket([], host="::1")
+    websocket.headers = Headers(
+        raw=[(name.lower().encode(), value.encode()) for name, value in headers]
+    )
+
+    seen = _run_browser_call(monkeypatch, server, websocket, _FakeRealtimeClient())
+
+    assert websocket.accepted is admitted
+    assert bool(seen) is admitted
 
 
 def test_browser_typed_message_during_a_reply_clears_playback(
@@ -1318,3 +1438,122 @@ def test_operator_invalid_config_closes_explicitly(monkeypatch, config):
     ws.query_params = {"conversation_id": "c"}
     asyncio.run(server.handle_browser_websocket(ws))
     assert ws.close_code == 1011
+
+
+def test_plain_browser_call_sends_its_turns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not only probes: the /browser page shows spoken turns as they happen."""
+    server = VoiceServer(enable_browser_transport=True)
+    websocket = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
+    callbacks: dict = {}
+
+    class _SpeakingClient(_FakeRealtimeClient):
+        async def connect(self) -> None:
+            await callbacks["on_ai_transcript"]("Hi there")
+            callbacks["on_user_transcript"]("hello", None)
+            callbacks["on_user_transcript"]("hello again", "item-1")
+            await asyncio.sleep(0)
+
+    def _make_client(_cfg, **kw):
+        callbacks.update(kw)
+        return _SpeakingClient()
+
+    async def _build(*, caller_id: str, handoff_id: str | None) -> str:
+        return "You are Bob."
+
+    monkeypatch.setattr(server, "_build_session_instructions", _build)
+    monkeypatch.setattr(server, "_make_client", _make_client)
+    monkeypatch.setattr(server, "_on_call_end", AsyncMock())
+    monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
+    asyncio.run(server.handle_browser_websocket(websocket))
+
+    sent = [json.loads(m) for m in websocket.text_messages]
+    assert {"type": "transcript", "role": "assistant", "text": "Hi there"} in sent
+    assert {"type": "transcript", "role": "user", "text": "hello"} in sent
+    again = {"type": "transcript", "role": "user", "text": "hello again"}
+    assert again | {"id": "item-1"} in sent
+    assert not any(m.get("type") == "tool_result" for m in sent)
+
+
+@pytest.mark.parametrize(
+    ("when", "reason"),
+    [
+        ("connect", "received 3000 (registered) invalid_request_error.invalid_api_key"),
+        ("connect", "server rejected WebSocket connection: HTTP 401"),
+        ("after_connect", "Incorrect API key provided: sk-secret."),
+        ("runtime_error", "Incorrect API key provided: sk-secret."),
+        ("runtime_error", "Not connected to OpenAI Realtime API"),
+    ],
+)
+def test_a_refused_key_is_said_on_the_page(
+    monkeypatch: pytest.MonkeyPatch, when: str, reason: str
+) -> None:
+    """OpenAI refuses a wrong key only after the handshake, others during it."""
+    server = VoiceServer(enable_browser_transport=True)
+    websocket = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
+
+    class _RefusedClient(_FakeRealtimeClient):
+        on_session_failed = None
+
+        async def connect(self) -> None:
+            if when == "runtime_error":
+                raise RuntimeError(reason)
+            if when == "connect":
+                raise ConnectionError(reason)
+            await self.on_session_failed(reason)
+
+    expected = (
+        pytest.raises(RuntimeError)
+        if when == "runtime_error" and "Not connected" not in reason
+        else nullcontext()
+    )
+    with expected:
+        _run_browser_call(monkeypatch, server, websocket, _RefusedClient())
+
+    errors = [
+        m for m in map(json.loads, websocket.text_messages) if m["type"] == "error"
+    ]
+    assert len(errors) == 1
+    if "Not connected to OpenAI" not in reason:
+        assert "refused the API key" in errors[0]["message"]
+    assert "sk-secret" not in errors[0]["message"]
+
+
+def test_a_provider_drop_is_in_the_server_log(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The page says "the server log says why", so the log at INFO must say it."""
+    server = VoiceServer(enable_browser_transport=True)
+    websocket = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
+
+    class _DroppedClient(_FakeRealtimeClient):
+        async def connect(self) -> None:
+            raise RuntimeError("Not connected to OpenAI Realtime API")
+
+    with caplog.at_level(logging.INFO):
+        _run_browser_call(monkeypatch, server, websocket, _DroppedClient())
+
+    errors = [
+        m for m in map(json.loads, websocket.text_messages) if m["type"] == "error"
+    ]
+    assert [e["message"] for e in errors] == [
+        "The call failed. The server log says why."
+    ]
+    assert any(
+        r.levelno >= logging.INFO and "Not connected to OpenAI" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_other_failures_do_not_show_their_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = VoiceServer(enable_browser_transport=True)
+    websocket = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
+
+    class _BrokenClient(_FakeRealtimeClient):
+        async def connect(self) -> None:
+            raise OSError("cannot read /home/me/secret")
+
+    _run_browser_call(monkeypatch, server, websocket, _BrokenClient())
+    assert "The call failed" in websocket.text_messages[-1]
+    assert "/home/me" not in "".join(websocket.text_messages)

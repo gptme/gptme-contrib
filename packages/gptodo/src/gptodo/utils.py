@@ -34,6 +34,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     List,
     NamedTuple,
     Optional,
@@ -43,6 +44,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from gptodo.frontmatter_compat import Post as fmPost
+from gptodo.fences import unfenced_lines
 from gptodo.gate import checkable_waiting_for, parse_gate, validate_gate, validate_value
 
 logger = logging.getLogger(__name__)
@@ -1159,20 +1161,9 @@ def check_links(content: str, task_path: Path, repo_root: Path) -> List[str]:
 # markers (``3.``/``3)``) must start their line, so prose such as
 # "version 2. [x]" or "a + [ ] b" never counts.
 _BULLET_OR_NUMBER = r"(?:[-*+]|\d+[.)])"
+# A checkbox may sit in a nested item on the same line: ``2. - [ ] step``.
+_ITEM_PREFIX = rf"(?:{_BULLET_OR_NUMBER}[ \t]+)*{_BULLET_OR_NUMBER}"
 _ITEM_MARKER = r"(?:-|(?m:^)[ \t]*(?:>[ \t]*)?(?:[*+]|\d+[.)]))"
-
-
-def _fence_opening(line: str) -> re.Match[str] | None:
-    """Match a fence opener at the start of an unindented, unquoted line.
-
-    Backtick fence info strings cannot contain backticks: a line like
-    ```bash``` is an inline code span, not a fence opener (mirrors
-    :func:`gptodo.lifecycle.untick_checklist`).
-    """
-    opening = re.match(r"(`{3,}|~{3,})", line)
-    if opening and opening.group(1)[0] == "`" and "`" in line[opening.end() :]:
-        return None
-    return opening
 
 
 def count_subtasks(content: str, *, checklist_only: bool = False) -> SubtaskCount:
@@ -1222,18 +1213,12 @@ def count_subtasks(content: str, *, checklist_only: bool = False) -> SubtaskCoun
         # Completion gates count actual list entries, excluding prose and fenced
         # examples. Normalize titles so embedded checkbox examples do not count.
         entries = []
-        fence = ""
-        for line in content.splitlines():
-            line = re.sub(r"^\s*(?:>\s*)?", "", line)
-            if fence:
-                if re.fullmatch(rf"{re.escape(fence[0])}{{{len(fence)},}}\s*", line):
-                    fence = ""
-                continue
-            opening = _fence_opening(line)
-            if opening:
-                fence = opening.group(1)
-                continue
-            item = re.match(rf"{_BULLET_OR_NUMBER} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
+        # split("\n") like resolve_subtask_lines: splitlines() also breaks on \u2028 etc.,
+        # which would count a checkbox the --set-subtask selector cannot find.
+        lines = content.split("\n")
+        for index, _, _ in unfenced_lines(lines):
+            line = re.sub(r"^\s*(?:>\s*)?", "", lines[index])
+            item = re.match(rf"{_ITEM_PREFIX} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
             if item:
                 marker, title = item.groups()
                 title = "~~skipped~~" if re.match(r"~~.+?~~", title) else "item"
@@ -1300,25 +1285,23 @@ def skipped_subtask_items(content: str) -> list[tuple[str, bool]]:
             items.append((title, accounted))
             current = None
 
-    fence = ""
-    for raw in content.splitlines():
-        unquoted = re.sub(r"^\s*>", "", raw, count=1)
+    # split("\n") like count_subtasks: splitlines() would find a skipped item after a
+    # \u2028 that --set-subtask cannot select.
+    lines = content.split("\n")
+    previous = -1
+    for index, _, _ in unfenced_lines(lines):
+        if index != previous + 1:
+            finish()  # a fenced block ends the item
+        previous = index
+        unquoted = re.sub(r"^\s*>", "", lines[index], count=1)
         indent = len(unquoted) - len(unquoted.lstrip())
         line = unquoted.strip()
-        if fence:
-            if re.fullmatch(rf"{re.escape(fence[0])}{{{len(fence)},}}\s*", line):
-                fence = ""
-            continue
-        opening = _fence_opening(line)
-        item = re.match(rf"{_BULLET_OR_NUMBER} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
+        item = re.match(rf"{_ITEM_PREFIX} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
         list_start = re.match(r"(?:[-+*]|\d+[.)])(?:\s|$)", line)
-        if current is not None and line and not opening and not list_start and indent > current[2]:
+        if current is not None and line and not list_start and indent > current[2]:
             current[1].append(line)
             continue
         finish()
-        if opening:
-            fence = opening.group(1)
-            continue
         if not item:
             continue
         marker, title = item.groups()
@@ -1454,7 +1437,7 @@ def load_task(file: Path) -> Tuple[fmPost, SubtaskCount]:
     """Load a single task file and count its subtasks."""
     frontmatter = _get_frontmatter()
     post = frontmatter.load(file)
-    subtasks = count_subtasks(post.content)
+    subtasks = count_subtasks(post.content, checklist_only=True)
     return post, subtasks
 
 
@@ -1483,6 +1466,18 @@ def _task_path_order(path: Path) -> Tuple[Tuple[int, str], ...]:
     """Sort key: files before subdirectories at each level, then by name."""
     *dirs, name = path.parts
     return (*((1, d) for d in dirs), (0, name))
+
+
+def fill_subtask_counts(tasks: Iterable[TaskInfo]) -> None:
+    """Count the checkboxes of tasks loaded with ``include_subtasks=False``.
+
+    For commands that load every task and show a few of them.
+    """
+    for task in tasks:
+        try:
+            task.subtasks = load_task(task.path)[1]
+        except Exception:
+            pass  # moved, deleted or half written since the listing was read
 
 
 def load_tasks(
@@ -1521,6 +1516,9 @@ def load_tasks(
         if not single_file.exists():
             logging.error(f"File not found: {single_file}")
             return []
+        # An explicit README.md is still not a task (`gptodo check tasks/README.md`)
+        if single_file.name in CONFIGS["tasks"].special_files:
+            return []
         files = [single_file]
     else:
         # Determine glob pattern based on recursive flag
@@ -1528,7 +1526,9 @@ def load_tasks(
         files = [
             f
             for f in tasks_dir.glob(pattern)
-            if not recursive or not any(d in f.parts for d in excluded_dirs)
+            # README.md and friends document the directory; they are not tasks
+            if f.name not in CONFIGS["tasks"].special_files
+            and (not recursive or not any(d in f.parts for d in excluded_dirs))
         ]
 
     # Directory order changes when a file is rewritten on some filesystems.
@@ -1545,7 +1545,12 @@ def load_tasks(
             issues = validate_task_file(file, post)
 
             # Dependency-only consumers do not need body checkbox counts.
-            subtasks = count_subtasks(post.content) if include_subtasks else SubtaskCount(0, 0, 0)
+            # Count like the done gate: fenced examples are not subtasks.
+            subtasks = (
+                count_subtasks(post.content, checklist_only=True)
+                if include_subtasks
+                else SubtaskCount(0, 0, 0)
+            )
 
             # Get state (default to backlog if missing)
             state = metadata.get("state")
@@ -1914,7 +1919,10 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
                 # archive/templates/ could resolve a dependency here that
                 # `gptodo check` (which uses load_tasks) reports as missing.
                 for path in sorted(self._archive_dir.glob("**/*.md"), key=_task_path_order):
-                    if any(d in path.parts for d in EXCLUDED_TASK_DIRS):
+                    if (
+                        any(d in path.parts for d in EXCLUDED_TASK_DIRS)
+                        or path.name in CONFIGS["tasks"].special_files
+                    ):
                         continue
                     # Both modes walk the same sorted order; they differ only in
                     # which duplicate wins.
@@ -2372,7 +2380,10 @@ def resolve_tasks(task_ids: List[str], tasks: List[TaskInfo], tasks_dir: Path) -
             task = next((t for t in tasks if t.name == task_id), None)
 
         if not task:
-            raise ValueError(f"Task not found: {task_id}")
+            from gptodo.hints import not_found_detail  # hints imports this module
+
+            detail = not_found_detail(task_id, tasks_dir)
+            raise ValueError(f"Task not found: {task_id}{detail}")
         matched_tasks.append(task)
 
     return matched_tasks
@@ -2391,7 +2402,7 @@ class StateChecker:
         self.config = config
         self.base_dir = base_dir if base_dir is not None else repo_root / config.type_name
 
-    def check_all(self) -> Dict[str, List[TaskInfo]]:
+    def check_all(self, *, include_subtasks: bool = True) -> Dict[str, List[TaskInfo]]:
         """Check all files and categorize by state."""
         results: Dict[str, List[TaskInfo]] = {
             "untracked": [],  # Files with no state
@@ -2402,7 +2413,7 @@ class StateChecker:
             results[state] = []
 
         # Load all tasks from base directory
-        tasks = load_tasks(self.base_dir)
+        tasks = load_tasks(self.base_dir, include_subtasks=include_subtasks)
 
         # Categorize tasks based on state and issues
         for task in tasks:

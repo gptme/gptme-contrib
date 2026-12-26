@@ -45,14 +45,15 @@ Not published to PyPI. Install from the repository subdirectory:
 
 ```bash
 pip install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-daily-briefing"
-# only needed for collect_session_stats (gptme-sessions is not on PyPI either):
+# only needed for collect_session_stats (neither package is on PyPI):
 pip install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-sessions"
+pip install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-session-records"
 ```
 
-The `[sessions]` extra just declares that `gptme-sessions` dependency; outside
-the workspace pip cannot resolve it from PyPI, so install it from git as above.
+The `[sessions]` extra just declares those two dependencies; outside the
+workspace pip cannot resolve them from PyPI, so install them from git as above.
 In a gptme-contrib checkout it is a uv workspace member
-(`uv sync --all-packages` pulls in both).
+(`uv sync --all-packages` pulls in all of them).
 
 ## Usage
 

@@ -169,3 +169,119 @@ def test_out_of_scope_unloadable_dependency_does_not_poison_target(
     assert result.exit_code == 0, result.output
     assert "Out-of-scope unloadable task files" in result.output
     assert "Dependency 'broken' not found" not in result.output
+
+
+def test_load_tasks_skips_directory_readme(tmp_path: Path) -> None:
+    """gptme/gptme-contrib#3769: tasks/README.md is not a task, at any depth."""
+    (tmp_path / "README.md").write_text("# notes\n")
+    (tmp_path / "archive").mkdir()
+    (tmp_path / "archive" / "README.md").write_text("# archive notes\n")
+    (tmp_path / "real.md").write_text("---\nstate: todo\ncreated: 2026-12-01\n---\n# real\n")
+
+    for recursive in (False, True):
+        errors: list[tuple[Path, str]] = []
+        tasks = load_tasks(tmp_path, recursive, errors_out=errors)
+        assert [t.path.name for t in tasks] == ["real.md"]
+        assert errors == []
+
+
+def test_ready_and_lint_ignore_directory_readme(tmp_path: Path, monkeypatch) -> None:
+    """gptme/gptme-contrib#3769: `ready` must not hand out tasks/README.md and
+    `lint` must not report it as a schema error."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "README.md").write_text("# notes\n")
+    (tasks_dir / "valid.md").write_text(VALID_TASK)
+
+    monkeypatch.chdir(tmp_path)
+    ready = CliRunner().invoke(cli, ["ready"])
+    lint = CliRunner().invoke(cli, ["lint"])
+
+    assert ready.exit_code == 0, ready.output
+    assert "README" not in ready.output
+    assert "README" not in lint.output
+
+
+def test_lint_skips_directory_readme_passed_as_explicit_path(tmp_path: Path, monkeypatch) -> None:
+    """gptme/gptme-contrib#3807 review: pre-commit hands `lint` the staged path
+    `tasks/README.md`; it must agree with the no-argument sweep, not exit 1."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "README.md").write_text("# notes\n")
+    (tasks_dir / "archive").mkdir()
+    (tasks_dir / "archive" / "README.md").write_text("# archive notes\n")
+    (tasks_dir / "valid.md").write_text(VALID_TASK)
+    monkeypatch.chdir(tmp_path)
+
+    for argv in (
+        ["lint", "tasks/README.md"],
+        ["lint", "./tasks/README.md"],
+        ["lint", str(tasks_dir / "README.md")],
+        ["lint", "tasks/README.md", "tasks/valid.md"],
+        ["lint", "tasks/archive/README.md"],
+    ):
+        result = CliRunner().invoke(cli, argv)
+        assert result.exit_code == 0, (argv, result.output)
+        assert "README" not in result.output, (argv, result.output)
+
+
+def test_lint_skips_readme_with_relative_tasks_dir_env(tmp_path: Path, monkeypatch) -> None:
+    """gptme/gptme-contrib#3807 review: the README filter compares paths
+    lexically, so it relies on the tasks dir being absolute even when
+    GPTODO_TASKS_DIR is relative and the argument is absolute."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "README.md").write_text("# notes\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GPTODO_TASKS_DIR", "tasks")
+
+    for argv in (["lint", str(tasks_dir / "README.md")], ["lint", "tasks/README.md"]):
+        result = CliRunner().invoke(cli, argv)
+        assert result.exit_code == 0, (argv, result.output)
+        assert "README" not in result.output, (argv, result.output)
+
+
+def test_lint_skips_readme_of_another_repo(tmp_path: Path, monkeypatch) -> None:
+    """gptme/gptme-contrib#3807 review: lint accepts paths into another repo's
+    tasks tree, and load_tasks(single_file=) skips README.md there too."""
+    here = tmp_path / "here"
+    (here / "tasks").mkdir(parents=True)
+    (here / ".git").mkdir()
+    other_tasks = tmp_path / "other" / "tasks"
+    other_tasks.mkdir(parents=True)
+    (other_tasks / "README.md").write_text("# notes\n")
+    monkeypatch.chdir(here)
+
+    for argv in (["lint", "../other/tasks/README.md"], ["lint", str(other_tasks / "README.md")]):
+        result = CliRunner().invoke(cli, argv)
+        assert result.exit_code == 0, (argv, result.output)
+        assert "README" not in result.output, (argv, result.output)
+
+
+def test_archived_dependency_does_not_resolve_to_archive_readme(tmp_path: Path) -> None:
+    """gptme/gptme-contrib#3807 review: `requires: [README]` must not resolve to
+    tasks/archive/README.md through the lazy archive lookup `ready`/`check` use."""
+    from gptodo.utils import _LazyArchiveTasks  # noqa: PLC0415
+
+    archive = tmp_path / "tasks" / "archive"
+    archive.mkdir(parents=True)
+    (archive / "README.md").write_text("# archive notes\n")
+    (archive / "done.md").write_text(VALID_TASK)
+
+    for preserve in (True, False):
+        lazy = _LazyArchiveTasks({}, archive, preserve_load_order=preserve)
+        assert not lazy.has_archived("README"), preserve
+        assert lazy.get("README") is None, preserve
+        assert lazy.get("done") is not None, preserve
+
+
+def test_load_tasks_single_file_readme_is_not_a_task(tmp_path: Path) -> None:
+    """gptme/gptme-contrib#3807 review: `gptodo check tasks/README.md` loads the
+    path via single_file=, which must agree with the directory sweep."""
+    (tmp_path / "README.md").write_text("# notes\n")
+    (tmp_path / "real.md").write_text("---\nstate: todo\ncreated: 2026-12-01\n---\n# real\n")
+
+    errors: list[tuple[Path, str]] = []
+    assert load_tasks(tmp_path, single_file=tmp_path / "README.md", errors_out=errors) == []
+    assert errors == []
+    assert [t.name for t in load_tasks(tmp_path, single_file=tmp_path / "real.md")] == ["real"]

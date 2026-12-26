@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import re
 from pathlib import Path
 
 import click
@@ -151,6 +152,14 @@ def main() -> None:
     default="",
     help="localStorage key for the light/dark choice, to share it with the host page.",
 )
+@click.option(
+    "--cache-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    help=(
+        "Keep rendered Markdown in this folder, so that the next build only renders what "
+        "changed. Entries a build does not use are deleted. Off by default."
+    ),
+)
 def generate(
     workspace: str,
     output: str | None,
@@ -169,6 +178,7 @@ def generate(
     header_file: Path | None,
     pages: tuple[str, ...],
     theme_key: str,
+    cache_dir: Path | None,
 ) -> None:
     """Generate a static dashboard and JSON data dump for a gptme workspace."""
     from gptme_dashboard.generate import generate as do_generate
@@ -247,6 +257,7 @@ def generate(
             header_html=header_file.read_text(encoding="utf-8") if header_file else "",
             theme_key=theme_key,
             pages=pages,
+            cache_dir=cache_dir,
         )
         json_str = generate_json(ws, out, _data=data)
     except TaskStoreConfigError as exc:
@@ -409,6 +420,18 @@ def deadcode(repo: str, print_json: bool, pathspecs: tuple[str, ...]) -> None:
     help="Host to bind to.",
 )
 @click.option(
+    "--allowed-host",
+    "allowed_hosts",
+    type=str,
+    multiple=True,
+    help=(
+        "Extra hostname accepted in the Host header (repeatable), e.g. the name a "
+        "reverse proxy serves the dashboard under. localhost, IP literals and a "
+        "named --host are always accepted; other Host values get a 403 "
+        "(DNS-rebinding protection)."
+    ),
+)
+@click.option(
     "--output",
     type=click.Path(),
     default=None,
@@ -429,6 +452,7 @@ def serve(
     workspace: str,
     port: int,
     host: str,
+    allowed_hosts: tuple[str, ...],
     output: str | None,
     org_config: str | None,
 ) -> None:
@@ -446,7 +470,18 @@ def serve(
     site = Path(output) if output else None
     org = Path(org_config) if org_config else None
 
-    app = create_app(ws, site_dir=site, org_config=org)
+    for name in allowed_hosts:
+        # A URL or a wildcard would be stored as a name no request ever matches.
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*(:\d+)?", name):
+            raise click.BadParameter(
+                f"{name!r} is not a hostname; pass only the name, e.g. dash.example.com",
+                param_hint="--allowed-host",
+            )
+
+    try:
+        app = create_app(ws, site_dir=site, org_config=org, allowed_hosts=[host, *allowed_hosts])
+    except ImportError as e:
+        raise click.ClickException(str(e)) from e
     click.echo(f"Serving dashboard at http://{host}:{port}")
     click.echo(f"  Workspace: {ws.resolve()}")
     click.echo(f"  API: http://{host}:{port}/api/status")

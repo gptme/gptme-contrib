@@ -249,6 +249,31 @@ def test_publish_summary_reports_a_refusal(monkeypatch):
     assert rc.publish_summary("a/b", "v1", " - a") == (False, "HTTP 403")
 
 
+@pytest.mark.parametrize(
+    "stderr, refused",
+    [
+        ("HTTP 404: Not Found (https://api.github.com/repos/a/b/releases/1)", True),
+        ("HTTP 403: Resource not accessible by personal access token", True),
+        ("HTTP 403: API rate limit exceeded for user ID 1.", False),
+        ("HTTP 502", False),
+    ],
+)
+def test_publish_summary_tells_no_write_access_from_a_bad_moment(
+    monkeypatch, stderr, refused
+):
+    def fake_run(cmd, **kw):
+        if "edit" in cmd:
+            raise subprocess.CalledProcessError(1, cmd, stderr=stderr)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"body": ""}), "")
+
+    monkeypatch.setattr(rc.subprocess, "run", fake_run)
+    if refused:
+        with pytest.raises(rc.SummaryRefused, match=stderr[:8]):
+            rc.publish_summary("a/b", "v1", " - a")
+    else:
+        assert rc.publish_summary("a/b", "v1", " - a") == (False, stderr)
+
+
 # --- the announcer --------------------------------------------------------
 
 
@@ -413,6 +438,43 @@ def test_trouble_with_the_copy_alarms_once_not_for_two_weeks(run):
     assert run(broken, 8)[0] == 0  # announced, and the trouble is known
 
 
+def test_rate_limit_after_the_announcement_is_not_news(run):
+    limited = rc.RateLimited("gh api x: gh: API rate limit exceeded (HTTP 403)")
+    assert run(limited, 9)[0] == 1  # not announced yet: the editor's text was lost
+    assert run(None, 9)[0] == 0
+    assert run(limited, 9)[0] == 0  # announced: a blip, not a broken file
+    broken = rc.CopyUnavailable("gh api x: HTTP 404")
+    assert run(broken, 10)[0] == 1
+    assert run(limited, 11)[0] == 0
+    assert run(broken, 12)[0] == 0  # the blip did not forget that this is known
+
+
+def test_rate_limit_at_the_deadline_does_not_lose_the_editors_text(run):
+    limited = rc.RateLimited("gh api x: gh: API rate limit exceeded (HTTP 403)")
+    assert run(limited, 6.5)[:2] == (1, [])
+    code, posts, _ = run(rc.ReleaseCopy(post="The editor's words."), 7)
+    assert code == 0 and posts[0].startswith("The editor's words.")
+
+
+def test_rate_limit_never_holds_a_release_for_good(run):
+    limited = rc.RateLimited("gh api x: gh: API rate limit exceeded (HTTP 403)")
+    assert run(limited, 7.9)[1] == []
+    assert len(run(limited, 8.1)[1]) == 2  # the default line, and the link
+
+
+def test_only_githubs_answer_counts_as_a_rate_limit(monkeypatch):
+    name = "a-b-v1.md"
+    limit = "gh: API rate limit exceeded for user ID 1. (HTTP 403)"
+    _gh(monkeypatch, {f"{FOLDER}/{name}": (1, limit)})
+    with pytest.raises(rc.RateLimited):
+        rc.fetch_copy("o/shared:editorial/releases", "a/b", "v1")
+    # The editor's own words about rate limits are a broken file, not a refusal.
+    _gh(monkeypatch, {f"{FOLDER}/{name}": (0, "## Rate limits\n\nx\n")})
+    with pytest.raises(rc.CopyUnavailable) as caught:
+        rc.fetch_copy("o/shared:editorial/releases", "a/b", "v1")
+    assert not isinstance(caught.value, rc.RateLimited)
+
+
 def test_a_late_summary_that_fails_alarms_once_each_time_it_starts(run, monkeypatch):
     late = rc.ReleaseCopy(summary=" - a")
     assert run(None, 7)[0] == 0
@@ -432,6 +494,34 @@ def test_a_second_kind_of_trouble_alarms_too(run, monkeypatch):
     assert run(long, 8)[0] == 0
     monkeypatch.setattr(ra, "publish_summary", lambda *a: (False, "HTTP 403"))
     assert [run(long, hours)[0] for hours in (9, 10)] == [1, 0]
+
+
+def test_alternating_kinds_of_trouble_alarm_once_each(run, monkeypatch):
+    late = rc.ReleaseCopy(summary=" - a")
+    broken = rc.CopyUnavailable("gh api x: HTTP 502")
+    assert run(None, 7)[0] == 0
+    monkeypatch.setattr(ra, "publish_summary", lambda *a: (False, "HTTP 502"))
+    copies = [late, broken, late, broken, late]
+    assert [run(copy, 9)[0] for copy in copies] == [1, 1, 0, 0, 0]
+
+
+def test_a_refused_summary_is_reported_once_and_not_tried_again(
+    run, monkeypatch, capsys
+):
+    late = rc.ReleaseCopy(summary=" - a")
+    tries = []
+
+    def refuse(*args):
+        tries.append(args)
+        raise rc.SummaryRefused("HTTP 404: Not Found")
+
+    monkeypatch.setattr(ra, "publish_summary", refuse)
+    # The refusal comes while the release still waits for its post.
+    assert [run(late, hours)[0] for hours in (1, 2)] == [1, 0]
+    code, posts, _ = run(late, 7)
+    assert code == 0 and len(posts) == 2 and len(tries) == 1
+    assert _record()["summary_refused"] == "HTTP 404: Not Found"
+    assert "refused: HTTP 404: Not Found" in capsys.readouterr().out
 
 
 def test_until_the_release_is_announced_trouble_fails_every_run(run):

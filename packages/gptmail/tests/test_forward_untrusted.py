@@ -192,6 +192,31 @@ def test_auth_failed_allowlisted_sender_is_forwarded_with_its_banner(tmp_path, e
     assert "dmarc=fail" in recorder.sent[0][2]
 
 
+def test_auth_failed_own_address_sender_is_forwarded_with_its_banner(tmp_path, env):
+    _write(
+        tmp_path,
+        "forged-own.md",
+        f"Agent <{AGENT}>",
+        extra="Authentication-Results: mx.example; dmarc=fail header.from=example.org\n",
+    )
+    _write(
+        tmp_path,
+        "authentic-own.md",
+        f"Agent <{AGENT}>",
+        extra="Authentication-Results: mx.example; spf=pass; dmarc=pass\n",
+    )
+    code, out, recorder = _run(tmp_path)
+    assert code == 0
+    assert "[auth failed]" in out and BODY_MARKER not in out
+    assert [s[1] for s in recorder.sent] == ["[AUTH-FAILED FWD] Subject of forged-own.md"]
+    body = recorder.sent[0][2]
+    assert "dmarc=fail" in body
+    # Own-address banner, not the allowlisted-sender one (the agent's own
+    # address is not on EMAIL_ALLOWLIST and a Gmail alias hint would mislead).
+    assert "own address" in body
+    assert "which IS" not in body and "Send mail as" not in body
+
+
 def test_auth_failed_mail_already_replied_is_skipped(tmp_path, env):
     _write(
         tmp_path,
@@ -967,6 +992,36 @@ def test_unattempted_old_mail_still_ages_out(tmp_path, env):
     assert recorder.sent == []
 
 
+@pytest.mark.parametrize(
+    "sender",
+    [
+        f"{OPERATOR}, stranger@evil.example",  # two addresses, first is allowlisted
+        "stranger@evil.example, other@evil.example",
+        "",  # empty From (e.g. the stored form of a duplicated From header)
+        "Mallory <mallory>",  # no domain
+        "undisclosed",
+        "a@b@evil.example",
+        "@evil.example",
+        "user@",
+        f"{OPERATOR}, ,",  # check-unreplied counts the empty entries
+    ],
+)
+def test_from_that_is_not_exactly_one_mailbox_is_forwarded(env, tmp_path, sender):
+    """check-unreplied skips such mail, so it must reach the operator instead."""
+    _write(tmp_path, "malformed.md", sender)
+    code, out, rec = _run(tmp_path)
+    assert code == 0
+    assert len(rec.sent) == 1
+    assert rec.sent[0][0] == OPERATOR
+    assert BODY_MARKER not in out
+
+
+def test_single_allowlisted_from_is_still_skipped(env, tmp_path):
+    _write(tmp_path, "ok.md", OPERATOR)
+    _, _, rec = _run(tmp_path)
+    assert rec.sent == []
+
+
 def test_stale_failed_rows_do_not_resurrect_old_mail(tmp_path, env):
     """Failures older than the window (e.g. a pre-#3097 ledger) stay aged out."""
     import os
@@ -990,3 +1045,31 @@ def test_stale_failed_rows_do_not_resurrect_old_mail(tmp_path, env):
     recorder = Recorder()
     assert mod.forward_untrusted(tmp_path, send=recorder, echo=lambda _: None) == 0
     assert recorder.sent == []
+
+
+@pytest.mark.parametrize("quarantined", [False, True])
+def test_sender_chosen_values_cannot_block_the_last_notice(tmp_path, env, quarantined):
+    """A secret-shaped Message-ID is also in the file name; the operator still hears."""
+    to = AGENT
+    if quarantined:
+        env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "canary+x@example.com")
+        to = "canary+x@example.com"
+    token = "SECRETSHAPED"
+    _write(tmp_path, f"{token}.md", f"{token}@example.net", to=to)
+    delivered: list[str] = []
+
+    def send(workspace, agent_email, to, subject, body):
+        if token in body:
+            raise ValueError("outbound secret gate")
+        delivered.append(body)
+        return "draft-notice"
+
+    for _ in range(3 * mod.MAX_DELIVERY_ATTEMPTS):
+        mod.forward_untrusted(tmp_path, max_age_days=None, send=send, echo=lambda _: None)
+
+    assert len(delivered) == 1
+    row = mod._ledger_rows(tmp_path / mod.DEFAULT_LEDGER)[-1]
+    assert row["status"] == ("quarantined" if quarantined else "failure-notice")
+    assert f'"ref": "{row["ref"]}"' in delivered[0].replace("&quot;", '"')
+    assert str(mod.DEFAULT_LEDGER) in delivered[0]
+    assert token in row["source_file"]

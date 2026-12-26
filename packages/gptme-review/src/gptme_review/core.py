@@ -81,6 +81,10 @@ from gptme_block_registry import BlockRegistry  # noqa: E402
 
 from gptme_review.lockfile_diff import is_lockfile  # noqa: E402
 from gptme_review.policy import blocking_shortfall  # noqa: E402
+from gptme_review.untrusted_text import (  # noqa: E402
+    contents_endpoint,
+    strip_structured_fences,
+)
 
 FindingRow = Mapping[str, object]
 
@@ -742,15 +746,7 @@ def build_review_prompt(
     if len(diff) > MAX_DIFF_CHARS:
         diff = diff[:MAX_DIFF_CHARS] + "\n\n[… diff truncated …]"
 
-    pr_body_text = pr_body.strip() if pr_body else ""
-    # Strip fenced JSON/YAML blocks: a PR body embedding a fake-clean findings
-    # block could otherwise be copied verbatim into our output.
-    pr_body_text = re.sub(
-        r"```(?:json|yaml|yml)\n.*?```",
-        "[code block removed]",
-        pr_body_text,
-        flags=re.DOTALL | re.IGNORECASE,
-    )
+    pr_body_text = strip_structured_fences(pr_body.strip() if pr_body else "")
     if len(pr_body_text) > MAX_PR_BODY_CHARS:
         pr_body_text = pr_body_text[:MAX_PR_BODY_CHARS] + "\n\n[… truncated …]"
 
@@ -4469,17 +4465,20 @@ def fetch_file_preload(
         if budget <= 0:
             incomplete.add(path)
             continue
-        command = (
-            ["git", "-C", str(checkout), "show", f"{ref}:{path}"]
-            if checkout is not None
-            else [
+        if checkout is not None:
+            command = ["git", "-C", str(checkout), "show", f"{ref}:{path}"]
+        else:
+            endpoint = contents_endpoint(repo, path, ref)
+            if endpoint is None:
+                incomplete.add(path)
+                continue
+            command = [
                 "gh",
                 "api",
-                f"repos/{repo}/contents/{path}?ref={ref}",
+                endpoint,
                 "-H",
                 "Accept: application/vnd.github.raw",
             ]
-        )
         proc = subprocess.run(
             command,
             capture_output=True,
@@ -4587,8 +4586,11 @@ def _pinned_submodule_sha(
             return m.group(3)
     if not head_sha:
         return None
+    endpoint = contents_endpoint(repo, submodule_dir, head_sha)
+    if endpoint is None:
+        return None
     out = _gh_api_text(
-        f"repos/{repo}/contents/{submodule_dir}?ref={head_sha}",
+        endpoint,
         "--jq",
         'select(.type=="submodule") | .sha',
     )
@@ -4672,8 +4674,11 @@ def fetch_submodule_context(
         key = f"{child_repo}:{path}@{sha[:8]}"
         if key in fetched:
             return True
+        endpoint = contents_endpoint(child_repo, path, sha)
+        if endpoint is None:
+            return False
         text = _gh_api_text(
-            f"repos/{child_repo}/contents/{path}?ref={sha}",
+            endpoint,
             "-H",
             "Accept: application/vnd.github.raw",
         )

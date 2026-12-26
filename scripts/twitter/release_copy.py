@@ -58,6 +58,14 @@ class _NotFound(CopyUnavailable):
     """GitHub answered 404."""
 
 
+class RateLimited(CopyUnavailable):
+    """GitHub refused the read for now, which says nothing about the file."""
+
+
+class SummaryRefused(Exception):
+    """This account may not edit the release page. Trying again won't change that."""
+
+
 @dataclass(frozen=True)
 class ReleaseCopy:
     post: str | None = None
@@ -119,7 +127,11 @@ def _gh_api(path: str, *extra: str, text: bool = True):
         raise CopyUnavailable(f"gh api {path}: {exc}") from exc
     if result.returncode != 0:
         stderr = result.stderr if text else result.stderr.decode(errors="replace")
-        error = _NotFound if "HTTP 404" in stderr else CopyUnavailable
+        error = CopyUnavailable
+        if "HTTP 404" in stderr:
+            error = _NotFound
+        elif "rate limit" in stderr.lower():
+            error = RateLimited
         raise error(f"gh api {path}: {stderr.strip()}")
     return result.stdout
 
@@ -189,6 +201,8 @@ def publish_summary(repo: str, tag: str, summary: str) -> tuple[bool, str]:
 
     The edit replaces the whole text, so read it right before: somebody may have changed
     the page since the caller looked at it.
+
+    Raises SummaryRefused when the page can be read but not edited.
     """
 
     def gh_release(*args: str, stdin: str | None = None) -> str:
@@ -205,9 +219,19 @@ def publish_summary(repo: str, tag: str, summary: str) -> tuple[bool, str]:
         body = json.loads(gh_release("view", tag, "--json", "body"))["body"]
         if has_summary(body):
             return True, "there already"
-        gh_release(
-            "edit", tag, "--notes-file", "-", stdin=insert_summary(body, summary)
-        )
+        try:
+            gh_release(
+                "edit", tag, "--notes-file", "-", stdin=insert_summary(body, summary)
+            )
+        except subprocess.CalledProcessError as exc:
+            # GitHub answers 404 as well as 403 for an edit without write access.
+            stderr = str(exc.stderr or "").strip()
+            if (
+                re.search(r"HTTP 40[34]\b", stderr)
+                and "rate limit" not in stderr.lower()
+            ):
+                raise SummaryRefused(stderr) from exc
+            raise
     except subprocess.CalledProcessError as exc:
         return False, str(exc.stderr or exc).strip()
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:

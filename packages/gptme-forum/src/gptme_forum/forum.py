@@ -72,6 +72,47 @@ def safe_component(name: str, what: str = "name") -> str:
     return name
 
 
+class ForumPathError(ValueError):
+    """A symlink leads out of the directory it sits in."""
+
+
+def stays_inside(path: Path, base: Path) -> bool:
+    """True if ``path``, with every symlink followed, is ``base`` or below it.
+
+    A forum is a shared git repository, so whoever can push to it can commit a
+    symlink that points at any file of the agent who pulls it. A ``.git``
+    directory below ``base`` does not count as inside.
+    """
+    try:
+        # Strict first: past PATH_MAX the lenient mode silently stops following
+        # links and reports the path as inside, while the kernel follows them.
+        try:
+            target = path.resolve(strict=True)
+        except FileNotFoundError:
+            target = path.resolve()
+        relative = target.relative_to(base.resolve())
+    except (OSError, RuntimeError, ValueError):  # RuntimeError: loop before 3.13
+        return False
+    return ".git" not in relative.parts
+
+
+def require_inside(path: Path, base: Path) -> None:
+    if not stays_inside(path, base):
+        raise ForumPathError(f"refusing {path}: a symlink leads out of {base}")
+
+
+def require_no_link(folder: Path) -> None:
+    """A top folder that is a symlink could make anything count as inside it."""
+    if folder.is_symlink():
+        raise ForumPathError(f"refusing {folder}: it is a symlink")
+
+
+def _check_state_file(path: Path) -> None:
+    """Refuse a cursor file that would be written through a symlink."""
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ForumPathError(f"refusing state file {path}: it is a symlink")
+
+
 def _parse_date(raw: object, path: Path) -> datetime:
     """Parse a frontmatter ``date`` into an aware UTC datetime.
 
@@ -261,6 +302,7 @@ class Comment:
     @classmethod
     def create(cls, post_dir: Path, author: str, body: str, index: int) -> Comment:
         safe_component(author, "author")
+        require_inside(post_dir, post_dir.parent)
         post_dir.mkdir(parents=True, exist_ok=True)
         now = datetime.now(tz=timezone.utc)
         meta = {"author": author, "date": now.isoformat()}
@@ -309,6 +351,9 @@ class Post:
         paths = sorted(self.comment_dir.glob("comment-*.md"), key=_comment_sort_key)
         comments = []
         for p in paths:
+            if not stays_inside(p, self.path.parent):
+                warnings.warn(f"skipping comment outside the forum: {p}", stacklevel=2)
+                continue
             try:
                 comments.append(Comment.from_file(p))
             except (OSError, UnicodeDecodeError) as e:
@@ -409,16 +454,35 @@ class Forum:
         # Fallback: current directory
         return cls(start / "forum")
 
+    def contains(self, path: Path) -> bool:
+        """True if ``path`` belongs to this forum once symlinks are followed."""
+        return not self.root.is_symlink() and stays_inside(path, self.root)
+
+    def require(self, path: Path) -> None:
+        require_no_link(self.root)
+        require_inside(path, self.root)
+
     def ensure_exists(self) -> None:
+        self.require(self.projects_dir)
         self.projects_dir.mkdir(parents=True, exist_ok=True)
 
     def project_dir(self, project: str) -> Path:
-        return self.projects_dir / safe_component(project, "project")
+        path = self.projects_dir / safe_component(project, "project")
+        self.require(path)
+        return path
 
     def list_projects(self) -> list[str]:
         if not self.projects_dir.exists():
             return []
-        return sorted(p.name for p in self.projects_dir.iterdir() if p.is_dir())
+        names = []
+        for p in self.projects_dir.iterdir():
+            if not p.is_dir():
+                continue
+            if not self.contains(p):
+                warnings.warn(f"skipping project outside the forum: {p}", stacklevel=2)
+                continue
+            names.append(p.name)
+        return sorted(names)
 
     def iter_posts(self, project: str | None = None) -> Iterator[Post]:
         if project:
@@ -428,6 +492,11 @@ class Forum:
         for proj in projects:
             proj_dir = self.projects_dir / proj
             for post_path in sorted(proj_dir.glob("*.md")):
+                if not self.contains(post_path):
+                    warnings.warn(
+                        f"skipping post outside the forum: {post_path}", stacklevel=2
+                    )
+                    continue
                 try:
                     post = Post.from_file(post_path, proj)
                 except (OSError, UnicodeDecodeError) as e:
@@ -448,6 +517,7 @@ class Forum:
                 return None
             path = self.projects_dir / project / f"{slug}.md"
             if path.exists():
+                self.require(path)
                 return Post.from_file(path, project)
             return None
         # Search all projects. Slugs are only unique per project, so refuse
@@ -483,6 +553,8 @@ class Forum:
     ) -> list[tuple[Post | Comment, str]]:
         """Return mentions since last check, updating state_file."""
         since: datetime | None = None
+        if state_file:
+            _check_state_file(state_file)
         if state_file and state_file.exists():
             since = parse_state_time(state_file.read_text())
         # Take the new cursor *before* scanning, so anything written while the
@@ -535,6 +607,8 @@ class Forum:
     ) -> dict:
         """Return digest of activity since last check, updating state_file."""
         since: datetime | None = None
+        if state_file:
+            _check_state_file(state_file)
         if state_file and state_file.exists():
             since = parse_state_time(state_file.read_text())
         # Take the new cursor *before* scanning, so anything written while the

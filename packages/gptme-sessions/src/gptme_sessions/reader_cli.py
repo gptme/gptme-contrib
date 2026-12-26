@@ -28,6 +28,7 @@ from .discovery import (
     session_date_from_path,
 )
 from .active_cli import active
+from .archive_cli import prune_command, seal_command
 from .index_cli import index_commands, records_missing
 
 HARNESS_CHOICES = ["gptme", "claude-code", "codex", "copilot-cli"]
@@ -42,7 +43,10 @@ _DISCOVER_DATE_KEYS = (
     ("agy", "agy"),
 )
 
-_INSTALL_HINT = "Install it with: pip install gptme-session-records"
+_INSTALL_HINT = (
+    "Install it with: pip install "
+    '"git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-session-records"'
+)
 
 # Record/analytics commands provided by gptme-session-records.
 # Kept in sync by tests/test_reader_cli.py.
@@ -729,6 +733,8 @@ def search(
 for _command in index_commands:
     cli.add_command(_command)
 cli.add_command(active)
+cli.add_command(seal_command)
+cli.add_command(prune_command)
 
 
 def main() -> int:

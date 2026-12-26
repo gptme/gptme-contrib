@@ -1,6 +1,7 @@
 """Durable links from recorded realtime tools to their subagent logs."""
 
 import asyncio
+import time
 
 import pytest
 from gptme_voice.realtime.tool_bridge import GptmeToolBridge
@@ -772,3 +773,75 @@ def test_local_disconnect_failure_still_archives_and_releases_active_leg(
         assert server._load_recent_call("local") is not None
 
     asyncio.run(scenario())
+
+
+async def _dispatch_and_finish(execute, *, cancel=False):
+    """Dispatch a subagent call, let its task end, return the tool-call record."""
+    bridge = GptmeToolBridge()
+    bridge._execute = execute
+    result = await bridge.handle_function_call("subagent", {"task": "q"})
+    item = bridge.get_tool_calls()[0]
+    assert item["status"] == "in_progress"
+    pending = bridge._pending_tasks[result["task_id"]]
+    if cancel:
+        await asyncio.sleep(0.01)  # a caller cancels a task that is running
+        pending.task.cancel()
+    try:
+        await pending.task
+    except asyncio.CancelledError:
+        pass
+    return bridge.get_tool_calls()[0]
+
+
+@pytest.mark.parametrize(
+    ("returncode", "success", "status"),
+    [(0, True, "ok"), (1, False, "error"), (124, False, "timed_out")],
+)
+def test_dispatched_subagent_record_takes_the_task_outcome(returncode, success, status):
+    from gptme_voice.realtime.tool_bridge import ToolResult
+
+    async def execute(task, *, on_completed=None, **kwargs):
+        await asyncio.sleep(0.05)
+        if on_completed:
+            on_completed(returncode, time.monotonic())
+        return ToolResult(success=success, output="answer", error="boom")
+
+    item = asyncio.run(_dispatch_and_finish(execute))
+    assert item["status"] == status
+    assert item["duration_s"] >= 0.05
+
+
+def test_cancelled_subagent_record_reads_cancelled():
+    async def execute(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    item = asyncio.run(_dispatch_and_finish(execute, cancel=True))
+    assert item["status"] == "cancelled"
+
+
+def test_record_of_a_raising_lookup_runner_reads_error():
+    async def runner(*args, **kwargs):
+        raise RuntimeError("conversation is gone")
+
+    async def scenario():
+        bridge = GptmeToolBridge(lookup_runner=runner)
+        result = await bridge.handle_function_call("subagent", {"task": "q"})
+        task = bridge._pending_tasks[result["task_id"]].task
+        with pytest.raises(RuntimeError):
+            await task
+        return bridge.get_tool_calls()[0]
+
+    assert asyncio.run(scenario())["status"] == "error"
+
+
+def test_record_of_a_subagent_cancelled_before_it_starts_reads_cancelled():
+    async def scenario():
+        bridge = GptmeToolBridge()
+        result = await bridge.handle_function_call("subagent", {"task": "q"})
+        task = bridge._pending_tasks[result["task_id"]].task
+        task.cancel()  # its coroutine has not run yet
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return bridge.get_tool_calls()[0]
+
+    assert asyncio.run(scenario())["status"] == "cancelled"

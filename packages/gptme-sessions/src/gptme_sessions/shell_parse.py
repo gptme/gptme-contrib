@@ -835,6 +835,13 @@ def _is_redirect_amp(tokens: list[str], i: int) -> bool:
 
 
 _PR_CREATE_WRAPPER = "safe-pr-create.sh"
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# git subcommands that report refs and paths, never a line that is only a PR URL.
+_GIT_NO_URL_LINE = frozenset(
+    {"add", "branch", "checkout", "commit", "fetch", "push", "rebase", "rm", "status"}
+)
+# ...unless an option runs a command or prints text of the caller's choice.
+_GIT_ARBITRARY_OUTPUT = ("--exec", "--format", "--receive-pack", "--upload-pack")
 # Pipes that only trim the creation output (`... 2>&1 | tail -3`).
 _OUTPUT_TRIMMERS = ("tail", "head", "cat")
 _TRIMMER_VALUE_OPTS = {
@@ -883,15 +890,112 @@ def _trimmer_uses_stdin_only(trimmer: str, args: list[str]) -> bool:
     return True
 
 
+def _join_lines(command: str) -> str:
+    """Join backslash-newlines and drop comments, both only where bash does.
+
+    shlex's own comment handling also eats the newline that ends the comment,
+    which would turn the next command into arguments of the one before it.
+    """
+    out: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if ch == "\\" and quote != "'":
+            if command[i + 1 : i + 2] != "\n":
+                out.append(command[i : i + 2])
+            i += 2
+            continue
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "#" and (not out or out[-1] in tuple(" \t\r\n;&|()<>")):
+            end = command.find("\n", i)
+            if end < 0:
+                break
+            i = end
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _raw_tokens(command: str) -> list[str]:
     """Tokens with quotes and backslashes kept, to tell a quoted ``'>f'`` from a redirect."""
     try:
         lexer = shlex.shlex(command, posix=False, punctuation_chars=";&|()\n")
+        lexer.commenters = ""
         lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         return list(lexer)
     except ValueError:
         return []
+
+
+def _has_substitution(token: str) -> bool:
+    """A substitution runs a command of its own, which can write to stderr."""
+    return "$(" in token or "`" in token
+
+
+def _is_arbitrary_output_option(arg: str) -> bool:
+    """True for these options and every abbreviation git accepts (``--form=...``)."""
+    name = arg.split("=", 1)[0]
+    return len(name) > 2 and any(opt.startswith(name) for opt in _GIT_ARBITRARY_OUTPUT)
+
+
+def _is_silent_step(step: list[str]) -> bool:
+    """True when one simple command cannot print a line that is only a PR URL."""
+    if any(
+        token.strip("\n") in ("|", "&", "|&") and not _is_redirect_amp(step, i)
+        for i, token in enumerate(step)
+    ) or any(token in ("(", ")") or _paren_delta(token) for token in step):
+        return False
+    if any(_has_substitution(token) for token in step):
+        return False
+    while step and _ASSIGNMENT.match(step[0]):
+        if step[0].startswith("GIT_"):
+            return False  # GIT_SSH_COMMAND and others name a program to run
+        step = step[1:]
+    if not step or step == ["true"]:
+        return True
+    if step[0] == "cd":
+        return len(step) == 2
+    if step[0] != "git":
+        return False
+    args = step[1:]
+    while len(args) > 2 and args[0] == "-C":
+        args = args[2:]
+    if args == ["remote", "-v"]:  # "name<TAB>url (fetch)"; get-url prints a bare URL
+        return True
+    if args[:1] == ["rebase"] and any(arg.startswith("-") for arg in args):
+        return False  # -x/--exec, also clustered as -fx, runs a command
+    return (
+        bool(args)
+        and args[0] in _GIT_NO_URL_LINE
+        and not any(_is_arbitrary_output_option(arg) for arg in args[1:])
+    )
+
+
+def _only_silent_steps(prefix: list[str]) -> bool:
+    """True when everything before the create is a silent step that lets it run.
+
+    ``STEP || create`` is refused: the create runs only when STEP fails, so a
+    successful command with no output would not show that it ran.
+    """
+    if not prefix:
+        return True
+    if prefix[-1].strip("\n") not in ("", ";", "&&"):
+        return False
+    step: list[str] = []
+    for token in prefix:
+        if token.strip("\n") in ("", ";", "&&", "||"):
+            if not _is_silent_step(step):
+                return False
+            step = []
+        else:
+            step.append(token)
+    return True
 
 
 def has_pr_create_command(command: str) -> bool:
@@ -900,8 +1004,10 @@ def has_pr_create_command(command: str) -> bool:
     Heredocs and mixed-command output cannot establish which command produced
     a URL. Prefer missing ambiguous evidence to crediting a read-only lookup.
     """
+    command = _join_lines(command)
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+        lexer.commenters = ""
         lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         tokens = list(lexer)
@@ -925,15 +1031,18 @@ def has_pr_create_command(command: str) -> bool:
             width = pos - index + 1
         else:
             continue
-        # Only a silent directory change may precede creation. Arbitrary prior
-        # commands can print existing PR URLs into the same successful result.
-        prefix = tokens[:index]
-        if prefix and not (
-            len(prefix) == 3
-            and prefix[0] == "cd"
-            and prefix[1].startswith("/")
-            and prefix[2] in (";", "&&", "\n")
+        # Only silent steps (cd, assignments, git add/commit/push) may precede
+        # creation. Arbitrary prior commands can print existing PR URLs into the
+        # same successful result.
+        # ``NAME=value`` words before the command only set its environment.
+        start = index
+        while (
+            start
+            and _ASSIGNMENT.match(tokens[start - 1])
+            and not _has_substitution(tokens[start - 1])
         ):
+            start -= 1
+        if not _only_silent_steps(tokens[:start]):
             continue
         end = index + width
         while end < len(tokens) and (

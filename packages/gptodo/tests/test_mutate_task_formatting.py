@@ -3,7 +3,8 @@
 from datetime import datetime
 from pathlib import Path
 
-from gptodo.frontmatter_compat import frontmatter, render_update
+import pytest
+from gptodo.frontmatter_compat import frontmatter, loads as compat_loads, render_update
 from gptodo.lifecycle import mutate_task
 
 TASK = (
@@ -83,3 +84,110 @@ def test_new_datetime_value_uses_iso_separator() -> None:
     new = frontmatter.loads(raw)
     new.metadata["waiting_since"] = datetime.fromisoformat("2026-11-25T04:00:00+00:00")
     assert "waiting_since: 2026-11-25T04:00:00+00:00" in render_update(raw, old, new)
+
+
+HEAD = "---\nstate: todo\ncreated: 2026-01-01T00:00:00+00:00\n---"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "\n    indented code\n\n- [ ] first step\n",
+        "\n\t- [ ] first step\n",
+        "\n\n\n# T\n\n- [ ] first step  \n\n\n",
+        "\n# T\n- [ ] first step",
+    ],
+    ids=["indented-code", "tab-item", "trailing-blank-lines", "no-final-newline"],
+)
+def test_subtask_edit_changes_only_its_line(tmp_path: Path, body: str) -> None:
+    path = _write(tmp_path, HEAD + body)
+    mutate_task(path, [("set_subtask", "first step", "done")])
+    assert path.read_text(encoding="utf-8") == HEAD + body.replace("[ ]", "[x]")
+
+
+@pytest.mark.parametrize(
+    ("body", "new"),
+    [
+        ("\n    indented code\n\nlast line   \n\n", "# New"),
+        ("\n    indented code\n", "# New"),
+        ("\n  - [ ] a\n  - [ ] b   \n", "- [ ] x\n- [ ] y"),
+    ],
+    ids=["shorter", "same-length", "same-length-list"],
+)
+def test_replaced_body_does_not_inherit_the_old_edges(tmp_path: Path, body: str, new: str) -> None:
+    path = _write(tmp_path, HEAD + body)
+    mutate_task(path, [("set_body", "", new)])
+    assert path.read_text(encoding="utf-8") == HEAD + "\n\n" + new + "\n"
+
+
+@pytest.mark.parametrize(
+    "change", [("set", "priority", "high"), ("set_subtask", "first step", "done")]
+)
+def test_edit_keeps_crlf(tmp_path: Path, change: tuple[str, str, str]) -> None:
+    raw = (HEAD + "\n\n- [ ] first step\n").replace("\n", "\r\n").encode()
+    path = tmp_path / "task.md"
+    path.write_bytes(raw)
+    mutate_task(path, [change])
+    written = path.read_bytes()
+    assert written != raw
+    assert written.count(b"\n") == written.count(b"\r\n") > 0
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "\n    indented code\n\n- [ ] first step\n",
+        "\n\n\n# T\n\n- [ ] first step  \n\n\n",
+    ],
+    ids=["indented-code", "trailing-blank-lines"],
+)
+def test_fallback_loader_keeps_body_edges(body: str) -> None:
+    # The fallback loader does not strip the body, unlike python-frontmatter.
+    raw = HEAD + body
+    old = compat_loads(raw)
+    new = compat_loads(raw)
+    new.content = old.content.replace("[ ]", "[x]")
+    assert render_update(raw, old, new, in_place=True) == HEAD + body.replace("[ ]", "[x]")
+
+
+@pytest.mark.parametrize(
+    ("new", "expected"),
+    [
+        ("# New\n", "\n\n# New\n"),
+        ("# New", "\n\n# New\n"),
+        ("    code\n", "\n\n    code\n"),
+        ("\n# New\n", "\n\n# New\n"),
+        ("    indented code\n\nnew last\n", "\n    indented code\n\nnew last\n"),
+        ("# New\n\nlast line\n", "\n\n# New\n\nlast line   \n\n"),
+    ],
+    ids=["newline", "no-newline", "indent", "leading-newline", "same-first", "same-last"],
+)
+def test_fallback_loader_replaced_body_keeps_its_own_edges(new: str, expected: str) -> None:
+    raw = HEAD + "\n    indented code\n\nlast line   \n\n"
+    post = compat_loads(raw)
+    post.content = new
+    assert render_update(raw, compat_loads(raw), post) == HEAD + expected
+
+
+@pytest.mark.parametrize("loads", [frontmatter.loads, compat_loads], ids=["default", "fallback"])
+def test_both_loaders_replace_a_body_alike(loads) -> None:
+    raw = HEAD + "\n\n\n# Old\n\nlast line   \n\n"
+    post = loads(raw)
+    post.content = "\n# Old\n\nnew\n\nlast line\n"
+    assert render_update(raw, loads(raw), post) == (HEAD + "\n\n\n# Old\n\nnew\n\nlast line   \n\n")
+
+
+@pytest.mark.parametrize("loads", [frontmatter.loads, compat_loads], ids=["default", "fallback"])
+def test_both_loaders_keep_the_indent_of_an_unchanged_first_line(loads) -> None:
+    raw = HEAD + "\n    indented code\n\nlast line   \n\n"
+    post = loads(raw)
+    post.content = "    indented code\n\nnew last\n"
+    assert render_update(raw, loads(raw), post) == HEAD + "\n    indented code\n\nnew last\n"
+
+
+@pytest.mark.parametrize("loads", [frontmatter.loads, compat_loads], ids=["default", "fallback"])
+def test_both_loaders_keep_the_indent_when_the_body_is_built_from_the_old_one(loads) -> None:
+    raw = HEAD + "\n    indented code\n\nlast\n"
+    post = loads(raw)
+    post.content = post.content.rstrip() + "\n\nmore\n"
+    assert render_update(raw, loads(raw), post) == HEAD + "\n    indented code\n\nlast\n\nmore\n"

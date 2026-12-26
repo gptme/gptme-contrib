@@ -159,7 +159,8 @@ _guard_protected_history() (
 
     # Inspect the stored history and avoid requesting configured object IDs from
     # a promisor remote when the hook is used from a partial clone.
-    export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
+    export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
+    export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
     shallow=$(git rev-parse --is-shallow-repository) || return 1
     while IFS= read -r root; do
         if [[ ! "$root" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
@@ -857,6 +858,11 @@ fi
 # blocks the push, any other status is allowed. Machine-wide config, never read
 # from the pushed repository (see the SECURITY note above). Unset: no-op.
 # Bypass for a false positive: SKIP_PUBLIC_TEXT_CHECK=1.
+#
+# `git config --global --add pre-push.publicUpstream OWNER/REPO` names a public
+# repository. What GitHub serves as its master/main right now is already
+# published, so it is not scanned again: a fork that lags behind its upstream
+# would otherwise be refused over somebody else's merged text.
 _text_checker="$(git config --global --get pre-push.publicTextChecker 2>/dev/null || true)"
 _text_repo=""
 # Parse the authority before matching: a GitHub-looking path on another forge
@@ -879,8 +885,45 @@ _text_host="$(printf '%s' "$_text_host" | tr '[:upper:]' '[:lower:]')"
 if [[ "$_text_host" =~ ^(github\.com|ssh\.github\.com)(:[0-9]+)?$ ]]; then
     _text_repo="$(printf '%s' "$_text_path" | sed -E 's#^/+##; s#/+$##; s#\.git$##')"
 fi
+
+# Ask GitHub itself: the pushed repository's remote URLs and tracking refs
+# cannot prove prior publication. `env -i` outside any repository keeps URL
+# rewrites, credentials and local config out of the request. The git protocol,
+# not api.github.com: anonymous API calls share 60 an hour per address, and on a
+# busy machine that budget is always spent. A missing tool, a failed lookup or a
+# tip that is not here leaves the commits in the normal scan. Never fetches.
+_public_upstream_refs() {
+    local upstreams slug tips oid ref
+    upstreams="$(git config --global --get-all pre-push.publicUpstream 2>/dev/null |
+        tr '[:upper:]' '[:lower:]')"
+    [ -n "$upstreams" ] || return 0
+    command -v timeout >/dev/null 2>&1 || return 0
+    while IFS= read -r slug; do
+        [[ "$slug" =~ ^[a-z0-9_-]+/[a-z0-9_.-]+$ ]] || continue
+        tips="$(env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 \
+            GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+            timeout 5 git -C / -c http.followRedirects=false ls-remote \
+            "https://github.com/$slug" refs/heads/master refs/heads/main \
+            2>/dev/null </dev/null)" || continue
+        while read -r oid ref; do
+            [[ "$ref" =~ ^refs/heads/(master|main)$ && "$oid" =~ ^[0-9a-f]{40,64}$ ]] || continue
+            GIT_NO_LAZY_FETCH=1 git cat-file -e "$oid^{commit}" 2>/dev/null || continue
+            printf '%s\n' "$oid"
+        done <<< "$tips"
+    done <<< "$upstreams"
+    return 0
+}
+
 if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
     [ "${SKIP_PUBLIC_TEXT_CHECK:-}" != "1" ]; then
+    # Publication evidence applies to immutable objects, not local ancestry
+    # overrides. Only the optional upstream availability check forbids fetching:
+    # the existing patch scan may need promised blobs to inspect pushed text.
+    export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
+    _text_public=()
+    while IFS= read -r _ref; do
+        _text_public+=("$_ref")
+    done < <(_public_upstream_refs)
     for _line in "${STDIN_LINES[@]}"; do
         read -r _l_ref _l_sha _r_ref _r_sha <<< "$_line"
         if [ -z "${_l_sha:-}" ] || [ "$_l_sha" = "$ZERO" ]; then continue; fi
@@ -891,12 +934,17 @@ if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
         if [ "${_r_sha:-$ZERO}" != "$ZERO" ] && git cat-file -e "${_r_sha}^{commit}" 2>/dev/null; then
             _t_range=("$_l_sha" --not "$_r_sha")
         else
-            # Exclude only the destination's tracking refs: commits that live
-            # on another (possibly private) remote are NOT published here.
+            # Exclude the destination's tracking refs, not those of other
+            # remotes: commits that live on another (possibly private) remote
+            # are NOT published here.
             _t_range=("$_l_sha")
             if [ -n "$PUSH_REMOTE_NAME" ]; then
                 _t_range+=(--not "--remotes=${PUSH_REMOTE_NAME}")
             fi
+        fi
+        if [ "${#_text_public[@]}" -gt 0 ]; then
+            # Before the rest: after `--not`, a leading ^ would include them.
+            _t_range=("${_text_public[@]/#/^}" "${_t_range[@]}")
         fi
         # `git log -p` shows no diff for a merge, so text added while
         # resolving a conflict would go unscanned. A remerge diff shows exactly

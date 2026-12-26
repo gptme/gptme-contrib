@@ -1,0 +1,137 @@
+# Isolated issue-resolver workflow (template).
+#
+# Generation job (no GitHub write token, sandboxed agent, scoped provider proxy)
+#   -> artifact (patch.diff + status.json only)
+#   -> publisher job (write token, persist-credentials: false, patch as data).
+#
+# To use: copy into .github/workflows/ of the target repository, set
+# PIN-TOOLS-SHA to a gptme-contrib commit containing scripts/github_isolated_resolver
+# (the tools are checked out at that pinned commit, outside the target, so the
+# target cannot change them), add the ISOLATED_RESOLVER_SCOPED_INFERENCE_KEY
+# secret (a dedicated, provider-side spend-limited key) and enable "Allow GitHub
+# Actions to create and approve pull requests" in the repository settings.
+name: gptme isolated resolve
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  generate:
+    if: >-
+      !github.event.issue.pull_request
+      && startsWith(github.event.comment.body, '/gptme-resolve')
+      && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-24.04
+    # Job-level, so only runs that pass the `if:` join the group: an unrelated
+    # comment cannot cancel a pending authorized run.
+    concurrency:
+      group: gptme-bot-resolve-generate-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    steps:
+      - name: Check out the target at the trigger commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+        with:
+          ref: ${{ github.sha }}
+          path: target
+          persist-credentials: false
+      - name: Check out the trusted tools (outside the target)
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+        with:
+          repository: gptme/gptme-contrib
+          ref: PIN-TOOLS-SHA
+          path: contrib
+          persist-credentials: false
+      - name: Install bubblewrap and the agent under /usr (visible read-only in the sandbox)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap
+          # A venv under /usr/local/lib: visible read-only in the sandbox, and no
+          # conflict with Debian-managed packages (pip --prefix hit both).
+          sudo python3 -m venv /usr/local/lib/isolated-resolver-agent
+          # Hash-locked, wheels only, no resolution: the trusted contrib checkout
+          # carries agent-requirements.txt (uv pip compile --generate-hashes,
+          # py3.12 manylinux_2_39, 7-day --exclude-newer cooldown).
+          sudo /usr/local/lib/isolated-resolver-agent/bin/pip install -q --require-hashes \
+            --no-deps --only-binary :all: -r contrib/scripts/github_isolated_resolver/agent-requirements.txt
+      # Measured 2026-12-09 on GitHub-hosted runners: ubuntu-24.04
+      # ships kernel.apparmor_restrict_unprivileged_userns=1, and bwrap then
+      # fails ("loopback: Failed RTM_NEWADDR: Operation not permitted"). Relax it
+      # on this ephemeral VM only. jobs.py adds --disable-userns, so the agent
+      # still cannot create nested user namespaces. The preflight refuses to start
+      # the agent if the sandbox does not work. Never add an unsandboxed fallback.
+      - name: Allow bwrap user namespaces on this runner VM
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Generate (sandboxed agent, no GitHub token)
+        env:
+          ISOLATED_RESOLVER_UPSTREAM_KEY: ${{ secrets.ISOLATED_RESOLVER_SCOPED_INFERENCE_KEY }}
+          # Example upstream: OpenRouter serves the Anthropic Messages API under /api.
+          # The live smoke used deepseek/deepseek-v4-flash. Use a dedicated key with a
+          # provider-side spend limit; the proxy injects it, the sandbox never sees it.
+          ISOLATED_RESOLVER_UPSTREAM_HOST: openrouter.ai
+          ISOLATED_RESOLVER_UPSTREAM_PATH_PREFIX: /api
+          ISOLATED_RESOLVER_MODELS: deepseek/deepseek-v4-flash
+        run: >-
+          python3 -E -s contrib/scripts/github_isolated_resolver/jobs.py generate
+          --checkout target --base-sha "$GITHUB_SHA" --out artifact
+          --budget 50 --issue-prompt
+          -- /usr/local/lib/isolated-resolver-agent/bin/gptme --non-interactive --no-stream --model "anthropic/$ISOLATED_RESOLVER_MODELS"
+      - name: Upload the artifact (patch and status only)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: isolated-resolver-generation
+          path: |
+            artifact/patch.diff
+            artifact/status.json
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: generate
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: gptme-bot-resolve-publish-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    timeout-minutes: 10
+    steps:
+      - name: Check out the target at the trigger commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+        with:
+          ref: ${{ github.sha }}
+          path: target
+          persist-credentials: false
+      - name: Check out the trusted tools (outside the target)
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+        with:
+          repository: gptme/gptme-contrib
+          ref: PIN-TOOLS-SHA
+          path: contrib
+          persist-credentials: false
+      - name: Download the artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: isolated-resolver-generation
+          path: artifact
+      - name: Publish the bot branch (trigger-derived names only)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -E -s contrib/scripts/github_isolated_resolver/jobs.py publish --checkout target --artifact artifact > publish.json
+      - name: Open or update the PR (trigger-derived title and body)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$(jq -r .status publish.json)" = published ] || exit 0
+          branch=$(jq -r .branch publish.json)
+          jq -r .pr_body publish.json > pr-body.md
+          if [ -z "$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --json number --jq '.[0].number')" ]; then
+            gh pr create --repo "$GITHUB_REPOSITORY" --head "$branch" \
+              --title "$(jq -r .pr_title publish.json)" --body-file pr-body.md
+          fi

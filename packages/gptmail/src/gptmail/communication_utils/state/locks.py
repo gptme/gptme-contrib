@@ -57,7 +57,11 @@ class FileLock:
             # Open file for writing (create if doesn't exist). An error here
             # (EMFILE, EACCES, ...) is not contention and must not be retried as
             # "still locked" — let it propagate.
-            fd = os.open(str(self.lock_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            # In a shared directory another user can swap the lock file: do not
+            # follow a symlink or block on a FIFO, and never truncate, since the
+            # path may be a hard link to a file that matters.
+            flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(str(self.lock_path), flags, 0o600)
             try:
                 # Try to acquire exclusive lock (non-blocking)
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

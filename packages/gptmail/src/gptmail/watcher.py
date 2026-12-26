@@ -16,12 +16,11 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping
-from email.parser import HeaderParser
 from pathlib import Path
 
 from gptmail.communication_utils.private_io import open_private
 from gptmail.communication_utils.state.locks import FileLock, LockError
-from gptmail.lib import AgentEmail
+from gptmail.lib import AgentEmail, UnrepliedEmail
 
 # Configuration
 SCRIPT_DIR = Path(__file__).parent
@@ -55,7 +54,6 @@ def _resolve_workspace_dir(
 
 WORKSPACE_DIR = _resolve_workspace_dir()
 EMAIL_DIR = WORKSPACE_DIR / "email"
-INBOX_DIR = EMAIL_DIR / "inbox"
 
 
 def _setup_logging() -> None:
@@ -117,24 +115,6 @@ def sync_emails():
         return False
 
 
-def find_email_file(message_id: str) -> Path | None:
-    """Find the inbox file whose own ``Message-ID`` header is ``message_id``.
-
-    Replies cite the ID in ``In-Reply-To``/``References`` and bodies can quote
-    it, so searching the whole file would pick whichever came first.
-
-    A file can carry several ``Message-ID`` headers (e.g. an imported message
-    that had a duplicate). ``AgentEmail`` lets the last one win while
-    ``HeaderParser.get`` returns the first, so accept any of them.
-    """
-    for f in INBOX_DIR.glob("*.md"):
-        # Parses the header block only, up to the first blank line.
-        own_ids = HeaderParser().parsestr(f.read_text()).get_all("Message-ID", [])
-        if any(str(own_id).strip() == message_id for own_id in own_ids):
-            return f
-    return None
-
-
 def run_gptme_for_email(message_id: str, subject: str, sender: str, email_file: Path) -> bool:
     """Run gptme to process an email. Returns True if successful."""
     gptme_cmd = [
@@ -177,12 +157,14 @@ def run_gptme_for_email(message_id: str, subject: str, sender: str, email_file: 
         return False
 
 
-def process_single_email(message_id: str, subject: str, sender: str) -> None:
+def process_single_email(
+    message_id: str, subject: str, sender: str, *, email_item: UnrepliedEmail
+) -> None:
     """Process a single email with error handling."""
     logging.info(f"Processing email from {sender}: {subject}")
 
-    email_file = find_email_file(message_id)
-    if not email_file:
+    email_file = email_item.path
+    if not email_file.is_file():
         logging.error(f"Could not find email file for {message_id}")
         return
 
@@ -215,7 +197,9 @@ def process_unreplied_emails(limit: int | None = None):
                     if email.is_handled(first.message_id):
                         logging.info(f"Email {first.message_id} was handled by another run")
                         return False
-                    process_single_email(first.message_id, first.subject, first.sender)
+                    process_single_email(
+                        first.message_id, first.subject, first.sender, email_item=first
+                    )
                     logging.info("Processed 1 unreplied email")
                     return True
             except LockError:

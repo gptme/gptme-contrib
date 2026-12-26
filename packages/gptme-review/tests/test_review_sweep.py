@@ -1474,8 +1474,9 @@ def test_marker_json_does_not_swallow_adjacent_markers() -> None:
     first = _marker_comment("first", extra={"note": "Preserve } --> in output"})
     second = _marker_comment("second")
     first["body"] += "\n" + second["body"]
-    assert marker_state([first], IDENTITY)[0] == "first"
-    assert marker_payload([first], IDENTITY)[0]["sha"] == "first"
+    # Each is read on its own; the publisher appends the real one last.
+    assert marker_state([first], IDENTITY)[0] == "second"
+    assert marker_payload([first], IDENTITY)[0]["sha"] == "second"
 
 
 class CarryHost(FakeHost):

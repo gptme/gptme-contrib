@@ -275,6 +275,21 @@ def extract_agy_child_spawns(records: list[dict[str, Any]]) -> list[dict[str, An
     return spawns
 
 
+def _is_brain_transcript(path: Path, roots: list[Path]) -> bool:
+    """Whether *path* is ``<root>/<id>/.system_generated/logs/transcript.jsonl``.
+
+    Symlinks are resolved first, so the file itself has to be in a brain root.
+    """
+    try:
+        resolved = path.resolve()
+        resolved_roots = [root.resolve() for root in roots]
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if resolved.parts[-3:] != (".system_generated", "logs", "transcript.jsonl"):
+        return False
+    return resolved.parents[2].parent in resolved_roots
+
+
 def resolve_agy_child_path(
     parent_jsonl: Path,
     conversation_id: str | None,
@@ -286,7 +301,9 @@ def resolve_agy_child_path(
 
     Prefers an explicit *brain_dir*, then the sibling brain directory beside
     *parent_jsonl* (so copied/relocated brain trees resolve cleanly), and
-    finally the ``file://`` URI recorded in ``logAbsoluteUri``.
+    finally the ``file://`` URI recorded in ``logAbsoluteUri``. The URI is tool
+    output, so it only counts when it names a transcript in one of those brain
+    directories or in the configured one.
     """
     if conversation_id and _is_safe_conversation_id(conversation_id):
         if brain_dir is not None:
@@ -307,8 +324,15 @@ def resolve_agy_child_path(
                 return candidate
 
     if log_absolute_uri:
+        from .discovery import _get_agy_brain_dir  # deferred: avoid import cycle
+
+        roots = [_get_agy_brain_dir()]
+        if brain_dir is not None:
+            roots.append(brain_dir)
+        if parent_jsonl.parts[-3:-1] == (".system_generated", "logs"):
+            roots.append(parent_jsonl.parents[2].parent)
         uri_path = _parse_file_uri(log_absolute_uri)
-        if uri_path is not None and uri_path.is_file():
+        if uri_path is not None and _is_brain_transcript(uri_path, roots) and uri_path.is_file():
             return uri_path
     return None
 

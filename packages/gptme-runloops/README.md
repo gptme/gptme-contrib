@@ -35,9 +35,10 @@ systems:
 Not published on PyPI. Install from the repository:
 
 ```bash
-uv tool install --with "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-sessions" "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-runloops"
+# (uv resolves the sibling packages from the same repository)
+uv tool install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-runloops"
 # or, from a clone of gptme-contrib:
-uv pip install -e packages/gptme-sessions -e packages/gptme-runloops
+uv pip install -e packages/gptme-runloops
 ```
 
 The backend CLIs (`gptme`, `claude`, `codex`, `grok`) and `gh` are external and must be on
@@ -550,10 +551,9 @@ make typecheck
 
 Running `uv run pytest packages/gptme-runloops/tests/` from the repository root fails
 with `No module named gptme_runloops`, because the package is not installed into the
-root environment. `gptme-sessions>=0.2.0` is a declared runtime dependency: PM
-routing requires its shared bandit serialization and lock-path hooks. When
-installing from source outside the workspace, install the matching
-`packages/gptme-sessions` alongside `packages/gptme-runloops` as shown above.
+root environment. `gptme-session-records` is a declared runtime dependency: PM
+routing requires its shared bandit serialization and lock-path hooks, and session
+records are written through it. It brings in the matching `gptme-sessions`.
 
 ## License
 

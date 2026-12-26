@@ -26,6 +26,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import logging
 import re
 import shutil
 import sqlite3
@@ -47,6 +48,9 @@ from gptmail.communication_utils.outbound_redact import (
     SecretScannerUnavailable,
     guard_outbound,
 )
+from gptmail.communication_utils.state.locks import FileLock, LockError
+
+logger = logging.getLogger(__name__)
 
 # A delivery hook: given the local outbox path and the recipient name, place the
 # message in the recipient's inbox (SSH/SCP, shared repo, …) and return whether
@@ -483,6 +487,105 @@ def write_inbox_metadata(path: Path, content: str) -> None:
         Path(name).unlink(missing_ok=True)
 
 
+# Held only for one small read and write; this bounds the wait on a stopped holder.
+STAMP_LOCK_TIMEOUT = 5.0
+
+
+def _share_lock(fd: int, gid: int, mode: int) -> None:
+    """Give an open lock file the inbox's group, then its mode."""
+    # Without setgid on the inbox, a new file has its creator's own group, and the
+    # inbox group could not open the lock. An owner outside that group cannot set it.
+    if os.fstat(fd).st_gid != gid:
+        try:
+            os.fchown(fd, -1, gid)
+        except PermissionError:
+            mode &= ~0o070  # not for the creator's own group instead
+    os.fchmod(fd, mode)
+
+
+def _stamp_lock_file(inbox: Path) -> Path:
+    """Return the inbox's stamp lock file, created with the inbox's own access.
+
+    ``FileLock`` creates files as 0600. In an inbox shared by several users, that
+    would lock out everyone but the first one to stamp a message.
+    """
+    lock = inbox / ".stamp.lock"
+    # Write bits only: ``flock`` works on a read-only descriptor, so a read bit
+    # would let any local user who can read the file hold the lock forever. Whoever
+    # may replace a message (write on the inbox) gets read and write on the lock.
+    access = inbox.stat()
+    writers = stat.S_IMODE(access.st_mode) & 0o222
+    mode = writers | (writers << 1)
+    # Build the file with its final mode first and link it into place, so a
+    # stamper from another uid never opens a lock that is still 0600.
+    fd, tmp_name = tempfile.mkstemp(dir=inbox, prefix=".stamp.lock.")
+    try:
+        try:
+            _share_lock(fd, access.st_gid, mode)
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp_name, lock)
+        except FileExistsError:
+            # A lock made while the inbox was still private stays 0600 after the
+            # inbox is shared. Only its owner can widen it. Open without following
+            # symlinks, so one planted by another inbox user is refused instead
+            # of having its target's mode changed.  O_NONBLOCK keeps a planted FIFO
+            # from hanging the open.
+            lock_fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                st = os.fstat(lock_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f"{lock} is not a regular file")
+                if st.st_uid == os.getuid() and (
+                    stat.S_IMODE(st.st_mode) != mode or st.st_gid != access.st_gid
+                ):
+                    # Another inbox user can hard-link a file of ours here.
+                    # Checked only when widening: a lock just linked into
+                    # place has two links for a moment, with its final mode.
+                    if st.st_nlink > 1:
+                        raise OSError(f"{lock} has another hard link")
+                    _share_lock(lock_fd, access.st_gid, mode)
+            finally:
+                os.close(lock_fd)
+    finally:
+        os.unlink(tmp_name)
+    return lock
+
+
+def stamp_inbox_flags(path: Path, flags: dict[str, bool]) -> str:
+    """Set frontmatter ``flags`` on an inbox message and return its content.
+
+    The returned text is what the message holds once the flags are set: the
+    locked re-read when a write was needed, or the text already carrying them
+    when nothing was. Flags only move to ``True``, so nothing a concurrent
+    stamper adds is lost to the early return.
+
+    Every stamper must go through here. The read and the replace happen under
+    one lock, so a ``read`` stamp computed from older text cannot overwrite a
+    concurrent ``replied`` stamp. The lock is a separate file because each
+    stamp replaces the message file, and with it the inode a lock on the
+    message would hold.
+
+    Raises ``OSError`` when the flags cannot be written, ``TimeoutError`` if the
+    lock stays taken.
+    """
+    content = path.read_text()
+    if stamp_frontmatter_flags(content, flags) in (None, content):
+        return content  # nothing to write, so a read-only inbox stays readable
+    try:
+        with FileLock(_stamp_lock_file(path.parent), timeout=STAMP_LOCK_TIMEOUT):
+            content = path.read_text()
+            stamped = stamp_frontmatter_flags(content, flags)
+            if stamped is None or stamped == content:
+                return content
+            write_inbox_metadata(path, stamped)
+            return stamped
+    except LockError as exc:
+        # Callers retry or report an OSError; the inbox watcher must not die on this.
+        raise TimeoutError(str(exc)) from exc
+
+
 class AgentTransport:
     """Transport over a filesystem ``messages/{inbox,outbox}`` directory.
 
@@ -757,19 +860,16 @@ class AgentTransport:
         path = self._resolve_in_inbox(message_id)
         if path is None:
             raise FileNotFoundError(f"Message not found: {message_id}")
-        content = self._mark_read(path)
+        try:
+            content = stamp_inbox_flags(path, {"read": True})
+        except OSError as exc:
+            # The flag is bookkeeping: a lock another user owns must not hide the mail.
+            content = path.read_text()
+            logger.warning("%s not marked read: %s", path.name, exc)
         if not include_thread:
             return content
         chain = self._thread_chain(message_id)
         return "\n\n---\n\n".join(chain + [content]) if chain else content
-
-    def _mark_read(self, path: Path) -> str:
-        content = path.read_text()
-        stamped = stamp_frontmatter_flags(content, {"read": True})
-        if stamped is not None and stamped != content:
-            write_inbox_metadata(path, stamped)
-            return stamped
-        return content
 
     def _lookup_path(self, message_id: str) -> Path | None:
         for folder in (self.inbox, self.outbox):

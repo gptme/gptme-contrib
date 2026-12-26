@@ -20,10 +20,12 @@ import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -308,8 +310,39 @@ def _make_excerpt(body: str, max_chars: int = 300) -> str:
     return "\n".join(cleaned).strip()[:max_chars]
 
 
+def _request_hostname(raw_host: str) -> str:
+    """Return the lower-cased hostname of a ``Host`` header value (no port, no brackets)."""
+    try:
+        hostname = urlsplit("//" + raw_host.strip()).hostname or ""
+    except ValueError:
+        return ""
+    return hostname.rstrip(".").lower()
+
+
+def _host_allowed(raw_host: str, allowed_hosts: "frozenset[str]") -> bool:
+    """Whether a ``Host`` header names this server rather than a rebound attacker name.
+
+    DNS rebinding makes a browser connect to loopback while still sending the
+    attacker's hostname, so the allowlist is by name. IP literals are always
+    accepted: a page cannot be rebound onto one, and LAN binds are reached by IP.
+    """
+    hostname = _request_hostname(raw_host)
+    if not hostname:
+        return False
+    if hostname in allowed_hosts:
+        return True
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    return True
+
+
 def create_app(
-    workspace: Path, site_dir: Path | None = None, org_config: Path | None = None
+    workspace: Path,
+    site_dir: Path | None = None,
+    org_config: Path | None = None,
+    allowed_hosts: "Sequence[str] | None" = None,
 ) -> Any:
     """Create Flask app serving static dashboard + API.
 
@@ -320,6 +353,10 @@ def create_app(
         org_config: Optional path to an org TOML config listing remote agents.
             When provided, enables the ``/api/org`` aggregation endpoint and
             serves ``/org`` as the org view page.
+        allowed_hosts: Extra hostnames accepted in the ``Host`` header, e.g. the
+            name a reverse proxy serves the dashboard under. ``localhost`` and
+            IP literals are always accepted; any other ``Host`` gets a 403 so a
+            DNS-rebound page cannot read the API.
 
     Returns:
         A Flask application instance.
@@ -332,7 +369,8 @@ def create_app(
     except ImportError:
         raise ImportError(
             "Flask is required for 'gptme-dashboard serve'. "
-            "Install with: pip install gptme-dashboard[serve]"
+            "Install it with: uv tool install --force 'gptme-dashboard[serve] @ "
+            "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-dashboard'"
         )
 
     from . import generate as _gen_mod
@@ -366,6 +404,20 @@ def create_app(
         static_url_path="",
     )
     app.config["WORKSPACE"] = str(workspace.resolve())
+
+    _allowed_hosts = frozenset(
+        {"localhost"} | {_request_hostname(h) for h in (allowed_hosts or ())} - {""}
+    )
+
+    @app.before_request
+    def _reject_foreign_host() -> Any:
+        if not _host_allowed(request.host, _allowed_hosts):
+            logger.warning(
+                "Rejected request with Host %r; pass --allowed-host to accept it",
+                request.host,
+            )
+            return jsonify({"error": "Host not allowed", "status": "forbidden"}), 403
+        return None
 
     # Load org config if provided
     _org_agents: list[dict[str, str]] = []
@@ -634,6 +686,19 @@ def create_app(
         """Check if a service name is gptme/agent-related."""
         n = name.lower()
         return "gptme" in n or (bool(agent_name) and agent_name in n)
+
+    # A literal unit name: no glob characters (systemctl and journalctl expand
+    # ``*?[]`` in unit arguments), no backslash escapes, no leading ``-``.
+    _UNIT_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9@._:-]*")
+
+    def _is_allowed_unit(name: str, agent_name: str) -> bool:
+        """Check that a requested unit is one literal gptme/agent unit name.
+
+        Only the part before ``@`` can make it one. The part after it is an argument
+        for the template: ``podman-kube@-tmp-gptme.yaml`` runs ``/tmp/gptme.yaml``.
+        """
+        prefix = name.split("@", 1)[0]
+        return bool(_UNIT_NAME_RE.fullmatch(name)) and _is_relevant_service(prefix, agent_name)
 
     # Cache for health endpoint (expensive journalctl calls); 60s TTL
     _HEALTH_CACHE_TTL = 60
@@ -1097,7 +1162,7 @@ def create_app(
         Security model (defense in depth):
         1. Loopback-only: reject non-localhost requests.
         2. Token check: ``X-Restart-Token`` header must match server token.
-        3. Whitelist: service name must pass ``_is_relevant_service()``.
+        3. Whitelist: service name must pass ``_is_allowed_unit()``.
         4. Execute: ``systemctl --user restart <name>``.
         """
         # 1. Loopback check
@@ -1118,7 +1183,7 @@ def create_app(
         # 3. Whitelist check
         ws = Path(app.config["WORKSPACE"])
         agent_name = _get_agent_name(ws)
-        if not _is_relevant_service(name, agent_name):
+        if not _is_allowed_unit(name, agent_name):
             return (
                 jsonify({"error": "Service not allowed", "status": "forbidden", "service": name}),
                 403,
@@ -1230,7 +1295,7 @@ def create_app(
         # Must happen before the platform check so non-Linux hosts also reject disallowed services.
         ws = Path(app.config["WORKSPACE"])
         agent_name = _get_agent_name(ws)
-        if not _is_relevant_service(service, agent_name):
+        if not _is_allowed_unit(service, agent_name):
             return jsonify(
                 {"error": f"Service '{service}' is not a recognized gptme/agent service"}
             ), 403

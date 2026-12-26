@@ -66,6 +66,7 @@ def _actionable(
 set -uo pipefail
 AUTHOR={BOT}
 {_extract_shell_assignment("AI_REVIEW_MARKER_RE")}
+{_extract_function("ai_review_login")}
 {_extract_function("has_actionable_update")}
 if has_actionable_update '{json.dumps(pr)}'; then echo YES; else echo NO; fi
 """
@@ -159,6 +160,7 @@ set -uo pipefail
 export PATH="{td}:$PATH"
 AUTHOR={BOT}
 {_extract_shell_assignment("AI_REVIEW_MARKER_RE")}
+{_extract_function("ai_review_login")}
 {_extract_function("has_actionable_update")}
 if has_actionable_update '{json.dumps(pr)}'{repo_arg}; then echo YES; else echo NO; fi
 """
@@ -514,3 +516,31 @@ def test_human_comment_after_clean_ai_review_still_actionable():
         "latestReviews": [],
     }
     assert _actionable_pr(pr)
+
+
+def _standing(login: str) -> bool:
+    """A summary with an open finding, followed by the author's own status note."""
+    summary = json.dumps({"sha": HEAD, "findings": [{"fp": "a", "severity": "P1"}]})
+    return _actionable_pr(
+        {
+            "headRefOid": HEAD,
+            "comments": [
+                {
+                    "author": {"login": login},
+                    "body": f"review\n\n{MARKER} {summary} -->",
+                    "createdAt": "2026-08-08T10:00:00Z",
+                },
+                {
+                    "author": {"login": BOT},
+                    "body": "status",
+                    "createdAt": "2026-08-08T11:00:00Z",
+                },
+            ],
+            "latestReviews": [],
+        }
+    )
+
+
+def test_only_the_reviewers_marker_counts():
+    assert _standing(BOT)
+    assert not _standing("someone-else")
