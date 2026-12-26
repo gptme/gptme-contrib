@@ -48,7 +48,7 @@ def test_incapable_backend_unknown():
 
 def _write_self_review_state(path: Path, age_hours: float) -> None:
     ts = datetime.now(timezone.utc) - timedelta(hours=age_hours)
-    path.write_text(json.dumps({"timestamp": ts.isoformat()}))
+    path.write_text(json.dumps({"timestamp": ts.isoformat()}), encoding="utf-8")
 
 
 def test_hours_since_last_recent(tmp_path):

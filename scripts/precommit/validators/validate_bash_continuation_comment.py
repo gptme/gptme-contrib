@@ -113,7 +113,7 @@ def find_violations(lines: list[str]) -> list[tuple[int, int]]:
 
 def check_file(path: Path) -> list[tuple[int, int]]:
     try:
-        text = path.read_text(errors="replace")
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
     return find_violations(text.splitlines())

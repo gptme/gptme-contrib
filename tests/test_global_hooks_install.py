@@ -799,7 +799,7 @@ def test_concurrent_installer_refuses_before_mutation(installation):
     _, _, _, installed, install, _ = installation
     assert install("--activate").returncode == 0
     before = (installed / "manifest.json").read_bytes()
-    with Path(f"{installed}.lock").open("a") as lock:
+    with Path(f"{installed}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = install()
     assert result.returncode != 0

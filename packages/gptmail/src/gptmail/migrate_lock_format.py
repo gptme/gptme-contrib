@@ -67,7 +67,7 @@ def main(lock_file: Path = LOCK_FILE) -> None:
         print(f"Created backup: {backup_file}")
 
         # Write migrated data
-        with open(lock_file, "w") as f:
+        with open(lock_file, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
 
         print("Migration complete!")

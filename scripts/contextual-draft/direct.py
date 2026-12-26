@@ -102,7 +102,7 @@ def write_line(proc: subprocess.Popen, line: bytes, timeout: float) -> None:
 def run(args: argparse.Namespace) -> None:
     cache = Path.home() / ".cache" / "contextual-draft"
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (cache / "direct.lock").open("a") as lock:
+    with (cache / "direct.lock").open("a", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:

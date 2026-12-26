@@ -504,7 +504,7 @@ def run_watchdog(
     line = json.dumps(verdict, sort_keys=True)
     if verdict_file:
         try:
-            with open(verdict_file, "a") as f:
+            with open(verdict_file, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
         except OSError as exc:
             _log(f"could not write verdict file {verdict_file}: {exc}", err)

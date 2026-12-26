@@ -1795,7 +1795,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                     for bg_match in _BG_TASK_RE.finditer(result_str):
                         bg_path = bg_match.group(1)
                         try:
-                            bg_content = Path(bg_path).read_text(errors="replace")
+                            bg_content = Path(bg_path).read_text(errors="replace", encoding="utf-8")
                             for commit_match in _iter_commit_matches(bg_content):
                                 commit_hash = commit_match.group(1)
                                 if commit_hash in _all_direct_commit_hashes:
@@ -1969,7 +1969,9 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                         for bg_match in _BG_TASK_RE.finditer(result_str):
                             bg_path = bg_match.group(1)
                             try:
-                                actual_str = Path(bg_path).read_text(errors="replace")
+                                actual_str = Path(bg_path).read_text(
+                                    errors="replace", encoding="utf-8"
+                                )
                             except OSError:
                                 actual_str = ""
                             break
@@ -3656,7 +3658,7 @@ def _read_grok_terminal_output(output_file: str, session_id: str | None) -> str:
             return ""
         if not output_path.is_file():
             return ""
-        with output_path.open(errors="replace") as output:
+        with output_path.open(errors="replace", encoding="utf-8") as output:
             return output.read(200_000)
     except OSError:
         return ""

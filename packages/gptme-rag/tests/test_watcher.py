@@ -118,7 +118,7 @@ def non_utf8_default(monkeypatch):
 def _write_and_verify_utf8(path: Path, content: str) -> None:
     path.write_bytes(content.encode("utf-8"))
     with pytest.raises(UnicodeDecodeError):
-        path.read_text()
+        path.read_text()  # noqa: PLW1514 (the locale default must fail here)
     assert path.read_text(encoding="utf-8") == content
 
 

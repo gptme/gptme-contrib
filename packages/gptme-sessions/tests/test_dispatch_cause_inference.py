@@ -240,7 +240,7 @@ def test_event_without_a_pr_does_not_fall_back_to_an_inherited_task():
 def test_pm_slot_with_several_prs_stays_unbound():
     import tempfile
 
-    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as fh:
         fh.write(
             '{"repo": "o/r", "number": 1, "types": ["pr_review"]}\n'
             '{"repo": "o/r", "number": 2, "types": ["pr_review"]}\n'

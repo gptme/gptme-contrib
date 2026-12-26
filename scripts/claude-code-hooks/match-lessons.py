@@ -220,7 +220,7 @@ def _emit_context(
             if str(uuid.UUID(run_id)) != run_id:
                 return
             enrollment = json.loads(
-                (Path(enrollment_dir) / f"{run_id}.json").read_text()
+                (Path(enrollment_dir) / f"{run_id}.json").read_text(encoding="utf-8")
             )
             if (
                 enrollment.get("runtime") != "claude-code"
@@ -701,7 +701,7 @@ def load_ts_means(lesson_paths: list[str]) -> dict[str, float]:
     if not state_file.exists():
         return {}
     try:
-        data = json.loads(state_file.read_text())
+        data = json.loads(state_file.read_text(encoding="utf-8"))
         arms = data.get("arms", {})
         means: dict[str, float] = {}
         for path in lesson_paths:
@@ -1182,7 +1182,7 @@ def load_session_state(session_id: str, *, strict: bool = False) -> dict:
     try:
         sf = _state_file(session_id)
         if sf.exists():
-            data = json.loads(sf.read_text())
+            data = json.loads(sf.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 return data
     except TimeoutError:
@@ -1201,7 +1201,7 @@ def save_session_state(session_id: str, state: dict, *, strict: bool = False) ->
     try:
         sf = _state_file(session_id)
         tmp = sf.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state))
+        tmp.write_text(json.dumps(state), encoding="utf-8")
         tmp.replace(sf)  # atomic on POSIX; avoids partial reads under concurrent hooks
     except Exception:
         if strict:
@@ -1229,7 +1229,11 @@ def _session_state_lock(session_id: str):
     handle = None
     if fcntl is not None:
         try:
-            handle = open(_state_file(session_id).with_suffix(".state.lock"), "a")
+            handle = open(
+                _state_file(session_id).with_suffix(".state.lock"),
+                "a",
+                encoding="utf-8",
+            )
             deadline = time.monotonic() + SESSION_STATE_LOCK_WAIT_SECONDS
             while True:
                 try:
@@ -1308,7 +1312,9 @@ def _window_workspace(workspace: Path) -> Path:
         gitdir = Path(first[len("gitdir:") :].strip())
         if not gitdir.is_absolute():
             gitdir = root / gitdir
-        common = (gitdir / (gitdir / "commondir").read_text().strip()).resolve()
+        common = (
+            gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()
+        ).resolve()
         if common.name != ".git":
             return original
         return common.parent / start.relative_to(root)
@@ -1420,7 +1426,7 @@ def _int_positions(raw: object) -> dict[str, int]:
 
 def _load_prompt_window(path: Path) -> dict:
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except TimeoutError:
         raise
     except (OSError, ValueError):
@@ -1444,7 +1450,7 @@ def _save_prompt_window(path: Path, state: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state))
+        tmp.write_text(json.dumps(state), encoding="utf-8")
         tmp.replace(path)
     except TimeoutError:
         raise
@@ -1497,7 +1503,7 @@ def _prune_prompt_lock_sidecars(path: Path, keep: Collection[str]) -> None:
             continue
         handle = None
         try:
-            handle = sidecar.open("a")
+            handle = sidecar.open("a", encoding="utf-8")
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             sidecar.unlink()
         except OSError:
@@ -1567,7 +1573,7 @@ def check_prompt_repeat(
         # locked, pruning's non-blocking flock cannot unlink it during matching.
         prompt_path = path.with_suffix(f".{digest}.lock")
         while True:
-            prompt_lock = prompt_path.open("a")
+            prompt_lock = prompt_path.open("a", encoding="utf-8")
             fcntl.flock(prompt_lock, fcntl.LOCK_EX)
             held = os.fstat(prompt_lock.fileno())
             try:
@@ -1581,7 +1587,7 @@ def check_prompt_repeat(
                 break
             prompt_lock.close()
             prompt_lock = None
-        state_lock = path.with_suffix(".lock").open("a")
+        state_lock = path.with_suffix(".lock").open("a", encoding="utf-8")
         fcntl.flock(state_lock, fcntl.LOCK_EX)
         state = _advance_prompt_window(path, size)
         novel = [
@@ -2273,7 +2279,7 @@ def _check_enrollment_admission(enrollment_dir: str, run_id: str) -> bool:
         enrollment_path = directory / f"{run_id}.json"
         if not enrollment_path.exists():
             return False
-        enrollment = json.loads(enrollment_path.read_text())
+        enrollment = json.loads(enrollment_path.read_text(encoding="utf-8"))
         if (
             enrollment.get("experiment") != _SELECTOR_EXPERIMENT
             or enrollment.get("run_id") != run_id
@@ -2283,7 +2289,7 @@ def _check_enrollment_admission(enrollment_dir: str, run_id: str) -> bool:
         live_path = directory / f"{run_id}{_SELECTOR_LIVE_SUFFIX}"
         if not live_path.exists():
             return False
-        live_auth = json.loads(live_path.read_text())
+        live_auth = json.loads(live_path.read_text(encoding="utf-8"))
         return (
             live_auth.get("experiment") == _SELECTOR_EXPERIMENT
             and live_auth.get("run_id") == run_id

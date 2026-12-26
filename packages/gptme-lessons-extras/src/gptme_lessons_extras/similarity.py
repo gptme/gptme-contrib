@@ -94,7 +94,7 @@ def extract_keywords(lesson_path: Path) -> Set[str]:
         Set of keywords from match.keywords in frontmatter
     """
     try:
-        with open(lesson_path) as f:
+        with open(lesson_path, encoding="utf-8") as f:
             post = frontmatter.load(f)
             metadata = cast(dict[str, Any], post.metadata)
             if "match" in metadata and "keywords" in metadata["match"]:
@@ -124,7 +124,7 @@ def extract_title(lesson_path: Path) -> str:
         Title string or filename if no heading found
     """
     try:
-        with open(lesson_path) as f:
+        with open(lesson_path, encoding="utf-8") as f:
             post = frontmatter.load(f)
             match = re.search(r"^# (.+)$", post.content, re.MULTILINE)
             if match:

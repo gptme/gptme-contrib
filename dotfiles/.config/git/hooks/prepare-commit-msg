@@ -46,7 +46,9 @@ class Ambiguous(Exception):
 def _mapped(value: str, state_dirs: Iterable[Path]) -> str | None:
     for state_dir in state_dirs:
         try:
-            state = json.loads((state_dir / f"{value}.json").read_text())
+            state = json.loads(
+                (state_dir / f"{value}.json").read_text(encoding="utf-8")
+            )
         except (OSError, ValueError):
             continue
         if not isinstance(state, dict):
@@ -142,7 +144,7 @@ def _from_ancestors(
     # in the same cgroup; never infer authorship from another process in the lane.
     pid = os.getpid() if pid is None else pid
     try:
-        cgroup = (proc_root / str(pid) / "cgroup").read_text()
+        cgroup = (proc_root / str(pid) / "cgroup").read_text(encoding="utf-8")
     except OSError:
         return None, fallback
     if not cgroup.strip():
@@ -155,12 +157,12 @@ def _from_ancestors(
         try:
             # comm may contain spaces and parentheses; fields after ')' start
             # with state, then PPID (proc_pid_stat(5)).
-            stat = (proc_root / str(pid) / "stat").read_text()
+            stat = (proc_root / str(pid) / "stat").read_text(encoding="utf-8")
             pid = int(stat.rsplit(")", 1)[1].split()[1])
             parent = proc_root / str(pid)
             # PID 1 may be the agent in a container. Inspect it once before
             # the next loop iteration terminates, still enforcing the cgroup.
-            if pid < 1 or (parent / "cgroup").read_text() != cgroup:
+            if pid < 1 or (parent / "cgroup").read_text(encoding="utf-8") != cgroup:
                 break
             entries = (
                 (parent / "environ").read_bytes().decode(errors="replace").split("\0")

@@ -47,7 +47,8 @@ def _write_email(
                 "",
                 "Body",
             ]
-        )
+        ),
+        encoding="utf-8",
     )
 
 
@@ -77,7 +78,7 @@ def _write_email_with_raw_date(
             "Body",
         ]
     )
-    path.write_text("\n".join(lines))
+    path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def _write_maildir_email(
@@ -115,7 +116,7 @@ def _write_maildir_email(
             body,
         ]
     )
-    path.write_text("\n".join(lines))
+    path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def test_get_unreplied_emails_sorts_oldest_first(

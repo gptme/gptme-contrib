@@ -42,7 +42,7 @@ def _cc_assistant(model: str, msg_id: str) -> dict:
 
 
 def _write_jsonl(path: Path, records: list[dict]) -> None:
-    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
 
 
 class TestGptme:

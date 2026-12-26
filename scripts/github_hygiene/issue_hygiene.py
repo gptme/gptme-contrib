@@ -169,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
 
     issue = fetch_issue(args.repo, args.issue)
     recent = fetch_recent_issues(args.repo, exclude=issue.number)
-    template = args.prompt_file.read_text()
+    template = args.prompt_file.read_text(encoding="utf-8")
     prompt = render_prompt(template, repo=args.repo, issue=issue, recent=recent)
 
     verdict = run_gptme(prompt, model=os.environ.get("GPTME_MODEL"))

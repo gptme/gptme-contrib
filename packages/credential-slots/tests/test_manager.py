@@ -47,7 +47,7 @@ def _write_slot(
         oauth["expiresAt"] = expires_at_ms
     if refresh_token is not None:
         oauth["refreshToken"] = refresh_token
-    path.write_text(json.dumps({"claudeAiOauth": oauth}))
+    path.write_text(json.dumps({"claudeAiOauth": oauth}), encoding="utf-8")
 
 
 @pytest.fixture

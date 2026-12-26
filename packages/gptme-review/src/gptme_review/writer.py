@@ -719,7 +719,9 @@ def _publication_lock(repo: str, number: int):
     processes from interleaving POST/PATCH/review calls.
     """
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", repo).strip("-") or "repo"
-    lock = Path(f"/tmp/{_io.MARKER_NAMESPACE}-publish-{safe}-{number}.lock").open("a+")
+    lock = Path(f"/tmp/{_io.MARKER_NAMESPACE}-publish-{safe}-{number}.lock").open(
+        "a+", encoding="utf-8"
+    )
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
     return lock
 
@@ -3814,7 +3816,7 @@ def read_checkout_file(checkout: Path, path: str) -> str | None:
         full = (checkout / path).resolve()
         if not full.is_relative_to(checkout.resolve()):
             return None
-        return full.read_text(errors="replace")
+        return full.read_text(errors="replace", encoding="utf-8")
     except (OSError, RuntimeError):
         return None
 
@@ -3963,7 +3965,7 @@ def acquire_agent_checkout_lock(checkout: Path, *, wait_secs: float = 2700.0):
     """
     lock_path = checkout.parent / f"{checkout.name}.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = lock_path.open("a+")
+    handle = lock_path.open("a+", encoding="utf-8")
     deadline = time.monotonic() + wait_secs
     while True:
         try:

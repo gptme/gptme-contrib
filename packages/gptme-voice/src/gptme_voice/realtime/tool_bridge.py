@@ -1247,7 +1247,7 @@ class GptmeToolBridge:
 
             # Read the response file only after the wrapper has exited.
             if response_file.exists():
-                output = response_file.read_text().strip()
+                output = response_file.read_text(encoding="utf-8").strip()
                 if output:
                     logger.info(
                         f"Subagent response ({len(output)} chars): {output[:200]}..."

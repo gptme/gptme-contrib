@@ -95,7 +95,7 @@ def test_append_is_reindexed(tmp_path):
     log.write_text(_log(log, "oldword"))
     db = tmp_path / "index.db"
     build_index(db, paths=[log])
-    with open(log, "a") as fh:
+    with open(log, "a", encoding="utf-8") as fh:
         fh.write(
             json.dumps(
                 {"role": "user", "content": "appended word", "timestamp": "2026-12-11T10:05:00"}

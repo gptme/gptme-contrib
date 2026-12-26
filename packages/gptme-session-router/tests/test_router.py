@@ -219,7 +219,7 @@ def test_typed_requests_and_title(tmp_path):
 
 
 def _transcript(path: Path, rows: list[dict]) -> Path:
-    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     return path
 
 
@@ -629,7 +629,9 @@ def test_late_stop_does_not_credit_a_running_turn(tmp_path, monkeypatch):
         + "\n"
     )
     earlier_stop = t.stat().st_size  # Stop of the earlier turn, spooled now
-    with open(t, "a") as f:  # then the request arrives and the next turn runs
+    with open(
+        t, "a", encoding="utf-8"
+    ) as f:  # then the request arrives and the next turn runs
         f.write(
             json.dumps(
                 {
@@ -667,7 +669,7 @@ def test_late_stop_does_not_credit_a_running_turn(tmp_path, monkeypatch):
     hook.worker(early_spool)  # processed late: must not count
     still = records.load("r-late")
     assert still is not None and still["status"] == "queued" and notes == []
-    with open(t, "a") as f:
+    with open(t, "a", encoding="utf-8") as f:
         f.write(
             json.dumps(
                 {
@@ -720,7 +722,7 @@ def _answer_transcript(tmp_path: Path, marker: str) -> tuple[Path, int, int]:
         + "\n"
     )
     first = t.stat().st_size  # Stop 1: request read, no reply yet
-    with open(t, "a") as f:
+    with open(t, "a", encoding="utf-8") as f:
         f.write(
             json.dumps(
                 {

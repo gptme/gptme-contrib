@@ -115,7 +115,7 @@ class LessonEmbedder:
         """
         config_path = self.embeddings_dir / "config.json"
         if config_path.exists():
-            with open(config_path) as f:
+            with open(config_path, encoding="utf-8") as f:
                 self.config = json.load(f)
         else:
             # Initialize config
@@ -136,7 +136,7 @@ class LessonEmbedder:
     def _save_config(self):
         """Save index configuration to file as JSON."""
         config_path = self.embeddings_dir / "config.json"
-        with open(config_path, "w") as f:
+        with open(config_path, "w", encoding="utf-8") as f:
             json.dump(self.config, f, indent=2)
 
     def _lesson_to_id(self, lesson_path: Path) -> str:
@@ -149,7 +149,7 @@ class LessonEmbedder:
             Lesson ID (from frontmatter or generated from path)
         """
         # Read content and look for lesson_id in frontmatter
-        content = lesson_path.read_text()
+        content = lesson_path.read_text(encoding="utf-8")
         id_match = re.search(r"^lesson_id:\s*(.+)$", content, re.MULTILINE)
 
         if id_match:
@@ -169,13 +169,13 @@ class LessonEmbedder:
         """
         metadata_path = self.embeddings_dir / "metadata.json"
         if metadata_path.exists():
-            with open(metadata_path) as f:
+            with open(metadata_path, encoding="utf-8") as f:
                 self.metadata = json.load(f)
 
     def _save_metadata(self):
         """Save embedding metadata to file as JSON."""
         metadata_path = self.embeddings_dir / "metadata.json"
-        with open(metadata_path, "w") as f:
+        with open(metadata_path, "w", encoding="utf-8") as f:
             json.dump(self.metadata, f, indent=2)
 
     def _load_model(self):
@@ -252,7 +252,7 @@ class LessonEmbedder:
         Returns:
             Concatenated text from all relevant sections with labeled delimiters
         """
-        content = lesson_path.read_text()
+        content = lesson_path.read_text(encoding="utf-8")
 
         # Extract title (first # header)
         title_match = re.search(r"^#\s+(.+)$", content, re.MULTILINE)
@@ -331,7 +331,7 @@ class LessonEmbedder:
                 continue
 
             # Extract lesson_id from frontmatter
-            content = lesson_file.read_text()
+            content = lesson_file.read_text(encoding="utf-8")
             id_match = re.search(r"^lesson_id:\s*(.+)$", content, re.MULTILINE)
 
             if id_match:
@@ -1027,8 +1027,8 @@ class LessonEmbedder:
         if not path1.exists() or not path2.exists():
             return {"error": "One or both lesson files not found"}
 
-        content1 = path1.read_text()
-        content2 = path2.read_text()
+        content1 = path1.read_text(encoding="utf-8")
+        content2 = path2.read_text(encoding="utf-8")
 
         # Extract key sections
         def extract_rule(content: str) -> str:
@@ -1309,7 +1309,7 @@ def check_new(file: str, threshold: float) -> None:
     if file == "-":
         text = sys.stdin.read()
     else:
-        text = Path(file).read_text()
+        text = Path(file).read_text(encoding="utf-8")
 
     results = embedder.check_new_lesson(text, threshold)
 

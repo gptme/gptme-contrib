@@ -97,7 +97,9 @@ def save(rec: dict) -> dict:
 
 def load(rid: str) -> dict | None:
     try:
-        data: dict = json.loads((records_dir() / f"{rid}.json").read_text())
+        data: dict = json.loads(
+            (records_dir() / f"{rid}.json").read_text(encoding="utf-8")
+        )
         return data
     except (OSError, ValueError):
         return None
@@ -107,7 +109,7 @@ def all_records() -> list[dict]:
     out = []
     for p in records_dir().glob("r-*.json"):
         try:
-            out.append(json.loads(p.read_text()))
+            out.append(json.loads(p.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             continue
     return sorted(out, key=lambda r: r.get("created_at", 0), reverse=True)

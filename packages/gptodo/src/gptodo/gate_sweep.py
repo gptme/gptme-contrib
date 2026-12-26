@@ -226,7 +226,7 @@ def format_receipt(receipt: dict[str, Any]) -> str:
 def _locked(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_name(path.name + ".lock")
-    with open(lock, "a") as handle:
+    with open(lock, "a", encoding="utf-8") as handle:
         if _HAVE_FLOCK:
             fcntl.flock(handle, fcntl.LOCK_EX)
         try:

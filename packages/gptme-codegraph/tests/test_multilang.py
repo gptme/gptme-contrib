@@ -118,7 +118,7 @@ const PI = 3.14159;
 export { PI };
 """
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".js", delete=False, prefix="test_js_"
+        mode="w", suffix=".js", delete=False, prefix="test_js_", encoding="utf-8"
     ) as f:
         f.write(code)
         path = Path(f.name)
@@ -162,7 +162,7 @@ export function validateEmail(email: string): boolean {
 export const APP_VERSION = "1.0.0";
 """
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".ts", delete=False, prefix="test_ts_"
+        mode="w", suffix=".ts", delete=False, prefix="test_ts_", encoding="utf-8"
     ) as f:
         f.write(code)
         path = Path(f.name)
@@ -201,7 +201,7 @@ export function IconButton({ icon, ...props }: ButtonProps & { icon: string }): 
 }
 """
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".tsx", delete=False, prefix="test_tsx_"
+        mode="w", suffix=".tsx", delete=False, prefix="test_tsx_", encoding="utf-8"
     ) as f:
         f.write(code)
         path = Path(f.name)
@@ -264,7 +264,7 @@ use std::fmt;
 use std::io::{self, Write};
 """
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".rs", delete=False, prefix="test_rust_"
+        mode="w", suffix=".rs", delete=False, prefix="test_rust_", encoding="utf-8"
     ) as f:
         f.write(code)
         path = Path(f.name)
@@ -281,7 +281,11 @@ fn main() {
 }
 """
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".rs", delete=False, prefix="test_rust_simple_"
+        mode="w",
+        suffix=".rs",
+        delete=False,
+        prefix="test_rust_simple_",
+        encoding="utf-8",
     ) as f:
         f.write(code)
         path = Path(f.name)
@@ -713,7 +717,11 @@ use serde::{Serialize, Deserialize};
 use embedded_hal::i2c::{I2c, SevenBitAddress};
 """
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".rs", delete=False, prefix="test_rust_imports_"
+        mode="w",
+        suffix=".rs",
+        delete=False,
+        prefix="test_rust_imports_",
+        encoding="utf-8",
     ) as f:
         f.write(code)
         path = Path(f.name)
@@ -845,7 +853,7 @@ func helper() {
 def go_module() -> Generator[Path, None, None]:
     """A temporary Go source file with functions, methods, and types."""
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".go", delete=False, prefix="test_go_"
+        mode="w", suffix=".go", delete=False, prefix="test_go_", encoding="utf-8"
     ) as f:
         f.write(_GO_MODULE)
         path = Path(f.name)
@@ -1097,7 +1105,9 @@ enum Operation {
     SUBTRACT
 }
 """
-    with tempfile.NamedTemporaryFile(suffix=".java", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        suffix=".java", mode="w", delete=False, encoding="utf-8"
+    ) as f:
         f.write(code)
         path = Path(f.name)
     yield path
@@ -1279,7 +1289,9 @@ namespace Example.App
     }
 }
 """
-    with tempfile.NamedTemporaryFile(suffix=".cs", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        suffix=".cs", mode="w", delete=False, encoding="utf-8"
+    ) as f:
         f.write(code)
         path = Path(f.name)
     yield path
@@ -1312,7 +1324,9 @@ int free_fn(int n) {
     return math::Accumulator::helper(n);
 }
 """
-    with tempfile.NamedTemporaryFile(suffix=".cpp", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        suffix=".cpp", mode="w", delete=False, encoding="utf-8"
+    ) as f:
         f.write(code)
         path = Path(f.name)
     yield path
@@ -1357,7 +1371,9 @@ def main
   Geometry::Circle.unit.area
 end
 """
-    with tempfile.NamedTemporaryFile(suffix=".rb", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        suffix=".rb", mode="w", delete=False, encoding="utf-8"
+    ) as f:
         f.write(code)
         path = Path(f.name)
     yield path
@@ -1628,7 +1644,9 @@ int main(void) {
     return 0;
 }
 """
-    with tempfile.NamedTemporaryFile(suffix=".c", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        suffix=".c", mode="w", delete=False, encoding="utf-8"
+    ) as f:
         f.write(code)
         path = Path(f.name)
     yield path
@@ -1847,7 +1865,9 @@ class Widget {};
 #endif
 class Base {};
 """
-    with tempfile.NamedTemporaryFile(suffix=".cpp", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        suffix=".cpp", mode="w", delete=False, encoding="utf-8"
+    ) as f:
         f.write(code)
         path = Path(f.name)
     yield path
@@ -1900,7 +1920,9 @@ int bar(void) { return 2; }
 #endif
 int main(void) { return 0; }
 """
-    with tempfile.NamedTemporaryFile(suffix=".c", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        suffix=".c", mode="w", delete=False, encoding="utf-8"
+    ) as f:
         f.write(code)
         path = Path(f.name)
     yield path
@@ -1930,7 +1952,9 @@ def test_parse_c_parenthesized_declarator(c_conditional_module: Path):
     # The default c_module fixture doesn't have this pattern, but our
     # _c_find_function_name handles it.  Test with a separate fixture.
     code = "int (*(inner_func))(void) { return NULL; }\n"
-    with tempfile.NamedTemporaryFile(suffix=".c", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        suffix=".c", mode="w", delete=False, encoding="utf-8"
+    ) as f:
         f.write(code)
         path = Path(f.name)
     try:
@@ -1994,7 +2018,9 @@ function helper(string $name): string {
     return "Hello " . $name;
 }
 """
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".php", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".php", delete=False, encoding="utf-8"
+    ) as f:
         f.write(code)
         path = Path(f.name)
     yield path
@@ -2278,7 +2304,9 @@ fun helper(name: String): String {
     return name.trim().uppercase()
 }
 """
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".kt", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".kt", delete=False, encoding="utf-8"
+    ) as f:
         f.write(code)
         path = Path(f.name)
     yield path
@@ -2439,7 +2467,9 @@ func helper(_ name: String) -> String {
     return name.trimmingCharacters(in: .whitespaces).uppercased()
 }
 """
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".swift", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".swift", delete=False, encoding="utf-8"
+    ) as f:
         f.write(code)
         path = Path(f.name)
     yield path

@@ -69,7 +69,7 @@ def test_sibling_fallback_requires_the_checkout_layout(tmp_path: Path, monkeypat
     """
     module = tmp_path / "deps" / "vendor" / "gptme_sessions" / "_moved.py"
     module.parent.mkdir(parents=True)
-    module.write_text(Path(_moved.__file__).read_text())
+    module.write_text(Path(_moved.__file__).read_text(encoding="utf-8"), encoding="utf-8")
 
     # The trap: parents[3] is tmp_path, and it holds a plausible records tree.
     trap = tmp_path / "gptme-session-records" / "src" / "gptme_session_records"

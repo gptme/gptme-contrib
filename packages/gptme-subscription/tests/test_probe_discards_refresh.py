@@ -25,7 +25,8 @@ def _write_slot(path: Path) -> None:
                     "expiresAt": int((time.time() - 3600) * 1000),  # stale
                 }
             }
-        )
+        ),
+        encoding="utf-8",
     )
 
 
@@ -72,7 +73,8 @@ def _write_account_slot(path: Path, account: str) -> None:
                     "accountUuid": account,
                 }
             }
-        )
+        ),
+        encoding="utf-8",
     )
 
 
@@ -376,7 +378,8 @@ os.replace(tmp, live)
     assert "rotated credentials kept at" in msg
     kept = Path(msg.rsplit(" ", 1)[-1])
     assert (
-        json.loads(kept.read_text())["claudeAiOauth"]["refreshToken"] == "new-refresh"
+        json.loads(kept.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"]
+        == "new-refresh"
     )
 
 

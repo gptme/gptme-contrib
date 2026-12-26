@@ -103,7 +103,7 @@ def get_agents_dir(workspace: Path | None = None) -> Path:
 
 def _read_status(status_file: Path) -> AgentInfo:
     """Read a status file, raising ``ValueError`` for any malformed content."""
-    with status_file.open() as stream:
+    with status_file.open(encoding="utf-8") as stream:
         data = json.load(stream)
         if not isinstance(data, dict) or not isinstance(data.get("agent_id"), str):
             raise ValueError("not an agent status object")
@@ -128,7 +128,7 @@ def _write_status(status_file: Path, agent_info: AgentInfo) -> None:
     # Not "*.status", which the registry scans would pick up.
     tmp = status_file.with_name(f".{status_file.name}.{uuid.uuid4().hex}.tmp")
     try:
-        tmp.write_text(json.dumps(agent_info.to_dict(), indent=2))
+        tmp.write_text(json.dumps(agent_info.to_dict(), indent=2), encoding="utf-8")
         os.replace(tmp, status_file)
     finally:
         tmp.unlink(missing_ok=True)

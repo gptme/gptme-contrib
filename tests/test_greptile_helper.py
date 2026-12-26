@@ -1851,7 +1851,11 @@ def _sha_mismatch_fixture() -> dict:
 def _calls(path: Path) -> list[list[str]]:
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line]
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line
+    ]
 
 
 def _rest_commit_calls(calls: list[list[str]]) -> list[list[str]]:
@@ -2359,7 +2363,7 @@ def _minimize_fixture() -> dict[str, object]:
 
 def _minimized_ids(calls_path: Path) -> list[str]:
     ids = []
-    for line in calls_path.read_text().splitlines():
+    for line in calls_path.read_text(encoding="utf-8").splitlines():
         argv = json.loads(line)
         if argv[:2] == ["api", "graphql"] and any("minimizeComment" in a for a in argv):
             ids += [a.split("=", 1)[1] for a in argv if a.startswith("id=")]

@@ -221,7 +221,7 @@ def test_trusted_user_autopost_respects_manual_receipt(
     def fake_save_draft(draft: Any, status: str = "new") -> Path:
         saved.append((status, draft.reject_reason))
         path: Path = workflow_module.TWEETS_DIR / status / "saved.yml"
-        path.write_text("text: saved\n")
+        path.write_text("text: saved\n", encoding="utf-8")
         return path
 
     monkeypatch.setattr(

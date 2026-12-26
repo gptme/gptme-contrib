@@ -277,7 +277,9 @@ def test_post_session_record_golden(case: dict[str, Any], ws: Path) -> None:
         post_session=stub_post_session,
         make_store=StubStore,
     )
-    assert json.loads(record_file.read_text()) == subst(case["expected_record"], ws)
+    assert json.loads(record_file.read_text(encoding="utf-8")) == subst(
+        case["expected_record"], ws
+    )
 
 
 @pytest.mark.parametrize("lock_busy_exit", [75, 76])
@@ -404,7 +406,9 @@ def test_fallback_record_golden(case: dict[str, Any], ws: Path) -> None:
         trajectory_path=v["item_trajectory_path"],
         make_record=stub_make_record,
     )
-    assert json.loads(record_file.read_text()) == subst(case["expected_record"], ws)
+    assert json.loads(record_file.read_text(encoding="utf-8")) == subst(
+        case["expected_record"], ws
+    )
 
 
 # --- Golden: PR-state diff (worker.sh:377-502) ---
@@ -418,9 +422,9 @@ def test_pr_state_diff_golden(case: dict[str, Any], ws: Path) -> None:
     record_file = Path(v["item_record_file"])
     before = case["record_before"]
     if isinstance(before, str):
-        record_file.write_text(before)
+        record_file.write_text(before, encoding="utf-8")
     else:
-        record_file.write_text(json.dumps(subst(before, ws)))
+        record_file.write_text(json.dumps(subst(before, ws)), encoding="utf-8")
 
     gh_fail = case["gh_fail"]
     gh_output = case["gh_output"] or ""
@@ -442,7 +446,7 @@ def test_pr_state_diff_golden(case: dict[str, Any], ws: Path) -> None:
     expected = subst(case["expected_record"], ws)
     if case["name"] == "upgrade_hook_present":
         expected["outcome_subtype"] = "observe"
-    assert json.loads(record_file.read_text()) == expected
+    assert json.loads(record_file.read_text(encoding="utf-8")) == expected
 
 
 # --- Golden: worker-result manifest (worker.sh:505-627) ---
@@ -454,7 +458,9 @@ def test_pr_state_diff_golden(case: dict[str, Any], ws: Path) -> None:
 def test_worker_result_golden(case: dict[str, Any], ws: Path) -> None:
     v = subst(case["vars"], ws)
     record_file = Path(v["item_record_file"])
-    record_file.write_text(json.dumps(subst(case["record_before"], ws)))
+    record_file.write_text(
+        json.dumps(subst(case["record_before"], ws)), encoding="utf-8"
+    )
     write_worker_result_manifest(
         record_file,
         repo=v["item_repo"],
@@ -469,7 +475,9 @@ def test_worker_result_golden(case: dict[str, Any], ws: Path) -> None:
         load_worker_result=stub_load_worker_result,
     )
     manifest_file = record_file.with_name(f"{record_file.stem}.worker-result.json")
-    assert json.loads(record_file.read_text()) == subst(case["expected_record"], ws)
+    assert json.loads(record_file.read_text(encoding="utf-8")) == subst(
+        case["expected_record"], ws
+    )
     assert json.loads(manifest_file.read_text()) == subst(case["expected_manifest"], ws)
 
 
@@ -542,11 +550,11 @@ def test_wait_merge_gate_golden(case: dict[str, Any], ws: Path) -> None:
         return
     entry = build_wait_merge_gate_entry(case["gate_json"], **kwargs)
     append_wait_merge_gate_log(log_path, entry)
-    line = json.loads(log_path.read_text().strip())
+    line = json.loads(log_path.read_text(encoding="utf-8").strip())
     assert line.pop("timestamp") == timestamp
     assert line == subst(case["expected_entry_sans_timestamp"], ws)
     # The heredoc writes sorted keys (worker.sh:765).
-    raw = log_path.read_text().strip()
+    raw = log_path.read_text(encoding="utf-8").strip()
     assert raw == json.dumps(json.loads(raw), sort_keys=True)
 
 

@@ -63,7 +63,7 @@ def load_allowlist(path: Path) -> set[str]:
     (whole-line or trailing) are ignored.
     """
     names: set[str] = set()
-    for raw in path.read_text().splitlines():
+    for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.split("#", 1)[0].strip()
         if line:
             names.add(line)

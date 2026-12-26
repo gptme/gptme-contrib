@@ -363,7 +363,7 @@ class ChannelSettings:
         """Load settings from disk."""
         settings_file = logsdir / str(self.channel_id) / "settings.txt"
         if settings_file.exists():
-            settings = settings_file.read_text().splitlines()
+            settings = settings_file.read_text(encoding="utf-8").splitlines()
             for line in settings:
                 if line.startswith("model="):
                     self.model = line.split("=", 1)[1]
@@ -372,7 +372,7 @@ class ChannelSettings:
         """Save settings to disk."""
         settings_file = logsdir / str(self.channel_id) / "settings.txt"
         settings_file.parent.mkdir(parents=True, exist_ok=True)
-        settings_file.write_text(f"model={self.model}\n")
+        settings_file.write_text(f"model={self.model}\n", encoding="utf-8")
 
 
 def get_settings(channel_id: ChannelID) -> ChannelSettings:

@@ -10,7 +10,7 @@ from gptme_sessions.workflow_cli import cadence_report, label_cadence, session_a
 
 
 def write(path: Path, *rows: dict) -> Path:
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     return path
 
 

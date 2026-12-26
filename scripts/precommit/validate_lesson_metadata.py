@@ -56,7 +56,7 @@ def validate_lesson(path: Path) -> list[str]:
     if not path.exists():
         return [f"File not found: {path}"]
 
-    content = path.read_text()
+    content = path.read_text(encoding="utf-8")
 
     # Check frontmatter exists and is valid
     frontmatter, error = get_frontmatter(content)

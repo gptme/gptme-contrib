@@ -157,7 +157,7 @@ def main():
     )
 
     if args.save:
-        Path(args.save).write_text(summary + "\n")
+        Path(args.save).write_text(summary + "\n", encoding="utf-8")
         print(f"Saved to {args.save}")
     else:
         print(summary)

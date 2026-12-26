@@ -140,7 +140,7 @@ def adopt_lesson(
         local_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Read source content
-        with open(lesson_file) as f:
+        with open(lesson_file, encoding="utf-8") as f:
             content = f.read()
 
         # Parse frontmatter to update adoption_count
@@ -192,7 +192,7 @@ def adopt_lesson(
             except OSError:
                 # Filesystem without hard links: fall back to the content.
                 backup = None
-                previous = write_path.read_text()
+                previous = write_path.read_text(encoding="utf-8")
 
         lesson_written = False
         try:
@@ -258,7 +258,7 @@ def record_adoption(
     metrics: dict[str, Any] = {"adoptions": []}
     if metrics_file.exists():
         try:
-            with open(metrics_file) as f:
+            with open(metrics_file, encoding="utf-8") as f:
                 loaded = json.load(f)
             # Valid JSON of the wrong shape blocks just as hard as invalid
             # JSON (TypeError/KeyError on every later adoption), so treat it
@@ -361,7 +361,7 @@ def report_adoption_metrics(lessons_dir: Path) -> dict[str, Any]:
     if not metrics_file.exists():
         return {"total_adoptions": 0, "by_agent": {}, "recent": []}
 
-    with open(metrics_file) as f:
+    with open(metrics_file, encoding="utf-8") as f:
         data = json.load(f)
 
     adoptions = data.get("adoptions", [])

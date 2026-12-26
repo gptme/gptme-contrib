@@ -244,7 +244,7 @@ def test_summarize_skips_partial_trailing_line(tmp_path):
     """A concurrent append leaves a half-written line — skip it, don't raise."""
     log = tmp_path / "injections.jsonl"
     log_injection(log, "a", _hits(0.5), backend="tfidf", session_id="s")
-    with open(log, "a") as f:
+    with open(log, "a", encoding="utf-8") as f:
         f.write('{"ts": "2026-08-24T12:00:00Z", "num_hi')
 
     stats = summarize_injections(log)
@@ -468,7 +468,7 @@ def _patch_proc(monkeypatch, parent_pid: int, tree: dict[int, tuple[str, int | s
         def __truediv__(self, other: object) -> "FakePath":
             return FakePath(self._path.rstrip("/") + "/" + str(other).lstrip("/"))
 
-        def read_text(self, encoding: str | None = None) -> str:
+        def read_text(self, encoding: str | None = None, errors: str | None = None) -> str:
             parts = self._path.strip("/").split("/")
             if len(parts) != 3 or parts[0] != "proc":
                 raise OSError(self._path)

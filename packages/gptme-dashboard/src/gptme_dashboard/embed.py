@@ -58,7 +58,7 @@ def write_assets(output: Path, stylesheets: Iterable[Path] = ()) -> list[str]:
 def _html_title_and_description(path: Path) -> tuple[str, str]:
     """``<title>`` (else first ``<h1>``, else the file stem) and meta description."""
     try:
-        head = path.read_text(errors="replace")[:65536]
+        head = path.read_text(encoding="utf-8", errors="replace")[:65536]
     except OSError:
         return path.stem, ""
 

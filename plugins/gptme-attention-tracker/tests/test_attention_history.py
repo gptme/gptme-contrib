@@ -43,7 +43,7 @@ def test_record_turn(temp_history_file, reset_session):
     assert "2 HOT" in result
 
     # Verify file content
-    with open(temp_history_file) as f:
+    with open(temp_history_file, encoding="utf-8") as f:
         entry = json.loads(f.readline())
     assert entry["turn_number"] == 1
     assert len(entry["hot_files"]) == 2

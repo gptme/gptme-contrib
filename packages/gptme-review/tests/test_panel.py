@@ -1064,7 +1064,7 @@ def test_cli_workdir_is_private_and_removed(
         if reviewer.transport == "grok":
             prompt_file = Path(cmd[cmd.index("--prompt-file") + 1])
             assert prompt_file.parent == cwd
-            assert prompt_file.read_text() == "PROMPT"
+            assert prompt_file.read_text(encoding="utf-8") == "PROMPT"
             assert list(cwd.iterdir()) == [prompt_file]
         else:
             assert not list(cwd.iterdir())

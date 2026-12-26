@@ -3028,7 +3028,7 @@ def test_stuck_state_lock_degrades_without_hanging(hook, tmp_path, monkeypatch):
     monkeypatch.setattr(hook, "STATE_DIR", tmp_path / "state")
     monkeypatch.setattr(hook, "SESSION_STATE_LOCK_WAIT_SECONDS", 0.05)
     lock_path = hook._state_file("stuck").with_suffix(".state.lock")
-    with open(lock_path, "a") as holder:
+    with open(lock_path, "a", encoding="utf-8") as holder:
         hook.fcntl.flock(holder, hook.fcntl.LOCK_EX)
         start = time.monotonic()
         hook.update_session_state("stuck", lambda state: state.update(last_pretool=2.0))

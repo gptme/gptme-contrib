@@ -317,13 +317,13 @@ def run_timers(
             continue
         slug = path.stem[len(unit_prefix) + 1 :]
         header = f"[Unit]\nDescription=Refresh the {slug} dashboard page"
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         if text.startswith(header + ("\n" if path.suffix == ".service" else " (")):
             path.unlink()
             out(f"removed {path.name}")
     for pair in pairs:
-        (out_dir / pair.service_name).write_text(pair.service)
-        (out_dir / pair.timer_name).write_text(pair.timer)
+        (out_dir / pair.service_name).write_text(pair.service, encoding="utf-8")
+        (out_dir / pair.timer_name).write_text(pair.timer, encoding="utf-8")
         out(f"wrote {pair.timer_name}")
     for slug in unscheduled:
         out(f"skip  {slug}: cadence has no schedule (manual or n/a)")

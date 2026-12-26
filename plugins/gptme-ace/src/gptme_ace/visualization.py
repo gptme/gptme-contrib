@@ -44,7 +44,7 @@ def _load_deltas(delta_dir: Path) -> list[Delta]:
 
     for delta_file in delta_dir.glob("*.json"):
         try:
-            with open(delta_file) as f:
+            with open(delta_file, encoding="utf-8") as f:
                 data = json.load(f)
                 # Convert operations to DeltaOperation objects
                 operations = [

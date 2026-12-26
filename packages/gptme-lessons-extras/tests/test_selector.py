@@ -673,7 +673,9 @@ def _worker_stdin(monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]) -> N
     import io
 
     monkeypatch.setattr(
-        sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()))
+        sys,
+        "stdin",
+        io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()), encoding="utf-8"),
     )
 
 

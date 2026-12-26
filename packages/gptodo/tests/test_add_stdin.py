@@ -114,14 +114,14 @@ def test_read_piped_body_without_fileno_falls_back_to_read() -> None:
 
 
 def test_read_piped_body_dev_null_is_empty() -> None:
-    with open(os.devnull) as devnull:
+    with open(os.devnull, encoding="utf-8") as devnull:
         assert _read_piped_body(devnull) == ""
 
 
 def test_read_piped_body_reads_a_regular_file(tmp_path: Path) -> None:
     body_path = tmp_path / "body.txt"
     body_path.write_text("body\n")
-    with open(body_path) as stream:
+    with open(body_path, encoding="utf-8") as stream:
         assert _read_piped_body(stream) == "body"
 
 

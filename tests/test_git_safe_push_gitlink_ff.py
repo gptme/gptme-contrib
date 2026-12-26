@@ -152,7 +152,7 @@ def _spy_blocks(log: Path) -> list[list[str]]:
     """Each merge-tree call is a COUNT= line followed by that many key=value lines."""
     blocks: list[list[str]] = []
     current: list[str] = []
-    for line in log.read_text().splitlines():
+    for line in log.read_text(encoding="utf-8").splitlines():
         if line.startswith("COUNT="):
             if current:
                 blocks.append(current)

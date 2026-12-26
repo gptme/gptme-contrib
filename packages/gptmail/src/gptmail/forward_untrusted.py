@@ -284,7 +284,7 @@ def render_inert(text: str) -> str:
 
 def _header_block(path: Path) -> str:
     lines: list[str] = []
-    with path.open("r", errors="replace") as fh:
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             if not line.strip():
                 break
@@ -404,7 +404,7 @@ def _ledger_rows(ledger: Path) -> list[dict]:
     if not ledger.exists():
         return []
     rows = []
-    for line in ledger.read_text(errors="replace").splitlines():
+    for line in ledger.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
@@ -754,7 +754,11 @@ def _forward_untrusted(
         try:
             # Mail-layer diagnostics may quote attacker-controlled input.
             # Discard them rather than buffering or replaying them to the agent.
-            with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+            with (
+                open(os.devnull, "w", encoding="utf-8") as sink,
+                redirect_stdout(sink),
+                redirect_stderr(sink),
+            ):
                 return send(workspace, agent_email, target, subject, render_inert(body))
         except Exception:  # noqa: BLE001 - isolate each delivery; never echo payloads
             failures += 1
@@ -926,7 +930,7 @@ def _forward_untrusted(
         # The body is read here and passed straight to the mail layer.
         # It is never printed: that is the containment guarantee.
         try:
-            original = path.read_text(errors="replace")
+            original = path.read_text(errors="replace", encoding="utf-8")
         except OSError:
             failures += 1
             echo(f"    cannot read message (ref {ref}); continuing with later mail")

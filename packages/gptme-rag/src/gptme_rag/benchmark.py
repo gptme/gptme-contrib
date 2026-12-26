@@ -210,7 +210,7 @@ class RagBenchmark:
                 end_time = time.time() + duration
                 while time.time() < end_time:
                     # Write update
-                    test_file.write_text(f"Update {updates}")
+                    test_file.write_text(f"Update {updates}", encoding="utf-8")
                     updates += 1
                     # Sleep until next update
                     time.sleep(1 / updates_per_second)

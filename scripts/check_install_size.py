@@ -461,7 +461,7 @@ def measure_install_size(
                             continue
                     req_lines.append(line)
                 req_file = tmpdir / "requirements.txt"
-                req_file.write_text("\n".join(req_lines) + "\n")
+                req_file.write_text("\n".join(req_lines) + "\n", encoding="utf-8")
                 install_cmd = [
                     "uv",
                     "pip",

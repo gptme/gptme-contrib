@@ -353,7 +353,7 @@ class PlaceRecognizer:
 
     def load(self, path: str | Path) -> None:
         """Load a gallery saved by :meth:`save` (replaces current places)."""
-        payload = json.loads(Path(path).read_text())
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("gallery file must contain a JSON object")
         saved_embedder = payload.get("embedder")
@@ -413,7 +413,7 @@ class PlaceRecognizer:
         *,
         wifi_weight: float | None = None,
     ) -> PlaceRecognizer:
-        payload = json.loads(Path(path).read_text())
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("gallery file must contain a JSON object")
         recognizer = cls(

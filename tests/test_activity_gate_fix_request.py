@@ -224,7 +224,9 @@ def _run_gate(
     )
     posts = [
         json.loads(line)
-        for line in (gh_log.read_text().splitlines() if gh_log.exists() else [])
+        for line in (
+            gh_log.read_text(encoding="utf-8").splitlines() if gh_log.exists() else []
+        )
         if line.strip()
     ]
     return result, posts

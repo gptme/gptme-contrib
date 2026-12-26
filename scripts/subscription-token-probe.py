@@ -118,7 +118,7 @@ def _read_slot_token(slot: str) -> str | None:
     if not p.exists():
         return None
     try:
-        data = json.loads(p.read_text())
+        data = json.loads(p.read_text(encoding="utf-8"))
         oauth = data.get("claudeAiOauth")
         if not isinstance(oauth, dict):
             return None
@@ -259,7 +259,10 @@ def _write_dead_markers(
     for r in results:
         if r.get("status") == "dead":
             marker = dead_slot_dir / f"slot-TOKEN-DEAD-{r['slot']}"
-            marker.write_text(f"Token server-side dead at {r.get('checked_at', '?')}\n")
+            marker.write_text(
+                f"Token server-side dead at {r.get('checked_at', '?')}\n",
+                encoding="utf-8",
+            )
 
 
 def probe_all(
@@ -306,7 +309,7 @@ def probe_all(
     existing: dict[str, dict[str, Any]] = {}
     if output and output.exists():
         try:
-            existing_data = json.loads(output.read_text())
+            existing_data = json.loads(output.read_text(encoding="utf-8"))
             existing_records = existing_data if isinstance(existing_data, list) else []
             for r in existing_records:
                 if isinstance(r, dict):
@@ -332,7 +335,7 @@ def probe_all(
     # Write JSON state file
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(json.dumps(merged_list, indent=2) + "\n")
+        output.write_text(json.dumps(merged_list, indent=2) + "\n", encoding="utf-8")
 
     return merged_list
 
@@ -342,7 +345,7 @@ def load_results(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, list) else []
     except (OSError, json.JSONDecodeError):
         return []

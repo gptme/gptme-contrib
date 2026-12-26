@@ -158,13 +158,15 @@ class InsightStorage:
     def _load_index(self) -> dict[str, Any]:
         """Load the insight index."""
         if self.index_file.exists():
-            data: dict[str, Any] = json.loads(self.index_file.read_text())
+            data: dict[str, Any] = json.loads(
+                self.index_file.read_text(encoding="utf-8")
+            )
             return data
         return {"raw": {}, "refined": {}, "statistics": {"total": 0, "by_status": {}}}
 
     def _save_index(self, index: dict) -> None:
         """Save the insight index."""
-        self.index_file.write_text(json.dumps(index, indent=2))
+        self.index_file.write_text(json.dumps(index, indent=2), encoding="utf-8")
 
     def store_raw_insight(
         self,
@@ -210,7 +212,7 @@ class InsightStorage:
 
         # Save to file
         insight_file = self.raw_dir / f"{insight_id}.json"
-        insight_file.write_text(json.dumps(asdict(stored), indent=2))
+        insight_file.write_text(json.dumps(asdict(stored), indent=2), encoding="utf-8")
 
         # Update index
         index = self._load_index()
@@ -284,7 +286,7 @@ class InsightStorage:
 
         # Save to file
         insight_file = self.refined_dir / f"{insight_id}.json"
-        insight_file.write_text(json.dumps(asdict(stored), indent=2))
+        insight_file.write_text(json.dumps(asdict(stored), indent=2), encoding="utf-8")
 
         # Update index
         index = self._load_index()
@@ -324,7 +326,7 @@ class InsightStorage:
         if not insight_file.exists():
             return None
 
-        data = json.loads(insight_file.read_text())
+        data = json.loads(insight_file.read_text(encoding="utf-8"))
         # Deserialize nested InsightMetadata dataclass
         if "metadata" in data and isinstance(data["metadata"], dict):
             data["metadata"] = InsightMetadata(**data["metadata"])
@@ -367,7 +369,7 @@ class InsightStorage:
         # Save updated insight
         insight_dir = self.raw_dir if source_agent == "raw" else self.refined_dir
         insight_file = insight_dir / f"{insight_id}.json"
-        insight_file.write_text(json.dumps(asdict(insight), indent=2))
+        insight_file.write_text(json.dumps(asdict(insight), indent=2), encoding="utf-8")
 
         # Update index
         index = self._load_index()

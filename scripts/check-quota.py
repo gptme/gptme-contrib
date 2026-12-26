@@ -221,7 +221,7 @@ def _file_mtime_seconds(path: Path) -> float | None:
 def _load_cached_claude_usage() -> tuple[dict[str, object], int] | None:
     """Return the last Claude usage snapshot plus its age in seconds."""
     try:
-        data = json.loads(CLAUDE_USAGE_CACHE_FILE.read_text())
+        data = json.loads(CLAUDE_USAGE_CACHE_FILE.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
     if not isinstance(data, dict):
@@ -268,7 +268,7 @@ def _load_codex_usage_cache() -> dict[str, object] | None:
     if age is None or age > CODEX_USAGE_MAX_AGE_SECONDS:
         return None
     try:
-        data = json.loads(CODEX_USAGE_CACHE_FILE.read_text())
+        data = json.loads(CODEX_USAGE_CACHE_FILE.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
     if not isinstance(data, dict):
@@ -593,7 +593,7 @@ def _estimate_claude_agent_sdk_credit_usage_from_records(
     estimated_sessions = 0
     skipped_unmeasurable_sessions = 0
     if records_file.exists():
-        with records_file.open() as f:
+        with records_file.open(encoding="utf-8") as f:
             for line in f:
                 try:
                     rec = json.loads(line)
@@ -680,7 +680,7 @@ def _estimate_claude_agent_sdk_credit_usage_from_logs(
         session_uncosted = False
 
         try:
-            with log_file.open() as f:
+            with log_file.open(encoding="utf-8") as f:
                 for line in f:
                     try:
                         msg = json.loads(line)
@@ -1293,7 +1293,7 @@ def _load_active_block_until(block_file: Path) -> datetime | None:
         return None
 
     try:
-        block_until = _parse_reset_time(block_file.read_text().strip())
+        block_until = _parse_reset_time(block_file.read_text(encoding="utf-8").strip())
     except (ValueError, OSError):
         block_file.unlink(missing_ok=True)
         return None
@@ -1331,7 +1331,7 @@ def check_heuristic_quota(
 
         cutoff = datetime.now(timezone.utc) - timedelta(hours=HEURISTIC_LOOKBACK_HOURS)
         last: dict[str, object] | None = None
-        for line in SESSION_RECORDS_FILE.read_text().splitlines():
+        for line in SESSION_RECORDS_FILE.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             try:
@@ -1696,7 +1696,7 @@ def check_copilot_quota(*, fast: bool = False) -> list[BackendQuota]:
                 reset_dt = _parse_reset_time(reset_date)
                 BACKEND_QUOTA_DIR.mkdir(parents=True, exist_ok=True)
                 (BACKEND_QUOTA_DIR / "copilot-cli-blocked-until.txt").write_text(
-                    reset_dt.isoformat()
+                    reset_dt.isoformat(), encoding="utf-8"
                 )
             except (ValueError, OSError):
                 pass

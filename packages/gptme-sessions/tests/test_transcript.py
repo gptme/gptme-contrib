@@ -26,7 +26,7 @@ from gptme_sessions.transcript import (
 
 def _write_jsonl(path: Path, records: list[dict]) -> Path:
     """Write a list of dicts as JSONL to path."""
-    path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
     return path
 
 
@@ -200,7 +200,10 @@ def grok_jsonl(tmp_path: Path) -> Path:
 
 class TestNormalizeGptme:
     def test_basic_roles(self, gptme_jsonl: Path):
-        records = [json.loads(line) for line in gptme_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line)
+            for line in gptme_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_gptme(records)
         assert len(norm) == 3
         assert norm[0].role == "user"
@@ -209,7 +212,10 @@ class TestNormalizeGptme:
         assert norm[2].role == "tool_result"
 
     def test_content_preserved(self, gptme_jsonl: Path):
-        records = [json.loads(line) for line in gptme_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line)
+            for line in gptme_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_gptme(records)
         assert "Hello" in norm[0].content
         # native tool call: the path is in tool_input, not content
@@ -218,7 +224,10 @@ class TestNormalizeGptme:
         assert norm[1].tool_input.get("path") == "test.py"
 
     def test_timestamp_preserved(self, gptme_jsonl: Path):
-        records = [json.loads(line) for line in gptme_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line)
+            for line in gptme_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_gptme(records)
         assert norm[0].timestamp is not None
         assert "2026-03-01" in norm[0].timestamp
@@ -470,7 +479,9 @@ class TestNormalizeGptme:
 
 class TestNormalizeCc:
     def test_tool_use_emitted(self, cc_jsonl: Path):
-        records = [json.loads(line) for line in cc_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line) for line in cc_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_cc(records)
         tool_msgs = [m for m in norm if m.tool_name]
         assert len(tool_msgs) == 1
@@ -478,13 +489,17 @@ class TestNormalizeCc:
         assert tool_msgs[0].role == "assistant"
 
     def test_tool_input_preserved(self, cc_jsonl: Path):
-        records = [json.loads(line) for line in cc_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line) for line in cc_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_cc(records)
         write_msg = next(m for m in norm if m.tool_name == "Write")
         assert write_msg.tool_input == {"file_path": "test.py", "content": "# test"}
 
     def test_tool_result_emitted(self, cc_jsonl: Path):
-        records = [json.loads(line) for line in cc_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line) for line in cc_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_cc(records)
         results = [m for m in norm if m.role == "tool_result"]
         assert len(results) == 1
@@ -492,14 +507,18 @@ class TestNormalizeCc:
         assert results[0].is_error is False
 
     def test_text_turn_emitted(self, cc_jsonl: Path):
-        records = [json.loads(line) for line in cc_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line) for line in cc_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_cc(records)
         text_msgs = [m for m in norm if m.role == "assistant" and not m.tool_name and m.content]
         assert len(text_msgs) == 1
         assert "write a test" in text_msgs[0].content.lower()
 
     def test_text_turn_precedes_tool_calls(self, cc_jsonl: Path):
-        records = [json.loads(line) for line in cc_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line) for line in cc_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_cc(records)
         assert norm[0].role == "assistant"
         assert norm[0].tool_name is None
@@ -531,20 +550,29 @@ class TestNormalizeCc:
 
 class TestNormalizeCodex:
     def test_message_turn(self, codex_jsonl: Path):
-        records = [json.loads(line) for line in codex_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line)
+            for line in codex_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_codex(records)
         text_msgs = [m for m in norm if m.role == "assistant" and not m.tool_name and m.content]
         assert any("Writing" in m.content for m in text_msgs)
 
     def test_function_call(self, codex_jsonl: Path):
-        records = [json.loads(line) for line in codex_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line)
+            for line in codex_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_codex(records)
         tool_msgs = [m for m in norm if m.tool_name]
         assert len(tool_msgs) == 1
         assert tool_msgs[0].tool_name == "exec_command"
 
     def test_function_call_output(self, codex_jsonl: Path):
-        records = [json.loads(line) for line in codex_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line)
+            for line in codex_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_codex(records)
         results = [m for m in norm if m.role == "tool_result"]
         assert len(results) == 1
@@ -553,13 +581,17 @@ class TestNormalizeCodex:
 
 class TestNormalizeGrok:
     def test_thought_emitted(self, grok_jsonl: Path):
-        records = [json.loads(line) for line in grok_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line) for line in grok_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_grok(records)
         text_msgs = [m for m in norm if m.role == "assistant" and not m.tool_name and m.content]
         assert any("write a test" in m.content.lower() for m in text_msgs)
 
     def test_tool_call_emitted(self, grok_jsonl: Path):
-        records = [json.loads(line) for line in grok_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line) for line in grok_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_grok(records)
         tool_msgs = [m for m in norm if m.tool_name]
         assert len(tool_msgs) == 1
@@ -567,7 +599,9 @@ class TestNormalizeGrok:
         assert tool_msgs[0].tool_input == {"path": "test.py", "content": "# test"}
 
     def test_tool_result_emitted(self, grok_jsonl: Path):
-        records = [json.loads(line) for line in grok_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line) for line in grok_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_grok(records)
         results = [m for m in norm if m.role == "tool_result"]
         assert len(results) == 1
@@ -575,7 +609,9 @@ class TestNormalizeGrok:
         assert results[0].is_error is False
 
     def test_skips_available_commands_and_end(self, grok_jsonl: Path):
-        records = [json.loads(line) for line in grok_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line) for line in grok_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_grok(records)
         # available_commands and end records must not produce messages
         assert all(m.role in ("assistant", "tool_result") for m in norm)
@@ -604,14 +640,20 @@ class TestNormalizeGrok:
 
 class TestNormalizeCopilot:
     def test_assistant_text(self, copilot_jsonl: Path):
-        records = [json.loads(line) for line in copilot_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line)
+            for line in copilot_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_copilot(records)
         text_msgs = [m for m in norm if m.role == "assistant" and not m.tool_name and m.content]
         assert len(text_msgs) == 1
         assert "Writing" in text_msgs[0].content
 
     def test_tool_request(self, copilot_jsonl: Path):
-        records = [json.loads(line) for line in copilot_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line)
+            for line in copilot_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_copilot(records)
         tool_msgs = [m for m in norm if m.tool_name]
         assert len(tool_msgs) == 1
@@ -619,14 +661,20 @@ class TestNormalizeCopilot:
         assert tool_msgs[0].tool_input == {"path": "test.py", "content": "# test"}
 
     def test_tool_result(self, copilot_jsonl: Path):
-        records = [json.loads(line) for line in copilot_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line)
+            for line in copilot_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_copilot(records)
         results = [m for m in norm if m.role == "tool_result"]
         assert len(results) == 1
         assert results[0].is_error is False
 
     def test_tool_call_id_links_request_and_result(self, copilot_jsonl: Path):
-        records = [json.loads(line) for line in copilot_jsonl.read_text().strip().splitlines()]
+        records = [
+            json.loads(line)
+            for line in copilot_jsonl.read_text(encoding="utf-8").strip().splitlines()
+        ]
         norm = _normalize_copilot(records)
         request = next(m for m in norm if m.tool_name)
         result = next(m for m in norm if m.role == "tool_result")
@@ -733,7 +781,7 @@ class TestReadTranscript:
         session_dir = gptme_jsonl.parent / "2026-04-07-test-session"
         session_dir.mkdir()
         dest = session_dir / "conversation.jsonl"
-        dest.write_text(gptme_jsonl.read_text())
+        dest.write_text(gptme_jsonl.read_text(encoding="utf-8"))
         t = read_transcript(session_dir)
         assert t.harness == "gptme"
         assert len(t.messages) == 3

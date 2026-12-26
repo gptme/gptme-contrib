@@ -235,7 +235,9 @@ def test_execute_gptme_sends_the_prompt_text(tmp_path, monkeypatch):
 
     def fake_run(cmd, **kwargs):
         words = shlex.split(cmd[-1])  # the line that bash runs
-        included.extend(Path(w[1:]).read_text() for w in words if w.startswith("@"))
+        included.extend(
+            Path(w[1:]).read_text(encoding="utf-8") for w in words if w.startswith("@")
+        )
         return _FinishedPopen()
 
     monkeypatch.setattr(execution_mod.subprocess, "Popen", fake_run)
@@ -430,7 +432,9 @@ def test_claude_code_executor_system_prompt():
     """Test system prompt file is passed to claude CLI."""
     executor = ClaudeCodeExecutor()
 
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".md", delete=False, encoding="utf-8"
+    ) as f:
         f.write("You are a helpful assistant.")
         f.flush()
         tmp_path = f.name
@@ -776,7 +780,9 @@ def test_grok_build_executor_basic_execution():
 def test_grok_build_executor_system_prompt():
     executor = GrokBuildExecutor()
 
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".md", delete=False, encoding="utf-8"
+    ) as f:
         f.write("You are a helpful assistant.")
         f.flush()
         tmp_path = f.name

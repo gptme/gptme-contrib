@@ -114,7 +114,7 @@ def _export_lesson(
     """Export one lesson; return "success", "skipped" or "failed"."""
     try:
         # Read lesson
-        content = lesson_path.read_text()
+        content = lesson_path.read_text(encoding="utf-8")
 
         # Parse frontmatter
         frontmatter, markdown = parse_lesson_frontmatter(content)
@@ -158,7 +158,7 @@ def _export_lesson(
 
         # Write
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(export_content)
+        output_path.write_text(export_content, encoding="utf-8")
 
         lesson_id = frontmatter["network"]["lesson_id"]
         print(f"✓ Exported: {lesson_path.name} → {lesson_id}")

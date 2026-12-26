@@ -112,7 +112,9 @@ class TestMetaOf:
 
 class TestMarkRead:
     def _msg(self, path: Path) -> Path:
-        path.write_text("---\nfrom: bob\nto: alice\nread: false\n---\n\nBody")
+        path.write_text(
+            "---\nfrom: bob\nto: alice\nread: false\n---\n\nBody", encoding="utf-8"
+        )
         return path
 
     def test_flips_read_false_to_true(self, tmp_path):
@@ -150,7 +152,9 @@ class TestMarkRead:
 
 class TestMarkReplied:
     def _msg(self, path: Path) -> Path:
-        path.write_text("---\nfrom: bob\nto: alice\nread: false\n---\n\nBody")
+        path.write_text(
+            "---\nfrom: bob\nto: alice\nread: false\n---\n\nBody", encoding="utf-8"
+        )
         return path
 
     def test_stamps_replied_and_read(self, tmp_path):
@@ -221,7 +225,8 @@ class TestPendingMessages:
     def _write_inbox(path: Path, *, from_: str = "bob", to: str = "alice") -> None:
         path.write_text(
             f'---\nfrom: {from_}\nto: {to}\ntimestamp: "2026-06-13T10:00:00Z"\n'
-            "subject: hi\nread: false\n---\n\nBody"
+            "subject: hi\nread: false\n---\n\nBody",
+            encoding="utf-8",
         )
 
     def test_unread_message_appears(self, tmp_path):

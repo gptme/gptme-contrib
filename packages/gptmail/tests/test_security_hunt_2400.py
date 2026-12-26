@@ -50,7 +50,8 @@ def _maildir_msg(path: Path, *, message_id: str, body: str, extra: str = "") -> 
         f"Subject: Hello {body}\n"
         f"{extra}"
         "\n"
-        f"{body}\n"
+        f"{body}\n",
+        encoding="utf-8",
     )
 
 
@@ -485,10 +486,10 @@ def _sync_one(mail: AgentEmail, root: Path, folder: str, message_id: str, extra:
 
 def _drop_headers(path: Path, *names: str) -> str:
     """Rewrite a stored message as an older version would have synced it."""
-    head, _, body = path.read_text().partition("\n\n")
+    head, _, body = path.read_text(encoding="utf-8").partition("\n\n")
     kept = [line for line in head.split("\n") if line.split(":")[0] not in names]
     old = "\n".join(kept) + "\n\n" + body
-    path.write_text(old)
+    path.write_text(old, encoding="utf-8")
     return old
 
 

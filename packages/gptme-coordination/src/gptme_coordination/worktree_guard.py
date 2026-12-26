@@ -236,8 +236,8 @@ def read_marker(git_dir: Path) -> dict[str, Any] | None:
     """Read the occupancy marker, returning None on absence or parse error."""
     marker = git_dir / MARKER_NAME
     try:
-        return json.loads(marker.read_text())  # type: ignore[no-any-return]
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return json.loads(marker.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
+    except (OSError, ValueError):  # ValueError: bad JSON or bad UTF-8
         return None
 
 
@@ -261,7 +261,7 @@ def write_marker(
     marker = git_dir / MARKER_NAME
     # PID-scoped tmp avoids concurrent write_marker() calls racing on the same file.
     tmp = marker.parent / f"{MARKER_NAME}.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(data))
+    tmp.write_text(json.dumps(data), encoding="utf-8")
     tmp.rename(marker)  # POSIX rename() is atomic
 
 
@@ -289,12 +289,12 @@ def _update_marker_with_history(
     marker = git_dir / MARKER_NAME
     lock_path = git_dir / f"{MARKER_NAME}.flock"
     try:
-        with lock_path.open("a") as _lf:
+        with lock_path.open("a", encoding="utf-8") as _lf:
             fcntl.flock(_lf.fileno(), fcntl.LOCK_EX)
             try:
                 try:
-                    existing = json.loads(marker.read_text())
-                except (FileNotFoundError, json.JSONDecodeError, OSError):
+                    existing = json.loads(marker.read_text(encoding="utf-8"))
+                except (OSError, ValueError):  # ValueError: bad JSON or bad UTF-8
                     existing = None
 
                 if expected_holder is not None:
@@ -344,7 +344,7 @@ def write_marker_atomic_new(
     marker = git_dir / MARKER_NAME
     tmp = marker.parent / f"{MARKER_NAME}.{os.getpid()}.{session_id}.tmp"
     try:
-        with tmp.open("x") as f:
+        with tmp.open("x", encoding="utf-8") as f:
             json.dump(data, f)
             f.flush()
             os.fsync(f.fileno())
@@ -451,7 +451,7 @@ def append_ledger(brain_root: Path, record: dict[str, Any]) -> None:
     """Append a JSON record to the worktree guard ledger."""
     ledger = brain_root / LEDGER_REL
     ledger.parent.mkdir(parents=True, exist_ok=True)
-    with ledger.open("a") as f:
+    with ledger.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record) + "\n")
 
 

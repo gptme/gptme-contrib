@@ -73,7 +73,7 @@ def load_env_file(workspace_dir: Path) -> None:
     if not env_path.exists():
         return
 
-    for line in env_path.read_text().splitlines():
+    for line in env_path.read_text(encoding="utf-8").splitlines():
         parsed = _parse_env_line(line)
         if parsed is not None:
             key, value = parsed
@@ -170,7 +170,7 @@ def edit_content() -> str:
     editor = get_editor()
     with tempfile.NamedTemporaryFile(suffix=".md") as tf:
         os.system(f"{editor} {tf.name}")
-        return Path(tf.name).read_text()
+        return Path(tf.name).read_text(encoding="utf-8")
 
 
 def _value_errors_as_cli_errors(func, *args, **kwargs):

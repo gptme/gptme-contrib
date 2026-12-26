@@ -78,7 +78,7 @@ def get_branch_latest_commit(branch: str) -> tuple[str, str]:
 def get_last_review_time() -> str:
     """Return ISO timestamp of last operator review (or epoch if never)."""
     if LAST_REVIEW_FILE.exists():
-        return LAST_REVIEW_FILE.read_text().strip()
+        return LAST_REVIEW_FILE.read_text(encoding="utf-8").strip()
     return "1970-01-01T00:00:00+00:00"
 
 
@@ -88,7 +88,7 @@ def get_score_delta_from_log() -> str:
     if not logs:
         return "no logs found"
     latest = max(logs, key=lambda p: p.stat().st_mtime)
-    lines = latest.read_text().splitlines()
+    lines = latest.read_text(encoding="utf-8").splitlines()
     score_lines = [
         line
         for line in lines
@@ -138,7 +138,7 @@ def get_budget_summary() -> str:
         if experiment == "global":
             continue
         try:
-            d = json.loads(bf.read_text())
+            d = json.loads(bf.read_text(encoding="utf-8"))
             used = d.get("iterations", 0)
             total_used += used
             lines.append(f"  {experiment}: {used} iterations today")
@@ -148,7 +148,7 @@ def get_budget_summary() -> str:
     global_file = BUDGET_DIR / f"global-{today}.json"
     if global_file.exists():
         try:
-            gd = json.loads(global_file.read_text())
+            gd = json.loads(global_file.read_text(encoding="utf-8"))
             global_used = gd.get("iterations", 0)
             global_limit = gd.get("limit", "?")
             lines.append(
@@ -163,7 +163,7 @@ def get_budget_summary() -> str:
     for atf in sorted(all_time_files):
         experiment = atf.stem.replace("-all-time", "")
         try:
-            d = json.loads(atf.read_text())
+            d = json.loads(atf.read_text(encoding="utf-8"))
             total_iter = d.get("total_iterations", 0)
             limit = d.get("limit", "?")
             pct = (
@@ -211,7 +211,7 @@ def update_review_timestamp() -> None:
     """Mark current time as last operator review."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S+00:00")
-    LAST_REVIEW_FILE.write_text(now)
+    LAST_REVIEW_FILE.write_text(now, encoding="utf-8")
 
 
 def main() -> int:

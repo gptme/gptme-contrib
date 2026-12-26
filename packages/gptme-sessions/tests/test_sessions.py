@@ -350,7 +350,7 @@ def test_store_rewrite_preserves_malformed_lines(tmp_path: Path):
     store.append(rec)
 
     # Inject a malformed line directly
-    with open(store.path, "a") as f:
+    with open(store.path, "a", encoding="utf-8") as f:
         f.write("NOT VALID JSON\n")
 
     records = store.load_all()  # malformed line is skipped
@@ -1604,7 +1604,7 @@ def test_extract_from_path_cc(tmp_path: Path):
 
     trajectory_file = tmp_path / "session.jsonl"
     msgs = _make_cc_msgs(commits=1, writes=2)
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -1620,7 +1620,7 @@ def test_extract_from_path_gptme(tmp_path: Path):
 
     trajectory_file = tmp_path / "conversation.jsonl"
     msgs = _make_gptme_msgs(commits=1)
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -3006,7 +3006,7 @@ def test_extract_from_path_gptme_includes_usage(tmp_path: Path):
             },
         },
     ]
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -5243,7 +5243,7 @@ def test_extract_from_path_codex(tmp_path: Path):
             },
         },
     ]
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -5332,7 +5332,7 @@ def test_extract_from_path_codex_wait_patch_combined(tmp_path: Path):
             },
         },
     ]
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -5370,7 +5370,7 @@ def test_extract_from_path_copilot(tmp_path: Path):
             "timestamp": "2026-03-03T12:00:10Z",
         },
     ]
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -5582,7 +5582,7 @@ def test_extract_from_path_copilot_with_model(tmp_path: Path):
             "timestamp": "2026-03-04T10:51:10Z",
         },
     ]
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -5858,7 +5858,7 @@ def _make_codex_session(path: Path, model: str = "gpt-5.3-codex") -> None:
             "payload": {"model": model, "task": "do stuff"},
         },
     ]
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         for m in msgs:
             f.write(json.dumps(m) + "\n")
 
@@ -6057,7 +6057,7 @@ def test_cli_discover_gptme_sessions_with_signals(tmp_path: Path, capsys, monkey
     session_dir.mkdir()
     conversation_file = session_dir / "conversation.jsonl"
     msgs = _make_gptme_msgs(commits=1)
-    with open(conversation_file, "w") as f:
+    with open(conversation_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 

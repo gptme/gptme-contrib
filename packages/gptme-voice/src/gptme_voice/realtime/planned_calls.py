@@ -53,7 +53,7 @@ def _write_once(path: Path, payload: dict) -> None:
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", dir=path.parent, delete=False
+            mode="w", dir=path.parent, delete=False, encoding="utf-8"
         ) as handle:
             temporary = Path(handle.name)
             json.dump(payload, handle, ensure_ascii=False)
@@ -97,7 +97,7 @@ def register_planned_call(
     try:
         _write_once(path, plan)
     except FileExistsError:
-        existing = json.loads(path.read_text())
+        existing = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(existing, dict):
             raise ValueError("existing planned call is invalid")
         # Compare the scheduled instant, not its spelling: equivalent timezone
@@ -123,7 +123,9 @@ def register_planned_call(
 def is_planned_call_fulfilled(workspace: str, plan_id: str) -> bool:
     """Return whether a valid explicit fulfillment receipt exists for this ID."""
     try:
-        receipt = json.loads(_path(workspace, plan_id, receipt=True).read_text())
+        receipt = json.loads(
+            _path(workspace, plan_id, receipt=True).read_text(encoding="utf-8")
+        )
         _timestamp(receipt.get("fulfilled_at"))
         return bool(
             receipt.get("plan_id") == plan_id
@@ -147,7 +149,7 @@ def load_pending_planned_calls(
         try:
             if path.stat().st_size > MAX_CONTEXT_BYTES + 4096:
                 continue
-            plan = json.loads(path.read_text())
+            plan = json.loads(path.read_text(encoding="utf-8"))
             plan_id = plan["plan_id"]
             if path != _path(workspace, plan_id) or plan["caller"] != caller:
                 continue

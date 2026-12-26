@@ -320,7 +320,7 @@ class TestDispatchLedger:
         )
         ledger.append(entry)
         assert ledger_path.exists()
-        lines = ledger_path.read_text().strip().splitlines()
+        lines = ledger_path.read_text(encoding="utf-8").strip().splitlines()
         assert len(lines) == 1
         data = json.loads(lines[0])
         assert data["phase"] == "launch"
@@ -396,7 +396,8 @@ class TestDispatchLedger:
                     json.dumps(valid.to_dict()),
                 ]
             )
-            + "\n"
+            + "\n",
+            encoding="utf-8",
         )
 
         assert [entry.dispatch_id for entry in DispatchLedger(ledger_path).read()] == [
@@ -2904,7 +2905,7 @@ class TestLaneDispatcherEnvAliases:
                 arg for arg in cmd if arg.startswith("--setenv=PM_WORK_FILE=")
             )
             work_file = Path(work_arg.split("=", 2)[2])
-            launched_payloads.append(json.loads(work_file.read_text()))
+            launched_payloads.append(json.loads(work_file.read_text(encoding="utf-8")))
             return subprocess.CompletedProcess(
                 args=cmd, returncode=0, stdout="", stderr=""
             )

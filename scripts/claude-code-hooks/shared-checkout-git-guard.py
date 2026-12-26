@@ -141,7 +141,9 @@ def shares_stash_stack(cwd: Path) -> bool:
         return False
     try:
         if dot_git.is_file():  # a linked worktree
-            return "/worktrees/" in dot_git.read_text(errors="replace")
+            return "/worktrees/" in dot_git.read_text(
+                errors="replace", encoding="utf-8"
+            )
         linked = dot_git / "worktrees"
         return linked.is_dir() and any(linked.iterdir())
     except OSError:

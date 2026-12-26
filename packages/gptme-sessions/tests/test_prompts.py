@@ -9,7 +9,7 @@ from gptme_sessions.reasoning_cli import analyze
 
 
 def write(path: Path, *rows: dict) -> Path:
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     return path
 
 

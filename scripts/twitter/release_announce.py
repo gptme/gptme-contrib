@@ -224,7 +224,7 @@ def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
 
 def load_state() -> dict:
     try:
-        data = json.loads(STATE_FILE.read_text())
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
     return data if isinstance(data, dict) else {}

@@ -699,7 +699,7 @@ class Bandit:
             if not path.exists():
                 continue
             try:
-                state = self._decode_state(path.read_text())
+                state = self._decode_state(path.read_text(encoding="utf-8"))
                 if path != self.state_file:
                     print(
                         f"Warning: loaded bandit state from backup {path.name} "
@@ -830,7 +830,7 @@ class Bandit:
         """
         for path in (self.state_file, self.backup_file):
             try:
-                text = path.read_text()
+                text = path.read_text(encoding="utf-8")
                 self._decode_state(text)
                 data = json.loads(text)
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -865,7 +865,7 @@ class Bandit:
         unreadable: list[str] = []
         for path in (self.state_file, self.backup_file):
             try:
-                text = path.read_text()
+                text = path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 continue
             try:
@@ -893,7 +893,7 @@ class Bandit:
         replace the good backup that ``_load_state()`` just recovered from.
         """
         try:
-            current = self.state_file.read_text()
+            current = self.state_file.read_text(encoding="utf-8")
             self._decode_state(current)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return
@@ -951,7 +951,7 @@ class Bandit:
         reader that could not decode it, and rotating would finish the job.
         """
         try:
-            text = self.backup_file.read_text()
+            text = self.backup_file.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return False
         try:

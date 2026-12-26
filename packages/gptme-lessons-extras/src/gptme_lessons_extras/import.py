@@ -129,7 +129,7 @@ def review_network_lesson(
         Dictionary with review information
     """
     # Read lesson
-    content = lesson_path.read_text()
+    content = lesson_path.read_text(encoding="utf-8")
 
     # Parse
     frontmatter, markdown = parse_network_lesson(content)
@@ -184,7 +184,7 @@ def adopt_network_lesson(
     """
     try:
         # Read lesson
-        content = lesson_path.read_text()
+        content = lesson_path.read_text(encoding="utf-8")
 
         # Parse
         frontmatter, markdown = parse_network_lesson(content)
@@ -230,7 +230,7 @@ def adopt_network_lesson(
 {markdown}
 """
 
-        local_path.write_text(reconstructed)
+        local_path.write_text(reconstructed, encoding="utf-8")
 
         # Update adoption count in network metadata
         network_metadata["adoption_count"] = (

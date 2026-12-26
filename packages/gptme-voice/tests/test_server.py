@@ -2648,7 +2648,9 @@ def test_on_call_end_persists_pending_post_call_state() -> None:
                 == server._pending_post_calls["+46700000013"]
             )
             assert Path(recent.archive_record_paths[0]).exists()
-            archive = json.loads(Path(recent.archive_record_paths[0]).read_text())
+            archive = json.loads(
+                Path(recent.archive_record_paths[0]).read_text(encoding="utf-8")
+            )
             assert recent.call_group_id is not None
             assert archive["call_group_id"] == recent.call_group_id
             assert archive["metadata"]["remote_party"] == "+46700000013"

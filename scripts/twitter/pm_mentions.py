@@ -14,7 +14,7 @@ def _ledger_items() -> dict | None:
     if not path:
         return None
     try:
-        items = json.loads(Path(path).read_text()).get("items", {})
+        items = json.loads(Path(path).read_text(encoding="utf-8")).get("items", {})
     except (OSError, ValueError, AttributeError) as e:
         logger.warning(
             "PM mention ledger unreadable; treating no mentions as PM-owned",

@@ -262,7 +262,7 @@ def _load_agents(*, warn_missing: bool = True) -> dict[str, dict[str, str]]:
                 err=True,
             )
         return {}
-    raw = yaml.safe_load(config_path.read_text()) or {}
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
     # Normalise keys to lowercase so lookups (which use ``to.lower()``) match
     # registries that use mixed-case agent names like ``Bob``.
     return {k.lower(): v for k, v in raw.items()}
@@ -550,7 +550,7 @@ def _delivery_failed(message_id: str, *, mailbox: str = "default") -> bool:
     """
     path = _mailbox_root(mailbox) / "outbox" / message_id
     try:
-        content = path.read_text()
+        content = path.read_text(encoding="utf-8")
     except OSError:
         return False
     if not content.startswith("---"):
@@ -1852,7 +1852,7 @@ def _pulled_binding_error(path: Path, *, peer: str, recipient: str) -> str | Non
     is checked against the fetched file, not the peer-supplied listing row.
     """
     try:
-        meta = split_frontmatter(path.read_text())[0]
+        meta = split_frontmatter(path.read_text(encoding="utf-8"))[0]
     except UnicodeDecodeError:  # undecodable bytes refuse this file only
         return "not valid UTF-8 text"
     except OSError:
