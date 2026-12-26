@@ -217,6 +217,30 @@ def test_import_next_to_a_conditional_def_resolves_the_call(tmp_path: Path):
     assert callees["mod::run"] == {"zeta::helper"}
 
 
+def test_overloads_under_one_branch_and_methods_of_branch_classes(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "from typing import TYPE_CHECKING, overload\n"
+        "if TYPE_CHECKING:\n"
+        "    @overload\n    def f(x: int) -> int: ...\n"
+        "    @overload\n    def f(x: str) -> str: ...\n"
+        "def fast(): pass\ndef slow(): pass\n"
+        "if True:\n    class C:\n        def m(self):\n            fast()\n"
+        "else:\n    class C:\n        def m(self):\n            slow()\n"
+    )
+    assert len(lookup_index_entries(build_index(tmp_path), "f")) == 2
+    callees, _ = build_call_graph(extract_symbols(tmp_path / "mod.py"))
+    assert callees["::C.m"] == {"::fast", "::slow"}
+
+
+def test_java_overloads_keep_each_overloads_calls(tmp_path: Path):
+    (tmp_path / "A.java").write_text(
+        "class A {\n  void f(int x) { first(); }\n  void f(String s) { second(); }\n"
+        "  void first() {}\n  void second() {}\n}\n"
+    )
+    callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callees["A::A.f"] == {"A::A.first", "A::A.second"}
+
+
 def test_overloads_in_other_languages_keep_every_definition(tmp_path: Path):
     (tmp_path / "A.java").write_text(
         "class A {\n  void f(int x) {}\n  void f(String s) {}\n}\n"

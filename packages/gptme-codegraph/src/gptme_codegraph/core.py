@@ -777,9 +777,9 @@ class Symbol:
     docstring: str | None = None
     calls: list[str] = field(default_factory=list)  # symbols called by this one
     module_path: str = ""  # dotted module path, set by build_index
-    # Python only: defined under an if/try/with/loop block. Internal; it is
-    # left out of the JSON output.
-    in_branch: bool = field(default=False, repr=False, compare=False)
+    # Python only: the if/try/with/loop blocks it is defined under (byte spans,
+    # outermost first). Internal; it is left out of the JSON output.
+    branch: tuple[tuple[int, int], ...] = field(default=(), repr=False, compare=False)
 
     def qualified_id(self) -> str:
         """Return a stable qualified ID for this symbol.
@@ -1491,10 +1491,11 @@ def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
     """Extract functions, classes, and methods from a Python parse tree."""
     symbols: list[Symbol] = []
 
-    def walk(node, parent_class: str | None = None, in_branch: bool = False):
+    def walk(node, parent_class: str | None = None, branch=()):
         if node.type in _PYTHON_COMPOUND_NODES:
+            inner = (*branch, (node.start_byte, node.end_byte))
             for child in node.named_children:
-                walk(child, parent_class=parent_class, in_branch=True)
+                walk(child, parent_class=parent_class, branch=inner)
             return
 
         unwrapped = _unwrap_python_definition(node)
@@ -1524,7 +1525,7 @@ def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
                         parent_class=parent_class,
                         docstring=docstring,
                         calls=list(set(calls)),
-                        in_branch=in_branch,
+                        branch=branch,
                     )
                 )
             return
@@ -1543,12 +1544,12 @@ def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
                         start_line=start_node.start_point[0] + 1,
                         end_line=unwrapped.end_point[0] + 1,
                         docstring=docstring,
-                        in_branch=in_branch,
+                        branch=branch,
                     )
                 )
                 if body_node:
                     for child in body_node.named_children:
-                        walk(child, parent_class=name)
+                        walk(child, parent_class=name, branch=branch)
             return
 
     for child in root.named_children:
@@ -3357,30 +3358,20 @@ def extract_symbols(filepath: Path) -> list[Symbol]:
 
 
 def _drop_repeated_branch_definitions(symbols: list[Symbol]) -> list[Symbol]:
-    """Keep one symbol where the arms of an if/try define the same thing.
+    """Keep one symbol where different arms of an if/try define the same thing.
 
-    A fallback defined in both arms is one symbol to a reader. Definitions at
-    the same level stay separate (``@overload`` stubs, property setters), as do
-    overloads in other languages. When a repeated class is dropped, its methods
-    are dropped too if the first copy already has them.
+    A fallback defined in both arms is one symbol to a reader. Definitions in
+    the same block stay separate (``@overload`` stubs, property setters), as do
+    plain redefinitions and overloads in other languages.
     """
     kept: list[Symbol] = []
-    seen: set[str] = set()
-    dropped_class: str | None = None
+    seen: dict[str, set[tuple[tuple[int, int], ...]]] = {}
     for sym in symbols:
         qid = f"{sym.kind}:{sym.qualified_id()}"
-        in_dropped_class = (
-            dropped_class is not None
-            and sym.kind == "method"
-            and sym.parent_class == dropped_class
-        )
-        if not in_dropped_class:
-            dropped_class = None
-        if (sym.in_branch or in_dropped_class) and qid in seen:
-            if sym.kind == "class":
-                dropped_class = sym.name
+        arms = seen.setdefault(qid, set())
+        if sym.branch and arms and sym.branch not in arms:
             continue
-        seen.add(qid)
+        arms.add(sym.branch)
         kept.append(sym)
     return kept
 
@@ -3388,7 +3379,7 @@ def _drop_repeated_branch_definitions(symbols: list[Symbol]) -> list[Symbol]:
 def _symbol_dict(sym: Symbol) -> dict[str, object]:
     """JSON-ready view of a symbol, without internal flags."""
     data = asdict(sym)
-    data.pop("in_branch", None)
+    data.pop("branch", None)
     return data
 
 
@@ -3421,10 +3412,12 @@ def _record_calls(
     callers: dict[str, set[str]],
     sym: Symbol,
     calls: set[str],
+    *,
+    replace: bool,
 ) -> None:
-    """Record a symbol's calls: branch definitions add, a plain redefinition replaces."""
+    """Record a symbol's calls. Branch definitions add; with ``replace``, a plain one replaces."""
     qid = sym.qualified_id()
-    if not sym.in_branch:
+    if replace and not sym.branch:
         for old in callees.get(qid, set()) - calls:
             callers[old].discard(qid)
         callees[qid] = set()
@@ -3497,7 +3490,7 @@ def build_call_graph(
             for c in sym.calls
             if c in known_names and (resolved := _resolve_call(c, sym)) is not None
         }
-        _record_calls(callees, callers, sym, filtered_calls)
+        _record_calls(callees, callers, sym, filtered_calls, replace=True)
 
     return callees, callers
 
@@ -3818,7 +3811,7 @@ def build_cross_file_call_graph(
                                 _qid_for(last_segment, file_path, modules, owner=owner)
                             )
                     # else: external builtin/library — ignore
-            _record_calls(callees, callers, sym, qid_calls)
+            _record_calls(callees, callers, sym, qid_calls, replace=False)
 
     return callees, callers
 
