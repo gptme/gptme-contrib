@@ -34,6 +34,15 @@ ids = itertools.count(1000)
 sent: list[str] = []
 updates: list[dict] = []  # kept until the bot confirms them, as Telegram does
 events: asyncio.Queue = asyncio.Queue()
+slow = ["comes next"]  # the first message with this in it takes a second
+typing = itertools.cycle([1, 0])  # so does every other typing indicator
+
+
+async def receive(text: str) -> None:
+    if slow and slow[0] in text:
+        slow.clear()
+        await asyncio.sleep(1)
+    sent.append(text)
 
 
 async def inject(request: web.Request) -> web.Response:
@@ -113,7 +122,7 @@ async def telegram(request: web.Request) -> web.Response:
             await asyncio.sleep(0.2)
         result = list(updates)
     elif method == "sendMessage":
-        sent.append(str(params["text"]))
+        await receive(str(params["text"]))
         result = {
             "message_id": next(ids),
             "date": int(time.time()),
@@ -143,7 +152,7 @@ async def discord_rest(request: web.Request) -> web.Response:
         }
     elif request.method == "POST" and path.endswith("/messages"):
         content = (await request.json())["content"]
-        sent.append(content)
+        await receive(content)
         body = {
             "id": str(next(ids)),
             "channel_id": path.split("/")[1],
@@ -161,11 +170,21 @@ async def discord_rest(request: web.Request) -> web.Response:
             "tts": False,
         }
     else:
-        return web.Response(status=204)
-    # discord.py only parses a body whose content type is exactly this
-    return web.Response(
-        body=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
-    )
+        body = None
+        if path.endswith("/typing"):
+            await asyncio.sleep(next(typing))
+    # discord.py only sends requests side by side once it knows the limit
+    headers = {
+        "X-RateLimit-Bucket": path.split("/")[-1],
+        "X-RateLimit-Limit": "5",
+        "X-RateLimit-Remaining": "4",
+        "X-RateLimit-Reset-After": "1",
+    }
+    if body is None:
+        return web.Response(status=204, headers=headers)
+    # It only parses a body whose content type is exactly this
+    headers["Content-Type"] = "application/json"
+    return web.Response(body=json.dumps(body).encode(), headers=headers)
 
 
 async def gateway(request: web.Request) -> web.WebSocketResponse:

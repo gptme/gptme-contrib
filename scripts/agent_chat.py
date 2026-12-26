@@ -251,7 +251,8 @@ class AgentChats:
         """Answer one message, sending the reply through ``send`` as it comes.
 
         ``fetch`` downloads the message's files; it runs once it is this
-        message's turn, so that messages stay in the order they came.
+        message's turn, so that messages stay in the order they came. For the
+        same reason, don't wait for the chat server before calling this.
         """
         key = str(chat_id)
         stops = self._stops.get(key, 0)
@@ -323,6 +324,8 @@ class AgentChats:
         clock = asyncio.get_running_loop().time
 
         try:
+            if self._stops.get(key, 0) != stops:  # stopped while it was starting
+                return
             assert process.stdout
             while True:
                 wait = None
@@ -337,6 +340,9 @@ class AgentChats:
                         if call != "complete":
                             await say(f"⚙️ {call}")
                     announce_at = None
+                    # What is left to say if it turns out not to have run
+                    held = "" if set(calls) == {"complete"} else held
+                    held = held.removeprefix(text).strip()
                     continue
                 if not line:
                     break

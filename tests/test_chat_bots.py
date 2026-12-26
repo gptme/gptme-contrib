@@ -114,6 +114,22 @@ def test_reply_says_what_runs_and_hides_the_call(tmp_path, monkeypatch):
     ]
 
 
+@pytest.mark.parametrize(
+    ("last", "replies"),
+    [
+        ("Bye.\\n```complete\\n```", ["Bye."]),
+        # Announced too early: it never ran, so the chat gets the code as well
+        ("Try:\\n```bash\\nls\\n```", ["Try:", "⚙️ bash: ls", "```bash\nls\n```"]),
+    ],
+)
+def test_nothing_is_said_twice_when_gptme_ends_slowly(
+    tmp_path, monkeypatch, last, replies
+):
+    monkeypatch.setattr(agent_chat, "ANNOUNCE_AFTER", 0.2)
+    _fake_gptme(tmp_path, monkeypatch, f"say('assistant', '{last}')\ntime.sleep(1)\n")
+    assert _ask(AgentChats("test", tmp_path)) == replies
+
+
 def test_a_failed_send_does_not_end_the_work(tmp_path, monkeypatch):
     _fake_gptme(
         tmp_path,
@@ -193,6 +209,24 @@ def test_stop_ends_the_running_answer_and_drops_the_waiting(tmp_path, monkeypatc
 
     asyncio.run(run())
     assert replies == ["started"]
+    assert not chats.busy(1)
+
+
+def test_stop_while_gptme_is_being_started(tmp_path, monkeypatch):
+    """The process isn't known yet, but "Stopped" must be true."""
+    _fake_gptme(tmp_path, monkeypatch, "time.sleep(1)\nopen('worked', 'w').close()\n")
+    chats = AgentChats("test", tmp_path)
+    start = asyncio.create_subprocess_exec
+
+    async def stopped_meanwhile(*args, **kwargs):
+        process = await start(*args, **kwargs)
+        assert await chats.stop(1)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", stopped_meanwhile)
+    assert _ask(chats) == []
+    time.sleep(1.5)
+    assert not (tmp_path / "worked").exists()
     assert not chats.busy(1)
 
 
@@ -284,6 +318,7 @@ class Bot:
                 self.process.wait(20)
             except subprocess.TimeoutExpired:
                 os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait()  # or the next message goes to the old bot
             self.process = None
 
     def say(self, **message) -> None:
@@ -332,6 +367,12 @@ def test_bot_answers_and_remembers_after_a_restart(app, tmp_path, standin):
         assert f"logs_{app}/files/42/" in bot.expect("Echo: look")
         bot.say(text="let me in", user=7)
         bot.expect("not on my list")
+
+        # In the order they came, though the chat server is slow to take a notice
+        for word in ("one", "two", "three"):
+            bot.say(text=f"number {word}")
+        for word in ("one", "two", "three"):
+            bot.expect(f"Echo: number {word}", timeout=40)
 
         # A long job says what it is doing, and /stop ends it.
         seconds = f"300.{os.getpid()}{len(app)}"  # to find this very process

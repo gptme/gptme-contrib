@@ -16,6 +16,7 @@ Discord bot for a gptme agent. Each channel or DM is a gptme conversation, see
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys
@@ -185,18 +186,31 @@ async def on_message(message: discord.Message) -> None:
         for part in split_message(reply, DISCORD_MSG_LIMIT):
             await message.channel.send(part)
 
-    if chats.busy(message.channel.id):
-        await message.channel.send(
-            "I'm still on your earlier message, this one comes next. !stop drops both."
-        )
+    waits = chats.busy(message.channel.id)
+
+    async def indicate() -> None:
+        try:
+            if waits:
+                await message.channel.send(
+                    "I'm still on your earlier message, this one comes next. "
+                    "!stop drops both."
+                )
+            async with message.channel.typing():
+                await asyncio.Event().wait()  # until it is cancelled
+        except (discord.DiscordException, OSError) as e:
+            logger.debug(f"Typing indicator failed: {e}")
+
+    # In the background: a message must queue before the next one arrives
+    indicator = asyncio.create_task(indicate())
     try:
-        async with message.channel.typing():
-            await chats.ask(
-                message.channel.id, content, send, lambda: save_attachments(message)
-            )
+        await chats.ask(
+            message.channel.id, content, send, lambda: save_attachments(message)
+        )
     except Exception as e:
         logger.exception("Error handling message")
         await message.channel.send(f"❌ Something went wrong: {e}")
+    finally:
+        indicator.cancel()
 
 
 def main() -> None:

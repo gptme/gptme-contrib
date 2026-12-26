@@ -212,7 +212,17 @@ def main() -> None:
             await file.download_to_drive(path)
             return [path]
 
-        async def typing() -> None:
+        waits = chats.busy(chat_id)
+
+        async def indicate() -> None:
+            if waits:
+                try:
+                    await message.reply_text(
+                        "I'm still on your earlier message, this one comes next. "
+                        "/stop drops both."
+                    )
+                except TelegramError as e:
+                    logger.debug(f"Could not say that it waits: {e}")
             while True:
                 try:
                     await context.bot.send_chat_action(chat_id, ChatAction.TYPING)
@@ -220,12 +230,8 @@ def main() -> None:
                     logger.debug(f"Typing indicator failed: {e}")
                 await asyncio.sleep(4)
 
-        if chats.busy(chat_id):
-            await message.reply_text(
-                "I'm still on your earlier message, this one comes next. "
-                "/stop drops both."
-            )
-        indicator = asyncio.create_task(typing())
+        # In the background: a message must queue before the next one arrives
+        indicator = asyncio.create_task(indicate())
         try:
             await chats.ask(chat_id, text, send, fetch)
         finally:
