@@ -468,6 +468,14 @@ message pending for retry/manual inspection, and exits 1. Failures are never
 recorded as successful forwards. Raw mail-layer diagnostics are suppressed to
 avoid echoing untrusted content.
 
+An agent's own mailing-list post can return with its `From` and `Message-ID`
+intact but fail DMARC after the list changes its body or subject. Such copies
+are still forwarded as `[AUTH-FAILED FWD]`; the banner explains this harmless
+case. Neither `List-Id` nor a matching sent Message-ID authenticates the copy:
+both can be reused by an unrelated forgery. Suppressing notices on either
+basis would hide authentication failures from the operator. The forwarding
+ledger deduplicates each successfully forwarded copy on later runs as usual.
+
 The age cutoff reads the inbox file mtime, which a fresh clone or a checkout
 resets for every file. With an empty ledger, a run that would send more than
 `--limit` messages sends nothing and exits 2: that is a backlog, not new mail.
