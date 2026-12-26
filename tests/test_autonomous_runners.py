@@ -61,7 +61,9 @@ def test_gptme_manual_run_allows_unset_invocation_id_under_nounset(
     call_log = tmp_path / "gptme-call.log"
     _write_executable(
         workspace / "bin" / "gptme",
-        '#!/bin/sh\ncat "$2" > "$GPTME_CALL_LOG"\n',
+        # gptme sends a file's text only for @path, a bare path as it stands
+        '#!/bin/sh\ncase "$2" in\n'
+        '@*) cat "${2#@}" ;;\n*) echo "$2" ;;\nesac > "$GPTME_CALL_LOG"\n',
     )
     env = _clean_environment(tmp_path)
     env["GPTME_CALL_LOG"] = str(call_log)
