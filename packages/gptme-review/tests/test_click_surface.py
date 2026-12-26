@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ast
+from typing import Any
+
 import pytest
 from gptme_review.click_surface import adds_click_surface
 
@@ -80,6 +83,15 @@ def _patch(*lines: str) -> str:
         [" @click.command()", "-def a():", "+def a(x):"],
         # the function is renamed under a command that has its own name
         [' @click.command("run")', ' @click.option("--x")', "-def a(x):", "+def b(x):"],
+        # the same with an option that can't be read
+        [
+            ' @click.command("run")',
+            " @click.option(*OPTS)",
+            "-def a(x):",
+            "+def b(x):",
+        ],
+        # the signature changes under a decorator that can't be read
+        [" @click.option(*OPTS)", "-def a(x):", "+def a(x, y):"],
         # how an existing option behaves is not surface: these pass by design
         ['-@click.option("--days")', '+@click.option("--days", is_flag=True)'],
         [
@@ -167,6 +179,10 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
         [" @click.command()", ' @click.option("--x")', "-def a(x):", "+def b(x):"],
         # the command decorator is above the hunk, so it may be nameless
         [' @click.option("--x")', "-def a(x):", "+def b(x):"],
+        # the same where the decorator left in the hunk can't be read
+        [' @click.option("--x", **COMMON)', "-def a(x):", "+def b(x):"],
+        [" @click.option(*OPTS)", "-def a(x):", "+def b(x):"],
+        [" @click.command(**KW)", "-def a(x):", "+def b(x):"],
         # the name can't be read
         ["-@click.option(NAME)", "+@click.option(NAME, is_flag=True)"],
         ['-@click.option("--a", *X)', '+@click.option("--a", *Y)'],
@@ -313,3 +329,25 @@ def test_deeply_nested_decorator_is_new() -> None:
     deep = "-" * 200_000 + "1"
     patch = _patch('-@click.option("--a")', f'+@click.option("--a", default={deep})')
     assert adds_click_surface(patch)
+
+
+def test_a_call_too_long_to_read_is_new() -> None:
+    long = [" @click.option(", '     "--days",', *["     # note"] * 100]
+    assert adds_click_surface(_patch(*long, "+    show_default=True,", " )"))
+
+
+def test_unclosed_calls_are_not_parsed_to_the_end_of_the_hunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    parse = ast.parse
+
+    def count(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return parse(*args, **kwargs)
+
+    monkeypatch.setattr("gptme_review.click_surface.ast.parse", count)
+    prose = [' @click.option("--x" is prose'] * 5
+    assert adds_click_surface(_patch(*prose, *["+    x = 1"] * 1000))
+    assert calls < 1000  # one parse per line of the hunk and decorator: 10,000
