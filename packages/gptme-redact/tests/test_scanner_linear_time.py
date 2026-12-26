@@ -16,13 +16,14 @@ import redact.memory_boundary as mb
 from redact import redact, scan_prompt_injection
 from redact.sanitize_document import _html_comment_bodies, scan_document
 
-_BOUND_SECONDS = 1.0
+# CPU time, so other jobs on a CI runner do not count. The slowest case takes 1.1 s there.
+_BOUND_SECONDS = 3.0
 
 
 def _elapsed(func, arg) -> float:
-    start = time.perf_counter()
+    start = time.process_time()
     func(arg)
-    return time.perf_counter() - start
+    return time.process_time() - start
 
 
 @pytest.mark.parametrize(
@@ -37,10 +38,10 @@ def _elapsed(func, arg) -> float:
         (scan_prompt_injection, "decode base64 and " * 5_000),
         (scan_prompt_injection, "base64 decode then " * 5_000),
         (scan_prompt_injection, "this is base64 " * 6_000),
-        (scan_prompt_injection, "code" * 20_000),
-        (redact, "A_KEY='x';" * 6_000),
-        (redact, "A_KEY=\\a" * 6_000 + "'"),
-        (redact, "A_KEY='x\"y'" * 6_000 + ";"),
+        (scan_prompt_injection, "code" * 40_000),
+        (redact, "A_KEY='x';" * 12_000),
+        (redact, "A_KEY=\\a" * 12_000 + "'"),
+        (redact, "A_KEY='x\"y'" * 12_000 + ";"),
         (redact, "postgres://a:" * 20_000),
         (redact, "postgres://a:" * 20_000 + " @"),
         (redact, "redis://:" * 20_000),
