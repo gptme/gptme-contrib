@@ -21,7 +21,7 @@ tool:
 | `check_agent(session_id)` | `gptodo status <session_id>` (broken, see below) |
 | `list_agents()` | `gptodo agents --json` |
 | `list_tasks(state="active")` | `gptodo list`, plus `--active-only` when `state="active"` |
-| `task_status(compact=True)` | `gptodo status [--compact]` |
+| `task_status(compact=True)` | `gptodo status --compact`, or `--full` when `compact=False` |
 | `add_task(title, description="", priority="medium", task_type="action")` | `gptodo add <title> --priority ... --type ...` |
 
 The tool also gives the model instructions for working as a coordinator: break the work

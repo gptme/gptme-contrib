@@ -46,7 +46,7 @@ def test_status_json_merges_stores_with_a_store_field(stores):
 
 
 def test_status_text_shows_store_prefixed_ids(stores):
-    result = CliRunner().invoke(cli, ["status"], catch_exceptions=False)
+    result = CliRunner().invoke(cli, ["status", "--full"], catch_exceptions=False)
     assert result.exit_code == 0, result.output
     for key in ("me:write-report", "me:shared-name", "team:shared-name", "team:deploy"):
         assert key in result.output

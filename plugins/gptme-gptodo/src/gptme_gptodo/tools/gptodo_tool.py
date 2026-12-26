@@ -200,8 +200,7 @@ def task_status(compact: bool = True) -> str:
         'Tasks: 3 active, 5 done, 2 new'
     """
     args = ["status"]
-    if compact:
-        args.append("--compact")
+    args.append("--compact" if compact else "--full")
     return _run_gptodo(*args)
 
 
