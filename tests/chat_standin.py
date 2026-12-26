@@ -62,6 +62,8 @@ async def inject(request: web.Request) -> web.Response:
                 {"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}
             ]
             data["caption"] = text
+            if message.get("album"):
+                data["media_group_id"] = message["album"]
         else:
             data["text"] = text
             if text.startswith("/"):

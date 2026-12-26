@@ -44,6 +44,8 @@ from rich.logging import RichHandler
 
 # Telegram allows 4096 characters
 TELEGRAM_MSG_LIMIT = 4000
+# Telegram sends an album as separate updates; they arrive within this time
+ALBUM_WAIT = 1.5
 
 logging.basicConfig(
     level=logging.INFO,
@@ -169,13 +171,29 @@ def main() -> None:
             "🛑 Stopped." if stopped else "I'm not doing anything right now."
         )
 
+    albums: dict[tuple[int, str], list] = {}
+
     async def handle_message(update: Update, context: object) -> None:
         message = update.effective_message
         if message is None:
             return
-        reply = message.reply_to_message
+        # An album (several photos sent together) is one message to the agent:
+        # the first update collects the others, which carry no caption.
+        album = [message]
+        if message.media_group_id:
+            key = (message.chat_id, str(message.media_group_id))
+            if key in albums:
+                albums[key].append(message)
+                return
+            albums[key] = album
+            try:
+                await asyncio.sleep(ALBUM_WAIT)
+            finally:
+                del albums[key]
+            album.sort(key=lambda m: m.message_id)
+        reply = next((m.reply_to_message for m in album if m.reply_to_message), None)
         text = for_the_bot(
-            message.text or message.caption or "",
+            next((m.text or m.caption for m in album if m.text or m.caption), ""),
             message.chat.type == "private",
             context.bot.username or "",
             bool(reply and reply.from_user and reply.from_user.id == context.bot.id),
@@ -183,13 +201,17 @@ def main() -> None:
         if text is None or not await allowed(update):
             return
         chat_id = message.chat_id
-        attachment = message.effective_attachment
-        if isinstance(attachment, list | tuple):  # a photo comes in several sizes
-            attachment = attachment[-1] if attachment else None
-        if attachment is not None and not hasattr(attachment, "get_file"):
-            await message.reply_text("I can't read that kind of message yet.")
-            return
-        if not text and attachment is None:
+        attachments = []
+        for m in album:
+            attachment = m.effective_attachment
+            if isinstance(attachment, list | tuple):  # a photo comes in several sizes
+                attachment = attachment[-1] if attachment else None
+            if attachment is not None and not hasattr(attachment, "get_file"):
+                await message.reply_text("I can't read that kind of message yet.")
+                return
+            if attachment is not None:
+                attachments.append((m.message_id, attachment))
+        if not text and not attachments:
             return
         logger.info(f"[message] @{update.effective_user.username}: {text}")
 
@@ -201,18 +223,19 @@ def main() -> None:
                     await message.reply_text(part)
 
         async def fetch() -> list[Path]:
-            if attachment is None:
-                return []
-            name = getattr(attachment, "file_name", None)
-            # Fails for files over 20 MB; error_handler tells the user.
-            file = await attachment.get_file()
-            if not name:
-                name = Path(file.file_path or "file").name
+            paths = []
             folder = chats.directory / "files" / str(chat_id)
-            folder.mkdir(parents=True, exist_ok=True)
-            path = folder / f"{message.message_id}-{safe_filename(name)}"
-            await file.download_to_drive(path)
-            return [path]
+            for message_id, attachment in attachments:
+                name = getattr(attachment, "file_name", None)
+                # Fails for files over 20 MB; error_handler tells the user.
+                file = await attachment.get_file()
+                if not name:
+                    name = Path(file.file_path or "file").name
+                folder.mkdir(parents=True, exist_ok=True)
+                path = folder / f"{message_id}-{safe_filename(name)}"
+                await file.download_to_drive(path)
+                paths.append(path)
+            return paths
 
         waits = chats.busy(chat_id)
 

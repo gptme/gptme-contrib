@@ -25,7 +25,8 @@ agent's model and API key come from your gptme configuration.
   with the agent's tools, memory and settings. It goes on after a restart, and
   you can open it with `gptme-server`'s web interface or
   `gptme --name <name>`.
-- Photos, PDFs and text files are attached to the message. Other files (voice
+- Photos, PDFs and text files are attached to the message (all of an album,
+  with its caption). Other files (voice
   messages too) are saved in `logs_telegram/files/`, and the agent gets the path.
 - While it works, the agent says which tool it is running. A second message
   waits for its turn.

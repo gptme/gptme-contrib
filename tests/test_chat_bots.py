@@ -652,3 +652,22 @@ def test_bot_answers_and_remembers_after_a_restart(app, tmp_path, standin):
     assert re.fullmatch(rf"{app}-agent-[0-9a-f]{{6}}-42", conversation.parent.name)
     log = conversation.read_text()
     assert "marmalade" in log and "still there?" in log
+
+
+@pytest.mark.skipif(not shutil.which("uv"), reason="needs uv")
+def test_telegram_album_is_one_message_with_all_its_photos(tmp_path, standin):
+    bot = Bot("telegram", tmp_path, standin)
+    bot.start()
+    try:
+        # As Telegram delivers it: one update per photo, only the first with
+        # the caption, all with the same media_group_id.
+        bot.say(text="both photos", photo=True, album="a1")
+        bot.say(text="", photo=True, album="a1")
+        reply = bot.expect("Echo: both photos")
+        assert reply.count("logs_telegram/files/42/") == 2
+        time.sleep(3)  # a second run or a "still on your earlier message" would show
+        with urllib.request.urlopen(f"{standin}/sent") as response:
+            replies = json.load(response)
+    finally:
+        bot.stop()
+    assert replies == [reply]  # one answer, no notice for the second photo
