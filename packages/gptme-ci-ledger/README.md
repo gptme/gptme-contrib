@@ -53,7 +53,8 @@ Turning a broken guard into a task or a page is up to the caller.
   `read_share` says how large the sample is.
 - **Waiting for a runner is not counted**, nor are GitHub's own rounding and price factors.
 - **Repeats on a pull request** compare the branch's own tree. GitHub doesn't say which
-  base a run was merged with, so a rerun after the base moved counts as a repeat.
+  base a run was merged with, so a rerun after the base moved counts as a repeat. A green draft run never makes a
+  later run a repeat, because many workflows skip their long jobs on drafts.
 - **Failed tests come from the log**: pytest, vitest and playwright are understood.
 - **The two test guards need junit artifacts** and read them within a day, before they expire.
   `missed_faults` reports the pull requests it could not check as `unknown`.

@@ -117,12 +117,14 @@ def test_repeat_of_a_passed_tree(db) -> None:
         {"conclusion": "failure"},
         {"workflow": "lint.yml"},
         {"stage": "pr"},  # test.yml runs only some of the tests there
+        {"stage": "draft", "workflow": "all.yml"},  # long jobs may be skipped there
         {"completed": ago(hours=3)},  # not done yet when the second one started
     ],
 )
 def test_not_a_repeat(db, first) -> None:
     add_run(db, 1, ago(hours=5), **{"tree": "t", **first})
-    add_run(db, 2, ago(hours=4), tree="t")
+    workflow = "all.yml" if first.get("stage") == "draft" else "test.yml"
+    add_run(db, 2, ago(hours=4), tree="t", workflow=workflow)
     assert broken(db) == set()
 
 
@@ -165,6 +167,15 @@ def test_missed_faults(db) -> None:
     # The same test passing unchanged is a false alarm, not a missed fault.
     add_run(db, 4, ago(days=2), tree="tree3", pr=3)
     assert "missed_faults" not in broken(db)
+
+
+def test_one_fault_in_the_queue_is_missed_once(db) -> None:
+    for pr in (1, 2, 3):
+        add_run(db, pr, ago(days=4 - pr), conclusion="failure", pr=pr)
+        add_failure(db, pr, "tests/test_a.py::x", left_out=1)
+    numbers = measure.missed_faults(db, REPO, set(), 0, ago(days=14))
+    assert numbers is not None
+    assert numbers["prs"] == {1: ["tests/test_a.py::x"]}
 
 
 def full_runs(db: sqlite3.Connection, seconds: Sequence[float]) -> None:
@@ -433,6 +444,33 @@ def test_junit_names_match_the_names_in_the_log() -> None:
     assert collect.module_of(next(iter(times))) == collect.module_of(
         "tests/sub/test_a.py::TestT::test_x"
     )
+
+
+def test_failures_the_guards_need_are_always_read(db, monkeypatch) -> None:
+    add_run(db, 1, ago(hours=5), stage="nightly", conclusion="failure", minutes=None)
+    add_run(
+        db, 2, ago(hours=5), stage="pr", conclusion="success", minutes=None, attempt=2
+    )
+    add_run(db, 3, ago(hours=5), stage="pr", conclusion="failure", minutes=None)
+
+    def jobs(repo: str, run_id: int) -> list[dict[str, Any]]:
+        job = {
+            "id": run_id * 10,
+            "conclusion": "failure",
+            "runner_name": "r",
+            "run_attempt": 1,
+            "started_at": "2026-03-01T10:00:00Z",
+            "completed_at": "2026-03-01T10:06:00Z",
+        }
+        return [job]
+
+    monkeypatch.setattr(github, "jobs", jobs)
+    monkeypatch.setattr(github, "job_failures", lambda repo, job: {f"test-{job}"})
+    collect._read_jobs(db, REPO, ago(days=7), 10)
+    rows = db.execute("SELECT run, test FROM failures ORDER BY run").fetchall()
+    assert [tuple(row) for row in rows] == [(1, "test-10"), (2, "test-20")]
+    minutes = db.execute("SELECT minutes FROM runs").fetchall()
+    assert [row[0] for row in minutes] == [6, 6, 6]
 
 
 @pytest.mark.parametrize(

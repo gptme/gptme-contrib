@@ -215,14 +215,14 @@ def pick_sample(
 
 
 def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> None:
-    # Failures in the queue or on master, and runs that were started again: the
-    # guards need every one of them, with the names of the failed tests.
+    # Failures in the queue, on master or at night, and runs that were started again:
+    # the guards need every one of them, with the names of the failed tests.
     needed = [
         row["id"]
         for row in db.execute(
             f"SELECT id FROM runs WHERE repo = ? AND created >= ? AND minutes IS NULL "
             f"AND {COSTS} AND conclusion != 'cancelled' "
-            "AND ((stage IN ('queue', 'master') AND conclusion = 'failure') OR attempt > 1) "
+            "AND ((stage IN ('queue', 'master', 'nightly') AND conclusion = 'failure') OR attempt > 1) "
             "ORDER BY created DESC LIMIT ?",
             (repo.name, since, budget),
         )

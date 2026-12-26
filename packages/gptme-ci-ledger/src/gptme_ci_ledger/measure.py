@@ -95,8 +95,9 @@ def repeats(repo: Repo, week: list[dict[str, Any]]) -> dict[str, Any]:
 
     A pull request's run tests the merge with its base, which GitHub does not name.
     So two runs on one pull request count when the branch's own tree is the same.
+    A green draft proves nothing later: many workflows skip their long jobs there.
     """
-    order = {"draft": 0, "pr": 0, "queue": 1, "master": 1}
+    order = {"draft": 0, "pr": 1, "queue": 2, "master": 2}
     green: dict[tuple[str, str], list[tuple[int, str, int]]] = defaultdict(list)
     for run in week:
         if run["conclusion"] == "success" and run["tree"] and run["stage"] in order:
@@ -113,7 +114,7 @@ def repeats(repo: Repo, week: list[dict[str, Any]]) -> dict[str, Any]:
             if (
                 other != run["id"]
                 and completed <= run["created"]
-                and (not partial or stage >= order[run["stage"]])
+                and (stage >= order[run["stage"]] or (stage and not partial))
             ):
                 repeated[run["workflow"]] += run["minutes"]
                 break
@@ -175,22 +176,28 @@ def missed_faults(
     merged: int,
     since: str,
 ) -> dict[str, Any] | None:
-    """Pull requests stopped by a test that their own run had left out."""
+    """Pull requests stopped by a test that their own run had left out.
+
+    A test that stops several pull requests is counted for the first one only: the
+    others met a fault that was already in the queue.
+    """
     if not (repo.partial_on_pr and repo.junit_artifacts):
         return None
     missed: dict[int, list[str]] = defaultdict(list)
     unknown = set()
+    first: dict[str, int] = {}
     for row in db.execute(
         "SELECT run, test, left_out, pr FROM failures "
         "JOIN runs ON runs.repo = failures.repo AND runs.id = failures.run "
-        "WHERE failures.repo = ? AND stage = 'queue' AND created >= ? AND pr IS NOT NULL",
+        "WHERE failures.repo = ? AND stage = 'queue' AND created >= ? AND pr IS NOT NULL "
+        "ORDER BY created",
         (repo.name, since),
     ):
         if (row["run"], row["test"]) in alarms:
             continue
         if row["left_out"] is None:
             unknown.add(row["pr"])
-        elif row["left_out"]:
+        elif row["left_out"] and first.setdefault(row["test"], row["pr"]) == row["pr"]:
             missed[row["pr"]].append(row["test"])
     return {
         # Under 100 merges one miss would already be over the limit.
