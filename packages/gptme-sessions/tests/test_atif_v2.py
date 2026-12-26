@@ -1,0 +1,491 @@
+"""Contract tests for ATIF v2.0 export and the registered gptme adapter."""
+
+from __future__ import annotations
+
+import io
+import json
+from importlib.metadata import entry_points
+from pathlib import Path
+
+import pytest
+
+from gptme_sessions.atif import (
+    atif_v2_to_v1_dict,
+    session_transcript_to_atif_v2,
+    transcript_to_atif_v2_ndjson,
+)
+from gptme_sessions.atif_adapter import GptmeAdapter
+from gptme_sessions.transcript import NormalizedMessage, SessionTranscript
+
+atif = pytest.importorskip("atif")
+
+
+def _make_transcript(messages: list[NormalizedMessage], **kwargs) -> SessionTranscript:
+    defaults = {
+        "schema_version": 1,
+        "session_id": "test-session-v2",
+        "harness": "gptme",
+        "trajectory_path": "/dev/null",
+        "model": "claude-sonnet-4-6",
+    }
+    defaults.update(kwargs)
+    return SessionTranscript(messages=messages, **defaults)
+
+
+# ---------------------------------------------------------------------------
+# Metadata, text, reasoning, and official validation
+# ---------------------------------------------------------------------------
+
+
+def test_v2_metadata_and_validation():
+    t = _make_transcript(
+        [
+            NormalizedMessage(
+                role="system", content="You are Bob.", timestamp="2026-12-26T10:00:00Z"
+            ),
+            NormalizedMessage(role="user", content="hello", timestamp="2026-12-26T10:00:01Z"),
+            NormalizedMessage(
+                role="assistant",
+                content="Let me think.",
+                is_reasoning=True,
+                timestamp="2026-12-26T10:00:02Z",
+            ),
+            NormalizedMessage(
+                role="assistant",
+                content="Hi there!",
+                timestamp="2026-12-26T10:00:03Z",
+            ),
+        ]
+    )
+    doc = session_transcript_to_atif_v2(
+        t,
+        notes="synthetic contract test",
+        extra_agent_fields={"version": "0.35.1", "tool_format": "native"},
+    )
+    assert atif.validate_document(doc) == []
+    assert doc.meta.schema_version == "ATIF-v2.0"
+    assert len(doc.trajectories) == 1
+
+    tws = doc.trajectories[0]
+    assert tws.session_id == "test-session-v2"
+    assert tws.trajectory.agent.name == "gptme"
+    assert tws.trajectory.agent.version == "0.35.1"
+    assert tws.trajectory.agent.model is not None
+    assert tws.trajectory.agent.model.name == "claude-sonnet-4-6"
+    assert tws.trajectory.agent.extensions == {"org.gptme.sessions": {"tool_format": "native"}}
+    assert tws.trajectory.notes == "synthetic contract test"
+
+    assert len(tws.steps) == 3
+    agent_step = tws.steps[2]
+    assert agent_step.source == "agent"
+    assert agent_step.content is not None
+    assert len(agent_step.content) == 2
+    assert agent_step.content[0].type == "reasoning"
+    assert agent_step.content[0].reasoning is not None
+    assert agent_step.content[0].reasoning.text == "Let me think."
+    assert agent_step.content[1].type == "text"
+    assert agent_step.content[1].text == "Hi there!"
+
+
+# ---------------------------------------------------------------------------
+# Explicit and unlinked tool results, duplicate call IDs
+# ---------------------------------------------------------------------------
+
+
+def test_v2_explicit_and_unlinked_tool_results():
+    t = _make_transcript(
+        [
+            NormalizedMessage(role="user", content="check files"),
+            NormalizedMessage(
+                role="assistant",
+                content="Running ls",
+                tool_name="shell",
+                tool_input={"command": "ls"},
+                tool_call_id="call-1",
+            ),
+            NormalizedMessage(
+                role="tool_result",
+                content="a.txt\nb.txt",
+                tool_result="a.txt\nb.txt",
+                tool_call_id="call-1",
+            ),
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="shell",
+                tool_input={"command": "false"},
+            ),
+            NormalizedMessage(
+                role="tool_result",
+                content="exit 1",
+                tool_result="exit 1",
+                is_error=True,
+            ),
+        ]
+    )
+    doc = session_transcript_to_atif_v2(t)
+    assert atif.validate_document(doc) == []
+
+    steps = doc.trajectories[0].steps
+    assert len(steps) == 2
+    agent_step = steps[1]
+    assert agent_step.actions is not None
+    assert len(agent_step.actions) == 2
+
+    a1, a2 = agent_step.actions
+    assert a1.action_id == "call-1"
+    assert a1.output is not None and a1.output[0].text == "a.txt\nb.txt"
+    assert not a1.errored
+
+    assert a2.action_id == "norm-2-2"
+    assert a2.output is not None and a2.output[0].text == "exit 1"
+    assert a2.errored is True
+    assert a2.error is not None and a2.error.message == "exit 1"
+
+
+def test_v2_result_with_unknown_call_id_is_kept_as_unlinked_observation():
+    t = _make_transcript(
+        [
+            NormalizedMessage(role="user", content="check files"),
+            NormalizedMessage(
+                role="assistant",
+                content="Running ls",
+                tool_name="shell",
+                tool_input={"command": "ls"},
+                tool_call_id="call-1",
+            ),
+            NormalizedMessage(
+                role="tool_result",
+                content="stale output",
+                tool_result="stale output",
+                tool_call_id="call-missing",
+                is_error=True,
+            ),
+        ]
+    )
+    doc = session_transcript_to_atif_v2(t)
+    assert atif.validate_document(doc) == []
+
+    agent_step = doc.trajectories[0].steps[1]
+    assert agent_step.actions is not None
+    assert not agent_step.actions[0].output
+    ext = agent_step.extensions["org.gptme.sessions"]
+    assert ext["unlinked_observations"] == [{"content": "stale output", "is_error": True}]
+
+
+@pytest.mark.parametrize("call_id", ["missing", None])
+def test_v2_result_without_an_owning_step_is_kept_on_the_trajectory(call_id):
+    t = _make_transcript(
+        [
+            NormalizedMessage(
+                role="tool_result",
+                content="saved output",
+                tool_result="saved output",
+                tool_call_id=call_id,
+                timestamp="2026-01-01T00:00:00Z",
+            ),
+            NormalizedMessage(role="user", content="continue"),
+        ]
+    )
+    doc = session_transcript_to_atif_v2(t)
+    assert atif.validate_document(doc) == []
+
+    ext = doc.trajectories[0].trajectory.extensions["org.gptme.sessions"]
+    assert ext["unlinked_observations"] == [
+        {"content": "saved output", "timestamp": "2026-01-01T00:00:00Z"}
+    ]
+
+
+@pytest.mark.parametrize("linked_first", [True, False])
+def test_v2_batched_linked_and_idless_results_are_both_kept(linked_first):
+    linked = NormalizedMessage(
+        role="tool_result", content="linked", tool_result="linked", tool_call_id="call-1"
+    )
+    idless = NormalizedMessage(role="tool_result", content="idless", tool_result="idless")
+    extra = NormalizedMessage(role="tool_result", content="extra", tool_result="extra")
+    t = _make_transcript(
+        [
+            NormalizedMessage(
+                role="assistant", content="", tool_name="shell", tool_call_id="call-1"
+            ),
+            NormalizedMessage(role="assistant", content="", tool_name="shell"),
+            *([linked, idless] if linked_first else [idless, linked]),
+            extra,
+        ]
+    )
+    doc = session_transcript_to_atif_v2(t)
+    assert atif.validate_document(doc) == []
+    (step,) = doc.trajectories[0].steps
+    assert [[p.text for p in a.output or []] for a in step.actions or []] == [
+        ["linked"],
+        ["idless"],
+    ]
+    assert '"extra"' in transcript_to_atif_v2_ndjson(t)
+
+
+def test_v2_duplicate_tool_call_id_raises():
+    t = _make_transcript(
+        [
+            NormalizedMessage(role="assistant", content="", tool_name="shell", tool_call_id="dup"),
+            NormalizedMessage(role="assistant", content="", tool_name="shell", tool_call_id="dup"),
+        ]
+    )
+    with pytest.raises(ValueError, match="Duplicate tool_call_id: dup"):
+        session_transcript_to_atif_v2(t)
+
+
+# ---------------------------------------------------------------------------
+# Missing usage & cache-inclusive accounting
+# ---------------------------------------------------------------------------
+
+
+def test_v2_missing_usage_preserves_unknown_cost():
+    t = _make_transcript(
+        [
+            NormalizedMessage(role="user", content="hi"),
+            NormalizedMessage(role="assistant", content="hello"),
+        ]
+    )
+    doc = session_transcript_to_atif_v2(t)
+    assert atif.validate_document(doc) == []
+    assert doc.trajectories[0].trajectory.final_metrics is None
+    assert doc.trajectories[0].steps[1].metrics is None
+
+
+def test_v2_cache_inclusive_accounting_and_unknown_cost():
+    t = _make_transcript(
+        [
+            NormalizedMessage(role="user", content="hi"),
+            NormalizedMessage(
+                role="assistant",
+                content="ok",
+                usage={
+                    "input_tokens": 100,
+                    "cache_read_tokens": 40,
+                    "cache_creation_tokens": 10,
+                    "output_tokens": 25,
+                },
+            ),
+        ]
+    )
+    doc = session_transcript_to_atif_v2(t)
+    assert atif.validate_document(doc) == []
+
+    m = doc.trajectories[0].steps[1].metrics
+    assert m is not None
+    # Inclusive: 100 + 40 + 10 = 150, mapped once
+    assert m.input_tokens == 150
+    assert m.output_tokens == 25
+    assert m.cache_read_tokens == 40
+    assert m.cache_write_tokens == 10
+    assert m.cost_usd is None
+
+    fm = doc.trajectories[0].trajectory.final_metrics
+    assert fm is not None
+    assert fm.total_input_tokens == 150
+    assert fm.total_output_tokens == 25
+    assert fm.total_cache_read_tokens == 40
+    assert fm.total_cache_write_tokens == 10
+    assert fm.total_cost_usd is None
+
+
+# ---------------------------------------------------------------------------
+# NDJSON round-trip & v1 downgrade contract
+# ---------------------------------------------------------------------------
+
+
+def test_v2_ndjson_roundtrip_and_v1_downgrade():
+    t = _make_transcript(
+        [
+            NormalizedMessage(role="user", content="ping"),
+            NormalizedMessage(role="assistant", content="pong"),
+        ]
+    )
+    ndjson = transcript_to_atif_v2_ndjson(t)
+    loaded = atif.loads(ndjson.encode("utf-8"))
+    assert atif.validate_document(loaded) == []
+    assert len(loaded.trajectories) == 1
+
+    v1_dict = atif_v2_to_v1_dict(loaded)
+    assert v1_dict["session_id"] == "test-session-v2"
+    assert len(v1_dict["steps"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# GptmeAdapter: detect, import_path, import_stream, entry-point discovery
+# ---------------------------------------------------------------------------
+
+
+def _sample_gptme_jsonl() -> bytes:
+    records = [
+        {"role": "system", "content": "System prompt", "timestamp": "2026-12-26T10:00:00Z"},
+        {"role": "user", "content": "List files", "timestamp": "2026-12-26T10:00:01Z"},
+        {
+            "role": "assistant",
+            "content": '@shell(call_abc): {"command": "ls"}',
+            "timestamp": "2026-12-26T10:00:02Z",
+            "metadata": {
+                "model": "claude-sonnet-4-6",
+                "usage": {"input_tokens": 50, "output_tokens": 12, "cache_read_tokens": 20},
+            },
+        },
+        {
+            "role": "system",
+            "content": "Ran command:\n```stdout\nREADME.md\n```",
+            "timestamp": "2026-12-26T10:00:03Z",
+            "call_id": "call_abc",
+        },
+    ]
+    return ("\n".join(json.dumps(r) for r in records) + "\n").encode("utf-8")
+
+
+def test_gptme_adapter_detect():
+    adapter = GptmeAdapter()
+    assert adapter.detect(_sample_gptme_jsonl(), filename="conversation.jsonl") is True
+    assert adapter.detect(b'{"type":"user","parentUuid":"123"}\n') is False
+    assert adapter.detect(b"not json\n") is False
+
+
+def test_gptme_adapter_detects_a_sample_cut_inside_the_first_record():
+    adapter = GptmeAdapter()
+    raw = json.dumps({"role": "system", "content": "x\u2028" * 5000}, ensure_ascii=False).encode()
+    assert adapter.detect(raw + b"\n") is True
+    assert adapter.detect(raw[:512]) is True
+    # A broken record that is complete is not a cut one.
+    assert adapter.detect(raw[:512] + b"\n") is False
+    assert adapter.detect(b'{"type": "user", "message": {"role": "user", "content": "x') is False
+
+
+def test_gptme_adapter_import_path_and_stream(tmp_path: Path):
+    adapter = GptmeAdapter()
+    src = tmp_path / "conversation.jsonl"
+    dst = tmp_path / "out.atif.jsonl"
+    raw = _sample_gptme_jsonl()
+    src.write_bytes(raw)
+
+    res_path = adapter.import_path(src, dst)
+    assert res_path.from_format == "gptme"
+    assert res_path.to_format == "atif@2.0"
+    assert res_path.records_written >= 3
+
+    doc_from_path = atif.loads(dst.read_bytes())
+    assert atif.validate_document(doc_from_path) == []
+
+    # Verify _normalize_gptme parsed the @shell(call_abc) tool call and linked its result
+    agent_steps = [s for s in doc_from_path.trajectories[0].steps if s.source == "agent"]
+    assert len(agent_steps) == 1
+    assert agent_steps[0].actions is not None
+    assert agent_steps[0].actions[0].action_id == "call_abc"
+    assert agent_steps[0].actions[0].name == "shell"
+    assert agent_steps[0].actions[0].output is not None
+    assert "README.md" in (agent_steps[0].actions[0].output[0].text or "")
+
+    # Stream path produces an equally valid document
+    out_buf = io.BytesIO()
+    res_stream = adapter.import_stream(io.BytesIO(raw), out_buf)
+    assert res_stream.records_written == res_path.records_written
+    doc_from_stream = atif.loads(out_buf.getvalue())
+    assert atif.validate_document(doc_from_stream) == []
+
+    # The same bytes give the same document, and neither names a local path.
+    again = io.BytesIO()
+    adapter.import_stream(io.BytesIO(raw), again)
+    assert again.getvalue() == out_buf.getvalue()
+    assert b"gptme-atif-" not in out_buf.getvalue()
+    assert str(tmp_path).encode() not in dst.read_bytes()
+
+
+def test_gptme_adapter_import_path_relative(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    log = tmp_path / "2026-12-26-my-chat"
+    log.mkdir()
+    (log / "conversation.jsonl").write_bytes(_sample_gptme_jsonl())
+    monkeypatch.chdir(log)
+    GptmeAdapter().import_path(Path("conversation.jsonl"), Path("out.jsonl"))
+    doc = atif.loads(Path("out.jsonl").read_bytes())
+    assert doc.trajectories[0].session_id == "2026-12-26-my-chat"
+
+
+def test_gptme_adapter_entry_point_discovery():
+    import atif.adapters as adapters
+
+    installed = entry_points(group="atif.adapters", name="gptme")
+    assert [ep.value for ep in installed] == ["gptme_sessions.atif_adapter:GptmeAdapter"]
+    adapters.reset_registry_cache()
+    info_list = adapters.list_adapters(load=True)
+    formats = {info.format for info in info_list}
+    assert "gptme" in formats
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_gptme_adapter_pairs_idless_results_in_call_order(interleaved):
+    calls = [
+        {"role": "assistant", "content": "```shell\nprintf first\n```"},
+        {"role": "assistant", "content": "```shell\nfalse\n```"},
+    ]
+    results = [
+        {
+            "role": "system",
+            "content": "Ran command: printf first\nfirst",
+            "timestamp": "2026-12-26T10:00:03Z",
+        },
+        {
+            "role": "system",
+            "content": "Ran command: false\nError: exit 1",
+            "timestamp": "2026-12-26T10:00:04Z",
+        },
+    ]
+    records = [calls[0], results[0], calls[1], results[1]] if interleaved else calls + results
+    raw = "\n".join(json.dumps(r) for r in records).encode()
+    output = io.BytesIO()
+    GptmeAdapter().import_stream(io.BytesIO(raw), output)
+    doc = atif.loads(output.getvalue())
+    actions = doc.trajectories[0].steps[0].actions
+    assert actions is not None and len(actions) == 2
+    for action, result in zip(actions, results, strict=True):
+        assert action.output is not None
+        assert [p.text for p in action.output] == [result["content"]]
+        assert action.end_time.replace("+00:00", "Z") == result["timestamp"]
+
+
+@pytest.mark.parametrize("separate_steps", [False, True])
+@pytest.mark.parametrize("unknown_first", [False, True])
+@pytest.mark.parametrize("unknown_usage", [{"input_tokens": 20}, None, {}])
+def test_v2_partial_cost_is_unknown(separate_steps, unknown_first, unknown_usage):
+    usages = [{"input_tokens": 10, "cost": 0.01}, unknown_usage]
+    if unknown_first:
+        usages.reverse()
+    messages = [NormalizedMessage(role="assistant", content="first", usage=usages[0])]
+    if separate_steps:
+        messages.append(NormalizedMessage(role="user", content="next"))
+    messages.append(NormalizedMessage(role="assistant", content="second", usage=usages[1]))
+    doc = session_transcript_to_atif_v2(_make_transcript(messages))
+    assert atif.validate_document(doc) == []
+    fm = doc.trajectories[0].trajectory.final_metrics
+    assert fm.total_input_tokens == (30 if unknown_usage else 10)
+    assert fm.total_cost_usd is None
+    if not separate_steps:
+        assert doc.trajectories[0].steps[0].metrics.cost_usd is None
+
+
+@pytest.mark.parametrize("cost", [0.0, 0.01])
+def test_v2_complete_cost_is_summed(cost):
+    doc = session_transcript_to_atif_v2(
+        _make_transcript(
+            [
+                NormalizedMessage(
+                    role="assistant", content="first", usage={"input_tokens": 10, "cost": cost}
+                ),
+                NormalizedMessage(role="user", content="next"),
+                NormalizedMessage(
+                    role="assistant", content="second", usage={"input_tokens": 20, "cost_usd": cost}
+                ),
+            ]
+        )
+    )
+    assert doc.trajectories[0].trajectory.final_metrics.total_cost_usd == pytest.approx(2 * cost)
+
+
+@pytest.mark.parametrize("role", [[], {}, None, 1])
+def test_gptme_adapter_rejects_non_string_roles(role):
+    sample = (json.dumps({"role": role, "content": "hello"}) + "\n").encode()
+    assert GptmeAdapter().detect(sample) is False

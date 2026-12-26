@@ -304,3 +304,376 @@ def transcript_to_atif_json(
         indent=indent,
         default=str,
     )
+
+
+# ---------------------------------------------------------------------------
+# ATIF v2.0 export (official atif.v2 models)
+# ---------------------------------------------------------------------------
+
+_GPTME_EXTENSION_NS = "org.gptme.sessions"
+
+
+def _import_atif_v2() -> tuple[Any, Any]:
+    """Lazily import ``atif`` and ``atif.v2`` so Python 3.10/3.11 readers stay unaffected."""
+    try:
+        import atif  # type: ignore[import-not-found]
+        import atif.v2 as atif_v2  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            "ATIF v2 export requires the optional 'atif' package (Python >=3.12): "
+            "install with `pip install 'gptme-sessions[atif]'`."
+        ) from exc
+    return atif, atif_v2
+
+
+def _accumulate_v2_metrics(cur: dict[str, Any], usage: dict[str, Any]) -> None:
+    """Merge per-message token counts into an ATIF v2 ``StepMetrics`` dict.
+
+    ATIF v2 ``input_tokens`` is inclusive of cache reads and cache writes, while
+    gptme/Claude/Antigravity counters report uncached ``input_tokens`` separately.
+    Cache counters are folded into ``input_tokens`` exactly once and also kept in
+    ``cache_read_tokens`` / ``cache_write_tokens``. Unknown costs stay absent
+    (never fabricated as 0.0).
+    """
+    inp = int(cur.get("input_tokens") or 0) + int(usage.get("input_tokens") or 0)
+    cache_read = int(usage.get("cache_read_tokens") or 0)
+    cache_write = int(usage.get("cache_creation_tokens") or usage.get("cache_write_tokens") or 0)
+    inp += cache_read + cache_write
+    out = int(cur.get("output_tokens") or 0) + int(usage.get("output_tokens") or 0)
+    total_read = int(cur.get("cache_read_tokens") or 0) + cache_read
+    total_write = int(cur.get("cache_write_tokens") or 0) + cache_write
+
+    if inp:
+        cur["input_tokens"] = inp
+    if out:
+        cur["output_tokens"] = out
+    if total_read:
+        cur["cache_read_tokens"] = total_read
+    if total_write:
+        cur["cache_write_tokens"] = total_write
+
+    cost = usage.get("cost")
+    if cost is None:
+        cost = usage.get("cost_usd")
+    if cost is None:
+        cur["_cost_incomplete"] = True
+        cur.pop("cost_usd", None)
+    elif not cur.get("_cost_incomplete"):
+        cur["cost_usd"] = float(cur.get("cost_usd") or 0.0) + float(cost)
+
+
+def session_transcript_to_atif_v2(
+    transcript: SessionTranscript,
+    *,
+    notes: str | None = None,
+    extra_agent_fields: dict[str, Any] | None = None,
+    trajectory_id: str | None = None,
+) -> Any:
+    """Convert a ``SessionTranscript`` to an official ``atif.v2.AtifTrajectoriesDocument``.
+
+    Preserves the turn-grouping and call-ID linking contract of
+    ``session_transcript_to_atif()``, while using official ATIF v2.0 models
+    (first-class reasoning parts, ``actions[]``, cache-inclusive ``StepMetrics``,
+    and reverse-DNS ``extensions``).
+
+    Raises
+    ------
+    ImportError
+        When the optional ``atif`` package (Python >=3.12) is not installed.
+    ValueError
+        Two tool invocations share a source call ID.
+    """
+    _, v2 = _import_atif_v2()
+
+    raw_steps: list[dict[str, Any]] = []
+    source_call_ids = {msg.tool_call_id for msg in transcript.messages if msg.tool_call_id}
+    # Maps action_id -> action dict (mutated in place as tool results arrive).
+    action_by_id: dict[str, dict[str, Any]] = {}
+    # Step dict that accepts the next unlinked tool_result.
+    implicit_target: dict[str, Any] | None = None
+    # Pending agent step accumulator.
+    pending: dict[str, Any] | None = None
+
+    def _flush_pending() -> None:
+        nonlocal pending
+        if pending is None:
+            return
+        raw_steps.append(pending)
+        pending = None
+
+    def _new_pending(timestamp: str | None, *, update_implicit: bool = True) -> dict[str, Any]:
+        nonlocal implicit_target
+        step: dict[str, Any] = {
+            "step_id": len(raw_steps) + 1,
+            "source": "agent",
+            "content": [],
+            "actions": [],
+            "metrics": {},
+            "extensions": {},
+        }
+        if timestamp:
+            step["start_time"] = timestamp
+        if update_implicit:
+            implicit_target = step
+        return step
+
+    def _append_output(
+        action: dict[str, Any], text: str, *, is_error: bool, ts: str | None
+    ) -> None:
+        action.setdefault("output", []).append({"type": "text", "text": text})
+        if is_error:
+            action["errored"] = True
+            action["error"] = {"message": text}
+        if ts:
+            action["end_time"] = ts
+
+    # Results with no owning step (truncated log start, or after a user/system turn).
+    orphan_observations: list[dict[str, Any]] = []
+
+    def _record_unlinked(step: dict[str, Any] | None, msg: Any, text: str) -> None:
+        obs_entry: dict[str, Any] = {"content": text}
+        if msg.timestamp:
+            obs_entry["timestamp"] = msg.timestamp
+        if msg.is_error:
+            obs_entry["is_error"] = True
+        if step is None:
+            orphan_observations.append(obs_entry)
+            return
+        step["extensions"].setdefault(_GPTME_EXTENSION_NS, {}).setdefault(
+            "unlinked_observations", []
+        ).append(obs_entry)
+
+    for msg in transcript.messages:
+        role = msg.role
+
+        # ---- Tool result -----------------------------------------------
+        if role == "tool_result":
+            call_id = msg.tool_call_id
+            result_text = msg.tool_result if msg.tool_result is not None else msg.content
+            if call_id:
+                action = action_by_id.get(call_id)
+                if action is not None:
+                    _append_output(
+                        action, result_text, is_error=bool(msg.is_error), ts=msg.timestamp
+                    )
+                else:
+                    # The call was never parsed or fell outside a truncated log window.
+                    _record_unlinked(implicit_target, msg, result_text)
+                continue
+
+            # ID-less results follow call order, ID-less calls first: a call with an
+            # ID is normally answered by it. Never assign a second result to an
+            # already completed action; preserve unmatched observations instead.
+            if implicit_target is None:
+                _record_unlinked(None, msg, result_text)
+                continue
+            unanswered = [a for a in implicit_target["actions"] if "output" not in a]
+            action = min(unanswered, key=lambda a: a["action_id"] in source_call_ids, default=None)
+            if action is not None:
+                _append_output(
+                    action,
+                    result_text,
+                    is_error=bool(msg.is_error),
+                    ts=msg.timestamp,
+                )
+            else:
+                _record_unlinked(implicit_target, msg, result_text)
+            continue
+
+        # ---- Tool-call assistant message --------------------------------
+        if role == "assistant" and msg.tool_name:
+            if pending is None:
+                pending = _new_pending(msg.timestamp)
+            if msg.content:
+                pending["content"].append({"type": "text", "text": msg.content})
+
+            identifier = msg.tool_call_id
+            if not identifier:
+                suffix = len(pending["actions"]) + 1
+                identifier = f"norm-{pending['step_id']}-{suffix}"
+                while identifier in source_call_ids or identifier in action_by_id:
+                    suffix += 1
+                    identifier = f"norm-{pending['step_id']}-{suffix}"
+            if identifier in action_by_id:
+                raise ValueError(f"Duplicate tool_call_id: {identifier}")
+
+            action_dict: dict[str, Any] = {
+                "action_id": identifier,
+                "type": "tool",
+                "name": msg.tool_name,
+                "arguments": msg.tool_input or {},
+            }
+            if msg.timestamp:
+                action_dict["start_time"] = msg.timestamp
+            action_by_id[identifier] = action_dict
+            pending["actions"].append(action_dict)
+
+            _accumulate_v2_metrics(pending["metrics"], msg.usage or {})
+            implicit_target = pending
+            continue
+
+        # ---- Plain text / reasoning assistant message -------------------
+        if role == "assistant":
+            if pending is not None and pending["actions"]:
+                # Tool calls already accumulated: flush and start a new text step
+                # without stealing implicit_target from the flushed tool step.
+                _flush_pending()
+                pending = _new_pending(msg.timestamp, update_implicit=False)
+            elif pending is None:
+                pending = _new_pending(msg.timestamp)
+            elif msg.timestamp and "start_time" not in pending:
+                pending["start_time"] = msg.timestamp
+
+            if msg.is_reasoning:
+                if msg.content:
+                    pending["content"].append(
+                        {"type": "reasoning", "reasoning": {"text": msg.content}}
+                    )
+            elif msg.content:
+                pending["content"].append({"type": "text", "text": msg.content})
+
+            _accumulate_v2_metrics(pending["metrics"], msg.usage or {})
+            continue
+
+        # ---- User / system messages ------------------------------------
+        _flush_pending()
+        implicit_target = None
+
+        source = "user" if role == "user" else "system"
+        step_dict: dict[str, Any] = {
+            "step_id": len(raw_steps) + 1,
+            "source": source,
+            "content": [{"type": "text", "text": msg.content}] if msg.content else [],
+            "actions": [],
+            "metrics": {},
+            "extensions": {},
+        }
+        if msg.timestamp:
+            step_dict["start_time"] = msg.timestamp
+        raw_steps.append(step_dict)
+
+    _flush_pending()
+
+    # Build official v2 Step models and roll up FinalMetrics.
+    steps = []
+    tot_in = 0
+    tot_out = 0
+    tot_read = 0
+    tot_write = 0
+    tot_cost: float | None = None
+    cost_complete = True
+    has_any_metrics = False
+
+    for rs in raw_steps:
+        step_kwargs: dict[str, Any] = {
+            "step_id": rs["step_id"],
+            "source": rs["source"],
+        }
+        if rs.get("start_time"):
+            step_kwargs["start_time"] = rs["start_time"]
+        if rs["content"]:
+            step_kwargs["content"] = [v2.ContentPart.model_validate(c) for c in rs["content"]]
+        if rs["actions"]:
+            step_kwargs["actions"] = [v2.Action.model_validate(a) for a in rs["actions"]]
+        if rs["metrics"]:
+            m = dict(rs["metrics"])
+            if m.pop("_cost_incomplete", False) or "cost_usd" not in m:
+                cost_complete = False
+            has_any_metrics = has_any_metrics or bool(m)
+            tot_in += int(m.get("input_tokens") or 0)
+            tot_out += int(m.get("output_tokens") or 0)
+            tot_read += int(m.get("cache_read_tokens") or 0)
+            tot_write += int(m.get("cache_write_tokens") or 0)
+            if "cost_usd" in m:
+                tot_cost = (tot_cost or 0.0) + float(m["cost_usd"])
+            if m:
+                step_kwargs["metrics"] = v2.StepMetrics.model_validate(m)
+        if rs["extensions"]:
+            step_kwargs["extensions"] = rs["extensions"]
+        steps.append(v2.Step(**step_kwargs))
+
+    agent_extra = dict(extra_agent_fields or {})
+    agent_version = str(agent_extra.pop("version", "unknown"))
+    model_name = agent_extra.pop("model_name", None) or transcript.model
+    agent_kwargs: dict[str, Any] = {
+        "name": transcript.harness or "unknown",
+        "version": agent_version,
+    }
+    if model_name:
+        agent_kwargs["model"] = v2.ModelMetadata(name=str(model_name))
+    if agent_extra:
+        agent_kwargs["extensions"] = {_GPTME_EXTENSION_NS: agent_extra}
+
+    traj_kwargs: dict[str, Any] = {
+        "agent": v2.AgentMetadata(**agent_kwargs),
+        "step_count": len(steps),
+    }
+    if notes:
+        traj_kwargs["notes"] = notes
+    if has_any_metrics:
+        fm_kwargs: dict[str, Any] = {"total_steps": len(steps)}
+        if tot_in:
+            fm_kwargs["total_input_tokens"] = tot_in
+        if tot_out:
+            fm_kwargs["total_output_tokens"] = tot_out
+        if tot_read:
+            fm_kwargs["total_cache_read_tokens"] = tot_read
+        if tot_write:
+            fm_kwargs["total_cache_write_tokens"] = tot_write
+        if cost_complete and tot_cost is not None:
+            fm_kwargs["total_cost_usd"] = tot_cost
+        traj_kwargs["final_metrics"] = v2.FinalMetrics(**fm_kwargs)
+
+    # No trajectory_path: it names the user and folders, and exports get shared.
+    traj_ext: dict[str, Any] = {}
+    if transcript.harness:
+        traj_ext["harness"] = transcript.harness
+    if orphan_observations:
+        traj_ext["unlinked_observations"] = orphan_observations
+    if traj_ext:
+        traj_kwargs["extensions"] = {_GPTME_EXTENSION_NS: traj_ext}
+
+    session_id = transcript.session_id or "unknown"
+    traj_id = trajectory_id or session_id
+
+    return v2.AtifTrajectoriesDocument(
+        meta=v2.DocumentMeta(schema_version="ATIF-v2.0", document_type="trajectories"),
+        trajectories=[
+            v2.TrajectoryWithSteps(
+                session_id=session_id,
+                trajectory_id=traj_id,
+                trajectory=v2.Trajectory(**traj_kwargs),
+                steps=steps,
+            )
+        ],
+    )
+
+
+def transcript_to_atif_v2_ndjson(
+    transcript: SessionTranscript,
+    **kwargs: Any,
+) -> str:
+    """Serialize a ``SessionTranscript`` to an ATIF v2.0 NDJSON string."""
+    atif, _ = _import_atif_v2()
+    doc = session_transcript_to_atif_v2(transcript, **kwargs)
+    return str(atif.dumps(doc).decode("utf-8"))
+
+
+def atif_v2_to_v1_dict(
+    doc: Any,
+    *,
+    trajectory_id: str | None = None,
+) -> dict[str, Any]:
+    """Downgrade a single-root ATIF v2 document to a v1.7 dict via ``atif.downgrade_to_v1``.
+
+    Enforces an explicit single-root contract rather than silently indexing ``[0]``.
+    """
+    atif, _ = _import_atif_v2()
+    v1_list = atif.downgrade_to_v1(doc, trajectory_id=trajectory_id)
+    if len(v1_list) != 1:
+        raise ValueError(
+            f"Expected exactly 1 downgraded v1 trajectory, got {len(v1_list)}; "
+            "pass trajectory_id explicitly for multi-trajectory documents."
+        )
+    result: dict[str, Any] = v1_list[0].model_dump(mode="json", exclude_none=True)
+    return result
