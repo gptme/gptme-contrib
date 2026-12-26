@@ -103,6 +103,11 @@ from .twilio_integration import (
     sign_stream_params,
     verify_stream_params,
 )
+from .web_search import (
+    web_search_enabled,
+    web_search_instruction_preamble,
+    web_search_tool_schema,
+)
 from .xai_client import XAIRealtimeClient, _get_xai_api_key
 
 # Longest typed message accepted from the browser during a call.
@@ -136,6 +141,21 @@ def _drop_logged_query(record: logging.LogRecord) -> bool:
 
 # Header gptme-server's tunnel sets when this process is its voice sidecar.
 _BROWSER_SECRET_HEADER = "x-gptme-voice-secret"
+
+
+def _advertises_web_search(session_config) -> bool:
+    """Whether a session config offers the web_search tool."""
+    return any(
+        tool.get("name") == "web_search"
+        for tool in getattr(session_config, "extra_tools", None) or []
+    )
+
+
+def _stored_prewarm_web_search(entry) -> bool:
+    """Whether a stored prewarm entry advertises web_search."""
+    return entry is not None and _advertises_web_search(
+        getattr(entry[0], "session_config", None)
+    )
 
 
 def _websocket_has_vision(websocket) -> bool:
@@ -1189,6 +1209,34 @@ class VoiceServer:
         allowlist = {n.strip() for n in raw.split(",") if n.strip()}
         return caller_id in allowlist
 
+    def _web_search_for_caller(self, caller_id: str | None) -> bool:
+        """Whether a session for ``caller_id`` should advertise web_search.
+
+        Caller trust and the operator switch are separate gates. The bridge
+        permission stays caller-only (the switch is re-checked at execution),
+        while advertisement needs both, so a disabled switch never yields an
+        advertised-but-refusing tool.
+        """
+        return web_search_enabled() and self._twilio_body_caller_allowed(caller_id)
+
+    def _prewarm_advertises_privileged_tools(
+        self, *, include_web_search: bool | None = None
+    ) -> bool:
+        """Whether this prewarm would carry caller-scoped privileged tools.
+
+        ``/incoming`` and the media-stream start guard must test the same thing:
+        a prewarm is only dangerous when it would advertise body, RAG or
+        web_search tools that an unauthenticated start event must not inherit.
+        Web search counts only when this prewarm actually advertises it.
+        """
+        if include_web_search is None:
+            include_web_search = web_search_enabled()
+        return (
+            self.body_adapter is not None
+            or (self._rag is not None and self._rag.enabled)
+            or include_web_search
+        )
+
     def _expire_twilio_body_grants(self) -> None:
         now = time.monotonic()
         expired = [
@@ -2032,7 +2080,9 @@ class VoiceServer:
             logger.info("Evicting stale pre-warm for %s", num)
             self._reap_prewarm_entry(num)
 
-    async def _prewarm_for_inbound(self, from_number: str) -> None:
+    async def _prewarm_for_inbound(
+        self, from_number: str, include_web_search: bool = False
+    ) -> None:
         """Pre-connect to the realtime API while Twilio is setting up the media stream.
 
         Called as a background task from handle_incoming_call so the provider
@@ -2063,6 +2113,7 @@ class VoiceServer:
                 ),
                 include_body_tools=self._twilio_body_caller_allowed(from_number),
                 include_rag_tools=self._twilio_body_caller_allowed(from_number),
+                include_web_search=include_web_search,
                 context_sources=bootstrap.context_sources,
             )
             client = self._make_client(session_cfg, hold_initial_response=True)
@@ -2104,9 +2155,13 @@ class VoiceServer:
             if not stored:
                 self._drop_prior_subagent_status(from_number)
 
-    def _register_prewarm_task(self, from_number: str) -> None:
+    def _register_prewarm_task(
+        self, from_number: str, *, include_web_search: bool = False
+    ) -> None:
         """Start a pre-warm task for from_number and track it for claiming."""
-        task = asyncio.create_task(self._prewarm_for_inbound(from_number))
+        task = asyncio.create_task(
+            self._prewarm_for_inbound(from_number, include_web_search)
+        )
         self._prewarm_tasks[from_number] = task
 
         def _cleanup(done: asyncio.Task, num: str = from_number) -> None:
@@ -2895,8 +2950,28 @@ class VoiceServer:
                 and identity.is_operator
                 and load_pending_planned_calls(self.workspace, from_number)
             )
-        if from_number and not callback_candidate and not planned_candidate:
-            self._register_prewarm_task(from_number)
+        # A prewarm that advertises privileged tools also consumes the resume
+        # record. Do not prepare that one if the stream cannot receive a grant:
+        # its cold bootstrap must still be able to consume the record. A prewarm
+        # with nothing privileged to advertise is safe to claim either way.
+        grant_backed = signature_validated and bool(incoming_call_sid)
+        prewarm_web_search = grant_backed and self._web_search_for_caller(from_number)
+        can_claim_prewarm = (
+            not self._twilio_body_caller_allowed(from_number)
+            or not self._prewarm_advertises_privileged_tools(
+                include_web_search=prewarm_web_search
+            )
+            or grant_backed
+        )
+        if (
+            from_number
+            and can_claim_prewarm
+            and not callback_candidate
+            and not planned_candidate
+        ):
+            self._register_prewarm_task(
+                from_number, include_web_search=prewarm_web_search
+            )
 
         # Forward caller number to WebSocket handler via TwiML custom parameters.
         custom_params: dict[str, str] = {}
@@ -3171,21 +3246,22 @@ class VoiceServer:
                         and not callback_brief
                         and not pending_plans
                     )
-                    # A spoofed start event must not steal a body- or rag-capable
+                    # A spoofed start event must not steal a tool-capable
                     # prewarm: the prewarmed session's tool schema was built from
                     # from_number at the signed /incoming webhook, so if this
                     # start event's grant doesn't check out, claiming it would
                     # hand the caller a session that already advertised
-                    # body_* / workspace_search tools with no authorized adapter
-                    # or rag instance behind them (tool_bridge below is wired
+                    # body_* / workspace_search / web_search tools with no authorized
+                    # adapter, rag instance, or search permission (the bridge is wired
                     # using granted_from, which is None here).
                     if (
                         prewarm_eligible
                         and self._twilio_body_caller_allowed(from_number)
                         and granted_from is None
-                        and (
-                            self.body_adapter is not None
-                            or (self._rag is not None and self._rag.enabled)
+                        and self._prewarm_advertises_privileged_tools(
+                            include_web_search=_stored_prewarm_web_search(
+                                self._prewarm_sessions.get(from_number)
+                            )
                         )
                     ):
                         prewarm_eligible = False
@@ -3194,6 +3270,26 @@ class VoiceServer:
                         if prewarm_eligible
                         else None
                     )
+                    # Whether a prewarm advertises web_search is read from the
+                    # claimed session itself, never from a per-number flag a
+                    # later /incoming can overwrite. A session that offers a
+                    # tool this stream may not use is dropped, not handed over.
+                    if (
+                        prewarm_client is not None
+                        and _advertises_web_search(
+                            getattr(prewarm_client, "session_config", None)
+                        )
+                        and not self._web_search_for_caller(granted_from)
+                    ):
+                        logger.warning(
+                            "Pre-warm for %s advertises web_search but this "
+                            "stream may not use it; starting cold",
+                            from_number,
+                        )
+                        asyncio.create_task(
+                            self._disconnect_realtime_client(prewarm_client)
+                        )
+                        prewarm_client = None
 
                     if prewarm_client is not None:
                         realtime_client = prewarm_client
@@ -3263,6 +3359,9 @@ class VoiceServer:
                             initial_response_instructions=initial_response_instructions,
                             include_body_tools=body_adapter is not None,
                             include_rag_tools=rag_for_ws is not None,
+                            include_web_search=self._web_search_for_caller(
+                                granted_from
+                            ),
                             context_sources=bootstrap.context_sources
                             + (["planned_calls"] if pending_plans else []),
                         )
@@ -3310,6 +3409,9 @@ class VoiceServer:
                         ),
                         body_adapter=body_adapter,
                         rag=rag_for_ws,
+                        web_search_allowed=self._twilio_body_caller_allowed(
+                            granted_from
+                        ),
                     )
                     self._seed_bridge_from_prior_leg(tool_bridge, caller_id)
                     realtime_client.on_function_call = tool_bridge.handle_function_call
@@ -3440,6 +3542,7 @@ class VoiceServer:
         include_body_tools: bool = True,
         include_vision_tools: bool = False,
         include_rag_tools: bool = True,
+        include_web_search: bool = False,
         context_sources: list[str] | None = None,
     ) -> SessionConfig:
         """Build a SessionConfig with optional runtime overrides."""
@@ -3469,6 +3572,13 @@ class VoiceServer:
             extra_tools.append(read_tool_schema())
             kwargs["instructions"] = rag_instruction_preamble() + kwargs["instructions"]
             kwargs["context_sources"].append("rag")
+        if include_web_search and web_search_enabled():
+            # Same trust boundary as workspace_search: the query leaves the
+            # machine and spends the operator's search quota.
+            extra_tools.append(web_search_tool_schema())
+            kwargs["instructions"] = (
+                web_search_instruction_preamble() + kwargs["instructions"]
+            )
         if extra_tools:
             kwargs["extra_tools"] = extra_tools
         return SessionConfig(**kwargs)
@@ -3657,6 +3767,7 @@ class VoiceServer:
                 include_body_tools=body_adapter is not None,
                 include_vision_tools=vision_bridge is not None,
                 include_rag_tools=rag_for_ws is not None,
+                include_web_search=_is_loopback_host(_websocket_peer_host(websocket)),
             )
             on_ai_transcript, on_user_transcript, _local_hangup = (
                 self._make_transcript_callbacks(
@@ -3698,6 +3809,7 @@ class VoiceServer:
                 body_adapter=body_adapter,
                 vision_bridge=vision_bridge,
                 rag=rag_for_ws,
+                web_search_allowed=_is_loopback_host(_websocket_peer_host(websocket)),
             )
             self._seed_bridge_from_prior_leg(tool_bridge, caller_id)
             realtime_client.on_function_call = tool_bridge.handle_function_call

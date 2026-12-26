@@ -263,6 +263,10 @@ async def _handle_browser_call(
         )
         # A probe must not consume a real caller's pending handoff bootstrap.
         handoff_id = None if probe else server._get_local_handoff_id(websocket)
+    # The resumable wrapper exposes no peer address: read it first.
+    web_search_allowed = gateway is None and _srv._is_loopback_host(
+        _srv._websocket_peer_host(websocket)
+    )
     if (gateway is not None or call_scoped_browser) and query_params.get(
         "resumable"
     ) == "1":
@@ -420,6 +424,7 @@ async def _handle_browser_call(
             instructions=instructions,
             include_body_tools=body_adapter is not None,
             include_rag_tools=rag_for_ws is not None,
+            include_web_search=web_search_allowed,
             context_sources=["bound_conversation"] if live_sink else [],
         )
         if operator:
@@ -479,6 +484,7 @@ async def _handle_browser_call(
             transcript_provider=lambda: transcript,
             body_adapter=body_adapter,
             rag=rag_for_ws,
+            web_search_allowed=web_search_allowed,
             lookup_runner=lookup_runner,
             call_group_id=(
                 f"ephemeral-{uuid.uuid4().hex}"
