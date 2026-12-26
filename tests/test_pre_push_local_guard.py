@@ -58,7 +58,10 @@ def push(tmp_path: Path, caller_environment):
     line = f"refs/heads/work {git('rev-parse', 'HEAD')} refs/heads/work {'0' * 40}\n"
 
     def run(
-        scope: str = "", guard: Path | None = None, *, ref_lines: str | None = None
+        scope: str = "",
+        guard: Path | str | None = None,
+        *,
+        ref_lines: str | None = None,
     ):
         if scope:
             git("config", scope, "pre-push.localGuard", str(guard))
@@ -123,6 +126,19 @@ def test_a_repository_cannot_set_the_guard(push, tmp_path):
     proc, _ = push("--local", _guard(tmp_path, 1))
     assert proc.returncode == 0, proc.stderr
     assert not (tmp_path / "seen").exists()
+
+
+@pytest.mark.parametrize("setting", ["./scripts/check-push", "scripts/check-push"])
+def test_relative_guard_cannot_run_repository_code(push, tmp_path, setting):
+    scripts = tmp_path / "repo" / "scripts"
+    scripts.mkdir()
+    guard = scripts / "check-push"
+    guard.write_text(f'#!/bin/sh\ntouch "{tmp_path}/repo-code-ran"\nexit 0\n')
+    guard.chmod(0o755)
+    proc, _ = push("--global", setting)
+    assert proc.returncode == 0, proc.stderr
+    assert not (tmp_path / "repo-code-ran").exists()
+    assert "must be an absolute path" in proc.stderr
 
 
 def test_a_missing_guard_warns_and_does_not_block(push, tmp_path):
