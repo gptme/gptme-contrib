@@ -32,6 +32,7 @@ def codex_rows(native="root", parent=None):
     meta = {"id": native, "originator": "codex_cli_rs"}
     if parent:
         meta["forked_from_id"] = parent
+        meta["source"] = "subagent"
     return [
         {"type": "session_meta", "timestamp": "2026-12-01T00:00:00Z", "payload": meta},
         {"type": "turn_context", "payload": {"model": "custom"}},
@@ -196,6 +197,7 @@ def test_linkage_backfills_existing_records_and_both_parent_spellings(tmp_path):
         meta = {"id": native}
         if parent_key:
             meta[parent_key] = parent
+            meta["source"] = "subagent"
         path.write_text(json.dumps({"type": "session_meta", "payload": meta}) + "\n")
         rec.trajectory_path = str(path)
     assert link_codex_parents([grandchild, root, child]) == {"c", "g"}

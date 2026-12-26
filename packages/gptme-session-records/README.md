@@ -64,7 +64,8 @@ gptme-sessions --sessions-dir ./comparison-store compare --since all --roll-up -
 
 `sync` joins Codex `parent_thread_id`, `forked_from_id`, and nested
 `source.subagent.thread_spawn.parent_thread_id` metadata to the parent's ledger
-ID. The comparison excludes replayed history before Codex's explicit
+ID. A `forked_from_id` fallback requires subagent evidence; manual forks
+remain independent runs. The comparison excludes replayed history before Codex's explicit
 `subagent_history_start_ordinal` boundary, handling continued or reset token
 counters. This also backfills parent links on existing records. `compare --roll-up`
 reports one row per recorded root, summing each descendant once. Embedded
