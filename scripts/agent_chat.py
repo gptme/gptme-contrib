@@ -241,7 +241,10 @@ class AgentChats:
             try:
                 await asyncio.wait_for(process.wait(), STOP_GRACE)
             except asyncio.TimeoutError:
-                _signal_group(process, signal.SIGKILL)
+                pass
+            # Also what outlived gptme: it holds the pipes, which keeps the
+            # answer from ending, and there is no leader left to signal.
+            _kill_group(process.pid, signal.SIGKILL)
         return True
 
     def kill_all(self) -> None:

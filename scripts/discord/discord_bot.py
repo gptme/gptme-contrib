@@ -166,6 +166,10 @@ async def on_message(message: discord.Message) -> None:
     is_dm = isinstance(message.channel, discord.DMChannel)
     if not (is_dm or bot.user in message.mentions):
         return
+    # Without the mention, "!stop @bot" is "!stop", and "!model @bot" no model
+    for mention in (f"<@{bot.user.id}>", f"<@!{bot.user.id}>"):
+        message.content = message.content.replace(mention, "")
+    message.content = message.content.strip()
     # "!important: ..." is a message, only real commands are commands
     context = await bot.get_context(message)
     if context.valid:
@@ -177,9 +181,6 @@ async def on_message(message: discord.Message) -> None:
         return
 
     content = message.content
-    for mention in (f"<@{bot.user.id}>", f"<@!{bot.user.id}>"):
-        content = content.replace(mention, "")
-    content = content.strip()
     if not content and not message.attachments:
         if message.stickers:
             await message.channel.send("I can't read that kind of message yet.")

@@ -217,6 +217,35 @@ def test_stop_ends_the_running_answer_and_drops_the_waiting(tmp_path, monkeypatc
     assert not chats.busy(1)
 
 
+def test_stop_ends_a_command_that_outlives_gptme(tmp_path, monkeypatch):
+    """gptme leaves on SIGTERM, its command ignores it and keeps the pipes."""
+    seconds = f"400.{os.getpid()}"
+    _fake_gptme(
+        tmp_path,
+        monkeypatch,
+        "import signal, subprocess\n"
+        "signal.signal(signal.SIGTERM, lambda *a: os._exit(0))\n"
+        f"subprocess.Popen(['sh', '-c', \"trap '' TERM; sleep {seconds}\"])\n"
+        "say('assistant', 'started')\ntime.sleep(60)\n",
+    )
+    chats = AgentChats("test", tmp_path)
+    replies: list[str] = []
+
+    async def send(text: str) -> None:
+        replies.append(text)
+
+    async def run() -> None:
+        first = asyncio.create_task(chats.ask(1, "one", send))
+        while not replies:
+            await asyncio.sleep(0.05)
+        assert await chats.stop(1)
+        await asyncio.wait_for(first, 15)
+
+    asyncio.run(run())
+    assert not _sleeping(seconds)
+    assert not chats.busy(1)
+
+
 def test_stop_while_gptme_is_being_started(tmp_path, monkeypatch):
     """The process isn't known yet, but "Stopped" must be true."""
     _fake_gptme(tmp_path, monkeypatch, "time.sleep(1)\nopen('worked', 'w').close()\n")
