@@ -285,13 +285,16 @@ class TestHMACStaleOnReclaim:
         else:
             assert b.expires_at > a.expires_at
 
-    def test_renewal_keeps_a_claim_without_expiry(self, work: WorkClaimManager) -> None:
+    def test_renewal_repairs_a_claim_without_expiry(
+        self, work: WorkClaimManager
+    ) -> None:
         assert work.claim("agent-1", "task-a")
         work.db.conn.execute("UPDATE work SET expires_at = NULL")
         work.db.conn.commit()
         renewed = work.claim("agent-1", "task-a", ttl_minutes=60)
         assert renewed is not None
-        assert renewed.expires_at is None
+        assert renewed.expires_at is not None
+        assert work.complete("agent-1", "task-a")
 
     def test_shorter_renewal_with_secret_still_verifies(
         self, work: WorkClaimManager

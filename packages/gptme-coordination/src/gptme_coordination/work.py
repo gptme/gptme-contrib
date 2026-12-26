@@ -419,9 +419,10 @@ class WorkClaimManager:
             elif row["status"] == "claimed" and row["claimer"] == agent_id:
                 # We already hold it — extend the claim, and never cut it short:
                 # a routine renewal (the push guard's flat 60 minutes) must not
-                # shorten a longer lease. NULL means the claim never expires.
+                # shorten a longer lease. A NULL expiry is replaced: complete()
+                # and list_claimed() don't match a claim without one.
                 held_until = row["expires_at"]
-                if held_until is None or held_until > expires_str:
+                if held_until is not None and held_until > expires_str:
                     expires_str = held_until
                 # Recompute HMAC when we have a secret (expiry changes, so old HMAC is stale)
                 hmac_val = None
