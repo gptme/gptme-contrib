@@ -5,14 +5,13 @@ Each parser produces SessionDocument objects — a common format for indexing.
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from gptme_sessions.discovery import discover_codex_sessions
+from gptme_sessions.discovery import discover_codex_sessions, discover_cursor_sessions
 from gptme_sessions.transcript import read_transcript
 from gptme_sessions.transcript_source import read_transcript_source
 
@@ -296,28 +295,9 @@ def iter_claude_code_sessions(projects_dir: Path) -> Iterator[Path]:
 
 
 def iter_cursor_sessions(home_dir: Path | None = None) -> Iterator[Path]:
-    """Yield all Cursor conversation JSON files.
-
-    Checks two Cursor storage layouts:
-    - Standard: ~/.cursor/conversations/<uuid>/conversation.json
-    - Alternate (0.40+): ~/.cursor/User/workspaceStorage/<hash>/cursor-chat-history.json
-    """
+    """Yield all Cursor conversation JSON files under ``~/.cursor``."""
     base = home_dir or Path.home()
-    cursor_dir = base / ".cursor" / "conversations"
-    if cursor_dir.is_dir():
-        for item in sorted(cursor_dir.iterdir()):
-            if item.is_dir():
-                conv_file = item / "conversation.json"
-                if conv_file.exists():
-                    yield conv_file
-            elif item.suffix == ".json":
-                yield item
-    ws_storage = base / ".cursor" / "User" / "workspaceStorage"
-    if ws_storage.is_dir():
-        for hash_dir in sorted(ws_storage.iterdir()):
-            chat_file = hash_dir / "cursor-chat-history.json"
-            if chat_file.exists():
-                yield chat_file
+    yield from discover_cursor_sessions(date.min, date.max, cursor_dir=base / ".cursor")
 
 
 def iter_codex_sessions(home_dir: Path | None = None) -> Iterator[Path]:
@@ -331,66 +311,26 @@ def iter_codex_sessions(home_dir: Path | None = None) -> Iterator[Path]:
 
 
 def parse_cursor_session(path: Path) -> SessionDocument | None:
-    """Parse a Cursor conversation JSON into a SessionDocument.
-
-    Handles both the standard messages[] format and the alternate
-    allConversations[].bubbles format used in Cursor 0.40+.
-    """
-    try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (json.JSONDecodeError, OSError):
+    """Convert the canonical Cursor transcript into a searchable document."""
+    transcript = read_transcript(path)
+    if transcript.harness != "cursor":
         return None
-
-    messages_raw = data.get("messages", [])
-    if not messages_raw:
-        all_convs = data.get("allConversations", [])
-        if not all_convs:
-            return None
-        for conv in all_convs:
-            for bubble in conv.get("bubbles", []):
-                role = "user" if bubble.get("type") == "user" else "assistant"
-                text = bubble.get("text") or bubble.get("rawResponse", {}).get("text", "")
-                messages_raw.append({"role": role, "content": text, "timestamp": None})
-
-    first_ts = None
-    last_ts = None
-    messages = []
-
-    for msg in messages_raw:
-        role = msg.get("role", "user")
-        content = msg.get("content", "")
-        ts_raw = msg.get("timestamp")
-
-        if ts_raw is not None:
-            try:
-                ts = _parse_ts(ts_raw)
-                if first_ts is None:
-                    first_ts = ts
-                last_ts = ts
-            except (ValueError, OSError):
-                pass
-
-        if content and content.strip():
-            messages.append(f"[{role}] {content.strip()}")
-
+    messages = [f"[{message.role}] {message.content}" for message in transcript.messages]
     if not messages:
         return None
 
-    title = data.get("title") or _extract_first_user_intent(messages) or path.stem
-    date = first_ts or _ts_from_path(path) or datetime.now()
+    first_ts = _parse_ts(transcript.started_at) if transcript.started_at else None
+    last_ts = _parse_ts(transcript.last_activity) if transcript.last_activity else None
     full_text = "\n\n".join(messages)
-    metadata: dict = {
-        "message_count": len(messages),
-        "session_id": data.get("id", path.stem),
-    }
+    metadata: dict = {"message_count": len(messages), "session_id": transcript.session_id}
     if first_ts and last_ts:
         metadata["duration_minutes"] = round((last_ts - first_ts).total_seconds() / 60, 1)
 
     return SessionDocument(
         source="cursor",
         path=str(path),
-        date=date,
-        title=title,
+        date=first_ts or _ts_from_path(path) or datetime.now(),
+        title=transcript.title or _extract_first_user_intent(messages) or path.stem,
         content=full_text,
         summary=_make_summary(full_text, max_len=200),
         metadata=metadata,

@@ -157,7 +157,7 @@ class SessionTranscript:
         Opaque session identifier (harness-specific, e.g. UUID or path stem).
     harness : str
         One of ``"gptme"``, ``"claude-code"``, ``"codex"``, ``"copilot"``,
-        ``"grok"``, ``"pi"``, or ``"agy"``.
+        ``"grok"``, ``"pi"``, ``"agy"``, or ``"cursor"``.
     session_name : str | None
         Human-readable session name (e.g. ``"dancing-blue-fish"``).
     project : str | None
@@ -170,7 +170,8 @@ class SessionTranscript:
         ISO 8601 timestamp of the last message.
     file_modified_at : str | None
         ISO 8601 modification time of the trajectory file, set only when the
-        format records no message timestamps (captured Grok stream-json). It is
+        format records no message timestamps (captured Grok stream-json, some
+        Cursor files). It is
         a recency proxy for indexing, not a measured session start: copying or
         touching the file moves it. ``started_at``/``last_activity`` stay
         ``None`` in that case.
@@ -190,7 +191,7 @@ class SessionTranscript:
     messages : list[NormalizedMessage]
         Normalized transcript messages in chronological order.
     title : str | None
-        Session title shown in the harness UI (Claude Code). A user-set
+        Session title shown in the harness UI (Claude Code, Cursor). A user-set
         ``custom-title`` wins over the generated ``ai-title``; the last record
         of the winning kind is used.
     title_source : str | None
@@ -1833,6 +1834,12 @@ def _extract_model(fmt: str, msgs: list[dict], path: Path) -> str | None:
     return None
 
 
+def _cursor_title(rows: list[dict]) -> dict[str, Any]:
+    """Return the title when every message in the file shares one."""
+    titles = {row["title"] for row in rows}
+    return {"title": titles.pop()} if len(titles) == 1 else {}
+
+
 def read_transcript(
     path: Path,
     *,
@@ -1843,7 +1850,8 @@ def read_transcript(
 ) -> SessionTranscript:
     """Read a trajectory file and return a normalized SessionTranscript.
 
-    Auto-detects the harness format (gptme, claude-code, codex, copilot, grok, pi, agy).
+    Auto-detects the harness format (gptme, claude-code, codex, copilot, grok, pi, agy,
+    cursor).
     The ``messages`` list is in chronological order as they appear in the
     source file — no resorting is applied.
 
@@ -1851,7 +1859,8 @@ def read_transcript(
     ----------
     path:
         Path to a harness JSONL file (conversation.jsonl, session UUID.jsonl,
-        codex rollout.jsonl, or copilot events.jsonl), or a gptme session
+        codex rollout.jsonl, or copilot events.jsonl), a Cursor ``.json``
+        conversation file, or a gptme session
         directory containing ``conversation.jsonl``.
     data, mtime_ns:
         Content and modification time of a transcript that is no longer on disk
@@ -1889,6 +1898,16 @@ def read_transcript(
         from .agy_transcript import normalize_agy
 
         norm_msgs = normalize_agy(msgs)
+    elif fmt == "cursor":
+        norm_msgs = [
+            NormalizedMessage(
+                role=row["role"],
+                content=row["content"],
+                timestamp=row["timestamp"],
+                tool_result=row["content"] if row["role"] == "tool_result" else None,
+            )
+            for row in msgs
+        ]
     else:
         norm_msgs = _normalize_gptme(msgs, include_reasoning=include_reasoning)
 
@@ -1906,7 +1925,7 @@ def read_transcript(
     # file's last write separately so indexed recency queries can still find
     # it, without presenting it as a measured first/last-message time.
     file_modified_at = None
-    if fmt == "grok" and not timestamps:
+    if fmt in ("grok", "cursor") and not timestamps:
         modified = mtime_ns / 1e9 if mtime_ns is not None else path.stat().st_mtime
         file_modified_at = _ts_str(datetime.fromtimestamp(modified, timezone.utc))
 
@@ -1948,6 +1967,10 @@ def read_transcript(
         session_id = str(pi_active_records[0]["id"])
     elif fmt == "agy":
         session_id = agy_session_id(msgs, path)
+    elif fmt == "cursor":
+        # A file can hold several conversations; only a lone one names the session.
+        ids = {row["conversation_id"] for row in msgs}
+        session_id = ids.pop() if len(ids) == 1 else path.stem
     elif path.suffix == ".jsonl" and fmt == "gptme":
         session_id = path.parent.name
     else:
@@ -1977,6 +2000,7 @@ def read_transcript(
         session_end=parse_session_end_block(msgs) if fmt == "gptme" else None,
         incomplete_trailing_row=source.incomplete_trailing_row,
         **(cc_session_metadata(msgs) if fmt == "claude_code" else {}),
+        **(_cursor_title(msgs) if fmt == "cursor" else {}),
     )
 
 
