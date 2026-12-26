@@ -23,7 +23,7 @@ from .discovery import (
     extract_project,
     extract_session_name,
 )
-from .fences import CLOSE, OPEN, fence_roles
+from .gptme_fences import CLOSE, OPEN, fence_roles
 from .pi import active_pi_records, pi_content_text
 from .pi import extract_usage_pi
 from .trajectory import _codex_output_text as _codex_raw_output_text

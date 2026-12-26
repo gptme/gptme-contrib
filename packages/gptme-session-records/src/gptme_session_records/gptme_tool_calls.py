@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 
-from gptme_sessions.fences import BODY, CLOSE, OPEN, OUT, fence_roles
+from gptme_sessions.gptme_fences import BODY, CLOSE, OPEN, OUT, fence_roles
 
 # gptme markdown tool format: a fenced block whose info string names the tool,
 # e.g. ```shell or ```save path/to/file. Only tools gptme runs from a block.
