@@ -153,6 +153,7 @@ def test_unsafe_workspace_changes_are_refused_by_gate(pristine, code):
         "import os; os.makedirs('src/.GIT')",
         "import os; os.chmod('src', 0)",
         "import os; os.chmod('src/a.py', 0)",
+        "import os; os.chmod('src', 0o444)",
     ],
     ids=[
         "fifo",
@@ -160,6 +161,7 @@ def test_unsafe_workspace_changes_are_refused_by_gate(pristine, code):
         "nested-dotgit-case",
         "unreadable-dir",
         "unreadable-file",
+        "unsearchable-dir",
     ],
 )
 def test_special_or_git_entries_fail_closed_without_hanging(pristine, code):

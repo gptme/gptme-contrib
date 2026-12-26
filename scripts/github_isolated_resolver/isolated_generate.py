@@ -143,7 +143,10 @@ def _copy_untrusted(src: Path, dst: Path) -> None:
             path, out = Path(dirpath) / name, dst / rel / name
             if name.casefold().rstrip(" .") == ".git":
                 raise GenerationError(f"git metadata in workspace: {rel / name}")
-            st = os.lstat(path)
+            try:
+                st = os.lstat(path)
+            except OSError as err:
+                _walk_error(err)
             if stat.S_ISLNK(st.st_mode):
                 os.symlink(os.readlink(path), out)  # patch_gate refuses it later
             elif stat.S_ISDIR(st.st_mode):
