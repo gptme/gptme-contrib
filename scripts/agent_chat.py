@@ -38,7 +38,7 @@ TOOL_LANGS = set(
 )
 FENCE = re.compile(r"^(`{3,})(.*)$")
 NATIVE_CALL = re.compile(r"^@([\w-]+)\([^)\n]*\):[ \t]*", re.MULTILINE)
-THINKING = re.compile(r"<think(ing)?>.*?(</think(ing)?>|$)", re.DOTALL)
+THINKING = re.compile(r"^(?:\s*<think(ing)?>.*?(</think(ing)?>|$))+", re.DOTALL)
 
 
 def get_workspace() -> Path:
@@ -315,9 +315,13 @@ class AgentChats:
 
         async def read_errors() -> None:
             assert process.stderr
-            async for line in process.stderr:
-                if decoded := line.decode(errors="replace").strip():
-                    errors.append(decoded)
+            try:
+                async for line in process.stderr:
+                    if decoded := line.decode(errors="replace").strip():
+                        errors.append(decoded)
+            except ValueError:
+                errors.append("gptme stderr exceeded the output line limit")
+                _kill_group(process.pid, signal.SIGKILL)
 
         async def reap_descendants() -> None:
             # Process.wait() can wait for inherited pipes as well as the
@@ -332,7 +336,7 @@ class AgentChats:
 
         async def say(text: str) -> None:
             nonlocal said
-            if text:
+            if text and self._stops.get(key, 0) == stops:
                 said = True
                 try:
                     await send(text)
@@ -349,7 +353,7 @@ class AgentChats:
             if self._stops.get(key, 0) != stops:  # stopped while it was starting
                 return
             assert process.stdout
-            while True:
+            while self._stops.get(key, 0) == stops:
                 wait = None
                 if held and announce_at is not None:
                     wait = max(0, announce_at - clock())
@@ -405,7 +409,10 @@ class AgentChats:
             reader.cancel()
             reaper.cancel()
             await asyncio.gather(reader, reaper, return_exceptions=True)
-            await process.wait()
+            try:
+                await asyncio.wait_for(process.wait(), STOP_GRACE)
+            except asyncio.TimeoutError:
+                logger.warning("Output pipes stayed open after killing the agent group")
             del self._running[key]
 
 

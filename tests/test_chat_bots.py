@@ -225,7 +225,9 @@ def test_stop_ends_a_command_that_outlives_gptme(tmp_path, monkeypatch):
         monkeypatch,
         "import signal, subprocess\n"
         "signal.signal(signal.SIGTERM, lambda *a: os._exit(0))\n"
-        f"subprocess.Popen(['sh', '-c', \"trap '' TERM; sleep {seconds}\"])\n"
+        "subprocess.Popen(['sh', '-c', "
+        f"\"trap '' TERM; echo ready > child-ready; exec sleep {seconds}\"])\n"
+        "while not os.path.exists('child-ready'): time.sleep(0.01)\n"
         "say('assistant', 'started')\ntime.sleep(60)\n",
     )
     chats = AgentChats("test", tmp_path)
@@ -238,12 +240,154 @@ def test_stop_ends_a_command_that_outlives_gptme(tmp_path, monkeypatch):
         first = asyncio.create_task(chats.ask(1, "one", send))
         while not replies:
             await asyncio.sleep(0.05)
+        assert _sleeping(seconds)
         assert await chats.stop(1)
         await asyncio.wait_for(first, 15)
 
     asyncio.run(run())
     assert not _sleeping(seconds)
     assert not chats.busy(1)
+
+
+def test_stop_does_not_send_buffered_replies(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_chat, "STOP_GRACE", 0.1)
+    _fake_gptme(
+        tmp_path,
+        monkeypatch,
+        "say('assistant', 'first')\n"
+        "say('assistant', 'second')\n"
+        "say('assistant', 'third')\n"
+        "open('events-written', 'w').close()\ntime.sleep(60)\n",
+    )
+    chats = AgentChats("test", tmp_path)
+    replies: list[str] = []
+
+    async def run() -> None:
+        sending, resume = asyncio.Event(), asyncio.Event()
+
+        async def send(text: str) -> None:
+            replies.append(text)
+            if text == "first":
+                sending.set()
+                await resume.wait()
+
+        first = asyncio.create_task(chats.ask(1, "one", send))
+        try:
+            await asyncio.wait_for(sending.wait(), 2)
+
+            async def buffered() -> None:
+                while not (tmp_path / "events-written").exists():
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(buffered(), 2)
+            assert await chats.stop(1)
+            resume.set()
+            await asyncio.wait_for(asyncio.shield(first), 2)
+        finally:
+            resume.set()
+            if process := chats._running.get("1"):
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            await asyncio.wait_for(asyncio.gather(first, return_exceptions=True), 2)
+
+    asyncio.run(run())
+    assert replies == ["first"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "XML example:\n```xml\n<think>example</think>\n```",
+        "XML opening tag:\n```xml\n<think>\n```",
+    ],
+)
+def test_literal_thinking_tags_in_examples_are_preserved(
+    tmp_path, monkeypatch, content
+):
+    _fake_gptme(tmp_path, monkeypatch, f"say('assistant', {content!r})\n")
+    assert _ask(AgentChats("test", tmp_path)) == [content]
+
+
+def test_oversized_stderr_is_reported_instead_of_hanging(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_chat, "LINE_LIMIT", 1024)
+    _fake_gptme(
+        tmp_path,
+        monkeypatch,
+        "sys.stderr.write('x' * 3072)\nsys.stderr.flush()\ntime.sleep(60)\n",
+    )
+    chats = AgentChats("test", tmp_path)
+    replies: list[str] = []
+
+    async def send(text: str) -> None:
+        replies.append(text)
+
+    async def run() -> None:
+        first = asyncio.create_task(chats.ask(1, "one", send))
+        try:
+            await asyncio.wait_for(asyncio.shield(first), 2)
+        finally:
+            if process := chats._running.get("1"):
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            await asyncio.wait_for(asyncio.gather(first, return_exceptions=True), 2)
+
+    asyncio.run(run())
+    assert any("stderr" in text.lower() and "limit" in text.lower() for text in replies)
+    assert not chats.busy(1)
+
+
+def test_cancel_releases_chat_when_a_detached_child_keeps_pipes(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_chat, "STOP_GRACE", 0.1)
+    seconds = f"550.{os.getpid()}"
+    _fake_gptme(
+        tmp_path,
+        monkeypatch,
+        "import subprocess\n"
+        "child = subprocess.Popen(['sh', '-c', "
+        f'"echo ready > child-ready; exec sleep {seconds}"], start_new_session=True)\n'
+        "open('child-pid', 'w').write(str(child.pid))\n"
+        "while not os.path.exists('child-ready'): time.sleep(0.01)\n"
+        "say('assistant', 'started')\ntime.sleep(60)\n",
+    )
+    chats = AgentChats("test", tmp_path)
+    replies: list[str] = []
+
+    async def send(text: str) -> None:
+        replies.append(text)
+
+    async def run() -> None:
+        first = asyncio.create_task(chats.ask(1, "one", send))
+        try:
+
+            async def started() -> None:
+                while not replies:
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(started(), 2)
+            assert _sleeping(seconds)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(first), 2)
+            assert not chats.busy(1)
+        finally:
+            groups = []
+            if process := chats._running.get("1"):
+                groups.append(process.pid)
+            if (pid_file := tmp_path / "child-pid").exists():
+                groups.append(int(pid_file.read_text()))
+            for group in groups:
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            await asyncio.wait_for(asyncio.gather(first, return_exceptions=True), 2)
+
+    asyncio.run(run())
+    assert not _sleeping(seconds)
 
 
 @pytest.mark.parametrize("ending", ["normal_exit", "kill_all"])
