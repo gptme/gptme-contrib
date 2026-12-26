@@ -332,6 +332,18 @@ class TestNormalizeGptme:
         ]
         assert [m.content for m in norm if not m.tool_name] == ["Before.", "After."]
 
+    def test_session_end_record_after_complete_is_not_a_tool_result(self):
+        records = [
+            {"role": "assistant", "content": "```complete\n```"},
+            {"role": "system", "content": "Task complete. Autonomous session finished."},
+            {"role": "system", "content": "<!-- gptme:session-end {} -->", "ui_only": True},
+        ]
+        assert [m.role for m in _normalize_gptme(records)] == [
+            "assistant",
+            "tool_result",
+            "system",
+        ]
+
     def test_empty_fence_does_not_swallow_the_next_call(self):
         """An empty block ends at its own closing fence."""
         records = [

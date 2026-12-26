@@ -276,7 +276,9 @@ _INJECTED_CONTEXT_RE = re.compile(
 
 def _is_injected_context(content: str) -> bool:
     """True for harness context blocks, which are never tool results."""
-    return bool(_INJECTED_CONTEXT_RE.match(content.lstrip()))
+    content = content.lstrip()
+    # The end-of-session record follows ``complete``, so it lands right behind a call.
+    return content.startswith(SESSION_END_BLOCK_OPEN) or bool(_INJECTED_CONTEXT_RE.match(content))
 
 
 # gptme XML format: <tool-use><tool_name>body</tool_name></tool-use>
