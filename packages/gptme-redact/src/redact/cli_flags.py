@@ -49,12 +49,20 @@ _CLI_UNQUOTED = rf"(?:{_CONTINUATION}|\\[^\r\n]|[^\s'\"`;|&<>()\\])"
 _JQ_BODY = (
     r"(?:(?!\\\")(?:\\\\(?:\\\\|\\\"|[^\r\n\\\"])|\\(?![\\\"])[^\r\n]|[^\\\r\n\"]))"
 )
+# An empty JSON-escaped argument (``\"\"``) that is the whole word is no value, as
+# plain ``""`` is not. Without this the unquoted arm took the escaped quotes
+# themselves for a secret (gptme/gptme-contrib#3901). The word ends at a shell
+# delimiter, at the raw ``"`` that ends the JSON string, or at a ``\n``/``\r``/``\t``
+# escape; ``\"\"Secret9`` goes on and is still masked.
+_EMPTY_JQ = r"\\\"\\\"(?=[\s;|&<>()\"]|\\[nrt]|\Z)"
 _CLI_VALUE = (
     r"(?P<quote>['\"]|(?P<jq>\\\"))?"
     r"(?P<value>(?(quote)(?(jq)" + _JQ_BODY + r"++"
     r"|(?:(?!(?P=quote))(?:\\[^\r\n]|[^\\\r\n]))+)"
     r"|(?:(?:\$\{\{[^{}\r\n]*\}\}|" + _SUBST + r"|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
-    r"|(?!\$\()(?:"
+    r"|(?!\$\()(?!"
+    + _EMPTY_JQ
+    + r")(?:"
     + _CONTINUATION
     + r"|\\[^\r\n]|[^\s'\"`;|&<>()\\\-])"
     + _CLI_UNQUOTED

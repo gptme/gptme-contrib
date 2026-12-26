@@ -524,3 +524,36 @@ def test_short_flag_after_escaped_space_is_still_masked() -> None:
     result = redact("mysql foo\\ -pSecretPw9x")
     assert result.blocked
     assert "SecretPw9x" not in result.redacted
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r'{"cmd": "mysql --password \"\" db"}',
+        r'{"cmd": "app --token \"\""}',
+        r'{"cmd": "app --token \"\"; ls"}',
+        r'{"cmd": "app --token \"\"\nls -la"}',
+        r'{"cmd": "docker login -u bob -p \"\" ghcr.io"}',
+        r"app --token \"\"",
+    ],
+)
+def test_empty_json_escaped_value_is_not_a_secret(text: str) -> None:
+    # Same as plain ``--password "" db`` (gptme/gptme-contrib#3901).
+    result = redact(text)
+    assert result.redacted == text
+    assert result.findings == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r'{"cmd": "app --token \"\"Zq8xK2mP9vLw db"}',
+        r'{"cmd": "app --token \"\"\"Zq8xK2mP9vLw\" db"}',
+        r"""{"cmd": "app --token \"\"'Zq8xK2mP9vLw' db"}""",
+        r'{"cmd": "app --token \"\" --password \"Zq8xK2mP9vLw\""}',
+    ],
+)
+def test_secret_next_to_an_empty_json_escaped_value_is_masked(text: str) -> None:
+    result = redact(text)
+    assert "Zq8xK2mP9vLw" not in result.redacted
+    assert result.blocked
