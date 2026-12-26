@@ -30,15 +30,21 @@ How it fits with gptme:
 # Lesson-matching library only (regex; no torch, ChromaDB or embeddings)
 uv pip install "gptme-rag @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-rag"
 
-# CLI / dense retrieval (local embeddings pull in sentence-transformers/torch)
+# CLI / dense retrieval (lightweight ONNX MiniLM embeddings via ChromaDB; no torch)
+pipx install "gptme-rag[full] @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-rag"
+# or with uv:
 uv tool install "gptme-rag[full] @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-rag"
+
+# Optional: larger local sentence-transformers/PyTorch models (modernbert, mpnet, minilm)
+uv tool install "gptme-rag[torch] @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-rag"
 
 # With the MCP server and lexical (TF-IDF) extras
 uv tool install "gptme-rag[mcp,lexical] @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-rag"
 ```
 
-Extras: `full` (CLI and dense retrieval), `mcp` (MCP server, includes `full`),
-`lexical` (scikit-learn TF-IDF library plus tiktoken), `test` / `dev` (include `full`).
+Extras: `full` (CLI and lightweight ONNX dense retrieval), `torch` (optional PyTorch /
+`sentence-transformers` models, includes `full`), `mcp` (MCP server, includes `full`),
+`lexical` (scikit-learn TF-IDF library plus tiktoken), `test` / `dev` (include `torch`).
 Existing plain installs used to include the dense stack: select `full` explicitly when
 upgrading a CLI or `Indexer` consumer. The base installation supports the lesson-matching
 Python API, not the `gptme-rag` console command. It uses the matcher's built-in YAML subset
@@ -75,17 +81,24 @@ Global flag: `-v/--verbose`.
 ## Embeddings
 
 `--embedding-function` accepts `auto` (default — reuse whatever model an existing collection was
-built with), `modernbert`, `minilm`, `mpnet`, `openrouter` or `default`.
+built with, or ChromaDB's built-in ONNX MiniLM model for a new index), `default` (ONNX MiniLM,
+no PyTorch required), `modernbert`, `minilm`, `mpnet`, or `openrouter`.
 
-- **Local** (sentence-transformers, CPU by default). Embeddings are cached by chunk content hash
+- **Default local (ONNX MiniLM)**: Bundled with ChromaDB via `onnxruntime` — fast startup and
+  indexing without installing PyTorch.
+- **Optional PyTorch local (`gptme-rag[torch]`)**: `modernbert`, `minilm`, `mpnet` via
+  `sentence-transformers` (CPU by default). Embeddings are cached by chunk content hash
   in `~/.cache/gptme-rag/local-embeddings.sqlite` (respects `XDG_CACHE_HOME`), so re-indexing a
   file where one line changed doesn't re-embed every chunk. Set
   `GPTME_RAG_EMBEDDING_CACHE=/path/to/cache.sqlite` to move it, or `=off` to disable.
 - **OpenRouter API**: `OPENROUTER_API_KEY=... gptme-rag index DIR --embedding-function openrouter`.
   Model defaults to `openai/text-embedding-3-large`; override with `OPENROUTER_EMBEDDING_MODEL`.
-  Without an API key it falls back to the local ModernBERT backend.
+  Without an API key it falls back to the default ONNX backend; an index built with another
+  model is then left unchanged and the command says so.
 
-Switching models on an existing index requires `--force-recreate`.
+If an existing index was built with a torch model and `gptme-rag[torch]` is not installed,
+`auto` preserves the existing collection instead of deleting it; install `gptme-rag[torch]` or
+pass `--embedding-function default` to `gptme-rag index` to rebuild.
 
 ## MCP server
 

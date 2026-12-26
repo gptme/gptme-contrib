@@ -63,7 +63,10 @@ def build_server(persist_dir: Path | None = None) -> Any:
         target = target.expanduser().resolve()
         target.mkdir(parents=True, exist_ok=True)
         if target not in _indexer_cache:
-            _indexer_cache[target] = Indexer(persist_directory=target, enable_persist=True)
+            # Never delete an index from an MCP call; `gptme-rag index` rebuilds it.
+            _indexer_cache[target] = Indexer(
+                persist_directory=target, enable_persist=True, allow_recreate=False
+            )
         return _indexer_cache[target]
 
     @server.tool()

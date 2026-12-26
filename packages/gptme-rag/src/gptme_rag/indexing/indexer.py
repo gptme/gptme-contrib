@@ -26,7 +26,10 @@ from ..cache import SmartRAGCache, CacheKey, CacheEntry
 from ..embeddings import (
     GenericSentenceTransformerEmbedding,
     ModernBERTEmbedding,
+    ONNXMiniLMEmbedding,
     OpenRouterEmbedding,
+    onnx_chunks,
+    stored_model_error,
 )
 from .document import Document, PathEscapedRootsError
 from .document_processor import DocumentProcessor
@@ -359,12 +362,12 @@ class Indexer:
     processor: DocumentProcessor
     is_persistent: bool = False
     persist_directory: Path | None
-    embedding_function: (
-        ModernBERTEmbedding | GenericSentenceTransformerEmbedding | OpenRouterEmbedding | None
-    )
+    embedding_function: Any
     cache: SmartRAGCache
     # Bumped by search_cache.invalidate; class default keeps ``object.__new__`` instances valid.
     _search_cache_generation: int = 0
+    # Sentence to show the user when __init__ deleted and recreated the collection.
+    recreated_reason: str | None = None
 
     def __init__(
         self,
@@ -451,15 +454,14 @@ class Indexer:
                 self.embedding_function = OpenRouterEmbedding()
             except ValueError:
                 logger.warning(
-                    "OpenRouter API key not configured; falling back to ModernBERT embeddings"
+                    "OpenRouter API key not configured; falling back to default ONNX embeddings"
                 )
                 _openrouter_fallback = True
-                self.embedding_function = ModernBERTEmbedding(device=device)
-                if self.embedding_function.is_msmarco:
-                    default_chunk_size = 512
-                    default_chunk_overlap = 64
+                self.embedding_function = ONNXMiniLMEmbedding()
+                default_chunk_size, default_chunk_overlap = onnx_chunks(None, None)
         else:
-            self.embedding_function = None  # Use ChromaDB default
+            self.embedding_function = ONNXMiniLMEmbedding()  # Use ChromaDB ONNX default
+            default_chunk_size, default_chunk_overlap = onnx_chunks(None, None)
 
         # Use provided values or defaults
         self.chunk_size = chunk_size if chunk_size is not None else default_chunk_size
@@ -497,17 +499,12 @@ class Indexer:
             try:
                 _auto_peeked_collection = self.client.get_collection(name=collection_name)
             except Exception:
-                # No existing collection — fall back to ModernBERT for new index creation.
-                # Only happens here (deferred from the eager-init block above) so that
-                # status/search/watch on non-ModernBERT collections never load the model.
-                self.embedding_function = ModernBERTEmbedding(device=device)
-                if self.embedding_function.is_msmarco and chunk_size is None:
-                    self.chunk_size = 512
-                    self.chunk_overlap = 64 if chunk_overlap is None else self.chunk_overlap
+                # No existing collection — default to ChromaDB's lightweight ONNX MiniLM
+                # model so first-time indexing needs no torch/sentence-transformers.
+                self.embedding_function = ONNXMiniLMEmbedding()
+                self.chunk_size, self.chunk_overlap = onnx_chunks(chunk_size, chunk_overlap)
             else:
                 # Collection exists — detect its backend and rebind the embedding function.
-                # This block intentionally propagates model-loading errors rather than
-                # silently falling back to ModernBERT (which would cause a dimension mismatch).
                 metadata = _auto_peeked_collection.metadata or {}
                 detected = metadata.get("embedding_model", "default")
                 detected_backend = metadata.get("embedding_backend")
@@ -519,12 +516,13 @@ class Indexer:
                             self.chunk_size = 512
                             self.chunk_overlap = 64 if chunk_overlap is None else self.chunk_overlap
                     except Exception:
-                        reuse_auto_peeked_collection = True
                         self.embedding_function = None
+                        reuse_auto_peeked_collection = True
                         self._stored_model_name = "modernbert"
                         logger.warning(
-                            "Stored index uses ModernBERT model but it could not be loaded; "
-                            "preserving the existing collection without rebinding embeddings"
+                            "Stored index uses ModernBERT model but it could not be loaded "
+                            "(install gptme-rag[torch] or rebuild explicitly with "
+                            "--embedding-function default); preserving the existing collection"
                         )
                 elif detected_backend == "sentence-transformers" or (
                     detected_backend is None
@@ -536,12 +534,13 @@ class Indexer:
                             detected, device=device
                         )
                     except Exception:
-                        reuse_auto_peeked_collection = True
                         self.embedding_function = None
+                        reuse_auto_peeked_collection = True
                         self._stored_model_name = detected
                         logger.warning(
                             "Stored index uses sentence-transformer model %r but it could not be "
-                            "loaded; preserving the existing collection without rebinding embeddings",
+                            "loaded (install gptme-rag[torch] or rebuild explicitly with "
+                            "--embedding-function default); preserving the existing collection",
                             detected,
                         )
                 elif detected_backend == "openrouter" or (
@@ -584,7 +583,11 @@ class Indexer:
                                 detected,
                             )
                 else:
-                    self.embedding_function = None
+                    # ChromaDB-default collection (stored "default", or no model key at
+                    # all on legacy indexes): the same MiniLM model, so keep it and only
+                    # swap in our thread-capped embedder.
+                    self.embedding_function = ONNXMiniLMEmbedding()
+                    self.chunk_size, self.chunk_overlap = onnx_chunks(chunk_size, chunk_overlap)
                     reuse_auto_peeked_collection = True
 
         need_recreate = False
@@ -600,38 +603,39 @@ class Indexer:
         else:
             current_model = "default"
 
+        need_create_fresh = False
         if _auto_peeked_collection is not None and reuse_auto_peeked_collection:
             # Reuse the no-embedding-function collection handle from auto-detect;
             # only safe when the stored collection itself uses ChromaDB defaults or
             # when we deliberately preserve a foreign collection without rebinding.
             self.collection = _auto_peeked_collection
+            if self.embedding_function is not None and not self._bind_embedding_function(
+                _auto_peeked_collection
+            ):
+                # Fall back to the handle's ChromaDB default EF (the same model).
+                self.embedding_function = None
             if force_recreate:
                 need_recreate = True
         else:
-            # Pre-flight guard: when the OpenRouter key is missing and we fell back to
-            # ModernBERT, check whether an existing collection was indexed with an OpenRouter
-            # model BEFORE attempting to open it with ModernBERT.  The subsequent
-            # get_collection() call below would either raise on the EF conflict or silently
-            # set need_recreate=True — both paths can destroy the user's OpenRouter index.
-            # We peek here (no EF → no conflict) so we can raise a clear error instead.
+            # A missing OpenRouter key must never delete an index: the fallback
+            # model is our choice, not the user's. Checked before the collection
+            # is opened, since both the mismatch and the EF-conflict path rebuild.
             if _openrouter_fallback and not force_recreate:
                 try:
-                    _peek = self.client.get_collection(name=collection_name)
-                    _stored_for_guard = (_peek.metadata or {}).get("embedding_model", "unknown")
-                    if _looks_like_openrouter_model(_stored_for_guard):
-                        raise ValueError(
-                            f"OPENROUTER_API_KEY is not set, but collection {collection_name!r} "
-                            f"was indexed with OpenRouter model {_stored_for_guard!r}. "
-                            f"Set OPENROUTER_API_KEY and retry, or use --force-recreate to "
-                            f"rebuild the index with ModernBERT (this will delete the existing "
-                            f"OpenRouter index)."
-                        )
-                except ValueError:
-                    raise  # propagate our data-loss guard
+                    peek = self.client.get_collection(name=collection_name)
                 except Exception:
-                    pass  # collection doesn't exist yet — creating fresh is safe
+                    if not self._collection_confirmed_missing(collection_name):
+                        raise
+                else:
+                    stored = (peek.metadata or {}).get("embedding_model", "unknown")
+                    if stored != current_model:
+                        raise ValueError(
+                            f"OPENROUTER_API_KEY is not set, and collection {collection_name!r} "
+                            f"was built with {stored!r}, so it was left unchanged. Set the key, "
+                            "drop --embedding-function openrouter to keep using that model, or "
+                            "add --force-recreate to rebuild it with the default model."
+                        )
 
-            _guard_raised = False  # sentinel for re-raise of inner guard (belt+suspenders)
             try:
                 # Try to get existing collection
                 self.collection = self.client.get_collection(
@@ -669,21 +673,6 @@ class Indexer:
                         self.embedding_function = None
                         self._stored_model_name = stored_model
                         need_recreate = False
-                    elif _openrouter_fallback and _looks_like_openrouter_model(stored_model):
-                        # OPENROUTER_API_KEY is missing, so we fell back to ModernBERT,
-                        # but the existing collection was indexed with an OpenRouter model.
-                        # Silently recreating would destroy the user's data — raise a clear
-                        # error explaining what happened and how to resolve it.
-                        # Note: _guard_raised ensures the broad except below re-raises this
-                        # intentional error rather than treating it as a ChromaDB failure.
-                        _guard_raised = True
-                        raise ValueError(
-                            f"OPENROUTER_API_KEY is not set, but collection {collection_name!r} "
-                            f"was indexed with OpenRouter model {stored_model!r}. "
-                            f"Set OPENROUTER_API_KEY and retry, or use --force-recreate to "
-                            f"rebuild the index with ModernBERT (this will delete the existing "
-                            f"OpenRouter index)."
-                        )
                     else:
                         logger.info(
                             "Model mismatch (stored: %r, current: %r)",
@@ -693,10 +682,6 @@ class Indexer:
                         need_recreate = True
 
             except (ValueError, Exception) as e:
-                if _guard_raised:
-                    # This is our intentional data-loss guard, not a ChromaDB failure —
-                    # propagate it without attempting collection creation.
-                    raise
                 if embedding_function == "auto" and _auto_peeked_collection is not None:
                     logger.warning(
                         "Auto mode could not rebind collection %r with the detected embedding "
@@ -725,16 +710,19 @@ class Indexer:
                     try:
                         self.collection = self.client.get_collection(name=collection_name)
                     except Exception as peek_err:
-                        # Missing *or* temporarily unreadable (sqlite lock
-                        # during a concurrent write). Creating would be a write;
-                        # the later need_recreate block deletes first, so a
-                        # transient peek failure would wipe a live collection
-                        # from search/status. Fail loud instead.
-                        raise RuntimeError(
-                            f"Collection {collection_name!r} could not be opened "
-                            "and recreation is disabled for this command; not "
-                            f"creating or deleting it. Error: {peek_err}"
-                        ) from peek_err
+                        if self._collection_confirmed_missing(collection_name):
+                            # Brand-new persist_dir with no collection yet: safe to
+                            # bootstrap an empty collection without deleting anything.
+                            need_create_fresh = True
+                        else:
+                            # Temporarily unreadable (e.g. sqlite lock during a
+                            # concurrent write). Never delete or overwrite a live
+                            # collection from a read-only caller.
+                            raise RuntimeError(
+                                f"Collection {collection_name!r} could not be opened "
+                                "and recreation is disabled for this command; not "
+                                f"creating or deleting it. Error: {peek_err}"
+                            ) from peek_err
                     else:
                         # Null out the mismatched embedding function so search() does not
                         # use it and produce a cryptic ChromaDB InvalidDimensionException.
@@ -786,6 +774,21 @@ class Indexer:
                             else:
                                 need_recreate = True
 
+        if need_create_fresh:
+            with self._index_writer_lock():
+                metadata = {
+                    "hnsw:space": "cosine",
+                    "embedding_model": current_model,
+                    "embedding_backend": self.embedding_backend_name,
+                }
+                logger.info(f"Creating new collection with {current_model} embeddings")
+                self.collection = self.client.get_or_create_collection(
+                    name=collection_name,
+                    metadata=metadata,
+                    embedding_function=self.embedding_function,
+                )
+                self._stored_model_name = None
+
         if need_recreate:
             if not allow_recreate:
                 raise RuntimeError(
@@ -794,6 +797,31 @@ class Indexer:
                     "creating or deleting it."
                 )
             with self._index_writer_lock():
+                # Auto mode uses the stored model, so it never has a reason to
+                # replace an index; getting here with one means a read failed.
+                if (
+                    embedding_function == "auto"
+                    and not force_recreate
+                    and not self._collection_confirmed_missing(collection_name)
+                ):
+                    raise RuntimeError(
+                        f"Collection {collection_name!r} could not be read reliably, so it "
+                        "was left unchanged. Try again, or add --force-recreate to rebuild it."
+                    )
+                # Say why, whichever path above asked for the rebuild.
+                if not force_recreate:
+                    try:
+                        old = self.client.get_collection(name=collection_name)
+                    except Exception:
+                        pass  # nothing to replace
+                    else:
+                        stored = (old.metadata or {}).get("embedding_model", "unknown")
+                        if stored != current_model:
+                            self.recreated_reason = (
+                                f"Index was built with {stored!r}; "
+                                f"rebuilding with {current_model!r}."
+                            )
+
                 # Delete if exists
                 try:
                     self.client.delete_collection(collection_name)
@@ -1046,14 +1074,17 @@ class Indexer:
         )
         logger.debug(f"Refreshed collection handle: {self.collection_name}")
 
+    def _model_not_loaded(self, problem: str) -> RuntimeError:
+        name = self._stored_model_name or ""
+        backend = (self.collection.metadata or {}).get("embedding_backend")
+        if not backend and _looks_like_openrouter_model(name):
+            backend = "openrouter"
+        return stored_model_error(problem, name, backend)
+
     def add_document(self, document: Document) -> None:
         """Add a single document to the index."""
         if self._stored_model_name is not None:
-            raise RuntimeError(
-                f"Cannot add documents: the stored embedding model {self._stored_model_name!r} could "
-                "not be loaded (API key missing or model weights unavailable).  "
-                "Re-index with a model that is available, or provide the required credentials."
-            )
+            raise self._model_not_loaded("Cannot add documents")
         document = self._generate_doc_id(document)
         assert document.doc_id is not None
 
@@ -1119,7 +1150,7 @@ class Indexer:
         list(self.add_documents_progress(documents, batch_size=batch_size))
 
     def add_documents_progress(
-        self, documents: list[Document], batch_size: int = 10
+        self, documents: list[Document], batch_size: int = 32
     ) -> Generator[int, None, None]:
         n_files = len(set(doc.metadata["source"] for doc in documents))
         logger.debug(f"Adding {len(documents)} chunks from {n_files} files")
@@ -1133,11 +1164,7 @@ class Indexer:
 
     def _add_documents(self, documents: list[Document]) -> None:
         if self._stored_model_name is not None:
-            raise RuntimeError(
-                f"Cannot add documents: the stored embedding model {self._stored_model_name!r} could "
-                "not be loaded (API key missing or model weights unavailable).  "
-                "Re-index with a model that is available, or provide the required credentials."
-            )
+            raise self._model_not_loaded("Cannot add documents")
         try:
             contents = []
             metadatas = []
@@ -1433,11 +1460,7 @@ class Indexer:
         # deleting any documents — otherwise the delete succeeds but the subsequent
         # add_documents call fails, leaving the index permanently empty.
         if self._stored_model_name is not None:
-            raise RuntimeError(
-                f"Cannot index directory: the stored embedding model {self._stored_model_name!r} could "
-                "not be loaded (API key missing or model weights unavailable).  "
-                "Re-index with a model that is available, or provide the required credentials."
-            )
+            raise self._model_not_loaded("Cannot index directory")
 
         # Empty and binary files yield a content-less tombstone; the tombstone
         # itself is not a document to store, and it leaves its source with no new
@@ -1798,11 +1821,7 @@ class Indexer:
                 where=search_where or None,  # chromadb 1.x rejects empty dict
             )
         elif self._stored_model_name is not None:
-            raise RuntimeError(
-                f"Cannot search: the stored embedding model {self._stored_model_name!r} could "
-                "not be loaded (API key missing or model weights unavailable).  "
-                "Re-index with a model that is available, or provide the required credentials."
-            )
+            raise self._model_not_loaded("Cannot search")
         else:
             results = self.collection.query(
                 query_texts=[query],
