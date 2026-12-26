@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import sqlite3
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import closing
@@ -53,7 +54,12 @@ def _unmounted(empty_dirs: Sequence[Path], count: int) -> session_index.SessionI
 
 
 def park(
-    path: Path, carry: Path, *, sealing: bool = False, empty_dirs: Sequence[Path] = ()
+    path: Path,
+    carry: Path,
+    *,
+    sealing: bool = False,
+    empty_dirs: Sequence[Path] = (),
+    keep: bool = False,
 ) -> bool:
     """Move an index aside if it holds sessions whose transcript is gone.
 
@@ -67,6 +73,10 @@ def park(
     when ``empty_dirs`` (see :func:`archive_gone`) could hold the bundle of an
     unmarked gone session: parking first would leave a rebuilt index with only
     the carried sessions when :func:`archive_gone` then refuses.
+
+    With ``keep`` the index stays where it is, readable, and *carry* is a hard
+    link to it (a copy where links are refused): the caller builds the new index
+    beside it and swaps it in when done.
     """
     try:
         with closing(sqlite3.connect(path)) as old:
@@ -97,6 +107,13 @@ def park(
             f"{path} is being read and holds archived sessions; retry the rebuild when the "
             "reader is done"
         )
+    if keep:
+        carry.unlink(missing_ok=True)
+        try:
+            os.link(path, carry)
+        except OSError:
+            shutil.copyfile(path, carry)
+        return True
     for suffix in ("-wal", "-shm"):
         path.with_name(path.name + suffix).unlink(missing_ok=True)
     os.replace(path, carry)

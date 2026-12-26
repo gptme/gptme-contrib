@@ -346,6 +346,11 @@ Subagent transcripts that discovery does not list are not indexed.
   is 0600 and is refused inside a git work tree, because it holds full transcript text.
   Existing non-index files are never overwritten, even with `--rebuild`. An unrecognizable
   corrupt index must be moved aside explicitly before rebuilding.
+- **Rebuilds**: a `--rebuild` or an index version change is built in `index.db.new` next to the
+  index and swapped in when complete, so `search`, `read` and `sql` keep answering from the old
+  index meanwhile (they print a note when it is from an older version; an index more than one
+  version back is refused). That needs room for two indexes. A run that stops part-way leaves the
+  file and the next `index` run continues it; `--rebuild` starts over.
 - **Citations**: `<session_id>:<seq>`, where `seq` is the turn's position in the normalized
   transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
   only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.
