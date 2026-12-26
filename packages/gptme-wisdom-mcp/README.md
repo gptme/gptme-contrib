@@ -42,15 +42,15 @@ summaries rather than raw transcripts.
 
 ## Install
 
-The package depends on `gptme-wisdom`, which lives in the same monorepo. The
-most reliable install is from a checkout of
-[gptme-contrib](https://github.com/gptme/gptme-contrib), installing both
-packages together:
+The package depends on `gptme-wisdom` and the `gptme-sessions` transcript
+reader, which live in the same monorepo. The reader is not published on PyPI;
+install all three packages from the same checkout of
+[gptme-contrib](https://github.com/gptme/gptme-contrib):
 
 ```bash
 git clone https://github.com/gptme/gptme-contrib
 cd gptme-contrib
-pip install ./packages/gptme-wisdom ./packages/gptme-wisdom-mcp
+pip install ./packages/gptme-wisdom ./packages/gptme-sessions ./packages/gptme-wisdom-mcp
 ```
 
 Inside the uv workspace (contributors) you can instead run
