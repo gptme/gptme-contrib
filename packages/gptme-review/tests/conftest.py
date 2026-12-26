@@ -25,3 +25,13 @@ def _session_usage_ledger(tmp_path_factory):
 def _isolated_usage_ledger(monkeypatch, tmp_path):
     """Give each test a fresh ledger; tests that read it may override this."""
     monkeypatch.setattr(core, "USAGE_LEDGER", tmp_path / "ai-review-usage.jsonl")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_review_locks(monkeypatch, tmp_path):
+    """Keep test reviews off the user's live lock directory.
+
+    Two runs of the suite (or pytest-xdist workers) otherwise defer each other
+    with "review already running", and so does a real review of the same PR.
+    """
+    monkeypatch.setenv("GPTME_REVIEW_LOCK_DIR", str(tmp_path / "review-locks"))
