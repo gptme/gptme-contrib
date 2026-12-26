@@ -170,6 +170,7 @@ if TYPE_CHECKING:
     from gptme_review import merge_policy  # noqa: F401
     from gptme_review import release_notes_exemption as _release_notes
     from gptme_review.check_runs import latest_checks  # noqa: F401
+    from gptme_review.click_surface import adds_click_surface
     from gptme_review.config_keys import adds_config_key
     from gptme_review.consensus_gate import consensus_shortfall  # noqa: F401
     from gptme_review.internal_modules import new_modules_are_internal
@@ -189,6 +190,7 @@ else:
     non_blocking_finding_fps = _load_review_module("policy").non_blocking_finding_fps
     merge_policy = _load_review_module("merge_policy")
     latest_checks = _load_review_module("check_runs").latest_checks
+    adds_click_surface = _load_review_module("click_surface").adds_click_surface
     adds_config_key = _load_review_module("config_keys").adds_config_key
     consensus_shortfall = _load_review_module("consensus_gate").consensus_shortfall
     new_modules_are_internal = _load_review_module(
@@ -3087,17 +3089,6 @@ def _pr_diff_proves_no_gitlinks(repo: str, number: int, file_count: int) -> bool
     return True
 
 
-def _gptme_core_added_lines(patch: str | None) -> list[str]:
-    """Added (`+`-prefixed, non-hunk-header) lines of a unified diff patch."""
-    if not patch:
-        return []
-    return [
-        line[1:]
-        for line in patch.splitlines()
-        if line.startswith("+") and not line.startswith("+++")
-    ]
-
-
 def gptme_core_route_to_erik_reasons(
     title: str,
     body: str,
@@ -3124,17 +3115,13 @@ def gptme_core_route_to_erik_reasons(
     for entry in file_shapes:
         path = str(entry.get("path", "")).replace("\\", "/").removeprefix("./")
         status = entry.get("status", "")
-        added_lines = _gptme_core_added_lines(cast("str | None", entry.get("patch")))
 
         if status == "added" and path.startswith("gptme/cli/"):
             new_cli_files.add(path)
         # A test that builds a throwaway Click command to exercise the real
         # ``--tools`` option type is not new CLI surface. Only product code
         # counts, same exclusion the new-module rule below applies.
-        if not is_test_file(path) and any(
-            "@click.option(" in line or "@click.command(" in line
-            for line in added_lines
-        ):
+        if not is_test_file(path) and adds_click_surface(entry.get("patch")):
             new_click_surface.add(path)
         if path.startswith("gptme/config/") and adds_config_key(
             cast("str | None", entry.get("patch"))
