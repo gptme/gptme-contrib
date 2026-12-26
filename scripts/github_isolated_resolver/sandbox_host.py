@@ -25,7 +25,10 @@ def _disable_userns_works() -> bool:
         argv = isolated_generate._sandbox_argv(
             Path(tmp), ["/usr/bin/true"], {}, disable_userns=True
         )
-        res = subprocess.run(argv, env={}, capture_output=True)
+        try:
+            res = subprocess.run(argv, env={}, capture_output=True)
+        except OSError:
+            return False
     # Any failure downgrades; it must never raise, because this runs at import
     # and would error test collection for modules that never need bwrap. A host
     # whose bwrap is genuinely broken still fails loudly in every test that

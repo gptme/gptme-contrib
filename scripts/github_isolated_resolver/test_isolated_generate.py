@@ -193,6 +193,7 @@ def test_refuses_pristine_with_git(pristine):
 
 def test_workspace_is_only_host_write(pristine, tmp_path):
     outside = tmp_path / "outside.txt"
+    private = Path(f"/tmp/private-{uuid.uuid4().hex}.txt")
     res = run_generation(
         pristine,
         agent(f"""
@@ -200,15 +201,12 @@ try:
     open({str(outside)!r}, 'w').write('x')
 except OSError:
     pass
-open('/tmp/private.txt', 'w').write('x')
+open({str(private)!r}, 'w').write('x')
 """),
     )
     assert res.status == "no-change"
     assert not outside.exists()
-    assert (
-        not os.path.exists("/tmp/private.txt")
-        or Path("/tmp/private.txt").read_text() != "x"
-    )
+    assert not private.exists()
 
 
 def test_runner_command_files_are_unreachable(pristine, tmp_path, monkeypatch):
