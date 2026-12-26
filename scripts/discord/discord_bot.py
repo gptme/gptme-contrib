@@ -99,8 +99,10 @@ async def on_command_error(ctx: commands.Context, error: Exception) -> None:
 @bot.command()
 async def clear(ctx: commands.Context) -> None:
     """Start a new conversation in this channel."""
-    await chats.stop(ctx.channel.id)
+    # The new conversation first: stop() waits, and a message that comes in
+    # meanwhile must already start in it.
     chats.clear(ctx.channel.id)
+    await chats.stop(ctx.channel.id)
     await ctx.send("🗑️ New conversation.")
 
 
@@ -159,13 +161,15 @@ async def on_message(message: discord.Message) -> None:
     """Answer direct messages, and messages that mention the bot."""
     if message.author.bot or not bot.user:
         return
+    # In a server, commands too are only for the bot when it is mentioned:
+    # other bots use !stop and !help as well.
+    is_dm = isinstance(message.channel, discord.DMChannel)
+    if not (is_dm or bot.user in message.mentions):
+        return
     # "!important: ..." is a message, only real commands are commands
     context = await bot.get_context(message)
     if context.valid:
         await bot.invoke(context)
-        return
-    is_dm = isinstance(message.channel, discord.DMChannel)
-    if not (is_dm or bot.user in message.mentions):
         return
     if not is_trusted(message.author):
         logger.warning(f"Refused {message.author.name} (ID {message.author.id})")

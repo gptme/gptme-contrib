@@ -120,6 +120,11 @@ def test_reply_says_what_runs_and_hides_the_call(tmp_path, monkeypatch):
         ("Bye.\\n```complete\\n```", ["Bye."]),
         # Announced too early: it never ran, so the chat gets the code as well
         ("Try:\\n```bash\\nls\\n```", ["Try:", "⚙️ bash: ls", "```bash\nls\n```"]),
+        # Text on both sides of the call is said once, only the call is left
+        (
+            "Run:\\n```bash\\nls\\n```\\nThen I check.",
+            ["Run:\nThen I check.", "⚙️ bash: ls", "```bash\nls\n```"],
+        ),
     ],
 )
 def test_nothing_is_said_twice_when_gptme_ends_slowly(

@@ -155,8 +155,10 @@ def main() -> None:
         if not await allowed(update):
             return
         chat_id = update.effective_chat.id
-        await chats.stop(chat_id)
+        # The new conversation first: stop() waits, and a message that comes in
+        # meanwhile must already start in it.
         chats.clear(chat_id)
+        await chats.stop(chat_id)
         await update.effective_message.reply_text("🗑️ New conversation.")
 
     async def stop_command(update: Update, context: object) -> None:

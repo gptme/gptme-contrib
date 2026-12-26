@@ -95,8 +95,15 @@ def split_tool_calls(content: str) -> tuple[str, list[str]]:
 
     Returns the text without tool calls, and one short line per call.
     """
+    text, calls, _ = _split(content)
+    return text, calls
+
+
+def _split(content: str) -> tuple[str, list[str], str]:
+    """``split_tool_calls``, and the tool calls as they were written."""
     calls: list[str] = []
     kept: list[str] = []
+    raw: list[str] = []
     lines = content.split("\n")
     i = 0
     while i < len(lines):
@@ -124,6 +131,7 @@ def split_tool_calls(content: str) -> tuple[str, list[str]]:
             body = [line for line in lines[i + 1 : end] if line.strip()]
             detail = args or (body[0].strip() if body else "")
             calls.append(_describe(lang, detail))
+            raw.extend(lines[i : end + 1])
         else:
             kept.extend(lines[i : end + 1])
         i = end + 1
@@ -138,8 +146,9 @@ def split_tool_calls(content: str) -> tuple[str, list[str]]:
         values = args.values() if isinstance(args, dict) else []
         detail = next((v.strip() for v in values if isinstance(v, str)), "")
         calls.append(_describe(match.group(1), detail.split("\n")[0]))
+        raw.append(text[match.start() : stop])
         text = text[: match.start()] + text[stop:]
-    return re.sub(r"\n{3,}", "\n\n", text).strip(), calls
+    return re.sub(r"\n{3,}", "\n\n", text).strip(), calls, "\n".join(raw)
 
 
 def safe_filename(name: str) -> str:
@@ -334,15 +343,15 @@ class AgentChats:
                 try:
                     line = await asyncio.wait_for(process.stdout.readline(), wait)
                 except asyncio.TimeoutError:  # a long job: say what it is doing
-                    text, calls = split_tool_calls(held)
+                    text, calls, raw = _split(held)
                     await say(text)
                     for call in calls:
                         if call != "complete":
                             await say(f"⚙️ {call}")
                     announce_at = None
-                    # What is left to say if it turns out not to have run
-                    held = "" if set(calls) == {"complete"} else held
-                    held = held.removeprefix(text).strip()
+                    # What is left to say if it turns out not to have run: the
+                    # calls, as the text before and after them has been said.
+                    held = "" if set(calls) == {"complete"} else raw
                     continue
                 if not line:
                     break

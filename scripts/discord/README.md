@@ -59,6 +59,9 @@ Its replies never ping anybody.
 
 ## Commands
 
+In a server, start a command with a mention of the bot too (`!stop @my-agent`), as
+other bots use the same words. In a direct message the command alone is enough.
+
 - `!stop` - stop what the agent is doing
 - `!clear` - start a new conversation (the old one is kept)
 - `!model [name]` - show or set the model for this channel
