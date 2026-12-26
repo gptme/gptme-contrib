@@ -4451,7 +4451,10 @@ def main():
         return
 
     if not filepath.is_file():
-        sys.exit(f"Not a file: {filepath}")
+        sys.exit(
+            f"Not a file: {filepath}. Only `map` and `search` take a directory; "
+            f"give `{args.command}` a file (add --directory DIR to search across files)."
+        )
 
     result = parse_file(filepath)
     symbols = result.symbols

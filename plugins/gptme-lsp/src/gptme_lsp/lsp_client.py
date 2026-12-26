@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from .config import format_server_error, load_config
+from .workspace_files import tracked_files
 
 logger = logging.getLogger(__name__)
 
@@ -294,6 +295,7 @@ class LSPServer:
     _responses: dict[int, Any] = field(default_factory=dict, init=False)
     _initialized: bool = field(default=False, init=False)
     _diagnostics: dict[str, list[Diagnostic]] = field(default_factory=dict, init=False)
+    _opened_file: bool = field(default=False, init=False)
 
     def start(self) -> bool:
         """Start the language server process."""
@@ -360,7 +362,15 @@ class LSPServer:
         return False
 
     def _send_request(self, method: str, params: dict) -> Any:
-        """Send a JSON-RPC request and wait for response."""
+        """Send a JSON-RPC request and return its result, None on failure."""
+        response = self._send_request_raw(method, params)
+        return None if response is None else response.get("result")
+
+    def _send_request_raw(self, method: str, params: dict) -> dict | None:
+        """Send a JSON-RPC request and return the response, None on failure.
+
+        Unlike ``_send_request`` this tells a null result from an error or timeout.
+        """
         if self.process is None or self.process.stdin is None:
             return None
 
@@ -380,11 +390,11 @@ class LSPServer:
         start = time.time()
         while time.time() - start < timeout:
             if self.request_id in self._responses:
-                response = self._responses.pop(self.request_id)
+                response: dict = self._responses.pop(self.request_id)
                 if "error" in response:
                     logger.error(f"LSP error: {response['error']}")
                     return None
-                return response.get("result")
+                return response
             time.sleep(0.1)
 
         logger.warning(f"Request {method} timed out")
@@ -548,7 +558,23 @@ class LSPServer:
                 }
             },
         )
+        self._opened_file = True
         return uri
+
+    def open_any_file(self, patterns: list[str]) -> None:
+        """Open one tracked file matching ``patterns``, unless one is open already.
+
+        Servers such as pyright only search a project once a file is open.
+        """
+        if self._opened_file:
+            return
+        for path in tracked_files(self.workspace, patterns):
+            try:
+                self._ensure_file_open(path)
+            except (OSError, UnicodeError) as e:
+                logger.debug(f"Could not open {path} for {self.name}: {e}")
+                continue
+            return
 
     def get_definition(self, file: Path, line: int, column: int) -> list[Location]:
         """Get definition location(s) for a symbol.
@@ -754,7 +780,7 @@ class LSPServer:
         except Exception:
             return None
 
-        result = self._send_request(
+        response = self._send_request_raw(
             "textDocument/formatting",
             {
                 "textDocument": {"uri": uri},
@@ -765,10 +791,10 @@ class LSPServer:
             },
         )
 
-        if not result:
+        if response is None:
             return None
-
-        return self._parse_text_edits(file, result)
+        # Null and an empty list both mean there is nothing to change.
+        return self._parse_text_edits(file, response.get("result") or [])
 
     def get_signature_help(
         self, file: Path, line: int, column: int

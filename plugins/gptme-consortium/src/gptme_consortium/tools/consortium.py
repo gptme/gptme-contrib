@@ -104,6 +104,10 @@ def _retry_with_backoff(
         try:
             return func()
         except Exception as e:
+            # gptme raises KeyError for an API key that is not set: waiting
+            # will not set it.
+            if isinstance(e.__cause__, KeyError):
+                raise
             last_exception = e
             error_msg = str(e).lower()
 
@@ -183,9 +187,18 @@ def query_consortium(
     agreement_score = _calculate_response_similarity(successful_responses)
 
     # Synthesize consensus using arbiter (pass successful responses for better synthesis)
-    synthesis = _synthesize_consensus(
-        question, successful_responses or responses, arbiter, confidence_threshold
-    )
+    if successful_responses:
+        synthesis = _synthesize_consensus(
+            question, successful_responses, arbiter, confidence_threshold
+        )
+    else:
+        agreement_score = 0.0
+        synthesis = {
+            "consensus": "No model answered, so there is no consensus:\n"
+            + "\n".join(responses.values()),
+            "confidence": 0.0,
+            "reasoning": "Every model query failed.",
+        }
 
     # Adjust confidence based on success rate and agreement
     # Higher agreement = more reliable consensus
