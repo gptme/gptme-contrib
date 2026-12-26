@@ -19,13 +19,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .agy import agy_model, agy_session_id
+from .codex_results import decode_codex_result
 from .discovery import (
     extract_project,
     extract_session_name,
 )
 from .pi import active_pi_records, pi_content_text
 from .pi import extract_usage_pi
-from .trajectory import _codex_output_text as _codex_raw_output_text
 from .trajectory import _parse_timestamp
 from .transcript_source import (
     claude_injected,
@@ -772,36 +772,22 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
 
 
 def _codex_output_text(output: object) -> tuple[str, bool]:
-    """Unwrap exec JSON chunks without dropping plain-text tool results."""
+    """The text of a Codex tool result, and whether a command in it failed."""
+    result = decode_codex_result(output)
     lines: list[str] = []
-    is_error = False
-    if isinstance(output, list):
-        # Current codex-cli: a list of input_text blocks, headed by
-        # "Script completed|failed" and followed by exec JSON chunks.
-        output = _codex_raw_output_text(output)
-        is_error = output.startswith("Script failed")
-    for line in str(output).splitlines():
-        try:
-            chunk = json.loads(line)
-        except (json.JSONDecodeError, ValueError):
-            lines.append(line)
-            continue
-        if not isinstance(chunk, dict):
-            lines.append(line)
-            continue
-        inner = chunk.get("value")
-        if not isinstance(inner, dict):
-            inner = chunk
-        if "output" not in inner:
-            lines.append(line)
-            continue
-        lines.append(str(inner["output"]))
-        exit_code = inner.get("exit_code")
-        if inner.get("session_id") is not None and exit_code is None:
+    for part in result.parts:
+        lines.append(part.text)
+        if part.structured:
             # Keep async completion evidence when unwrapping the JSON output.
-            lines.append(f"Process running with session ID {inner['session_id']}")
-        is_error |= isinstance(exit_code, int) and exit_code != 0
-    return "\n".join(lines), is_error
+            lines += [
+                f"Process running with session ID {handle.partition(':')[2]}"
+                for handle in part.handles
+            ]
+    text = "\n".join(lines)
+    if result.parts and not result.parts[-1].structured:
+        text = text.removesuffix("\n")
+    failed = result.exit_code not in (None, 0) or result.script_failed or result.could_not_run
+    return text, failed
 
 
 def _normalize_codex(
