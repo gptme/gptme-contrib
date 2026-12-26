@@ -180,7 +180,12 @@ def main() -> None:
         # An album (several photos sent together) is one message to the agent:
         # the first update collects the others, which carry no caption.
         album = [message]
-        if message.media_group_id:
+        if not message.media_group_id:
+            # An album still being collected came first: this message queues
+            # behind it, not before it.
+            while any(chat == message.chat_id for chat, _ in albums):
+                await asyncio.sleep(0.05)
+        else:
             key = (message.chat_id, str(message.media_group_id))
             if key in albums:
                 albums[key].append(message)

@@ -663,11 +663,16 @@ def test_telegram_album_is_one_message_with_all_its_photos(tmp_path, standin):
         # the caption, all with the same media_group_id.
         bot.say(text="both photos", photo=True, album="a1")
         bot.say(text="", photo=True, album="a1")
+        bot.say(text="compare them")  # while the album is still being collected
         reply = bot.expect("Echo: both photos")
         assert reply.count("logs_telegram/files/42/") == 2
-        time.sleep(3)  # a second run or a "still on your earlier message" would show
+        bot.expect("Echo: compare them")
+        time.sleep(3)  # a second run for the second photo would show
         with urllib.request.urlopen(f"{standin}/sent") as response:
             replies = json.load(response)
     finally:
         bot.stop()
-    assert replies == [reply]  # one answer, no notice for the second photo
+    # The album is answered first, once; the follow-up waits for its turn
+    answers = [r for r in replies if r.startswith("Echo:")]
+    assert answers[0] == reply and answers[1].startswith("Echo: compare them")
+    assert len(answers) == 2
