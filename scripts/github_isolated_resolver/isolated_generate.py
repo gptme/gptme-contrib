@@ -221,7 +221,9 @@ def run_generation(
         home.mkdir()
         shutil.copytree(pristine, repo, symlinks=True)
         _git(repo, home, "init", "-q")
-        _git(repo, home, "add", "-A")
+        # -f: the export is the tracked tree, so a tracked file that .gitignore also
+        # matches must still be in the baseline, or edits to it read as no-change
+        _git(repo, home, "add", "-A", "-f")
         _git(repo, home, "commit", "-q", "--allow-empty", "-m", "base")
         for entry in repo.iterdir():
             if entry.name != ".git":

@@ -121,7 +121,9 @@ def test_background_child_cannot_write_after_return(pristine):
     import subprocess
 
     out = subprocess.run(
-        ["pgrep", "-f", "import time; time.sleep(60)"], capture_output=True, text=True
+        ["pgrep", "-f", r"import time; time\.sleep\(60\)"],
+        capture_output=True,
+        text=True,
     )
     assert out.stdout.strip() == ""
 
@@ -156,6 +158,14 @@ def test_special_or_git_entries_fail_closed_without_hanging(pristine, code):
     with pytest.raises(GenerationError):
         run_generation(pristine, agent(code))
     assert time.monotonic() - start < 30
+
+
+def test_edit_to_tracked_but_gitignored_file_is_a_change(pristine):
+    (pristine / ".gitignore").write_text("*.log\n")
+    (pristine / "debug.log").write_text("one\n")
+    res = run_generation(pristine, agent("open('debug.log','w').write('two\\n')"))
+    assert res.status == "changed"
+    assert {c.path for c in parse_patch(res.patch)} == {"debug.log"}
 
 
 def test_non_utf8_text_change_is_a_generation_error(pristine):
