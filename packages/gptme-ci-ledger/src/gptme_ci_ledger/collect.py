@@ -1,0 +1,394 @@
+"""Fill the ledger from GitHub.
+
+Listing runs is cheap (100 per call), reading a run's jobs is one call each. So
+every run is listed, and only a sample is read, spread over the kinds of runs
+that cost most. Failures that a guard needs are always read.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+import sqlite3
+import sys
+import threading
+from collections import defaultdict
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from typing import Any, TypeVar
+
+from . import github
+from .config import Repo
+
+THREADS = 6
+#: The API quota is shared with everything else on the account: leave this much.
+CALLS_RESERVED = 1500
+#: Runs are listed again this long, so that late ones get their result.
+LOOKBACK = timedelta(hours=12)
+#: After this, a run without a result is lost.
+GIVE_UP = timedelta(days=2)
+SAMPLE_WINDOW = timedelta(days=7)
+#: Assumed until a kind of run has a sample.
+UNKNOWN_MINUTES = 20.0
+
+_DEPLOY = re.compile(r"deploy|release|publish|docker|image|pages", re.IGNORECASE)
+_QUEUE_BRANCH = re.compile(r"^gh-readonly-queue/.+/pr-(\d+)-[0-9a-f]+$")
+
+T = TypeVar("T")
+R = TypeVar("R")
+
+#: A kind of run: runs of one kind are assumed to cost about the same.
+KIND = """workflow, stage, CASE
+    WHEN attempt > 1 THEN 'rerun'
+    WHEN conclusion = 'cancelled' THEN 'cancelled'
+    WHEN conclusion = 'success' THEN 'ok'
+    ELSE 'failed' END"""
+#: Runs that can have used a runner.
+COSTS = "status = 'completed' AND conclusion NOT IN ('skipped', 'action_required')"
+
+
+def _each(items: Iterable[T], read: Callable[[T], R]) -> list[tuple[T, R]]:
+    """Read in parallel. One that fails is reported and left for the next pass."""
+    stop = threading.Event()
+
+    def attempt(item: T) -> tuple[T, R] | None:
+        if stop.is_set():
+            return None
+        try:
+            return item, read(item)
+        except github.QuotaError as exc:
+            stop.set()  # the rest would only fail too
+            print(f"WARN: {exc}", file=sys.stderr)
+            return None
+        except (github.ApiError, ValueError, SyntaxError, OSError) as exc:
+            print(f"WARN: {exc}", file=sys.stderr)
+            return None
+
+    with ThreadPoolExecutor(THREADS) as pool:
+        return [row for row in pool.map(attempt, items) if row is not None]
+
+
+def was_draft(drafts: list[list[Any]], when: str) -> bool:
+    state = False
+    for time, is_draft in drafts:
+        if time > when:
+            break
+        state = is_draft
+    return state
+
+
+def draft_history(node: dict[str, Any]) -> list[list[Any]]:
+    events = [
+        [event["createdAt"], event["__typename"] == "ConvertToDraftEvent"]
+        for event in node["timelineItems"]["nodes"]
+    ]
+    # Before the first change it was the opposite of what that change made it.
+    first = not events[0][1] if events else bool(node["isDraft"])
+    return [[node["createdAt"], first], *sorted(events)]
+
+
+def store_prs(db: sqlite3.Connection, repo: str, nodes: Iterable[dict]) -> None:
+    db.executemany(
+        "INSERT OR REPLACE INTO prs VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                repo,
+                node["number"],
+                (node["headRepository"] or {}).get("nameWithOwner"),
+                node["headRefName"],
+                node["createdAt"],
+                node["mergedAt"],
+                json.dumps(draft_history(node)),
+            )
+            for node in nodes
+        ],
+    )
+
+
+def _place(db: sqlite3.Connection, repo: str, run: dict) -> tuple[str, int | None]:
+    """The stage a run belongs to, and its pull request."""
+    event, branch = run["event"], run["head_branch"] or ""
+    if event == "merge_group":
+        match = _QUEUE_BRANCH.match(branch)
+        return "queue", int(match[1]) if match else None
+    if event in ("pull_request", "pull_request_target"):
+        row = db.execute(
+            "SELECT number, drafts FROM prs WHERE repo = ? AND branch = ? "
+            "AND created <= ? AND (head_repo IS NULL OR ? IS NULL OR head_repo = ?) "
+            "ORDER BY created DESC LIMIT 1",
+            (repo, branch, run["created_at"], run["head_repo"], run["head_repo"]),
+        ).fetchone()
+        if row is None:
+            return "pr", None
+        draft = was_draft(json.loads(row["drafts"]), run["created_at"])
+        return ("draft" if draft else "pr"), row["number"]
+    if event == "schedule":
+        return "nightly", None
+    if event in ("push", "release", "deployment"):
+        deploy = event != "push" or _DEPLOY.search(run["path"].rsplit("/", 1)[-1])
+        return ("deploy" if deploy else "master"), None
+    return "other", None
+
+
+def store_runs(db: sqlite3.Connection, repo: str, runs: Iterable[dict]) -> int:
+    count = 0
+    for run in runs:
+        stage, pr = _place(db, repo, run)
+        db.execute(
+            "INSERT INTO runs (repo, id, workflow, stage, event, pr, head_sha, tree, "
+            "status, conclusion, attempt, created, completed) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (repo, id) DO UPDATE SET stage = excluded.stage, "
+            "pr = excluded.pr, status = excluded.status, "
+            "conclusion = excluded.conclusion, completed = excluded.completed, "
+            # A new attempt cost more minutes and may have other failures.
+            "minutes = CASE WHEN attempt = excluded.attempt THEN minutes END, "
+            "attempt = excluded.attempt",
+            (
+                repo,
+                run["id"],
+                run["path"].split("@")[0].rsplit("/", 1)[-1],
+                stage,
+                run["event"],
+                pr,
+                run["head_sha"],
+                run["tree"],
+                run["status"],
+                run["conclusion"] or "",
+                run["run_attempt"] or 1,
+                run["created_at"],
+                run["updated_at"],
+            ),
+        )
+        count += 1
+    return count
+
+
+def runner_minutes(jobs: Iterable[dict[str, Any]]) -> float:
+    """Minutes on a runner. A job that never got one only waited."""
+    seconds = 0.0
+    for job in jobs:
+        if job["runner_name"] and job["started_at"] and job["completed_at"]:
+            took = github.parse_time(job["completed_at"]) - github.parse_time(
+                job["started_at"]
+            )
+            seconds += max(0.0, took.total_seconds())
+    return seconds / 60
+
+
+def pick_sample(
+    db: sqlite3.Connection, repo: str, since: str, budget: int, rng: random.Random
+) -> list[int]:
+    """Unread runs to read next, first where a reading says most about the total."""
+    unread: dict[tuple, list[int]] = defaultdict(list)
+    seen: dict[tuple, list[float]] = defaultdict(list)
+    for row in db.execute(
+        f"SELECT id, minutes, {KIND} AS outcome FROM runs "
+        f"WHERE repo = ? AND created >= ? AND {COSTS}",
+        (repo, since),
+    ):
+        kind = (row["workflow"], row["stage"], row["outcome"])
+        if row["minutes"] is None:
+            unread[kind].append(row["id"])
+        else:
+            seen[kind].append(row["minutes"])
+    for ids in unread.values():
+        rng.shuffle(ids)
+    picked: list[int] = []
+    taken: dict[tuple, int] = {kind: len(minutes) for kind, minutes in seen.items()}
+    size = {kind: len(ids) for kind, ids in unread.items()}
+    while unread and len(picked) < budget:
+
+        def worth(kind: tuple) -> float:
+            minutes = seen.get(kind)
+            mean = sum(minutes) / len(minutes) if minutes else UNKNOWN_MINUTES
+            return size[kind] * mean / (taken.get(kind, 0) + 1) ** 2
+
+        kind = max(unread, key=worth)
+        picked.append(unread[kind].pop())
+        taken[kind] = taken.get(kind, 0) + 1
+        if not unread[kind]:
+            del unread[kind]
+    return picked
+
+
+def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> None:
+    # Failures in the queue or on master, and runs that were started again: the
+    # guards need every one of them, with the names of the failed tests.
+    needed = [
+        row["id"]
+        for row in db.execute(
+            f"SELECT id FROM runs WHERE repo = ? AND created >= ? AND minutes IS NULL "
+            f"AND {COSTS} AND conclusion != 'cancelled' "
+            "AND ((stage IN ('queue', 'master') AND conclusion = 'failure') OR attempt > 1) "
+            "ORDER BY created DESC LIMIT ?",
+            (repo.name, since, budget),
+        )
+    ]
+    sample = pick_sample(db, repo.name, since, budget, random.Random())
+
+    def read(run_id: int) -> tuple[float, list[tuple[int, str]]]:
+        jobs = github.jobs(repo.name, run_id)
+        failures = []
+        if run_id in needed_ids:
+            for job in jobs:
+                if job["conclusion"] == "failure" and job["runner_name"]:
+                    try:
+                        tests = github.job_failures(repo.name, job["id"])
+                    except github.ApiError as exc:  # logs can be gone
+                        print(f"WARN: {exc}", file=sys.stderr)
+                        continue
+                    failures += [(job["run_attempt"], test) for test in tests]
+        return runner_minutes(jobs), failures
+
+    needed_ids = set(needed)
+    for run_id, (minutes, failures) in _each(dict.fromkeys([*needed, *sample]), read):
+        db.execute(
+            "UPDATE runs SET minutes = ? WHERE repo = ? AND id = ?",
+            (minutes, repo.name, run_id),
+        )
+        db.executemany(
+            "INSERT OR IGNORE INTO failures VALUES (?, ?, ?, ?, NULL)",
+            [(repo.name, run_id, attempt, test) for attempt, test in failures],
+        )
+
+
+def module_of(test: str) -> str:
+    """``tests/a/test_b.py::T::x`` and ``tests.a.test_b::T::x`` are both in tests.a.test_b."""
+    return test.split("::")[0].removesuffix(".py").replace("/", ".")
+
+
+def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
+    """For each test that failed in the queue: had the pull request run it?"""
+    if not (repo.partial_on_pr and repo.junit_artifacts):
+        return
+    marks = ", ".join("?" * len(repo.partial_on_pr))
+    failed = db.execute(
+        "SELECT DISTINCT runs.id, runs.pr, runs.workflow, runs.created FROM failures "
+        "JOIN runs ON runs.repo = failures.repo AND runs.id = failures.run "
+        "WHERE failures.repo = ? AND left_out IS NULL AND stage = 'queue' "
+        f"AND pr IS NOT NULL AND runs.created >= ? AND workflow IN ({marks})",
+        (repo.name, since, *repo.partial_on_pr),
+    ).fetchall()
+
+    def read(queue_run: sqlite3.Row) -> set[str] | None:
+        green = green_runs.get(queue_run["id"])
+        if green is None:
+            return None
+        times = github.run_test_times(repo.name, green, repo.junit_artifacts)
+        return {module_of(name) for name in times} or None
+
+    green_runs = {}
+    for row in failed:
+        green = db.execute(
+            "SELECT id FROM runs WHERE repo = ? AND pr = ? AND workflow = ? "
+            "AND stage = 'pr' AND conclusion = 'success' AND created < ? "
+            "ORDER BY created DESC LIMIT 1",
+            (repo.name, row["pr"], row["workflow"], row["created"]),
+        ).fetchone()
+        if green:
+            green_runs[row["id"]] = green["id"]
+    for row, modules in _each(failed, read):
+        if modules is None:
+            continue
+        for failure in db.execute(
+            "SELECT DISTINCT test FROM failures WHERE repo = ? AND run = ?",
+            (repo.name, row["id"]),
+        ).fetchall():
+            db.execute(
+                "UPDATE failures SET left_out = ? WHERE repo = ? AND run = ? AND test = ?",
+                (
+                    module_of(failure["test"]) not in modules,
+                    repo.name,
+                    row["id"],
+                    failure["test"],
+                ),
+            )
+
+
+def store_test_times(
+    db: sqlite3.Connection, repo: str, run_id: int, times: dict[str, float]
+) -> None:
+    rows = {name: seconds for name, seconds in times.items() if seconds >= 1}
+    for name, seconds in times.items():
+        module = module_of(name)
+        rows[module] = rows.get(module, 0.0) + seconds
+    db.executemany(
+        "INSERT OR REPLACE INTO test_times VALUES (?, ?, ?, ?)",
+        [(repo, run_id, name, round(seconds, 2)) for name, seconds in rows.items()],
+    )
+
+
+def _read_test_times(db: sqlite3.Connection, repo: Repo, since: str, most: int) -> None:
+    if not repo.junit_artifacts:
+        return
+    marks = ", ".join("?" * len(repo.partial_on_pr))
+    full = [
+        row["id"]
+        for row in db.execute(
+            "SELECT id FROM runs WHERE repo = ? AND created >= ? AND tests_read = 0 "
+            "AND stage = 'queue' AND conclusion = 'success' "
+            f"AND workflow IN ({marks}) ORDER BY created DESC LIMIT ?",
+            (repo.name, since, *repo.partial_on_pr, most),
+        )
+    ]
+    for run_id, times in _each(
+        full,
+        lambda run_id: github.run_test_times(repo.name, run_id, repo.junit_artifacts),
+    ):
+        store_test_times(db, repo.name, run_id, times)
+        db.execute(
+            "UPDATE runs SET tests_read = 1 WHERE repo = ? AND id = ?",
+            (repo.name, run_id),
+        )
+
+
+def collect(
+    db: sqlite3.Connection, repo: Repo, now: datetime, lookback: timedelta, budget: int
+) -> None:
+    """One pass over one repository. ``budget`` bounds the job reads."""
+    if (left := github.calls_left()) < CALLS_RESERVED:
+        raise github.QuotaError(f"only {left} API calls left this hour; not started")
+    budget = min(budget, (left - CALLS_RESERVED) // 2)
+    since = now - lookback
+    store_prs(db, repo.name, github.pull_requests(repo.name, since))
+    # A day at a time: a long range would only be halved again and again.
+    slices = []
+    start = since
+    while start < now:
+        slices.append((start, min(start + timedelta(days=1), now)))
+        start += timedelta(days=1)
+    listed = _each(slices, lambda s: list(github.runs(repo.name, *s)))
+    for _, runs in listed:
+        store_runs(db, repo.name, runs)
+    db.commit()
+    if len(listed) < len(slices):
+        # A gap would read as cheap CI, so it must not pass for a good run.
+        missing = len(slices) - len(listed)
+        raise github.ApiError(f"{missing} of {len(slices)} days not listed")
+    late = [
+        row["id"]
+        for row in db.execute(
+            "SELECT id FROM runs WHERE repo = ? AND status != 'completed' "
+            "AND created < ? AND created >= ? ORDER BY created LIMIT 50",
+            (repo.name, github.iso(since), github.iso(now - GIVE_UP)),
+        )
+    ]
+    for _, run in _each(late, lambda run_id: github.run(repo.name, run_id)):
+        store_runs(db, repo.name, [run])
+    db.commit()
+
+    window = github.iso(now - max(lookback, SAMPLE_WINDOW))
+    _read_jobs(db, repo, window, budget)
+    db.commit()
+    # Artifacts live a day in some repositories.
+    recent = github.iso(now - timedelta(days=1))
+    _read_left_out(db, repo, recent)
+    db.commit()  # don't hold the write lock while reading the next part
+    _read_test_times(db, repo, recent, most=20)
+    db.commit()
+    if (minutes := github.budget(repo.name)) is not None:
+        db.execute("INSERT OR REPLACE INTO budgets VALUES (?, ?)", (repo.name, minutes))
+    db.commit()

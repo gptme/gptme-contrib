@@ -1,0 +1,472 @@
+"""Each guard with a made-up regression, and the rules behind the numbers."""
+
+from __future__ import annotations
+
+import json
+import random
+import sqlite3
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import pytest
+from gptme_ci_ledger import cli, collect, github, measure
+from gptme_ci_ledger.config import DEFAULT_LIMITS, GUARDS, Config, Repo, load
+from gptme_ci_ledger.store import connect
+
+NOW = datetime(2026, 3, 20, 12, 0, tzinfo=timezone.utc)
+REPO = Repo(
+    "o/r",
+    budget=100,
+    partial_on_pr=("test.yml",),
+    junit_artifacts=("junit-*",),
+    guards=GUARDS,
+)
+
+
+@pytest.fixture
+def db() -> sqlite3.Connection:
+    return connect(":memory:")
+
+
+def ago(**delta: float) -> str:
+    return github.iso(NOW - timedelta(**delta))
+
+
+def add_pr(db: sqlite3.Connection, number: int, merged: str | None = None) -> None:
+    db.execute(
+        "INSERT INTO prs VALUES ('o/r', ?, 'o/r', ?, ?, ?, '[]')",
+        (number, f"b{number}", ago(days=13), merged),
+    )
+
+
+def add_run(db: sqlite3.Connection, id: int, created: str, **values: Any) -> None:
+    row: dict[str, Any] = {
+        "repo": "o/r",
+        "id": id,
+        "workflow": "test.yml",
+        "stage": "queue",
+        "event": "merge_group",
+        "pr": None,
+        "head_sha": f"sha{id}",
+        "tree": f"tree{id}",
+        "status": "completed",
+        "conclusion": "success",
+        "attempt": 1,
+        "created": created,
+        "completed": created,
+        "minutes": 10.0,
+        "tests_read": 0,
+        **values,
+    }
+    marks = ", ".join(f":{name}" for name in row)
+    db.execute(f"INSERT INTO runs ({', '.join(row)}) VALUES ({marks})", row)
+
+
+def add_failure(
+    db: sqlite3.Connection, run: int, test: str, attempt: int = 1, left_out: Any = None
+) -> None:
+    db.execute(
+        "INSERT INTO failures VALUES ('o/r', ?, ?, ?, ?)",
+        (run, attempt, test, left_out),
+    )
+
+
+def guards(db: sqlite3.Connection) -> dict[str, Any]:
+    result = measure.report(db, Config((REPO,), DEFAULT_LIMITS), NOW)
+    found: dict[str, Any] = result["repos"]["o/r"]["guards"]
+    return found
+
+
+def broken(db: sqlite3.Connection) -> set[str]:
+    return {name for name, guard in guards(db).items() if guard["broken"]}
+
+
+# --- the guards ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("minutes", "expected"), [(124, set()), (126, {"cost"})])
+def test_cost_over_budget(db, minutes, expected) -> None:
+    add_pr(db, 1, merged=ago(days=1))
+    add_run(db, 1, ago(days=2), minutes=minutes)
+    assert broken(db) == expected
+
+
+def test_cost_uses_the_budget_file_and_only_seven_days(db) -> None:
+    add_pr(db, 1, merged=ago(days=1))
+    add_run(db, 1, ago(days=2), minutes=126)
+    add_run(db, 2, ago(days=9), minutes=5000)
+    db.execute("INSERT INTO budgets VALUES ('o/r', 110)")
+    assert broken(db) == set()
+
+
+def test_no_merges_gives_no_cost_instead_of_an_alert(db) -> None:
+    add_run(db, 1, ago(days=2), minutes=500)
+    assert "cost" not in guards(db)
+
+
+def test_repeat_of_a_passed_tree(db) -> None:
+    add_run(db, 1, ago(hours=5), tree="t", minutes=95)
+    add_run(db, 2, ago(hours=4), tree="t", stage="master", minutes=5)
+    assert broken(db) == {"repeats"}
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        {"conclusion": "failure"},
+        {"workflow": "lint.yml"},
+        {"stage": "pr"},  # test.yml runs only some of the tests there
+        {"completed": ago(hours=3)},  # not done yet when the second one started
+    ],
+)
+def test_not_a_repeat(db, first) -> None:
+    add_run(db, 1, ago(hours=5), **{"tree": "t", **first})
+    add_run(db, 2, ago(hours=4), tree="t")
+    assert broken(db) == set()
+
+
+def test_false_alarm_three_times(db) -> None:
+    for i in range(3):
+        assert broken(db) == set() if i else True
+        # Failed, then passed on the second attempt.
+        add_run(db, i, ago(days=i + 1), attempt=2)
+        add_failure(db, i, "tests/test_a.py::flaky")
+    assert broken(db) == {"false_alarms"}
+
+
+def test_false_alarm_seen_in_a_new_run_of_the_same_tree(db) -> None:
+    for i in range(3):
+        add_run(db, i, ago(days=i + 1), conclusion="failure", tree=f"t{i}")
+        add_run(db, 10 + i, ago(days=i + 0.9), conclusion="success", tree=f"t{i}")
+        add_failure(db, i, "tests/test_a.py::flaky")
+    assert "false_alarms" in broken(db)
+
+
+def test_a_real_failure_is_no_false_alarm(db) -> None:
+    for i in range(5):
+        add_run(db, i, ago(days=i + 1), conclusion="failure", attempt=2)
+        add_failure(db, i, "tests/test_a.py::real", attempt=1)
+        add_failure(db, i, "tests/test_a.py::real", attempt=2)
+        # Green on a pull request says nothing: its base may have changed.
+        add_run(db, 10 + i, ago(days=i), stage="pr", tree=f"tree{i}", minutes=0)
+    assert guards(db)["false_alarms"]["ratio"] < 1
+
+
+def test_missed_faults(db) -> None:
+    for pr in (1, 2):
+        add_run(db, pr, ago(days=pr), conclusion="failure", pr=pr)
+    add_failure(db, 1, "tests/test_a.py::x", left_out=1)
+    add_failure(db, 2, "tests/test_a.py::x", left_out=0)
+    assert "missed_faults" not in broken(db)  # one is within 1 in 100
+    add_run(db, 3, ago(days=3), conclusion="failure", pr=3)
+    add_failure(db, 3, "tests/test_b.py::y", left_out=1)
+    assert "missed_faults" in broken(db)
+    # The same test passing unchanged is a false alarm, not a missed fault.
+    add_run(db, 4, ago(days=2), tree="tree3", pr=3)
+    assert "missed_faults" not in broken(db)
+
+
+def full_runs(db: sqlite3.Connection, seconds: Sequence[float]) -> None:
+    for i, value in enumerate(seconds):
+        add_run(db, i, ago(hours=len(seconds) - i), pr=i, tests_read=1, minutes=1)
+        times = {f"tests.test_{name}::y": 30.0 for name in "bcd"}
+        times["tests.test_a::x"] = value
+        collect.store_test_times(db, "o/r", i, times)
+
+
+def test_slower_tests_names_the_pr_that_did_it(db) -> None:
+    full_runs(db, [10] * 8 + [95] * 5)
+    assert broken(db) == {"slower_tests"}
+    slower = measure.slower_tests(db, REPO, NOW)
+    assert slower is not None
+    assert list(slower["prs"]) == [8]
+    assert slower["prs"][8] == {
+        "seconds": 85.0,
+        "modules": {"tests.test_a": 85.0},
+        "tests": ["tests.test_a::x"],
+    }
+
+
+@pytest.mark.parametrize(
+    "seconds",
+    [
+        [10] * 8 + [95] + [10] * 4,  # once: noise
+        [10] * 8 + [95] * 2,  # not confirmed yet
+        [10] * 4 + [95] * 5,  # no usual time yet
+    ],
+)
+def test_not_slower(db, seconds) -> None:
+    full_runs(db, seconds)
+    assert broken(db) == set()
+
+
+def test_a_slow_machine_is_not_a_slower_test(db) -> None:
+    for i in range(12):
+        add_run(db, i, ago(hours=12 - i), pr=i, tests_read=1, minutes=1)
+        times = {f"tests.test_{m}::x": 100.0 * (2 if i >= 8 else 1) for m in "abc"}
+        collect.store_test_times(db, "o/r", i, times)
+    assert broken(db) == set()
+
+
+def test_a_new_module_counts_in_full(db) -> None:
+    full_runs(db, [10] * 12)
+    for i in range(8, 12):
+        collect.store_test_times(db, "o/r", i, {"tests.test_new::z": 70})
+    slower = measure.slower_tests(db, REPO, NOW)
+    assert slower is not None
+    assert slower["prs"][8]["modules"] == {"tests.test_new": 70.0}
+
+
+def test_note_is_posted_once(db, monkeypatch, capsys) -> None:
+    full_runs(db, [10] * 8 + [95] * 5)
+    calls = []
+
+    def run(command, **_):
+        calls.append(command)
+        return type("Result", (), {"returncode": 0})()
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    config = Config((REPO,), DEFAULT_LIMITS)
+    cli.note_prs(db, config, NOW, post=False)
+    assert not calls
+    for _ in range(2):
+        assert cli.note_prs(db, config, NOW, post=True) == 0
+    assert len(calls) == 1
+    assert calls[0][:6] == ["gh", "pr", "comment", "8", "--repo", "o/r"]
+    assert "about 85 seconds" in calls[0][-1]
+
+
+def test_a_guard_that_is_off_is_still_measured(db) -> None:
+    add_pr(db, 1, merged=ago(days=1))
+    add_run(db, 1, ago(days=2), minutes=500)
+    quiet = Config((Repo("o/r", budget=100),), DEFAULT_LIMITS)
+    guard = measure.report(db, quiet, NOW)["repos"]["o/r"]["guards"]["cost"]
+    assert guard["broken"] and not guard["enabled"]
+
+
+# --- estimates and sampling ---------------------------------------------------
+
+
+def test_unread_runs_get_the_mean_of_their_kind(db) -> None:
+    add_run(db, 1, ago(days=1), minutes=10)
+    add_run(db, 2, ago(days=1), minutes=30)
+    add_run(db, 3, ago(days=1), minutes=None)
+    add_run(db, 4, ago(days=1), minutes=2, conclusion="cancelled")
+    add_run(db, 5, ago(days=1), minutes=None, conclusion="cancelled")
+    add_run(db, 6, ago(days=1), minutes=None, conclusion="skipped")
+    runs = measure.run_minutes(db, "o/r", ago(days=7), ago(days=0))
+    assert {run["id"]: run["minutes"] for run in runs} == {
+        1: 10,
+        2: 30,
+        3: 20,
+        4: 2,
+        5: 2,
+    }
+
+
+def test_the_sample_goes_where_the_minutes_are(db) -> None:
+    for i in range(100):
+        add_run(db, i, ago(days=1), minutes=50 if i < 2 else None)
+        add_run(db, 1000 + i, ago(days=1), stage="pr", minutes=1 if i < 2 else None)
+    picked = collect.pick_sample(db, "o/r", ago(days=7), 20, random.Random(1))
+    assert len(set(picked)) == 20
+    assert sum(run < 1000 for run in picked) > 15
+
+
+def test_only_time_on_a_runner_counts() -> None:
+    job = {
+        "runner_name": "r",
+        "started_at": "2026-03-01T10:00:00Z",
+        "completed_at": "2026-03-01T10:06:00Z",
+    }
+    waited = {**job, "runner_name": ""}
+    skipped = {**job, "completed_at": "2026-03-01T09:59:59Z"}
+    assert collect.runner_minutes([job, waited, skipped]) == 6
+
+
+# --- reading GitHub -------------------------------------------------------------
+
+
+def pr_node(number: int, events: list[tuple[str, str]], draft: bool = False) -> dict:
+    return {
+        "number": number,
+        "isDraft": draft,
+        "createdAt": "2026-03-01T00:00:00Z",
+        "mergedAt": None,
+        "headRefName": "fix",
+        "headRepository": {"nameWithOwner": "fork/r"},
+        "timelineItems": {
+            "nodes": [{"__typename": kind, "createdAt": at} for kind, at in events]
+        },
+    }
+
+
+def api_run(**values: Any) -> dict[str, Any]:
+    return {
+        "id": 1,
+        "path": ".github/workflows/test.yml",
+        "event": "pull_request",
+        "head_branch": "fix",
+        "head_sha": "s",
+        "status": "completed",
+        "conclusion": "success",
+        "run_attempt": 1,
+        "created_at": "2026-03-01T01:00:00Z",
+        "updated_at": "2026-03-01T01:10:00Z",
+        "tree": "t",
+        "head_repo": "fork/r",
+        **values,
+    }
+
+
+@pytest.mark.parametrize(
+    ("run", "expected"),
+    [
+        ({}, ("draft", 7)),
+        ({"created_at": "2026-03-01T03:00:00Z"}, ("pr", 7)),
+        ({"head_repo": "other/r"}, ("pr", None)),
+        (
+            {
+                "event": "merge_group",
+                "head_branch": "gh-readonly-queue/master/pr-9-abc1",
+            },
+            ("queue", 9),
+        ),
+        ({"event": "push", "head_branch": "master"}, ("master", None)),
+        ({"event": "push", "path": ".github/workflows/deploy-x.yml"}, ("deploy", None)),
+        ({"event": "schedule"}, ("nightly", None)),
+        ({"event": "issue_comment"}, ("other", None)),
+    ],
+)
+def test_stage_and_pull_request(db, run, expected) -> None:
+    ready = [("ReadyForReviewEvent", "2026-03-01T02:00:00Z")]
+    collect.store_prs(db, "o/r", [pr_node(7, ready)])
+    collect.store_runs(db, "o/r", [api_run(**run)])
+    row = db.execute("SELECT stage, pr FROM runs").fetchone()
+    assert tuple(row) == expected
+
+
+def test_a_new_attempt_is_read_again(db) -> None:
+    collect.store_runs(db, "o/r", [api_run()])
+    db.execute("UPDATE runs SET minutes = 5")
+    collect.store_runs(db, "o/r", [api_run()])
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] == 5
+    collect.store_runs(db, "o/r", [api_run(run_attempt=2)])
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] is None
+
+
+def test_a_long_range_is_halved(monkeypatch) -> None:
+    asked = []
+
+    def gh(url: str, *_: str) -> bytes:
+        start, end = url.split("created=")[1].split("&")[0].split("..")
+        asked.append((start, end))
+        long = github.parse_time(end) - github.parse_time(start) > timedelta(hours=6)
+        return json.dumps(
+            {"total": 1500 if long else 1, "runs": [{"id": len(asked)}]}
+        ).encode()
+
+    monkeypatch.setattr(github, "_gh", gh)
+    found = list(github.runs("o/r", NOW - timedelta(hours=12), NOW))
+    assert [run["id"] for run in found] == [2, 3]
+
+
+def test_it_leaves_quota_for_others(db, monkeypatch) -> None:
+    monkeypatch.setattr(github, "calls_left", lambda: collect.CALLS_RESERVED - 1)
+    with pytest.raises(github.QuotaError, match="not started"):
+        collect.collect(db, REPO, NOW, timedelta(hours=1), 10)
+
+
+def test_a_gap_in_the_list_of_runs_is_an_error(db, monkeypatch) -> None:
+    def runs(repo: str, start: datetime, end: datetime) -> list[dict[str, Any]]:
+        if start == NOW - timedelta(days=1):
+            raise github.ApiError("server error")
+        return [api_run()]
+
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [])
+    monkeypatch.setattr(github, "runs", runs)
+    with pytest.raises(github.ApiError, match="1 of 2 days"):
+        collect.collect(db, REPO, NOW, timedelta(days=2), 10)
+    # What was listed is kept for the next pass.
+    assert db.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+
+
+def test_reading_stops_when_the_quota_is_used_up(monkeypatch) -> None:
+    monkeypatch.setattr(collect, "THREADS", 1)
+    asked = []
+
+    def read(item: int) -> int:
+        asked.append(item)
+        if item == 2:
+            raise github.QuotaError("rate limit")
+        return item * 10
+
+    assert collect._each(range(5), read) == [(0, 0), (1, 10)]
+    assert asked == [0, 1, 2]
+
+
+def test_failed_tests_of_three_runners() -> None:
+    log = (
+        "2026-03-01T10:00:00.1Z FAILED tests/test_a.py::T::test_x[a b] - assert 1\n"
+        "2026-03-01T10:00:00.1Z \x1b[31mFAILED\x1b[0m tests/test_b.py::test_y\n"
+        "2026-03-01T10:00:00.1Z  FAIL  src/a.test.ts > group > works\n"
+        "2026-03-01T10:00:00.1Z   1) [chromium] › e2e/a.spec.ts:12:3 › opens ─────\n"
+        "2026-03-01T10:00:00.1Z the build FAILED badly\n"
+    )
+    assert github.failed_tests(log) == {
+        "tests/test_a.py::T::test_x[a b]",
+        "tests/test_b.py::test_y",
+        "src/a.test.ts > group > works",
+        "[chromium] › e2e/a.spec.ts › opens",
+    }
+
+
+def test_junit_names_match_the_names_in_the_log() -> None:
+    xml = (
+        b'<testsuites><testsuite><testcase classname="tests.sub.test_a.TestT" '
+        b'name="test_x" time="1.5"/></testsuite></testsuites>'
+    )
+    times = github.junit_times(xml)
+    assert times == {"tests.sub.test_a::TestT::test_x": 1.5}
+    assert collect.module_of(next(iter(times))) == collect.module_of(
+        "tests/sub/test_a.py::TestT::test_x"
+    )
+
+
+@pytest.mark.parametrize(
+    ("junit", "expected"),
+    [({"tests.test_b::y": 1.0}, 1), ({"tests.test_a::y": 1.0}, 0), ({}, None)],
+)
+def test_left_out_reads_the_pull_requests_own_run(
+    db, monkeypatch, junit, expected
+) -> None:
+    add_run(db, 1, ago(hours=5), stage="pr", pr=4)
+    add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
+    add_failure(db, 2, "tests/test_a.py::x")
+    monkeypatch.setattr(github, "run_test_times", lambda repo, run, patterns: junit)
+    collect._read_left_out(db, REPO, ago(days=1))
+    assert db.execute("SELECT left_out FROM failures").fetchone()[0] == expected
+
+
+# --- configuration -------------------------------------------------------------
+
+
+def test_one_line_adds_a_repository(tmp_path) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text('[repos."a/b"]\n[limits]\nrepeat_share = 0.5\n')
+    config = load(path)
+    assert config.repos == (Repo("a/b"),)
+    assert config.limits["repeat_share"] == 0.5
+    assert config.limits["slower_seconds"] == 60
+
+
+@pytest.mark.parametrize(
+    "text", ['[repos."a/b"]\nguards = ["typo"]\n', "[repos]\n[limits]\ntypo = 1\n"]
+)
+def test_a_typo_is_an_error(tmp_path, text) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text(text)
+    with pytest.raises(ValueError, match="typo"):
+        load(path)
