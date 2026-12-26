@@ -10,7 +10,7 @@ from pathlib import Path
 
 from click.testing import CliRunner
 
-from gptodo.cli import cli
+from gptodo.cli import _note_compact_default, cli
 from gptodo.utils import format_time_ago
 
 
@@ -161,10 +161,17 @@ def test_status_default_lists_open_work_and_says_what_it_left_out(
     _mixed_tasks(tmp_path)
     result = _status(tmp_path, monkeypatch)
 
-    assert "active-task" in result.stdout
+    assert "active-task" in result.output
     for state in ("waiting", "someday", "done"):
-        assert f"{state}-task" not in result.stdout
-    assert "3 more task(s) not listed; use --full" in result.stderr
+        assert f"{state}-task" not in result.output
+    assert "3 more task(s) not listed; use --full" in result.output
+
+
+def test_status_note_goes_to_stderr(capsys) -> None:
+    _note_compact_default({"active": [object()], "done": [object()]})  # type: ignore[list-item]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("1 more task(s) not listed")
 
 
 def test_status_full_lists_every_task_without_a_note(tmp_path: Path, monkeypatch) -> None:
@@ -172,17 +179,17 @@ def test_status_full_lists_every_task_without_a_note(tmp_path: Path, monkeypatch
     result = _status(tmp_path, monkeypatch, "--full")
 
     for state in ("active", "waiting", "someday", "done"):
-        assert f"{state}-task" in result.stdout
-    assert result.stderr == ""
+        assert f"{state}-task" in result.output
+    assert "not listed" not in result.output
 
 
 def test_status_note_only_when_the_default_hid_something(tmp_path: Path, monkeypatch) -> None:
     _mixed_tasks(tmp_path)
-    assert _status(tmp_path, monkeypatch, "--compact").stderr == ""
-    assert _status(tmp_path, monkeypatch, "--summary").stderr == ""
+    assert _status(tmp_path, monkeypatch, "--compact").output.count("not listed") == 0
+    assert _status(tmp_path, monkeypatch, "--summary").output.count("not listed") == 0
     for state in ("waiting", "someday", "done"):
         (tmp_path / "tasks" / f"{state}-task.md").unlink()
-    assert _status(tmp_path, monkeypatch).stderr == ""
+    assert _status(tmp_path, monkeypatch).output.count("not listed") == 0
 
 
 def test_status_default_keeps_other_types_complete(tmp_path: Path, monkeypatch) -> None:
@@ -192,5 +199,5 @@ def test_status_default_keeps_other_types_complete(tmp_path: Path, monkeypatch) 
     write_task(tweets, "queued-tweet", state="queued", created="2026-01-01T00:00:00")
     (tmp_path / "tasks").mkdir()
 
-    assert "queued-tweet" in _status(tmp_path, monkeypatch, "--type", "tweets").stdout
-    assert "queued-tweet" in _status(tmp_path, monkeypatch, "--all").stdout
+    assert "queued-tweet" in _status(tmp_path, monkeypatch, "--type", "tweets").output
+    assert "queued-tweet" in _status(tmp_path, monkeypatch, "--all").output
