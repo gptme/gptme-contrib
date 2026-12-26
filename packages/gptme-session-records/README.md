@@ -102,7 +102,8 @@ illustrative USD-per-million rates, not a maintained vendor price list:
 ```
 
 Optional `cache_write` and `cache_write_1h` rates price cache creation; absent
-rates with observed writes stay unknown. Long-context pricing requires complete
+rates with observed writes stay unknown. So does a transcript that doesn't say
+how long its writes were kept, unless both rates are given and equal. Long-context pricing requires complete
 per-request usage/context evidence. Aggregate-only stream summaries with no
 request breakdown cannot establish which tier applied.
 

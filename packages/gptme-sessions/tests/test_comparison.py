@@ -428,10 +428,13 @@ def test_known_missing_descendants_make_root_totals_unknown():
 def test_rollup_window_follows_the_root_so_a_straddling_run_is_never_partial(tmp_path):
     from datetime import datetime, timedelta, timezone
 
-    recent = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    root = record("root")  # 2026-12-01: older than the default 14d window
+    def days_ago(days):
+        return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    root = record("root")
+    root.timestamp = days_ago(20)  # older than the default 14d window
     child = record("child", parent_session_id="root")
-    child.timestamp = recent
+    child.timestamp = days_ago(1)
     store = SessionStore(sessions_dir=tmp_path)
     store.append(root)
     store.append(child)
@@ -467,3 +470,107 @@ def test_rollup_harness_filter_follows_the_root(tmp_path):
 
     assert members("--roll-up", "--harness", "codex") == [["root", "child"]]
     assert members("--roll-up", "--harness", "claude-code") == []
+
+
+def test_codex_child_that_only_repeats_the_inherited_counter_used_nothing():
+    rows = codex_rows("child", "root")
+    rows[0]["payload"]["subagent_history_start_ordinal"] = 3
+    rows[-1]["payload"]["info"] = rows[-2]["payload"]["info"]
+    for ordinal, row in enumerate(rows):
+        row["ordinal"] = ordinal
+    metrics = extract_comparison_metrics(rows, "codex")
+    assert metrics["usage"]["input_tokens"] == 0
+    assert metrics["usage"]["output_tokens"] == 0
+    child = record("child", rows=rows, parent_session_id="root")
+    row = compare_records([record("root"), child], roll_up=True, prices=PRICES)[0]
+    assert row["input_tokens"] == 200
+    assert row["list_price_usd"] == pytest.approx(0.001184)
+
+
+@pytest.mark.parametrize(
+    ("split", "hour_rate", "expected"),
+    [
+        (None, 16, None),  # unknown mix, different rates
+        (None, None, None),  # unknown mix, no one-hour rate to compare with
+        (None, 10, 1000),  # unknown mix, but both cost the same
+        (0, None, 1000),  # known: no one-hour writes
+        (40, 16, 60 * 10 + 40 * 16),
+    ],
+)
+def test_unknown_cache_write_duration_is_not_priced_as_the_cheaper_one(split, hour_rate, expected):
+    usage = {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 100}
+    if split is not None:
+        usage["cache_creation"] = {
+            "ephemeral_5m_input_tokens": 100 - split,
+            "ephemeral_1h_input_tokens": split,
+        }
+    message = {"id": "m", "model": "custom", "usage": usage, "content": []}
+    r = record()
+    r.harness = "claude-code"
+    r.comparison_metrics = extract_comparison_metrics(
+        [{"type": "assistant", "message": message}], "claude-code"
+    )
+    rates = {**PRICES["custom"], "cache_write": 10}
+    if hour_rate is not None:
+        rates["cache_write_1h"] = hour_rate
+    price = compare_records([r], prices={"custom": rates})[0]["list_price_usd"]
+    assert price == (None if expected is None else pytest.approx(expected / 1e6))
+
+
+def test_response_inherited_by_an_embedded_claude_child_is_counted_once(tmp_path):
+    from gptme_session_records.signals import extract_from_path
+
+    def message(mid, *tools):
+        return {
+            "type": "assistant",
+            "timestamp": "2026-12-01T00:00:00Z",
+            "message": {
+                "id": mid,
+                "model": "custom",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+                "content": [
+                    {"type": "tool_use", "id": tid, "name": name, "input": {}}
+                    for tid, name in tools
+                ],
+            },
+        }
+
+    parent = tmp_path / "parent.jsonl"
+    parent.write_text(json.dumps(message("p", ("a", "Agent"))) + "\n")
+    child_dir = tmp_path / "parent" / "subagents"
+    child_dir.mkdir(parents=True)
+    child_rows = [message("p", ("a", "Agent")), message("c", ("b", "Bash"))]
+    (child_dir / "agent-c.jsonl").write_text("\n".join(json.dumps(r) for r in child_rows) + "\n")
+    r = SessionRecord(
+        harness="claude-code",
+        model="custom",
+        comparison_metrics=extract_from_path(parent)["comparison_metrics"],
+    )
+    row = compare_records([r])[0]
+    assert row["input_tokens"] == 2
+    tools = row["tools"]
+    assert tools["tool_calls"] == {"Agent": 1, "Bash": 1}
+    assert tools["subagent_spawns"] == 1
+
+
+def test_gptme_log_without_usage_records_is_unknown_not_free():
+    r = record()
+    r.harness = "gptme"
+    r.comparison_metrics = extract_comparison_metrics(
+        [{"role": "assistant", "content": "hello", "timestamp": "2026-12-01T00:00:00Z"}], "gptme"
+    )
+    row = compare_records([r], prices=PRICES)[0]
+    assert row["input_tokens"] is None
+    assert row["list_price_usd"] is None
+
+
+def test_missing_descendant_known_only_to_a_child_makes_root_totals_unknown():
+    root = record("root", subagent_summary={"subagents_total": 0})
+    child = record("child", parent_session_id="root", subagent_summary={"subagents_total": 1})
+    row = compare_records([root, child], roll_up=True, prices=PRICES)[0]
+    assert row["missing_subagent_count"] == 1
+    assert row["input_tokens"] is None
+    grandchild = record("grandchild", parent_session_id="child")
+    row = compare_records([root, child, grandchild], roll_up=True, prices=PRICES)[0]
+    assert row["missing_subagent_count"] == 0
+    assert row["input_tokens"] == 600

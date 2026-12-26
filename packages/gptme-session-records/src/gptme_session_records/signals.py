@@ -3929,6 +3929,29 @@ def extract_usage_grok(msgs: list[dict]) -> dict:
     return result
 
 
+def _without_inherited_responses(transcripts: list[list[dict]]) -> list[list[dict]]:
+    """Drop Claude responses that an earlier transcript in the list already has.
+
+    A forked child starts with its parent's last response, under the same
+    message id. Counted in both, its usage and tool calls would be doubled.
+    """
+    seen: set[str] = set()
+    result = []
+    for rows in transcripts:
+        kept, ids = [], set()
+        for row in rows:
+            message = row.get("message") if row.get("type") == "assistant" else None
+            message_id = message.get("id") if isinstance(message, dict) else None
+            if isinstance(message_id, str) and message_id:
+                if message_id in seen:
+                    continue
+                ids.add(message_id)
+            kept.append(row)
+        seen |= ids
+        result.append(kept)
+    return result
+
+
 def extract_from_path(jsonl_path: Path) -> dict:
     """Parse trajectory and return signals + grade in one call.
 
@@ -4090,13 +4113,16 @@ def extract_from_path(jsonl_path: Path) -> dict:
     comparison_metrics = None
     if fmt in {"gptme", "claude_code", "codex"}:
         comparison_harness = {"claude_code": "claude-code"}.get(fmt, fmt)
-        comparison_metrics = extract_comparison_metrics(parent_msgs, comparison_harness)
+        comparison_msgs = [parent_msgs, *subagent_msgs]
+        if fmt == "claude_code":
+            comparison_msgs = _without_inherited_responses(comparison_msgs)
+        comparison_metrics = extract_comparison_metrics(comparison_msgs[0], comparison_harness)
         comparison_metrics["embedded_children"] = [
             {
                 **extract_comparison_metrics(child_msgs, comparison_harness),
                 "trajectory_path": child_path,
             }
-            for child_msgs, child_path in zip(subagent_msgs, comparison_child_paths)
+            for child_msgs, child_path in zip(comparison_msgs[1:], comparison_child_paths)
         ]
     inferred_category = infer_category(signals)
     grade = grade_signals(signals, category=inferred_category)

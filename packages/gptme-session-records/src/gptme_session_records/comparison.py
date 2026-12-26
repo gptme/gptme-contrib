@@ -73,6 +73,7 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
     quotas: list[dict] = []
     model = usage.get("model")
     previous_cc = None
+    counter_keys: set[str] = set()
     for row in msgs:
         payload = row.get("payload") or {}
         if harness == "codex":
@@ -95,6 +96,7 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
                     ]
                 )
                 counters = {k: current[k] for k in _TOKEN_KEYS if k in current}
+                counter_keys.update(counters)
                 delta = {k: v - previous.get(k, 0) for k, v in counters.items()}
                 if any(v < 0 for v in delta.values()):
                     # A cumulative reset is not evidence of negative spending.
@@ -146,12 +148,15 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
             sample = extract_usage_gptme([row])
             if sample and sample.get("total_tokens"):
                 turns.append({**sample, "context_tokens": sample.get("context_peak_tokens")})
-    if harness == "codex" and turns:
-        # Child rollouts can carry inherited cumulative usage or reset it.
-        # Add only increments after their explicit native history boundary.
+    # Child rollouts can carry inherited cumulative usage or reset it.
+    # Add only increments after their explicit native history boundary. A child
+    # that only repeats the inherited counter has no turns and used nothing.
+    for counter_key in counter_keys:
+        usage[counter_key] = sum(turn.get(counter_key) or 0 for turn in turns)
+    if harness != "codex" and not usage.get("total_tokens"):
+        # A transcript without usage records sums to zero: unknown, not free.
         for counter_key in _TOKEN_KEYS:
-            if any(counter_key in turn for turn in turns):
-                usage[counter_key] = sum(turn.get(counter_key) or 0 for turn in turns)
+            usage.pop(counter_key, None)
     # Stream-json result totals can supersede incomplete assistant snapshots.
     # In that case per-request tiers cannot be inferred from those snapshots.
     if any(
@@ -238,6 +243,8 @@ def _list_price(metrics: dict, harness: str, prices: dict) -> float | None:
     samples = metrics.get("turn_usage") or [usage]
     total = 0.0
     for sample in samples:
+        if "input_tokens" in sample and not any(sample.get(k) for k in _TOKEN_KEYS):
+            continue  # known to have used nothing: free at any rate
         rates = prices.get(sample.get("model"))
         if rates is None:
             amount = _price_usage(
@@ -272,6 +279,12 @@ def _list_price(metrics: dict, harness: str, prices: dict) -> float | None:
                 inp = max(0, inp - cached)
             if writes and "cache_write" not in rates or hour and "cache_write_1h" not in rates:
                 return None
+            if (
+                writes
+                and sample.get("cache_creation_1h_tokens") is None
+                and rates.get("cache_write_1h") != rates["cache_write"]
+            ):
+                return None  # which writes were one-hour is unknown, and it changes the price
             amount = (
                 inp * rates["input"]
                 + cached * rates["cache_read"]
@@ -469,12 +482,27 @@ def compare_records(
         observed_children = (len(members) - 1 if roll_up else 0) + sum(
             r["_embedded_count"] for r in members
         )
-        expected_children = (
-            (record.subagent_summary or {}).get("subagents_total", 0)
-            if roll_up
-            else observed_children
-        )
-        missing_children = max(0, expected_children - observed_children)
+        # Any member can know of descendants that are not in the store.
+        missing_children = 0
+        if roll_up:
+            observed_below: Counter = Counter()
+            for member in members:
+                below = member["_embedded_count"]
+                ancestor: str | None = member["session_id"]
+                walked: set[str] = set()
+                while ancestor in by_id and ancestor not in walked:
+                    observed_below[ancestor] += below
+                    if not walked:
+                        below += 1  # the member itself counts for its ancestors
+                    walked.add(ancestor)
+                    ancestor = by_id[ancestor].parent_session_id
+            missing_children = max(
+                0,
+                *(
+                    (by_id[sid].subagent_summary or {}).get("subagents_total", 0) - count
+                    for sid, count in observed_below.items()
+                ),
+            )
         result.append(
             {
                 "session_id": root,
