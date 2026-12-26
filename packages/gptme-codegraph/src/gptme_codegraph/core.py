@@ -30,13 +30,20 @@ import sqlite3
 import sys
 import uuid
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeVar, cast
 
 if __package__:
     from . import cache_metadata
+    from .branch_defs import (
+        PYTHON_COMPOUND_NODES,
+        drop_repeated_branch_definitions,
+        iter_python_module_statements,
+        record_calls,
+        symbol_dict,
+    )
     from .gitprobe import (
         _contents_ignored,
         _git_source_files,
@@ -46,6 +53,13 @@ if __package__:
     from .source_encoding import utf8_source
 else:
     import cache_metadata  # type: ignore[no-redef,import-not-found]
+    from branch_defs import (  # type: ignore[no-redef,import-not-found]
+        PYTHON_COMPOUND_NODES,
+        drop_repeated_branch_definitions,
+        iter_python_module_statements,
+        record_calls,
+        symbol_dict,
+    )
     from gitprobe import (  # type: ignore[no-redef,import-not-found]
         _contents_ignored,
         _git_source_files,
@@ -480,7 +494,7 @@ class SqliteIndexCache:
     the MCP server loads from SQLite instead of re-parsing on every startup.
     """
 
-    SCHEMA_VERSION = 5
+    SCHEMA_VERSION = 6
 
     def __init__(self, directory: str):
         self.db_path = _db_path(directory)
@@ -777,6 +791,9 @@ class Symbol:
     docstring: str | None = None
     calls: list[str] = field(default_factory=list)  # symbols called by this one
     module_path: str = ""  # dotted module path, set by build_index
+    # Python only: the if/try/with/loop blocks it is defined under (byte spans,
+    # outermost first). Internal; it is left out of the JSON output.
+    branch: tuple[tuple[int, int], ...] = field(default=(), repr=False, compare=False)
 
     def qualified_id(self) -> str:
         """Return a stable qualified ID for this symbol.
@@ -1170,7 +1187,7 @@ def _extract_imports(root) -> list[ImportInfo]:
     """
     imports: list[ImportInfo] = []
     try:
-        for node in root.named_children:
+        for node in iter_python_module_statements(root):
             if node.type == "import_statement":
                 # import foo, foo.bar
                 # import numpy as np
@@ -1458,7 +1475,13 @@ def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
     """Extract functions, classes, and methods from a Python parse tree."""
     symbols: list[Symbol] = []
 
-    def walk(node, parent_class: str | None = None):
+    def walk(node, parent_class: str | None = None, branch=()):
+        if node.type in PYTHON_COMPOUND_NODES:
+            inner = (*branch, (node.start_byte, node.end_byte))
+            for child in node.named_children:
+                walk(child, parent_class=parent_class, branch=inner)
+            return
+
         unwrapped = _unwrap_python_definition(node)
         if unwrapped is None:
             return
@@ -1486,6 +1509,7 @@ def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
                         parent_class=parent_class,
                         docstring=docstring,
                         calls=list(set(calls)),
+                        branch=branch,
                     )
                 )
             return
@@ -1504,11 +1528,12 @@ def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
                         start_line=start_node.start_point[0] + 1,
                         end_line=unwrapped.end_point[0] + 1,
                         docstring=docstring,
+                        branch=branch,
                     )
                 )
                 if body_node:
                     for child in body_node.named_children:
-                        walk(child, parent_class=name)
+                        walk(child, parent_class=name, branch=branch)
             return
 
     for child in root.named_children:
@@ -3324,7 +3349,7 @@ def build_index(directory: str | Path) -> SymbolIndex:
     for fp in _iter_source_files(directory):
         result = parse_file(fp)
         mp = _module_path(str(fp), dir_str)
-        for sym in result.symbols:
+        for sym in drop_repeated_branch_definitions(result.symbols):
             entry = IndexEntry(
                 name=sym.name,
                 kind=sym.kind,
@@ -3396,7 +3421,7 @@ def build_call_graph(
     for sym in symbols:
         if sym.kind == "class":
             continue
-        qid = name_to_qid.get(sym.name, sym.qualified_id())
+        qid = sym.qualified_id()
         # Filter to known symbols only: excludes external builtins and dotted
         # attribute calls like 'calc.add' that can't be resolved locally.
         filtered_calls = {
@@ -3404,9 +3429,7 @@ def build_call_graph(
             for c in sym.calls
             if c in known_names and (resolved := _resolve_call(c, sym)) is not None
         }
-        callees[qid] = filtered_calls
-        for called_qid in filtered_calls:
-            callers[called_qid].add(qid)
+        record_calls(callees, callers, sym, filtered_calls, replace=True)
 
     return callees, callers
 
@@ -3727,10 +3750,7 @@ def build_cross_file_call_graph(
                                 _qid_for(last_segment, file_path, modules, owner=owner)
                             )
                     # else: external builtin/library — ignore
-            qid = sym.qualified_id()
-            callees.setdefault(qid, set()).update(qid_calls)
-            for called in qid_calls:
-                callers[called].add(qid)
+            record_calls(callees, callers, sym, qid_calls, replace=False)
 
     return callees, callers
 
@@ -3948,7 +3968,7 @@ def _build_file_outline(symbols: list[Symbol]) -> list[dict[str, object]]:
     outline: list[dict[str, object]] = []
     classes: dict[str, dict[str, object]] = {}
 
-    for sym in symbols:
+    for sym in drop_repeated_branch_definitions(symbols):
         if sym.kind == "class":
             item: dict[str, object] = {
                 "kind": "class",
@@ -4503,7 +4523,7 @@ def main():
 
     if args.command == "parse":
         if args.json:
-            print(format_json([asdict(s) for s in symbols]))
+            print(format_json([symbol_dict(s) for s in symbols]))
         else:
             print(format_symbols(symbols))
 
@@ -4670,7 +4690,7 @@ def main():
                 ]
                 print(format_json(all_defs if len(all_defs) > 1 else all_defs[0]))
             else:
-                print(format_json(asdict(found)))
+                print(format_json(symbol_dict(found)))
         else:
             qual = f" (in class {found.parent_class})" if found.parent_class else ""
             print(
