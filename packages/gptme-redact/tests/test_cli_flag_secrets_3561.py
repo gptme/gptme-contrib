@@ -570,6 +570,7 @@ def test_secret_next_to_an_empty_json_escaped_value_is_masked(text: str) -> None
         r'app --token \"\"",Zq8xK2mP9vLw"',
         r'app --token \"\""}Zq8xK2mP9vLw"',
         r'app --token \"\"":Zq8xK2mP9vLw"',
+        r'app --token \"\"":tZq8xK2mP9vLw"',
     ],
 )
 def test_raw_quote_after_empty_escaped_quotes_still_flags_the_flag(text: str) -> None:
