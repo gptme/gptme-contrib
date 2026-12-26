@@ -230,6 +230,37 @@ def test_auth_failed_mail_already_replied_is_skipped(tmp_path, env):
     assert _run(tmp_path)[2].sent == []
 
 
+def _sent(workspace: Path, name: str, message_id: str) -> None:
+    sent_dir = workspace / "email" / "sent"
+    sent_dir.mkdir(parents=True, exist_ok=True)
+    (sent_dir / name).write_text(
+        f"From: {AGENT}\nTo: list@l.org\nMessage-ID: {message_id}\n\nmy post\n"
+    )
+
+
+def test_own_post_echoed_by_a_list_is_not_forwarded(tmp_path, env):
+    """Regression for #3907: the agent's own list post comes back failing DMARC."""
+    echo = "Authentication-Results: mx.example; dmarc=fail header.from=example.org\n"
+    _write(tmp_path, "echo.md", f"Agent <{AGENT}>", extra="List-Id: <list.l.org>\n" + echo)
+    _write(tmp_path, "forged.md", f"Agent <{AGENT}>", extra=echo)
+    _sent(tmp_path, "post.md", "<echo.md@example.com>")
+    code, out, recorder = _run(tmp_path)
+    assert code == 0
+    assert [s[1] for s in recorder.sent] == ["[AUTH-FAILED FWD] Subject of forged.md"]
+
+
+def test_list_id_alone_does_not_skip_own_address_auth_failure(tmp_path, env):
+    """A spoofer can add List-Id, so only a Message-ID of sent mail counts."""
+    _write(
+        tmp_path,
+        "spoof.md",
+        f"Agent <{AGENT}>",
+        extra="List-Id: <list.l.org>\nAuthentication-Results: mx; dmarc=fail\n",
+    )
+    _sent(tmp_path, "post.md", "<other@example.com>")
+    assert len(_run(tmp_path)[2].sent) == 1
+
+
 def test_quarantine_sends_header_only_notice_even_under_wildcard(tmp_path, env):
     env.setenv("EMAIL_ALLOWLIST", "*")
     env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "agent+canary@example.org")
