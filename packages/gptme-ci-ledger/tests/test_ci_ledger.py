@@ -488,7 +488,14 @@ def test_failures_the_guards_need_are_always_read(db, monkeypatch) -> None:
 
 @pytest.mark.parametrize(
     ("junit", "expected"),
-    [({"tests.test_b::y": 1.0}, 1), ({"tests.test_a::y": 1.0}, 0), ({}, None)],
+    [
+        ({"tests.test_b::y": 1.0}, 1),
+        # The module ran, but another test in it: this one was left out.
+        ({"tests.test_a::y": 1.0}, 1),
+        ({"tests.test_a::x": 1.0}, 0),
+        ({"tests.test_a::x[1-2]": 1.0}, 0),
+        ({}, None),
+    ],
 )
 def test_left_out_reads_the_pull_requests_own_run(
     db, monkeypatch, junit, expected
@@ -609,7 +616,8 @@ def test_junit_module_names_do_not_invent_missed_faults(
         f'<testsuites><testsuite><testcase classname="tests.{module}{class_name}" '
         'name="test_y" time="1.5"/></testsuite></testsuites>'
     ).encode()
-    log = f"FAILED tests/{module}.py::TestX::test_y - assertion"
+    path = class_name.replace(".", "::")
+    log = f"FAILED tests/{module}.py{path}::test_y - assertion"
     add_run(db, 1, ago(hours=5), stage="pr", pr=4)
     add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
     for test in github.failed_tests(log):
@@ -749,7 +757,7 @@ def test_junit_matrix_artifacts_add_durations_instead_of_overwriting(monkeypatch
         blobs[f"repos/o/r/actions/artifacts/{artifact}/zip"] = stream.getvalue()
 
     def gh(url, *args):
-        if url.endswith("artifacts?per_page=100"):
+        if "artifacts?per_page=100" in url:
             return json.dumps(
                 [{"id": i, "name": f"junit-{i}", "expired": False} for i in (1, 2)]
             ).encode()
@@ -814,3 +822,78 @@ def test_two_workflows_adding_time_on_one_pr_are_both_counted(db):
     assert list(slower["prs"]) == [8]
     assert slower["prs"][8]["seconds"] == 165
     assert slower["prs"][8]["modules"] == {"tests.test_a": 165}
+
+
+def test_a_failure_in_a_module_that_ran_other_tests_is_left_out(db, monkeypatch):
+    # The PR ran test_fast of the module; the queue failed on test_full_only.
+    xml = (
+        b'<testsuite><testcase classname="tests.test_a" name="test_fast" time="1"/>'
+        b"</testsuite>"
+    )
+    add_run(db, 1, ago(hours=5), stage="pr", pr=4)
+    add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
+    for test in github.failed_tests("FAILED tests/test_a.py::test_full_only - boom"):
+        add_failure(db, 2, test)
+    monkeypatch.setattr(github, "run_test_times", lambda *_: github.junit_times(xml))
+    collect._read_left_out(db, REPO, ago(days=1))
+    assert db.execute("SELECT left_out FROM failures").fetchone()[0] == 1
+
+
+def test_a_test_missing_from_a_later_failed_attempt_is_no_false_alarm(db):
+    # Attempt 2 failed in a prerequisite job; test_x's job was skipped, not passed.
+    add_run(db, 1, ago(days=1), conclusion="failure", attempt=2)
+    add_failure(db, 1, "tests/test_a.py::test_x", attempt=1)
+    add_failure(db, 1, "tests/test_b.py::test_y", attempt=2)
+    report = measure.report(db, Config((REPO,), DEFAULT_LIMITS), NOW)
+    assert report["repos"]["o/r"]["false_alarms"]["tests"] == {}
+
+
+def test_a_completed_failure_started_again_after_the_window_is_refreshed(
+    db, monkeypatch
+):
+    collect.store_runs(
+        db,
+        "o/r",
+        [api_run(id=10, conclusion="failure", created_at=ago(hours=30))],
+    )
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "default_branch", lambda repo: "master")
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [])
+    monkeypatch.setattr(github, "runs", lambda *_: [])
+    monkeypatch.setattr(
+        github,
+        "run",
+        lambda *_: api_run(
+            id=10, conclusion="success", run_attempt=2, created_at=ago(hours=30)
+        ),
+    )
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=1), 0)
+    row = db.execute("SELECT conclusion, attempt, minutes FROM runs").fetchone()
+    assert tuple(row) == ("success", 2, None)
+
+
+def test_junit_artifacts_are_read_from_every_page(monkeypatch):
+    import io
+    import zipfile
+
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr(
+            "junit.xml",
+            '<testsuite><testcase classname="tests.test_a" name="test_x" time="1"/></testsuite>',
+        )
+    pages = {
+        1: [{"id": i, "name": "junit-a", "expired": False} for i in range(100)],
+        2: [{"id": 100, "name": "junit-a", "expired": False}],
+    }
+
+    def gh(url, *args):
+        if "artifacts?per_page=100&page=" in url:
+            return json.dumps(pages[int(url.rsplit("=", 1)[1])]).encode()
+        return stream.getvalue()
+
+    monkeypatch.setattr(github, "_gh", gh)
+    assert github.run_test_times("o/r", 1, ("junit-*",)) == {
+        "tests.test_a::test_x": 101
+    }

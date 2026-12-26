@@ -158,15 +158,10 @@ def false_alarms(
             run["stage"] in exact
             and green.get((run["workflow"], run["tree"]), "") > run["completed"]
         )
-        # Also when a later attempt failed on something else.
-        moved_on = attempt < run["attempt"] and (run_id, run["attempt"]) in failed
-        for test in tests:
-            if (
-                retried
-                or passed
-                or (moved_on and test not in failed[run_id, run["attempt"]])
-            ):
-                alarms.add((run_id, test))
+        # A later attempt that failed elsewhere says nothing: the job of this test
+        # may not have run again.
+        if retried or passed:
+            alarms.update((run_id, test) for test in tests)
     # Per test function: the parameters of an unstable test fail in turn.
     for _, test in {
         (run, re.sub(r"(\.py::[^\[]+)\[.*", r"\1", t)) for run, t in alarms

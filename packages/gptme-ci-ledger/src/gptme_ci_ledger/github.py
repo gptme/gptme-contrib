@@ -234,13 +234,20 @@ def run_test_times(
     repo: str, run_id: int, patterns: tuple[str, ...]
 ) -> dict[str, float]:
     """Seconds per test from the run's junit artifacts; empty when they are gone."""
-    listed = json.loads(
-        _gh(
-            f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100",
-            "--jq",
-            "[.artifacts[] | {id, name, expired}]",
+    listed: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        batch = json.loads(
+            _gh(
+                f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100&page={page}",
+                "--jq",
+                "[.artifacts[] | {id, name, expired}]",
+            )
         )
-    )
+        listed += batch
+        if len(batch) < 100:
+            break
+        page += 1
     times: dict[str, float] = {}
     for artifact in listed:
         if artifact["expired"] or not any(

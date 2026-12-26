@@ -268,6 +268,12 @@ def module_of(test: str) -> str:
     return test.split("::")[0].removesuffix(".py").replace("/", ".")
 
 
+def test_key(test: str) -> str:
+    """One name for a test in a log and in a junit file, without its parameters."""
+    key = "::".join([module_of(test), *test.split("::")[1:]])
+    return key.split("[")[0]
+
+
 def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
     """For each test that failed in the queue: had the pull request run it?
 
@@ -291,7 +297,7 @@ def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
         if green is None:
             return None
         times = github.run_test_times(repo.name, green, repo.junit_artifacts)
-        return {module_of(name) for name in times} or None
+        return {test_key(name) for name in times} or None
 
     green_runs = {}
     for row in failed:
@@ -303,8 +309,8 @@ def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
         ).fetchone()
         if green:
             green_runs[row["id"]] = green["id"]
-    for row, modules in _each(failed, read):
-        if modules is None:
+    for row, executed in _each(failed, read):
+        if executed is None:
             continue
         for failure in db.execute(
             "SELECT DISTINCT test FROM failures WHERE repo = ? AND run = ? "
@@ -314,7 +320,7 @@ def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
             db.execute(
                 "UPDATE failures SET left_out = ? WHERE repo = ? AND run = ? AND test = ?",
                 (
-                    module_of(failure["test"]) not in modules,
+                    test_key(failure["test"]) not in executed,
                     repo.name,
                     row["id"],
                     failure["test"],
@@ -388,8 +394,10 @@ def collect(
     late = [
         row["id"]
         for row in db.execute(
-            "SELECT id FROM runs WHERE repo = ? AND status != 'completed' "
-            "AND created < ? AND created >= ? ORDER BY created LIMIT 50",
+            # A failed run may have been started again after it left the window.
+            "SELECT id FROM runs WHERE repo = ? AND (status != 'completed' "
+            "OR conclusion IN ('failure', 'timed_out', 'cancelled')) "
+            "AND created < ? AND created >= ? ORDER BY created DESC LIMIT 50",
             (repo.name, github.iso(since), github.iso(now - GIVE_UP)),
         )
     ]
