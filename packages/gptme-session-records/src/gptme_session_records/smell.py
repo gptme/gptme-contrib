@@ -139,7 +139,7 @@ _RAW_PATTERNS: list[tuple[str, int, str, str]] = [
     (
         "parallelism",
         3,
-        r"\bthe (?:answer|question|problem|point|issue) (?:isn(?:'t| not)|is not) .{1,40}?[,.] it(?:'s| is)\b",
+        r"\bthe (?:answer|question|problem|point|issue) (?:isn't .{1,40}?[,.] it's|(?:isn't|is not) .{1,40}?, it(?:'s| is))\b",
         "the answer isn't X, it's Y",
     ),
     (
@@ -188,6 +188,11 @@ _STACCATO_MIN_RUN = 3  # this many short sentences in a row = one staccato run
 # per-1000-words normalisation would saturate the score at the "heavy LLM voice"
 # ceiling. Below this many prose words, cadence is not assessed at all.
 _STACCATO_MIN_PROSE_WORDS = 100
+# One clipped passage is a rhetorical flourish that ordinary status journals
+# also contain ("Tests pass. CI is green. Merged the PR." at the end of a
+# paragraph); the tell is repetition. A lone run is not charged: just above the
+# prose-word floor it would still weigh ~15 per 1000 words on its own.
+_STACCATO_MIN_RUNS = 2
 # Sentence boundaries are "punctuation followed by whitespace"; a boundary is
 # ignored when the previous token is a common abbreviation or a single-letter
 # initial, so "e.g. the map" / "vs. the live one" don't become tiny fragments.
@@ -476,11 +481,13 @@ def detect_smells(text: str, *, em_dash_tolerance: float = 1.0) -> dict:
         total_hits += em_excess
 
     # Staccato cadence: structural density metric (see _count_staccato_runs).
-    # Only assessed on a real passage; on a short status note a single run is
-    # the whole text and would saturate the score.
+    # Only assessed on a real passage and only when a run repeats; on a short
+    # status note a single run is the whole text and would saturate the score.
     staccato_runs = (
         _count_staccato_runs(text) if _prose_word_count(text) >= _STACCATO_MIN_PROSE_WORDS else 0
     )
+    if staccato_runs < _STACCATO_MIN_RUNS:
+        staccato_runs = 0
     if staccato_runs:
         weighted_total += staccato_runs * 2  # moderate-confidence tell
         hits.append(
