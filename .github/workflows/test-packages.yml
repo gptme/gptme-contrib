@@ -80,6 +80,7 @@ jobs:
       actions: read
     outputs:
       packages: ${{ steps.discover.outputs.packages }}
+      typecheck_packages: ${{ steps.discover.outputs.typecheck_packages }}
       shards: ${{ steps.shard.outputs.shards }}
       coverage_shards: ${{ steps.coverage-shard.outputs.coverage_shards }}
     steps:
@@ -130,17 +131,24 @@ jobs:
           # Schedule/dispatch runs (and pushes or groups we can't diff, e.g. a
           # new branch or a force-push past the old head) test everything.
           changed=""
+          deleted=""
           full=1
+          # "all", or the changed packages. Unlike the test list, this keeps
+          # packages that have no tests/ directory.
+          typecheck_packages=all
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             changed=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+            deleted=$(git diff --name-only --no-renames --diff-filter=D "origin/${BASE_REF}...HEAD")
             full=0
           elif [[ "$GITHUB_EVENT_NAME" == "merge_group" && -n "$MERGE_GROUP_BASE" ]] \
               && git cat-file -e "${MERGE_GROUP_BASE}^{commit}" 2>/dev/null; then
             changed=$(git diff --name-only "$MERGE_GROUP_BASE" HEAD)
+            deleted=$(git diff --name-only --no-renames --diff-filter=D "$MERGE_GROUP_BASE" HEAD)
             full=0
           elif [[ "$GITHUB_EVENT_NAME" == "push" && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] \
               && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
             changed=$(git diff --name-only "$BEFORE" HEAD)
+            deleted=$(git diff --name-only --no-renames --diff-filter=D "$BEFORE" HEAD)
             full=0
           fi
 
@@ -162,6 +170,16 @@ jobs:
                 echo "Shared config changed, adding PR smoke packages"
                 affected+=$'\ngptme-contrib-lib\ngptodo\ngptme-rag'
               fi
+              # A removed module no longer shows which package owned it, so its
+              # importers can't be found: check everything then. A shared config
+              # change (uv.lock, pyproject.toml, the workflow itself) can break
+              # any package and leaves no import edge at all, so it typechecks
+              # everything on PRs too; the tests still use the smoke set.
+              if [[ "$shared" == "1" ]] || grep -qE '^packages/[^/]+/src/' <<< "$deleted"; then
+                typecheck_packages=all
+              else
+                typecheck_packages=$(sort -u <<< "$affected" | xargs)
+              fi
               # Keep Makefile ordering; set membership deduplicates packages
               # selected both through their paths and through the smoke set.
               packages=$(echo "$affected" | python3 -c "import json,sys; all_pkgs=json.load(open('/tmp/all_packages.json')); affected=set(sys.stdin.read().splitlines()); print(json.dumps([p for p in all_pkgs if p in affected]))")
@@ -171,6 +189,7 @@ jobs:
           fi
 
           echo "packages=$packages" >> $GITHUB_OUTPUT
+          echo "typecheck_packages=$typecheck_packages" >> $GITHUB_OUTPUT
           echo "Discovered packages: $packages"
 
       # Bundle the packages into a few shards for the test matrix. A package's
@@ -513,7 +532,7 @@ jobs:
 
   # Typecheck all packages (single job, not parallelized per-package)
   typecheck:
-    needs: changes
+    needs: [changes, discover]
     # Always run on push to master; on PRs and in the merge queue, only when
     # package code changed
     if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.packages == 'true'
@@ -535,8 +554,24 @@ jobs:
           uv sync --all-packages
 
       - name: Run typecheck
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGED_PACKAGES: ${{ needs.discover.outputs.typecheck_packages }}
         run: |
-          make typecheck-packages
+          if [[ "$CHANGED_PACKAGES" != "all" ]] \
+              && [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "merge_group" ]]; then
+            if [[ -n "$CHANGED_PACKAGES" ]]; then
+              # A changed signature breaks the packages that import it, so
+              # check those too, not only the packages the PR touched.
+              # shellcheck disable=SC2086
+              pkgs=$(python3 scripts/typecheck_dependents.py $CHANGED_PACKAGES)
+              make typecheck-packages PACKAGES="$pkgs"
+            else
+              echo "No packages affected; skipping package typecheck"
+            fi
+          else
+            make typecheck-packages
+          fi
           make typecheck-scripts
 
   # Metric only (see `make typecheck-coverage`), so it stays out of the typecheck
