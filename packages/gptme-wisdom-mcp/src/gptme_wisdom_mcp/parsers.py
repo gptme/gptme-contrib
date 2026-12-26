@@ -12,6 +12,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator
 
+from gptme_sessions.transcript_source import read_transcript_source
+
 # Book parsing utilities re-exported from gptme-wisdom to avoid duplication.
 from gptme_wisdom.parsers import BookDocument, estimate_tokens, parse_book_text
 
@@ -96,15 +98,7 @@ def parse_gptme_log(log_dir: Path) -> SessionDocument | None:
     first_ts = None
     last_ts = None
 
-    for line in conv_file.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
+    for msg in read_transcript_source(conv_file).active_rows:
         role = msg.get("role", "")
         content = _extract_message_text(msg.get("content", ""))
         ts_str = msg.get("timestamp", "")
@@ -165,11 +159,7 @@ def parse_gptme_log(log_dir: Path) -> SessionDocument | None:
 
 
 def parse_claude_code_session(path: Path) -> SessionDocument | None:
-    """Parse a Claude Code JSONL transcript into a SessionDocument."""
-    text = path.read_text(encoding="utf-8", errors="replace")
-    if not text.strip():
-        return None
-
+    """Parse the shared reader's parent view into a SessionDocument."""
     messages = []
     first_ts = None
     last_ts = None
@@ -178,15 +168,7 @@ def parse_claude_code_session(path: Path) -> SessionDocument | None:
     total_input_tokens = 0
     total_output_tokens = 0
 
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
+    for entry in read_transcript_source(path).active_rows:
         entry_type = entry.get("type", "")
         ts_str = entry.get("timestamp", "")
 
