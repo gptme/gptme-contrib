@@ -41,7 +41,7 @@ def test_private_reader_names_exist() -> None:
         for path in source.rglob("*.py")
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
         if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
-        if node.module.startswith("gptme_sessions.")
+        if node.module.split(".")[0] == "gptme_sessions"
         for alias in node.names
         if alias.name.startswith("_")
     }
