@@ -33,9 +33,10 @@ def parse_reset_time(reset_str: str) -> datetime | None:
                 reset_dt += timedelta(days=1)
             return reset_dt
 
-        # Format: 'Jun 23, 4pm' or 'Jun 23, 7:59am'
+        # Format: 'Jun 23, 4pm' or 'Jun 23, 7:59am'; near New Year also
+        # 'Jan 2, 2027, 4pm'
         m = re.match(
-            r"^([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)$",
+            r"^([A-Za-z]+)\s+(\d{1,2}),?\s+(?:(\d{4}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)$",
             s,
             re.IGNORECASE,
         )
@@ -56,15 +57,18 @@ def parse_reset_time(reset_str: str) -> datetime | None:
             }
             month = months.get(m.group(1).lower()[:3], now.month)
             day = int(m.group(2))
-            hour = int(m.group(3))
-            minute = int(m.group(4) or 0)
-            ampm = m.group(5).lower()
+            year = int(m.group(3)) if m.group(3) else None
+            hour = int(m.group(4))
+            minute = int(m.group(5) or 0)
+            ampm = m.group(6).lower()
             if ampm == "pm" and hour != 12:
                 hour += 12
             elif ampm == "am" and hour == 12:
                 hour = 0
-            reset_dt = datetime(now.year, month, day, hour, minute, tzinfo=timezone.utc)
-            if reset_dt < now:
+            reset_dt = datetime(
+                year or now.year, month, day, hour, minute, tzinfo=timezone.utc
+            )
+            if year is None and reset_dt < now:
                 reset_dt = reset_dt.replace(year=now.year + 1)
             return reset_dt
 
