@@ -261,11 +261,8 @@ def run_test_times(
         with zipfile.ZipFile(io.BytesIO(blob)) as archive:
             for entry in archive.infolist():
                 name = entry.filename
-                if (
-                    name.endswith(".xml")
-                    and "junit" in name
-                    and entry.file_size <= MAX_JUNIT_BYTES
-                ):
+                # The artifact name was matched already; any report may be inside.
+                if name.endswith(".xml") and entry.file_size <= MAX_JUNIT_BYTES:
                     for test, seconds in junit_times(archive.read(entry)).items():
                         times[test] = times.get(test, 0.0) + seconds
     return times

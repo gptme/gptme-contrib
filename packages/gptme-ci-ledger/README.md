@@ -60,6 +60,9 @@ Turning a broken guard into a task or a page is up to the caller.
 - **Repeats on a pull request** compare the branch's own tree. GitHub doesn't say which
   base a run was merged with, so a rerun after the base moved counts as a repeat. A green draft run never makes a
   later run a repeat, because many workflows skip their long jobs on drafts.
+- **Runs are refreshed for two days**: those still running, and those that failed (a rerun
+  is almost always of a failure). A successful run rerun after it left the listing window
+  is not seen.
 - **Failed tests come from the log**: pytest, vitest and playwright are understood.
 - **The two test guards need junit artifacts** and read them within a day, before they expire.
   `missed_faults` works for pytest only and reports the pull requests it could not check as

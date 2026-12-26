@@ -917,3 +917,35 @@ def test_a_removed_budget_file_restores_the_configured_budget(db, monkeypatch):
     monkeypatch.setattr(github, "budget", lambda *_: None)
     collect.collect(db, Repo("o/r"), NOW, timedelta(hours=1), 0)
     assert db.execute("SELECT count(*) FROM budgets").fetchone()[0] == 0
+
+
+def test_a_new_attempt_makes_the_test_times_unread_again(db):
+    collect.store_runs(db, "o/r", [api_run(id=10)])
+    db.execute("UPDATE runs SET tests_read = 1, minutes = 5")
+    collect.store_runs(db, "o/r", [api_run(id=10, run_attempt=2)])
+    assert tuple(db.execute("SELECT tests_read, minutes FROM runs").fetchone()) == (
+        0,
+        None,
+    )
+
+
+def test_a_junit_report_may_have_any_xml_name(monkeypatch):
+    import io
+    import zipfile
+
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr(
+            "report.xml",
+            '<testsuite><testcase classname="tests.test_a" name="test_x" time="2"/></testsuite>',
+        )
+
+    def gh(url, *args):
+        if "artifacts?per_page=100" in url:
+            return json.dumps(
+                [{"id": 1, "name": "junit-py", "expired": False}]
+            ).encode()
+        return stream.getvalue()
+
+    monkeypatch.setattr(github, "_gh", gh)
+    assert github.run_test_times("o/r", 1, ("junit-*",)) == {"tests.test_a::test_x": 2}

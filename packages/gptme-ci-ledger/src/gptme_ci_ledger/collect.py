@@ -154,6 +154,7 @@ def store_runs(
             "conclusion = excluded.conclusion, completed = excluded.completed, "
             # A new attempt cost more minutes and may have other failures.
             "minutes = CASE WHEN attempt = excluded.attempt THEN minutes END, "
+            "tests_read = CASE WHEN attempt = excluded.attempt THEN tests_read ELSE 0 END, "
             "attempt = excluded.attempt",
             (
                 repo,
