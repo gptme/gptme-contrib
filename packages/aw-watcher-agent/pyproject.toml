@@ -16,8 +16,14 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
-# Zero heavy deps by design: vendored stdlib REST client, no aw-client/aw-core.
-dependencies = []
+# Zero heavy deps by design: vendored stdlib REST client, no aw-client/aw-core;
+# uses gptme-sessions for shared transcript parsing.
+dependencies = [
+    "gptme-sessions>=0.3.0",
+]
+
+[tool.uv.sources]
+gptme-sessions = { workspace = true }
 
 [project.optional-dependencies]
 test = ["pytest>=7.0"]

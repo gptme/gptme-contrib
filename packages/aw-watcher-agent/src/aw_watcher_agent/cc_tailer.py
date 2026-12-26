@@ -26,12 +26,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+
+from gptme_sessions.transcript_source import read_transcript_source
 
 from . import core
 from .client import AWClient, Event
@@ -88,6 +89,40 @@ def _parse_ts(ts: Any) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def _rows_to_blocks(
+    rows: Iterable[dict[str, Any]],
+    *,
+    gap_s: float = DEFAULT_GAP_S,
+    owner: str | None = None,
+) -> list[WorkBlock]:
+    """Group parsed Claude Code rows into contiguous working blocks."""
+    parsed: list[tuple[datetime, str, str]] = []
+    for rec in rows:
+        if not isinstance(rec, dict) or rec.get("type") not in _ROW_TYPES:
+            continue
+        if rec.get("isSidechain"):
+            continue
+        ts = _parse_ts(rec.get("timestamp"))
+        sid = rec.get("sessionId")
+        if ts is None or not isinstance(sid, str) or not sid:
+            continue
+        if owner is not None and sid != owner:
+            continue
+        cwd = rec.get("cwd")
+        parsed.append((ts, sid, cwd if isinstance(cwd, str) else ""))
+
+    parsed.sort(key=lambda r: r[0])
+    blocks: list[WorkBlock] = []
+    for ts, sid, cwd in parsed:
+        last = blocks[-1] if blocks else None
+        if last and last.session_id == sid and (ts - last.end).total_seconds() <= gap_s:
+            last.end = ts
+            last.workspace = cwd or last.workspace
+        else:
+            blocks.append(WorkBlock(session_id=sid, workspace=cwd, start=ts, end=ts))
+    return blocks
+
+
 def parse_session(
     lines: Iterable[str], *, gap_s: float = DEFAULT_GAP_S, owner: str | None = None
 ) -> list[WorkBlock]:
@@ -101,38 +136,9 @@ def parse_session(
     its new transcript with copies of the earlier session's rows; those belong to
     the earlier transcript, which already emitted them.
     """
-    rows: list[tuple[datetime, str, str]] = []
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(rec, dict) or rec.get("type") not in _ROW_TYPES:
-            continue
-        if rec.get("isSidechain"):
-            continue
-        ts = _parse_ts(rec.get("timestamp"))
-        sid = rec.get("sessionId")
-        if ts is None or not isinstance(sid, str) or not sid:
-            continue
-        if owner is not None and sid != owner:
-            continue
-        cwd = rec.get("cwd")
-        rows.append((ts, sid, cwd if isinstance(cwd, str) else ""))
-
-    rows.sort(key=lambda r: r[0])
-    blocks: list[WorkBlock] = []
-    for ts, sid, cwd in rows:
-        last = blocks[-1] if blocks else None
-        if last and last.session_id == sid and (ts - last.end).total_seconds() <= gap_s:
-            last.end = ts
-            last.workspace = cwd or last.workspace
-        else:
-            blocks.append(WorkBlock(session_id=sid, workspace=cwd, start=ts, end=ts))
-    return blocks
+    data = "\n".join(line.rstrip("\r\n") for line in lines).encode("utf-8")
+    source = read_transcript_source(Path("session.jsonl"), data=data, owner=owner)
+    return _rows_to_blocks(source.rows, gap_s=gap_s, owner=owner)
 
 
 def _cursor_path(transcript: Path, server: str = "", hostname: str = "") -> Path:
@@ -236,20 +242,6 @@ def emit_file(
         lock.close()
 
 
-def _trailing_row_is_ours(line: str, owner: str | None) -> bool:
-    """Whether a partially written trailing row can extend this transcript's blocks.
-
-    A resumed transcript can end in a half-written row copied from the earlier
-    session. That row is filtered out of the parse anyway, so it must not hold
-    back the last block this transcript owns. When the session id cannot be read
-    from the fragment, assume it is ours and keep the block held.
-    """
-    if owner is None:
-        return True
-    match = re.search(r'"sessionId"\s*:\s*"([^"]+)"', line)
-    return match is None or match.group(1) == owner
-
-
 def _emit_file_locked(
     client: AWClient,
     hostname: str,
@@ -260,19 +252,9 @@ def _emit_file_locked(
     owner: str | None,
 ) -> int:
     now = now or datetime.now(timezone.utc)
-    text = path.read_text(encoding="utf-8", errors="replace")
-    # Split on "\n" only: splitlines() also breaks on U+2028/U+0085, which
-    # JSON.stringify leaves unescaped, and would drop the row.
-    lines = text.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    incomplete = False
-    if lines and not text.endswith("\n"):
-        try:
-            json.loads(lines[-1])
-        except json.JSONDecodeError:
-            incomplete = _trailing_row_is_ours(lines[-1], owner)
-    blocks = parse_session(lines, gap_s=gap_s, owner=owner)
+    source = read_transcript_source(path, owner=owner)
+    incomplete = source.incomplete_trailing_row
+    blocks = _rows_to_blocks(source.rows, gap_s=gap_s, owner=owner)
     # A partially written row may extend the last parsed block. Earlier blocks
     # already have a complete successor establishing their idle boundary.
     candidates = blocks[:-1] if incomplete else blocks
