@@ -235,7 +235,9 @@ def test_execute_gptme_sends_the_prompt_text(tmp_path, monkeypatch):
 
     def fake_run(cmd, **kwargs):
         words = shlex.split(cmd[-1])  # the line that bash runs
-        included.extend(Path(w[1:]).read_text() for w in words if w.startswith("@"))
+        included.extend(
+            Path(w[1:]).read_text(encoding="utf-8") for w in words if w.startswith("@")
+        )
         return _FinishedPopen()
 
     monkeypatch.setattr(execution_mod.subprocess, "Popen", fake_run)

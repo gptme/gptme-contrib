@@ -248,7 +248,8 @@ def run_generation(
         # the tree's own .gitattributes
         (repo / ".git" / "info").mkdir(exist_ok=True)
         (repo / ".git" / "info" / "attributes").write_text(
-            "* -text -eol -ident -filter -working-tree-encoding\n"
+            "* -text -eol -ident -filter -working-tree-encoding\n",
+            encoding="utf-8",
         )
         # -f: the export is the tracked tree, so a tracked file that .gitignore also
         # matches must still be in the baseline, or edits to it read as no-change
