@@ -171,7 +171,8 @@ def test_discover_lists_packages_to_typecheck(
     )
     steps = workflow["jobs"]["discover"]["steps"]
     script = next(s["run"] for s in steps if s.get("id") == "discover")
-    output = tmp_path / "output"
+    script = script.replace("/tmp/all_packages", "all_packages")
+    output = repo / "output"
     subprocess.run(
         [
             "bash",
@@ -185,7 +186,7 @@ def test_discover_lists_packages_to_typecheck(
             "GITHUB_EVENT_NAME": event,
             "BASE_REF": "master",
             "MERGE_GROUP_BASE": "refs/remotes/origin/master",
-            "GITHUB_OUTPUT": str(output),
+            "GITHUB_OUTPUT": "output",
         },
         check=True,
         capture_output=True,
@@ -229,7 +230,8 @@ def test_shared_config_pr_typechecks_every_package(
     )
     steps = workflow["jobs"]["discover"]["steps"]
     script = next(s["run"] for s in steps if s.get("id") == "discover")
-    output = tmp_path / "output"
+    script = script.replace("/tmp/all_packages", "all_packages")
+    output = repo / "output"
     subprocess.run(
         [
             "bash",
@@ -243,7 +245,7 @@ def test_shared_config_pr_typechecks_every_package(
             "GITHUB_EVENT_NAME": event,
             "BASE_REF": "master",
             "MERGE_GROUP_BASE": "refs/remotes/origin/master",
-            "GITHUB_OUTPUT": str(output),
+            "GITHUB_OUTPUT": "output",
         },
         check=True,
         capture_output=True,
