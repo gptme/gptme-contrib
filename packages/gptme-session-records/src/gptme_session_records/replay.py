@@ -15,12 +15,23 @@ ToolResultsMode = Literal["summary", "full", "hide"]
 logger = logging.getLogger(__name__)
 
 
+def match_session_id(records: list[SessionRecord], session_id: str) -> list[SessionRecord]:
+    """Records with exactly this ID, or else those whose ID starts with it.
+
+    Short IDs ("3ba4") and longer ones ("3ba4a760") share a store, so a full
+    short ID is often also a prefix of others.
+    """
+    return [r for r in records if r.session_id == session_id] or [
+        r for r in records if r.session_id.startswith(session_id)
+    ]
+
+
 def resolve_session_record_prefix(records: list[SessionRecord], prefix: str) -> SessionRecord:
     """Resolve a session record from a full ID or prefix."""
     if not prefix:
         raise ValueError("Session ID must not be empty.")
 
-    matches = [record for record in records if record.session_id.startswith(prefix)]
+    matches = match_session_id(records, prefix)
     if not matches:
         raise ValueError(
             f"No session found matching '{prefix}'. "

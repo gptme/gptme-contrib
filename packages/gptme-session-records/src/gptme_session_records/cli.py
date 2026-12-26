@@ -51,6 +51,7 @@ from .post_session import (
 )
 from .replay import (
     ToolResultsMode,
+    match_session_id,
     render_replay,
     resolve_replay_target,
     resolve_session_record_prefix,
@@ -1766,7 +1767,7 @@ def annotate(
             raise click.ClickException("No session records found in store.")
 
         # Resolve by prefix — short IDs like "a1b2" are common; IDs are lowercase hex
-        matches = [r for r in records if r.session_id.startswith(session_id)]
+        matches = match_session_id(records, session_id)
         if not matches:
             raise click.ClickException(
                 f"No session found with ID prefix {session_id!r}. "
@@ -3926,7 +3927,7 @@ def stamp_attempt_kind(ctx: click.Context, session_id: str, attempt_kind: str) -
     # store may hold duplicate rows for the same session_id (e.g. if
     # post_session() ran twice), and stamp_attempt_kind is designed to stamp
     # all of them; resolve_session_record_prefix would falsely raise on those.
-    matches = [r for r in records if r.session_id.startswith(session_id)]
+    matches = match_session_id(records, session_id)
     unique_ids = list(dict.fromkeys(r.session_id for r in matches))
     if not unique_ids:
         raise click.ClickException(

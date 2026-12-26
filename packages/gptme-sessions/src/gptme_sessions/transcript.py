@@ -256,9 +256,10 @@ _NATIVE_TOOL_RE = re.compile(
 )
 
 # Markdown fenced code block.  Group 1 = fence, 2 = lang tag, 3 = body.
-# The lang tag may contain spaces (e.g. "save path/to/file.py").
+# The lang tag may contain spaces (e.g. "save path/to/file.py"). The body may be
+# missing altogether: gptme's ``complete`` call is a fence with nothing in it.
 _FENCE_RE = re.compile(
-    r"^(`{3,})([\w][\w .\-/]*)?\n(.*?)\n\1[ \t]*$",
+    r"^(`{3,})([\w][\w .\-/]*)?\n(?:(.*?)\n)??\1[ \t]*$",
     re.DOTALL | re.MULTILINE,
 )
 
@@ -295,7 +296,8 @@ _LANG_TO_TOOL: dict[str, str] = {
     "python": "ipython",
 }
 
-# First-word lang tags that are known gptme tools.  Others are ignored.
+# First-word lang tags that are known gptme tools (the ``block_types`` of
+# ``gptme/tools/*.py``).  Others are ignored.
 _KNOWN_TOOL_LANGS: frozenset[str] = frozenset(
     {
         "shell",
@@ -310,6 +312,25 @@ _KNOWN_TOOL_LANGS: frozenset[str] = frozenset(
         "browser",
         "read",
         "gptme_tool",
+        "choice",
+        "clarify",
+        "complete",
+        "elicit",
+        "form",
+        "gh",
+        "hashline_edit",
+        "mcp",
+        "memory",
+        "morph",
+        "patch_many",
+        "progress",
+        "request_tool_change",
+        "restart",
+        "tmux",
+        "todo",
+        "vent",
+        "watch",
+        "yield",
     }
 )
 

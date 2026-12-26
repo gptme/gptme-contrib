@@ -309,6 +309,41 @@ class TestNormalizeGptme:
         results = [m for m in norm if m.role == "tool_result"]
         assert len(results) == 1
 
+    @pytest.mark.parametrize(
+        ("block", "tool", "body"),
+        [
+            ("```complete\n```", "complete", ""),
+            ("```gh\npr view 1\n```", "gh", "pr view 1"),
+            ("```vent\nstuck\n```", "vent", "stuck"),
+        ],
+    )
+    def test_markdown_other_tools(self, block: str, tool: str, body: str):
+        """Tools beyond shell and file edits count too, with or without a body."""
+        records = [
+            {
+                "role": "assistant",
+                "content": f"Before.\n{block}\nAfter.",
+                "timestamp": "2026-03-01T10:00:00+00:00",
+            },
+        ]
+        norm = _normalize_gptme(records)
+        assert [(m.tool_name, m.tool_input) for m in norm if m.tool_name] == [
+            (tool, {"content": body})
+        ]
+        assert [m.content for m in norm if not m.tool_name] == ["Before.", "After."]
+
+    def test_empty_fence_does_not_swallow_the_next_call(self):
+        """An empty block ends at its own closing fence."""
+        records = [
+            {
+                "role": "assistant",
+                "content": "```txt\n```\n```shell\nls\n```",
+                "timestamp": "2026-03-01T10:00:00+00:00",
+            },
+        ]
+        norm = _normalize_gptme(records)
+        assert [m.tool_name for m in norm if m.tool_name] == ["shell"]
+
     def test_markdown_bash_alias(self):
         """```bash maps to tool_name='shell'."""
         records = [

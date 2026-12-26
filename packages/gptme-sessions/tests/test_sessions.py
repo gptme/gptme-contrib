@@ -8167,6 +8167,27 @@ def test_show_ambiguous_prefix_exits_nonzero(tmp_path: Path, capsys, monkeypatch
     assert "Ambiguous prefix" in captured.err
 
 
+@pytest.mark.parametrize(
+    "command",
+    [["show"], ["annotate", "--category", "code"], ["stamp-attempt-kind", "infra_retry"]],
+)
+def test_exact_id_wins_over_longer_ids(tmp_path: Path, command: list[str]):
+    """A full short ID is not ambiguous because a longer ID starts with it."""
+    from click.testing import CliRunner
+
+    from gptme_sessions import SessionRecord, SessionStore
+    from gptme_sessions.cli import cli
+
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(SessionRecord(session_id="abcd1234", harness="codex"))
+    store.append(SessionRecord(session_id="abcd", harness="gptme"))
+
+    name, *options = command
+    result = CliRunner().invoke(cli, ["--sessions-dir", str(tmp_path), name, "abcd", *options])
+    assert result.exit_code == 0, result.output
+    assert "abcd1234" not in result.output
+
+
 def test_show_json_output(tmp_path: Path, capsys, monkeypatch):
     """show --json outputs valid JSON with all session fields."""
     import sys
