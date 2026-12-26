@@ -134,7 +134,12 @@ Windows):
 
 There is no CLI for this yet; use the Python API. `index_all_sessions` is
 incremental (already-indexed paths are skipped), so it is safe to re-run from
-a cron job or timer:
+a cron job or timer. Parser upgrades do not rewrite existing rows. To apply the
+shared parent-view filtering to an older index, build a **new database path**
+with the API below, verify its search results, then point `--sessions-db` at it.
+Keep the old database as a backup; no automatic deletion or migration runs.
+This is required to remove child/replayed content already indexed by older
+versions, not just to ingest new sessions:
 
 ```python
 from pathlib import Path
