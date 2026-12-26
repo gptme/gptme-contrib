@@ -155,7 +155,7 @@ class DeltaReviewer:
                 raise ReviewerError(f"Delta {delta_id} has already been applied")
             raise ReviewerError(f"Delta {delta_id} not found in pending/")
 
-        delta: dict = json.loads(delta_path.read_text())
+        delta: dict = json.loads(delta_path.read_text(encoding="utf-8"))
         return delta
 
     def list_pending_deltas(self) -> list[str]:
@@ -170,12 +170,12 @@ class DeltaReviewer:
         # Try direct path first
         lesson_path = self.lessons_dir / f"{lesson_id}.md"
         if lesson_path.exists():
-            return lesson_path.read_text()
+            return lesson_path.read_text(encoding="utf-8")
 
         # Try searching by filename
         name = lesson_id.split("/")[-1] if "/" in lesson_id else lesson_id
         for path in self.lessons_dir.rglob(f"{name}.md"):
-            return path.read_text()
+            return path.read_text(encoding="utf-8")
 
         return None
 
@@ -422,7 +422,7 @@ class DeltaReviewer:
             "auto_approved": result.auto_approved,
         }
 
-        review_path.write_text(json.dumps(review_dict, indent=2))
+        review_path.write_text(json.dumps(review_dict, indent=2), encoding="utf-8")
         logger.info(f"Saved review to {review_path}")
         return review_path
 
@@ -437,11 +437,11 @@ class DeltaReviewer:
             raise ReviewerError(f"Delta {delta_id} not found in pending/")
 
         # Load, update status, and save
-        delta = json.loads(pending_path.read_text())
+        delta = json.loads(pending_path.read_text(encoding="utf-8"))
         delta["review_status"] = "approved"
         delta["approved_at"] = datetime.now(timezone.utc).isoformat()
 
-        approved_path.write_text(json.dumps(delta, indent=2))
+        approved_path.write_text(json.dumps(delta, indent=2), encoding="utf-8")
         pending_path.unlink()
 
         logger.info(f"Moved delta {delta_id} to approved/")
@@ -458,12 +458,12 @@ class DeltaReviewer:
             raise ReviewerError(f"Delta {delta_id} not found in pending/")
 
         # Load, update status, and save
-        delta = json.loads(pending_path.read_text())
+        delta = json.loads(pending_path.read_text(encoding="utf-8"))
         delta["review_status"] = "rejected"
         delta["rejected_at"] = datetime.now(timezone.utc).isoformat()
         delta["rejection_reason"] = reason
 
-        rejected_path.write_text(json.dumps(delta, indent=2))
+        rejected_path.write_text(json.dumps(delta, indent=2), encoding="utf-8")
         pending_path.unlink()
 
         logger.info(f"Moved delta {delta_id} to rejected/")

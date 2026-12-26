@@ -103,9 +103,9 @@ class BaseRunLoop(ABC):
         """Load backoff state from disk."""
         if self._backoff_state_file.exists():
             try:
-                data: dict[str, Any] = json.loads(self._backoff_state_file.read_text())
-                return data
-            except (json.JSONDecodeError, OSError):
+                data = json.loads(self._backoff_state_file.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+            except (OSError, ValueError):  # JSON and UTF-8 decode errors
                 return {}
         return {}
 

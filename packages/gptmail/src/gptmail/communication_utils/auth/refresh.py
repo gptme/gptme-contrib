@@ -36,7 +36,7 @@ def token_refresh_lock(env_path: Path):
     """
     lock_path = env_path.parent / ".twitter-oauth-refresh.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "w") as lock_file:
+    with open(lock_path, "w", encoding="utf-8") as lock_file:
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             yield

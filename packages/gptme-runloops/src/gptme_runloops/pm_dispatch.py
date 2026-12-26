@@ -748,7 +748,7 @@ class DispatchLedger:
         if not self.path.exists():
             return []
         entries: list[LedgerEntry] = []
-        with open(self.path) as f:
+        with open(self.path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -1368,7 +1368,7 @@ def _slot_in_cooldown(slot_safe: str, cooldown_secs: int, cooldown_dir: Path) ->
         return False
     marker = cooldown_dir / f"{slot_safe}.ts"
     try:
-        last = int(marker.read_text().strip())
+        last = int(marker.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return False
     return (int(time.time()) - last) < cooldown_secs
@@ -1384,7 +1384,9 @@ def _write_slot_dispatch_marker(slot_safe: str, cooldown_dir: Path) -> bool:
     """
     try:
         cooldown_dir.mkdir(parents=True, exist_ok=True)
-        (cooldown_dir / f"{slot_safe}.ts").write_text(str(int(time.time())))
+        (cooldown_dir / f"{slot_safe}.ts").write_text(
+            str(int(time.time())), encoding="utf-8"
+        )
         return True
     except OSError as e:
         logger.warning("Failed to write dispatch marker for %s: %s", slot_safe, e)
@@ -1413,7 +1415,9 @@ def _item_slot_safe(data: dict[str, Any]) -> str:
 def _last_dispatch_epoch(slot_safe: str, cooldown_dir: Path) -> int:
     """Epoch of the slot's last dispatch, 0 when never dispatched / unreadable."""
     try:
-        return int((cooldown_dir / f"{slot_safe}.ts").read_text().strip())
+        return int(
+            (cooldown_dir / f"{slot_safe}.ts").read_text(encoding="utf-8").strip()
+        )
     except (OSError, ValueError):
         return 0
 
@@ -1886,7 +1890,7 @@ def _records_aggregate_main(argv: list[str]) -> int:
     if records_dir.is_dir():
         for path in sorted(records_dir.glob("*.json")):
             try:
-                records.append(json.loads(path.read_text()))
+                records.append(json.loads(path.read_text(encoding="utf-8")))
             except (json.JSONDecodeError, UnicodeDecodeError):
                 continue
     print(json.dumps(records, ensure_ascii=False))
@@ -1938,10 +1942,14 @@ def main() -> None:
     slow_path = Path(argv[1])
     _partition_jsonl_io(fast_path, slow_path)
     fast_count = (
-        len(fast_path.read_text().splitlines()) if fast_path.stat().st_size else 0
+        len(fast_path.read_text(encoding="utf-8").splitlines())
+        if fast_path.stat().st_size
+        else 0
     )
     slow_count = (
-        len(slow_path.read_text().splitlines()) if slow_path.stat().st_size else 0
+        len(slow_path.read_text(encoding="utf-8").splitlines())
+        if slow_path.stat().st_size
+        else 0
     )
     print(
         f"Dispatched: {fast_count} fast + {slow_count} slow = {fast_count + slow_count} total",

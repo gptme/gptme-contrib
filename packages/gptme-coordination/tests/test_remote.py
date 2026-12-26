@@ -218,7 +218,9 @@ def test_cli_serve_round_trip(
     import io
 
     req = json.dumps({"op": "claim", "key": KEY, "agent": "bob-laptop"}).encode()
-    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(req)))
+    monkeypatch.setattr(
+        "sys.stdin", io.TextIOWrapper(io.BytesIO(req), encoding="utf-8")
+    )
     assert cli.main(["--db", str(db), "claim-serve"]) == 0
     assert json.loads(capsys.readouterr().out)["holder"] == "bob-laptop"
     assert (

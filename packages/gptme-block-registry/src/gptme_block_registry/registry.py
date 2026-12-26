@@ -103,7 +103,7 @@ class BlockRegistry:
             # on the Python version (raises up to 3.13, silently False on 3.14).
             if not stat.S_ISREG(check.path.stat().st_mode):
                 return False, None, None
-            raw = check.path.read_text(errors="replace")
+            raw = check.path.read_text(errors="replace", encoding="utf-8")
         except (FileNotFoundError, NotADirectoryError, ValueError):
             return False, None, None
         except OSError as exc:

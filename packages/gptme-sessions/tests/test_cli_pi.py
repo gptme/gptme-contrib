@@ -660,7 +660,7 @@ def test_sync_pi_extractor_time_append_keeps_pre_read_revision(tmp_path: Path, m
         nonlocal revision_during_extract
         result = real_extract(path)
         revision_during_extract = cli_module._trajectory_revision(path)
-        path.write_text("".join(fixture_lines))
+        path.write_text("".join(fixture_lines), encoding="utf-8")
         return result
 
     monkeypatch.setattr("gptme_sessions.cli.extract_from_path", append_after_extract)

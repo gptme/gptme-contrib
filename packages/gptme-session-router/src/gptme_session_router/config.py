@@ -55,7 +55,7 @@ def api_key() -> str:
         return key
     for path in GPTME_CONFIGS:
         try:
-            data = tomllib.loads(path.read_text())
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         key = (data.get("env") or {}).get("ANTHROPIC_API_KEY")

@@ -219,8 +219,8 @@ def load_prices(path: Path | None = None) -> dict[str, dict[str, tuple[float, fl
     if path is None:
         return {}
     try:
-        raw = tomllib.loads(path.read_text())
-    except (OSError, tomllib.TOMLDecodeError):
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return {}
     out: dict[str, dict[str, tuple[float, float]]] = {}
     for backend, models in (raw.get("prices") or {}).items():

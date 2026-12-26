@@ -41,7 +41,11 @@ def main(argv: list[str]) -> int:
         return 2
 
     log_path = Path(argv[1])
-    text = log_path.read_text(errors="replace") if log_path.exists() else ""
+    text = (
+        log_path.read_text(encoding="utf-8", errors="replace")
+        if log_path.exists()
+        else ""
+    )
     parsed = parse_fields(text)
 
     if len(argv) == 3:

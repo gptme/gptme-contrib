@@ -614,7 +614,7 @@ def _load_from_note(
     caller: str | None = None,
 ) -> tuple[str, str, float] | None:
     try:
-        note = json.loads(note_path.read_text())
+        note = json.loads(note_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return _validate_note(note, current, workspace=workspace, caller=caller)
@@ -647,8 +647,10 @@ def _load_from_history(
 def _load_legacy(state: Path, current: datetime) -> tuple[str, str, float] | None:
     """Fall back to the old standup-specific files."""
     try:
-        stamp = json.loads((state / "voice-calls" / _LEGACY_STAMP_FILE).read_text())
-        brief = json.loads((state / _LEGACY_BRIEF_FILE).read_text())
+        stamp = json.loads(
+            (state / "voice-calls" / _LEGACY_STAMP_FILE).read_text(encoding="utf-8")
+        )
+        brief = json.loads((state / _LEGACY_BRIEF_FILE).read_text(encoding="utf-8"))
         if not isinstance(stamp, dict) or not isinstance(brief, dict):
             return None
         sid = stamp.get("sid")

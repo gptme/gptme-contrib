@@ -2963,7 +2963,7 @@ def _load_commit_trailers(path: Path | None) -> dict[str, list[str]] | None:
     if path is None:
         return None
     try:
-        raw = json.loads(path.read_text())
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         raise click.BadParameter(
             f"cannot read JSON from {path}: {e}", param_hint="--commit-trailers"

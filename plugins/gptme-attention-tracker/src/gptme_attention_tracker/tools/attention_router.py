@@ -100,7 +100,7 @@ def _load_state() -> AttentionState:
     """Load state from file or create new."""
     if STATE_FILE.exists():
         try:
-            with open(STATE_FILE) as f:
+            with open(STATE_FILE, encoding="utf-8") as f:
                 data = json.load(f)
             return AttentionState.from_dict(data)
         except (json.JSONDecodeError, KeyError) as e:
@@ -112,7 +112,7 @@ def _save_state() -> None:
     """Persist state to file."""
     state = _get_state()
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(STATE_FILE, "w") as f:
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state.to_dict(), f, indent=2)
 
 

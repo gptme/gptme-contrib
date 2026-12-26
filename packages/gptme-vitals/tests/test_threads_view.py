@@ -299,7 +299,7 @@ def test_replace_failure_keeps_the_previous_file_and_cleans_temporary_output(
 
     def fail_replace(source: Any, destination: Any) -> None:
         assert Path(destination) == target
-        assert Path(source).read_text() != "old complete page"
+        assert Path(source).read_text(encoding="utf-8") != "old complete page"
         assert target.read_text() == "old complete page"
         raise OSError("injected replace failure")
 

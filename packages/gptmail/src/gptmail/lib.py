@@ -707,7 +707,7 @@ class AgentEmail:
 
         # Initialize processed state file if it doesn't exist
         if not self.processed_state_file.exists():
-            self.processed_state_file.write_text("")
+            self.processed_state_file.write_text("", encoding="utf-8")
 
     def _tracked_state(self, message_id: str) -> MessageInfo | None:
         """The recorded state, also under the key that earlier versions used."""
@@ -802,7 +802,7 @@ class AgentEmail:
         replied: set[str] = set()
         for sent_file in (self.email_dir / "sent").glob("*.md"):
             try:
-                headers, _body = self._markdown_to_email(sent_file.read_text())
+                headers, _body = self._markdown_to_email(sent_file.read_text(encoding="utf-8"))
             except Exception:
                 continue
             value = headers.get("In-Reply-To", "").strip()
@@ -854,7 +854,7 @@ class AgentEmail:
 
             for email_file in folder_dir.glob("*.md"):
                 try:
-                    content = email_file.read_text()
+                    content = email_file.read_text(encoding="utf-8")
 
                     # Parse the header block only. A "To:" line in a forwarded
                     # body is not delivery evidence.
@@ -1269,7 +1269,7 @@ class AgentEmail:
         """
         originals = (self.email_dir / folder / filename for folder in self._MESSAGE_FOLDERS)
         return any(
-            not _same_stored_message(path.read_text(), content)
+            not _same_stored_message(path.read_text(encoding="utf-8"), content)
             for path in originals
             if path.is_file()
         )
@@ -1399,7 +1399,7 @@ class AgentEmail:
                 raise ValueError(f"Draft not found: {message_id}")
             # Draft editors do not take the send lock. Use this same snapshot
             # for the lock key, delivery, sent archive, and reply bookkeeping.
-            content = draft_path.read_text()
+            content = draft_path.read_text(encoding="utf-8")
             headers, _ = self._markdown_to_email(content)
             in_reply_to = headers.get("In-Reply-To", "").strip()
             if not in_reply_to:
@@ -1684,7 +1684,9 @@ class AgentEmail:
             logger.warning("Failed to remove sent draft %s: %s", draft_path, e)
         else:
             try:
-                pending_content: str | None = pending_path.read_text(errors="replace")
+                pending_content: str | None = pending_path.read_text(
+                    encoding="utf-8", errors="replace"
+                )
             except OSError as e:
                 pending_content = None
                 logger.warning("Failed to re-read draft %s: %s", draft_path, e)
@@ -1891,7 +1893,7 @@ class AgentEmail:
 
         messages = []
         for file_path in folder_path.glob("*.md"):
-            content = file_path.read_text()
+            content = file_path.read_text(encoding="utf-8")
 
             # Read the header block only: a "Subject:" or "Date:" line in the
             # body is not this message's header.
@@ -1933,7 +1935,7 @@ class AgentEmail:
         for folder in folders:
             path = self.email_dir / folder / filename
             if path.exists():
-                message_content = path.read_text()
+                message_content = path.read_text(encoding="utf-8")
                 break
 
         if not message_content:
@@ -2063,7 +2065,7 @@ class AgentEmail:
 
             for email_file in folder_path.glob("*.md"):
                 try:
-                    content = email_file.read_text()
+                    content = email_file.read_text(encoding="utf-8")
                     headers, _ = self._markdown_to_email(content)
 
                     in_reply_to = headers.get("In-Reply-To", "").strip().strip("<>")
@@ -2293,7 +2295,7 @@ class AgentEmail:
 
         for existing_file in folder_path.glob("*.md"):
             try:
-                content = existing_file.read_text()
+                content = existing_file.read_text(encoding="utf-8")
                 headers, existing_body = self._markdown_to_email(content)
 
                 # Extract key metadata for comparison
@@ -2552,7 +2554,7 @@ class AgentEmail:
             import json
 
             try:
-                data = json.loads(state_path.read_text())
+                data = json.loads(state_path.read_text(encoding="utf-8"))
             except (ValueError, OSError):
                 # ValueError covers JSONDecodeError and UnicodeDecodeError.
                 return set()
@@ -2897,7 +2899,7 @@ class AgentEmail:
         for md_file in source_dir.glob("*.md"):
             try:
                 # Read markdown content
-                content = md_file.read_text()
+                content = md_file.read_text(encoding="utf-8")
 
                 # Generate unique maildir filename
                 # Format: <timestamp>.<unique>.<hostname>:2,<flags>
@@ -2970,7 +2972,7 @@ class AgentEmail:
 
                 try:
                     # Read maildir content
-                    content = maildir_file.read_text()
+                    content = maildir_file.read_text(encoding="utf-8")
 
                     # Parse to extract Message-ID
                     # Split headers and body

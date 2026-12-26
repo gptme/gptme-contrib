@@ -37,7 +37,7 @@ def read_state(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise SystemExit(f"invalid gate state JSON at {path}: {exc}") from exc
     if not isinstance(data, dict):
@@ -47,7 +47,9 @@ def read_state(path: Path) -> dict[str, Any]:
 
 def write_state(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    path.write_text(
+        json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
 def split_paths(value: str) -> list[str]:
@@ -75,7 +77,7 @@ def inbox_triggers(workspace: Path, inbox_paths: list[str]) -> list[str]:
     reasons: list[str] = []
     for path in iter_inbox_files(workspace, inbox_paths):
         try:
-            text = path.read_text(errors="replace")[:8192].lower()
+            text = path.read_text(errors="replace", encoding="utf-8")[:8192].lower()
         except OSError:
             continue
         if (

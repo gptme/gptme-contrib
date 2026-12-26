@@ -773,7 +773,7 @@ def run_cmd(
     from gptme_runloops.utils.run_once import ResumeNotSupportedError
 
     if prompt_file:
-        prompt = prompt_file.read_text()
+        prompt = prompt_file.read_text(encoding="utf-8")
     if not prompt:
         raise click.UsageError("PROMPT or --prompt-file is required")
     executor = get_executor(backend)
@@ -799,7 +799,9 @@ def run_cmd(
     if resume and not result.agent_output and not result.timed_out:
         if on_resume_failure == "fresh":
             fresh_prompt = (
-                fallback_prompt_file.read_text() if fallback_prompt_file else prompt
+                fallback_prompt_file.read_text(encoding="utf-8")
+                if fallback_prompt_file
+                else prompt
             )
             failure = result.result
             result = _once(fresh_prompt, None)

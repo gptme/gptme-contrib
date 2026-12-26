@@ -89,7 +89,7 @@ def load_search_history(
         return []
 
     try:
-        with open(cache_path) as f:
+        with open(cache_path, encoding="utf-8") as f:
             data = json_lib.load(f)
         return [SearchHistoryEntry(**entry) for entry in data]
     except (json_lib.JSONDecodeError, TypeError):
@@ -125,7 +125,7 @@ def save_to_search_history(
     history = history[-max_entries:]
 
     # Save to file
-    with open(history_path, "w") as f:
+    with open(history_path, "w", encoding="utf-8") as f:
         json_lib.dump(
             [
                 {
@@ -362,7 +362,7 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
         console.print(f"[red]Error: Config file not found: {config_path}[/red]")
         sys.exit(1)
 
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         config: dict[str, Any] = yaml.safe_load(f)
         return config
 

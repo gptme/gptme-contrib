@@ -30,7 +30,7 @@ def _write_stale_cache(
     data.setdefault("_ok", True)
     if read_at is not None:
         data["_read_at"] = read_at.isoformat()
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data), encoding="utf-8")
     old = time.time() - age_s
     os.utime(path, (old, old))
 

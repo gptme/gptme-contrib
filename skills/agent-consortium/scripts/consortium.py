@@ -66,7 +66,7 @@ def cmd_panes(_: argparse.Namespace) -> int:
 
 
 def cmd_send(a: argparse.Namespace) -> int:
-    text = Path(a.file).read_text() if a.file else a.text
+    text = Path(a.file).read_text(encoding="utf-8") if a.file else a.text
     if not text:
         print("nothing to send", file=sys.stderr)
         return 2
@@ -78,7 +78,9 @@ def cmd_send(a: argparse.Namespace) -> int:
             f" When you are completely finished, end your reply with a line that is"
             f" exactly the word DONE, a dash, and the id {nonce}, with no spaces."
         )
-        state_file(a.pane).write_text(json.dumps({"marker": f"DONE-{nonce}"}))
+        state_file(a.pane).write_text(
+            json.dumps({"marker": f"DONE-{nonce}"}), encoding="utf-8"
+        )
         print(f"marker: DONE-{nonce}")
     else:
         # A stale marker from an earlier send must not satisfy a later wait.
@@ -112,7 +114,7 @@ def marker_for(pane: str, override: str | None) -> str:
         raise SystemExit(
             f"no recorded marker for {pane}: send through this script or pass --marker"
         )
-    marker: str = json.loads(f.read_text())["marker"]
+    marker: str = json.loads(f.read_text(encoding="utf-8"))["marker"]
     return marker
 
 

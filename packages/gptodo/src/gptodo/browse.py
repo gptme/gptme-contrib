@@ -147,19 +147,22 @@ def write_browse_scripts(state_dir: str | Path, repo_root: Path) -> None:
     Path(sd, "edit-task.sh").write_text(
         f"""#!/bin/sh
 exec "${{EDITOR:-nano}}" "{rr}/tasks/$1.md" </dev/tty >/dev/tty 2>/dev/tty
-"""
+""",
+        encoding="utf-8",
     )
 
     Path(sd, "git-blame.sh").write_text(
         f"""#!/bin/sh
 git -C "{rr}" blame --date=short -- "tasks/$1.md"
-"""
+""",
+        encoding="utf-8",
     )
 
     Path(sd, "git-log.sh").write_text(
         f"""#!/bin/sh
 git -C "{rr}" log --follow --oneline --color -- "tasks/$1.md"
-"""
+""",
+        encoding="utf-8",
     )
 
     # Reload: reads state files and calls browse-list with appropriate args
@@ -178,7 +181,8 @@ if [ -n "$project" ]; then
     set -- "$@" --project "$project"
 fi
 gptodo browse-list "$@"
-"""
+""",
+        encoding="utf-8",
     )
 
     # Sort picker: sub-fzf to choose sort mode
@@ -186,7 +190,8 @@ gptodo browse-list "$@"
         f"""#!/bin/sh
 choice=$(printf 'date\\npriority\\nmodified\\nname' | fzf --no-sort --header 'Sort by:')
 [ -n "$choice" ] && printf '%s' "$choice" > "{sd}/sort"
-"""
+""",
+        encoding="utf-8",
     )
 
     # Filter picker: sub-fzf to choose state filter
@@ -205,7 +210,8 @@ case "$choice" in
   "waiting"*) printf 'waiting' > "{sd}/state";;
   "ready for review"*) printf 'ready_for_review' > "{sd}/state";;
 esac
-"""
+""",
+        encoding="utf-8",
     )
 
     # State change: sub-fzf to pick new state, then call gptodo edit
@@ -214,7 +220,8 @@ esac
 choice=$(printf 'backlog\\nsomeday\\ndraft\\ntodo\\nactive\\nwaiting\\nready_for_review\\ndone\\ncancelled' \\
   | fzf --no-sort --header 'Set state to:')
 [ -n "$choice" ] && gptodo edit "$1" --set state "$choice"
-"""
+""",
+        encoding="utf-8",
     )
 
     # Command palette: discoverable menu of all actions
@@ -280,7 +287,8 @@ case "$action" in
   "Git blame") sh "{sd}/git-blame.sh" "$task" | ${{PAGER:-less}};;
   "Git log"*) sh "{sd}/git-log.sh" "$task" | ${{PAGER:-less -R}};;
 esac
-"""
+""",
+        encoding="utf-8",
     )
 
 
@@ -318,13 +326,13 @@ def browse_fzf(
 
     with tempfile.TemporaryDirectory(prefix="gptodo-browse-") as state_dir:
         # Write initial state to temp files
-        Path(state_dir, "sort").write_text("date")
+        Path(state_dir, "sort").write_text("date", encoding="utf-8")
         if show_all:
-            Path(state_dir, "state").write_text("all")
+            Path(state_dir, "state").write_text("all", encoding="utf-8")
         elif filter_state:
-            Path(state_dir, "state").write_text(filter_state)
+            Path(state_dir, "state").write_text(filter_state, encoding="utf-8")
         if project:
-            Path(state_dir, "project").write_text(project)
+            Path(state_dir, "project").write_text(project, encoding="utf-8")
 
         # Write helper scripts
         write_browse_scripts(state_dir, repo_root)

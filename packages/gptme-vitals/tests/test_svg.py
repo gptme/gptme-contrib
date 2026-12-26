@@ -79,7 +79,7 @@ def test_palette_values_cannot_inject_svg_attributes(renderer):
 
 
 def test_svg_module_imports_only_stdlib():
-    tree = ast.parse(SVG_PATH.read_text())
+    tree = ast.parse(SVG_PATH.read_text(encoding="utf-8"))
     roots: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

@@ -30,7 +30,7 @@ def stream(path: Path, session_id: str) -> Path:
             "usage": {"input_tokens": 100, "output_tokens": 20},
         },
     ]
-    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
     return path
 
 

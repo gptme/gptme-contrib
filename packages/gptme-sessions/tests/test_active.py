@@ -383,7 +383,7 @@ def test_locked_gptme_conversations_reads_lock_fds(tmp_path: Path) -> None:
     (tmp_path / "no-conv").mkdir()
     stray = tmp_path / "no-conv" / ".lock"
     stray.write_text("")
-    with open(lock) as held, open(stray) as held_stray:
+    with open(lock, encoding="utf-8") as held, open(stray, encoding="utf-8") as held_stray:
         assert held and held_stray
         assert act._locked_gptme_conversations(os.getpid()) == [conv]
 

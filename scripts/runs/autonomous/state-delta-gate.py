@@ -67,7 +67,7 @@ def _parse_dt(value: object) -> datetime | None:
 
 def _read_state(state_file: Path) -> dict:
     try:
-        raw = json.loads(state_file.read_text())
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     if not isinstance(raw, dict):
@@ -88,7 +88,7 @@ def _write_state(state_file: Path, state: dict) -> None:
     tmp: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            "w", dir=state_file.parent, delete=False, suffix=".tmp"
+            "w", dir=state_file.parent, delete=False, suffix=".tmp", encoding="utf-8"
         ) as tf:
             tmp = tf.name
             tf.write(data)
@@ -189,7 +189,7 @@ def _record(args: argparse.Namespace, *, productive: bool) -> int:
         # Lock a stable sidecar, not the JSON inode replaced by _write_state.
         # Never unlink it: waiting writers must all acquire the same lock.
         lock_file = state_file.with_name(state_file.name + ".lock")
-        with lock_file.open("a") as lock:
+        with lock_file.open("a", encoding="utf-8") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             state = _read_state(state_file)
             old_streak = state.get("noop_only_streak", 0)

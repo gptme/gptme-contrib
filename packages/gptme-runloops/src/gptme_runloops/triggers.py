@@ -175,7 +175,7 @@ def load_state(path: str | Path) -> TriggerState:
     """
     p = Path(path)
     try:
-        return TriggerState.from_dict(json.loads(p.read_text()))
+        return TriggerState.from_dict(json.loads(p.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return TriggerState()
 

@@ -84,7 +84,9 @@ def rows(name="operator", *, polling=False):
 
 def queues():
     return list((REG / "inbox").glob("*/*/*.json")) + [
-        p for p in LOGS.glob("*/prompt-queue.jsonl") if p.read_text().strip()
+        p
+        for p in LOGS.glob("*/prompt-queue.jsonl")
+        if p.read_text(encoding="utf-8").strip()
     ]
 
 
@@ -108,7 +110,7 @@ def setup():
             "other owner visible",
         )
         try:
-            (path / "amber/conversation.jsonl").read_text()
+            (path / "amber/conversation.jsonl").read_text(encoding="utf-8")
         except PermissionError:
             continue
         raise AssertionError("other owner readable")
@@ -163,7 +165,8 @@ async def start(proc, api):
             (LOGS / name / "conversation.jsonl").write_text(
                 "".join(
                     json.dumps(Message(**m).to_dict()) + "\n" for m in body["messages"]
-                )
+                ),
+                encoding="utf-8",
             )
             continue
         res = await api.put(f"conversations/{name}", json=body)
@@ -207,7 +210,8 @@ async def start(proc, api):
                         ),
                     )
                 )
-                + "\n"
+                + "\n",
+                encoding="utf-8",
             )
             row = dict(
                 harness="codex",
@@ -219,7 +223,7 @@ async def start(proc, api):
                 transcript_path=str(transcript),
                 status="idle",
             )
-            (directory / f"{name}.json").write_text(json.dumps(row))
+            (directory / f"{name}.json").write_text(json.dumps(row), encoding="utf-8")
         note("six synthetic registry entries; five enrolled")
     from gptme.peers import list_peers
 
@@ -333,7 +337,7 @@ async def drive(browser, token):
             path = REG / "registry/codex/amber.json"
             row = json.loads(path.read_bytes())
             row["started_at"] += 1
-            path.write_text(json.dumps(row))
+            path.write_text(json.dumps(row), encoding="utf-8")
         await panel.get_by_role("button", name="Queue message").click()
         expected = "Draft expired" if STALE else "Queued"
         await panel.get_by_text(expected, exact=True).wait_for()
@@ -374,7 +378,7 @@ async def drive(browser, token):
             len(queues()) == 1 and queues()[0].parent == REG / "inbox/codex/amber",
             "wrong hook inbox",
         )
-        receipt = json.loads(queues()[0].read_text())
+        receipt = json.loads(queues()[0].read_text(encoding="utf-8"))
         check(
             receipt["sender"] == "voice-operator"
             and receipt["message"] == "green light"
@@ -392,7 +396,7 @@ async def drive(browser, token):
         )
         return
     check(queues() == [LOGS / "amber/prompt-queue.jsonl"], "wrong target")
-    receipt = json.loads(queues()[0].read_text())
+    receipt = json.loads(queues()[0].read_text(encoding="utf-8"))
     check(
         receipt.get("peer_sender") == "operator"
         and receipt.get("peer_message_id")
@@ -450,7 +454,7 @@ async def run():
         "--model",
         MODEL,
     ]
-    with open("server.log", "w") as stream:
+    with open("server.log", "w", encoding="utf-8") as stream:
         proc = subprocess.Popen(
             cmd,
             env=env,

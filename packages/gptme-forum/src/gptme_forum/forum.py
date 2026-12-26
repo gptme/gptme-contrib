@@ -288,7 +288,7 @@ class Comment:
 
     @classmethod
     def from_file(cls, path: Path) -> Comment:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         meta, body = _parse_frontmatter(text)
         date = _parse_date(meta.get("date"), path)
         return cls(
@@ -367,7 +367,7 @@ class Post:
 
     @classmethod
     def from_file(cls, path: Path, project: str) -> Post:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         meta, body = _parse_frontmatter(text)
         date = _parse_date(meta.get("date"), path)
         return cls(
@@ -556,7 +556,7 @@ class Forum:
         if state_file:
             _check_state_file(state_file)
         if state_file and state_file.exists():
-            since = parse_state_time(state_file.read_text())
+            since = parse_state_time(state_file.read_text(encoding="utf-8"))
         # Take the new cursor *before* scanning, so anything written while the
         # scan runs is reported next time instead of being marked read unseen.
         now = datetime.now(tz=timezone.utc)
@@ -564,7 +564,7 @@ class Forum:
         # Update state
         if state_file:
             state_file.parent.mkdir(parents=True, exist_ok=True)
-            state_file.write_text(now.isoformat())
+            state_file.write_text(now.isoformat(), encoding="utf-8")
         return results
 
     def digest(self, agent: str | None = None, since: datetime | None = None) -> dict:
@@ -610,12 +610,12 @@ class Forum:
         if state_file:
             _check_state_file(state_file)
         if state_file and state_file.exists():
-            since = parse_state_time(state_file.read_text())
+            since = parse_state_time(state_file.read_text(encoding="utf-8"))
         # Take the new cursor *before* scanning, so anything written while the
         # scan runs is reported next time instead of being marked read unseen.
         now = datetime.now(tz=timezone.utc)
         result = self.digest(agent=agent, since=since)
         if state_file:
             state_file.parent.mkdir(parents=True, exist_ok=True)
-            state_file.write_text(now.isoformat())
+            state_file.write_text(now.isoformat(), encoding="utf-8")
         return result

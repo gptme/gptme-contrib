@@ -22,7 +22,7 @@ def _failures(path: Path, names: list[str]) -> None:
         for name in names
         for i in range(core.PROVIDER_QUARANTINE_STRIKES)
     ]
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
 
 @pytest.mark.parametrize(

@@ -250,7 +250,7 @@ def last_release(workspace: Path, task: str) -> dict[str, Any] | None:
     path = workspace / "state/wait-resolutions.jsonl"
     latest = None
     try:
-        with path.open() as stream:
+        with path.open(encoding="utf-8") as stream:
             for line in stream:
                 row = _object(line)
                 if row.get("task_id") == task and row.get("ts"):
@@ -296,7 +296,7 @@ def append_start(workspace: Path, env: Mapping[str, str], cause: Mapping[str, An
     }
     path = workspace / "state/sessions/dispatch-starts.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as stream:
+    with path.open("a", encoding="utf-8") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         stream.write(json.dumps(row, sort_keys=True) + "\n")
         stream.flush()

@@ -2132,9 +2132,11 @@ def _post_session_fixture(
         make_record=lambda **kw: dict(kw),
         build_worker_result=fake_build_worker_result,
         write_worker_result=lambda path, manifest: Path(path).write_text(
-            json.dumps(manifest)
+            json.dumps(manifest), encoding="utf-8"
         ),
-        load_worker_result=lambda path: json.loads(Path(path).read_text()),
+        load_worker_result=lambda path: json.loads(
+            Path(path).read_text(encoding="utf-8")
+        ),
         append_latency_records=lambda **kw: latency_calls.append(kw),
         fetch_pr_snapshot=lambda repo, num: {
             "state": "MERGED",
@@ -2189,7 +2191,7 @@ def test_post_session_happy_path_composition(tmp_path) -> None:
 
     run_post_session(plan, item, outcome, config, hooks)
 
-    record = json.loads(Path(plan.record_file).read_text())
+    record = json.loads(Path(plan.record_file).read_text(encoding="utf-8"))
     assert record["harness"] == "claude-code"
     assert record["timeout_seconds"] == plan.timeout
     # PR-state diff folded in (fetch fake says MERGED, head advanced)
@@ -2239,7 +2241,7 @@ def test_post_session_fallback_on_post_session_failure(tmp_path) -> None:
     argv = legacy[0]["argv"]
     assert argv[argv.index("--outcome") + 1] == "failed"  # exit 3 → failed
     # Fallback record written via make_record
-    record = json.loads(Path(plan.record_file).read_text())
+    record = json.loads(Path(plan.record_file).read_text(encoding="utf-8"))
     assert record["outcome"] == "failed"
     assert record["exit_code"] == 3
     assert record["session_id"] == plan.session_id
@@ -2251,7 +2253,7 @@ def test_post_session_timeout_records_unknown(tmp_path) -> None:
     )
     hooks.post_session = None  # force the fallback path
     run_post_session(plan, item, outcome, config, hooks)
-    record = json.loads(Path(plan.record_file).read_text())
+    record = json.loads(Path(plan.record_file).read_text(encoding="utf-8"))
     # NOTE(parity): timeout (124) records as "unknown", not failed
     assert record["outcome"] == "unknown"
 
@@ -4526,7 +4528,7 @@ class TestFailedSessionEffectSignal:
         record_file = Path(plan.record_file)
         record_file.parent.mkdir(parents=True, exist_ok=True)
         # Record with no before/after PR snapshot (session died in 23s).
-        record_file.write_text(json.dumps({"outcome": "failed"}))
+        record_file.write_text(json.dumps({"outcome": "failed"}), encoding="utf-8")
         outcome = _make_outcome(exit_code=1)
         config = make_config(tmp_path)
         hooks = _make_hooks_with_handled_delivery(tmp_path)
@@ -4548,7 +4550,7 @@ class TestFailedSessionEffectSignal:
         plan = _make_plan_for_effect_test(tmp_path, item)
         record_file = Path(plan.record_file)
         record_file.parent.mkdir(parents=True, exist_ok=True)
-        record_file.write_text(json.dumps({"outcome": "productive"}))
+        record_file.write_text(json.dumps({"outcome": "productive"}), encoding="utf-8")
         outcome = _make_outcome(exit_code=0)
         config = make_config(tmp_path)
         hooks = _make_hooks_with_handled_delivery(tmp_path)
@@ -4565,7 +4567,7 @@ class TestFailedSessionEffectSignal:
         plan = _make_plan_for_effect_test(tmp_path, item)
         record_file = Path(plan.record_file)
         record_file.parent.mkdir(parents=True, exist_ok=True)
-        record_file.write_text(json.dumps({"outcome": "failed"}))
+        record_file.write_text(json.dumps({"outcome": "failed"}), encoding="utf-8")
         outcome = _make_outcome(exit_code=1)
         config = make_config(tmp_path)
         hooks = make_hooks()
@@ -4587,7 +4589,7 @@ class TestFailedSessionEffectSignal:
         plan = _make_plan_for_effect_test(tmp_path, item)
         record_file = Path(plan.record_file)
         record_file.parent.mkdir(parents=True, exist_ok=True)
-        record_file.write_text(json.dumps({"outcome": "failed"}))
+        record_file.write_text(json.dumps({"outcome": "failed"}), encoding="utf-8")
         # before snapshot captured before the session started
         before_snap = {"headRefOid": "abc123", "state": "OPEN", "mergeCommit": None}
         outcome = _make_outcome(exit_code=1, pr_before_json=json.dumps(before_snap))
@@ -4833,7 +4835,7 @@ def test_contributor_review_does_not_claim_suppressed_work_or_author_commits(
     )
     # The contributor changed the PR during our review; that is not our work.
     run_post_session(plan, item, outcome, config, hooks)
-    record = json.loads(Path(plan.record_file).read_text())
+    record = json.loads(Path(plan.record_file).read_text(encoding="utf-8"))
     assert record["deliverables"] == []
     assert latency_calls == []
 

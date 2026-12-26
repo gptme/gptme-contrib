@@ -321,7 +321,7 @@ def _load_state(path: Path | None) -> dict[str, object] | None:
     if path is None:
         return None
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     except ValueError as exc:
@@ -338,7 +338,7 @@ def _save_state(path: Path, state: dict[str, object]) -> None:
     """Write via temp file + rename so a killed run cannot truncate the state."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
     os.replace(tmp, path)
 
 

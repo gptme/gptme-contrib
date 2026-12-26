@@ -126,7 +126,7 @@ class NoopStreakDetector:
         except OSError:
             pass
         try:
-            lf = open(lock_path, "a")
+            lf = open(lock_path, "a", encoding="utf-8")
         except OSError as exc:
             logger.warning(
                 "Cannot open lock file %s: %s — proceeding without lock", lock_path, exc
@@ -144,9 +144,9 @@ class NoopStreakDetector:
 
     def _load(self) -> dict[str, object]:
         try:
-            raw = json.loads(self.state_path.read_text())
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
             return raw if isinstance(raw, dict) else {}
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):  # JSON and UTF-8 decode errors
             return {}
 
     def _save(self, state: dict[str, object]) -> None:
@@ -160,6 +160,7 @@ class NoopStreakDetector:
                 dir=self.state_path.parent,
                 delete=False,
                 suffix=".tmp",
+                encoding="utf-8",
             ) as tf:
                 tf.write(data)
                 tmp_path = tf.name

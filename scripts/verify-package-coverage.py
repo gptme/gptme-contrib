@@ -20,7 +20,7 @@ def get_actual_packages():
 
 def get_documented_packages(readme_path):
     """Extract package names from README markdown table."""
-    return parse_documented_packages(readme_path.read_text())
+    return parse_documented_packages(readme_path.read_text(encoding="utf-8"))
 
 
 def parse_documented_packages(content: str) -> list[str]:

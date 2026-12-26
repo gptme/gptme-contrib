@@ -329,7 +329,7 @@ def _lookup_caller_identity(
         if people_dir.is_dir():
             for md_file in people_dir.glob("*.md"):
                 try:
-                    text = md_file.read_text()
+                    text = md_file.read_text(encoding="utf-8")
                     if from_number in text:
                         first_h1 = next(
                             (
@@ -1512,7 +1512,8 @@ class VoiceServer:
                 ),
                 indent=2,
                 sort_keys=True,
-            )
+            ),
+            encoding="utf-8",
         )
         return path
 
@@ -1535,7 +1536,7 @@ class VoiceServer:
                 continue
 
             try:
-                payload = json.loads(path.read_text())
+                payload = json.loads(path.read_text(encoding="utf-8"))
                 transcript = [
                     TranscriptTurn(
                         role=item["role"],
@@ -1851,7 +1852,7 @@ class VoiceServer:
             return None
 
         try:
-            payload = json.loads(path.read_text())
+            payload = json.loads(path.read_text(encoding="utf-8"))
         except Exception as exc:
             logger.warning("Failed to load handoff bootstrap %s: %s", path, exc)
             return None

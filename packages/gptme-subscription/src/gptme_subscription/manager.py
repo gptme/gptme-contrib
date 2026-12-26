@@ -235,7 +235,7 @@ class SubscriptionManager:
         active: list[str] = []
         for lock_path in glob.glob(pattern):
             try:
-                raw = Path(lock_path).read_text().strip()
+                raw = Path(lock_path).read_text(encoding="utf-8").strip()
                 pid = int(raw)
             except (OSError, ValueError):
                 continue
@@ -250,7 +250,7 @@ class SubscriptionManager:
         log = self.config.switch_log
         log.parent.mkdir(parents=True, exist_ok=True)
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with open(log, "a") as f:
+        with open(log, "a", encoding="utf-8") as f:
             f.write(f"{ts} switched to {sub} — {reason}\n")
 
     def seconds_since_last_switch_to(self, sub: str) -> int | None:
@@ -258,7 +258,9 @@ class SubscriptionManager:
         if not log.exists():
             return None
         try:
-            lines = log.read_text().strip().split("\n")
+            lines = (
+                log.read_text(encoding="utf-8", errors="replace").strip().split("\n")
+            )
             for line in reversed(lines):
                 if not line.strip():
                     continue
@@ -280,7 +282,9 @@ class SubscriptionManager:
         try:
             previous_sub: str | None = None
             last_departure: datetime | None = None
-            for line in log.read_text().strip().split("\n"):
+            for line in (
+                log.read_text(encoding="utf-8", errors="replace").strip().split("\n")
+            ):
                 if not line.strip():
                     continue
                 ts_str = line.split(" ")[0]
@@ -304,7 +308,7 @@ class SubscriptionManager:
         if not log.exists():
             return None
         try:
-            text = log.read_text()
+            text = log.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return None
         for line in reversed(text.rstrip().split("\n")):
@@ -400,7 +404,7 @@ class SubscriptionManager:
         if stale_cache is not None and stale_cache.exists():
             try:
                 now_ts = datetime.now(tz=timezone.utc).timestamp()
-                data = json.loads(stale_cache.read_text())
+                data = json.loads(stale_cache.read_text(encoding="utf-8"))
                 if data.get("_ok"):
                     scraped = _scrape_epoch(data)
                     observed_ts = (
@@ -437,7 +441,9 @@ class SubscriptionManager:
         if rl is None:
             return False
         try:
-            blocked_until = datetime.fromisoformat(rl.read_text().strip())
+            blocked_until = datetime.fromisoformat(
+                rl.read_text(encoding="utf-8").strip()
+            )
         except (FileNotFoundError, OSError, ValueError):
             return False
         if blocked_until.tzinfo is None:
@@ -513,7 +519,7 @@ class SubscriptionManager:
             if not path.exists():
                 return None
             try:
-                payload = json.loads(path.read_text())
+                payload = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(payload, dict):
                     path.unlink(missing_ok=True)
                     return None
@@ -598,7 +604,7 @@ class SubscriptionManager:
                 data: dict[str, Any] = {}
                 if path.exists():
                     try:
-                        raw = path.read_text()
+                        raw = path.read_text(encoding="utf-8")
                         if raw.strip():
                             parsed = json.loads(raw)
                             if not isinstance(parsed, dict):
@@ -640,7 +646,7 @@ class SubscriptionManager:
         path = self.config.reset_times_file
         try:
             if path.exists():
-                data = json.loads(path.read_text())
+                data = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     return {str(k): v for k, v in data.items() if isinstance(v, dict)}
         except (OSError, ValueError):  # ValueError covers JSON and UTF-8 decoding
@@ -1157,7 +1163,9 @@ class SubscriptionManager:
             self._log_switch(active, "initial state detected (no prior log)")
             return
         try:
-            lines = log.read_text().strip().split("\n")
+            lines = (
+                log.read_text(encoding="utf-8", errors="replace").strip().split("\n")
+            )
             last_line = ""
             for line in reversed(lines):
                 if line.strip():

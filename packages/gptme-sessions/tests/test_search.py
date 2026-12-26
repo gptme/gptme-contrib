@@ -27,7 +27,7 @@ from gptme_sessions.transcript import NormalizedMessage, SessionTranscript
 
 
 def _write_jsonl(path: Path, records: list[dict]) -> Path:
-    path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
     return path
 
 

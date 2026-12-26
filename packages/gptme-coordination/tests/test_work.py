@@ -685,7 +685,9 @@ def test_cli_work_claim_broken_stdout_keeps_the_descriptor(
     db = str(tmp_path / "coord.db")
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
-    stdout = open(write_fd, "w")  # owns write_fd, like an ordinary stream
+    stdout = open(
+        write_fd, "w", encoding="utf-8"
+    )  # owns write_fd, like an ordinary stream
     try:
         monkeypatch.setattr(sys, "stdout", stdout)
         assert main(["--db", db, "work-claim", "alice", "task"]) == 0
@@ -703,7 +705,7 @@ def test_cli_work_claim_error_with_unwritable_stderr_exits_2(
     """An unwritable stderr must not turn a claim error into an uncaught exit 1."""
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
-    broken_stderr = open(write_fd, "w", buffering=1)
+    broken_stderr = open(write_fd, "w", buffering=1, encoding="utf-8")
     try:
         monkeypatch.setattr(sys, "stderr", broken_stderr)
         assert (
@@ -714,7 +716,7 @@ def test_cli_work_claim_error_with_unwritable_stderr_exits_2(
         with contextlib.suppress(BrokenPipeError):
             broken_stderr.close()
 
-    closed_stderr = open(os.devnull, "w")
+    closed_stderr = open(os.devnull, "w", encoding="utf-8")
     closed_stderr.close()
     monkeypatch.setattr(sys, "stderr", closed_stderr)
     assert main(["--db", str(tmp_path), "work-claim", "alice", "task"]) == EXIT_ERROR
@@ -750,7 +752,7 @@ def test_cli_work_claim_denied_with_unwritable_stderr_exits_1(
 
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
-    broken_stderr = open(write_fd, "w", buffering=1)
+    broken_stderr = open(write_fd, "w", buffering=1, encoding="utf-8")
     try:
         monkeypatch.setattr(sys, "stderr", broken_stderr)
         assert main(["--db", db, "work-claim", "bob", "task"]) == 1
@@ -759,7 +761,7 @@ def test_cli_work_claim_denied_with_unwritable_stderr_exits_1(
         with contextlib.suppress(BrokenPipeError):
             broken_stderr.close()
 
-    closed_stderr = open(os.devnull, "w")
+    closed_stderr = open(os.devnull, "w", encoding="utf-8")
     closed_stderr.close()
     monkeypatch.setattr(sys, "stderr", closed_stderr)
     assert main(["--db", db, "work-claim", "bob", "task"]) == 1

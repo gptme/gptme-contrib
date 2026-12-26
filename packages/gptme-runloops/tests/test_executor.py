@@ -413,7 +413,9 @@ def test_claude_code_executor_system_prompt():
     """Test system prompt file is passed to claude CLI."""
     executor = ClaudeCodeExecutor()
 
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".md", delete=False, encoding="utf-8"
+    ) as f:
         f.write("You are a helpful assistant.")
         f.flush()
         tmp_path = f.name
@@ -759,7 +761,9 @@ def test_grok_build_executor_basic_execution():
 def test_grok_build_executor_system_prompt():
     executor = GrokBuildExecutor()
 
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".md", delete=False, encoding="utf-8"
+    ) as f:
         f.write("You are a helpful assistant.")
         f.flush()
         tmp_path = f.name

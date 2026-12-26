@@ -164,7 +164,7 @@ def run_challenger(
     # Write oracle input to a tempfile to avoid ARG_MAX (E2BIG) when the
     # prompt contains very large file contents or diffs embedded in a trace.
     prompt_file = tempfile.NamedTemporaryFile(
-        mode="w", suffix=".prompt.txt", delete=False
+        mode="w", suffix=".prompt.txt", delete=False, encoding="utf-8"
     )
     prompt_file.write(oracle_input)
     prompt_path = prompt_file.name

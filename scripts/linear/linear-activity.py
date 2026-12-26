@@ -233,7 +233,7 @@ def is_token_expired() -> bool:
         return True
 
     try:
-        tokens = json.loads(TOKENS_FILE.read_text())
+        tokens = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
         expires_at = float(tokens.get("expiresAt", 0))
         # Convert from milliseconds if needed
         if expires_at > 1e12:
@@ -257,7 +257,7 @@ def load_tokens() -> dict[str, Any]:
         raise AuthenticationError(f"No tokens file found at {TOKENS_FILE}")
 
     try:
-        result: dict[str, Any] = json.loads(TOKENS_FILE.read_text())
+        result: dict[str, Any] = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
         return result
     except json.JSONDecodeError as e:
         raise AuthenticationError(f"Invalid tokens file: {e}")
@@ -306,7 +306,7 @@ def refresh_token() -> None:
                 (time.time() + new_tokens.get("expires_in", 86400)) * 1000
             ),
         }
-        TOKENS_FILE.write_text(json.dumps(save_tokens, indent=2))
+        TOKENS_FILE.write_text(json.dumps(save_tokens, indent=2), encoding="utf-8")
         print(
             f"✓ Token refreshed, expires in {new_tokens.get('expires_in', 0) // 3600}h"
         )
@@ -395,7 +395,7 @@ def do_auth() -> None:
             "expiresAt": int((time.time() + data.get("expires_in", 36000)) * 1000),
         }
 
-        TOKENS_FILE.write_text(json.dumps(tokens, indent=2))
+        TOKENS_FILE.write_text(json.dumps(tokens, indent=2), encoding="utf-8")
         linear_oauth_state.clear_pending_oauth_state()
         print(f"✓ Tokens saved to {TOKENS_FILE}")
         print(f"  Expires in {data.get('expires_in', 0) // 3600}h")
@@ -415,7 +415,7 @@ def token_status() -> None:
         return
 
     try:
-        tokens = json.loads(TOKENS_FILE.read_text())
+        tokens = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
         expires_at = tokens.get("expiresAt", 0)
         if expires_at > 1e12:
             expires_at = expires_at / 1000
@@ -455,7 +455,7 @@ def get_access_token() -> str:
     # Check tokens file
     if TOKENS_FILE.exists():
         try:
-            tokens = json.loads(TOKENS_FILE.read_text())
+            tokens = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
             # Support both camelCase and snake_case keys
             if access_token := (
                 tokens.get("accessToken") or tokens.get("access_token")

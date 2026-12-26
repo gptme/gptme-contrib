@@ -64,7 +64,10 @@ def test_initial_marker_is_never_exposed_partially(tmp_path: Path, monkeypatch) 
     real_link = worktree_guard.os.link
 
     def inspect_before_install(source: Path, destination: Path) -> None:
-        assert json.loads(Path(source).read_text())["session_id"] == "session-a"
+        assert (
+            json.loads(Path(source).read_text(encoding="utf-8"))["session_id"]
+            == "session-a"
+        )
         assert not Path(destination).exists()
         real_link(source, destination)
 

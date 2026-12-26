@@ -101,7 +101,7 @@ def get_google_service(service_name: str = "drive", version: str = "v3"):
 
         # Save the token with restricted permissions (owner read/write only)
         token_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(token_path, "w") as token_file:
+        with open(token_path, "w", encoding="utf-8") as token_file:
             token_file.write(creds.to_json())
         # Set restrictive permissions for security (0o600 = owner read/write only)
         os.chmod(token_path, 0o600)

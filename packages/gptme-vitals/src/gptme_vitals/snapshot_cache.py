@@ -79,7 +79,7 @@ def read_snapshot(
         return False, None
     path = _snapshot_path(cache_dir, name)
     try:
-        payload = json.loads(path.read_text())
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return False, None
     if (

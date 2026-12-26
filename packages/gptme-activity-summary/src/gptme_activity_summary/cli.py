@@ -242,7 +242,7 @@ def _load_daily_summary_dict(daily_path_base: str) -> dict[str, object] | None:
     json_path = Path(daily_path_base).with_suffix(".json")
     if json_path.exists():
         try:
-            with open(json_path) as f:
+            with open(json_path, encoding="utf-8") as f:
                 data: dict[str, object] = json.load(f)
                 return data
         except (json.JSONDecodeError, OSError):
@@ -251,7 +251,7 @@ def _load_daily_summary_dict(daily_path_base: str) -> dict[str, object] | None:
     # Fall back to markdown parsing
     md_path = Path(daily_path_base).with_suffix(".md")
     if md_path.exists():
-        content = md_path.read_text()
+        content = md_path.read_text(encoding="utf-8")
         return {
             "date": Path(daily_path_base).stem,
             "accomplishments": extract_list_from_md(content, "Accomplishments"),
@@ -272,7 +272,7 @@ def _load_weekly_summary_dict(weekly_path_base: str) -> dict[str, object] | None
     json_path = Path(weekly_path_base).with_suffix(".json")
     if json_path.exists():
         try:
-            with open(json_path) as f:
+            with open(json_path, encoding="utf-8") as f:
                 data: dict[str, object] = json.load(f)
                 return data
         except (json.JSONDecodeError, OSError):
@@ -281,7 +281,7 @@ def _load_weekly_summary_dict(weekly_path_base: str) -> dict[str, object] | None
     # Fall back to markdown parsing
     md_path = Path(weekly_path_base).with_suffix(".md")
     if md_path.exists():
-        content = md_path.read_text()
+        content = md_path.read_text(encoding="utf-8")
         milestones = extract_list_from_md(content, "Major Milestones")
         if not milestones:
             milestones = extract_list_from_md(content, "Milestones")
@@ -312,7 +312,7 @@ def generate_daily_with_cc(
         raise ValueError(f"No entries for {target_date}")
 
     # Load content for each entry
-    entry_contents = [(p, p.read_text()) for p in entries]
+    entry_contents = [(p, p.read_text(encoding="utf-8")) for p in entries]
 
     # Fetch data once, use for both prompt context and metrics
     if verbose:

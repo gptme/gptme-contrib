@@ -3284,8 +3284,8 @@ def _resolve_agent_name(repo_root: Path, override: str | None) -> str:
                     )
                     return "agent"
 
-            data = tomllib.loads(gptme_toml.read_text())
-        except (OSError, tomllib.TOMLDecodeError) as exc:
+            data = tomllib.loads(gptme_toml.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
             Console(stderr=True).print(
                 f"[yellow]Warning: Failed to load {gptme_toml}: {exc}. Falling back to 'agent'.[/]"
             )
@@ -6177,7 +6177,7 @@ def add(
             stem = f"{slug}-{timestamp}-{attempt}"
         filepath = tasks_dir / f"{stem}.md"
         try:
-            with filepath.open("x") as f:
+            with filepath.open("x", encoding="utf-8") as f:
                 f.write(content)
             break
         except FileExistsError:
@@ -7194,7 +7194,7 @@ def subtask_cmd(
         content += "## Description\n\n[TODO]\n\n"
         content += "## Acceptance Criteria\n\n- [ ] [TODO]\n"
 
-        subtask_path.write_text(content)
+        subtask_path.write_text(content, encoding="utf-8")
         created_tasks.append(filename.removesuffix(".md"))
         console.print(f"[green]Created subtask: {filename}[/]")
 

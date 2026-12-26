@@ -426,7 +426,9 @@ def test_execute_passes_bounded_transcript_tail_to_wrapper() -> None:
         async def _fake_create_subprocess_exec(*args, **kwargs):
             captured["args"] = args
             tail_file_index = args.index("--transcript-tail-file") + 1
-            captured["tail_text"] = Path(args[tail_file_index]).read_text()
+            captured["tail_text"] = Path(args[tail_file_index]).read_text(
+                encoding="utf-8"
+            )
             turns_index = args.index("--transcript-tail-turns") + 1
             captured["tail_turns"] = args[turns_index]
             captured["kwargs"] = kwargs
@@ -1359,7 +1361,7 @@ def _pid_alive(pid: int) -> bool:
     # so a vanished /proc entry means dead. A reaped-but-unwaited child shows
     # up as a zombie; treat it as dead too.
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except (FileNotFoundError, ProcessLookupError):
         return False
     return stat.split(") ", 1)[1].split()[0] != "Z"
@@ -1370,7 +1372,7 @@ def test_pid_alive_proc_entry_vanished(monkeypatch: pytest.MonkeyPatch, error) -
     monkeypatch.setattr(os, "kill", lambda *_: None)
     monkeypatch.setattr(Path, "exists", lambda _: False)
 
-    def vanished(_path):
+    def vanished(_path, **_kwargs):
         raise error()
 
     monkeypatch.setattr(Path, "read_text", vanished)
@@ -1382,7 +1384,7 @@ def test_pid_alive_does_not_hide_permission_error(
 ) -> None:
     monkeypatch.setattr(os, "kill", lambda *_: None)
 
-    def denied(_path):
+    def denied(_path, **_kwargs):
         raise PermissionError()
 
     monkeypatch.setattr(Path, "read_text", denied)
@@ -1395,7 +1397,9 @@ def test_pid_alive_proc_state(
     monkeypatch: pytest.MonkeyPatch, state: str, expected: bool
 ) -> None:
     monkeypatch.setattr(os, "kill", lambda *_: None)
-    monkeypatch.setattr(Path, "read_text", lambda _: f"12345 (sleep) {state} 1 2 3")
+    monkeypatch.setattr(
+        Path, "read_text", lambda _, **_kwargs: f"12345 (sleep) {state} 1 2 3"
+    )
     assert _pid_alive(12345) is expected
 
 

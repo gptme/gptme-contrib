@@ -29,13 +29,13 @@ def get_agent_name(workspace: Path) -> str:
     config_file = workspace / "gptme.toml"
     if config_file.exists():
         try:
-            config = tomllib.loads(config_file.read_text())
+            config = tomllib.loads(config_file.read_text(encoding="utf-8"))
             agent_config = config.get("agent", {})
             if isinstance(agent_config, dict):
                 name = agent_config.get("name")
                 if isinstance(name, str):
                     return name
-        except (tomllib.TOMLDecodeError, OSError):
+        except (ValueError, OSError):
             pass
     return "Agent"
 
@@ -84,4 +84,4 @@ def read_prompt_template(template_file: Path) -> str:
     Returns:
         Template content
     """
-    return template_file.read_text()
+    return template_file.read_text(encoding="utf-8")

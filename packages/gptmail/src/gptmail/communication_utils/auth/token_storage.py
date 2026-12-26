@@ -9,7 +9,7 @@ from typing import List
 def _read_env_lines(env_path: Path) -> List[str]:
     """Read lines from .env file."""
     try:
-        with open(env_path) as f:
+        with open(env_path, encoding="utf-8") as f:
             return f.readlines()
     except FileNotFoundError:
         return []
@@ -29,7 +29,7 @@ def _write_env_atomically(env_path: Path, env_lines: List[str]) -> bool:
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", delete=False, dir=env_path.parent, prefix=".env.tmp"
+            mode="w", delete=False, dir=env_path.parent, prefix=".env.tmp", encoding="utf-8"
         ) as tmp_file:
             tmp_file.writelines(env_lines)
             tmp_path = Path(tmp_file.name)

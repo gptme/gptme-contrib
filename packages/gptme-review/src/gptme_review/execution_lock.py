@@ -50,7 +50,7 @@ def execution_lock(repo: str, number: int) -> Iterator[bool]:
         ):
             raise PermissionError("lock directory must be private and user-owned")
         key = hashlib.sha256(f"{repo.casefold()}#{number}".encode()).hexdigest()
-        lock = (directory / f"{key}.lock").open("a")
+        lock = (directory / f"{key}.lock").open("a", encoding="utf-8")
     except OSError:
         print(
             f"unsafe review execution lock directory, deferring: {directory}",

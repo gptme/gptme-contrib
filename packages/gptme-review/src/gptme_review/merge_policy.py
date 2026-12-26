@@ -94,7 +94,7 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
         # Parse the trusted bytes, not a second potentially changed local read.
         text = trusted.decode("utf-8")
     else:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
     policy = tomllib.loads(text)
     tiers = policy.get("tier") or []
     if not tiers or "*" not in tiers[-1].get("classes", []):

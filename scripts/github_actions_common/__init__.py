@@ -114,7 +114,7 @@ def post_issue_comment(repo: str, issue_number: int, body: str) -> None:
 def write_output(output_dir: Path, name: str, data: str) -> None:
     """Write ``data`` to ``output_dir/name``, creating the directory if needed."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / name).write_text(data)
+    (output_dir / name).write_text(data, encoding="utf-8")
 
 
 __all__ = [

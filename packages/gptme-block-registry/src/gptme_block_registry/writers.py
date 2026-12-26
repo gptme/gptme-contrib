@@ -47,7 +47,7 @@ def _locked(path: Path) -> Iterator[None]:
     """
     lock_path = path.with_name(path.name + ".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "w") as lock_file:
+    with open(lock_path, "w", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
         try:
             yield
@@ -78,7 +78,7 @@ def write_block(path: Path | str, until: datetime) -> Path:
             )
         if path.is_file():
             try:
-                existing_raw = path.read_text(errors="replace")
+                existing_raw = path.read_text(errors="replace", encoding="utf-8")
             except OSError:
                 existing_raw = ""
             if is_canonical_timestamp(existing_raw):
@@ -129,7 +129,7 @@ def read_block_until(path: Path | str) -> datetime | None:
     """Read a deadline; ``None`` when absent, unreadable, or garbled."""
     path = Path(path)
     try:
-        raw = path.read_text(errors="replace")
+        raw = path.read_text(errors="replace", encoding="utf-8")
     except OSError:
         return None
     return parse_until(raw)

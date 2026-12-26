@@ -190,7 +190,7 @@ def read_claude_usage(options: Mapping[str, Any]) -> PoolReading:
         return PoolReading(
             source="claude-usage:cache", note=f"no usage cache at {cache}"
         )
-    data = json.loads(cache.read_text())
+    data = json.loads(cache.read_text(encoding="utf-8"))
     used, gap = parse_claude_usage(data)
     return PoolReading(used, gap, age, "claude-usage:cache", elapsed=week_elapsed(data))
 

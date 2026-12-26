@@ -66,7 +66,9 @@ def _edit_body(template: str) -> str:
     import tempfile
 
     editor = os.environ.get("EDITOR", "vi")
-    with tempfile.NamedTemporaryFile(suffix=".md", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        suffix=".md", mode="w", delete=False, encoding="utf-8"
+    ) as f:
         f.write(template)
         tmp = f.name
     try:
@@ -78,7 +80,7 @@ def _edit_body(template: str) -> str:
             raise click.ClickException(
                 f"could not run $EDITOR {editor!r}: {e}"
             ) from None
-        body = Path(tmp).read_text().strip()
+        body = Path(tmp).read_text(encoding="utf-8").strip()
     finally:
         Path(tmp).unlink(missing_ok=True)
     if rc != 0 or body == template.strip():

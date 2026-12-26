@@ -1893,3 +1893,31 @@ def test_contributor_ci_gate_handles_checks_and_commit_statuses(
     pr["statusCheckRollup"] = checks
     items = _run_check_contributor_unreviewed(run, [pr])
     assert bool(items) is eligible
+
+
+@pytest.mark.parametrize("bad", [b'{"error": "caf\xe9"}', b"[]", b"null", b'"x"'])
+def test_linear_retry_survives_an_undecodable_notification_file(workspace, bad):
+    """One non-UTF-8 or non-object file must not hide the other failed ones."""
+    notifications = workspace / "logs" / "linear-notifications"
+    notifications.mkdir()
+    (notifications / "a-bad.json").write_bytes(bad)
+    (notifications / "b-good.json").write_text(
+        json.dumps(
+            {
+                "processed": False,
+                "error": "boom",
+                "payload": {"agentSession": {"issue": {"identifier": "ENG-1"}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    script = workspace / "scripts" / "linear" / "linear-activity.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("", encoding="utf-8")
+    run = ProjectMonitoringRun(workspace)
+    token_ok = MagicMock(returncode=0, stdout="Expired: False")
+    with patch(
+        "gptme_runloops.project_monitoring.subprocess.run", return_value=token_ok
+    ):
+        items = run.check_linear_notifications()
+    assert [i.title for i in items] == ["Retry: ENG-1 - Unknown"]

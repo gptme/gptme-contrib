@@ -67,7 +67,7 @@ def _load_credentials() -> tuple[str, str]:
         if not env_path or not env_path.is_file():
             continue
         values: dict[str, str] = {}
-        for line in env_path.read_text().splitlines():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 key, _, value = line.partition("=")
@@ -107,7 +107,7 @@ def _diagnose_dns(hostname: str) -> None:
         return  # DNS works
     print(f"  ✗ {hostname} does not resolve via system DNS", file=sys.stderr)
     try:
-        hosts = Path("/etc/hosts").read_text()
+        hosts = Path("/etc/hosts").read_text(encoding="utf-8")
         if hostname in hosts:
             line = next(ln for ln in hosts.splitlines() if hostname in ln)
             print(f"  ✓ Found in /etc/hosts: {line.strip()}", file=sys.stderr)

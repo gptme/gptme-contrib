@@ -100,7 +100,7 @@ class LessonDiscovery:
         if cache_key in self.features_cache:
             return self.features_cache[cache_key]
 
-        content = lesson_path.read_text()
+        content = lesson_path.read_text(encoding="utf-8")
 
         # Extract frontmatter keywords. Parse the YAML rather than regex-match
         # it: block lists (the template's format) and quoted items must work.
@@ -178,7 +178,7 @@ class LessonDiscovery:
             return {}
 
         try:
-            with open(metrics_file) as f:
+            with open(metrics_file, encoding="utf-8") as f:
                 data = json.load(f)
                 metrics = data.get("metrics")
                 if metrics is None:

@@ -133,7 +133,7 @@ class CuratorAgent:
                     lesson_path = None
                 else:
                     print(f"✓ Validated: {insight.title} → {lesson_path.stem}")
-                    lesson_content = lesson_path.read_text()
+                    lesson_content = lesson_path.read_text(encoding="utf-8")
 
         # Generate operations using Claude
         operations = self._generate_operations(insight, lesson_content)
@@ -212,7 +212,7 @@ class CuratorAgent:
         if self.client is None:
             return True, "Dry-run mode: skipping validation"
 
-        lesson_content = lesson_path.read_text()
+        lesson_content = lesson_path.read_text(encoding="utf-8")
 
         # Extract lesson title and rule for context
         lesson_title = lesson_path.stem.replace("-", " ").title()
@@ -487,7 +487,7 @@ Generate the delta operations now:"""
             "applied_by": delta.applied_by,
         }
 
-        delta_path.write_text(json.dumps(delta_dict, indent=2))
+        delta_path.write_text(json.dumps(delta_dict, indent=2), encoding="utf-8")
         return delta_path
 
     def list_deltas(self, status: str = "pending") -> List[Dict[str, Any]]:
@@ -498,7 +498,7 @@ Generate the delta operations now:"""
 
         deltas = []
         for delta_file in status_dir.glob("*.json"):
-            delta_data = json.loads(delta_file.read_text())
+            delta_data = json.loads(delta_file.read_text(encoding="utf-8"))
             deltas.append(
                 {
                     "delta_id": delta_data["delta_id"],

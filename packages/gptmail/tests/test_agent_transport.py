@@ -341,7 +341,7 @@ def test_local_delivery_does_not_publish_partial_message(tmp_path: Path, monkeyp
     copy = transport_module.shutil.copy2
 
     def _copy(src, dest):
-        Path(dest).write_text("---\nfrom: bob\n---\n")
+        Path(dest).write_text("---\nfrom: bob\n---\n", encoding="utf-8")
         assert not list(inbox.glob("*.md"))
         return copy(src, dest)
 
@@ -378,6 +378,35 @@ def test_metadata_update_preserves_permissions_and_long_filename(tmp_path, mode,
     assert stat.S_IMODE(path.stat().st_mode) == mode
     assert local_delivery_time(path) == 1000
     assert not list(tmp_path.glob(".*"))
+
+
+def test_metadata_update_writes_utf8_whatever_the_locale(tmp_path):
+    """Readers decode as UTF-8, so the writer must not use the locale encoding.
+    An EncodingWarning (promoted to an error) fires on any text open() that
+    leaves the encoding out."""
+    import subprocess
+
+    path = tmp_path / "reply.md"
+    path.write_text("original body", encoding="utf-8")
+    code = (
+        "import sys; from pathlib import Path; "
+        "from gptmail.transport.agent import write_inbox_metadata; "
+        "write_inbox_metadata(Path(sys.argv[1]), 'caf\\u00e9 \\u2713')"
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "warn_default_encoding",
+            "-W",
+            "error::EncodingWarning",
+            "-c",
+            code,
+            str(path),
+        ],
+        check=True,
+    )
+    assert path.read_bytes() == "caf\u00e9 \u2713".encode()
 
 
 def test_local_delivery_accepts_long_filename(tmp_path):

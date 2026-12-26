@@ -28,7 +28,8 @@ def _forum(tmp_path: Path) -> Forum:
 def _write_post(path: Path, author: str, date: datetime, title: str, body: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        f"---\nauthor: {author}\ndate: '{date.isoformat()}'\ntitle: {title}\n---\n\n{body}\n"
+        f"---\nauthor: {author}\ndate: '{date.isoformat()}'\ntitle: {title}\n---\n\n{body}\n",
+        encoding="utf-8",
     )
 
 

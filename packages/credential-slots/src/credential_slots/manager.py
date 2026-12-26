@@ -125,7 +125,7 @@ def _read_json(path: Path) -> object:
     overflow the decoder (``RecursionError``).
     """
     try:
-        payload: object = json.loads(path.read_text())
+        payload: object = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
     return payload

@@ -397,7 +397,7 @@ def main():
         cache_result = dict(result)
         cache_result["_cred_fingerprint"] = cred_fingerprint
         try:
-            with open(cache_file, "w") as f:
+            with open(cache_file, "w", encoding="utf-8") as f:
                 json.dump(cache_result, f, indent=2)
         except OSError:
             pass

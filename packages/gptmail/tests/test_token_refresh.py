@@ -32,7 +32,8 @@ def _write_env(path: Path, *, access: str, refresh: str, expires: str) -> None:
     path.write_text(
         f"TWITTER_OAUTH2_ACCESS_TOKEN={access}\n"
         f"TWITTER_OAUTH2_REFRESH_TOKEN={refresh}\n"
-        f"TWITTER_OAUTH2_EXPIRES_AT={expires}\n"
+        f"TWITTER_OAUTH2_EXPIRES_AT={expires}\n",
+        encoding="utf-8",
     )
 
 

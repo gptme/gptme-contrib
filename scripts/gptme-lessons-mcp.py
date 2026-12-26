@@ -114,7 +114,7 @@ def load_lesson(
 ) -> Lesson | None:
     """Parse a lesson Markdown file into a Lesson object."""
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
     except OSError:
         return None
 
@@ -170,7 +170,7 @@ def load_lessons(lessons_dir: Path, state_file: Path | None = None) -> list[Less
     # Load LOO effectiveness scores if available
     if state_file and state_file.exists():
         try:
-            data = json.loads(state_file.read_text())
+            data = json.loads(state_file.read_text(encoding="utf-8"))
             if "results" in data and isinstance(data["results"], list):
                 # LOO state format: {"meta": ..., "results": [{"path": stem, "delta": score}]}
                 effectiveness = {

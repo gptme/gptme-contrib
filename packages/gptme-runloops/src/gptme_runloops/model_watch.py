@@ -74,7 +74,7 @@ def _load_seen(path: Path) -> set[str] | None:
     """Seen ids, or ``None`` before the first poll. Damaged state is an error:
     treating it as a first poll would silently swallow a launch."""
     try:
-        seen = json.loads(path.read_text())["seen"]
+        seen = json.loads(path.read_text(encoding="utf-8"))["seen"]
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError) as exc:

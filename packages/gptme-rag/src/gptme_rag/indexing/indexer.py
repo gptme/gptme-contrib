@@ -1184,7 +1184,7 @@ class Indexer:
         global_gitignore = Path.home() / ".config/git/ignore"
         if global_gitignore.exists():
             try:
-                base_lines.extend(global_gitignore.read_text().splitlines())
+                base_lines.extend(global_gitignore.read_text(encoding="utf-8").splitlines())
             except Exception as e:
                 logger.warning(f"Error reading global gitignore: {e}")
 
@@ -1200,7 +1200,7 @@ class Indexer:
             gitignore_path = current_dir / ".gitignore"
             if gitignore_path.exists():
                 try:
-                    lines = gitignore_path.read_text().splitlines()
+                    lines = gitignore_path.read_text(encoding="utf-8").splitlines()
                     spec = _compile_ignore_lines(lines, gitignore_path)
                     ancestors.append((current_dir, spec))
                 except Exception as e:
@@ -2114,7 +2114,7 @@ class Indexer:
         Returns:
             bool: True if document is verified in index
         """
-        search_content = content if content is not None else path.read_text()[:100]
+        search_content = content if content is not None else path.read_text(encoding="utf-8")[:100]
         canonical_path = str(path.resolve())
 
         for attempt in range(retries):
