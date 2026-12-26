@@ -240,7 +240,7 @@ def _block(block: Any, first: bool) -> Iterator[CodexPart]:
     if not first:
         # A block of serialized results can hold several lines. Mixed prose
         # stays stdout: a result-shaped line in a script's log is not status.
-        parts = list(_scan_lines(text.strip()))
+        parts = list(_scan_lines(text.strip(), older=True))
         if parts and all(p.structured or p.rejected for p in parts):
             yield from parts
         else:

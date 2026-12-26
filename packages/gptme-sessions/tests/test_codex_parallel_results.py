@@ -82,10 +82,14 @@ def test_json_a_script_printed_stays_as_it_was(tmp_path, printed):
     assert message.content.endswith(json.dumps(printed))
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("suffix", ["", "\n", "\n\n"])
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_a_failure_in_a_later_multiline_result_block_is_an_error(tmp_path, wrapped, suffix):
+def test_a_failure_in_a_later_multiline_result_block_is_an_error(tmp_path, wrapped, suffix, legacy):
     entries = [done("two"), done("boom", exit_code=2)]
+    if legacy:
+        for entry in entries:
+            del entry["chunk_id"]
     if wrapped:
         entries = [fulfilled(entry) for entry in entries]
     message = result_of(
