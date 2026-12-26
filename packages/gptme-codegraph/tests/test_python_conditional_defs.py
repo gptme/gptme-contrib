@@ -184,7 +184,7 @@ def test_parse_json_has_no_internal_flags(tmp_path: Path):
     (tmp_path / "mod.py").write_text(
         "try:\n    def f(): ...\nexcept Exception:\n    pass\n"
     )
-    assert "in_branch" not in core._symbol_dict(extract_symbols(tmp_path / "mod.py")[0])
+    assert "in_branch" not in core.symbol_dict(extract_symbols(tmp_path / "mod.py")[0])
 
 
 def test_property_setter_in_a_conditional_class_is_kept(tmp_path: Path):
