@@ -52,6 +52,7 @@ def _reader_cli_modules() -> set[str]:
                 "archive_cli",
                 "archived_rows",
                 "prune",
+                "_moved",
             }
     raise AssertionError("TRANSCRIPT_LAYER not found")
 

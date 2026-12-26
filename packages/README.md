@@ -30,6 +30,7 @@ Python packages for gptme agents.
 | **gptme-session-adapters** | Harness adapters that let gptme list, read and message running Claude Code and Codex sessions (chats peers/read/send, the chats tool, the server steer route) | `uv pip install -e packages/gptme-session-adapters` |
 | **gptme-session-router** | Send a request from one place (CLI, Raycast) to the running agent session it belongs to, and get notified when that session answers | `uv pip install -e packages/gptme-session-router` |
 | **gptme-sessions** | Session tracking and analytics for gptme agents | `uv pip install -e packages/gptme-sessions` |
+| **gptme-session-records** | Session record ledger, analytics and grading (split from gptme-sessions) | `uv pip install -e packages/gptme-session-records` |
 | **gptme-subscription** | Generic subscription observation, pressure scoring, and capacity-aware routing for agent credential slots | `uv pip install -e packages/gptme-subscription` |
 | **gptme-usage** | Cross-backend usage, cost, and quota surface for gptme agents (model registry, cost math, quota checks) | `uv pip install -e packages/gptme-usage` |
 | **gptme-vision-node** | Vision pipeline for the BobBrain presence node — frame capture, person/motion detection, LLM look tool, and place recognition | `uv pip install -e packages/gptme-vision-node` |

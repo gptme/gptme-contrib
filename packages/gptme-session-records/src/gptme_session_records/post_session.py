@@ -39,7 +39,7 @@ from .deliverables import (
     parse_commit_deliverable,
     project_deliverable_details,
 )
-from .discovery import extract_project, extract_session_name
+from gptme_sessions.discovery import extract_project, extract_session_name
 from .failure_capture import capture_session_failure
 from .repo_commits import foreign_trailer_traj_deliverables, project_repo_commits
 from .lesson_events import load_gptme_lesson_events, load_lesson_events
@@ -53,7 +53,7 @@ from .record import (
 from .signals import extract_from_path, grade_signals, is_productive, reclassify_bookkeeping_commits
 from .smell import compute_smell_score
 from .store import SessionStore
-from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
+from gptme_sessions.trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
 
 logger = logging.getLogger(__name__)
 

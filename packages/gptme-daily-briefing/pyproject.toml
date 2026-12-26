@@ -20,9 +20,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-sessions = ["gptme-sessions"]
+sessions = ["gptme-session-records", "gptme-sessions"]
 test = ["pytest>=7.0"]
 dev = ["pytest>=7.0", "mypy>=1.0.0"]
+
+[tool.uv.sources]
+gptme-session-records = { workspace = true }
 
 [build-system]
 requires = ["hatchling"]

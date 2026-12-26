@@ -705,6 +705,14 @@ reader never loads them (`tests/test_package_lazy_exports.py`). Old import paths
 (`gptme_sessions.signals.parse_trajectory`, `detect_format`, `extract_usage_pi`,
 `_codex_output_metadata`, `_command_words`) keep working.
 
+The write side lives in the separate
+[gptme-session-records](../gptme-session-records/README.md) package. Its modules keep their
+`gptme_sessions.<name>` import paths through an alias (`gptme_sessions/_moved.py`), which
+also falls back to the sibling source directory of a checkout that has not installed the new
+package yet. A reader-only install (gptme-sessions without gptme-session-records) runs the
+reader commands and prints an install hint for the record commands. Loggers of the moved
+modules are named `gptme_session_records.<name>`.
+
 ## Where trajectories are discovered
 
 | Harness | Default location | Override |
