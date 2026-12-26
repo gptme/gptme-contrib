@@ -174,7 +174,7 @@ def test_writes_empty_allowed_repos_conf(fake_home):
     """A fresh install allows direct master commits to no extra repo.
 
     The agent's own workspace is auto-allowed through its gptme.toml [agent]
-    section. The file must still source cleanly under ``set -u``.
+    section. How the hooks handle the empty list is covered in test_git_hooks.
     """
     env = _set_identity(fake_home, "agent@example.com")
     result = _run_install(env)
@@ -186,7 +186,7 @@ def test_writes_empty_allowed_repos_conf(fake_home):
     source_env = _clean_git_env()
     source_env["HOME"] = str(fake_home)
     sourced = subprocess.run(
-        ["bash", "-uc", f'source "{conf}"; echo "${{#ALLOWED_PATTERNS[@]}}"'],
+        ["bash", "-c", f'source "{conf}"; echo "${{#ALLOWED_PATTERNS[@]}}"'],
         env=source_env,
         capture_output=True,
         text=True,
