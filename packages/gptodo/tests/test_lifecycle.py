@@ -1069,3 +1069,47 @@ def test_edit_yaml_nan_list_item(tmp_path, monkeypatch, op):
         assert len(tags) == 2
         assert math.isnan(tags[0])
         assert tags[1] == "infra"
+
+
+@pytest.mark.parametrize("terminal", ["done", "cancelled"])
+def test_terminal_dependency_releases_dependent(tmp_path, terminal):
+    """Both done and cancelled on a dependency release a waiting dependent.
+
+    Regression for gptme/gptme-contrib#3905: cancelling a dependency left the
+    tasks waiting for it stuck, while finishing it released them.
+    """
+    write_task(tmp_path, name="dep", state="todo")
+    dependent = write_task(
+        tmp_path,
+        name="waiter",
+        state="waiting",
+        requires=["dep"],
+        waiting_for="dep",
+        waiting_since="2026-01-01",
+    )
+    mutate_task(tmp_path / "tasks" / "dep.md", patch={"state": terminal})
+    post = frontmatter.load(dependent)
+    assert post.metadata["state"] == "todo", f"{terminal} should release the dependent"
+    assert "dep" not in str(post.metadata.get("waiting_for") or "")
+
+
+def test_fan_in_releases_when_one_dep_cancelled_and_other_done(tmp_path):
+    """waiting_for [dep, dep2]: cancel dep, finish dep2 -> dependent releases.
+
+    Before the fix, cancelling dep neither released the dependent nor let a
+    later completion of dep2 release it (dep stayed an unmet terminal gate).
+    """
+    write_task(tmp_path, name="dep", state="todo")
+    write_task(tmp_path, name="dep2", state="todo")
+    dependent = write_task(
+        tmp_path,
+        name="waiter",
+        state="waiting",
+        requires=["dep", "dep2"],
+        waiting_for=["dep", "dep2"],
+        waiting_since="2026-01-01",
+    )
+    mutate_task(tmp_path / "tasks" / "dep.md", patch={"state": "cancelled"})
+    assert frontmatter.load(dependent).metadata["state"] == "waiting"
+    mutate_task(tmp_path / "tasks" / "dep2.md", patch={"state": "done"})
+    assert frontmatter.load(dependent).metadata["state"] == "todo"
