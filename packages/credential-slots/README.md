@@ -72,7 +72,8 @@ result = mgr.switch_to("personal", reason="work quota exhausted")
 if not result.ok:
     print(result.reason, result.deferred_locks)
 
-# Live file matches no slot (e.g. after /login)?
+# Live file matches no slot (e.g. after /login)? switch_to() refuses to replace
+# it, even with force=True, until it is synced into a slot:
 drift = mgr.detect_live_slot_drift()
 if drift and drift["drift"]:
     # The caller decides which slot was active before the refresh.
