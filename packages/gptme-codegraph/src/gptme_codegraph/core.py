@@ -1454,11 +1454,37 @@ def _unwrap_python_definition(node):
     return None
 
 
+# Statements whose blocks can hold definitions at the enclosing scope, e.g. a
+# platform-dependent ``def`` under ``if`` or a fallback under ``except``.
+_PYTHON_COMPOUND_NODES = frozenset(
+    {
+        "if_statement",
+        "elif_clause",
+        "else_clause",
+        "try_statement",
+        "except_clause",
+        "except_group_clause",
+        "finally_clause",
+        "with_statement",
+        "for_statement",
+        "while_statement",
+        "match_statement",
+        "case_clause",
+        "block",
+    }
+)
+
+
 def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
     """Extract functions, classes, and methods from a Python parse tree."""
     symbols: list[Symbol] = []
 
     def walk(node, parent_class: str | None = None):
+        if node.type in _PYTHON_COMPOUND_NODES:
+            for child in node.named_children:
+                walk(child, parent_class=parent_class)
+            return
+
         unwrapped = _unwrap_python_definition(node)
         if unwrapped is None:
             return
@@ -3396,7 +3422,7 @@ def build_call_graph(
     for sym in symbols:
         if sym.kind == "class":
             continue
-        qid = name_to_qid.get(sym.name, sym.qualified_id())
+        qid = sym.qualified_id()
         # Filter to known symbols only: excludes external builtins and dotted
         # attribute calls like 'calc.add' that can't be resolved locally.
         filtered_calls = {
@@ -3404,7 +3430,8 @@ def build_call_graph(
             for c in sym.calls
             if c in known_names and (resolved := _resolve_call(c, sym)) is not None
         }
-        callees[qid] = filtered_calls
+        # Branches can define one symbol twice, so its calls accumulate.
+        callees.setdefault(qid, set()).update(filtered_calls)
         for called_qid in filtered_calls:
             callers[called_qid].add(qid)
 
