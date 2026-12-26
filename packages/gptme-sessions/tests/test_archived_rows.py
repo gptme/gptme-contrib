@@ -805,3 +805,45 @@ def test_upgrade_from_an_index_without_archived_at(env: dict, sealed: bool) -> N
 
     assert _citations(index, "zebra") == (before if sealed else [])
     assert _citations(index, "gnu")
+
+
+def test_interrupted_rebuild_is_not_continued_after_a_sealed_transcript_is_deleted(
+    env: dict,
+) -> None:
+    """The stage never saw the session, and the unchanged old index must not be replaced by it."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+
+    def crash(done: int, total: int) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        build_index(
+            index, rebuild=True, paths=env["paths"], archives=[env["bundles"]], progress=crash
+        )
+    assert index.with_name(index.name + session_index.STAGE_SUFFIX).exists()
+    env["paths"][0].unlink()
+
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert (stats.archived, stats.removed) == (1, 0)
+    assert _citations(index, "zebra")
+
+
+def test_failed_copy_of_the_index_leaves_no_carry(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    carry = index.with_name(index.name + archived_rows.CARRY_SUFFIX)
+
+    def refuse(src: Path, dst: Path) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(archived_rows.os, "link", refuse)
+    monkeypatch.setattr(archived_rows.shutil, "copyfile", refuse)
+    with pytest.raises(SessionIndexError, match="room for three indexes"):
+        archived_rows.park(index, carry, keep=True)
+    assert not carry.exists()

@@ -113,12 +113,38 @@ def park(
             os.link(path, carry)
         except OSError:
             session_index._create_private(carry)  # copyfile alone would follow the umask
-            shutil.copyfile(path, carry)
+            try:
+                shutil.copyfile(path, carry)
+            except OSError as exc:
+                carry.unlink(missing_ok=True)  # a truncated copy would pass for the index
+                raise session_index.SessionIndexError(
+                    f"could not copy {path} to {carry} ({exc}); a rebuild needs room for "
+                    "three indexes"
+                ) from exc
         return True
     for suffix in ("-wal", "-shm"):
         path.with_name(path.name + suffix).unlink(missing_ok=True)
     os.replace(path, carry)
     return True
+
+
+def would_lose(path: Path, stage: Path) -> bool:
+    """Whether the old index holds a session with no transcript that the stage lacks.
+
+    Such a session was not read yet when the build stopped, and only a fresh
+    :func:`park` carries it over (or refuses, when the archive drive
+    is not mounted). Publishing the stage would drop it, so start over instead.
+    """
+    try:
+        with closing(sqlite3.connect(path)) as old, closing(sqlite3.connect(stage)) as new:
+            staged = {p for (p,) in new.execute("SELECT path FROM sessions")}
+            return any(
+                not os.path.lexists(p)
+                for (p,) in old.execute("SELECT path FROM sessions")
+                if p not in staged
+            )
+    except sqlite3.DatabaseError:
+        return True
 
 
 def drop_stale_carry(path: Path, carry: Path) -> None:

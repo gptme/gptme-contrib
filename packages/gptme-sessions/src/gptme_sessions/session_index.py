@@ -467,8 +467,8 @@ def _open_build_writer(
     in by ``publish``, so the old index keeps answering search, read and sql for
     the whole build. That costs the disk space of two indexes meanwhile. A run
     that stopped part-way leaves the file; the next run continues it, unless the
-    index changed since: ``prune`` may have marked sessions as archived in it, and
-    the unfinished build lacks those marks. ``rebuild`` always starts over.
+    index changed since (``prune`` marks, a deleted transcript): ``rebuild`` and a
+    stage that would drop a session start over.
     """
     stage = path.with_name(path.name + STAGE_SUFFIX)
     carry = stage.with_name(stage.name + archived_rows.CARRY_SUFFIX)
@@ -482,7 +482,10 @@ def _open_build_writer(
     resume = False
     if stage.exists():
         resume = (
-            not rebuild and _is_current_stage(stage) and _is_unchanged(path, _stage_source(stage))
+            not rebuild
+            and _is_current_stage(stage)
+            and _is_unchanged(path, _stage_source(stage))
+            and not archived_rows.would_lose(path, stage)
         )
         if not resume:
             _remove_db(stage)
