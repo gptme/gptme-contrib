@@ -1,8 +1,7 @@
 """Tell a new Click command or option apart from an edited decorator line.
 
 The gptme/gptme self-merge gate asks a person about new CLI surface. Changing
-`@click.command("stats")` to `@click.command("stats", cls=X)` adds none
-(gptme/gptme#7093).
+the help text of `@click.command("stats")` adds none.
 """
 
 from __future__ import annotations
@@ -11,34 +10,29 @@ import ast
 import re
 from dataclasses import dataclass
 
-_KINDS = {"@click.command(": "command", "@click.option(": "option"}
+_DECORATOR_RE = re.compile(r"\s*@click\.(?:command|option)\(")
 # Keywords that can add an option, an alias or an environment variable, or show
-# a hidden one, while the names stay the same.
-_SURFACE_KEYWORDS = ("hidden", "params", "context_settings", "envvar", "aliases")
+# a hidden one, while the names stay the same. A class can add parameters.
+_SURFACE_KEYWORDS = (
+    "hidden",
+    "params",
+    "context_settings",
+    "envvar",
+    "aliases",
+    "cls",
+)
 _DEF_RE = re.compile(r"\s*(?:async\s+)?def\s+(\w+)")
 
 
 @dataclass(frozen=True)
 class _Decorator:
-    kind: str
+    kind: str  # "command", "option", or "" when the call can't be read
     names: frozenset[str]  # empty when they can't be read
     surface: str  # source of its `_SURFACE_KEYWORDS`, "" when it has none
-    command: str = ""  # function an option sits on, "" when out of the hunk
     function: str = ""  # def below the decorator, "" when out of the hunk
 
 
-def _kind(line: str) -> str | None:
-    return next((kind for text, kind in _KINDS.items() if text in line), None)
-
-
-def _decorator_kind(line: str) -> str | None:
-    """Kind when the line itself starts a click decorator, not a comment."""
-    if not line[1:].lstrip().startswith("@click."):
-        return None
-    return _kind(line)
-
-
-def _parse(kind: str, lines: list[str]) -> tuple[_Decorator, int]:
+def _parse(lines: list[str]) -> tuple[_Decorator, int]:
     """Read the decorator that starts at `lines[0]`, one side of a hunk.
 
     Also returns how many lines its call spans.
@@ -61,12 +55,20 @@ def _parse(kind: str, lines: list[str]) -> tuple[_Decorator, int]:
             call = ast.parse(source + "\n)", mode="eval").body
         except (SyntaxError, ValueError):
             pass
-    unreadable = _Decorator(kind, frozenset(), "")
-    if not isinstance(call, ast.Call):
+    unreadable = _Decorator("", frozenset(), "")
+    if not (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Name)
+    ):
         return unreadable, end
+    kind = call.func.attr
     keywords = {kw.arg: kw.value for kw in call.keywords}
     args = list(call.args)
     if kind == "command":
+        # click.command(name=None, cls=None, **attrs)
+        if len(args) > 1:
+            keywords["cls"] = args[1]
         args = args[:1] or [keywords[key] for key in ("name",) if key in keywords]
     names = {
         arg.value
@@ -85,16 +87,7 @@ def _parse(kind: str, lines: list[str]) -> tuple[_Decorator, int]:
         for key in _SURFACE_KEYWORDS
         if key in keywords
     ]
-    return (
-        _Decorator(
-            kind,
-            frozenset(names),
-            " ".join(surface),
-            function if kind == "option" else "",
-            function,
-        ),
-        end,
-    )
+    return _Decorator(kind, frozenset(names), " ".join(surface), function), end
 
 
 def _decorators(lines: list[str], other: str) -> dict[int, tuple[_Decorator, int]]:
@@ -103,8 +96,8 @@ def _decorators(lines: list[str], other: str) -> dict[int, tuple[_Decorator, int
     side = [lines[i][1:] for i in indexes]
     found = {}
     for pos, start in enumerate(indexes):
-        if kind := _decorator_kind(lines[start]):
-            decorator, span = _parse(kind, side[pos:])
+        if _DECORATOR_RE.match(lines[start][1:]):
+            decorator, span = _parse(side[pos:])
             found[start] = decorator, indexes[pos + span - 1]
     return found
 
@@ -124,7 +117,11 @@ def _renames_a_command(
         if now.kind == "command" and now.names != before.names:
             return True
         # Its command sits above the hunk and may be nameless.
-        if now.command != before.command and now.command not in command_functions:
+        if (
+            now.kind == "option"
+            and now.function != before.function
+            and now.function not in command_functions
+        ):
             return True
     return False
 
@@ -147,8 +144,8 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
                         old
                         for old in removed
                         if new.names
-                        and (new.kind, new.surface, new.command)
-                        == (old.kind, old.surface, old.command)
+                        and (new.kind, new.surface, new.function)
+                        == (old.kind, old.surface, old.function)
                         and new.names <= old.names
                     ),
                     None,
@@ -158,12 +155,8 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
                 removed.remove(old)
             removed, added = [], []
             continue
-        if "@click." in line and i not in sides[sign]:
-            # A commented-out decorator is no surface, and bringing one back is
-            # new surface; neither has a call of its own.
-            continue
-        # A changed argument carries no `@click.`; it belongs to the innermost
-        # decorator whose call spans it.
+        # A changed argument belongs to the innermost decorator whose call spans
+        # it. A commented-out decorator is in no call, so it is no surface.
         start = max(
             (s for s, (_, last) in sides[sign].items() if s <= i <= last), default=None
         )
@@ -183,13 +176,17 @@ def adds_click_surface(patch: str | None) -> bool:
 
     An added decorator is an edit, not an addition, when the same run of changed
     lines removes one with the same names. A new name or alias, a decorator moved
-    to another place, a changed `_SURFACE_KEYWORDS` value and a name that can't be
-    read all count as added.
+    to another function, a changed `_SURFACE_KEYWORDS` value, and a decorator that
+    can't be read all count as added.
     """
     hunks: list[list[str]] = [[]]
-    for line in (patch or "").splitlines():
+    # Not splitlines(): git ends a line only at a newline, not at a form feed.
+    for line in (patch or "").split("\n"):
         if line.startswith("@@"):
             hunks.append([])
         elif not line.startswith(("+++", "---")):
             hunks[-1].append(line)
-    return any(_hunk_adds_surface(hunk) for hunk in hunks)
+    try:
+        return any(_hunk_adds_surface(hunk) for hunk in hunks)
+    except Exception:  # e.g. RecursionError on deep nesting: a person looks
+        return True

@@ -3089,17 +3089,6 @@ def _pr_diff_proves_no_gitlinks(repo: str, number: int, file_count: int) -> bool
     return True
 
 
-def _gptme_core_added_lines(patch: str | None) -> list[str]:
-    """Added (`+`-prefixed, non-hunk-header) lines of a unified diff patch."""
-    if not patch:
-        return []
-    return [
-        line[1:]
-        for line in patch.splitlines()
-        if line.startswith("+") and not line.startswith("+++")
-    ]
-
-
 def gptme_core_route_to_erik_reasons(
     title: str,
     body: str,

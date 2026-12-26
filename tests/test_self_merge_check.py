@@ -2786,17 +2786,17 @@ def test_gptme_core_new_click_option_routes() -> None:
 
 
 def test_gptme_core_edited_click_command_does_not_route() -> None:
-    """gptme#7093 changed a decorator line and added no command."""
+    """A changed help text on a decorator line adds no command."""
     shape = {
         "path": "gptme/cli/cmd_stats.py",
         "status": "modified",
         "patch": (
             '@@ -233,3 +235,3 @@\n-@click.command("stats")\n'
-            '+@click.command("stats", cls=ReportLogsDirError)\n @click.option(\n'
+            '+@click.command("stats", help="Usage stats")\n @click.option(\n'
         ),
     }
     assert not self_merge_check.gptme_core_route_to_erik_reasons(
-        "fix(cli): one error line for a bad logs directory", "", [shape]
+        "fix(cli): describe the stats command", "", [shape]
     )
 
 

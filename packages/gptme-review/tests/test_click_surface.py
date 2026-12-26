@@ -13,8 +13,7 @@ def _patch(*lines: str) -> str:
 @pytest.mark.parametrize(
     "lines",
     [
-        # gptme/gptme#7093
-        ['-@click.command("stats")', '+@click.command("stats", cls=X)'],
+        ['-@click.command("stats")', '+@click.command("stats", help="a")'],
         ['-@click.option("--days", help="a")', '+@click.option("--days", help="b")'],
         # one line reformatted to several
         [
@@ -34,7 +33,7 @@ def _patch(*lines: str) -> str:
         # no name in the call: the function names the command
         [
             "-@click.command()",
-            "+@click.command(cls=X)",
+            '+@click.command(help="a")',
             ' @click.option("--fix")',
             " def main(fix):",
         ],
@@ -81,6 +80,24 @@ def _patch(*lines: str) -> str:
         [" @click.command()", "-def a():", "+def a(x):"],
         # the function is renamed under a command that has its own name
         [' @click.command("run")', ' @click.option("--x")', "-def a(x):", "+def b(x):"],
+        # how an existing option behaves is not surface: these pass by design
+        ['-@click.option("--days")', '+@click.option("--days", is_flag=True)'],
+        [
+            '-@click.option("--days", default=1)',
+            '+@click.option("--days", default=2)',
+        ],
+        [
+            '-@click.option("--by", type=click.Choice(["day"]))',
+            '+@click.option("--by", type=click.Choice(["day", "week"]))',
+        ],
+        # a comment inside a decorator, or a decorator commented out
+        [" @click.option(", '+    # like @click.option("-d")', '     "--days",', " )"],
+        ['-@click.option("--a")', '+# @click.option("--a")'],
+        # the same class as before
+        [
+            '-@click.command("stats", cls=X)',
+            '+@click.command("stats", cls=X, help="a")',
+        ],
     ],
 )
 def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
@@ -117,7 +134,7 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
         ['-@click.option("stats")', '+@click.command("stats")'],
         # the function that names the command is renamed, or not in the hunk
         ["-@click.command()", "-def a():", "+@click.command()", "+def b():"],
-        ["-@click.command()", "+@click.command(cls=X)"],
+        ["-@click.command()", '+@click.command(help="a")'],
         # the same rename with the decorator lines unchanged
         [" @click.command()", "-def a():", "+def b():"],
         [" @click.command()", ' @click.option("--x")', "-def a(x):", "+def b(x):"],
@@ -181,6 +198,39 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
         ],
         [" @click.option(", '     "--days",', '+    envvar="GPTME_DAYS",', " )"],
         ['-@click.command("s")', '+@click.command("s", aliases=["st"])'],
+        # a class can add parameters (gptme/gptme#7093)
+        ['-@click.command("stats")', '+@click.command("stats", cls=X)'],
+        ['-@click.command("stats")', '+@click.command("stats", X)'],
+        ['-@click.option("--days")', '+@click.option("--days", cls=X)'],
+        # a new name on a line whose comment mentions a decorator
+        [
+            " @click.option(",
+            '     "--days",',
+            '+    "--secret",  # like @click.option(',
+            " )",
+        ],
+        # another decorator named in a string
+        [
+            '-@click.option("--days", help="@click.command(")',
+            '+@click.option("--days", "--secret", help="@click.command(")',
+        ],
+        # a named command put on another function
+        [
+            '-@click.command("stats")',
+            "-def a():",
+            "-    pass",
+            '+@click.command("stats")',
+            ' @click.option("--x")',
+            " def b(x):",
+        ],
+        # the decorator's result is called, so the names are not its own
+        ['-@click.option("--a")', '+@click.option("--a")(more)'],
+        # git doesn't end a line at a form feed
+        [
+            '-@click.option("--days",',
+            '+@click.option("--days",\x0c "--secret",',
+            '     help="a")',
+        ],
     ],
 )
 def test_new_renamed_moved_or_unreadable_is_new(lines: list[str]) -> None:
@@ -208,4 +258,21 @@ def test_unrelated_command_below_does_not_mask_renamed_function() -> None:
         ' @click.command("other")\n'
         " def other():\n"
     )
+    assert adds_click_surface(patch)
+
+
+@pytest.mark.parametrize("error", [RecursionError, MemoryError])
+def test_a_decorator_the_parser_fails_on_is_new(
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr("gptme_review.click_surface._parse", fail)
+    assert adds_click_surface(_patch('-@click.option("--a")', '+@click.option("--a")'))
+
+
+def test_deeply_nested_decorator_is_new() -> None:
+    deep = "-" * 200_000 + "1"
+    patch = _patch('-@click.option("--a")', f'+@click.option("--a", default={deep})')
     assert adds_click_surface(patch)
