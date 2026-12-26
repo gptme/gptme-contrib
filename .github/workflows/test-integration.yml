@@ -5,6 +5,8 @@ on:
     branches: [ main, master ]
   pull_request:
     branches: [ main, master, 'feat/**' ]
+    # Drafts skip the tests (see `changes`), so marking a PR ready must start them.
+    types: [opened, synchronize, reopened, ready_for_review]
   # Merge queue: test the queued merge commit before it lands on master.
   merge_group:
     types: [checks_requested]
@@ -27,6 +29,9 @@ jobs:
   # Detect which paths changed to skip expensive jobs on unrelated PRs
   changes:
     name: Integration / detect changes
+    # Every other PR job needs this one, so a draft runs only `required`.
+    # The merge queue tests the PR in any case.
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
