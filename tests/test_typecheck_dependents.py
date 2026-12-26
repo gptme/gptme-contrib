@@ -115,6 +115,21 @@ def test_workflow_typechecks_dependents():
     assert "scripts/typecheck_dependents.py $CHANGED_PACKAGES" in run
 
 
+@pytest.fixture
+def isolated_git_config(tmp_path, monkeypatch):
+    """Replay with global signing and a hook that must never run in fixtures."""
+    hooks = tmp_path / "global-hooks"
+    hooks.mkdir()
+    hook = hooks / "prepare-commit-msg"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    config = tmp_path / "gitconfig"
+    config.write_text(f"[commit]\n\tgpgsign = true\n[core]\n\thooksPath = {hooks}\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+@pytest.mark.parametrize("event", ["pull_request", "merge_group"])
 @pytest.mark.parametrize(
     ("renamed", "expected"),
     [
@@ -124,7 +139,9 @@ def test_workflow_typechecks_dependents():
         (True, "all"),
     ],
 )
-def test_discover_lists_packages_to_typecheck(tmp_path, renamed, expected):
+def test_discover_lists_packages_to_typecheck(
+    tmp_path, isolated_git_config, event, renamed, expected
+):
     repo = tmp_path / "repo"
     (repo / "packages/no-tests/src").mkdir(parents=True)
     (repo / "packages/no-tests/src/old.py").write_text("y = 1\n")
@@ -137,15 +154,17 @@ def test_discover_lists_packages_to_typecheck(tmp_path, renamed, expected):
         )
 
     git("init", "-b", "master")
+    git("config", "commit.gpgsign", "false")
+    git("config", "core.hooksPath", str(tmp_path / "no-hooks"))
     git("add", ".")
-    git("commit", "-m", "base", "--no-verify")
+    git("commit", "-m", "base")
     git("update-ref", "refs/remotes/origin/master", "HEAD")
     if renamed:
         git("mv", "packages/no-tests/src/old.py", "packages/no-tests/src/new.py")
     else:
         (repo / "packages/no-tests/src/mod.py").write_text("x = 1\n")
     git("add", ".")
-    git("commit", "-m", "change", "--no-verify")
+    git("commit", "-m", "change")
 
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/test-packages.yml").read_text()
@@ -163,8 +182,9 @@ def test_discover_lists_packages_to_typecheck(tmp_path, renamed, expected):
         cwd=repo,
         env={
             **os.environ,
-            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_NAME": event,
             "BASE_REF": "master",
+            "MERGE_GROUP_BASE": "refs/remotes/origin/master",
             "GITHUB_OUTPUT": str(output),
         },
         check=True,
@@ -176,7 +196,11 @@ def test_discover_lists_packages_to_typecheck(tmp_path, renamed, expected):
     ]
 
 
-def test_shared_config_pr_typechecks_every_package(tmp_path):
+@pytest.mark.parametrize("event", ["pull_request", "merge_group"])
+@pytest.mark.parametrize("changed_path", ["pyproject.toml", "packages/README.md"])
+def test_shared_config_pr_typechecks_every_package(
+    tmp_path, isolated_git_config, event, changed_path
+):
     """A uv.lock/pyproject change can break a package with no import edge."""
     repo = tmp_path / "repo"
     (repo / "packages/no-tests/src").mkdir(parents=True)
@@ -191,12 +215,14 @@ def test_shared_config_pr_typechecks_every_package(tmp_path):
         )
 
     git("init", "-b", "master")
+    git("config", "commit.gpgsign", "false")
+    git("config", "core.hooksPath", str(tmp_path / "no-hooks"))
     git("add", ".")
-    git("commit", "-m", "base", "--no-verify")
+    git("commit", "-m", "base")
     git("update-ref", "refs/remotes/origin/master", "HEAD")
-    (repo / "pyproject.toml").write_text("[project]\nname = 'x'\nversion = '1'\n")
+    (repo / changed_path).write_text("changed shared input\n")
     git("add", ".")
-    git("commit", "-m", "bump", "--no-verify")
+    git("commit", "-m", "bump")
 
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/test-packages.yml").read_text()
@@ -214,11 +240,66 @@ def test_shared_config_pr_typechecks_every_package(tmp_path):
         cwd=repo,
         env={
             **os.environ,
-            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_NAME": event,
             "BASE_REF": "master",
+            "MERGE_GROUP_BASE": "refs/remotes/origin/master",
             "GITHUB_OUTPUT": str(output),
         },
         check=True,
         capture_output=True,
     )
     assert "typecheck_packages=all" in output.read_text().splitlines()
+
+
+@pytest.mark.parametrize(
+    ("event", "changed", "expected"),
+    [
+        ("pull_request", "", ["typecheck-scripts"]),
+        ("merge_group", "", ["typecheck-scripts"]),
+        ("pull_request", "all", ["typecheck-packages", "typecheck-scripts"]),
+        ("merge_group", "all", ["typecheck-packages", "typecheck-scripts"]),
+        ("push", "", ["typecheck-packages", "typecheck-scripts"]),
+        ("schedule", "", ["typecheck-packages", "typecheck-scripts"]),
+        ("workflow_dispatch", "", ["typecheck-packages", "typecheck-scripts"]),
+    ],
+)
+def test_typecheck_step_full_and_empty_selection(tmp_path, event, changed, expected):
+    """Execute the workflow shell; record make calls instead of running mypy."""
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/test-packages.yml").read_text()
+    )
+    script = next(
+        step["run"]
+        for step in workflow["jobs"]["typecheck"]["steps"]
+        if step.get("name") == "Run typecheck"
+    )
+    calls = tmp_path / "calls"
+    make = tmp_path / "make"
+    make.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$MAKE_CALLS"\n')
+    make.chmod(0o755)
+    calls.touch()
+    subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "MAKE_CALLS": str(calls),
+            "EVENT_NAME": event,
+            "CHANGED_PACKAGES": changed,
+        },
+        check=True,
+        capture_output=True,
+    )
+    assert calls.read_text().splitlines() == expected
+
+
+def test_module_file_and_package_directory_both_own_the_name(tmp_path):
+    _package(tmp_path, "pkg-dir")
+    (tmp_path / "pkg-dir/src/public_name").mkdir()
+    (tmp_path / "pkg-dir/src/public_name/__init__.py").write_text("")
+    _package(tmp_path, "pkg-file")
+    (tmp_path / "pkg-file/src/public_name.py").write_text("")
+    _package(tmp_path, "pkg-user", "import public_name\n")
+    for changed in ("pkg-dir", "pkg-file"):
+        assert with_dependents([changed], tmp_path) == [changed, "pkg-user"]
