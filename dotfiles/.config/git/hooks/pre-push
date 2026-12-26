@@ -159,7 +159,8 @@ _guard_protected_history() (
 
     # Inspect the stored history and avoid requesting configured object IDs from
     # a promisor remote when the hook is used from a partial clone.
-    export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
+    export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
+    export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
     shallow=$(git rev-parse --is-shallow-repository) || return 1
     while IFS= read -r root; do
         if [[ ! "$root" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
@@ -859,73 +860,60 @@ fi
 # Bypass for a false positive: SKIP_PUBLIC_TEXT_CHECK=1.
 #
 # `git config --global --add pre-push.publicUpstream OWNER/REPO` names a public
-# repository. Commits on the fetched master/main of a remote that points at it
-# are already published, so they are not scanned again: a fork that lags behind
-# its upstream would otherwise be refused over somebody else's merged text.
+# repository. What GitHub serves as its master/main right now is already
+# published, so it is not scanned again: a fork that lags behind its upstream
+# would otherwise be refused over somebody else's merged text.
 _text_checker="$(git config --global --get pre-push.publicTextChecker 2>/dev/null || true)"
+_text_repo=""
+# Parse the authority before matching: a GitHub-looking path on another forge
+# must not opt that remote into the checker. Preserve the path's original case.
+_text_remote="${2:-}"
+case "$_text_remote" in
+    *://*)
+        _text_authority="${_text_remote#*://}"
+        _text_authority="${_text_authority%%/*}"
+        _text_host="${_text_authority##*@}"
+        _text_path="${_text_remote#*://*/}"
+        ;;
+    *)
+        _text_authority="${_text_remote%%:*}"
+        _text_host="${_text_authority#*@}"
+        _text_path="${_text_remote#*:}"
+        ;;
+esac
+_text_host="$(printf '%s' "$_text_host" | tr '[:upper:]' '[:lower:]')"
+if [[ "$_text_host" =~ ^(github\.com|ssh\.github\.com)(:[0-9]+)?$ ]]; then
+    _text_repo="$(printf '%s' "$_text_path" | sed -E 's#^/+##; s#/+$##; s#\.git$##')"
+fi
 
-# Print OWNER/REPO for a github.com URL, nothing for any other host. Parse the
-# authority before matching: a GitHub-looking path on another forge must not opt
-# that remote into the checker. Preserve the path's original case.
-_github_slug() {
-    local authority host path
-    case "$1" in
-        *://*)
-            authority="${1#*://}"
-            authority="${authority%%/*}"
-            host="${authority##*@}"
-            path="${1#*://*/}"
-            ;;
-        *)
-            authority="${1%%:*}"
-            host="${authority#*@}"
-            path="${1#*:}"
-            ;;
-    esac
-    host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
-    if [[ "$host" =~ ^(github\.com|ssh\.github\.com)(:[0-9]+)?$ ]]; then
-        printf '%s' "$path" | sed -E 's#^/+##; s#/+$##; s#\.git$##'
-    fi
-}
-
-# Query canonical GitHub directly: repository-controlled remote URLs,
-# tracking refs, and Git URL rewrites cannot prove prior publication.
-# Missing tools, failed lookups, and absent local objects simply leave the
-# commits in the normal scan. Never fetch during a pre-push hook.
+# Ask GitHub itself: the pushed repository's remote URLs and tracking refs
+# cannot prove prior publication. `env -i` outside any repository keeps URL
+# rewrites, credentials and local config out of the request. The git protocol,
+# not api.github.com: anonymous API calls share 60 an hour per address, and on a
+# busy machine that budget is always spent. A missing tool, a failed lookup or a
+# tip that is not here leaves the commits in the normal scan. Never fetches.
 _public_upstream_refs() {
-    local upstreams slug branch response oid
+    local upstreams slug tips oid ref
     upstreams="$(git config --global --get-all pre-push.publicUpstream 2>/dev/null |
         tr '[:upper:]' '[:lower:]')"
     [ -n "$upstreams" ] || return 0
-    command -v curl >/dev/null 2>&1 || return 0
-    command -v python3 >/dev/null 2>&1 || return 0
+    command -v timeout >/dev/null 2>&1 || return 0
     while IFS= read -r slug; do
         [[ "$slug" =~ ^[a-z0-9_-]+/[a-z0-9_.-]+$ ]] || continue
-        for branch in master main; do
-            # --disable ignores .curlrc; no redirects, Git config, remote
-            # helpers, or credentials participate in this public GET.
-            response=$(curl --disable --fail --silent --show-error \
-                --proto '=https' --connect-timeout 3 --max-time 5 \
-                "https://api.github.com/repos/$slug/git/ref/heads/$branch" 2>/dev/null) || continue
-            oid=$(printf '%s' "$response" | python3 -I -S -c '
-import json, re, sys
-try:
-    obj = json.load(sys.stdin)["object"]
-    oid = obj["sha"]
-    if obj["type"] == "commit" and re.fullmatch(r"[0-9a-f]{40}", oid):
-        print(oid)
-except (ValueError, KeyError, TypeError):
-    pass
-' 2>/dev/null) || continue
-            [ -n "$oid" ] || continue
+        tips="$(env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 \
+            GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+            timeout 5 git -C / -c http.followRedirects=false ls-remote \
+            "https://github.com/$slug" refs/heads/master refs/heads/main \
+            2>/dev/null </dev/null)" || continue
+        while read -r oid ref; do
+            [[ "$ref" =~ ^refs/heads/(master|main)$ && "$oid" =~ ^[0-9a-f]{40,64}$ ]] || continue
             GIT_NO_LAZY_FETCH=1 git cat-file -e "$oid^{commit}" 2>/dev/null || continue
             printf '%s\n' "$oid"
-        done
+        done <<< "$tips"
     done <<< "$upstreams"
     return 0
 }
 
-_text_repo="$(_github_slug "${2:-}")"
 if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
     [ "${SKIP_PUBLIC_TEXT_CHECK:-}" != "1" ]; then
     # Publication evidence applies to immutable objects, not local ancestry

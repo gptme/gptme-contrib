@@ -5,6 +5,7 @@ and a checker exit 2 blocks the push."""
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -87,30 +88,29 @@ def _push(
         # live coordination database.
         COORDINATION_DB=str(tmp_path / "coord.db"),
     )
-    # Stub only the HTTP boundary; the real hook still selects and verifies
-    # exclusions and runs its real git-log/checker path. No live GitHub calls.
+    # Stub only the network boundary, `git ls-remote`; every other git call is
+    # real. The hook clears the environment there, so the tips are in the file.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    curl = bin_dir / "curl"
-    curl.write_text(
-        '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HTTP_LOG"\n'
-        'for arg do url="$arg"; done\n'
-        'case "$url" in\n'
-        "  https://api.github.com/repos/upstream/repo/git/ref/heads/master) "
-        'sha="$PUBLIC_MASTER" ;;\n'
-        "  https://api.github.com/repos/upstream/repo/git/ref/heads/main) "
-        'sha="$PUBLIC_MAIN" ;;\n'
-        "  *) exit 22 ;;\nesac\n"
-        '[ -n "$sha" ] || exit 22\n'
-        'printf \'{"object":{"type":"commit","sha":"%s"}}\\n\' "$sha"\n'
+    tips = "".join(
+        f"{tip}\trefs/heads/{name}\n" for name, tip in (public_tips or {}).items()
     )
-    curl.chmod(0o755)
-    env.update(
-        PATH=f"{bin_dir}:{env['PATH']}",
-        HTTP_LOG=str(tmp_path / "http.log"),
-        PUBLIC_MASTER=(public_tips or {}).get("master", ""),
-        PUBLIC_MAIN=(public_tips or {}).get("main", ""),
+    (tmp_path / "tips").write_text(tips)
+    fake_git = bin_dir / "git"
+    fake_git.write_text(
+        "#!/bin/sh\n"
+        f'case " $* " in *" ls-remote "*) ;; *) exec {shutil.which("git")} "$@" ;; esac\n'
+        f'{{ echo "$*"; env; }} >> "{tmp_path}/lookup.log"\n'
+        f'case "$*" in *" https://github.com/upstream/repo "*) ;; *) exit 128 ;; esac\n'
+        f'[ -s "{tmp_path}/tips" ] || exit 128\n'
+        f'cat "{tmp_path}/tips"\n'
     )
+    fake_git.chmod(0o755)
+    # macOS has no timeout(1); without one the hook skips the lookup.
+    fake_timeout = bin_dir / "timeout"
+    fake_timeout.write_text('#!/bin/sh\nshift\nexec "$@"\n')
+    fake_timeout.chmod(0o755)
+    env["PATH"] = f"{bin_dir}:{env['PATH']}"
     env.update(extra)
     if configure:
         subprocess.run(
@@ -323,12 +323,17 @@ def test_public_tip_need_not_have_a_local_tracking_ref(tmp_path: Path):
         sha,
         upstream="Upstream/Repo",
         public_tips={"main": published},
+        GIT_DIR=str(repo / ".git"),
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0="url.https://evil.example/.insteadOf",
+        GIT_CONFIG_VALUE_0="https://github.com/",
     )
     assert result.returncode == 0, result.stderr
-    assert (
-        "https://api.github.com/repos/upstream/repo/git/ref/heads/main"
-        in (tmp_path / "http.log").read_text()
-    )
+    # The lookup must not see the repository or any configured URL rewrite.
+    lookup = (tmp_path / "lookup.log").read_text()
+    assert "GIT_CONFIG_GLOBAL=/dev/null" in lookup
+    assert "GIT_DIR=" not in lookup
+    assert "evil.example" not in lookup
 
 
 @pytest.mark.parametrize("override", ["replace", "graft"])
@@ -392,22 +397,6 @@ def test_partial_clone_scans_promised_blob_contents(tmp_path: Path):
     result = _push(tmp_path, repo, sha, upstream="Upstream/Repo")
     assert result.returncode == 1, result.stderr
     assert "BADWORD" in (tmp_path / "check.log.in").read_text()
-
-
-def test_api_parser_never_imports_repository_python(tmp_path: Path):
-    repo = _repo(tmp_path)
-    marker = tmp_path / "imported"
-    (repo / "json.py").write_text(
-        f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
-        "raise RuntimeError('repository module imported')\n"
-    )
-    _, sha = _merged_upstream(repo, UPSTREAM)
-    public = _git(repo, "rev-parse", "refs/remotes/up/master")
-    result = _push(
-        tmp_path, repo, sha, upstream="Upstream/Repo", public_tips={"master": public}
-    )
-    assert not marker.exists(), result.stderr
-    assert result.returncode == 0, result.stderr
 
 
 def test_own_commits_on_top_of_public_upstream_are_scanned(tmp_path: Path):
