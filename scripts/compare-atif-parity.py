@@ -219,13 +219,23 @@ def reader_provenance(module=gptme_sessions):
         digest.update(str(path.relative_to(source)).encode() + b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     # A site-packages directory inside a repo must not inherit that repo's SHA.
-    tracked = (
-        subprocess.run(
-            ["git", "-C", str(source), "ls-files", "--error-unmatch", "__init__.py"],
-            capture_output=True,
-        ).returncode
-        == 0
-    )
+    try:
+        tracked = (
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(source),
+                    "ls-files",
+                    "--error-unmatch",
+                    "__init__.py",
+                ],
+                capture_output=True,
+            ).returncode
+            == 0
+        )
+    except FileNotFoundError:
+        tracked = False
     commit = None
     if tracked:
         commit = subprocess.check_output(

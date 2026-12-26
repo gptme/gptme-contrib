@@ -111,3 +111,14 @@ def test_parser_failure_does_not_quote_private_record(
     captured = capsys.readouterr()
     assert "PRIVATE_SENTINEL" not in captured.out + captured.err
     assert not output.exists()
+
+
+def test_source_fingerprint_works_without_git(parity, monkeypatch):
+    def missing_git(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(parity.subprocess, "run", missing_git)
+    provenance = parity.reader_provenance()
+    assert provenance["checkout_commit"] is None
+    assert len(provenance["source_sha256"]) == 64
+    assert provenance["source_files"] > 0
