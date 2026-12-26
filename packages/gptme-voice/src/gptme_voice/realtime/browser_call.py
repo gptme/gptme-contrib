@@ -145,6 +145,9 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
     the conversation's recent history, tools run in its workspace, and
     transcript turns are appended to it live.
 
+    With neither a secret nor a gateway, only loopback peers are accepted, and
+    of web pages only those served from this machine.
+
     In gateway mode (``GPTME_VOICE_GATEWAY_REDEEM_URL``) the call is bound by
     a single-use ``?ticket=`` instead, redeemed for the instance's URL, token
     and conversation; see :mod:`gptme_voice.realtime.gateway`. A browser that
@@ -198,6 +201,21 @@ async def _handle_browser_call(
     ):
         _srv.logger.warning(
             "Rejecting /voice client %s: missing or wrong sidecar secret",
+            _srv._websocket_peer_host(websocket) or "unknown",
+        )
+        await websocket.close(code=1008)
+        return
+    # Nothing else authenticates this caller, so only this machine may call, as
+    # on /local: the call runs tools and reads call history as the operator.
+    if (
+        gateway is None
+        and not server.browser_secret
+        and not _srv._is_local_client(websocket)
+    ):
+        _srv.logger.warning(
+            "Rejecting unauthenticated /voice client %s: set "
+            "GPTME_VOICE_BROWSER_SECRET to accept clients and web pages from "
+            "other machines",
             _srv._websocket_peer_host(websocket) or "unknown",
         )
         await websocket.close(code=1008)

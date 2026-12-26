@@ -16,6 +16,7 @@ from gptme_voice.realtime.server import (
     TranscriptTurn,
     VoiceServer,
 )
+from starlette.datastructures import Headers
 
 from .voice_fakes import (
     _DummyBrowserWebSocket,
@@ -108,6 +109,123 @@ def test_browser_typed_message_goes_to_the_call_and_the_transcript(
     # Playback is always cleared: the provider may have finished streaming a
     # reply the browser is still playing.
     assert {"type": "clear"} in [json.loads(m) for m in websocket.text_messages]
+
+
+@pytest.mark.parametrize("path", ["/voice", "/local"])
+@pytest.mark.parametrize(
+    ("peer", "secret", "admitted"),
+    [
+        ("127.0.0.1", "", True),
+        ("::ffff:127.0.0.1", "", True),
+        ("203.0.113.7", "", False),
+        (None, "", False),
+        # A configured secret still has to match, whatever the peer.
+        ("127.0.0.1", "s3cret", False),
+    ],
+)
+def test_browser_call_without_credentials_is_loopback_only(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    peer: str | None,
+    secret: str,
+    admitted: bool,
+) -> None:
+    if path == "/local" and secret:
+        pytest.skip("/local has no secret")
+    server = VoiceServer(enable_browser_transport=True)
+    server.browser_secret = secret
+    fake_client = _FakeRealtimeClient()
+    if path == "/local":
+        websocket = _PeerWebSocket(peer)
+        monkeypatch.setattr(
+            server, "handle_browser_websocket", server.handle_local_websocket
+        )
+    else:
+        websocket = _DummyBrowserWebSocket([], host=peer)
+    websocket.query_params = {"caller_id": "+15550100"}
+
+    seen = _run_browser_call(monkeypatch, server, websocket, fake_client)
+
+    assert websocket.accepted is admitted
+    assert websocket.close_code == (None if admitted else 1008)
+    assert bool(seen) is admitted
+
+
+@pytest.mark.parametrize("path", ["/voice", "/local"])
+@pytest.mark.parametrize(
+    ("origin", "admitted"),
+    [
+        ("http://127.0.0.1:8080", True),
+        ("http://localhost:5700", True),
+        ("http://[::1]:8080", True),
+        ("https://example.com", False),
+        ("http://localhost.example.com:8080", False),
+        # Sandboxed frames of any site say this.
+        ("null", False),
+        ("http://[broken", False),
+    ],
+)
+def test_a_web_page_from_elsewhere_cannot_call_through_the_browser(
+    monkeypatch: pytest.MonkeyPatch, path: str, origin: str, admitted: bool
+) -> None:
+    """The operator's browser is a loopback peer for every page it shows."""
+    server = VoiceServer(enable_browser_transport=True)
+    server.browser_secret = ""
+    websocket: _PeerWebSocket | _DummyBrowserWebSocket
+    if path == "/local":
+        websocket = _PeerWebSocket("127.0.0.1")
+        monkeypatch.setattr(
+            server, "handle_browser_websocket", server.handle_local_websocket
+        )
+    else:
+        websocket = _DummyBrowserWebSocket([], host="127.0.0.1")
+    websocket.headers = {"origin": origin}
+
+    seen = _run_browser_call(monkeypatch, server, websocket, _FakeRealtimeClient())
+
+    assert websocket.accepted is admitted
+    assert bool(seen) is admitted
+
+
+@pytest.mark.parametrize("path", ["/voice", "/local"])
+@pytest.mark.parametrize(
+    ("headers", "admitted"),
+    [
+        ([("X-Forwarded-For", "203.0.113.7")], False),
+        # The caller wrote the first address, the tunnel added its own after it.
+        ([("x-forwarded-for", "127.0.0.1, 203.0.113.7")], False),
+        ([("x-forwarded-for", "203.0.113.7"), ("x-forwarded-for", "::1")], False),
+        ([("x-real-ip", "203.0.113.7")], False),
+        ([("cf-connecting-ip", "2001:db8::7")], False),
+        ([("forwarded", "for=203.0.113.7;proto=https")], False),
+        ([("x-forwarded-for", "127.0.0.1, ::1"), ("x-real-ip", "127.0.0.1")], True),
+    ],
+)
+def test_a_caller_behind_a_tunnel_on_this_machine_is_not_local(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    headers: list[tuple[str, str]],
+    admitted: bool,
+) -> None:
+    """ngrok and the like connect from this machine for everyone on the internet."""
+    server = VoiceServer(enable_browser_transport=True)
+    server.browser_secret = ""
+    websocket: _PeerWebSocket | _DummyBrowserWebSocket
+    if path == "/local":
+        websocket = _PeerWebSocket("::1")
+        monkeypatch.setattr(
+            server, "handle_browser_websocket", server.handle_local_websocket
+        )
+    else:
+        websocket = _DummyBrowserWebSocket([], host="::1")
+    websocket.headers = Headers(
+        raw=[(name.lower().encode(), value.encode()) for name, value in headers]
+    )
+
+    seen = _run_browser_call(monkeypatch, server, websocket, _FakeRealtimeClient())
+
+    assert websocket.accepted is admitted
+    assert bool(seen) is admitted
 
 
 def test_browser_typed_message_during_a_reply_clears_playback(

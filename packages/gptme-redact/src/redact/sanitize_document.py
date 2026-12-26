@@ -48,7 +48,7 @@ _FORMULA_TAIL = r"[A-Za-z0-9($\\]"  # what must follow a trigger to count as inj
 # after a table pipe. re.MULTILINE makes ``^`` match per line; we keep the
 # ``|`` alternative for in-cell detection.
 _FORMULA_REGEX = re.compile(
-    r"(?:^|\|)\s*(?:"
+    r"(?:^|\|)[^\S\n]*(?:"
     + "|".join(re.escape(t) for t in _FORMULA_TRIGGERS)
     + r")"
     + _FORMULA_TAIL,
@@ -151,10 +151,25 @@ _METADATA_KEYWORDS = (
     "template",
     "lastmodifiedby",
 )
-_METADATA_COMMENT_REGEX = re.compile(
-    r"<!--(?P<body>.*?)-->",
-    re.DOTALL,
-)
+
+
+def _html_comment_bodies(text: str) -> list[str]:
+    """Bodies of `<!-- ... -->` comments, in linear time.
+
+    A lazy `<!--(.*?)-->` regex rescans to the end of the input from every
+    unclosed opener. Nothing after an unclosed opener can close a comment.
+    """
+    bodies: list[str] = []
+    start = text.find("<!--")
+    while start != -1:
+        end = text.find("-->", start + 4)
+        if end == -1:
+            break
+        bodies.append(text[start + 4 : end])
+        start = text.find("<!--", end + 3)
+    return bodies
+
+
 _METADATA_KEYWORD_REGEX = re.compile(
     r"\b(?:" + "|".join(_METADATA_KEYWORDS) + r")\b",
     re.IGNORECASE,
@@ -273,8 +288,7 @@ def scan_document(
     # the most common carry-over from Word/Excel converters and worth
     # flagging.
     metadata_comments: list[str] = []
-    for m in _METADATA_COMMENT_REGEX.finditer(text):
-        body = m.group("body")
+    for body in _html_comment_bodies(text):
         if _METADATA_KEYWORD_REGEX.search(body):
             metadata_comments.append(body)
     if metadata_comments:

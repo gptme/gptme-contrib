@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import re
 from pathlib import Path
 
 import click
@@ -419,6 +420,18 @@ def deadcode(repo: str, print_json: bool, pathspecs: tuple[str, ...]) -> None:
     help="Host to bind to.",
 )
 @click.option(
+    "--allowed-host",
+    "allowed_hosts",
+    type=str,
+    multiple=True,
+    help=(
+        "Extra hostname accepted in the Host header (repeatable), e.g. the name a "
+        "reverse proxy serves the dashboard under. localhost, IP literals and a "
+        "named --host are always accepted; other Host values get a 403 "
+        "(DNS-rebinding protection)."
+    ),
+)
+@click.option(
     "--output",
     type=click.Path(),
     default=None,
@@ -439,6 +452,7 @@ def serve(
     workspace: str,
     port: int,
     host: str,
+    allowed_hosts: tuple[str, ...],
     output: str | None,
     org_config: str | None,
 ) -> None:
@@ -456,8 +470,16 @@ def serve(
     site = Path(output) if output else None
     org = Path(org_config) if org_config else None
 
+    for name in allowed_hosts:
+        # A URL or a wildcard would be stored as a name no request ever matches.
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*(:\d+)?", name):
+            raise click.BadParameter(
+                f"{name!r} is not a hostname; pass only the name, e.g. dash.example.com",
+                param_hint="--allowed-host",
+            )
+
     try:
-        app = create_app(ws, site_dir=site, org_config=org)
+        app = create_app(ws, site_dir=site, org_config=org, allowed_hosts=[host, *allowed_hosts])
     except ImportError as e:
         raise click.ClickException(str(e)) from e
     click.echo(f"Serving dashboard at http://{host}:{port}")
