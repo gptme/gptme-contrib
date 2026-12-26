@@ -213,6 +213,9 @@ def junit_times(xml: bytes) -> dict[str, float]:
     """Seconds per test, keyed ``module::Class::test`` with a dotted module."""
     times: dict[str, float] = {}
     for case in ET.fromstring(xml).iter("testcase"):
+        # A skipped test did not run: it is no evidence that it passed.
+        if case.find("skipped") is not None:
+            continue
         parts = case.get("classname", "").split(".")
         # The module is the last part that names a test file; classes follow it.
         cut = max(

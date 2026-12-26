@@ -493,7 +493,8 @@ def test_failures_the_guards_need_are_always_read(db, monkeypatch) -> None:
         # The module ran, but another test in it: this one was left out.
         ({"tests.test_a::y": 1.0}, 1),
         ({"tests.test_a::x": 1.0}, 0),
-        ({"tests.test_a::x[1-2]": 1.0}, 0),
+        # Another parameter ran; this one was left out.
+        ({"tests.test_a::x[1-2]": 1.0}, 1),
         ({}, None),
     ],
 )
@@ -897,3 +898,22 @@ def test_junit_artifacts_are_read_from_every_page(monkeypatch):
     assert github.run_test_times("o/r", 1, ("junit-*",)) == {
         "tests.test_a::test_x": 101
     }
+
+
+def test_a_skipped_test_is_no_evidence_that_it_ran(db, monkeypatch):
+    xml = (
+        b'<testsuite><testcase classname="tests.test_a" name="x"><skipped/></testcase>'
+        b'<testcase classname="tests.test_a" name="y" time="1"/></testsuite>'
+    )
+    assert github.junit_times(xml) == {"tests.test_a::y": 1.0}
+
+
+def test_a_removed_budget_file_restores_the_configured_budget(db, monkeypatch):
+    db.execute("INSERT INTO budgets VALUES ('o/r', 500)")
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "default_branch", lambda repo: "master")
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [])
+    monkeypatch.setattr(github, "runs", lambda *_: [])
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=1), 0)
+    assert db.execute("SELECT count(*) FROM budgets").fetchone()[0] == 0

@@ -269,9 +269,8 @@ def module_of(test: str) -> str:
 
 
 def test_key(test: str) -> str:
-    """One name for a test in a log and in a junit file, without its parameters."""
-    key = "::".join([module_of(test), *test.split("::")[1:]])
-    return key.split("[")[0]
+    """One name for a test in a log and in a junit file; its parameters stay."""
+    return "::".join([module_of(test), *test.split("::")[1:]])
 
 
 def _read_left_out(db: sqlite3.Connection, repo: Repo, since: str) -> None:
@@ -395,9 +394,10 @@ def collect(
         row["id"]
         for row in db.execute(
             # A failed run may have been started again after it left the window.
+            # Random, so that over many failures each one is looked at in turn.
             "SELECT id FROM runs WHERE repo = ? AND (status != 'completed' "
             "OR conclusion IN ('failure', 'timed_out', 'cancelled')) "
-            "AND created < ? AND created >= ? ORDER BY created DESC LIMIT 50",
+            "AND created < ? AND created >= ? ORDER BY RANDOM() LIMIT 50",
             (repo.name, github.iso(since), github.iso(now - GIVE_UP)),
         )
     ]
@@ -416,4 +416,7 @@ def collect(
     db.commit()
     if (minutes := github.budget(repo.name)) is not None:
         db.execute("INSERT OR REPLACE INTO budgets VALUES (?, ?)", (repo.name, minutes))
+    else:
+        # The file is gone: the configured budget applies again.
+        db.execute("DELETE FROM budgets WHERE repo = ?", (repo.name,))
     db.commit()
