@@ -145,7 +145,8 @@ versions, not just to ingest new sessions:
 from pathlib import Path
 from gptme_wisdom_mcp.indexer import SessionIndex, index_all_sessions
 
-with SessionIndex() as idx:  # default: ~/.local/share/gptme/session-index.db
+# A first build can use the default path; to rebuild an older index, use a NEW path.
+with SessionIndex(Path("~/.local/share/gptme/session-index-v2.db").expanduser()) as idx:
     counts = index_all_sessions(
         idx,
         journal_dir=Path("~/my-agent/journal").expanduser(),        # YYYY-MM-DD*.md or YYYY-MM-DD/*.md
