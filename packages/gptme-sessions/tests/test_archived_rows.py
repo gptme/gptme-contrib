@@ -847,3 +847,31 @@ def test_failed_copy_of_the_index_leaves_no_carry(
     with pytest.raises(SessionIndexError, match="room for three indexes"):
         archived_rows.park(index, carry, keep=True)
     assert not carry.exists()
+
+
+def test_upgrade_stopped_before_the_bundles_are_read_still_reads_them(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    with closing(sqlite3.connect(index)) as conn:
+        conn.execute(
+            "UPDATE meta SET value = ? WHERE key = 'version'", (session_index.INDEX_VERSION - 1,)
+        )
+        conn.commit()
+
+    def killed(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archived_rows, "archive_gone", killed)
+        with pytest.raises(KeyboardInterrupt):
+            build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    assert index.with_name(index.name + session_index.STAGE_SUFFIX).exists()
+
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert stats.reparsed == 1
+    assert _citations(index, "zebra")

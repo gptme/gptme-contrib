@@ -128,25 +128,6 @@ def park(
     return True
 
 
-def would_lose(path: Path, stage: Path) -> bool:
-    """Whether the old index holds a session with no transcript that the stage lacks.
-
-    Such a session was not read yet when the build stopped, and only a fresh
-    :func:`park` carries it over (or refuses, when the archive drive
-    is not mounted). Publishing the stage would drop it, so start over instead.
-    """
-    try:
-        with closing(sqlite3.connect(path)) as old, closing(sqlite3.connect(stage)) as new:
-            staged = {p for (p,) in new.execute("SELECT path FROM sessions")}
-            return any(
-                not os.path.lexists(p)
-                for (p,) in old.execute("SELECT path FROM sessions")
-                if p not in staged
-            )
-    except sqlite3.DatabaseError:
-        return True
-
-
 def drop_stale_carry(path: Path, carry: Path) -> None:
     """Delete a parked index that an index holding sessions already supersedes.
 

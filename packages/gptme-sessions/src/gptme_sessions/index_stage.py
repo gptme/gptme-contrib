@@ -1,0 +1,133 @@
+"""The file a rebuild is written to, beside the index it will replace.
+
+See ``session_index._open_build_writer``, which decides when to use one.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import closing, suppress
+from pathlib import Path
+
+from . import archived_rows, session_index
+
+
+def recover(stage: Path, path: Path) -> None:
+    """Turn what an interrupted rebuild left into the index, when the index is gone.
+
+    Either file may hold the only copy of an archived session. The stage's carry
+    is deleted once its archived rows are safely in the stage, so while it exists
+    it is the copy to keep: the whole old index. Without it the stage has them.
+    """
+    carry = stage.with_name(stage.name + archived_rows.CARRY_SUFFIX)
+    if carry.exists():
+        discard(stage)
+        carry.rename(path)
+    elif stage.exists() and is_current(stage):
+        publish(sqlite3.connect(stage), stage, path)
+    else:
+        discard(stage)
+
+
+_READY = "stage_ready"  # meta key: the archived sessions are in, so the build can be continued
+
+
+def mark_ready(conn: sqlite3.Connection) -> None:
+    conn.execute("INSERT INTO meta VALUES (?, '1')", (_READY,))
+    conn.commit()
+
+
+def can_continue(stage: Path, path: Path) -> bool:
+    """Whether finishing *stage* gives everything a build started now from *path* would.
+
+    Transcripts on disk are compared one by one anyway. What the build cannot read
+    again is a session whose transcript is gone, or the mark of an archived one:
+    the stage must have those as the index has them. Comparing the files instead
+    would drop a finished build whenever SQLite tidies up the index's WAL.
+    """
+    if not is_current(stage):
+        return False
+    try:
+        with closing(sqlite3.connect(path)) as old, closing(sqlite3.connect(stage)) as new:
+            if not new.execute("SELECT 1 FROM meta WHERE key = ?", (_READY,)).fetchone():
+                return False
+            columns = {row[1] for row in old.execute("PRAGMA table_info(sessions)")}
+            mark = "archived_at IS NOT NULL" if "archived_at" in columns else "0"
+            staged = dict(new.execute("SELECT path, archived_at IS NOT NULL FROM sessions"))
+            return all(
+                os.path.lexists(p) or (p in staged and (not marked or staged[p]))
+                for p, marked in old.execute(f"SELECT path, {mark} FROM sessions")  # noqa: S608
+            )
+    except sqlite3.DatabaseError:
+        return False
+
+
+def is_current(stage: Path) -> bool:
+    try:
+        version, tables = session_index._probe_index(stage)
+    except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
+        return False
+    return (
+        version == session_index.INDEX_VERSION
+        and {"meta", "sessions", "files", "turn_rows"} <= tables
+    )
+
+
+def discard(stage: Path) -> None:
+    """Delete an unfinished build, but never a file of the same name that is not one."""
+    if stage.exists() and stage.stat().st_size:
+        try:
+            _, tables = session_index._probe_index(stage)
+            # The schema is committed at once, so a build has no tables or all of them.
+            ours = not tables or {"meta", "sessions", "files", "turn_rows"} <= tables
+        except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
+            ours = False
+        if not ours:
+            raise session_index.SessionIndexError(
+                f"{stage} is in the way of a rebuild and is not a session index; "
+                "move it aside yourself"
+            )
+    session_index._remove_db(stage)
+
+
+def _fold_wal(path: Path) -> bool:
+    """Copy the WAL of the index at *path* into its main file. False if a reader is in the way."""
+    try:
+        with closing(sqlite3.connect(path)) as conn:
+            return not conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+    except sqlite3.OperationalError:
+        return False
+    except sqlite3.DatabaseError:
+        return True  # a broken index: nothing to keep readable
+
+
+def publish(conn: sqlite3.Connection, stage: Path, path: Path) -> None:
+    """Replace the index at *path* by the finished build at *stage*."""
+    if path.exists():
+        # The WAL is unlinked below, and until the swap the main file must be whole without it.
+        if not _fold_wal(path):
+            conn.close()
+            raise session_index.SessionIndexError(
+                f"{path} is being read, so the rebuilt index was not swapped in; "
+                "run 'gptme-sessions index' again to finish"
+            )
+    busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+    conn.close()
+    stage_wal = stage.with_name(stage.name + "-wal")
+    if busy or (stage_wal.exists() and stage_wal.stat().st_size):
+        raise session_index.SessionIndexError(
+            f"the rebuilt index {stage} still has uncheckpointed data; run 'gptme-sessions index' "
+            "again to finish"
+        )
+    # A WAL left beside the old index would be applied to the new file.
+    for suffix in ("-wal", "-shm"):
+        stage.with_name(stage.name + suffix).unlink(missing_ok=True)
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    os.replace(stage, path)
+    with suppress(OSError):
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)

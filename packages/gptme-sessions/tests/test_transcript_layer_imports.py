@@ -26,6 +26,7 @@ TRANSCRIPT_LAYER = {
     "agy_transcript",
     "archive",
     "archived_rows",
+    "index_stage",
     "atif",
     "cc_usage",
     "discovery",

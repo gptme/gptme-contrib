@@ -32,7 +32,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import archived_rows
+from . import archived_rows, index_stage
 from .agy import native_full_companion
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
@@ -442,7 +442,7 @@ def _connect_writer(path: Path, fresh: bool, carry: Path) -> tuple[sqlite3.Conne
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA cache_size=-65536")
         if fresh:
-            conn.executescript(_SCHEMA)
+            conn.executescript(f"BEGIN;{_SCHEMA}COMMIT;")  # never half a schema on disk
             conn.execute("INSERT INTO meta VALUES ('version', ?)", (str(INDEX_VERSION),))
             conn.commit()
             # Keep the recognition schema in the main file, even if a later
@@ -467,13 +467,13 @@ def _open_build_writer(
     in by ``publish``, so the old index keeps answering search, read and sql for
     the whole build. That costs the disk space of two indexes meanwhile. A run
     that stopped part-way leaves the file; the next run continues it, unless the
-    index changed since (``prune`` marks, a deleted transcript): ``rebuild`` and a
-    stage that would drop a session start over.
+    old index has archived sessions the unfinished one lacks. ``rebuild`` always
+    starts over.
     """
     stage = path.with_name(path.name + STAGE_SUFFIX)
     carry = stage.with_name(stage.name + archived_rows.CARRY_SUFFIX)
     if not path.exists():
-        _recover_stage(stage, path)
+        index_stage.recover(stage, path)
     if not path.exists():
         return (*_open_writer_counting(path, rebuild, sealing, empty_dirs), lambda: None)
     _sweep_stale_probes(path)
@@ -481,14 +481,9 @@ def _open_build_writer(
     version = _existing_version(path)
     resume = False
     if stage.exists():
-        resume = (
-            not rebuild
-            and _is_current_stage(stage)
-            and _is_unchanged(path, _stage_source(stage))
-            and not archived_rows.would_lose(path, stage)
-        )
+        resume = not rebuild and index_stage.can_continue(stage, path)
         if not resume:
-            _remove_db(stage)
+            index_stage.discard(stage)
             _remove_db(carry)
             rebuild = True  # the build that was asked for never finished: start over
     if not (rebuild or version != INDEX_VERSION or resume):
@@ -500,93 +495,14 @@ def _open_build_writer(
         archived_rows.park(path, carry, sealing=sealing, empty_dirs=empty_dirs, keep=True)
     conn, carried = _connect_writer(stage, not resume, carry)
     if not resume:
-        conn.execute("INSERT INTO meta VALUES (?, ?)", (_STAGE_SOURCE, _index_state(path)))
-        conn.commit()
+        if carried:  # in one commit with the mark that makes the stage resumable
+            archived_rows.mark_reparse_pending(conn)
+        index_stage.mark_ready(conn)
 
     def publish() -> None:
-        _publish_stage(conn, stage, path)
+        index_stage.publish(conn, stage, path)
 
     return conn, carried, publish
-
-
-def _recover_stage(stage: Path, path: Path) -> None:
-    """Turn what an interrupted rebuild left into the index, when the index is gone.
-
-    Either file may hold the only copy of an archived session. The stage's carry
-    is deleted once its archived rows are safely in the stage, so while it exists
-    it is the copy to keep: the whole old index. Without it the stage has them.
-    """
-    carry = stage.with_name(stage.name + archived_rows.CARRY_SUFFIX)
-    if carry.exists():
-        _remove_db(stage)
-        carry.rename(path)
-    elif stage.exists() and _is_current_stage(stage):
-        _publish_stage(sqlite3.connect(stage), stage, path)
-    else:
-        _remove_db(stage)
-
-
-_STAGE_SOURCE = "stage_source"  # meta key: state of the index a build was started from
-
-
-def _index_state(path: Path) -> str:
-    """Changes whenever something was written to the index at *path*."""
-    state = []
-    for file in (path, path.with_name(path.name + "-wal")):
-        stat = file.stat() if file.exists() else None
-        # An empty WAL comes and goes with readers and holds nothing.
-        state.append([stat.st_ino, stat.st_size, stat.st_mtime_ns] if stat and stat.st_size else [])
-    return json.dumps(state)
-
-
-def _is_unchanged(path: Path, state: str | None) -> bool:
-    """Whether the index at *path* still holds what it held at *state*.
-
-    A WAL that is gone while the main file is the same is no change: SQLite had
-    already copied it, or :func:`_publish_stage` was stopped after removing it.
-    """
-    if state is None:
-        return False
-    main, wal = json.loads(state)
-    main_now, wal_now = json.loads(_index_state(path))
-    return bool(main_now == main and wal_now in ([], wal))
-
-
-def _stage_source(stage: Path) -> str | None:
-    with closing(sqlite3.connect(stage)) as conn:
-        row = conn.execute("SELECT value FROM meta WHERE key = ?", (_STAGE_SOURCE,)).fetchone()
-    return row[0] if row else None
-
-
-def _is_current_stage(stage: Path) -> bool:
-    try:
-        version, tables = _probe_index(stage)
-    except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
-        return False
-    return version == INDEX_VERSION and {"meta", "sessions", "files", "turn_rows"} <= tables
-
-
-def _publish_stage(conn: sqlite3.Connection, stage: Path, path: Path) -> None:
-    """Replace the index at *path* by the finished build at *stage*."""
-    busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
-    conn.close()
-    stage_wal = stage.with_name(stage.name + "-wal")
-    if busy or (stage_wal.exists() and stage_wal.stat().st_size):
-        raise SessionIndexError(
-            f"the rebuilt index {stage} still has uncheckpointed data; run 'gptme-sessions index' "
-            "again to finish"
-        )
-    # A WAL left beside the old index would be applied to the new file.
-    for suffix in ("-wal", "-shm"):
-        stage.with_name(stage.name + suffix).unlink(missing_ok=True)
-        path.with_name(path.name + suffix).unlink(missing_ok=True)
-    os.replace(stage, path)
-    with suppress(OSError):
-        dir_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
 
 
 def open_reader(path: Path | None = None, *, allow_older: bool = False) -> sqlite3.Connection:

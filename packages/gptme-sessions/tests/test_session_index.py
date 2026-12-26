@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 from click.testing import CliRunner
 
-from gptme_sessions import session_index
+from gptme_sessions import index_stage, session_index
 from gptme_sessions.cli import cli
 from gptme_sessions.record import SessionRecord
 from gptme_sessions.store import SessionStore
@@ -339,26 +339,10 @@ def test_interrupted_rebuild_leaves_the_old_index_and_is_continued(
         assert conn.execute("SELECT count(*) FROM sessions").fetchone() == (3,)
 
     # An explicit rebuild discards a half-finished one instead of continuing it.
-    stage.write_bytes(b"left by a run of some other version")
+    shutil.copyfile(path, stage)
+    _downgrade(stage, session_index.INDEX_VERSION - 1)
     assert build_index(paths=corpus, rebuild=True).indexed == 3
     assert not stage.exists()
-
-
-def test_interrupted_rebuild_starts_over_when_the_index_changed(
-    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    build_index(paths=corpus)
-
-    def crash(done: int, total: int) -> None:
-        raise KeyboardInterrupt
-
-    with pytest.raises(KeyboardInterrupt):
-        build_index(paths=corpus, rebuild=True, progress=crash)
-    with closing(sqlite3.connect(default_index_path())) as conn:
-        conn.execute("INSERT INTO meta VALUES ('later', '1')")
-        conn.commit()
-
-    assert build_index(paths=corpus).indexed == 3
 
 
 def test_finished_rebuild_that_could_not_be_swapped_in_is_kept(
@@ -382,7 +366,28 @@ def test_finished_rebuild_that_could_not_be_swapped_in_is_kept(
     assert default_index_path().stat().st_ino == finished
 
 
-def test_finished_rebuild_is_kept_when_the_old_index_had_a_wal(
+def test_finished_rebuild_waits_for_a_reader_that_holds_the_wal(corpus: list[Path]) -> None:
+    """The old index is only complete with its WAL, so it is not swapped out from under a reader."""
+    build_index(paths=corpus)
+    path = default_index_path()
+    stage = path.with_name(path.name + ".new")
+    # An open reader keeps the last writer from emptying the WAL.
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM meta").fetchone()
+        writer.execute("INSERT INTO meta VALUES ('later', '1')")
+        writer.commit()
+        with pytest.raises(SessionIndexError, match="is being read"):
+            build_index(paths=corpus, rebuild=True)
+        finished = stage.stat().st_ino
+        assert run_sql("SELECT value FROM meta WHERE key = 'later'")[1] == [("1",)]
+
+    stats = build_index(paths=corpus)
+    assert (stats.indexed, stats.unchanged) == (0, 3)
+    assert path.stat().st_ino == finished
+
+
+def test_old_index_is_whole_without_its_wal_when_the_swap_fails(
     corpus: list[Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     build_index(paths=corpus)
@@ -391,25 +396,30 @@ def test_finished_rebuild_is_kept_when_the_old_index_had_a_wal(
     def killed(src: Path, dst: Path) -> None:
         raise KeyboardInterrupt
 
-    # An open reader keeps the last writer from emptying the WAL.
-    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
-        reader.execute("BEGIN")
-        reader.execute("SELECT count(*) FROM meta").fetchone()
+    with closing(sqlite3.connect(path)) as writer:
         writer.execute("INSERT INTO meta VALUES ('later', '1')")
         writer.commit()
+        assert path.with_name(path.name + "-wal").stat().st_size
         with monkeypatch.context() as patch:
-            patch.setattr(session_index.os, "replace", killed)
+            patch.setattr(index_stage.os, "replace", killed)
             with pytest.raises(KeyboardInterrupt):
                 build_index(paths=corpus, rebuild=True)
-        stage = path.with_name(path.name + ".new")
-        with closing(sqlite3.connect(stage)) as conn:
-            source = conn.execute("SELECT value FROM meta WHERE key = 'stage_source'").fetchone()
-        assert json.loads(source[0])[1], "the old index should have had a WAL"
-        finished = stage.stat().st_ino
+        assert run_sql("SELECT value FROM meta WHERE key = 'later'")[1] == [("1",)]
 
-        stats = build_index(paths=corpus)
-        assert (stats.indexed, stats.unchanged) == (0, 3)
-        assert path.stat().st_ino == finished
+
+@pytest.mark.parametrize("index_exists", [True, False])
+def test_unrelated_file_with_the_name_of_an_unfinished_build_is_kept(
+    corpus: list[Path], index_exists: bool
+) -> None:
+    path = default_index_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if index_exists:
+        build_index(paths=corpus)
+    other = path.with_name(path.name + ".new")
+    other.write_bytes(b"a backup")
+    with pytest.raises(SessionIndexError, match="move it aside"):
+        build_index(paths=corpus)
+    assert other.read_bytes() == b"a backup"
 
 
 def test_refused_index_is_not_said_to_be_answering(corpus: list[Path]) -> None:
