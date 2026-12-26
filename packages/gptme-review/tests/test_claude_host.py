@@ -8,8 +8,12 @@ import subprocess
 import pytest
 from gptme_review import claude_host, panel, writer
 from gptme_review import review as review_cli
-from gptme_review.core import ReviewError
+from gptme_review.core import ReviewError, is_deterministic_content_failure
 from gptme_review.sweep import sweep_identity
+from gptme_review.sweep_outcome import (
+    failure_reason,
+    is_quota_limited_review,
+)
 
 DIFF = """diff --git a/app.py b/app.py
 --- a/app.py
@@ -132,6 +136,16 @@ def test_a_refused_login_fails_the_review(run_review, capsys):
     assert rc != 0
     assert "Please run /login" in captured.err
     assert "AI code review" not in captured.out
+
+
+def test_an_exhausted_login_is_a_quota_failure(run_review, capsys):
+    """The sweep's quota breaker reads this marker and strikes no head for it."""
+    refusal = "claude -p rc=1: You've hit your weekly limit · resets Dec 28, 6pm (UTC)"
+    rc, _ = run_review([ReviewError(refusal)] * 3)
+    err = capsys.readouterr().err
+    assert rc != 0
+    assert is_quota_limited_review(err)
+    assert not is_deterministic_content_failure(failure_reason(rc, "", err))
 
 
 def test_explicit_llm_engine_still_goes_to_openrouter(run_review, capsys):
