@@ -570,6 +570,7 @@ def copilot_transport(
         )
     text = ""
     usage: dict = {}
+    cause = ""
     for line in proc.stdout.splitlines():
         try:
             event = json.loads(line)
@@ -580,6 +581,8 @@ def copilot_transport(
         data = event.get("data") or {}
         if not isinstance(data, dict):
             raise ReviewError("Copilot malformed tool/usage evidence")
+        if event.get("type") == "session.error":
+            cause = str(data.get("message") or "") or cause
         if event.get("type") == "assistant.message":
             content = data.get("content")
             if isinstance(content, str) and content:
@@ -609,6 +612,9 @@ def copilot_transport(
                     "Copilot tool_count must be confirmed 0 in usage checkpoint"
                 ) from None
     if proc.returncode != 0 or not text:
+        if cause:
+            # The stream ends in session IDs and usage; its tail hides the cause.
+            raise ReviewError(f"copilot rc={proc.returncode}: {_one_line(cause)}")
         raise _transport_error("copilot", proc)
     if not usage:
         raise ReviewError("Copilot missing zero-tool usage checkpoint")
