@@ -617,6 +617,8 @@ def normalize_pr_snapshot(payload: Any) -> dict[str, str]:
     threads = _parse_thread_count(payload.get("unresolvedThreads"))
     if threads is not None:
         snapshot["unresolvedThreads"] = str(threads)
+    if payload.get("mergeArmed") in ("0", "1"):
+        snapshot["mergeArmed"] = payload["mergeArmed"]
     snapshot.update(_review_disposition_snapshot(payload))
     # Capture is serialized for the before side; retain its normalized fields.
     count = _parse_thread_count(payload.get("aiReviewDispositions"))
@@ -703,6 +705,8 @@ def apply_pr_state_diff(
         payload["pr_unresolved_threads_after"] = after["unresolvedThreads"]
 
     for side, snapshot in (("before", before), ("after", after)):
+        if snapshot.get("mergeArmed"):
+            payload[f"pr_merge_armed_{side}"] = snapshot["mergeArmed"]
         if snapshot.get("aiReviewDispositions") is not None:
             payload[f"pr_ai_review_dispositions_{side}"] = snapshot[
                 "aiReviewDispositions"
@@ -727,7 +731,21 @@ def fetch_unresolved_thread_count(
     timeout: float = 20,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> int | None:
-    """Count unresolved review threads on a PR, or ``None`` if unobservable.
+    """Count unresolved review threads on a PR, or ``None`` if unobservable."""
+    return _fetch_threads_and_merge_armed(
+        repo, number, cwd=cwd, timeout=timeout, runner=runner
+    )[0]
+
+
+def _fetch_threads_and_merge_armed(
+    repo: str,
+    number: int | str,
+    *,
+    cwd: str | Path,
+    timeout: float,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> tuple[int | None, bool | None]:
+    """Unresolved thread count, and whether the PR is queued or set to auto-merge.
 
     Best-effort by design: any failure (gh error, timeout, unparseable
     output) returns ``None``, which :func:`derive_effect_signal` treats as
@@ -741,17 +759,19 @@ def fetch_unresolved_thread_count(
         "query($owner:String!,$name:String!,$number:Int!,$after:String){"
         "repository(owner:$owner,name:$name){"
         "pullRequest(number:$number){"
+        "isInMergeQueue autoMergeRequest{enabledAt}"
         "reviewThreads(first:100,after:$after){"
         "nodes{isResolved}pageInfo{hasNextPage endCursor}}}}}"
     )
     owner, _, name = str(repo).partition("/")
     if not owner or not name:
-        return None
+        return None, None
     try:
         number_int = int(number)
     except (ValueError, TypeError):
-        return None
+        return None, None
     total = 0
+    merge_armed: bool | None = None
     after: str | None = None
     while True:
         cmd = [
@@ -779,19 +799,20 @@ def fetch_unresolved_thread_count(
                 check=False,
             )
         except Exception:
-            return None
+            return None, None
         if result.returncode != 0:
-            return None
+            return None, None
         try:
-            threads_obj = json.loads(result.stdout)["data"]["repository"][
-                "pullRequest"
-            ]["reviewThreads"]
+            pull = json.loads(result.stdout)["data"]["repository"]["pullRequest"]
+            threads_obj = pull["reviewThreads"]
             nodes = threads_obj["nodes"]
             page_info = threads_obj["pageInfo"]
         except Exception:
-            return None
+            return None, None
         if not isinstance(nodes, list):
-            return None
+            return None, None
+        if "isInMergeQueue" in pull:
+            merge_armed = bool(pull["isInMergeQueue"] or pull.get("autoMergeRequest"))
         total += sum(
             1 for node in nodes if isinstance(node, dict) and not node.get("isResolved")
         )
@@ -800,7 +821,7 @@ def fetch_unresolved_thread_count(
         after = page_info.get("endCursor")
         if not after:
             break
-    return total
+    return total, merge_armed
 
 
 def _parse_github_ts(value: Any) -> datetime | None:
@@ -1142,11 +1163,13 @@ def fetch_pr_snapshot(
     if result.returncode != 0:
         return None
     snapshot = parse_pr_snapshot(result.stdout)
-    threads = fetch_unresolved_thread_count(
+    threads, merge_armed = _fetch_threads_and_merge_armed(
         repo, number, cwd=cwd, timeout=timeout, runner=runner
     )
     if threads is not None:
         snapshot["unresolvedThreads"] = str(threads)
+    if merge_armed is not None:
+        snapshot["mergeArmed"] = str(int(merge_armed))
     return snapshot
 
 
@@ -1764,6 +1787,7 @@ def derive_effect_signal(
     - head OID advanced        → a push landed              → ``observed``
     - PR state transitioned    → merged/closed              → ``observed``
     - merge commit appeared    → merged                     → ``observed``
+    - merge queued or armed    → the merge is under way     → ``observed``
     - unresolved threads fell  → an adjudication landed     → ``observed``
     - current-head dispositions rose for the same findings → ``observed``
     - delivery outcome handled → a reply was posted         → ``observed``
@@ -1811,6 +1835,13 @@ def derive_effect_signal(
     if before_state and after_state and before_state != after_state:
         return EFFECT_OBSERVED
     if merge_after and merge_after != merge_before:
+        return EFFECT_OBSERVED
+    # Queuing a PR moves neither its head nor its state until GitHub merges it.
+    # Without this, a dispatch that did its job reads as `none` and is retried.
+    if (
+        payload.get("pr_merge_armed_before") == "0"
+        and payload.get("pr_merge_armed_after") == "1"
+    ):
         return EFFECT_OBSERVED
 
     # Resolving a review thread is a real, complete action that leaves no
