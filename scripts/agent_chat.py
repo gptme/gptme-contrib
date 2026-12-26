@@ -354,12 +354,16 @@ class AgentChats:
                 return
             assert process.stdout
             while self._stops.get(key, 0) == stops:
-                wait = None
+                wait = 0.1
                 if held and announce_at is not None:
-                    wait = max(0, announce_at - clock())
+                    wait = min(wait, max(0, announce_at - clock()))
                 try:
                     line = await asyncio.wait_for(process.stdout.readline(), wait)
                 except asyncio.TimeoutError:  # a long job: say what it is doing
+                    if process.returncode is not None:
+                        break
+                    if not held or announce_at is None or clock() < announce_at:
+                        continue
                     text, calls, raw = _split(held)
                     await say(text)
                     for call in calls:
@@ -370,6 +374,10 @@ class AgentChats:
                     # calls, as the text before and after them has been said.
                     held = "" if set(calls) == {"complete"} else raw
                     continue
+                except ValueError:
+                    errors.append("gptme stdout exceeded the output line limit")
+                    _kill_group(process.pid, signal.SIGKILL)
+                    break
                 if not line:
                     break
                 event = _parse_event(line)
@@ -389,8 +397,12 @@ class AgentChats:
                     else:
                         held = ""
                         await say(text)
-            returncode = await process.wait()
-            await reader
+            await reaper
+            returncode = process.returncode
+            try:
+                await asyncio.wait_for(reader, 0.1)
+            except asyncio.TimeoutError:
+                pass  # a detached child can retain stderr after the agent exits
             if self._stops.get(key, 0) != stops:
                 return
             if returncode:
@@ -413,6 +425,8 @@ class AgentChats:
                 await asyncio.wait_for(process.wait(), STOP_GRACE)
             except asyncio.TimeoutError:
                 logger.warning("Output pipes stayed open after killing the agent group")
+            # Process has no public close for pipes retained by a detached child.
+            process._transport.close()  # type: ignore[attr-defined]
             del self._running[key]
 
 

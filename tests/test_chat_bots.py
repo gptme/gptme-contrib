@@ -310,12 +310,13 @@ def test_literal_thinking_tags_in_examples_are_preserved(
     assert _ask(AgentChats("test", tmp_path)) == [content]
 
 
-def test_oversized_stderr_is_reported_instead_of_hanging(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stream", ["stderr", "stdout"])
+def test_oversized_output_is_reported_instead_of_hanging(tmp_path, monkeypatch, stream):
     monkeypatch.setattr(agent_chat, "LINE_LIMIT", 1024)
     _fake_gptme(
         tmp_path,
         monkeypatch,
-        "sys.stderr.write('x' * 3072)\nsys.stderr.flush()\ntime.sleep(60)\n",
+        f"sys.{stream}.write('x' * 3072)\nsys.{stream}.flush()\ntime.sleep(60)\n",
     )
     chats = AgentChats("test", tmp_path)
     replies: list[str] = []
@@ -336,11 +337,13 @@ def test_oversized_stderr_is_reported_instead_of_hanging(tmp_path, monkeypatch):
             await asyncio.wait_for(asyncio.gather(first, return_exceptions=True), 2)
 
     asyncio.run(run())
-    assert any("stderr" in text.lower() and "limit" in text.lower() for text in replies)
+    assert any(stream in text.lower() and "limit" in text.lower() for text in replies)
     assert not chats.busy(1)
 
 
-def test_cancel_releases_chat_when_a_detached_child_keeps_pipes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ending", ["cancel", "stop", "normal_exit"])
+@pytest.mark.parametrize("output", ["inherited", "stderr_only"])
+def test_detached_child_does_not_keep_chat_busy(tmp_path, monkeypatch, ending, output):
     monkeypatch.setattr(agent_chat, "STOP_GRACE", 0.1)
     seconds = f"550.{os.getpid()}"
     _fake_gptme(
@@ -348,10 +351,12 @@ def test_cancel_releases_chat_when_a_detached_child_keeps_pipes(tmp_path, monkey
         monkeypatch,
         "import subprocess\n"
         "child = subprocess.Popen(['sh', '-c', "
-        f'"echo ready > child-ready; exec sleep {seconds}"], start_new_session=True)\n'
+        f'"echo ready > child-ready; exec sleep {seconds}"], start_new_session=True, '
+        f"stdout={'subprocess.DEVNULL' if output == 'stderr_only' else 'None'})\n"
         "open('child-pid', 'w').write(str(child.pid))\n"
         "while not os.path.exists('child-ready'): time.sleep(0.01)\n"
-        "say('assistant', 'started')\ntime.sleep(60)\n",
+        "say('assistant', 'started')\n"
+        "while not os.path.exists('exit-parent'): time.sleep(0.01)\n",
     )
     chats = AgentChats("test", tmp_path)
     replies: list[str] = []
@@ -369,8 +374,15 @@ def test_cancel_releases_chat_when_a_detached_child_keeps_pipes(tmp_path, monkey
 
             await asyncio.wait_for(started(), 2)
             assert _sleeping(seconds)
-            first.cancel()
-            with pytest.raises(asyncio.CancelledError):
+            if ending == "cancel":
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(first), 2)
+            else:
+                if ending == "stop":
+                    await chats.stop(1)
+                else:
+                    (tmp_path / "exit-parent").touch()
                 await asyncio.wait_for(asyncio.shield(first), 2)
             assert not chats.busy(1)
         finally:
