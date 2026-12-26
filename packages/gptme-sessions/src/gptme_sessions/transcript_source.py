@@ -41,7 +41,7 @@ def _cc_trailing_row_is_ours(line: str, owner: str | None) -> bool:
     """
     if owner is None:
         return True
-    match = re.search(r'"sessionId"\s*:\s*"([^"]+)"', line)
+    match = re.search(r'"session(?:Id|_id)"\s*:\s*"([^"]+)"', line)
     return match is None or match.group(1) == owner
 
 
@@ -81,7 +81,8 @@ def read_transcript_source(
             if not child and _cc_child(row):
                 continue
             if owner is not None:
-                row_sid = row.get("sessionId")
+                # ``claude -p --output-format stream-json`` writes session_id.
+                row_sid = row.get("sessionId") or row.get("session_id")
                 if row.get("type") in ("user", "assistant"):
                     if row_sid != owner:
                         continue

@@ -78,6 +78,21 @@ def test_owner_filters_resumed_claude_code_rows(tmp_path: Path) -> None:
     assert filtered.incomplete_trailing_row is False
 
 
+def test_owner_reads_the_session_id_of_a_stream_json_capture(tmp_path: Path) -> None:
+    """``claude -p --output-format stream-json`` spells the key ``session_id``."""
+    path = tmp_path / "capture.jsonl"
+    rows = []
+    for sid, text in (("sess-old", "old reply"), ("sess-new", "new reply")):
+        row = _cc_row("assistant", None, text, uuid=f"u-{sid}")
+        rows.append({**row, "session_id": sid})
+    _write_jsonl(path, rows, trailing='{"type": "assistant", "session_id": "sess-old", "mess')
+
+    filtered = read_transcript(path, owner="sess-new")
+    assert [m.content for m in filtered.messages] == ["new reply"]
+    assert filtered.incomplete_trailing_row is False
+    assert read_transcript(path, owner="sess-old").incomplete_trailing_row is True
+
+
 def test_owner_filters_foreign_metadata_rows(tmp_path: Path) -> None:
     path = tmp_path / "sess-new.jsonl"
     rows = [
