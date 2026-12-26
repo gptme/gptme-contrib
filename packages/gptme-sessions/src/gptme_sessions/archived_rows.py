@@ -1,0 +1,402 @@
+"""Index rows of sessions whose transcript left the disk but sits in a sealed bundle.
+
+For these sessions the index is no longer a cache of a file on disk, so every
+step here prefers keeping rows over dropping them: only a session with no
+matching sealed member is dropped.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sqlite3
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from itertools import product
+from pathlib import Path
+
+from . import session_index
+from .agy import full_companion_path
+from .archive import SealedMember, iter_verified, verify_members
+
+logger = logging.getLogger(__name__)
+
+CARRY_SUFFIX = ".carry"
+# Set when rows were carried into a fresh index without any bundle to re-read
+# them from (a version bump on a plain ``index`` run). The next build that is
+# given archives re-renders them, even though it no longer sees a carry.
+REPARSE_PENDING = "reparse_pending"
+_CARRIED = ("sessions", "turn_rows", "session_refs", "files")
+
+# ``(size, metadata token, file_id)`` of a ``files`` row.
+Fingerprint = tuple[int, int, "str | None"]
+Sealed = Mapping[str, Sequence[SealedMember]]
+# ``archived_at`` of a session whose bundle matched but did not verify: the rows
+# are kept by every later run, with or without ``--archive``, and the next run
+# that can read the bundle promotes the mark to a plain timestamp.
+UNVERIFIED = "unverified:"
+
+
+def _gone(paths: Iterable[str]) -> list[str]:
+    return [p for p in paths if not os.path.lexists(p)]
+
+
+def _unmounted(empty_dirs: Sequence[Path], count: int) -> session_index.SessionIndexError:
+    return session_index.SessionIndexError(
+        f"no sealed manifests found in {', '.join(map(str, empty_dirs))}, and {count} "
+        "indexed sessions have no transcript on disk; is the archive drive mounted? "
+        "Nothing was dropped."
+    )
+
+
+def park(
+    path: Path, carry: Path, *, sealing: bool = False, empty_dirs: Sequence[Path] = ()
+) -> bool:
+    """Move an index aside if it holds sessions whose transcript is gone.
+
+    Those have no file to re-read, so discarding the index would lose them.
+    Only a marked session, or an unmarked one when this run reads sealed
+    manifests (``sealing``), can outlive the rebuild; any other gone session is
+    dropped anyway, so it never makes a rebuild wait for a reader.
+    Returns False when there is nothing to keep. Raises when that cannot be
+    established, or when a reader stops the WAL from being folded in: the WAL
+    may hold the only copy of the rows. Also raises, before anything moves,
+    when ``empty_dirs`` (see :func:`archive_gone`) could hold the bundle of an
+    unmarked gone session: parking first would leave a rebuilt index with only
+    the carried sessions when :func:`archive_gone` then refuses.
+    """
+    try:
+        with closing(sqlite3.connect(path)) as old:
+            columns = {row[1] for row in old.execute("PRAGMA table_info(sessions)")}
+            if "archived_at" not in columns:
+                return False  # predates sealing
+            rows = old.execute("SELECT path, archived_at FROM sessions").fetchall()
+            gone_paths = set(_gone(p for p, _ in rows))
+            unmarked = [p for p, mark in rows if mark is None and p in gone_paths]
+            if empty_dirs and unmarked:
+                raise _unmounted(empty_dirs, len(unmarked))
+            if not any(mark is not None and p in gone_paths for p, mark in rows) and not (
+                sealing and unmarked
+            ):
+                return False
+            busy = old.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+    except sqlite3.DatabaseError as exc:
+        raise session_index.SessionIndexError(
+            f"cannot tell whether {path} holds archived sessions, so it was not discarded "
+            f"({exc}); retry, or move it aside yourself"
+        ) from exc
+    if busy:
+        raise session_index.SessionIndexError(
+            f"{path} is being read and holds archived sessions; retry the rebuild when the "
+            "reader is done"
+        )
+    for suffix in ("-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    os.replace(path, carry)
+    return True
+
+
+def drop_stale_carry(path: Path, carry: Path) -> None:
+    """Delete a parked index that an index holding sessions already supersedes.
+
+    ``carry_over`` leaves the parked file behind when a reader blocks its
+    checkpoint, so both files exist, and the index holds the carried rows. An
+    index with no sessions means the copy never committed: the carry is then
+    the only copy and stays.
+    """
+    if not carry.exists():
+        return
+    with closing(sqlite3.connect(path)) as conn:
+        if conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchone() is not None:
+            carry.unlink(missing_ok=True)
+
+
+def carry_over(conn: sqlite3.Connection, carry: Path) -> int:
+    """Copy sessions whose transcript is gone from a parked index, then drop it.
+
+    Runs on an empty index, so the old row keys carry over unchanged and the
+    turns, refs and file records stay attached. Columns present in both
+    versions are copied, so a schema change does not lose the sessions.
+    Idempotent: a non-empty index means an earlier run already committed the copy.
+    Returns the number of sessions carried. The caller still decides which of
+    them a sealed bundle vouches for.
+    """
+    carried = 0
+    if conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchone() is None:
+        conn.execute("ATTACH DATABASE ? AS old", (str(carry),))
+        try:
+            gone = _gone(p for (p,) in conn.execute("SELECT path FROM old.sessions"))
+            conn.execute("CREATE TEMP TABLE gone (path TEXT PRIMARY KEY)")
+            keys = "SELECT key FROM old.sessions WHERE path IN (SELECT path FROM temp.gone)"
+            where = {
+                "sessions": "path IN (SELECT path FROM temp.gone)",
+                "turn_rows": f"session_key IN ({keys})",
+                "session_refs": f"session_key IN ({keys})",
+                "files": "path IN (SELECT path FROM temp.gone)",
+            }
+            with conn:
+                conn.executemany("INSERT INTO temp.gone VALUES (?)", [(p,) for p in gone])
+                for table in _CARRIED:
+                    new_cols = [r[1] for r in conn.execute(f"PRAGMA main.table_info({table})")]
+                    old_cols = {r[1] for r in conn.execute(f"PRAGMA old.table_info({table})")}
+                    cols = ", ".join(c for c in new_cols if c in old_cols)
+                    conn.execute(
+                        f"INSERT INTO main.{table} ({cols}) SELECT {cols} FROM old.{table}"  # noqa: S608
+                        f" WHERE {where[table]}"
+                    )
+            carried = len(gone)
+            conn.execute("DROP TABLE temp.gone")
+        finally:
+            conn.execute("DETACH DATABASE old")
+    # A synchronous=NORMAL commit is not durable until a checkpoint, and the
+    # parked index is the only other copy. If a reader blocks it, the parked
+    # file stays and the next run drops it.
+    if not conn.execute("PRAGMA wal_checkpoint(FULL)").fetchone()[0]:
+        carry.unlink(missing_ok=True)
+    return carried
+
+
+def mark_reparse_pending(conn: sqlite3.Connection, only: Collection[str] | None = None) -> None:
+    """Remember that carried rows still need a parser re-read from their bundle:
+    the sessions in *only*, or all of them."""
+    value = json.dumps(None if only is None else sorted(only))
+    conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (REPARSE_PENDING, value))
+
+
+def take_reparse_pending(conn: sqlite3.Connection) -> tuple[bool, list[str] | None]:
+    """Return and clear the pending mark, so a re-read does not repeat every run.
+
+    The second value is what ``mark_reparse_pending`` got as *only*.
+    """
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (REPARSE_PENDING,)).fetchone()
+    if row is None:
+        return False, None
+    conn.execute("DELETE FROM meta WHERE key = ?", (REPARSE_PENDING,))
+    only = json.loads(row[0])
+    return True, only if isinstance(only, list) else None
+
+
+def sealed_as(path: str, stored: Fingerprint, sealed: Sealed) -> tuple[SealedMember, ...] | None:
+    """The sealed members holding exactly the bytes a ``files`` row describes.
+
+    One member, or two for a native agy log read together with its full
+    companion. Compares size, inode and the metadata token (mtime plus
+    identity). A device number may have been renumbered since, so the stored
+    one is trusted for the token. Every sealed version of the path is tried.
+    """
+    size, token, file_id = stored
+    if file_id is None or path not in sealed:
+        return None
+    ids = file_id.split("|")
+    versions = [sealed[path]]
+    if len(ids) == 2:
+        companion = full_companion_path(Path(path))
+        versions.append(sealed.get(str(companion), ()))
+    for members in product(*versions):
+        stamp = ":".join(f"{m.member.mtime_ns}:{i}" for m, i in zip(members, ids))
+        if (
+            len(members) == len(ids)
+            and size == sum(m.member.size for m in members)
+            and [i.rpartition(":")[2] for i in ids] == [str(m.member.ino) for m in members]
+            and token == session_index._stamp_token(stamp)
+        ):
+            return members
+    return None
+
+
+@dataclass
+class Kept:
+    """Gone transcripts whose rows must stay."""
+
+    archived: set[str] = field(default_factory=set)  # already marked and verified
+    newly: set[str] = field(default_factory=set)  # verified in a bundle just now
+    unverified: set[str] = field(default_factory=set)  # sealed, but the bundle did not verify
+
+    def __contains__(self, path: str) -> bool:
+        return path in self.archived or path in self.newly or path in self.unverified
+
+
+def archive_gone(
+    conn: sqlite3.Connection,
+    gone: Sequence[str],
+    known: Mapping[str, Fingerprint],
+    sealed: Sealed,
+    *,
+    empty_dirs: Sequence[Path] = (),
+) -> Kept:
+    """Mark gone sessions that a sealed bundle holds, and say which rows to keep.
+
+    A session stays archived once marked. A newly missing one is marked when
+    the exact file that was indexed is sealed and its sha256 holds in the
+    bundle; the bundle is read once, here, not on every build. When the bundle
+    cannot be read or no longer matches (a damaged file, a bundle gone from the
+    drive), the rows are kept and marked ``unverified:``, so later builds keep
+    them even without ``--archive``; the first build that can read the bundle
+    verifies them. They may be the last readable copy.
+
+    ``empty_dirs`` are the named archive directories that hold no manifest. Such
+    a directory (an unmounted drive) may hold the bundle of any gone session, and
+    the other directories cannot say it does not, so unmarked gone sessions are
+    not dropped: that raises instead.
+    """
+    kept = Kept()
+    # A transcript moved back with its inode and mtime intact counts as
+    # unchanged, so no re-read would clear the mark.
+    marked = conn.execute("SELECT path FROM sessions WHERE archived_at IS NOT NULL").fetchall()
+    conn.executemany(
+        "UPDATE sessions SET archived_at = NULL WHERE path = ?",
+        [row for row in marked if os.path.lexists(row[0])],
+    )
+    if not gone:
+        return kept
+    indexed = dict(conn.execute("SELECT path, archived_at FROM sessions"))
+    members: dict[str, tuple[SealedMember, ...]] = {}
+    wanted: dict[Path, dict[str, str]] = {}  # bundle -> {arcname: sha256}
+    unmarked = [p for p in gone if p in indexed and indexed[p] is None]
+    if empty_dirs and unmarked:
+        raise _unmounted(empty_dirs, len(unmarked))
+    for path in gone:
+        if path not in indexed:
+            continue
+        mark = indexed[path]
+        if mark is not None and not mark.startswith(UNVERIFIED):
+            kept.archived.add(path)
+        elif found := sealed_as(path, known[path], sealed):
+            members[path] = found
+            for m in found:
+                wanted.setdefault(m.bundle, {})[m.member.arcname] = m.member.sha256
+        elif mark is not None:  # sealed earlier, bundle not readable now
+            kept.unverified.add(path)
+    ok = {
+        (bundle, name) for bundle, names in wanted.items() for name in verify_members(bundle, names)
+    }
+    for path, found in members.items():
+        if all((m.bundle, m.member.arcname) in ok for m in found):
+            kept.newly.add(path)
+        else:
+            kept.unverified.add(path)
+            logger.warning("%s left the disk and its bundle does not verify; rows kept", path)
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn.executemany(
+        "UPDATE sessions SET archived_at = ? WHERE path = ?", [(now, p) for p in kept.newly]
+    )
+    conn.executemany(
+        "UPDATE sessions SET archived_at = ? WHERE path = ? AND archived_at IS NULL",
+        [(UNVERIFIED + now, p) for p in kept.unverified],
+    )
+    return kept
+
+
+def reparse(
+    conn: sqlite3.Connection,
+    known: Mapping[str, Fingerprint],
+    sealed: Sealed,
+    only: Collection[str] | None = None,
+) -> tuple[int, set[str]]:
+    """Re-read carried archived sessions from their bundles, so they follow the
+    current parser. A session whose member no longer verifies keeps its carried
+    rows, and so does an agy session with a companion, whose two files the
+    parser only reads from disk.
+
+    With *only*, just those sessions. Returns the number re-read and the sessions
+    whose member did not verify or did not parse, so the caller can retry them
+    later; a session this function never asks for (the agy case) is not one.
+    """
+    wanted: dict[Path, dict[str, str]] = {}
+    by_member: dict[tuple[Path, str], tuple[str, str, SealedMember]] = {}
+    for path, archived_at in conn.execute(
+        "SELECT path, archived_at FROM sessions WHERE archived_at IS NOT NULL"
+    ).fetchall():
+        if only is not None and path not in only:
+            continue
+        found = sealed_as(path, known[path], sealed) if path in known else None
+        if found and len(found) == 1:
+            (entry,) = found
+            wanted.setdefault(entry.bundle, {})[entry.member.arcname] = entry.member.sha256
+            by_member[(entry.bundle, entry.member.arcname)] = (path, archived_at, entry)
+    done = 0
+    unreadable: set[str] = set()
+    for bundle, expected in wanted.items():
+        read: set[str] = set()
+        for arcname, data in iter_verified(bundle, expected):
+            read.add(arcname)
+            path, archived_at, entry = by_member[(bundle, arcname)]
+            size, token, file_id = known[path]
+            context = _live_context(conn, path)
+            errors = conn.execute(
+                "SELECT error, refs_error FROM files WHERE path = ?", (path,)
+            ).fetchone()
+            if session_index._index_file(
+                conn,
+                Path(path),
+                size,
+                token,
+                file_id=file_id,
+                data=data,
+                data_mtime_ns=entry.member.mtime_ns,
+            ):
+                conn.execute(
+                    "UPDATE sessions SET archived_at = ? WHERE path = ?", (archived_at, path)
+                )
+                _restore_context(conn, path, context)
+                done += 1
+            else:
+                # The parser failed and the carried rows stay, so the session is
+                # still indexed: drop the error mark and retry on a later run.
+                conn.execute(
+                    "UPDATE files SET error = ?, refs_error = ? WHERE path = ?", (*errors, path)
+                )
+                unreadable.add(path)
+        unreadable.update(by_member[(bundle, name)][0] for name in set(expected) - read)
+    return done, unreadable
+
+
+_RefKey = tuple[object, ...]
+_Context = tuple[tuple[object, ...], dict[_RefKey, set[tuple[str, "str | None"]]]]
+
+
+def _live_context(conn: sqlite3.Connection, path: str) -> _Context:
+    """What the parser once read from around the transcript, not from its bytes.
+
+    The session directory (gptme's model) and the working directory (the repo
+    of a bare ``gh`` command) are usually gone by the time a bundle is re-read.
+    The project of a Claude Code session is worse than missing: without the
+    file it falls back to a lossy decoding of the directory name. So the
+    carried project and name win over the re-read ones.
+    """
+    key, *fields = conn.execute(
+        "SELECT key, model, project, session_name FROM sessions WHERE path = ?", (path,)
+    ).fetchone()
+    refs: dict[_RefKey, set[tuple[str, str | None]]] = {}
+    for repo, head_repo, *ref in conn.execute(
+        "SELECT repo, head_repo, seq, kind, action, number, branch FROM session_refs"
+        " WHERE session_key = ? AND repo IS NOT NULL",
+        (key,),
+    ):
+        refs.setdefault(tuple(ref), set()).add((repo, head_repo))
+    return tuple(fields), refs
+
+
+def _restore_context(conn: sqlite3.Connection, path: str, context: _Context) -> None:
+    fields, refs = context
+    conn.execute(
+        "UPDATE sessions SET model = COALESCE(model, ?), project = COALESCE(?, project),"
+        " session_name = COALESCE(?, session_name) WHERE path = ?",
+        (*fields, path),
+    )
+    for rowid, *ref in conn.execute(
+        "SELECT r.rowid, r.seq, r.kind, r.action, r.number, r.branch FROM session_refs r"
+        " JOIN sessions s ON s.key = r.session_key WHERE s.path = ? AND r.repo IS NULL",
+        (path,),
+    ).fetchall():
+        known = refs.get(tuple(ref), set())
+        if len(known) == 1:
+            ((repo, head_repo),) = known
+            conn.execute(
+                "UPDATE session_refs SET repo = ?, head_repo = COALESCE(head_repo, ?)"
+                " WHERE rowid = ?",
+                (repo, head_repo, rowid),
+            )

@@ -1,8 +1,12 @@
 """SQLite/FTS5 index over normalized session transcripts.
 
-The index is a cache. The trajectories stay the source of truth, every row is
-derived from :func:`~gptme_sessions.transcript.read_transcript`, and deleting
-the file loses nothing that ``gptme-sessions index`` cannot rebuild.
+The index is a cache. The trajectories stay the source of truth and every row
+is derived from :func:`~gptme_sessions.transcript.read_transcript`. Not every
+row can be rebuilt, though. ``gptme-sessions index`` reads only transcripts on
+disk, so once ``prune`` has removed a transcript its rows live only here:
+deleting the file loses them, even when a bundle still holds the bytes, and
+after ``prune --receipt`` there may be no local copy at all. ``--rebuild`` and
+a version change carry those rows across (see :mod:`.archived_rows`).
 
 A turn is cited as ``<session_id>:<seq>``, where ``seq`` is the turn's position
 in the normalized transcript. Trajectories are append-only in normal use, so a
@@ -26,13 +30,15 @@ import sqlite3
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import archived_rows
 from .agy import native_full_companion
+from .archive import ArchiveError, empty_dirs, load_sealed
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
 from .discovery import (
     discover_cc_sessions,
@@ -80,7 +86,7 @@ class IndexRecord(Protocol):
 # 9: file mtime of timestamp-free Grok captures moved from started_at to recency_at.
 # 10: record refs_error separately on files; rebuild recovers transcripts previously dropped on ref-extraction errors.
 # 11: render nested tool-input strings verbatim instead of JSON-escaping them.
-INDEX_VERSION = 11
+INDEX_VERSION = 12
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -111,7 +117,10 @@ CREATE TABLE sessions (
     duration_seconds INTEGER,
     token_count INTEGER,
     cost_usd REAL,
-    deliverables TEXT
+    deliverables TEXT,
+    -- Set when the transcript left the disk but a verified sealed bundle holds
+    -- it: the rows stay, so search and read keep working.
+    archived_at TEXT
 );
 CREATE INDEX sessions_by_id ON sessions(session_id);
 CREATE INDEX sessions_by_record ON sessions(record_id);
@@ -362,7 +371,15 @@ def _sweep_stale_probes(path: Path) -> None:
 
 
 def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
+    return _open_writer_counting(path, rebuild)[0]
+
+
+def _open_writer_counting(
+    path: Path, rebuild: bool, sealing: bool = False, empty_dirs: Sequence[Path] = ()
+) -> tuple[sqlite3.Connection, int]:
     """Open the index for writing; caller holds the writer lock.
+
+    Also returns how many sessions with no transcript were carried into a fresh index.
 
     Inspect existing files read-only before chmod, WAL setup or deletion. Even
     --rebuild only discards a recognizable index, never an arbitrary file at a
@@ -371,6 +388,9 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     """
     version = None
     _sweep_stale_probes(path)
+    carry = path.with_name(path.name + archived_rows.CARRY_SUFFIX)
+    if carry.exists() and not path.exists():
+        carry.rename(path)  # an earlier run stopped between parking and rebuilding
     if path.exists():
         try:
             version, tables = _probe_index(path)
@@ -393,7 +413,11 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
                 f"set {INDEX_ENV} to a new path or move this file aside yourself"
             )
         if rebuild or version != INDEX_VERSION:
-            _remove_db(path)
+            if not archived_rows.park(path, carry, sealing=sealing, empty_dirs=empty_dirs):
+                # A carry left by an earlier run duplicates this index; importing
+                # it into the fresh one would revive sessions dropped since.
+                archived_rows.drop_stale_carry(path, carry)
+                _remove_db(path)
             version = None
     _create_private(path)
     conn = sqlite3.connect(path)
@@ -409,7 +433,8 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
             # Keep the recognition schema in the main file, even if a later
             # indexing batch crashes before SQLite checkpoints its WAL.
             conn.execute("PRAGMA wal_checkpoint(FULL)")
-        return conn
+        carried = archived_rows.carry_over(conn, carry) if carry.exists() else 0
+        return conn, carried
     except sqlite3.DatabaseError as exc:
         conn.close()
         raise SessionIndexError(f"could not initialize the session index at {path}: {exc}") from exc
@@ -518,7 +543,10 @@ def _metadata_token(stats: Iterable[os.stat_result], ids: Iterable[str]) -> int:
     # Keep the two-integer receipt shape, but bind it to file identity too.
     # Otherwise an old receipt becomes valid again after an atomic rewrite and
     # rebuild with the same size/mtime, silently changing citation coordinates.
-    stamp = ":".join(f"{st.st_mtime_ns}:{file_id}" for st, file_id in zip(stats, ids))
+    return _stamp_token(":".join(f"{st.st_mtime_ns}:{file_id}" for st, file_id in zip(stats, ids)))
+
+
+def _stamp_token(stamp: str) -> int:
     return int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
 
 
@@ -599,6 +627,9 @@ class BuildStats:
     unchanged: int = 0
     failed: int = 0
     removed: int = 0
+    archived: int = 0
+    unverified: int = 0  # gone and sealed, but the bundle did not verify; rows kept
+    reparsed: int = 0
     seconds: float = 0.0
 
 
@@ -661,6 +692,9 @@ def _index_file(
     mtime_ns: int,
     repo_cache: dict[str, str | None] | None = None,
     file_id: str | None = None,
+    *,
+    data: bytes | None = None,
+    data_mtime_ns: int | None = None,
 ) -> bool:
     """(Re)index one trajectory. Returns False when it could not be parsed.
 
@@ -673,7 +707,11 @@ def _index_file(
     transcript = None
     refs = []
     try:
-        transcript = read_transcript(path)
+        transcript = (
+            read_transcript(path)
+            if data is None
+            else read_transcript(path, data=data, mtime_ns=data_mtime_ns)
+        )
         rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.messages)]
     except Exception as exc:  # noqa: BLE001 — one bad trajectory must not stop the build
         error = f"{type(exc).__name__}: {exc}"[:200]
@@ -815,6 +853,7 @@ def build_index(
     paths: list[Path] | None = None,
     roots: Mapping[str, Sequence[Path]] | None = None,
     records: Iterable[IndexRecord] | None = None,
+    archives: Sequence[Path] | None = None,
     progress: Callable[[int, int], None] | None = None,
 ) -> BuildStats:
     """Bring the index up to date with the trajectories on disk.
@@ -824,6 +863,14 @@ def build_index(
     the same ``records``. With ``records=None``, or a stream that yields no
     records, an incremental run keeps existing ledger fields, while a rebuild
     (or index version change) leaves them empty.
+
+    ``archives`` lists directories of sealed bundles (``seal --out``). A session
+    whose transcript is gone but whose exact bytes sit in a verified bundle is
+    marked ``archived_at`` and keeps its rows, across rebuilds too. If the
+    bundle cannot be verified the rows stay, marked ``unverified:<timestamp>``,
+    so later builds keep them even without ``archives`` and the first build that
+    can read the bundle verifies them. A session that was never sealed is
+    dropped as before.
     """
     began = time.monotonic()
     # Use the same target for validation, locking, deletion and creation.
@@ -832,7 +879,19 @@ def build_index(
     if not path.parent.exists():
         path.parent.mkdir(parents=True, mode=0o700)
     stats = BuildStats()
-    with _writer_lock(path), closing(_open_writer(path, rebuild)) as conn:
+    with _writer_lock(path), ExitStack() as stack:
+        # Read the manifests under the lock: ``prune --receipt --apply`` retires
+        # a manifest and unlinks its bundle while holding it, so a snapshot taken
+        # earlier can name a bundle that no longer exists.
+        try:
+            sealed = load_sealed(archives or ())
+        except ArchiveError as exc:
+            raise SessionIndexError(str(exc)) from exc
+        unmounted = empty_dirs(archives or ())
+        conn, carried = _open_writer_counting(
+            path, rebuild, sealing=bool(archives), empty_dirs=unmounted
+        )
+        stack.callback(conn.close)
         found = (
             discover_paths(days, roots) if paths is None else sorted({p.resolve() for p in paths})
         )
@@ -841,11 +900,33 @@ def build_index(
             row[0]: (row[1], row[2], row[3])
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
-        for known_path in known:
-            if not os.path.lexists(known_path):
-                _delete_session(conn, known_path)
-                conn.execute("DELETE FROM files WHERE path = ?", (known_path,))
-                stats.removed += 1
+        gone = [p for p in known if not os.path.lexists(p)]
+        kept = archived_rows.archive_gone(conn, gone, known, sealed, empty_dirs=unmounted)
+        for known_path in gone:
+            if known_path in kept:
+                continue
+            _delete_session(conn, known_path)
+            conn.execute("DELETE FROM files WHERE path = ?", (known_path,))
+            stats.removed += 1
+        stats.archived, stats.unverified = len(kept.newly), len(kept.unverified)
+        # A version bump on a plain ``index`` run carries the archived rows
+        # without a bundle to re-read them from, and the next ``--archive`` run
+        # no longer sees a carry. Remember it, so the parser change still
+        # reaches them.
+        pending_reparse, only = archived_rows.take_reparse_pending(conn)
+        if carried:
+            only = None  # a new carry: every archived row needs the re-read
+        if sealed and (carried or pending_reparse):
+            stats.reparsed, unreadable = archived_rows.reparse(conn, known, sealed, only)
+            if unreadable:
+                # A bundle that does not verify right now must not lose the
+                # pending re-read: keep it for the build that can read it, for
+                # its own sessions only, or every run would re-read all bundles.
+                archived_rows.mark_reparse_pending(conn, unreadable)
+                conn.commit()
+        elif carried or pending_reparse:
+            archived_rows.mark_reparse_pending(conn, only)
+            conn.commit()
         pending = 0
         for i, source in enumerate(found):
             try:
