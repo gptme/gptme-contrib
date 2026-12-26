@@ -258,7 +258,7 @@ class AgentChats:
     async def ask(
         self,
         chat_id: int,
-        text: str,
+        text: str | Callable[[], str],
         send: Send,
         fetch: Fetch | None = None,
     ) -> None:
@@ -267,13 +267,16 @@ class AgentChats:
         ``fetch`` downloads the message's files; it runs once it is this
         message's turn, so that messages stay in the order they came. For the
         same reason, don't wait for the chat server before calling this.
+        ``text`` may be a function, called after ``fetch``, for a message that
+        is only complete by then.
         """
         key = str(chat_id)
         stops = self._stops.get(key, 0)
         async with self._locks.setdefault(key, asyncio.Lock()):
             if self._stops.get(key, 0) != stops:
                 return
-            prompt = build_prompt(text, await fetch() if fetch else [])
+            files = await fetch() if fetch else []
+            prompt = build_prompt(text() if callable(text) else text, files)
             if self._stops.get(key, 0) != stops:
                 return
             await self._run(chat_id, prompt, send, stops)

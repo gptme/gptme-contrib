@@ -667,6 +667,10 @@ def test_telegram_album_is_one_message_with_all_its_photos(tmp_path, standin):
         reply = bot.expect("Echo: both photos")
         assert reply.count("logs_telegram/files/42/") == 2
         bot.expect("Echo: compare them")
+        # /stop while an album is still being collected ends it
+        bot.say(text="never answered", photo=True, album="a2")
+        bot.say(text="/stop")
+        bot.expect("Stopped", timeout=30)
         time.sleep(3)  # a second run for the second photo would show
         with urllib.request.urlopen(f"{standin}/sent") as response:
             replies = json.load(response)
@@ -675,4 +679,4 @@ def test_telegram_album_is_one_message_with_all_its_photos(tmp_path, standin):
     # The album is answered first, once; the follow-up waits for its turn
     answers = [r for r in replies if r.startswith("Echo:")]
     assert answers[0] == reply and answers[1].startswith("Echo: compare them")
-    assert len(answers) == 2
+    assert len(answers) == 2  # not "never answered"

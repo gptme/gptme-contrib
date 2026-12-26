@@ -173,50 +173,52 @@ def main() -> None:
 
     albums: dict[tuple[int, str], list] = {}
 
+    def caption(messages: list) -> str:
+        return next((m.text or m.caption for m in messages if m.text or m.caption), "")
+
     async def handle_message(update: Update, context: object) -> None:
         message = update.effective_message
         if message is None:
             return
         # An album (several photos sent together) is one message to the agent:
-        # the first update collects the others, which carry no caption.
+        # the first update takes its place in the chat and collects the others,
+        # which carry no caption.
         album = [message]
-        if not message.media_group_id:
-            # An album still being collected came first: this message queues
-            # behind it, not before it.
-            while any(chat == message.chat_id for chat, _ in albums):
-                await asyncio.sleep(0.05)
-        else:
-            key = (message.chat_id, str(message.media_group_id))
+        key = (message.chat_id, str(message.media_group_id or message.message_id))
+        if message.media_group_id:
             if key in albums:
                 albums[key].append(message)
                 return
             albums[key] = album
-            try:
-                await asyncio.sleep(ALBUM_WAIT)
-            finally:
-                del albums[key]
-            album.sort(key=lambda m: m.message_id)
-        reply = next((m.reply_to_message for m in album if m.reply_to_message), None)
+        private = message.chat.type == "private"
+        reply = message.reply_to_message
+        reply_to_bot = bool(
+            reply and reply.from_user and reply.from_user.id == context.bot.id
+        )
         text = for_the_bot(
-            next((m.text or m.caption for m in album if m.text or m.caption), ""),
-            message.chat.type == "private",
-            context.bot.username or "",
-            bool(reply and reply.from_user and reply.from_user.id == context.bot.id),
+            caption(album), private, context.bot.username or "", reply_to_bot
         )
         if text is None or not await allowed(update):
+            if message.media_group_id:  # the rest of the album is not for the bot
+                await asyncio.sleep(ALBUM_WAIT)
+                albums.pop(key, None)
             return
         chat_id = message.chat_id
-        attachments = []
-        for m in album:
+
+        def attachment_of(m):
             attachment = m.effective_attachment
             if isinstance(attachment, list | tuple):  # a photo comes in several sizes
                 attachment = attachment[-1] if attachment else None
-            if attachment is not None and not hasattr(attachment, "get_file"):
-                await message.reply_text("I can't read that kind of message yet.")
-                return
-            if attachment is not None:
-                attachments.append((m.message_id, attachment))
-        if not text and not attachments:
+            return attachment
+
+        if (first := attachment_of(message)) is not None and not hasattr(
+            first, "get_file"
+        ):
+            albums.pop(key, None)
+            await message.reply_text("I can't read that kind of message yet.")
+            return
+        if not text and first is None:
+            albums.pop(key, None)
             return
         logger.info(f"[message] @{update.effective_user.username}: {text}")
 
@@ -228,19 +230,41 @@ def main() -> None:
                     await message.reply_text(part)
 
         async def fetch() -> list[Path]:
+            if message.media_group_id:
+                # In the chat's turn, so that /stop ends the wait and a message
+                # sent after the album is answered after it
+                try:
+                    await asyncio.sleep(ALBUM_WAIT)
+                finally:
+                    albums.pop(key, None)
+                album.sort(key=lambda m: m.message_id)
             paths = []
             folder = chats.directory / "files" / str(chat_id)
-            for message_id, attachment in attachments:
+            for m in album:
+                attachment = attachment_of(m)
+                if attachment is None or not hasattr(attachment, "get_file"):
+                    continue
                 name = getattr(attachment, "file_name", None)
                 # Fails for files over 20 MB; error_handler tells the user.
                 file = await attachment.get_file()
                 if not name:
                     name = Path(file.file_path or "file").name
                 folder.mkdir(parents=True, exist_ok=True)
-                path = folder / f"{message_id}-{safe_filename(name)}"
+                path = folder / f"{m.message_id}-{safe_filename(name)}"
                 await file.download_to_drive(path)
                 paths.append(path)
             return paths
+
+        def prompt_text() -> str:  # the caption may be on any photo of an album
+            return (
+                for_the_bot(
+                    caption(album),
+                    private,
+                    context.bot.username or "",
+                    reply_to_bot,
+                )
+                or ""
+            )
 
         waits = chats.busy(chat_id)
 
@@ -263,9 +287,10 @@ def main() -> None:
         # In the background: a message must queue before the next one arrives
         indicator = asyncio.create_task(indicate())
         try:
-            await chats.ask(chat_id, text, send, fetch)
+            await chats.ask(chat_id, prompt_text, send, fetch)
         finally:
             indicator.cancel()
+            albums.pop(key, None)
 
     async def error_handler(update: object, context: object) -> None:
         err = context.error
