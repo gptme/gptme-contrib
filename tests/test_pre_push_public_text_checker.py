@@ -394,6 +394,22 @@ def test_partial_clone_scans_promised_blob_contents(tmp_path: Path):
     assert "BADWORD" in (tmp_path / "check.log.in").read_text()
 
 
+def test_api_parser_never_imports_repository_python(tmp_path: Path):
+    repo = _repo(tmp_path)
+    marker = tmp_path / "imported"
+    (repo / "json.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+        "raise RuntimeError('repository module imported')\n"
+    )
+    _, sha = _merged_upstream(repo, UPSTREAM)
+    public = _git(repo, "rev-parse", "refs/remotes/up/master")
+    result = _push(
+        tmp_path, repo, sha, upstream="Upstream/Repo", public_tips={"master": public}
+    )
+    assert not marker.exists(), result.stderr
+    assert result.returncode == 0, result.stderr
+
+
 def test_own_commits_on_top_of_public_upstream_are_scanned(tmp_path: Path):
     repo = _repo(tmp_path)
     _merged_upstream(repo, UPSTREAM)

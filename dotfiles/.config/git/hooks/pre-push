@@ -907,7 +907,7 @@ _public_upstream_refs() {
             response=$(curl --disable --fail --silent --show-error \
                 --proto '=https' --connect-timeout 3 --max-time 5 \
                 "https://api.github.com/repos/$slug/git/ref/heads/$branch" 2>/dev/null) || continue
-            oid=$(printf '%s' "$response" | python3 -c '
+            oid=$(printf '%s' "$response" | python3 -I -S -c '
 import json, re, sys
 try:
     obj = json.load(sys.stdin)["object"]
