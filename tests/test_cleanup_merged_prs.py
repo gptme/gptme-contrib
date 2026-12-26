@@ -310,11 +310,19 @@ def test_delete_keeps_standalone_that_other_worktrees_live_off(tmp_path: Path) -
 
     res = _run(roots, _fake_gh(tmp_path, head_oid))
     assert res.returncode == 0, res.stderr
-    assert f"used by worktree(s): {linked}" in res.stdout
+    assert f"used by worktree(s): {linked.resolve()}" in res.stdout
     assert _git(linked, "status", "--porcelain") == ""
 
-    # A worktree whose directory is gone doesn't hold the clone back.
+    # A locked worktree counts while its directory is away (an unmounted drive).
+    _git(standalone, "worktree", "lock", "--reason", "on a USB drive", str(linked))
     shutil.rmtree(linked)
+    res = _run(roots, _fake_gh(tmp_path, head_oid))
+    assert res.returncode == 0, res.stderr
+    assert f"used by worktree(s): {linked.resolve()}" in res.stdout
+    assert standalone.is_dir()
+
+    # Unlocked, a worktree whose directory is gone doesn't hold the clone back.
+    _git(standalone, "worktree", "unlock", str(linked))
     res = _run(roots, _fake_gh(tmp_path, head_oid))
     assert res.returncode == 0, res.stderr
     assert not standalone.exists()

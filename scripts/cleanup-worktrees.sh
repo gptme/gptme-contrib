@@ -40,14 +40,26 @@ fi
 # Auto-detect GitHub username for fork PR lookup
 GH_USERNAME="${GH_USERNAME:-$(gh api user --jq '.login' 2>/dev/null || echo "")}"
 
-# Print the directories of existing worktrees linked to the clone in $1.
+# Print the worktrees linked to the clone in $1 that are still in use: those
+# whose directory exists, and locked ones, whose directory may only be away for
+# now (`git worktree lock` is for removable drives and network mounts).
 linked_worktrees() {
-    local list path
+    local list line path="" count=0
     list=$(git -C "$1" worktree list --porcelain 2>/dev/null) || return 1
-    # The first entry is the clone itself.
-    while IFS= read -r path; do
-        if [[ -d "$path" ]]; then echo "$path"; fi
-    done < <(sed -n 's/^worktree //p' <<< "$list" | tail -n +2)
+    while IFS= read -r line; do
+        case "$line" in
+            "worktree "*)
+                path="${line#worktree }"
+                count=$((count + 1))
+                # The first entry is the clone itself.
+                if [[ $count -eq 1 ]]; then path=""; fi
+                if [[ -n "$path" && -d "$path" ]]; then echo "$path"; path=""; fi
+                ;;
+            locked | "locked "*)
+                if [[ -n "$path" ]]; then echo "$path"; fi
+                ;;
+        esac
+    done <<< "$list"
 }
 
 SAFE_TO_DELETE=()
