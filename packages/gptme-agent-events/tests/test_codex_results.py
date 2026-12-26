@@ -628,3 +628,21 @@ def test_later_multiline_results_cannot_announce_a_failed_commit(ex, wrapped, su
         ]
     )
     assert kinds(ex.feed(out)) == ["error"]
+
+
+@pytest.mark.parametrize("reason", [{}, "sandbox denied git push"])
+def test_a_multiline_rejected_sibling_cannot_announce_a_push(ex, reason):
+    ex.feed(call(cmd="git commit -m x; git push"))
+    success = {"chunk_id": "a", "exit_code": 0, "output": "[main abc1234] x"}
+    entries = [
+        {"status": "fulfilled", "value": success},
+        {"status": "rejected", "reason": reason},
+    ]
+    out = result(
+        blocks=[
+            "Script completed\nWall time 1.0 seconds\nOutput:\n",
+            json.dumps(success),
+            "\n".join(map(json.dumps, entries)),
+        ]
+    )
+    assert kinds(ex.feed(out)) == ["error"]

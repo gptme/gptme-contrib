@@ -117,3 +117,10 @@ def test_a_rejection_printed_inside_successful_stdout_is_not_an_error(tmp_path):
     message = result_of(tmp_path, json.dumps(fulfilled(done(stdout))))
     assert not message.is_error
     assert message.content.endswith(stdout)
+
+
+@pytest.mark.parametrize("reason", [{}, "sandbox denied git push"])
+def test_a_rejected_entry_in_a_multiline_block_is_an_error(tmp_path, reason):
+    entries = [fulfilled(done("two")), {"status": "rejected", "reason": reason}]
+    message = result_of(tmp_path, json.dumps(done("one")), "\n".join(map(json.dumps, entries)))
+    assert message.is_error
