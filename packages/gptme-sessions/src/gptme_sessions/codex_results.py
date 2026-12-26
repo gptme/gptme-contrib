@@ -232,7 +232,7 @@ def _block(
         total = truncated.group(1)
         warning = text[: truncated.end()].removesuffix("\n")
         cut = total is None or len(body.splitlines()) < int(total)
-        if first and _HEADER_RE.match(body) and _OUTPUT_LINE_RE.search(body):
+        if first and _HEADER_RE.match(body.lstrip()) and _OUTPUT_LINE_RE.search(body):
             # The warning can stand above the header. A status in that header is
             # the command's own, so lines missing from its output don't matter.
             parts = list(_framed(body, allow_legacy_shell_result=allow_legacy_shell_result))

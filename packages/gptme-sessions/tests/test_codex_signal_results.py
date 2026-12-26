@@ -175,3 +175,49 @@ def test_cut_output_does_not_pair_a_poll_with_another_commands_result():
         result(OTHER_URL),
     )
     assert extract_signals_codex(messages)["prs_submitted"] == []
+
+
+def test_legacy_single_poll_wrapper_keeps_creation_until_a_direct_poll_finishes():
+    messages = (
+        create()
+        + cell(
+            "legacy-poll",
+            'const r = await tools.write_stdin({session_id:123,chars:""}); text(r);',
+            result("", code=None, session=123),
+        )
+        + [
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "write_stdin",
+                    "call_id": "finish",
+                    "arguments": json.dumps({"session_id": 123, "chars": ""}),
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "finish",
+                    "output": f"Process exited with code 0\nOutput:\n{PR_URL}",
+                },
+            },
+        ]
+    )
+    assert extract_signals_codex(messages)["prs_submitted"] == ["PR #42"]
+
+
+def test_ambiguous_poll_in_another_session_does_not_forget_a_pr_creation():
+    messages = (
+        create()
+        + cell(
+            "other-shell",
+            'const r = await tools.write_stdin({session_id:456,chars:"echo status\\n"});'
+            'text(r); text(await tools.exec_command({cmd:"true"}));',
+            result("", code=None, session=456),
+            result(""),
+        )
+        + cell("finish", poll(), result(PR_URL))
+    )
+    assert extract_signals_codex(messages)["prs_submitted"] == ["PR #42"]

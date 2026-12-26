@@ -71,18 +71,29 @@ class CodexPRTracker:
         if operations and not source[position:].strip():
             self.calls[call_id] = operations
             return
-        # Unsupported source can still write into a tracked shell. Its future
-        # polls no longer prove that the original create command produced them.
-        if "tools.write_stdin" in source:
-            self.sessions.clear()
-        # Retain the historical single-command wrapper, e.g. const r = await
-        # tools.exec_command(...); text(r). Multiple tools require direct prints.
+        # Retain historical single-command/poll wrappers, e.g. const r =
+        # await tools.write_stdin(...); text(r). There is only one result.
+        call_pattern = (
+            r"tools\.(exec_command|write_stdin)\s*\(\s*(\{(?:" + _STRING + r"|[^{}\"])*\})"
+        )
         if len(re.findall(r"tools\.\w+\s*\(", source)) == 1:
-            match = re.search(
-                r"tools\.exec_command\s*\(\s*(\{(?:" + _STRING + r"|[^{}\"])*\})", source
-            )
-            if match and (args := _literal_args(match[1])) is not None:
-                self.call(call_id, "exec_command", args)
+            match = re.search(call_pattern, source)
+            if match and (args := _literal_args(match[2])) is not None:
+                self.call(call_id, match[1], args)
+                return
+        # Ambiguous output ordering prevents credit, but a literal read-only
+        # poll does not retire ownership. Invalidate only the shell receiving
+        # input; an unknown poll target conservatively invalidates all shells.
+        polls = [m for m in re.finditer(call_pattern, source) if m[1] == "write_stdin"]
+        if len(polls) != source.count("tools.write_stdin"):
+            self.sessions.clear()
+            return
+        for poll in polls:
+            args = _literal_args(poll[2])
+            if args is None:
+                self.sessions.clear()
+                return
+            self._operation("write_stdin", args)
 
     def outputs(self, call_id: str, result: CodexResult) -> list[str]:
         operations = self.calls.pop(call_id, [])

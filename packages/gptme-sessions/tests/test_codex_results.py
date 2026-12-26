@@ -184,7 +184,7 @@ def test_legacy_process_header_context_is_preserved_below_a_warning(prefix, cut)
     if cut:
         text = truncated(text)
     assert decode_codex_result(text, allow_legacy_shell_result=False).exit_code is None
-    assert decode_codex_result(text).exit_code == (None if cut and prefix else 1)
+    assert decode_codex_result(text).exit_code == 1
 
 
 def test_unwrapped_application_json_without_result_identity_has_no_status():
