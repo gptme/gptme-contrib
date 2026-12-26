@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import time
 from datetime import date, datetime, timedelta, timezone
 from fnmatch import fnmatch
 from pathlib import Path
@@ -2318,6 +2319,16 @@ def replay(
 # -- sync --------------------------------------------------------------------
 
 
+def _wants_signals(with_signals: bool | None, path: Path) -> bool:
+    """Whether ``sync`` should extract; the default leaves running sessions alone."""
+    if with_signals is not None:
+        return with_signals
+    try:
+        return time.time() - path.stat().st_mtime >= 600
+    except OSError:
+        return True
+
+
 @cli.command()
 @click.option(
     "--harness",
@@ -2327,10 +2338,13 @@ def replay(
 )
 @click.option("--since", default="14d", help="How far back to scan (e.g. 7d, 30d). Default: 14d")
 @click.option(
-    "--signals",
+    "--signals/--no-signals",
     "with_signals",
-    is_flag=True,
-    help="Extract productivity signals from each trajectory (slower but richer)",
+    default=None,
+    help=(
+        "Extract signals (duration, tokens, model, outcome); on by default, except for "
+        "files written in the last 10 minutes. --signals includes those, --no-signals only indexes."
+    ),
 )
 @click.option("--dry-run", is_flag=True, help="Show what would be imported without writing")
 @click.option(
@@ -2362,7 +2376,7 @@ def sync(
     ctx: click.Context,
     harness: str | None,
     since: str,
-    with_signals: bool,
+    with_signals: bool | None,
     dry_run: bool,
     projects: tuple[str, ...],
     fix_timestamps: bool,
@@ -2375,13 +2389,14 @@ def sync(
     :class:`~gptme_sessions.record.SessionRecord` for each one not already in
     the store.
 
-    Use ``--signals`` to extract productivity signals (outcome, duration,
-    deliverables) from each trajectory.  This is slower but produces richer
-    records suitable for ``stats`` and ``runs`` analytics.
+    Signals (outcome, duration, tokens, deliverables) are extracted by default,
+    except from files written in the last 10 minutes, whose partial numbers a
+    record would keep.  ``--signals`` extracts those too; ``--no-signals`` skips
+    extraction (records keep placeholder values).
 
     Re-running ``sync`` is safe: sessions already in the store (matched by
-    trajectory path) are skipped.  With ``--signals``, existing records that
-    have ``outcome=unknown`` (no signals yet) will be updated in-place.
+    trajectory path) are skipped, and existing records that have
+    ``outcome=unknown`` (no signals yet) are updated in-place.
 
     Source trajectories are never copied, moved, rewritten, or deleted. Pi
     native sessions are historical artifacts; retain or back up the source
@@ -2492,6 +2507,7 @@ def sync(
     skipped = 0
     duplicates = 0
     signal_failures = 0
+    still_writing = 0
 
     # Warn when a large number of new sessions would be imported.
     # This catches accidental wide-window syncs (e.g. --since 90d) that inflate stats.
@@ -2547,24 +2563,29 @@ def sync(
                 existing.project = entry["project"]
                 needs_update = True
 
+            source_revision = _trajectory_revision(traj_path) if traj_path.is_file() else None
+            # Some fields stay None after extraction (Claude Code never reports a
+            # context window or byte sizes), so the default only looks for them
+            # again once the file has changed since the last extraction.
             usage_backfill_needed = any(
                 getattr(existing, field) is None
                 for field in _usage_backfill_fields(existing.harness)
-            )
+            ) and (bool(with_signals) or existing.trajectory_revision != source_revision)
             # Pre-wake_summary CC records have a known outcome and full usage, so
             # no other trigger would ever re-extract them.
             wake_backfill_needed = (
                 existing.harness == "claude-code" and existing.wake_summary is None
             )
-            source_revision = _trajectory_revision(traj_path) if traj_path.is_file() else None
             # Cheap backfill for non-resumable harnesses: stamp revision once
-            # the source file is still readable. Pi and agy keep
+            # the source file is still readable, unless usage is still missing:
+            # the stamp would tell later syncs it was extracted. Pi and agy keep
             # revision as an extract-success marker so a failed extract can
             # retry instead of looking "up to date".
             if (
                 existing.harness not in {"pi", "agy"}
                 and source_revision is not None
                 and existing.trajectory_revision is None
+                and not usage_backfill_needed
                 and "trajectory_revision" not in existing.annotated_fields
             ):
                 existing.trajectory_revision = source_revision
@@ -2581,16 +2602,16 @@ def sync(
                 )
             )
 
-            if (
-                with_signals
-                and traj_path.is_file()
-                and (
-                    existing.outcome == "unknown"
-                    or usage_backfill_needed
-                    or wake_backfill_needed
-                    or resumable_source_changed
-                )
-            ):
+            extract = _wants_signals(with_signals, traj_path)
+            extraction_due = traj_path.is_file() and (
+                existing.outcome == "unknown"
+                or usage_backfill_needed
+                or wake_backfill_needed
+                or resumable_source_changed
+            )
+            if with_signals is None and not extract and extraction_due:
+                still_writing += 1
+            if extract and extraction_due:
                 if not dry_run:
                     try:
                         result = extract_from_path(traj_path)
@@ -2611,6 +2632,9 @@ def sync(
                                 needs_update = True
                         else:
                             needs_update |= _apply_extract_result_to_record(existing, result)
+                            if "trajectory_revision" not in existing.annotated_fields:
+                                needs_update |= existing.trajectory_revision != source_revision
+                                existing.trajectory_revision = source_revision
                     except Exception as exc:
                         signal_failures += 1
                         signal_extraction_failed = True
@@ -2621,7 +2645,7 @@ def sync(
                 else:
                     needs_update = True  # mark for dry-run reporting
             elif (
-                with_signals
+                extract
                 and not traj_path.is_file()
                 and (existing.outcome == "unknown" or usage_backfill_needed)
             ):
@@ -2675,7 +2699,10 @@ def sync(
         if entry.get("project"):
             record_kwargs["project"] = entry["project"]
 
-        if with_signals and traj_path.is_file() and not dry_run:
+        extract = _wants_signals(with_signals, traj_path)
+        if with_signals is None and not extract:
+            still_writing += 1
+        if extract and traj_path.is_file() and not dry_run:
             try:
                 source_revision = _trajectory_revision(traj_path)
                 result = extract_from_path(traj_path)
@@ -2732,6 +2759,8 @@ def sync(
             suffix = "" if signal_failures == 1 else "s"
             parts.append(f"{signal_failures} signal extraction failure{suffix}.")
         click.echo(", ".join(parts))
+    if still_writing:
+        click.echo(f"{still_writing} session(s) written in the last 10 minutes: sync again later.")
 
 
 # Process-level outcomes that trajectory extraction cannot reconstruct.

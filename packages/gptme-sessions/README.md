@@ -154,7 +154,7 @@ gptme-sessions post-session --harness claude-code --model <model> \
 
 # Or import whatever is on disk
 gptme-sessions sync --since 14d
-gptme-sessions sync --signals    # also extract productivity signals (slower)
+gptme-sessions sync --no-signals # fast index-only import (placeholder durations/tokens)
 gptme-sessions sync --dry-run
 
 # Amend a record after the fact (ID prefix match)
