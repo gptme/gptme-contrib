@@ -84,8 +84,8 @@ def main(argv: list[str]) -> int:
         finally:
             os._exit(0)
     listener.close()  # the agent never holds the listening socket
-    os.execv(agent[0], agent)
-    return 127  # unreachable unless execv raised
+    os.execvp(agent[0], agent)  # PATH search, like bwrap's own exec
+    return 127  # unreachable unless execvp raised
 
 
 if __name__ == "__main__":

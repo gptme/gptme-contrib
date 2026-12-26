@@ -524,6 +524,22 @@ open("report.json", "w").write(json.dumps({{"status": status, "body": body,
 
 
 @pytest.mark.skipif(not Path("/usr/bin/bwrap").exists(), reason="needs bubblewrap")
+def test_forwarder_finds_a_bare_command_name_on_path(proxy, tmp_path):
+    from sandbox_host import run_generation
+
+    sock, _, _ = proxy
+    pristine = tmp_path / "pristine"
+    pristine.mkdir()
+    res = run_generation(
+        pristine,
+        ["python3", "-c", "open('ran.txt','w').write('ok')"],
+        sockets={sock: "/run/llm.sock"},
+        forward=(FWD_PORT, "/run/llm.sock"),
+    )
+    assert res.status == "changed", res
+
+
+@pytest.mark.skipif(not Path("/usr/bin/bwrap").exists(), reason="needs bubblewrap")
 def test_killing_forwarder_fails_closed(proxy, tmp_path):
     """The agent can kill the forwarder; that only removes its own access."""
     sock, seen, _ = proxy

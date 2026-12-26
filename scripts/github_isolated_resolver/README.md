@@ -76,5 +76,9 @@ self-hosted/ARC runners, and a trigger attempt from a non-member account.
   PR as untrusted code, before CI runs on it: the branch is in the repository
   itself, so CI treats it like a branch of your own. `.github/` changes are
   refused outright.
+- Two `/gptme-resolve` comments on one issue are serialized per job, not as a
+  pipeline: if run A's publisher is delayed past run B's whole generation, A
+  force-pushes `gptme-bot/issue-N` after B and the PR shows the older request.
+  The newest comment's run normally publishes last; re-comment to repeat it.
 - Visible prompt injection is not prevented. The boundary is authority, not
   text filtering.
