@@ -8,6 +8,7 @@ from pathlib import Path
 
 import click
 
+from .record import SessionRecord
 from .store import SessionStore
 
 
@@ -55,18 +56,27 @@ def compare(
             SessionStore(sessions_dir=ctx.obj["sessions_dir"]).iter_all(include_archives=True)
         )
         days = _parse_since(since)
-        if days is not None:
-            cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-            records = [
-                r
-                for r in records
-                if (
-                    _parse_record_datetime(r.timestamp) or datetime.min.replace(tzinfo=timezone.utc)
-                )
-                >= cutoff
-            ]
-        if harness:
-            records = [r for r in records if r.harness == harness]
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days is not None else None
+
+        def selected(r: SessionRecord) -> bool:
+            when = _parse_record_datetime(r.timestamp) or datetime.min.replace(tzinfo=timezone.utc)
+            return (cutoff is None or when >= cutoff) and (not harness or r.harness == harness)
+
+        if roll_up:
+            # Filter by each run's root: a child that starts after the cutoff (or runs
+            # on another harness) must not be promoted to a root row with partial totals.
+            by_id = {r.session_id: r for r in records}
+
+            def root_of(r: SessionRecord) -> SessionRecord:
+                seen = {r.session_id}
+                while r.parent_session_id in by_id and r.parent_session_id not in seen:
+                    r = by_id[r.parent_session_id]
+                    seen.add(r.session_id)
+                return r
+
+            records = [r for r in records if selected(root_of(r))]
+        else:
+            records = [r for r in records if selected(r)]
         rows = compare_records(
             records, roll_up=roll_up, prices=prices, monthly_usd=subscription_monthly_usd
         )

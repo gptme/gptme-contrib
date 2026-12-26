@@ -423,3 +423,47 @@ def test_known_missing_descendants_make_root_totals_unknown():
     assert row["missing_subagent_count"] == 2
     assert row["input_tokens"] is None
     assert row["list_price_usd"] is None
+
+
+def test_rollup_window_follows_the_root_so_a_straddling_run_is_never_partial(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    recent = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    root = record("root")  # 2026-12-01: older than the default 14d window
+    child = record("child", parent_session_id="root")
+    child.timestamp = recent
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(root)
+    store.append(child)
+
+    def run(*args):
+        result = CliRunner().invoke(
+            cli, ["--sessions-dir", str(tmp_path), "compare", "--json", *args]
+        )
+        assert result.exit_code == 0, result.output
+        return json.loads(result.output)["sessions"]
+
+    # Old root outside the window: its in-window child is not promoted to a root row.
+    assert run("--roll-up") == []
+    assert run("--roll-up", "--since", "all")[0]["member_session_ids"] == ["root", "child"]
+    # A flat (per-session) report still filters each record on its own timestamp.
+    assert [r["session_id"] for r in run()] == ["child"]
+
+
+def test_rollup_harness_filter_follows_the_root(tmp_path):
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(record("root"))
+    child = record("child", parent_session_id="root")
+    child.harness = "claude-code"
+    store.append(child)
+
+    def members(*args):
+        result = CliRunner().invoke(
+            cli,
+            ["--sessions-dir", str(tmp_path), "compare", "--json", "--since", "all", *args],
+        )
+        assert result.exit_code == 0, result.output
+        return [r["member_session_ids"] for r in json.loads(result.output)["sessions"]]
+
+    assert members("--roll-up", "--harness", "codex") == [["root", "child"]]
+    assert members("--roll-up", "--harness", "claude-code") == []
