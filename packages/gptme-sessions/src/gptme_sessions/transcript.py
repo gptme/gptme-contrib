@@ -255,11 +255,17 @@ _NATIVE_TOOL_RE = re.compile(
     re.MULTILINE,
 )
 
-# Markdown fenced code block.  Group 1 = fence, 2 = lang tag, 3 = body.
-# The lang tag may contain spaces (e.g. "save path/to/file.py"). The body may be
-# missing altogether: gptme's ``complete`` call is a fence with nothing in it.
+# Tools whose fence holds file content after a path: ```save path/to/file.py
+_FILE_CONTENT_TOOLS = ("save", "append", "patch", "morph", "hashline_edit")
+
+# Markdown fenced code block.  Group 1 = fence, then lang tag and body: 2 and 3
+# for a file-content tool, 4 and 5 for anything else. The lang tag may contain
+# spaces. The body may be missing altogether: gptme's ``complete`` call is a fence
+# with nothing in it. File content is tried with a body first, because a Markdown
+# file can start with a bare fence.
 _FENCE_RE = re.compile(
-    r"^(`{3,})([\w][\w .\-/]*)?\n(?:(.*?)\n)??\1[ \t]*$",
+    r"^(`{3,})(?:((?:" + "|".join(_FILE_CONTENT_TOOLS) + r")\b[\w .\-/]*)\n(.*?)\n"
+    r"|([\w][\w .\-/]*)?\n(?:(.*?)\n)??)\1[ \t]*$",
     re.DOTALL | re.MULTILINE,
 )
 
@@ -421,15 +427,15 @@ def _parse_gptme_toolcalls(content: str) -> list[dict[str, Any]]:
 
     # --- Markdown fenced code blocks ---
     for m in _FENCE_RE.finditer(content):
-        lang_tag = (m.group(2) or "").strip()
+        lang_tag = (m.group(2) or m.group(4) or "").strip()
         if not lang_tag:
             continue
         lang_first = lang_tag.split()[0].lower()
         if lang_first not in _KNOWN_TOOL_LANGS:
             continue
         tool_name = _LANG_TO_TOOL.get(lang_first, lang_first)
-        body = m.group(3) or ""
-        if tool_name in ("save", "append", "patch", "morph", "hashline_edit"):
+        body = m.group(3) or m.group(5) or ""
+        if tool_name in _FILE_CONTENT_TOOLS:
             path = lang_tag[len(lang_first) :].strip()
             tool_input: dict[str, Any] = (
                 {"path": path, "content": body} if path else {"content": body}

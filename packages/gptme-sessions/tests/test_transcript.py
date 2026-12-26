@@ -356,6 +356,14 @@ class TestNormalizeGptme:
         norm = _normalize_gptme(records)
         assert [m.tool_name for m in norm if m.tool_name] == ["shell"]
 
+    def test_file_that_starts_with_a_bare_fence_keeps_its_content(self):
+        records = [
+            {"role": "assistant", "content": "```save README.md\n```\nfoo\n```\n```"},
+        ]
+        (call,) = [m for m in _normalize_gptme(records) if m.tool_name]
+        assert call.tool_input["path"] == "README.md"
+        assert "foo" in call.tool_input["content"]
+
     def test_markdown_bash_alias(self):
         """```bash maps to tool_name='shell'."""
         records = [

@@ -1780,16 +1780,18 @@ def annotate(
                 + ", ".join(unique_ids)
             )
 
-        # Several rows for one session: change the newest, the one `show` prints.
+        # A session can have several rows. All get the correction, or `query` and
+        # `stats` would still count the old value; merges start from the newest.
         record = matches[-1]
 
         def set_annotated(field: str, value: object) -> None:
             """Apply an explicit override and retain its operator provenance."""
             if field not in ANNOTATABLE_FIELDS:
                 raise ValueError(f"unsupported annotation field: {field}")
-            setattr(record, field, value)
-            if field not in record.annotated_fields:
-                record.annotated_fields.append(field)
+            for row in matches:
+                setattr(row, field, value)
+                if field not in row.annotated_fields:
+                    row.annotated_fields.append(field)
 
         # Apply only the fields that were explicitly provided
         if model is not None:
@@ -1845,7 +1847,8 @@ def annotate(
             for d in add_deliverable:
                 if d not in existing:
                     existing.append(d)
-            record.deliverables = existing
+            for row in matches:
+                row.deliverables = list(existing)
 
         store.rewrite(records)
 

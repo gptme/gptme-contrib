@@ -8203,7 +8203,7 @@ def test_show_takes_the_newest_of_two_rows_for_one_session(tmp_path: Path):
     assert json.loads(result.output)["outcome"] == "productive"
 
 
-def test_annotate_changes_the_newest_of_two_rows_for_one_session(tmp_path: Path):
+def test_annotate_changes_every_row_of_a_session(tmp_path: Path):
     from click.testing import CliRunner
 
     from gptme_sessions import SessionRecord, SessionStore
@@ -8217,7 +8217,7 @@ def test_annotate_changes_the_newest_of_two_rows_for_one_session(tmp_path: Path)
     result = CliRunner().invoke(cli, args)
     assert result.exit_code == 0, result.output
     rows = [(r.outcome, r.category) for r in store.load_all()]
-    assert rows == [("unknown", None), ("productive", "code")]
+    assert rows == [("unknown", "code"), ("productive", "code")]
 
 
 def test_show_json_output(tmp_path: Path, capsys, monkeypatch):
