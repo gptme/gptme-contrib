@@ -446,6 +446,40 @@ def test_gptme_adapter_import_path_and_stream(tmp_path: Path):
     assert str(tmp_path).encode() not in dst.read_bytes()
 
 
+def test_gptme_adapter_split_record_keeps_its_known_cost(tmp_path: Path):
+    """One assistant record with prose, a call and trailing prose has one cost.
+
+    The reader splits it into three messages and puts the usage on the first, so
+    the others must not read as records with an unknown cost. The log is named
+    ``session.jsonl``: the adapter must not depend on the ``conversation.jsonl`` name.
+    """
+    records = [
+        {"role": "user", "content": "List files", "timestamp": "2026-12-26T10:00:01Z"},
+        {
+            "role": "assistant",
+            "content": 'Running ls\n@shell(c1): {"command": "ls"}\nDone.',
+            "timestamp": "2026-12-26T10:00:02Z",
+            "metadata": {"usage": {"input_tokens": 10, "output_tokens": 3, "cost": 0.01}},
+        },
+        {"role": "system", "content": "ok", "timestamp": "2026-12-26T10:00:03Z", "call_id": "c1"},
+    ]
+    src = tmp_path / "session.jsonl"
+    src.write_bytes(("\n".join(json.dumps(r) for r in records) + "\n").encode())
+    dst = tmp_path / "out.atif.jsonl"
+    GptmeAdapter().import_path(src, dst)
+
+    traj = atif.loads(dst.read_bytes()).trajectories[0]
+    agent_steps = [s for s in traj.steps if s.source == "agent"]
+    assert agent_steps[0].actions is not None
+    assert agent_steps[0].actions[0].action_id == "c1"
+    assert agent_steps[0].metrics is not None
+    assert agent_steps[0].metrics.cost_usd == pytest.approx(0.01)
+    fm = traj.trajectory.final_metrics
+    assert fm is not None
+    assert fm.total_cost_usd == pytest.approx(0.01)
+    assert fm.total_input_tokens == 10
+
+
 def test_gptme_adapter_import_path_relative(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     log = tmp_path / "2026-12-26-my-chat"
     log.mkdir()

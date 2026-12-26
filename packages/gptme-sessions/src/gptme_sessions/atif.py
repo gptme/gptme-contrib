@@ -519,7 +519,8 @@ def session_transcript_to_atif_v2(
             action_by_id[identifier] = action_dict
             pending["actions"].append(action_dict)
 
-            _accumulate_v2_metrics(pending["metrics"], msg.usage or {})
+            if not msg.usage_carried:
+                _accumulate_v2_metrics(pending["metrics"], msg.usage or {})
             implicit_target = pending
             continue
 
@@ -551,7 +552,8 @@ def session_transcript_to_atif_v2(
             elif msg.content:
                 pending["content"].append({"type": "text", "text": msg.content})
 
-            _accumulate_v2_metrics(pending["metrics"], msg.usage or {})
+            if not msg.usage_carried:
+                _accumulate_v2_metrics(pending["metrics"], msg.usage or {})
             continue
 
         # ---- User / system messages ------------------------------------

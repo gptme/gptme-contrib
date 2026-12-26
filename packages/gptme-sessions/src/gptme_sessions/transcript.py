@@ -75,6 +75,10 @@ class NormalizedMessage:
         auto-continuation prompts), or the harness's own ``origin.kind``
         (e.g. ``"task-notification"``). Every non-``"human"`` turn is
         emitted as ``system``: it is not the user's request.
+    usage_carried : bool
+        True for a fragment of one source record that was split into several
+        messages when the record's usage sits on another fragment, so a missing
+        ``usage`` here is not an unknown cost.
     """
 
     role: str
@@ -89,6 +93,7 @@ class NormalizedMessage:
     usage: dict | None = None
     cwd: str | None = None
     origin: str | None = None
+    usage_carried: bool = False
 
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict (omits ``None`` and ``False`` values)."""
@@ -549,6 +554,7 @@ def _normalize_gptme(
                         timestamp=ts,
                         is_reasoning=True,
                         usage=usage if not content else None,
+                        usage_carried=bool(content),
                     )
                 )
             if marked and not content:
@@ -564,14 +570,20 @@ def _normalize_gptme(
         # only once even when the original message expands into several turns.
         cursor = 0
         pending_usage = usage
+        emitted = 0
         for tc in tool_calls:
             text = content[cursor : tc["start"]].strip()
             if text:
                 normalized.append(
                     NormalizedMessage(
-                        role="assistant", content=text, timestamp=ts, usage=pending_usage
+                        role="assistant",
+                        content=text,
+                        timestamp=ts,
+                        usage=pending_usage,
+                        usage_carried=emitted > 0,
                     )
                 )
+                emitted += 1
                 pending_usage = None
             normalized.append(
                 NormalizedMessage(
@@ -582,13 +594,19 @@ def _normalize_gptme(
                     tool_input=tc["tool_input"],
                     tool_call_id=tc["call_id"],
                     usage=pending_usage,
+                    usage_carried=emitted > 0,
                 )
             )
+            emitted += 1
             pending_usage = None
             cursor = tc["end"]
         text = content[cursor:].strip()
         if text:
-            normalized.append(NormalizedMessage(role="assistant", content=text, timestamp=ts))
+            normalized.append(
+                NormalizedMessage(
+                    role="assistant", content=text, timestamp=ts, usage_carried=emitted > 0
+                )
+            )
 
         implicit_tool_window = True
 
