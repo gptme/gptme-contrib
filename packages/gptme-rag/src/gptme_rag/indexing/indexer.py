@@ -796,6 +796,17 @@ class Indexer:
                     "creating or deleting it."
                 )
             with self._index_writer_lock():
+                # Auto mode uses the stored model, so it never has a reason to
+                # replace an index; getting here with one means a read failed.
+                if (
+                    embedding_function == "auto"
+                    and not force_recreate
+                    and not self._collection_confirmed_missing(collection_name)
+                ):
+                    raise RuntimeError(
+                        f"Collection {collection_name!r} could not be read reliably, so it "
+                        "was left unchanged. Try again, or add --force-recreate to rebuild it."
+                    )
                 # Say why, whichever path above asked for the rebuild.
                 if not force_recreate:
                     try:

@@ -465,6 +465,8 @@ def index(
         is_tty = sys.stdout.isatty()
         console.print(f"Indexing {n_files} files ({n_chunks} chunks)...")
         indexed_sources: set[str] = set()
+        # A file counts as indexed once its last chunk is stored.
+        last_chunk = {str(doc.metadata.get("source", "")): i for i, doc in enumerate(all_documents)}
         chunk_offset = 0
         last_reported_files = 0
         with tqdm(
@@ -474,8 +476,10 @@ def index(
             disable=not is_tty,
         ) as pbar:
             for progress in indexer.add_documents_progress(all_documents):
-                for doc in all_documents[chunk_offset : chunk_offset + progress]:
-                    indexed_sources.add(str(doc.metadata.get("source", "")))
+                for i in range(chunk_offset, min(chunk_offset + progress, n_chunks)):
+                    source = str(all_documents[i].metadata.get("source", ""))
+                    if last_chunk[source] == i:
+                        indexed_sources.add(source)
                 chunk_offset += progress
                 files_left = max(0, n_files - len(indexed_sources))
                 if is_tty:

@@ -197,3 +197,55 @@ def test_rebuild_after_embedding_conflict_says_why(tmp_path: Path, monkeypatch):
         "Index was built with 'modernbert'; rebuilding with 'default'."
     )
     assert indexer.collection.count() == 0
+
+
+def test_auto_index_never_deletes_an_index_it_could_not_read(tmp_path: Path, monkeypatch):
+    """One failed read (a locked database) is not "no index yet"."""
+    from chromadb.api.client import Client
+
+    persist_dir = tmp_path / "idx"
+    _seed_modernbert_collection(persist_dir)
+    real_get_collection = Client.get_collection
+    calls = []
+
+    def locked_once(self, *args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("database is locked")
+        return real_get_collection(self, *args, **kwargs)
+
+    monkeypatch.setattr(Client, "get_collection", locked_once)
+    with pytest.raises(RuntimeError, match="left unchanged"):
+        Indexer(persist_directory=persist_dir, enable_persist=True, allow_recreate=True)
+
+    reopened = Indexer(persist_directory=persist_dir, enable_persist=True, allow_recreate=False)
+    assert reopened.collection.count() == 1
+
+
+def test_progress_counts_a_file_only_after_its_last_chunk(tmp_path: Path, monkeypatch):
+    from click.testing import CliRunner
+
+    from gptme_rag import cli as cli_mod
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    for i in range(60):
+        (docs / f"{i:02}.md").write_text(f"note {i} " + "word " * 600)
+
+    done = []
+
+    def stop_inside_a_file(self, documents, **_kwargs):
+        sources = [d.metadata["source"] for d in documents]
+        files = list(dict.fromkeys(sources))
+        cut = sources.index(files[50]) + 1  # 50 whole files and the first chunk of one more
+        assert sources[cut] == files[50]
+        done.append(files)
+        yield cut
+        yield len(sources) - cut
+
+    monkeypatch.setattr(Indexer, "add_documents_progress", stop_inside_a_file)
+    monkeypatch.setattr(cli_mod, "default_persist_dir", tmp_path / "idx")
+    result = CliRunner().invoke(cli_mod.cli, ["index", str(docs)])
+    assert result.exit_code == 0, result.output
+    assert done
+    assert "Indexed 50/60 files (10 files left)" in result.output
