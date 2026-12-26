@@ -428,11 +428,12 @@ def _codex_status(result: CodexResult) -> int | None:
     """Exit code of a cell. Any failure wins over the siblings that succeeded.
 
     A rejected entry counts even when a script may have printed it: a sibling's
-    exit 0 must not publish a push or commit that never ran. For the same reason
-    exit 0 says nothing when Codex cut lines out: a failure may be among them.
+    exit 0 must not publish a push or commit that never ran. So does a script that
+    failed, since it may have thrown before its last command. Exit 0 says nothing
+    when Codex cut lines out: a failure may be among them.
     """
     code: int | None = result.exit_code
-    if code in (None, 0) and result.rejected:
+    if code in (None, 0) and (result.rejected or result.script_failed):
         return 1
     if code == 0 and result.cut:
         return None
@@ -546,20 +547,20 @@ class CodexExtractor(Extractor):
             return [ev]
         if ptype in ("function_call_output", "custom_tool_call_output") and call_id:
             result = decode_codex_result(payload.get("output"))
-            code, text, handles = _codex_status(result), result.text, result.handles
+            code, text, running = _codex_status(result), result.text, result.handles
             self._poll_started.pop(call_id, None)
             mixed = call_id in self._mixed_calls
             self._mixed_calls.discard(call_id)
             if code is not None and code != 0:
                 return self._result(ts, call_id, True, text)
-            if handles:
+            if running:
                 # No success evidence yet. A single running handle is resumed by
                 # a later poll with a new call id; carry the command over to it.
                 # Several handles cannot be attributed to one poll: leave those
                 # landings to reflogs rather than guessing.
                 entry = self._pending.pop(call_id, None)
-                if len(handles) == 1 and entry is not None and not mixed:
-                    self._yielded[next(iter(handles))] = (entry, time.monotonic())
+                if len(running) == 1 and entry is not None and not mixed:
+                    self._yielded[next(iter(running))] = (entry, time.monotonic())
                 return []
             if code is None:
                 # Missing status proves neither success nor failure, whether

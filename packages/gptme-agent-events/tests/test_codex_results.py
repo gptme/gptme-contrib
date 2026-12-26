@@ -602,3 +602,10 @@ def test_truncated_cell_lands_only_when_no_result_was_cut_out(ex, total, expecte
     )
     header = "Script completed\nWall time 0.1 seconds\nOutput:\n"
     assert kinds(ex.feed(result(blocks=[header, text]))) == expected
+
+
+def test_a_script_that_threw_after_a_command_is_a_failure():
+    done = json.dumps({"chunk_id": "a", "exit_code": 0, "output": "[main abc1234] x"})
+    header = "Script failed\nWall time 1.0 seconds\nOutput:\n"
+    out = [{"type": "input_text", "text": t} for t in (header, done)]
+    assert _codex_status(decode_codex_result(out)) == 1

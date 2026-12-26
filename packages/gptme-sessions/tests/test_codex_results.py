@@ -78,3 +78,26 @@ def test_an_image_block_adds_no_text():
     result = decode_codex_result([*blocks(done("x", 2)), image])
     assert result.exit_code == 2
     assert "AAAA" not in result.text
+
+
+@pytest.mark.parametrize("total", [3, 900])
+@pytest.mark.parametrize(
+    "status, exit_code, handles",
+    [
+        ("Process exited with code 1", 1, set()),
+        ("Process exited with code 0", 0, set()),
+        ("Process running with session ID 42", None, {"session:42"}),
+    ],
+)
+def test_the_header_below_a_truncation_warning_is_read(status, exit_code, handles, total):
+    result = decode_codex_result(truncated("Chunk ID: x", status, "Output:", "log", total=total))
+    assert result.exit_code == exit_code
+    assert result.handles == handles
+    assert not result.cut, "lines missing from one command's output don't hide its status"
+
+
+def test_a_failed_script_is_seen_below_a_truncation_warning():
+    result = decode_codex_result(truncated("Script failed", "Output:", done(), total=900))
+    assert result.script_failed
+    assert result.exit_code == 0
+    assert result.cut

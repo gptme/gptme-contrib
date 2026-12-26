@@ -30,6 +30,8 @@ _SCRIPT_RE = re.compile(r"Script (?:completed|failed)\b")
 _TRUNCATED_RE = re.compile(
     r"Warning: truncated output \([^\n]*\n(?:Total output lines: (\d+)\n)?\n?"
 )
+# How the status header above ``Output:`` starts.
+_HEADER_RE = re.compile(r"(?:Chunk ID:|Wall time|Process |Exit code:|Script )")
 # Codex's own reason for a command it could not run: ``exec_command failed: ...``.
 _CODEX_REASON_RE = re.compile(r"\w+ failed\b")
 
@@ -215,13 +217,27 @@ def _block(block: Any, first: bool) -> Iterator[CodexPart]:
     if truncated:
         body = text[truncated.end() :]
         total = truncated.group(1)
+        warning = text[: truncated.end()].removesuffix("\n")
         cut = total is None or len(body.splitlines()) < int(total)
-        yield CodexPart(text[: truncated.end()].removesuffix("\n"), cut=cut)
+        if first and _HEADER_RE.match(body) and _OUTPUT_LINE_RE.search(body):
+            # The warning can stand above the header. A status in that header is
+            # the command's own, so lines missing from its output don't matter.
+            parts = list(_framed(body))
+            known = parts[0].exit_code is not None or bool(parts[0].handles)
+            yield CodexPart(warning, cut=cut and not known)
+            yield from parts
+            return
+        yield CodexPart(warning, cut=cut)
         yield from _scan_lines(body)
         return
     if not first:
         yield CodexPart(text)  # what the script printed: no status in it
         return
+    yield from _framed(text)
+
+
+def _framed(text: str) -> Iterator[CodexPart]:
+    """The first block of an output: Codex's header, then what was printed."""
     # Only the text before ``Output:`` is Codex's own.
     end = _OUTPUT_LINE_RE.search(text)
     framing = text[: end.start()] if end else text
@@ -242,8 +258,11 @@ def _block(block: Any, first: bool) -> Iterator[CodexPart]:
 def decode_codex_result(output: object) -> CodexResult:
     """Decode the ``output`` of a Codex ``*_call_output`` record."""
     blocks = output if isinstance(output, list) else [output]
-    parts = tuple(p for i, block in enumerate(blocks) for p in _block(block, i == 0))
+    first = tuple(_block(blocks[0], True)) if blocks else ()
+    rest = tuple(p for block in blocks[1:] for p in _block(block, False))
+    # The header is the first part, or the second one below a truncation warning.
+    header = first[1:2] if first and _TRUNCATED_RE.match(first[0].text + "\n") else first[:1]
     return CodexResult(
-        parts,
-        script_failed=bool(parts) and parts[0].text.startswith("Script failed"),
+        first + rest,
+        script_failed=any(p.text.startswith("Script failed") for p in header),
     )
