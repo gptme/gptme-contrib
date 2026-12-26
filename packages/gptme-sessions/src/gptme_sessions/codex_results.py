@@ -238,7 +238,13 @@ def _block(block: Any, first: bool) -> Iterator[CodexPart]:
         yield from _scan_lines(body)
         return
     if not first:
-        yield CodexPart(text)  # what the script printed: no status in it
+        # A block of serialized results can hold several lines. Mixed prose
+        # stays stdout: a result-shaped line in a script's log is not status.
+        parts = list(_scan_lines(text))
+        if parts and all(p.structured for p in parts):
+            yield from parts
+        else:
+            yield CodexPart(text)
         return
     yield from _framed(text)
 

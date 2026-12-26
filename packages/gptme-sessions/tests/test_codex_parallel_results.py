@@ -80,3 +80,13 @@ def test_json_a_script_printed_stays_as_it_was(tmp_path, printed):
     message = result_of(tmp_path, json.dumps(printed))
     assert not message.is_error
     assert message.content.endswith(json.dumps(printed))
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_failure_in_a_later_multiline_result_block_is_an_error(tmp_path, wrapped):
+    entries = [done("two"), done("boom", exit_code=2)]
+    if wrapped:
+        entries = [fulfilled(entry) for entry in entries]
+    message = result_of(tmp_path, json.dumps(done("one")), "\n".join(map(json.dumps, entries)))
+    assert message.is_error
+    assert message.content.endswith("one\ntwo\nboom")
