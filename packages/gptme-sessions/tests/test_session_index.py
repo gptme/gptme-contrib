@@ -344,6 +344,23 @@ def test_interrupted_rebuild_leaves_the_old_index_and_is_continued(
     assert not stage.exists()
 
 
+def test_interrupted_rebuild_starts_over_when_the_index_changed(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_index(paths=corpus)
+
+    def crash(done: int, total: int) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        build_index(paths=corpus, rebuild=True, progress=crash)
+    with closing(sqlite3.connect(default_index_path())) as conn:
+        conn.execute("INSERT INTO meta VALUES ('later', '1')")
+        conn.commit()
+
+    assert build_index(paths=corpus).indexed == 3
+
+
 def test_finished_rebuild_that_could_not_be_swapped_in_is_kept(
     corpus: list[Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:

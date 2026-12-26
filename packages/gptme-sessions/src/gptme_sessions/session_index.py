@@ -487,6 +487,7 @@ def _open_build_writer(
         if not resume:
             _remove_db(stage)
             _remove_db(carry)
+            rebuild = True  # the build that was asked for never finished: start over
     if not (rebuild or version != INDEX_VERSION or resume):
         return (*_open_writer_counting(path, rebuild, sealing, empty_dirs), lambda: None)
     # An index parked by an older release and never restored duplicates this one.
