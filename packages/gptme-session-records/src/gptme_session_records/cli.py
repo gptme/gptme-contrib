@@ -1780,8 +1780,9 @@ def annotate(
                 + ", ".join(unique_ids)
             )
 
-        # A session can have several rows. All get the correction, or `query` and
-        # `stats` would still count the old value. What merges, merges per row.
+        # A session can have several rows in the active store. All get the correction,
+        # or `query` and `stats` would still count the old value. Rotated archives
+        # are not rewritten by `annotate`. What merges, merges per row.
         record = matches[-1]
 
         def set_annotated(field: str, value: object, rows: list[SessionRecord] = matches) -> None:

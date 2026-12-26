@@ -372,6 +372,13 @@ class TestNormalizeGptme:
             ("shell", {"content": "ls"}),
         ]
 
+    @pytest.mark.parametrize("tag", ["bash", "Bash", "BASH"])
+    def test_exec_fence_tag_case_does_not_change_where_the_block_ends(self, tag):
+        content = f"```{tag}\nls\n```\nLooks fine\n```\nDone."
+        records = [{"role": "assistant", "content": content}]
+        calls = [(m.tool_name, m.tool_input) for m in _normalize_gptme(records) if m.tool_name]
+        assert calls == [("shell", {"content": "ls"})]
+
     def test_markdown_bash_alias(self):
         """```bash maps to tool_name='shell'."""
         records = [

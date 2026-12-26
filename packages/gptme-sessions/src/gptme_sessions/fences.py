@@ -74,7 +74,7 @@ def fence_roles(lines: list[str]) -> list[tuple[str, str]]:
             roles.append((BODY, info))
         elif len(m.group(1)) < fence_len:
             roles.append((BODY, info))
-        elif info.split(" ")[0] not in _EXEC_LANGS and _opens_nested_bare_block(lines, i):
+        elif info.split(" ")[0].lower() not in _EXEC_LANGS and _opens_nested_bare_block(lines, i):
             depth += 1
             roles.append((BODY, info))
         else:
