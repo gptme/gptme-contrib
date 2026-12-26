@@ -20,12 +20,14 @@ the read-only loopback forwarder for SDKs that need a TCP base URL.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NoReturn
 
 MAX_FILE_BYTES = 2_000_000
 MAX_ENTRIES = 20_000
@@ -123,7 +125,7 @@ def _sandbox_argv(
     return [*cmd, "--", *argv]
 
 
-def _walk_error(err: OSError) -> None:
+def _walk_error(err: OSError) -> NoReturn:
     raise GenerationError(f"unreadable workspace entry: {err.filename}") from err
 
 
@@ -149,13 +151,30 @@ def _copy_untrusted(src: Path, dst: Path) -> None:
             elif stat.S_ISREG(st.st_mode):
                 if st.st_size > MAX_FILE_BYTES:
                     raise GenerationError(f"file too large: {rel / name}")
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                except OSError as err:
+                    _walk_error(err)
                 with os.fdopen(fd, "rb") as fh:
                     out.write_bytes(fh.read(MAX_FILE_BYTES + 1))
                 os.chmod(out, 0o755 if st.st_mode & 0o111 else 0o644)
             else:
                 raise GenerationError(f"special file in workspace: {rel / name}")
         dirnames[:] = [d for d in dirnames if not os.path.islink(Path(dirpath) / d)]
+
+
+def _refuse_control_bytes(patch: str) -> None:
+    """Refuse what ``patch_gate`` always refuses, while the file can still be named.
+
+    Hunk lines start with a space, ``+``, ``-`` or a backslash, so a line that
+    starts with ``diff --git`` is always a real header.
+    """
+    for section in re.split(r"^(?=diff --git )", patch, flags=re.MULTILINE):
+        if "\r" in section or "\x00" in section:
+            header = section.split("\n", 1)[0]
+            raise GenerationError(
+                f"patch has CR or NUL bytes (CRLF file?), cannot publish: {header}"
+            )
 
 
 def _git(root: Path, home: Path, *args: str) -> bytes:
@@ -253,4 +272,5 @@ def run_generation(
             patch = raw_patch.decode("utf-8")
         except UnicodeDecodeError:
             raise GenerationError("patch is not valid UTF-8 text") from None
+        _refuse_control_bytes(patch)
         return GenerationResult("changed" if patch else "no-change", code, patch)

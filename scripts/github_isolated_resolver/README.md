@@ -51,7 +51,7 @@ unsandboxed fallback.
 
 ## Verification
 
-- `pytest scripts/github_isolated_resolver`: 153 passed, 1 skipped. No network,
+- `pytest scripts/github_isolated_resolver`: 164 passed, 1 skipped. No network,
   no model, temp Git repos and a local bare remote only. Most tests need `bwrap`
   and are skipped without it.
 - Live smoke (2026-12-14, private disposable repository, GitHub-hosted
@@ -89,5 +89,8 @@ self-hosted/ARC runners, and a trigger attempt from a non-member account.
   pipeline: if run A's publisher is delayed past run B's whole generation, A
   force-pushes `gptme-bot/issue-N` after B and the PR shows the older request.
   The newest comment's run normally publishes last; re-comment to repeat it.
+- Files with CRLF line endings (or any CR or NUL byte in the changed lines or
+  their context) cannot be changed. The generate job refuses such a patch and
+  names the file.
 - Visible prompt injection is not prevented. The boundary is authority, not
   text filtering.
