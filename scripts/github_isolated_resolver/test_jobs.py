@@ -360,3 +360,19 @@ def test_cli_generate_refuses_a_malformed_upstream_prefix(
                 agent=["true"],
             )
         )
+
+
+def test_refusal_stays_on_one_log_line(monkeypatch, capsys):
+    """The agent picks file names; ``::`` at a line start is a workflow command."""
+
+    def refuse(args):
+        raise jobs.GenerationError(
+            "unreadable workspace entry: a\n::stop-commands::x\r\x1b[2K"
+        )
+
+    monkeypatch.setattr(jobs, "_cli_generate", refuse)
+    argv = ["generate", "--checkout", "c", "--base-sha", "s", "--out", "o", "agent"]
+    assert jobs.main(argv) == 1
+    assert capsys.readouterr().err == (
+        "refused: unreadable workspace entry: a\\n::stop-commands::x\\r\\x1b[2K\n"
+    )

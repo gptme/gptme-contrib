@@ -152,12 +152,21 @@ def test_unsafe_workspace_changes_are_refused_by_gate(pristine, code):
         "import os; os.makedirs('.git/hooks'); open('.git/config','w').write('[core]\\nfsmonitor=evil')",
         "import os; os.makedirs('src/.GIT')",
         "import os; os.chmod('src', 0)",
+        "import os; os.chmod('src/a.py', 0)",
+        "import os; os.chmod('src', 0o444)",
     ],
-    ids=["fifo", "dotgit", "nested-dotgit-case", "unreadable-dir"],
+    ids=[
+        "fifo",
+        "dotgit",
+        "nested-dotgit-case",
+        "unreadable-dir",
+        "unreadable-file",
+        "unsearchable-dir",
+    ],
 )
 def test_special_or_git_entries_fail_closed_without_hanging(pristine, code):
     if "chmod" in code and os.geteuid() == 0:
-        pytest.skip("root ignores directory modes, so the dir stays readable")
+        pytest.skip("root ignores modes, so the entry stays readable")
     start = time.monotonic()
     with pytest.raises(GenerationError):
         run_generation(pristine, agent(code))
@@ -185,6 +194,28 @@ def test_non_utf8_text_change_is_a_generation_error(pristine):
     code = "open('src/b.py','wb').write(b'name = \"caf\\xe9\"\\n')"
     with pytest.raises(GenerationError, match="UTF-8"):
         run_generation(pristine, agent(code))
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "open('src/crlf.py','ab').write(b'y = 2\\r\\n')",
+        "open('src/crlf.py','wb').write(b'x = 1\\n')",
+        "open('src/late_nul.py','wb').write(b'#' * 9000 + b'\\0\\n')",
+    ],
+    ids=["edit-crlf", "convert-to-lf", "late-nul"],
+)
+def test_cr_or_nul_in_patch_is_refused_before_publish(pristine, code):
+    (pristine / "src" / "crlf.py").write_bytes(b"x = 1\r\n")
+    other = "; open('src/a.py','w').write('x = 2\\n')"
+    with pytest.raises(GenerationError, match=r"CR or NUL.*src/(crlf|late_nul)\.py"):
+        run_generation(pristine, agent(code + other))
+
+
+def test_edit_next_to_an_untouched_crlf_file_still_publishes(pristine):
+    (pristine / "src" / "crlf.py").write_bytes(b"x = 1\r\n")
+    res = run_generation(pristine, agent("open('src/a.py','w').write('x = 2\\n')"))
+    assert {c.path for c in parse_patch(res.patch)} == {"src/a.py"}
 
 
 def test_refuses_pristine_with_git(pristine):
