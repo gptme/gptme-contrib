@@ -228,7 +228,7 @@ def _read_cache(cache_key: str) -> dict[str, object] | None:
         return None
     try:
         entry = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except (OSError, ValueError):  # ValueError: bad JSON or bad UTF-8
         return None
 
     # Check cache TTL
@@ -366,7 +366,7 @@ def _load_existing_map(path: Path) -> dict[str, object] | None:
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)  # type: ignore[no-any-return]
-    except (json.JSONDecodeError, OSError):
+    except (OSError, ValueError):  # ValueError: bad JSON or bad UTF-8
         return None
 
 

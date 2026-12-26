@@ -237,7 +237,7 @@ def read_marker(git_dir: Path) -> dict[str, Any] | None:
     marker = git_dir / MARKER_NAME
     try:
         return json.loads(marker.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (OSError, ValueError):  # ValueError: bad JSON or bad UTF-8
         return None
 
 
@@ -294,7 +294,7 @@ def _update_marker_with_history(
             try:
                 try:
                     existing = json.loads(marker.read_text(encoding="utf-8"))
-                except (FileNotFoundError, json.JSONDecodeError, OSError):
+                except (OSError, ValueError):  # ValueError: bad JSON or bad UTF-8
                     existing = None
 
                 if expected_holder is not None:

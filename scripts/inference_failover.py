@@ -124,9 +124,10 @@ def main() -> int:
     parser.add_argument("--model", help="Exact permitted model, required with --config")
     args = parser.parse_args()
     try:
+        # Raw child output: a killed run can end inside a character.
         with (
-            args.stream.open(encoding="utf-8") as stream,
-            args.stderr.open(encoding="utf-8") as err,
+            args.stream.open(encoding="utf-8", errors="replace") as stream,
+            args.stderr.open(encoding="utf-8", errors="replace") as err,
         ):
             if not prework_auth_failure(stream, err.read(1024), args.exit_code):
                 return 1

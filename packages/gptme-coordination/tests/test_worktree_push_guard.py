@@ -10,9 +10,12 @@ from pathlib import Path
 
 import pytest
 from gptme_coordination.worktree_guard import (
+    MARKER_NAME,
+    _update_marker_with_history,
     legacy_pr_branch_key,
     origin_slug,
     pushed_branches,
+    read_marker,
 )
 
 CONTRIB_ROOT = Path(__file__).resolve().parents[3]
@@ -37,6 +40,14 @@ def test_legacy_key_unqualifies_repo_qualified_branch_claim() -> None:
     assert legacy_pr_branch_key("github:org/repo#1") is None
     # Branch names may contain "#" (repo names cannot): split on the FIRST "#".
     assert legacy_pr_branch_key("pr-branch:org/repo#feat#x") == "pr-branch:feat#x"
+
+
+def test_damaged_marker_reads_as_absent(tmp_path: Path) -> None:
+    (tmp_path / MARKER_NAME).write_bytes(b'{"session_id": "\xff"}')
+    assert read_marker(tmp_path) is None
+    assert _update_marker_with_history(tmp_path, "new", os.getpid(), "", {})
+    marker = read_marker(tmp_path)
+    assert marker is not None and marker["session_id"] == "new"
 
 
 def test_origin_slug() -> None:
