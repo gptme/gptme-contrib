@@ -143,6 +143,36 @@ def test_v2_explicit_and_unlinked_tool_results():
     assert a2.error is not None and a2.error.message == "exit 1"
 
 
+def test_v2_result_with_unknown_call_id_is_kept_as_unlinked_observation():
+    t = _make_transcript(
+        [
+            NormalizedMessage(role="user", content="check files"),
+            NormalizedMessage(
+                role="assistant",
+                content="Running ls",
+                tool_name="shell",
+                tool_input={"command": "ls"},
+                tool_call_id="call-1",
+            ),
+            NormalizedMessage(
+                role="tool_result",
+                content="stale output",
+                tool_result="stale output",
+                tool_call_id="call-missing",
+                is_error=True,
+            ),
+        ]
+    )
+    doc = session_transcript_to_atif_v2(t)
+    assert atif.validate_document(doc) == []
+
+    agent_step = doc.trajectories[0].steps[1]
+    assert agent_step.actions is not None
+    assert not agent_step.actions[0].output
+    ext = agent_step.extensions["org.gptme.sessions"]
+    assert ext["unlinked_observations"] == [{"content": "stale output", "is_error": True}]
+
+
 @pytest.mark.parametrize("linked_first", [True, False])
 def test_v2_batched_linked_and_idless_results_are_both_kept(linked_first):
     linked = NormalizedMessage(

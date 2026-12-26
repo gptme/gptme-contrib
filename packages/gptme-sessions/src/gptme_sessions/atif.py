@@ -427,6 +427,16 @@ def session_transcript_to_atif_v2(
         if ts:
             action["end_time"] = ts
 
+    def _record_unlinked(step: dict[str, Any], msg: Any, text: str) -> None:
+        obs_entry: dict[str, Any] = {"content": text}
+        if msg.timestamp:
+            obs_entry["timestamp"] = msg.timestamp
+        if msg.is_error:
+            obs_entry["is_error"] = True
+        step["extensions"].setdefault(_GPTME_EXTENSION_NS, {}).setdefault(
+            "unlinked_observations", []
+        ).append(obs_entry)
+
     for msg in transcript.messages:
         role = msg.role
 
@@ -440,6 +450,9 @@ def session_transcript_to_atif_v2(
                     _append_output(
                         action, result_text, is_error=bool(msg.is_error), ts=msg.timestamp
                     )
+                elif implicit_target is not None:
+                    # The call was never parsed or fell outside a truncated log window.
+                    _record_unlinked(implicit_target, msg, result_text)
                 continue
 
             # ID-less results follow call order, ID-less calls first: a call with an
@@ -457,14 +470,7 @@ def session_transcript_to_atif_v2(
                     ts=msg.timestamp,
                 )
             else:
-                obs_entry: dict[str, Any] = {"content": result_text}
-                if msg.timestamp:
-                    obs_entry["timestamp"] = msg.timestamp
-                if msg.is_error:
-                    obs_entry["is_error"] = True
-                implicit_target["extensions"].setdefault(_GPTME_EXTENSION_NS, {}).setdefault(
-                    "unlinked_observations", []
-                ).append(obs_entry)
+                _record_unlinked(implicit_target, msg, result_text)
             continue
 
         # ---- Tool-call assistant message --------------------------------
