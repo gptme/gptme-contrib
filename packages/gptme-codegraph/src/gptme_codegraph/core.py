@@ -30,13 +30,20 @@ import sqlite3
 import sys
 import uuid
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeVar, cast
 
 if __package__:
     from . import cache_metadata
+    from .branch_defs import (
+        PYTHON_COMPOUND_NODES,
+        drop_repeated_branch_definitions,
+        iter_python_module_statements,
+        record_calls,
+        symbol_dict,
+    )
     from .gitprobe import (
         _contents_ignored,
         _git_source_files,
@@ -46,6 +53,13 @@ if __package__:
     from .source_encoding import utf8_source
 else:
     import cache_metadata  # type: ignore[no-redef,import-not-found]
+    from branch_defs import (  # type: ignore[no-redef,import-not-found]
+        PYTHON_COMPOUND_NODES,
+        drop_repeated_branch_definitions,
+        iter_python_module_statements,
+        record_calls,
+        symbol_dict,
+    )
     from gitprobe import (  # type: ignore[no-redef,import-not-found]
         _contents_ignored,
         _git_source_files,
@@ -1161,22 +1175,6 @@ def _strip_include_delimiters(text: str) -> str:
     return text
 
 
-def _iter_python_module_statements(root):
-    """Yield module-level statements, then those inside if/try/loop blocks.
-
-    Plain statements come first, so an unconditional import keeps winning over
-    a conditional one of the same name.
-    """
-    nested = []
-    for node in root.named_children:
-        if node.type in _PYTHON_COMPOUND_NODES:
-            nested.append(node)
-        else:
-            yield node
-    for node in nested:
-        yield from _iter_python_module_statements(node)
-
-
 def _extract_imports(root) -> list[ImportInfo]:
     """Extract all import statements from a parsed Python file.
 
@@ -1189,7 +1187,7 @@ def _extract_imports(root) -> list[ImportInfo]:
     """
     imports: list[ImportInfo] = []
     try:
-        for node in _iter_python_module_statements(root):
+        for node in iter_python_module_statements(root):
             if node.type == "import_statement":
                 # import foo, foo.bar
                 # import numpy as np
@@ -1473,33 +1471,12 @@ def _unwrap_python_definition(node):
     return None
 
 
-# Statements whose blocks can hold definitions at the enclosing scope, e.g. a
-# platform-dependent ``def`` under ``if`` or a fallback under ``except``.
-_PYTHON_COMPOUND_NODES = frozenset(
-    {
-        "if_statement",
-        "elif_clause",
-        "else_clause",
-        "try_statement",
-        "except_clause",
-        "except_group_clause",
-        "finally_clause",
-        "with_statement",
-        "for_statement",
-        "while_statement",
-        "match_statement",
-        "case_clause",
-        "block",
-    }
-)
-
-
 def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
     """Extract functions, classes, and methods from a Python parse tree."""
     symbols: list[Symbol] = []
 
     def walk(node, parent_class: str | None = None, branch=()):
-        if node.type in _PYTHON_COMPOUND_NODES:
+        if node.type in PYTHON_COMPOUND_NODES:
             inner = (*branch, (node.start_byte, node.end_byte))
             for child in node.named_children:
                 walk(child, parent_class=parent_class, branch=inner)
@@ -3364,34 +3341,6 @@ def extract_symbols(filepath: Path) -> list[Symbol]:
     return parse_file(filepath).symbols
 
 
-def _drop_repeated_branch_definitions(symbols: list[Symbol]) -> list[Symbol]:
-    """Keep one symbol where different arms of an if/try define the same thing.
-
-    A fallback defined in both arms is one symbol to a reader. Definitions in
-    the same block stay separate (``@overload`` stubs, property setters), as do
-    plain redefinitions, ones in separate statements that all run, and overloads
-    in other languages.
-    """
-    kept: list[Symbol] = []
-    seen: dict[str, set[tuple[tuple[int, int], ...]]] = {}
-    for sym in symbols:
-        qid = f"{sym.kind}:{sym.qualified_id()}"
-        arms = seen.setdefault(qid, set())
-        # Arms of one statement share their outermost block span.
-        if any(a != sym.branch and a[:1] == sym.branch[:1] != () for a in arms):
-            continue
-        arms.add(sym.branch)
-        kept.append(sym)
-    return kept
-
-
-def _symbol_dict(sym: Symbol) -> dict[str, object]:
-    """JSON-ready view of a symbol, without internal flags."""
-    data = asdict(sym)
-    data.pop("branch", None)
-    return data
-
-
 def build_index(directory: str | Path) -> SymbolIndex:
     """Build a cross-file symbol index for supported source files in a directory."""
     index = SymbolIndex()
@@ -3400,7 +3349,7 @@ def build_index(directory: str | Path) -> SymbolIndex:
     for fp in _iter_source_files(directory):
         result = parse_file(fp)
         mp = _module_path(str(fp), dir_str)
-        for sym in _drop_repeated_branch_definitions(result.symbols):
+        for sym in drop_repeated_branch_definitions(result.symbols):
             entry = IndexEntry(
                 name=sym.name,
                 kind=sym.kind,
@@ -3414,25 +3363,6 @@ def build_index(directory: str | Path) -> SymbolIndex:
         if result.imports:
             index.imports[result.imports[0].file] = result.imports
     return index
-
-
-def _record_calls(
-    callees: dict[str, set[str]],
-    callers: dict[str, set[str]],
-    sym: Symbol,
-    calls: set[str],
-    *,
-    replace: bool,
-) -> None:
-    """Record a symbol's calls. Branch definitions add; with ``replace``, a plain one replaces."""
-    qid = sym.qualified_id()
-    if replace and not sym.branch:
-        for old in callees.get(qid, set()) - calls:
-            callers[old].discard(qid)
-        callees[qid] = set()
-    callees.setdefault(qid, set()).update(calls)
-    for called in calls:
-        callers[called].add(qid)
 
 
 def build_call_graph(
@@ -3499,7 +3429,7 @@ def build_call_graph(
             for c in sym.calls
             if c in known_names and (resolved := _resolve_call(c, sym)) is not None
         }
-        _record_calls(callees, callers, sym, filtered_calls, replace=True)
+        record_calls(callees, callers, sym, filtered_calls, replace=True)
 
     return callees, callers
 
@@ -3820,7 +3750,7 @@ def build_cross_file_call_graph(
                                 _qid_for(last_segment, file_path, modules, owner=owner)
                             )
                     # else: external builtin/library — ignore
-            _record_calls(callees, callers, sym, qid_calls, replace=False)
+            record_calls(callees, callers, sym, qid_calls, replace=False)
 
     return callees, callers
 
@@ -4038,7 +3968,7 @@ def _build_file_outline(symbols: list[Symbol]) -> list[dict[str, object]]:
     outline: list[dict[str, object]] = []
     classes: dict[str, dict[str, object]] = {}
 
-    for sym in _drop_repeated_branch_definitions(symbols):
+    for sym in drop_repeated_branch_definitions(symbols):
         if sym.kind == "class":
             item: dict[str, object] = {
                 "kind": "class",
@@ -4593,7 +4523,7 @@ def main():
 
     if args.command == "parse":
         if args.json:
-            print(format_json([_symbol_dict(s) for s in symbols]))
+            print(format_json([symbol_dict(s) for s in symbols]))
         else:
             print(format_symbols(symbols))
 
@@ -4760,7 +4690,7 @@ def main():
                 ]
                 print(format_json(all_defs if len(all_defs) > 1 else all_defs[0]))
             else:
-                print(format_json(_symbol_dict(found)))
+                print(format_json(symbol_dict(found)))
         else:
             qual = f" (in class {found.parent_class})" if found.parent_class else ""
             print(
