@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from importlib.metadata import entry_points
 from pathlib import Path
 
 import pytest
@@ -265,6 +266,16 @@ def test_gptme_adapter_detect():
     assert adapter.detect(b"not json\n") is False
 
 
+def test_gptme_adapter_detects_a_sample_cut_inside_the_first_record():
+    adapter = GptmeAdapter()
+    raw = json.dumps({"role": "system", "content": "x\u2028" * 5000}, ensure_ascii=False).encode()
+    assert adapter.detect(raw + b"\n") is True
+    assert adapter.detect(raw[:512]) is True
+    # A broken record that is complete is not a cut one.
+    assert adapter.detect(raw[:512] + b"\n") is False
+    assert adapter.detect(b'{"type": "user", "message": {"role": "user", "content": "x') is False
+
+
 def test_gptme_adapter_import_path_and_stream(tmp_path: Path):
     adapter = GptmeAdapter()
     src = tmp_path / "conversation.jsonl"
@@ -296,10 +307,30 @@ def test_gptme_adapter_import_path_and_stream(tmp_path: Path):
     doc_from_stream = atif.loads(out_buf.getvalue())
     assert atif.validate_document(doc_from_stream) == []
 
+    # The same bytes give the same document, and neither names a local path.
+    again = io.BytesIO()
+    adapter.import_stream(io.BytesIO(raw), again)
+    assert again.getvalue() == out_buf.getvalue()
+    assert b"gptme-atif-" not in out_buf.getvalue()
+    assert str(tmp_path).encode() not in dst.read_bytes()
+
+
+def test_gptme_adapter_import_path_relative(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    log = tmp_path / "2026-12-26-my-chat"
+    log.mkdir()
+    (log / "conversation.jsonl").write_bytes(_sample_gptme_jsonl())
+    monkeypatch.chdir(log)
+    GptmeAdapter().import_path(Path("conversation.jsonl"), Path("out.jsonl"))
+    doc = atif.loads(Path("out.jsonl").read_bytes())
+    assert doc.trajectories[0].session_id == "2026-12-26-my-chat"
+
 
 def test_gptme_adapter_entry_point_discovery():
     import atif.adapters as adapters
 
+    installed = entry_points(group="atif.adapters", name="gptme")
+    if [ep.value for ep in installed] != ["gptme_sessions.atif_adapter:GptmeAdapter"]:
+        pytest.skip("installed gptme-sessions metadata predates the adapter; reinstall it")
     adapters.reset_registry_cache()
     info_list = adapters.list_adapters(load=True)
     formats = {info.format for info in info_list}

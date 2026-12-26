@@ -604,11 +604,10 @@ def session_transcript_to_atif_v2(
             fm_kwargs["total_cost_usd"] = tot_cost
         traj_kwargs["final_metrics"] = v2.FinalMetrics(**fm_kwargs)
 
+    # No trajectory_path: it names the user and folders, and exports get shared.
     traj_ext: dict[str, Any] = {}
     if transcript.harness:
         traj_ext["harness"] = transcript.harness
-    if transcript.trajectory_path:
-        traj_ext["trajectory_path"] = str(transcript.trajectory_path)
     if traj_ext:
         traj_kwargs["extensions"] = {_GPTME_EXTENSION_NS: traj_ext}
 
