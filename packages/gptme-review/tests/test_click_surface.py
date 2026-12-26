@@ -95,6 +95,13 @@ def _patch(*lines: str) -> str:
         ['-@click.option("--a")', '+# @click.option("--a")'],
         # a bare decorator is the same as an empty call
         ["-@click.command()", "+@click.command", " def stats():"],
+        # a docstring added below an edited option
+        [
+            '-@click.option("--json", help="a")',
+            '+@click.option("--json", help="b")',
+            " def run(json):",
+            '+    """Run."""',
+        ],
         # the same class as before
         [
             '-@click.command("stats", cls=X)',
@@ -125,6 +132,15 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
             '+@click.option("--secret")',
             ' @click.command("run")',
             " def run(secret):",
+        ],
+        # another string in the hunk doesn't make up for it
+        [
+            '-"""',
+            '-@click.option("--json", help="a")',
+            '-"""',
+            '+@click.option("--json", help="b")',
+            " def run(json):",
+            '+    """Run."""',
         ],
         # one removal accounts for one addition
         ['-@click.option("--json")', '+@click.option("--json")']

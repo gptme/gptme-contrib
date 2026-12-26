@@ -129,9 +129,10 @@ def _renames_a_command(
     return False
 
 
-def _string_quotes(lines: list[str], sign: str) -> int:
-    changed = "\n".join(line for line in lines if line.startswith(sign))
-    return changed.count('"""') + changed.count("'''")
+def _moves_a_string_end(line: str) -> bool:
+    """True for a changed line that opens or closes a triple-quoted string."""
+    quotes = line.count('"""') + line.count("'''")
+    return line[:1] in ("+", "-") and quotes % 2 == 1
 
 
 def _hunk_adds_surface(lines: list[str]) -> bool:
@@ -140,7 +141,7 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
     if _renames_a_command(sides["+"], sides["-"]):
         return True
     # A decorator may have left or entered a string, so a removed one is no proof.
-    requoted = _string_quotes(lines, "+") != _string_quotes(lines, "-")
+    requoted = any(map(_moves_a_string_end, lines))
     removed: list[_Decorator] = []
     added: list[_Decorator] = []
     seen: set[int] = set()
