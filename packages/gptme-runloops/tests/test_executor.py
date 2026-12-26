@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -224,6 +225,22 @@ def test_execute_gptme_persists_trajectory_and_removes_isolated_logs(
     assert isolated_log_dirs[0] not in result.trajectory_path.parents
     assert not isolated_log_dirs[0].exists()
     assert not list(tmp_path.glob(".gptme-prompt-*.txt"))
+
+
+def test_execute_gptme_sends_the_prompt_text(tmp_path, monkeypatch):
+    """gptme includes a file only when it is written as @path."""
+    monkeypatch.setattr(execution_mod, "GLOBAL_LOG_DIR", tmp_path)
+    monkeypatch.setattr(execution_mod.shutil, "which", lambda _: "/usr/bin/gptme")
+    included: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        words = shlex.split(cmd[-1])  # the line that bash runs
+        included.extend(Path(w[1:]).read_text() for w in words if w.startswith("@"))
+        return _FinishedPopen()
+
+    monkeypatch.setattr(execution_mod.subprocess, "Popen", fake_run)
+    execution_mod.execute_gptme("Test prompt", workspace=tmp_path, timeout=60)
+    assert included == ["Test prompt"]
 
 
 def test_execute_gptme_logs_duplicate_conversation_files(tmp_path, monkeypatch):
