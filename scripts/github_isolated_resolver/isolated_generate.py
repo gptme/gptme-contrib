@@ -221,6 +221,13 @@ def run_generation(
         home.mkdir()
         shutil.copytree(pristine, repo, symlinks=True)
         _git(repo, home, "init", "-q")
+        # the export holds blobs as stored, so no attribute may reinterpret them as
+        # working-tree bytes (working-tree-encoding, filters, eol); this file outranks
+        # the tree's own .gitattributes
+        (repo / ".git" / "info").mkdir(exist_ok=True)
+        (repo / ".git" / "info" / "attributes").write_text(
+            "* -text -eol -ident -filter -working-tree-encoding\n"
+        )
         # -f: the export is the tracked tree, so a tracked file that .gitignore also
         # matches must still be in the baseline, or edits to it read as no-change
         _git(repo, home, "add", "-A", "-f")

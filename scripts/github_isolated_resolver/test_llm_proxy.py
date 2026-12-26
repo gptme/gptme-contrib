@@ -110,6 +110,13 @@ def test_forwards_allowed_request_with_injected_key_and_clamped_tokens(proxy):
     assert json.loads(req["body"])["max_tokens"] == 100
 
 
+def test_explicit_non_streaming_request_is_forwarded_without_the_flag(proxy):
+    sock, seen, _ = proxy
+    status, _ = post(sock, ok_body(stream=False))
+    assert status == 200
+    assert "stream" not in json.loads(seen[0]["body"])
+
+
 def test_socket_is_owner_only(proxy):
     import os
     import stat

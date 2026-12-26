@@ -3,6 +3,7 @@
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -108,8 +109,9 @@ open("report.json", "w").write(json.dumps(r))
 
 def test_background_child_cannot_write_after_return(pristine):
     """A surviving child would extend writing into the next run's workspace; assert it is dead via its own pidfile."""
+    marker = f"resolver-test-{uuid.uuid4().hex}"  # unique, so a concurrent run's child can't match
     code = (
-        "import subprocess,os; p=subprocess.Popen(['/usr/bin/python3','-c','import time; time.sleep(60)'],"
+        f"import subprocess,os; p=subprocess.Popen(['/usr/bin/python3','-c','import time; time.sleep(60)  # {marker}'],"
         " start_new_session=True); open('pid.txt','w').write(str(p.pid))"
     )
     start = time.monotonic()
@@ -121,7 +123,7 @@ def test_background_child_cannot_write_after_return(pristine):
     import subprocess
 
     out = subprocess.run(
-        ["pgrep", "-f", r"import time; time\.sleep\(60\)"],
+        ["pgrep", "-f", marker],
         capture_output=True,
         text=True,
     )
@@ -166,6 +168,14 @@ def test_edit_to_tracked_but_gitignored_file_is_a_change(pristine):
     res = run_generation(pristine, agent("open('debug.log','w').write('two\\n')"))
     assert res.status == "changed"
     assert {c.path for c in parse_patch(res.patch)} == {"debug.log"}
+
+
+def test_attributes_in_the_tree_do_not_break_the_baseline(pristine):
+    (pristine / ".gitattributes").write_text("note.txt working-tree-encoding=UTF-16\n")
+    (pristine / "note.txt").write_text("plain utf-8\n")
+    res = run_generation(pristine, agent("open('src/a.py','w').write('x = 3\\n')"))
+    assert res.status == "changed"
+    assert {c.path for c in parse_patch(res.patch)} == {"src/a.py"}
 
 
 def test_non_utf8_text_change_is_a_generation_error(pristine):

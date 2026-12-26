@@ -128,6 +128,8 @@ def _check_body(policy: ProxyPolicy, raw: bytes) -> bytes:
         raise ValueError("body is not JSON") from None
     if not isinstance(body, dict):
         raise ValueError("body is not a JSON object")
+    if body.get("stream") is False:
+        del body["stream"]  # an explicit non-streaming request is the proxy's only mode
     if not set(body) <= ALLOWED_TOP_KEYS:
         raise ValueError("request field not allowed")
     model = body.get("model")
