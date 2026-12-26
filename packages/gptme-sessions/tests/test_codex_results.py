@@ -151,3 +151,17 @@ def test_a_rejection_with_an_error_object_beside_results_could_not_run():
     result = decode_codex_result(blocks(array))
     assert result.could_not_run
     assert _codex_output_text(blocks(array))[1]
+
+
+def test_unframed_tool_payload_mentioning_exit_code_is_not_an_error() -> None:
+    """Plain-string non-shell results (e.g. MCP) without a Codex header stay text."""
+    text = "build log: Process exited with code 1 (retrying)\nok"
+    r = decode_codex_result(text)
+    assert r.exit_code is None
+    assert r.handles == frozenset()
+    assert _codex_output_text(text) == (text, False)
+
+    with_output_line = "build log: Process exited with code 1\nOutput:\nok"
+    r2 = decode_codex_result(with_output_line)
+    assert r2.exit_code is None
+    assert _codex_output_text(with_output_line) == (with_output_line, False)

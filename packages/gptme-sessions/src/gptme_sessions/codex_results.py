@@ -264,7 +264,11 @@ def _below_header(body: str) -> Iterator[CodexPart]:
 
 def _framed(text: str) -> Iterator[CodexPart]:
     """The first block of an output: Codex's header, then what was printed."""
-    # Only the text before ``Output:`` is Codex's own.
+    # Only Codex's own status header (before ``Output:``) counts; plain tool
+    # payloads (e.g. MCP results) that merely mention an exit code stay text.
+    if not _HEADER_RE.match(text.lstrip()):
+        yield CodexPart(text)
+        return
     end = _OUTPUT_LINE_RE.search(text)
     framing = text[: end.start()] if end else text
     handles = tuple(
