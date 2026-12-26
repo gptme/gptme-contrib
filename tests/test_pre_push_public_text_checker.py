@@ -5,6 +5,7 @@ and a checker exit 2 blocks the push."""
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -70,6 +71,9 @@ def _push(
     *,
     configure: bool = True,
     url: str = URL,
+    upstream: str = "",
+    remote_sha: str = ZERO,
+    public_tips: dict[str, str] | None = None,
     **extra: str,
 ) -> subprocess.CompletedProcess[str]:
     gitconfig = tmp_path / "gitconfig"
@@ -84,6 +88,29 @@ def _push(
         # live coordination database.
         COORDINATION_DB=str(tmp_path / "coord.db"),
     )
+    # Stub only the network boundary, `git ls-remote`; every other git call is
+    # real. The hook clears the environment there, so the tips are in the file.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    tips = "".join(
+        f"{tip}\trefs/heads/{name}\n" for name, tip in (public_tips or {}).items()
+    )
+    (tmp_path / "tips").write_text(tips)
+    fake_git = bin_dir / "git"
+    fake_git.write_text(
+        "#!/bin/sh\n"
+        f'case " $* " in *" ls-remote "*) ;; *) exec {shutil.which("git")} "$@" ;; esac\n'
+        f'{{ echo "$*"; env; }} >> "{tmp_path}/lookup.log"\n'
+        f'case "$*" in *" https://github.com/upstream/repo "*) ;; *) exit 128 ;; esac\n'
+        f'[ -s "{tmp_path}/tips" ] || exit 128\n'
+        f'cat "{tmp_path}/tips"\n'
+    )
+    fake_git.chmod(0o755)
+    # macOS has no timeout(1); without one the hook skips the lookup.
+    fake_timeout = bin_dir / "timeout"
+    fake_timeout.write_text('#!/bin/sh\nshift\nexec "$@"\n')
+    fake_timeout.chmod(0o755)
+    env["PATH"] = f"{bin_dir}:{env['PATH']}"
     env.update(extra)
     if configure:
         subprocess.run(
@@ -97,11 +124,20 @@ def _push(
             ],
             check=True,
         )
+    if upstream:
+        _git(
+            repo,
+            "config",
+            "--file",
+            str(gitconfig),
+            "pre-push.publicUpstream",
+            upstream,
+        )
     return subprocess.run(
         [str(HOOK), "origin", url],
         cwd=repo,
         env=env,
-        input=f"refs/heads/feature {sha} refs/heads/feature {ZERO}\n",
+        input=f"refs/heads/feature {sha} refs/heads/feature {remote_sha}\n",
         capture_output=True,
         text=True,
     )
@@ -208,6 +244,198 @@ def test_new_branch_skips_commits_the_destination_already_has(tmp_path: Path):
     sha = _commit(repo, "y\n", "fix: fine")
     _git(repo, "update-ref", "refs/remotes/origin/main", bad)
     assert _push(tmp_path, repo, sha).returncode == 0
+
+
+def _merged_upstream(repo: Path, url: str) -> tuple[str, str]:
+    """A branch on a fork that merges upstream's master, which has BADWORD.
+
+    Returns the branch tip before the merge and the merge commit."""
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "theirs")
+    (repo / "theirs.txt").write_text("BADWORD\n")
+    _git(repo, "add", "theirs.txt")
+    _git(repo, "commit", "-q", "-m", "feat: upstream work")
+    _git(repo, "remote", "add", "up", url)
+    _git(repo, "update-ref", "refs/remotes/up/master", "HEAD")
+    _git(repo, "checkout", "-q", "feature")
+    _git(repo, "reset", "-q", "--hard", base)
+    tip = _commit(repo, "mine\n", "fix: my own work")
+    _git(repo, "merge", "-q", "--no-edit", "refs/remotes/up/master")
+    return tip, _git(repo, "rev-parse", "HEAD")
+
+
+UPSTREAM = "git@github.com:Upstream/Repo.git"
+
+
+@pytest.mark.parametrize("new_branch", [True, False])
+def test_public_upstream_history_is_not_scanned(tmp_path: Path, new_branch: bool):
+    repo = _repo(tmp_path)
+    tip, sha = _merged_upstream(repo, UPSTREAM)
+    remote_sha = ZERO if new_branch else tip
+    assert _push(tmp_path, repo, sha, remote_sha=remote_sha).returncode == 1
+    result = _push(
+        tmp_path,
+        repo,
+        sha,
+        remote_sha=remote_sha,
+        upstream="upstream/repo",
+        public_tips={"master": _git(repo, "rev-parse", "refs/remotes/up/master")},
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("new_branch", [True, False])
+@pytest.mark.parametrize("branch", ["master", "main"])
+def test_only_live_public_tip_is_excluded(
+    tmp_path: Path, new_branch: bool, branch: str
+):
+    repo = _repo(tmp_path)
+    published = _git(repo, "rev-parse", "HEAD")
+    tip, sha = _merged_upstream(repo, UPSTREAM)
+    # The local tracking ref contains unpublished text, although its configured
+    # URL claims the globally approved public repository. The server does not.
+    result = _push(
+        tmp_path,
+        repo,
+        sha,
+        upstream="Upstream/Repo",
+        remote_sha=ZERO if new_branch else tip,
+        public_tips={branch: published},
+    )
+    assert result.returncode == 1, result.stderr
+    assert "BADWORD" in (tmp_path / "check.log.in").read_text()
+
+
+def test_upstream_lookup_failure_does_not_skip_history(tmp_path: Path):
+    repo = _repo(tmp_path)
+    _, sha = _merged_upstream(repo, UPSTREAM)
+    assert _push(tmp_path, repo, sha, upstream="Upstream/Repo").returncode == 1
+
+
+def test_public_tip_need_not_have_a_local_tracking_ref(tmp_path: Path):
+    repo = _repo(tmp_path)
+    _, sha = _merged_upstream(repo, "https://example.com/not-trusted.git")
+    published = _git(repo, "rev-parse", "refs/remotes/up/master")
+    _git(repo, "update-ref", "-d", "refs/remotes/up/master")
+    result = _push(
+        tmp_path,
+        repo,
+        sha,
+        upstream="Upstream/Repo",
+        public_tips={"main": published},
+        GIT_DIR=str(repo / ".git"),
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0="url.https://evil.example/.insteadOf",
+        GIT_CONFIG_VALUE_0="https://github.com/",
+    )
+    assert result.returncode == 0, result.stderr
+    # The lookup must not see the repository or any configured URL rewrite.
+    lookup = (tmp_path / "lookup.log").read_text()
+    assert "GIT_CONFIG_GLOBAL=/dev/null" in lookup
+    assert "GIT_DIR=" not in lookup
+    assert "evil.example" not in lookup
+
+
+@pytest.mark.parametrize("override", ["replace", "graft"])
+def test_public_exclusions_ignore_local_replacement_ancestry(
+    tmp_path: Path, override: str
+):
+    repo = _repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    private = _commit(repo, "BADWORD\n", "fix: unpublished work")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    public = _git(repo, "commit-tree", tree, "-p", base, "-m", "public side branch")
+    replacement = _git(repo, "commit-tree", tree, "-p", private, "-m", "local ancestry")
+    if override == "replace":
+        _git(repo, "replace", public, replacement)
+    else:
+        (repo / ".git" / "info").mkdir(exist_ok=True)
+        (repo / ".git" / "info" / "grafts").write_text(f"{public} {private}\n")
+    result = _push(
+        tmp_path,
+        repo,
+        private,
+        upstream="Upstream/Repo",
+        public_tips={"master": public},
+    )
+    assert result.returncode == 1, result.stderr
+    assert "BADWORD" in (tmp_path / "check.log.in").read_text()
+
+
+def test_partial_clone_scans_promised_blob_contents(tmp_path: Path):
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source = _repo(source_dir)
+    sha = _commit(source, "BADWORD\n", "fix: clean message")
+    blob = _git(source, "rev-parse", "HEAD:f.txt")
+    _git(source, "config", "uploadpack.allowFilter", "true")
+    repo = tmp_path / "repo"
+    subprocess.run(
+        [
+            "git",
+            "clone",
+            "--no-checkout",
+            "--filter=blob:none",
+            source.as_uri(),
+            str(repo),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    assert (
+        subprocess.run(
+            ["git", "cat-file", "-e", blob],
+            cwd=repo,
+            env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
+            capture_output=True,
+        ).returncode
+        != 0
+    )
+    _git(repo, "branch", "--unset-upstream")
+    _git(repo, "update-ref", "-d", "refs/remotes/origin/feature")
+    _git(repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    result = _push(tmp_path, repo, sha, upstream="Upstream/Repo")
+    assert result.returncode == 1, result.stderr
+    assert "BADWORD" in (tmp_path / "check.log.in").read_text()
+
+
+def test_own_commits_on_top_of_public_upstream_are_scanned(tmp_path: Path):
+    repo = _repo(tmp_path)
+    _merged_upstream(repo, UPSTREAM)
+    published = _git(repo, "rev-parse", "refs/remotes/up/master")
+    sha = _commit(repo, "BADWORD\n", "fix: clean message")
+    assert (
+        _push(
+            tmp_path,
+            repo,
+            sha,
+            upstream="Upstream/Repo",
+            public_tips={"master": published},
+        ).returncode
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "git@github.com:Upstream/Repo-ghsa-1234.git",
+        "git@github.com:Other/Upstream/Repo.git",
+        "https://example.com/Upstream/Repo.git",
+    ],
+)
+def test_only_the_named_repository_counts_as_public(tmp_path: Path, url: str):
+    repo = _repo(tmp_path)
+    _, sha = _merged_upstream(repo, url)
+    assert _push(tmp_path, repo, sha, upstream="Upstream/Repo").returncode == 1
+
+
+def test_other_branches_of_the_upstream_are_scanned(tmp_path: Path):
+    repo = _repo(tmp_path)
+    _, sha = _merged_upstream(repo, UPSTREAM)
+    _git(repo, "update-ref", "refs/remotes/up/topic", "refs/remotes/up/master")
+    _git(repo, "update-ref", "-d", "refs/remotes/up/master")
+    assert _push(tmp_path, repo, sha, upstream="Upstream/Repo").returncode == 1
 
 
 def test_clean_push_passes(tmp_path: Path):

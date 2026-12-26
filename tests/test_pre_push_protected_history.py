@@ -153,6 +153,15 @@ def test_ancestry_error_refuses(repo: Path) -> None:
     assert "could not check protected history" in refused.stderr
 
 
+def test_local_graft_cannot_hide_protected_history(repo: Path) -> None:
+    tip = _git(repo, "rev-parse", "HEAD")
+    (repo / ".git/info").mkdir(exist_ok=True)
+    (repo / ".git/info/grafts").write_text(f"{tip}\n")  # tip without parents
+    result = _run_hook(repo, _push_line(tip))
+    assert result.returncode == 1
+    assert "carries protected history" in result.stderr
+
+
 def test_malformed_root_refuses(repo: Path) -> None:
     _git(repo, "config", "--global", "--replace-all", ROOT_KEY, "bad-root")
     refused = _run_hook(repo, _push_line(_git(repo, "rev-parse", "HEAD")))
