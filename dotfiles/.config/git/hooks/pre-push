@@ -918,7 +918,7 @@ except (ValueError, KeyError, TypeError):
     pass
 ' 2>/dev/null) || continue
             [ -n "$oid" ] || continue
-            git cat-file -e "$oid^{commit}" 2>/dev/null || continue
+            GIT_NO_LAZY_FETCH=1 git cat-file -e "$oid^{commit}" 2>/dev/null || continue
             printf '%s\n' "$oid"
         done
     done <<< "$upstreams"
@@ -929,8 +929,9 @@ _text_repo="$(_github_slug "${2:-}")"
 if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
     [ "${SKIP_PUBLIC_TEXT_CHECK:-}" != "1" ]; then
     # Publication evidence applies to immutable objects, not local ancestry
-    # overrides; all availability checks and scans must stay local as well.
-    export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
+    # overrides. Only the optional upstream availability check forbids fetching:
+    # the existing patch scan may need promised blobs to inspect pushed text.
+    export GIT_NO_REPLACE_OBJECTS=1
     _text_public=()
     while IFS= read -r _ref; do
         _text_public+=("$_ref")

@@ -350,6 +350,43 @@ def test_public_exclusions_ignore_local_replacement_ancestry(tmp_path: Path):
     assert "BADWORD" in (tmp_path / "check.log.in").read_text()
 
 
+def test_partial_clone_scans_promised_blob_contents(tmp_path: Path):
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source = _repo(source_dir)
+    sha = _commit(source, "BADWORD\n", "fix: clean message")
+    blob = _git(source, "rev-parse", "HEAD:f.txt")
+    _git(source, "config", "uploadpack.allowFilter", "true")
+    repo = tmp_path / "repo"
+    subprocess.run(
+        [
+            "git",
+            "clone",
+            "--no-checkout",
+            "--filter=blob:none",
+            source.as_uri(),
+            str(repo),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    assert (
+        subprocess.run(
+            ["git", "cat-file", "-e", blob],
+            cwd=repo,
+            env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
+            capture_output=True,
+        ).returncode
+        != 0
+    )
+    _git(repo, "branch", "--unset-upstream")
+    _git(repo, "update-ref", "-d", "refs/remotes/origin/feature")
+    _git(repo, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    result = _push(tmp_path, repo, sha, upstream="Upstream/Repo")
+    assert result.returncode == 1, result.stderr
+    assert "BADWORD" in (tmp_path / "check.log.in").read_text()
+
+
 def test_own_commits_on_top_of_public_upstream_are_scanned(tmp_path: Path):
     repo = _repo(tmp_path)
     _merged_upstream(repo, UPSTREAM)
