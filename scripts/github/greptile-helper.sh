@@ -81,6 +81,9 @@ GREPTILE_POST_RECOVERY="${GREPTILE_POST_RECOVERY:-0}"
 # state/greptile-availability.json, written by
 # scripts/monitoring/greptile-repo-darkness.py --record-state). Unset ->
 # GREPTILE_POST_RECOVERY has no effect even if =1.
+#
+# With the file set, `trigger` also posts nothing in a repo it records as "dark"
+# (Greptile paused or not answering there). A row not checked for 24 h is ignored.
 GREPTILE_AVAILABILITY_FILE="${GREPTILE_AVAILABILITY_FILE:-}"
 GITHUB_AUTHOR="${GITHUB_AUTHOR:-$(gh api user --jq .login 2>/dev/null || echo "")}"
 
@@ -855,6 +858,22 @@ if repo.get("status") == "responding" and repo.get("since"):
 PY
 }
 
+# True (0) when GREPTILE_AVAILABILITY_FILE says Greptile doesn't review this repo
+# now. Anything unreadable, unset or older than 24 h is "not known", so we trigger.
+_repo_is_dark() {
+    [ -n "$GREPTILE_AVAILABILITY_FILE" ] && [ -f "$GREPTILE_AVAILABILITY_FILE" ] || return 1
+    python3 - "$GREPTILE_AVAILABILITY_FILE" "$REPO" <<'PY' 2>/dev/null
+import json, sys
+from datetime import datetime, timedelta, timezone
+
+with open(sys.argv[1]) as f:
+    repo = json.load(f)["repos"][sys.argv[2]]
+checked = datetime.fromisoformat(repo["checked_at"].replace("Z", "+00:00"))
+age = datetime.now(timezone.utc) - checked
+sys.exit(0 if repo["status"] == "dark" and age < timedelta(hours=24) else 1)
+PY
+}
+
 # True (0) when we have already spent this PR's one post-recovery bonus
 # trigger (marked in the trigger body — see the marker embedded below).
 _post_recovery_bonus_used() {
@@ -927,6 +946,11 @@ check)
     ;;
 
 trigger)
+    if _repo_is_dark; then
+        echo "  [greptile] Greptile is not reviewing $REPO at the moment ($GREPTILE_AVAILABILITY_FILE). Not triggering."
+        exit 0
+    fi
+
     # Exclusive file lock — prevents concurrent sessions from racing on the same PR.
     # Root cause of 2026-03-18 spam on gptme-agent-template#72,#73: multiple sessions
     # each called `gh api` for comments, all saw 0, all posted. flock makes check+post
