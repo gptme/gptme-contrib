@@ -79,6 +79,11 @@ def _gh(*args: str) -> bytes:
     return result.stdout
 
 
+def default_branch(repo: str) -> str:
+    """The repository's default branch, not necessarily named master."""
+    return _gh(f"repos/{repo}", "--jq", ".default_branch").decode().strip()
+
+
 def calls_left() -> int:
     """REST calls left this hour. Asking is free."""
     return int(_gh("rate_limit", "--jq", ".resources.core.remaining"))
@@ -211,7 +216,11 @@ def junit_times(xml: bytes) -> dict[str, float]:
         parts = case.get("classname", "").split(".")
         # The module is the last part that names a test file; classes follow it.
         cut = max(
-            (i for i, part in enumerate(parts) if part.startswith("test_")),
+            (
+                i
+                for i, part in enumerate(parts)
+                if part.startswith("test_") or part.endswith("_test")
+            ),
             default=len(parts) - 1,
         )
         name = "::".join(

@@ -107,7 +107,9 @@ def store_prs(db: sqlite3.Connection, repo: str, nodes: Iterable[dict]) -> None:
     )
 
 
-def _place(db: sqlite3.Connection, repo: str, run: dict) -> tuple[str, int | None]:
+def _place(
+    db: sqlite3.Connection, repo: str, run: dict, default_branch: str
+) -> tuple[str, int | None]:
     """The stage a run belongs to, and its pull request."""
     event, branch = run["event"], run["head_branch"] or ""
     if event == "merge_group":
@@ -128,14 +130,21 @@ def _place(db: sqlite3.Connection, repo: str, run: dict) -> tuple[str, int | Non
         return "nightly", None
     if event in ("push", "release", "deployment"):
         deploy = event != "push" or _DEPLOY.search(run["path"].rsplit("/", 1)[-1])
-        return ("deploy" if deploy else "master"), None
+        return (
+            "deploy" if deploy else "master" if branch == default_branch else "other"
+        ), None
     return "other", None
 
 
-def store_runs(db: sqlite3.Connection, repo: str, runs: Iterable[dict]) -> int:
+def store_runs(
+    db: sqlite3.Connection,
+    repo: str,
+    runs: Iterable[dict],
+    default_branch: str = "master",
+) -> int:
     count = 0
     for run in runs:
-        stage, pr = _place(db, repo, run)
+        stage, pr = _place(db, repo, run, default_branch)
         db.execute(
             "INSERT INTO runs (repo, id, workflow, stage, event, pr, head_sha, tree, "
             "status, conclusion, attempt, created, completed) "
@@ -227,7 +236,9 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
             (repo.name, since, budget),
         )
     ]
-    sample = pick_sample(db, repo.name, since, budget, random.Random())
+    # Spend the job-read budget on required logs first. In particular, never
+    # sample an overflow required run without its logs and mark its minutes read.
+    sample = pick_sample(db, repo.name, since, budget - len(needed), random.Random())
 
     def read(run_id: int) -> tuple[float, list[tuple[int, str]]]:
         jobs = github.jobs(repo.name, run_id)
@@ -361,6 +372,7 @@ def collect(
         raise github.QuotaError(f"only {left} API calls left this hour; not started")
     budget = min(budget, (left - CALLS_RESERVED) // 2)
     since = now - lookback
+    default_branch = github.default_branch(repo.name)
     store_prs(db, repo.name, github.pull_requests(repo.name, since))
     # A day at a time: a long range would only be halved again and again.
     slices = []
@@ -370,7 +382,7 @@ def collect(
         start += timedelta(days=1)
     listed = _each(slices, lambda s: list(github.runs(repo.name, *s)))
     for _, runs in listed:
-        store_runs(db, repo.name, runs)
+        store_runs(db, repo.name, runs, default_branch)
     db.commit()
     if len(listed) < len(slices):
         # A gap would read as cheap CI, so it must not pass for a good run.
@@ -385,7 +397,7 @@ def collect(
         )
     ]
     for _, run in _each(late, lambda run_id: github.run(repo.name, run_id)):
-        store_runs(db, repo.name, [run])
+        store_runs(db, repo.name, [run], default_branch)
     db.commit()
 
     window = github.iso(now - max(lookback, SAMPLE_WINDOW))

@@ -407,6 +407,7 @@ def test_a_gap_in_the_list_of_runs_is_an_error(db, monkeypatch) -> None:
 
     monkeypatch.setattr(github, "calls_left", lambda: 5000)
     monkeypatch.setattr(github, "pull_requests", lambda *_: [])
+    monkeypatch.setattr(github, "default_branch", lambda *_: "master")
     monkeypatch.setattr(github, "runs", runs)
     with pytest.raises(github.ApiError, match="1 of 2 days"):
         collect.collect(db, REPO, NOW, timedelta(days=2), 10)
@@ -551,3 +552,137 @@ def test_a_typo_is_an_error(tmp_path, text) -> None:
     path.write_text(text)
     with pytest.raises(ValueError, match="typo"):
         load(path)
+
+
+@pytest.mark.parametrize(
+    "stage,attempt", [("queue", 1), ("master", 1), ("nightly", 1), ("pr", 2)]
+)
+def test_job_budget_never_loses_required_failure_logs(db, monkeypatch, stage, attempt):
+    for run_id in range(1, 4):
+        add_run(
+            db,
+            run_id,
+            ago(hours=run_id),
+            stage=stage,
+            attempt=attempt,
+            conclusion="failure",
+            minutes=None,
+        )
+    asked = []
+
+    def jobs(repo, run_id):
+        asked.append(run_id)
+        return [
+            {
+                "id": run_id * 10,
+                "conclusion": "failure",
+                "runner_name": "r",
+                "run_attempt": 1,
+                "started_at": "2026-03-01T10:00:00Z",
+                "completed_at": "2026-03-01T10:06:00Z",
+            }
+        ]
+
+    monkeypatch.setattr(github, "jobs", jobs)
+    monkeypatch.setattr(
+        github, "job_failures", lambda repo, job: {f"tests/test_a.py::test_{job}"}
+    )
+    # Make the old overflow sampling path deterministic: always sample run 3
+    # when there is budget, while required reads start with the newer runs.
+    monkeypatch.setattr(
+        collect,
+        "pick_sample",
+        lambda db, repo, since, budget, rng: [3] if budget else [],
+    )
+    for _ in range(3):
+        collect._read_jobs(db, REPO, ago(days=7), 1)
+    assert db.execute("SELECT count(*) FROM failures").fetchone()[0] == 3
+    assert sorted(asked) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("module", ["test_foo", "foo_test"])
+@pytest.mark.parametrize("class_name", ["", ".TestX", ".TestX.TestNested"])
+def test_junit_module_names_do_not_invent_missed_faults(
+    db, monkeypatch, module, class_name
+):
+    xml = (
+        f'<testsuites><testsuite><testcase classname="tests.{module}{class_name}" '
+        'name="test_y" time="1.5"/></testsuite></testsuites>'
+    ).encode()
+    log = f"FAILED tests/{module}.py::TestX::test_y - assertion"
+    add_run(db, 1, ago(hours=5), stage="pr", pr=4)
+    add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
+    for test in github.failed_tests(log):
+        add_failure(db, 2, test)
+    monkeypatch.setattr(github, "run_test_times", lambda *_: github.junit_times(xml))
+    collect._read_left_out(db, REPO, ago(days=1))
+    assert db.execute("SELECT left_out FROM failures").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("default_branch", ["master", "main"])
+@pytest.mark.parametrize("branch", ["fix", "v1.0", "master", "main"])
+def test_push_stage_uses_repository_default_branch(db, default_branch, branch):
+    collect.store_runs(
+        db,
+        "o/r",
+        [api_run(event="push", head_branch=branch)],
+        default_branch=default_branch,
+    )
+    stage = db.execute("SELECT stage FROM runs").fetchone()[0]
+    assert stage == ("master" if branch == default_branch else "other")
+
+
+def test_default_branch_is_read_from_repository_metadata(monkeypatch):
+    calls = []
+
+    def gh(*args):
+        calls.append(args)
+        return b"main\n"
+
+    monkeypatch.setattr(github, "_gh", gh)
+    assert github.default_branch("o/r") == "main"
+    assert calls == [("repos/o/r", "--jq", ".default_branch")]
+
+
+def test_collect_classifies_listed_and_late_pushes_with_default_branch(db, monkeypatch):
+    collect.store_runs(
+        db,
+        "o/r",
+        [
+            api_run(
+                id=10,
+                event="push",
+                head_branch="main",
+                status="in_progress",
+                created_at=ago(hours=2),
+            )
+        ],
+    )
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "default_branch", lambda repo: "main")
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [])
+    monkeypatch.setattr(
+        github,
+        "runs",
+        lambda *_: [
+            api_run(
+                id=11, event="push", head_branch="main", created_at=ago(minutes=30)
+            ),
+            api_run(id=12, event="push", head_branch="fix", created_at=ago(minutes=30)),
+        ],
+    )
+    monkeypatch.setattr(
+        github,
+        "run",
+        lambda *_: api_run(
+            id=10, event="push", head_branch="main", created_at=ago(hours=2)
+        ),
+    )
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=1), 0)
+    rows = db.execute("SELECT id, stage FROM runs ORDER BY id").fetchall()
+    assert [tuple(row) for row in rows] == [
+        (10, "master"),
+        (11, "master"),
+        (12, "other"),
+    ]

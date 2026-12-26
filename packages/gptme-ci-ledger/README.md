@@ -51,6 +51,11 @@ Turning a broken guard into a task or a page is up to the caller.
 - **Minutes are estimates.** Every run is listed, but only a sample has its jobs read. The
   others get the mean of the read runs with the same workflow, stage and outcome.
   `read_share` says how large the sample is.
+- **The `master` stage means the repository's default branch**, including repositories
+  that call it `main`. Other branch/tag pushes go to `other`, unless the workflow name
+  identifies a deployment.
+- **Required failure logs take priority over sampling** within the job-read budget;
+  excess runs stay unread for a later pass.
 - **Waiting for a runner is not counted**, nor are GitHub's own rounding and price factors.
 - **Repeats on a pull request** compare the branch's own tree. GitHub doesn't say which
   base a run was merged with, so a rerun after the base moved counts as a repeat. A green draft run never makes a
