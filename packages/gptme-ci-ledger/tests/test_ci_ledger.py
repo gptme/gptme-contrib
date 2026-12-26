@@ -686,3 +686,131 @@ def test_collect_classifies_listed_and_late_pushes_with_default_branch(db, monke
         (11, "master"),
         (12, "other"),
     ]
+
+
+def test_failed_log_download_keeps_run_retryable(db, monkeypatch):
+    add_run(db, 1, ago(hours=1), conclusion="failure", minutes=None)
+    monkeypatch.setattr(
+        github,
+        "jobs",
+        lambda *_: [
+            {
+                "id": 10,
+                "conclusion": "failure",
+                "run_attempt": 1,
+                "runner_name": "r",
+                "started_at": "2026-03-01T10:00:00Z",
+                "completed_at": "2026-03-01T10:06:00Z",
+            }
+        ],
+    )
+
+    def unavailable(*_):
+        raise github.ApiError("HTTP 503")
+
+    monkeypatch.setattr(github, "job_failures", unavailable)
+    collect._read_jobs(db, REPO, ago(days=7), 1)
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] is None
+    monkeypatch.setattr(github, "job_failures", lambda *_: {"tests/test_a.py::x"})
+    collect._read_jobs(db, REPO, ago(days=7), 1)
+    assert db.execute("SELECT test FROM failures").fetchone()[0] == "tests/test_a.py::x"
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] == 6
+
+
+def test_an_earlier_green_run_does_not_make_later_failures_false_alarms(db):
+    add_run(db, 10, ago(days=5), tree="unchanged", stage="nightly")
+    for i in range(3):
+        add_run(
+            db,
+            i,
+            ago(days=i + 1),
+            tree="unchanged",
+            stage="nightly",
+            conclusion="failure",
+        )
+        add_failure(db, i, "tests/test_a.py::real")
+    report = measure.report(db, Config((REPO,), DEFAULT_LIMITS), NOW)
+    assert report["repos"]["o/r"]["false_alarms"]["tests"] == {}
+
+
+def test_junit_matrix_artifacts_add_durations_instead_of_overwriting(monkeypatch):
+    import io
+    import zipfile
+
+    blobs = {}
+    for artifact, seconds in [(1, [40, 20]), (2, [50])]:
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            for i, duration in enumerate(seconds):
+                archive.writestr(
+                    f"junit-{i}.xml",
+                    f'<testsuite><testcase classname="tests.test_a" name="test_x" time="{duration}"/></testsuite>',
+                )
+        blobs[f"repos/o/r/actions/artifacts/{artifact}/zip"] = stream.getvalue()
+
+    def gh(url, *args):
+        if url.endswith("artifacts?per_page=100"):
+            return json.dumps(
+                [{"id": i, "name": f"junit-{i}", "expired": False} for i in (1, 2)]
+            ).encode()
+        return blobs[url]
+
+    monkeypatch.setattr(github, "_gh", gh)
+    assert github.run_test_times("o/r", 1, ("junit-*",)) == {
+        "tests.test_a::test_x": 110
+    }
+
+
+def test_different_workflows_do_not_become_slowdown_baselines(db):
+    full_runs(db, [10] * 5 + [100] * 3)
+    db.execute("UPDATE runs SET workflow = 'different.yml' WHERE id >= 5")
+    slower = measure.slower_tests(db, REPO, NOW)
+    assert slower is not None
+    assert slower["prs"] == {}
+
+
+def test_interleaved_workflows_keep_their_own_slowdown_history(db):
+    full_runs(db, [10] * 8 + [95] * 5)
+    for i in range(13):
+        add_run(
+            db,
+            100 + i,
+            ago(hours=13 - i, minutes=-10),
+            pr=100 + i,
+            tests_read=1,
+            workflow="different.yml",
+        )
+        collect.store_test_times(
+            db, "o/r", 100 + i, {f"tests.test_{m}::x": 500 for m in "abcd"}
+        )
+    slower = measure.slower_tests(db, REPO, NOW)
+    assert slower is not None
+    assert list(slower["prs"]) == [8]
+    assert slower["prs"][8]["seconds"] == 85
+
+
+def test_two_workflows_adding_time_on_one_pr_are_both_counted(db):
+    full_runs(db, [10] * 8 + [95] * 5)
+    for i, seconds in enumerate([20] * 8 + [100] * 5):
+        add_run(
+            db,
+            100 + i,
+            ago(hours=13 - i, minutes=-10),
+            pr=i,
+            tests_read=1,
+            workflow="different.yml",
+        )
+        collect.store_test_times(
+            db,
+            "o/r",
+            100 + i,
+            {
+                "tests.test_a::x": seconds,
+                **{f"tests.test_{m}::y": 30 for m in "bcd"},
+            },
+        )
+    slower = measure.slower_tests(db, REPO, NOW)
+    assert slower is not None
+    assert list(slower["prs"]) == [8]
+    assert slower["prs"][8]["seconds"] == 165
+    assert slower["prs"][8]["modules"] == {"tests.test_a": 165}

@@ -256,5 +256,6 @@ def run_test_times(
                     and "junit" in name
                     and entry.file_size <= MAX_JUNIT_BYTES
                 ):
-                    times.update(junit_times(archive.read(entry)))
+                    for test, seconds in junit_times(archive.read(entry)).items():
+                        times[test] = times.get(test, 0.0) + seconds
     return times

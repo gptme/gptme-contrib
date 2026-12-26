@@ -246,11 +246,8 @@ def _read_jobs(db: sqlite3.Connection, repo: Repo, since: str, budget: int) -> N
         if run_id in needed_ids:
             for job in jobs:
                 if job["conclusion"] == "failure" and job["runner_name"]:
-                    try:
-                        tests = github.job_failures(repo.name, job["id"])
-                    except github.ApiError as exc:  # logs can be gone
-                        print(f"WARN: {exc}", file=sys.stderr)
-                        continue
+                    # Keep required evidence retryable when a log download fails.
+                    tests = github.job_failures(repo.name, job["id"])
                     failures += [(job["run_attempt"], test) for test in tests]
         return runner_minutes(jobs), failures
 

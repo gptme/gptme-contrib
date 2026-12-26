@@ -137,11 +137,15 @@ def false_alarms(
         failed[row["run"], row["attempt"]].add(row["test"])
     # Outside pull requests the tree says exactly what was tested.
     exact = ("queue", "master", "nightly")
-    green = {
-        (run["workflow"], run["tree"])
-        for run in runs
-        if run["stage"] in exact and run["conclusion"] == "success"
-    }
+    green: dict[tuple[str, str], str] = {}
+    for success in runs:
+        if (
+            success["stage"] in exact
+            and success["conclusion"] == "success"
+            and success["tree"]
+        ):
+            key = (success["workflow"], success["tree"])
+            green[key] = max(green.get(key, ""), success["created"])
     by_id = {run["id"]: run for run in runs}
     count: dict[str, int] = defaultdict(int)
     alarms: set[tuple[int, str]] = set()
@@ -150,7 +154,10 @@ def false_alarms(
         if run is None:
             continue
         retried = attempt < run["attempt"] and run["conclusion"] == "success"
-        passed = run["stage"] in exact and (run["workflow"], run["tree"]) in green
+        passed = (
+            run["stage"] in exact
+            and green.get((run["workflow"], run["tree"]), "") > run["completed"]
+        )
         # Also when a later attempt failed on something else.
         moved_on = attempt < run["attempt"] and (run_id, run["attempt"]) in failed
         for test in tests:
@@ -223,7 +230,7 @@ def slower_tests(
     if not repo.junit_artifacts:
         return None
     full = db.execute(
-        "SELECT id, pr, created FROM runs WHERE repo = ? AND tests_read = 1 "
+        "SELECT id, pr, created, workflow FROM runs WHERE repo = ? AND tests_read = 1 "
         "AND created >= ? ORDER BY created",
         (repo.name, iso(now - FORTNIGHT - timedelta(days=3))),
     ).fetchall()
@@ -236,20 +243,23 @@ def slower_tests(
         kind[row["run"]][row["name"]] = row["seconds"]
     full = [run for run in full if modules[run["id"]]]
     added: dict[int, dict[str, Any]] = {}
-    for i in range(MIN_HISTORY, len(full) - 2):
-        run = full[i]
+    for run in full:
+        same = [r for r in full if r["workflow"] == run["workflow"]]
+        i = same.index(run)
+        if i < MIN_HISTORY or i + 2 >= len(same):
+            continue
         if run["pr"] is None or run["created"] < iso(now - timedelta(days=3)):
             continue
         oldest = iso(parse_time(run["created"]) - FORTNIGHT)
-        history = [modules[r["id"]] for r in full[:i] if r["created"] >= oldest]
+        history = [modules[r["id"]] for r in same[:i] if r["created"] >= oldest]
         if len(history) < MIN_HISTORY:
             continue
         usual = {
             name: statistics.median(h[name] for h in history if name in h)
             for name in {name for h in history for name in h}
         }
-        after = [modules[r["id"]] for r in full[i : i + 3]]
-        before = modules[full[i - 1]["id"]]
+        after = [modules[r["id"]] for r in same[i : i + 3]]
+        before = modules[same[i - 1]["id"]]
         ratios = [
             min(a[name] for a in after) / seconds
             for name, seconds in usual.items()
@@ -264,14 +274,18 @@ def slower_tests(
                 growth[name] = level - base
         if total := sum(growth.values()):
             worst = sorted(growth, key=lambda name: -growth[name])[:5]
-            added[run["pr"]] = {
-                "seconds": total,
-                "modules": {name: growth[name] for name in worst},
-                "tests": sorted(
-                    (t for t in slow[run["id"]] if module_of(t) in worst),
-                    key=lambda t: -slow[run["id"]][t],
-                )[:5],
-            }
+            row = added.setdefault(
+                run["pr"], {"seconds": 0.0, "modules": {}, "tests": []}
+            )
+            row["seconds"] += total
+            for name in worst:
+                row["modules"][name] = row["modules"].get(name, 0.0) + growth[name]
+            for test in sorted(
+                (t for t in slow[run["id"]] if module_of(t) in worst),
+                key=lambda t: -slow[run["id"]][t],
+            )[:5]:
+                if test not in row["tests"]:
+                    row["tests"].append(test)
     return {
         "value": max((pr["seconds"] for pr in added.values()), default=0.0),
         "prs": added,
