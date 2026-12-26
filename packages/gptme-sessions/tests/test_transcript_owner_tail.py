@@ -213,3 +213,17 @@ def test_incomplete_trailing_row_gptme_and_torn_utf8(tmp_path: Path) -> None:
     t_utf8 = read_transcript(path)
     assert t_utf8.incomplete_trailing_row is True
     assert len(t_utf8.messages) == 1
+
+
+def test_owner_filter_infers_child_from_owners_turns_only(tmp_path: Path) -> None:
+    # A foreign parent turn must not stop a sidechain-only owner from being a child.
+    path = tmp_path / "capture.jsonl"
+    rows = [
+        _cc_row("user", "sess-old", "parent prompt", uuid="u1"),
+        _cc_row("assistant", "sess-new", "child reply", uuid="a1", is_sidechain=True),
+    ]
+    _write_jsonl(path, rows)
+
+    src = read_transcript_source(path, owner="sess-new")
+    assert src.is_child is True
+    assert [r.get("uuid") for r in src.rows] == ["a1"]

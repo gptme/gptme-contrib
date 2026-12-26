@@ -119,21 +119,18 @@ def read_transcript_source(
         # Explicit child reads (including read_session_tree) must keep the
         # child's own messages. In a parent, ignore interleaved child results
         # before computing adjacency, model identity or tool error state.
-        turns = [r for r in rows if r.get("type") in ("user", "assistant")]
+        # Foreign sessions' turns must not decide whether the owner's are a child's.
+        turns = [
+            r for r in rows if r.get("type") in ("user", "assistant") and _cc_row_is_owned(r, owner)
+        ]
         child = child or (bool(turns) and all(_cc_child(r) for r in turns))
         kept = []
         seen: set[str] = set()
         for row in rows:
             if not child and _cc_child(row):
                 continue
-            if owner is not None:
-                # ``claude -p --output-format stream-json`` writes session_id.
-                row_sid = row.get("sessionId") or row.get("session_id")
-                if row.get("type") in ("user", "assistant"):
-                    if row_sid != owner:
-                        continue
-                elif isinstance(row_sid, str) and row_sid and row_sid != owner:
-                    continue
+            if not _cc_row_is_owned(row, owner):
+                continue
             uid = row.get("uuid")
             if isinstance(uid, str) and uid and row.get("type") in ("assistant", "user"):
                 if uid in seen:
@@ -153,6 +150,16 @@ def read_transcript_source(
         else:
             incomplete = True
     return TranscriptSource(path, fmt, rows, active, child, incomplete_trailing_row=incomplete)
+
+
+def _cc_row_is_owned(row: dict, owner: str | None) -> bool:
+    if owner is None:
+        return True
+    # ``claude -p --output-format stream-json`` writes session_id.
+    row_sid = row.get("sessionId") or row.get("session_id")
+    if row.get("type") in ("user", "assistant"):
+        return row_sid == owner
+    return not (isinstance(row_sid, str) and row_sid and row_sid != owner)
 
 
 def _cc_child(row: dict) -> bool:
