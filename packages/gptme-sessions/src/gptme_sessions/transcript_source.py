@@ -41,8 +41,44 @@ def _cc_trailing_row_is_ours(line: str, owner: str | None) -> bool:
     """
     if owner is None:
         return True
-    match = re.search(r'"session(?:Id|_id)"\s*:\s*"([^"]+)"', line)
-    return match is None or match.group(1) == owner
+    row_owner = _top_level_session_id(line)
+    return row_owner is None or row_owner == owner
+
+
+_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_COLON_RE = re.compile(r"\s*:\s*")
+_SESSION_KEYS = ("sessionId", "session_id")
+
+
+def _top_level_session_id(fragment: str) -> str | None:
+    """The complete string value of a top-level session id key, else None.
+
+    Scans the fragment of a torn JSON object while tracking nesting, so a
+    ``sessionId`` inside ``message`` or a tool ``input`` is never mistaken for
+    the row's own. Returns None when the key is missing or its value is cut off.
+    """
+    depth = 0
+    pos = 0
+    n = len(fragment)
+    while pos < n:
+        ch = fragment[pos]
+        if ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        elif ch == '"':
+            m = _STRING_RE.match(fragment, pos)
+            if m is None:
+                return None  # string cut off by the tear
+            pos = m.end()
+            if depth == 1 and m.group(1) in _SESSION_KEYS:
+                colon = _COLON_RE.match(fragment, pos)
+                if colon:  # a key; otherwise this string is a value
+                    value = _STRING_RE.match(fragment, colon.end())
+                    return value.group(1) if value else None
+            continue
+        pos += 1
+    return None
 
 
 def read_transcript_source(

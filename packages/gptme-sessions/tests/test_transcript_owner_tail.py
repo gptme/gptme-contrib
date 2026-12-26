@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from gptme_sessions.transcript import read_transcript
 from gptme_sessions.transcript_source import read_transcript_source
 
@@ -93,11 +95,36 @@ def test_owner_reads_the_session_id_of_a_stream_json_capture(tmp_path: Path) -> 
     assert read_transcript(path, owner="sess-old").incomplete_trailing_row is True
 
 
+@pytest.mark.parametrize(
+    "tail",
+    [
+        # stream-json: session_id is written after the message, nested keys come first
+        '{"type": "assistant", "message": {"content": [{"type": "tool_use", "input": '
+        '{"session_id": "sess-old"}}]}, "session_id": "sess-new", "uu',
+        '{"type": "assistant", "message": {"content": [{"type": "tool_use", "input": '
+        '{"sessionId": "sess-old"}}',
+        # a value that merely spells the key name, then the real key
+        '{"type": "sessionId", "sessionId": "sess-new", "mess',
+        # owner not yet written: unreadable means ours
+        '{"type": "assistant", "session_id": "sess-n',
+    ],
+)
+def test_trailing_row_owner_ignores_nested_session_ids(tmp_path: Path, tail: str) -> None:
+    path = tmp_path / "capture.jsonl"
+    _write_jsonl(
+        path,
+        [{**_cc_row("assistant", None, "done", uuid="u1"), "session_id": "sess-new"}],
+        trailing=tail,
+    )
+    assert read_transcript(path, owner="sess-new").incomplete_trailing_row is True
+
+
 def test_owner_filters_foreign_metadata_rows(tmp_path: Path) -> None:
     path = tmp_path / "sess-new.jsonl"
     rows = [
-        {"type": "custom-title", "sessionId": "sess-old", "customTitle": "Old Title"},
         {"type": "custom-title", "sessionId": "sess-new", "customTitle": "New Title"},
+        # Last one wins in cc_session_metadata, so only filtering keeps "New Title".
+        {"type": "custom-title", "sessionId": "sess-old", "customTitle": "Old Title"},
         _cc_row("user", "sess-new", "hello", uuid="u1"),
     ]
     _write_jsonl(path, rows)
