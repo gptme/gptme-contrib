@@ -52,9 +52,10 @@ _JQ_BODY = (
 # An empty JSON-escaped argument (``\"\"``) that is the whole word is no value, as
 # plain ``""`` is not. Without this the unquoted arm took the escaped quotes
 # themselves for a secret (gptme/gptme-contrib#3901). The word ends at a shell
-# delimiter, at the raw ``"`` that ends the JSON string, or at a ``\n``/``\r``/``\t``
-# escape; ``\"\"Secret9`` goes on and is still masked.
-_EMPTY_JQ = r"\\\"\\\"(?=[\s;|&<>()\"]|\\[nrt]|\Z)"
+# delimiter or at the raw ``"`` that ends the JSON string. An escape such as
+# ``\n`` does not end it: in plain shell text it is part of the word, so the
+# whole word stays masked, like ``\"\"Secret9``.
+_EMPTY_JQ = r"\\\"\\\"(?=[\s;|&<>()\"]|\Z)"
 _CLI_VALUE = (
     r"(?P<quote>['\"]|(?P<jq>\\\"))?"
     r"(?P<value>(?(quote)(?(jq)" + _JQ_BODY + r"++"

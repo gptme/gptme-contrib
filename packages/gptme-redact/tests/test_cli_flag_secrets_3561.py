@@ -532,7 +532,6 @@ def test_short_flag_after_escaped_space_is_still_masked() -> None:
         r'{"cmd": "mysql --password \"\" db"}',
         r'{"cmd": "app --token \"\""}',
         r'{"cmd": "app --token \"\"; ls"}',
-        r'{"cmd": "app --token \"\"\nls -la"}',
         r'{"cmd": "docker login -u bob -p \"\" ghcr.io"}',
         r"app --token \"\"",
     ],
@@ -550,6 +549,8 @@ def test_empty_json_escaped_value_is_not_a_secret(text: str) -> None:
         r'{"cmd": "app --token \"\"Zq8xK2mP9vLw db"}',
         r'{"cmd": "app --token \"\"\"Zq8xK2mP9vLw\" db"}',
         r"""{"cmd": "app --token \"\"'Zq8xK2mP9vLw' db"}""",
+        # In plain shell text ``\n`` is an escaped ``n``, not the end of the word.
+        r"app --token \"\"\nZq8xK2mP9vLw",
         r'{"cmd": "app --token \"\" --password \"Zq8xK2mP9vLw\""}',
     ],
 )
