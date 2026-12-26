@@ -888,26 +888,40 @@ _github_slug() {
     fi
 }
 
-# Print the fetched default branch refs of every remote that points at a
-# configured public upstream. Exact names only: a private advisory fork
-# (OWNER/REPO-ghsa-...) is not its public parent.
+# Query canonical GitHub directly: repository-controlled remote URLs,
+# tracking refs, and Git URL rewrites cannot prove prior publication.
+# Missing tools, failed lookups, and absent local objects simply leave the
+# commits in the normal scan. Never fetch during a pre-push hook.
 _public_upstream_refs() {
-    local upstreams remote slug branch ref
+    local upstreams slug branch response oid
     upstreams="$(git config --global --get-all pre-push.publicUpstream 2>/dev/null |
         tr '[:upper:]' '[:lower:]')"
     [ -n "$upstreams" ] || return 0
-    while IFS= read -r remote; do
-        slug="$(_github_slug "$(git remote get-url "$remote" 2>/dev/null)" |
-            tr '[:upper:]' '[:lower:]')"
-        [ -n "$slug" ] || continue
-        printf '%s\n' "$upstreams" | grep -qxF -- "$slug" || continue
+    command -v curl >/dev/null 2>&1 || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    while IFS= read -r slug; do
+        [[ "$slug" =~ ^[a-z0-9_-]+/[a-z0-9_.-]+$ ]] || continue
         for branch in master main; do
-            ref="refs/remotes/$remote/$branch"
-            if git rev-parse --verify --quiet "$ref^{commit}" >/dev/null; then
-                printf '%s\n' "$ref"
-            fi
+            # --disable ignores .curlrc; no redirects, Git config, remote
+            # helpers, or credentials participate in this public GET.
+            response=$(curl --disable --fail --silent --show-error \
+                --proto '=https' --connect-timeout 3 --max-time 5 \
+                "https://api.github.com/repos/$slug/git/ref/heads/$branch" 2>/dev/null) || continue
+            oid=$(printf '%s' "$response" | python3 -c '
+import json, re, sys
+try:
+    obj = json.load(sys.stdin)["object"]
+    oid = obj["sha"]
+    if obj["type"] == "commit" and re.fullmatch(r"[0-9a-f]{40}", oid):
+        print(oid)
+except (ValueError, KeyError, TypeError):
+    pass
+' 2>/dev/null) || continue
+            [ -n "$oid" ] || continue
+            git cat-file -e "$oid^{commit}" 2>/dev/null || continue
+            printf '%s\n' "$oid"
         done
-    done < <(git remote 2>/dev/null)
+    done <<< "$upstreams"
     return 0
 }
 

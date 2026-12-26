@@ -72,6 +72,7 @@ def _push(
     url: str = URL,
     upstream: str = "",
     remote_sha: str = ZERO,
+    public_tips: dict[str, str] | None = None,
     **extra: str,
 ) -> subprocess.CompletedProcess[str]:
     gitconfig = tmp_path / "gitconfig"
@@ -85,6 +86,30 @@ def _push(
         # The worktree push guard would otherwise claim the fake branch in the
         # live coordination database.
         COORDINATION_DB=str(tmp_path / "coord.db"),
+    )
+    # Stub only the HTTP boundary; the real hook still selects and verifies
+    # exclusions and runs its real git-log/checker path. No live GitHub calls.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    curl = bin_dir / "curl"
+    curl.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HTTP_LOG"\n'
+        'for arg do url="$arg"; done\n'
+        'case "$url" in\n'
+        "  https://api.github.com/repos/upstream/repo/git/ref/heads/master) "
+        'sha="$PUBLIC_MASTER" ;;\n'
+        "  https://api.github.com/repos/upstream/repo/git/ref/heads/main) "
+        'sha="$PUBLIC_MAIN" ;;\n'
+        "  *) exit 22 ;;\nesac\n"
+        '[ -n "$sha" ] || exit 22\n'
+        'printf \'{"object":{"type":"commit","sha":"%s"}}\\n\' "$sha"\n'
+    )
+    curl.chmod(0o755)
+    env.update(
+        PATH=f"{bin_dir}:{env['PATH']}",
+        HTTP_LOG=str(tmp_path / "http.log"),
+        PUBLIC_MASTER=(public_tips or {}).get("master", ""),
+        PUBLIC_MAIN=(public_tips or {}).get("main", ""),
     )
     env.update(extra)
     if configure:
@@ -248,15 +273,79 @@ def test_public_upstream_history_is_not_scanned(tmp_path: Path, new_branch: bool
     tip, sha = _merged_upstream(repo, UPSTREAM)
     remote_sha = ZERO if new_branch else tip
     assert _push(tmp_path, repo, sha, remote_sha=remote_sha).returncode == 1
-    result = _push(tmp_path, repo, sha, remote_sha=remote_sha, upstream="upstream/repo")
+    result = _push(
+        tmp_path,
+        repo,
+        sha,
+        remote_sha=remote_sha,
+        upstream="upstream/repo",
+        public_tips={"master": _git(repo, "rev-parse", "refs/remotes/up/master")},
+    )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("new_branch", [True, False])
+@pytest.mark.parametrize("branch", ["master", "main"])
+def test_only_live_public_tip_is_excluded(
+    tmp_path: Path, new_branch: bool, branch: str
+):
+    repo = _repo(tmp_path)
+    published = _git(repo, "rev-parse", "HEAD")
+    tip, sha = _merged_upstream(repo, UPSTREAM)
+    # The local tracking ref contains unpublished text, although its configured
+    # URL claims the globally approved public repository. The server does not.
+    result = _push(
+        tmp_path,
+        repo,
+        sha,
+        upstream="Upstream/Repo",
+        remote_sha=ZERO if new_branch else tip,
+        public_tips={branch: published},
+    )
+    assert result.returncode == 1, result.stderr
+    assert "BADWORD" in (tmp_path / "check.log.in").read_text()
+
+
+def test_upstream_lookup_failure_does_not_skip_history(tmp_path: Path):
+    repo = _repo(tmp_path)
+    _, sha = _merged_upstream(repo, UPSTREAM)
+    assert _push(tmp_path, repo, sha, upstream="Upstream/Repo").returncode == 1
+
+
+def test_public_tip_need_not_have_a_local_tracking_ref(tmp_path: Path):
+    repo = _repo(tmp_path)
+    _, sha = _merged_upstream(repo, "https://example.com/not-trusted.git")
+    published = _git(repo, "rev-parse", "refs/remotes/up/master")
+    _git(repo, "update-ref", "-d", "refs/remotes/up/master")
+    result = _push(
+        tmp_path,
+        repo,
+        sha,
+        upstream="Upstream/Repo",
+        public_tips={"main": published},
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        "https://api.github.com/repos/upstream/repo/git/ref/heads/main"
+        in (tmp_path / "http.log").read_text()
+    )
 
 
 def test_own_commits_on_top_of_public_upstream_are_scanned(tmp_path: Path):
     repo = _repo(tmp_path)
     _merged_upstream(repo, UPSTREAM)
+    published = _git(repo, "rev-parse", "refs/remotes/up/master")
     sha = _commit(repo, "BADWORD\n", "fix: clean message")
-    assert _push(tmp_path, repo, sha, upstream="Upstream/Repo").returncode == 1
+    assert (
+        _push(
+            tmp_path,
+            repo,
+            sha,
+            upstream="Upstream/Repo",
+            public_tips={"master": published},
+        ).returncode
+        == 1
+    )
 
 
 @pytest.mark.parametrize(
