@@ -112,6 +112,7 @@ def park(
         try:
             os.link(path, carry)
         except OSError:
+            session_index._create_private(carry)  # copyfile alone would follow the umask
             shutil.copyfile(path, carry)
         return True
     for suffix in ("-wal", "-shm"):

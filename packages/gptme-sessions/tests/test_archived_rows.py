@@ -417,6 +417,58 @@ def test_interrupted_rebuild_restores_parked_index(env: dict) -> None:
     assert not carry.exists()
 
 
+@pytest.mark.parametrize("rebuild", [False, True])
+@pytest.mark.parametrize("copied", [False, True])
+def test_index_deleted_during_a_rebuild_keeps_the_archived_rows(
+    env: dict, copied: bool, rebuild: bool
+) -> None:
+    """The unfinished build, or the old index kept beside it, then holds the only copy."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    stage = index.with_name(index.name + session_index.STAGE_SUFFIX)
+    carry = stage.with_name(stage.name + archived_rows.CARRY_SUFFIX)
+
+    def crash(done: int, total: int) -> None:
+        raise KeyboardInterrupt
+
+    if copied:
+        with pytest.raises(KeyboardInterrupt):
+            build_index(index, rebuild=True, paths=env["paths"][1:], progress=crash)
+        assert stage.exists() and not carry.exists()
+    else:
+        assert archived_rows.park(index, carry, keep=True)
+        stage.touch()
+    index.unlink()
+
+    build_index(index, rebuild=rebuild, paths=env["paths"][1:])
+
+    assert _citations(index, "zebra")
+    assert _citations(index, "gnu")
+    assert not stage.exists() and not carry.exists()
+
+
+def test_kept_copy_of_the_index_is_private(env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise OSError("no hard links here")
+
+    monkeypatch.setattr(os, "link", refuse)
+    carry = index.with_name(index.name + archived_rows.CARRY_SUFFIX)
+    old_umask = os.umask(0o022)
+    try:
+        assert archived_rows.park(index, carry, keep=True)
+    finally:
+        os.umask(old_umask)
+    assert carry.stat().st_mode & 0o777 == 0o600
+    assert _citations(carry, "zebra")
+
+
 def test_reappearing_transcript_wins_over_the_archived_row(env: dict) -> None:
     index = env["index"]
     original = env["paths"][0].read_bytes()

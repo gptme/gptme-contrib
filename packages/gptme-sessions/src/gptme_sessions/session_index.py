@@ -471,7 +471,8 @@ def _open_build_writer(
     """
     stage = path.with_name(path.name + STAGE_SUFFIX)
     if not path.exists():
-        _remove_db(stage)
+        _recover_stage(stage, path)
+    if not path.exists():
         return (*_open_writer_counting(path, rebuild, sealing, empty_dirs), lambda: None)
     _sweep_stale_probes(path)
     _sweep_stale_probes(stage)
@@ -495,6 +496,23 @@ def _open_build_writer(
         _publish_stage(conn, stage, path)
 
     return conn, carried, publish
+
+
+def _recover_stage(stage: Path, path: Path) -> None:
+    """Turn what an interrupted rebuild left into the index, when the index is gone.
+
+    Either file may hold the only copy of an archived session. The stage's carry
+    is deleted once its archived rows are safely in the stage, so while it exists
+    it is the copy to keep: the whole old index. Without it the stage has them.
+    """
+    carry = stage.with_name(stage.name + archived_rows.CARRY_SUFFIX)
+    if carry.exists():
+        _remove_db(stage)
+        carry.rename(path)
+    elif stage.exists() and _is_current_stage(stage):
+        _publish_stage(sqlite3.connect(stage), stage, path)
+    else:
+        _remove_db(stage)
 
 
 def _is_current_stage(stage: Path) -> bool:

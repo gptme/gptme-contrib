@@ -325,13 +325,15 @@ def test_interrupted_rebuild_leaves_the_old_index_and_is_continued(
         if done == 2:
             raise KeyboardInterrupt
 
+    monkeypatch.setattr(session_index, "COMMIT_EVERY", 1)
     with pytest.raises(KeyboardInterrupt):
         build_index(paths=corpus, progress=crash)
     assert stage.exists()
     assert path.read_bytes() == old_bytes
     assert run_sql("SELECT count(*) FROM sessions")[1] == [(3,)]
 
-    assert build_index(paths=corpus).discovered == 3
+    # Only what the first run had not committed is read again.
+    assert 0 < build_index(paths=corpus).indexed < 3
     assert not stage.exists()
     with closing(open_reader()) as conn:
         assert conn.execute("SELECT count(*) FROM sessions").fetchone() == (3,)
