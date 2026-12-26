@@ -289,11 +289,15 @@ _INJECTED_CONTEXT_RE = re.compile(
 )
 
 
-def _is_injected_context(content: str) -> bool:
+def _is_injected_context(content: str, ui_only: bool = False) -> bool:
     """True for harness context blocks, which are never tool results."""
     content = content.lstrip()
-    # The end-of-session record follows ``complete``, so it lands right behind a call.
-    return content.startswith(SESSION_END_BLOCK_OPEN) or bool(_INJECTED_CONTEXT_RE.match(content))
+    # The end-of-session record follows ``complete``, so it lands right behind a
+    # call. Only a ``ui_only`` record is the hook's: a tool result that happens
+    # to contain the same comment (a file that was read) is still a result.
+    if ui_only and content.startswith(SESSION_END_BLOCK_OPEN):
+        return True
+    return bool(_INJECTED_CONTEXT_RE.match(content))
 
 
 # gptme XML format: <tool-use><tool_name>body</tool_name></tool-use>
@@ -549,7 +553,9 @@ def _normalize_gptme(
         if role == "system":
             # Injected context is never a result, even when gptme's native tool
             # loop stamped a call ID onto every system record in the turn.
-            if not _is_injected_context(content) and (call_id or implicit_tool_window):
+            if not _is_injected_context(content, msg.get("ui_only") is True) and (
+                call_id or implicit_tool_window
+            ):
                 normalized.append(
                     NormalizedMessage(
                         role="tool_result",

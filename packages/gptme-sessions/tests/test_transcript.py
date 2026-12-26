@@ -344,6 +344,13 @@ class TestNormalizeGptme:
             "system",
         ]
 
+    def test_read_file_holding_the_session_end_comment_stays_a_result(self):
+        records = [
+            {"role": "assistant", "content": '@read(c1): {"path": "end.txt"}'},
+            {"role": "system", "content": "<!-- gptme:session-end {} -->", "call_id": "c1"},
+        ]
+        assert [m.role for m in _normalize_gptme(records)][-1] == "tool_result"
+
     def test_empty_fence_does_not_swallow_the_next_call(self):
         """An empty block ends at its own closing fence."""
         records = [
