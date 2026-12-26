@@ -158,6 +158,13 @@ def test_special_or_git_entries_fail_closed_without_hanging(pristine, code):
     assert time.monotonic() - start < 30
 
 
+def test_non_utf8_text_change_is_a_generation_error(pristine):
+    # a Latin-1 source file: git calls it text, so the diff carries the raw bytes
+    code = "open('src/b.py','wb').write(b'name = \"caf\\xe9\"\\n')"
+    with pytest.raises(GenerationError, match="UTF-8"):
+        run_generation(pristine, agent(code))
+
+
 def test_refuses_pristine_with_git(pristine):
     (pristine / ".git").mkdir()
     with pytest.raises(GenerationError):

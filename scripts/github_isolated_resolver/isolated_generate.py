@@ -158,7 +158,7 @@ def _copy_untrusted(src: Path, dst: Path) -> None:
         dirnames[:] = [d for d in dirnames if not os.path.islink(Path(dirpath) / d)]
 
 
-def _git(root: Path, home: Path, *args: str) -> str:
+def _git(root: Path, home: Path, *args: str) -> bytes:
     env = {
         "PATH": "/usr/bin:/bin",
         "HOME": str(home),
@@ -172,7 +172,7 @@ def _git(root: Path, home: Path, *args: str) -> str:
     }
     cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args]
     return subprocess.run(
-        cmd, cwd=root, env=env, capture_output=True, text=True, check=True
+        cmd, cwd=root, env=env, capture_output=True, check=True
     ).stdout
 
 
@@ -230,7 +230,7 @@ def run_generation(
                 ) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
         _copy_untrusted(workspace, repo)
         _git(repo, home, "add", "-A")
-        patch = _git(
+        raw_patch = _git(
             repo,
             home,
             "diff",
@@ -240,4 +240,8 @@ def run_generation(
             "--no-renames",
             "--binary",
         )
+        try:
+            patch = raw_patch.decode("utf-8")
+        except UnicodeDecodeError:
+            raise GenerationError("patch is not valid UTF-8 text") from None
         return GenerationResult("changed" if patch else "no-change", code, patch)
