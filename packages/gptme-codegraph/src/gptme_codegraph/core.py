@@ -480,7 +480,7 @@ class SqliteIndexCache:
     the MCP server loads from SQLite instead of re-parsing on every startup.
     """
 
-    SCHEMA_VERSION = 5
+    SCHEMA_VERSION = 6
 
     def __init__(self, directory: str):
         self.db_path = _db_path(directory)

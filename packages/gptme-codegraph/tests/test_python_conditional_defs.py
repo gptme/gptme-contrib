@@ -145,13 +145,13 @@ def test_calls_from_every_branch_definition_are_kept(tmp_path: Path, cross_file:
 
 
 def test_index_cached_by_previous_extractor_is_discarded(tmp_path: Path, monkeypatch):
-    """A schema-4 index lacks the conditional defs, so it must not be served."""
+    """Schema 5 was the last one without the conditional defs: never serve it."""
     monkeypatch.setattr(core, "_CODEGRAPH_STATE_DIR", tmp_path / "state")
     project = tmp_path / "project"
     project.mkdir()
     (project / "mod.py").write_text("def plain():\n    pass\n")
     old = SqliteIndexCache(str(project))
-    monkeypatch.setattr(old, "SCHEMA_VERSION", 4)
+    monkeypatch.setattr(old, "SCHEMA_VERSION", 5)
     old.save(build_index(project))
     old.close()
 
