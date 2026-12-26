@@ -355,7 +355,10 @@ def _accumulate_v2_metrics(cur: dict[str, Any], usage: dict[str, Any]) -> None:
     cost = usage.get("cost")
     if cost is None:
         cost = usage.get("cost_usd")
-    if cost is not None:
+    if cost is None:
+        cur["_cost_incomplete"] = True
+        cur.pop("cost_usd", None)
+    elif not cur.get("_cost_incomplete"):
         cur["cost_usd"] = float(cur.get("cost_usd") or 0.0) + float(cost)
 
 
@@ -440,13 +443,14 @@ def session_transcript_to_atif_v2(
                 implicit_target = None
                 continue
 
-            # Unlinked tool result: attach to latest action on implicit_target,
-            # or preserve under reverse-DNS extensions if implicit_target has no actions.
+            # ID-less results follow call order. Never assign a second result to
+            # an already completed action; preserve unmatched observations instead.
             if implicit_target is None:
                 continue
-            if implicit_target["actions"]:
+            action = next((a for a in implicit_target["actions"] if "output" not in a), None)
+            if action is not None:
                 _append_output(
-                    implicit_target["actions"][-1],
+                    action,
                     result_text,
                     is_error=bool(msg.is_error),
                     ts=msg.timestamp,
@@ -545,6 +549,7 @@ def session_transcript_to_atif_v2(
     tot_read = 0
     tot_write = 0
     tot_cost: float | None = None
+    cost_complete = True
     has_any_metrics = False
 
     for rs in raw_steps:
@@ -560,7 +565,9 @@ def session_transcript_to_atif_v2(
             step_kwargs["actions"] = [v2.Action.model_validate(a) for a in rs["actions"]]
         if rs["metrics"]:
             has_any_metrics = True
-            m = rs["metrics"]
+            m = dict(rs["metrics"])
+            if m.pop("_cost_incomplete", False) or "cost_usd" not in m:
+                cost_complete = False
             tot_in += int(m.get("input_tokens") or 0)
             tot_out += int(m.get("output_tokens") or 0)
             tot_read += int(m.get("cache_read_tokens") or 0)
@@ -600,7 +607,7 @@ def session_transcript_to_atif_v2(
             fm_kwargs["total_cache_read_tokens"] = tot_read
         if tot_write:
             fm_kwargs["total_cache_write_tokens"] = tot_write
-        if tot_cost is not None:
+        if cost_complete and tot_cost is not None:
             fm_kwargs["total_cost_usd"] = tot_cost
         traj_kwargs["final_metrics"] = v2.FinalMetrics(**fm_kwargs)
 

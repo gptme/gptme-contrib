@@ -329,9 +329,76 @@ def test_gptme_adapter_entry_point_discovery():
     import atif.adapters as adapters
 
     installed = entry_points(group="atif.adapters", name="gptme")
-    if [ep.value for ep in installed] != ["gptme_sessions.atif_adapter:GptmeAdapter"]:
-        pytest.skip("installed gptme-sessions metadata predates the adapter; reinstall it")
+    assert [ep.value for ep in installed] == ["gptme_sessions.atif_adapter:GptmeAdapter"]
     adapters.reset_registry_cache()
     info_list = adapters.list_adapters(load=True)
     formats = {info.format for info in info_list}
     assert "gptme" in formats
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_gptme_adapter_pairs_idless_results_in_call_order(interleaved):
+    calls = [
+        {"role": "assistant", "content": "```shell\nprintf first\n```"},
+        {"role": "assistant", "content": "```shell\nfalse\n```"},
+    ]
+    results = [
+        {
+            "role": "system",
+            "content": "Ran command: printf first\nfirst",
+            "timestamp": "2026-12-26T10:00:03Z",
+        },
+        {
+            "role": "system",
+            "content": "Ran command: false\nError: exit 1",
+            "timestamp": "2026-12-26T10:00:04Z",
+        },
+    ]
+    records = [calls[0], results[0], calls[1], results[1]] if interleaved else calls + results
+    raw = "\n".join(json.dumps(r) for r in records).encode()
+    output = io.BytesIO()
+    GptmeAdapter().import_stream(io.BytesIO(raw), output)
+    doc = atif.loads(output.getvalue())
+    actions = doc.trajectories[0].steps[0].actions
+    assert actions is not None and len(actions) == 2
+    for action, result in zip(actions, results, strict=True):
+        assert action.output is not None
+        assert [p.text for p in action.output] == [result["content"]]
+        assert action.end_time.replace("+00:00", "Z") == result["timestamp"]
+
+
+@pytest.mark.parametrize("separate_steps", [False, True])
+@pytest.mark.parametrize("unknown_first", [False, True])
+def test_v2_partial_cost_is_unknown(separate_steps, unknown_first):
+    usages = [{"input_tokens": 10, "cost": 0.01}, {"input_tokens": 20}]
+    if unknown_first:
+        usages.reverse()
+    messages = [NormalizedMessage(role="assistant", content="first", usage=usages[0])]
+    if separate_steps:
+        messages.append(NormalizedMessage(role="user", content="next"))
+    messages.append(NormalizedMessage(role="assistant", content="second", usage=usages[1]))
+    doc = session_transcript_to_atif_v2(_make_transcript(messages))
+    assert atif.validate_document(doc) == []
+    fm = doc.trajectories[0].trajectory.final_metrics
+    assert fm.total_input_tokens == 30
+    assert fm.total_cost_usd is None
+    if not separate_steps:
+        assert doc.trajectories[0].steps[0].metrics.cost_usd is None
+
+
+@pytest.mark.parametrize("cost", [0.0, 0.01])
+def test_v2_complete_cost_is_summed(cost):
+    doc = session_transcript_to_atif_v2(
+        _make_transcript(
+            [
+                NormalizedMessage(
+                    role="assistant", content="first", usage={"input_tokens": 10, "cost": cost}
+                ),
+                NormalizedMessage(role="user", content="next"),
+                NormalizedMessage(
+                    role="assistant", content="second", usage={"input_tokens": 20, "cost_usd": cost}
+                ),
+            ]
+        )
+    )
+    assert doc.trajectories[0].trajectory.final_metrics.total_cost_usd == pytest.approx(2 * cost)
