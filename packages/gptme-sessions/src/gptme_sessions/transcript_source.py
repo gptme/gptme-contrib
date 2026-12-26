@@ -45,9 +45,18 @@ def _cc_trailing_row_is_ours(line: str, owner: str | None) -> bool:
     return row_owner is None or row_owner == owner
 
 
-_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
 _COLON_RE = re.compile(r"\s*:\s*")
 _SESSION_KEYS = ("sessionId", "session_id")
+
+
+def _decoded(literal: re.Match[str]) -> str | None:
+    """The string a matched JSON literal stands for, as a complete row would have it."""
+    try:
+        value = json.loads(literal.group(0))
+    except ValueError:
+        return None
+    return value if isinstance(value, str) else None
 
 
 def _top_level_session_id(fragment: str) -> str | None:
@@ -71,11 +80,11 @@ def _top_level_session_id(fragment: str) -> str | None:
             if m is None:
                 return None  # string cut off by the tear
             pos = m.end()
-            if depth == 1 and m.group(1) in _SESSION_KEYS:
+            if depth == 1 and _decoded(m) in _SESSION_KEYS:
                 colon = _COLON_RE.match(fragment, pos)
                 if colon:  # a key; otherwise this string is a value
                     value = _STRING_RE.match(fragment, colon.end())
-                    return value.group(1) if value else None
+                    return _decoded(value) if value else None
             continue
         pos += 1
     return None
@@ -92,6 +101,7 @@ def read_transcript_source(
             )
         path = jsonl
     rows, incomplete_trailing_line = _parse_trajectory_with_tail(path, data)
+    no_complete_row = not rows
     # A fork's first header may omit originator, before a replayed parent header.
     fork = bool(rows and _is_codex_child(rows[0]))
     fmt = "codex" if fork else detect_format(rows)
@@ -136,7 +146,9 @@ def read_transcript_source(
     active = active_pi_records(rows) if fmt == "pi" else rows
     incomplete = False
     if incomplete_trailing_line is not None:
-        if fmt == "claude_code":
+        # Without a complete row the format is unknown, so the id decides if the
+        # fragment has one.
+        if fmt == "claude_code" or no_complete_row:
             incomplete = _cc_trailing_row_is_ours(incomplete_trailing_line, owner)
         else:
             incomplete = True

@@ -119,6 +119,31 @@ def test_trailing_row_owner_ignores_nested_session_ids(tmp_path: Path, tail: str
     assert read_transcript(path, owner="sess-new").incomplete_trailing_row is True
 
 
+@pytest.mark.parametrize(
+    "tail",
+    [
+        '{"type": "assistant", "sessionId": "sess-\\u006eew", "message":',
+        '{"type": "assistant", "session\\u0049d": "sess-new", "message":',
+    ],
+)
+def test_trailing_row_owner_is_compared_decoded(tmp_path: Path, tail: str) -> None:
+    """An escaped id means the same in a torn row as in the finished one."""
+    path = tmp_path / "sess-new.jsonl"
+    _write_jsonl(path, [_cc_row("user", "sess-new", "hello", uuid="u1")], trailing=tail)
+    assert read_transcript(path, owner="sess-new").incomplete_trailing_row is True
+    assert read_transcript(path, owner="sess-old").incomplete_trailing_row is False
+
+
+def test_torn_only_row_of_another_session_is_not_ours(tmp_path: Path) -> None:
+    """The id decides also when no complete row tells which harness wrote the file."""
+    path = tmp_path / "sess-new.jsonl"
+    path.write_text('{"type": "assistant", "sessionId": "sess-old", "message":', encoding="utf-8")
+    assert read_transcript_source(path, owner="sess-new").incomplete_trailing_row is False
+    assert read_transcript_source(path, owner="sess-old").incomplete_trailing_row is True
+    path.write_text('{"role": "assistant", "content": "in pro', encoding="utf-8")
+    assert read_transcript_source(path, owner="sess-new").incomplete_trailing_row is True
+
+
 def test_owner_filters_foreign_metadata_rows(tmp_path: Path) -> None:
     path = tmp_path / "sess-new.jsonl"
     rows = [
