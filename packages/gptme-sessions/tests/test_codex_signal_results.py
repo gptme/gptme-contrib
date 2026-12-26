@@ -158,6 +158,11 @@ def test_plain_other_tool_output_keeps_its_position_beside_a_poll():
         {"current_time": "2026-12-26 12:00:00 UTC"},
         result(PR_URL),
     )
+    messages[-1]["payload"]["output"] = [
+        {"type": "input_text", "text": HEADER},
+        {"type": "input_text", "text": json.dumps({"current_time": "2026-12-26 12:00:00 UTC"})},
+        {"type": "input_text", "text": json.dumps(result(PR_URL))},
+    ]
     assert extract_signals_codex(messages)["prs_submitted"] == ["PR #42"]
 
 
@@ -221,3 +226,30 @@ def test_ambiguous_poll_in_another_session_does_not_forget_a_pr_creation():
         + cell("finish", poll(), result(PR_URL))
     )
     assert extract_signals_codex(messages)["prs_submitted"] == ["PR #42"]
+
+
+def test_opaque_flat_output_cannot_shift_a_poll_onto_another_pr_url():
+    messages = create() + cell(
+        "poll",
+        "text(await tools.read_log({}));" + poll() + "text(await tools.noop({}));",
+    )
+    messages[-1]["payload"]["output"] = (
+        HEADER + "log\n" + json.dumps(result(OTHER_URL)) + "\n" + json.dumps(result(PR_URL)) + "\n"
+    )
+    assert extract_signals_codex(messages)["prs_submitted"] == []
+
+
+def test_opaque_prints_keep_their_own_blocks_even_when_empty_or_result_shaped():
+    messages = create() + cell(
+        "poll",
+        "text(await tools.read_log({}));" + poll() + "text(await tools.noop({}));",
+    )
+    messages[-1]["payload"]["output"] = [
+        {"type": "input_text", "text": HEADER},
+        {"type": "input_text", "text": "log\n" + json.dumps(result(OTHER_URL))},
+        {"type": "input_text", "text": json.dumps(result(PR_URL))},
+        {"type": "input_text", "text": ""},
+    ]
+    signals = extract_signals_codex(messages)
+    assert signals["prs_submitted"] == ["PR #42"]
+    assert OTHER_URL not in signals["deliverables"]

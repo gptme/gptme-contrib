@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 
-from gptme_sessions.codex_results import CodexResult
+from gptme_sessions.codex_results import CodexPart, CodexResult, decode_codex_result
 from gptme_sessions.shell_parse import has_pr_create_command
 
 # Deliberately a small supported JS form, not a general JavaScript parser.
@@ -53,7 +53,7 @@ class CodexPRTracker:
                     self.sessions.pop(session)
                 else:
                     return "poll", session
-        return "other", None
+        return ("shell" if tool in ("exec_command", "write_stdin") else "other"), None
 
     def call(self, call_id: str, tool: str, args: object) -> None:
         if isinstance(args, dict):
@@ -95,7 +95,7 @@ class CodexPRTracker:
                 return
             self._operation("write_stdin", args)
 
-    def outputs(self, call_id: str, result: CodexResult) -> list[str]:
+    def outputs(self, call_id: str, result: CodexResult, raw_output: object = None) -> list[str]:
         operations = self.calls.pop(call_id, [])
         if not operations or result.script_failed or result.cut:
             return []
@@ -111,11 +111,31 @@ class CodexPRTracker:
                 and re.fullmatch(r"Script completed\n[^\n]*\nOutput:\s*", p.text)
             )
         ]
+        if len(operations) > 1 and any(op == "other" for op, _ in operations):
+            # Opaque prints can split into several decoded parts or be empty.
+            # Their physical print blocks, not flattened parts, establish order.
+            if not isinstance(raw_output, list):
+                return []
+            blocks = list(raw_output)
+            first = blocks[0].get("text", "") if blocks and isinstance(blocks[0], dict) else ""
+            if re.fullmatch(r"Script completed\n(?:[^\n]*\n)?Output:\s*", first):
+                blocks.pop(0)
+            if len(blocks) != len(operations):
+                return []
+            parts = []
+            for (operation, _), block in zip(operations, blocks):
+                if operation == "other":
+                    parts.append(CodexPart(""))
+                    continue
+                command = decode_codex_result(block)
+                if command.cut or command.script_failed or len(command.parts) != 1:
+                    return []
+                parts.append(command.parts[0])
         if len(parts) != len(operations):
             return []
         created = []
         for (operation, session), part in zip(operations, parts):
-            if operation == "other":
+            if operation in ("other", "shell"):
                 continue
             previous = self.sessions.pop(session, "") if session else ""
             text = previous + "\n" + part.text

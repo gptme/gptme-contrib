@@ -2739,7 +2739,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                     or result.exit_code not in (None, 0)
                 ):
                     error_count += 1
-                for created in pr_tracker.outputs(call_id, result):
+                for created in pr_tracker.outputs(call_id, result, payload.get("output")):
                     _record_created_prs(created, tool_name, prs_submitted, pr_urls, detail_by_value)
 
                 # Git commit detection from shell output. Codex uses a persistent
@@ -2781,7 +2781,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                         or result.exit_code not in (None, 0)
                     ):
                         error_count += 1
-                    for created in pr_tracker.outputs(call_id, result):
+                    for created in pr_tracker.outputs(call_id, result, payload.get("output")):
                         _record_created_prs(
                             created, tool_name, prs_submitted, pr_urls, detail_by_value
                         )

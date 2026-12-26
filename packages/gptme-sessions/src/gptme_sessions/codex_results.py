@@ -304,7 +304,9 @@ def decode_codex_result(output: object, *, allow_legacy_shell_result: bool = Tru
 
     Set ``allow_legacy_shell_result=False`` for JS ``exec``/``wait`` cells:
     their own header starts with Script, so bare Process lines and legacy
-    result-shaped JSON without chunk identity are application stdout.
+    result-shaped JSON in an unframed first block are application stdout.
+    Older results printed below that script header remain supported; their
+    fields alone cannot distinguish them from identically shaped printed data.
     """
     blocks = output if isinstance(output, list) else [output]
     first = (

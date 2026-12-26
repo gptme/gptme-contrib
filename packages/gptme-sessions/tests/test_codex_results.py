@@ -201,3 +201,12 @@ def test_malformed_script_header_does_not_promote_application_status():
 def test_malformed_completed_script_does_not_invent_running_handles():
     result = decode_codex_result("Script completed\nProcess running with session ID 123\n")
     assert result.handles == frozenset()
+
+
+def test_js_framing_keeps_older_result_blocks_without_chunk_ids():
+    # The same bytes occur in genuine older write_stdin/wait results. Framing
+    # establishes that context; dictionary fields alone cannot identify origin.
+    legacy = json.dumps({"exit_code": 1, "output": "tests failed"})
+    result = decode_codex_result(blocks(legacy), allow_legacy_shell_result=False)
+    assert result.exit_code == 1
+    assert result.text.endswith("tests failed")
