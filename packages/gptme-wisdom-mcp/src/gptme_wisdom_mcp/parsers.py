@@ -8,10 +8,12 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Iterator
 
+from gptme_sessions.discovery import discover_codex_sessions
+from gptme_sessions.transcript import read_transcript
 from gptme_sessions.transcript_source import read_transcript_source
 
 # Book parsing utilities re-exported from gptme-wisdom to avoid duplication.
@@ -319,11 +321,13 @@ def iter_cursor_sessions(home_dir: Path | None = None) -> Iterator[Path]:
 
 
 def iter_codex_sessions(home_dir: Path | None = None) -> Iterator[Path]:
-    """Yield all OpenAI Codex CLI JSONL session files from ~/.codex/sessions/."""
+    """Yield dated Codex rollouts and legacy flat session files."""
     base = home_dir or Path.home()
     codex_dir = base / ".codex" / "sessions"
-    if codex_dir.is_dir():
-        yield from sorted(codex_dir.glob("*.jsonl"))
+    paths = discover_codex_sessions(date.min, date.max, codex_dir=codex_dir)
+    # Compatibility for the flat layout that wisdom originally supported.
+    paths.extend(codex_dir.glob("*.jsonl"))
+    yield from sorted(set(paths))
 
 
 def parse_cursor_session(path: Path) -> SessionDocument | None:
@@ -394,57 +398,36 @@ def parse_cursor_session(path: Path) -> SessionDocument | None:
 
 
 def parse_codex_session(path: Path) -> SessionDocument | None:
-    """Parse an OpenAI Codex CLI JSONL session into a SessionDocument."""
-    text = path.read_text(encoding="utf-8", errors="replace")
-    if not text.strip():
+    """Convert the canonical Codex transcript into a searchable document."""
+    transcript = read_transcript(path)
+    if transcript.harness != "codex":
         return None
-
     messages = []
-    first_ts = None
-    last_ts = None
-
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
+    for message in transcript.messages:
+        if message.role == "system" or message.is_reasoning:
             continue
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
-        entry_type = entry.get("type", "")
-        ts_str = entry.get("timestamp", "")
-
-        if ts_str:
-            try:
-                ts = _parse_ts(ts_str)
-                if first_ts is None:
-                    first_ts = ts
-                last_ts = ts
-            except ValueError:
-                pass
-
-        if entry_type == "message":
-            role = entry.get("role", "user")
-            content = entry.get("content", "")
-            if content and content.strip():
-                messages.append(f"[{role}] {content.strip()}")
-        elif entry_type == "tool_call":
-            tool_name = entry.get("name", "unknown")
-            inp = entry.get("input", {})
-            cmd = inp.get("command", inp.get("code", ""))
-            if cmd:
-                messages.append(f"[tool:{tool_name}] {str(cmd)[:200]}")
-            else:
-                messages.append(f"[tool:{tool_name}]")
-        elif entry_type == "tool_result":
-            output = entry.get("output", "")
+        if message.tool_name:
+            inputs = message.tool_input or {}
+            command = (
+                inputs.get("command")
+                or inputs.get("code")
+                or inputs.get("cmd")
+                or inputs.get("raw")
+                or ""
+            )
+            tool = f"[tool:{message.tool_name}]"
+            messages.append(f"{tool} {str(command)[:200]}" if command else tool)
+        elif message.role == "tool_result":
+            output = message.tool_result or message.content
             if output:
-                messages.append(f"[result] {str(output)[:300]}")
-
+                messages.append(f"[result] {output[:300]}")
+        elif message.role in ("user", "assistant") and message.content.strip():
+            messages.append(f"[{message.role}] {message.content.strip()}")
     if not messages:
         return None
 
+    first_ts = _parse_ts(transcript.started_at) if transcript.started_at else None
+    last_ts = _parse_ts(transcript.last_activity) if transcript.last_activity else None
     date = first_ts or _ts_from_path(path) or datetime.now()
     full_text = "\n\n".join(messages)
     metadata: dict = {"message_count": len(messages)}

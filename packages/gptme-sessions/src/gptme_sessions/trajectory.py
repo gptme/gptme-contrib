@@ -362,6 +362,17 @@ def _detect_format(msgs: list[dict]) -> str:
         if first.get("type") == "available_commands":
             return "grok"
 
+        # Before response_item wrappers, Codex stored typed messages and tools
+        # at the top level. Only the first record identifies that format; a
+        # stray tool-shaped row must not reclassify a native gptme/CC log.
+        kind = first.get("type")
+        if (
+            (kind == "message" and "role" in first and "content" in first)
+            or (kind == "tool_call" and "name" in first and "input" in first)
+            or (kind == "tool_result" and "output" in first)
+        ):
+            return "codex"
+
     for msg in msgs:
         if "role" in msg:
             return "gptme"

@@ -867,7 +867,45 @@ def _normalize_codex(
 
     for record in msgs:
         rec_type = record.get("type", "")
-        ts = _ts_str(_parse_timestamp(record.get("timestamp", "")))
+        # Legacy Codex logs used the same message/tool fields without the
+        # response_item envelope. Project them into the current normalizer.
+        if rec_type == "message" and "role" in record and "content" in record:
+            record = {**record, "payload": record}
+            rec_type = "response_item"
+        elif rec_type == "tool_call":
+            record = {
+                **record,
+                "payload": {
+                    "type": "function_call",
+                    "name": record.get("name", "unknown"),
+                    "arguments": record.get("input", {}),
+                    "call_id": record.get("call_id") or record.get("id"),
+                },
+            }
+            rec_type = "response_item"
+        elif rec_type == "tool_result":
+            record = {
+                **record,
+                "payload": {
+                    "type": "function_call_output",
+                    "output": record.get("output", ""),
+                    "call_id": record.get("call_id") or record.get("id"),
+                },
+            }
+            rec_type = "response_item"
+
+        raw_ts = record.get("timestamp", "")
+        if record.get("type") in ("message", "tool_call", "tool_result") and isinstance(
+            raw_ts, (int, float)
+        ):
+            # The legacy flat format accepted epoch seconds or milliseconds.
+            try:
+                seconds = raw_ts / 1000 if raw_ts > 1e12 else raw_ts
+                ts = _ts_str(datetime.fromtimestamp(seconds, timezone.utc))
+            except (ValueError, OverflowError, OSError):
+                ts = None
+        else:
+            ts = _ts_str(_parse_timestamp(raw_ts))
 
         if rec_type in ("session_meta", "turn_context"):
             payload = record.get("payload") or {}
@@ -878,6 +916,8 @@ def _normalize_codex(
 
         if rec_type == "response_item":
             payload = record.get("payload") or {}
+            if not isinstance(payload, dict):
+                continue
             payload_type = payload.get("type", "")
 
             if payload_type == "reasoning" and include_reasoning:
