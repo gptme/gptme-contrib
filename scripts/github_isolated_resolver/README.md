@@ -51,7 +51,7 @@ unsandboxed fallback.
 
 ## Verification
 
-- `pytest scripts/github_isolated_resolver`: 165 passed, 1 skipped. No network,
+- `pytest scripts/github_isolated_resolver`: 166 passed, 1 skipped. No network,
   no model, temp Git repos and a local bare remote only. Most tests need `bwrap`
   and are skipped without it.
 - Live smoke (2026-12-14, private disposable repository, GitHub-hosted

@@ -332,7 +332,10 @@ def main(argv: list[str]) -> int:
     try:
         return _cli_generate(args) if args.cmd == "generate" else _cli_publish(args)
     except (JobError, GenerationError, PublishRefused) as err:
-        print(f"refused: {err}", file=sys.stderr)
+        # The agent picks file names, and the runner reads a line that starts with
+        # ``::`` as a workflow command: keep the message on one line.
+        text = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in str(err))
+        print(f"refused: {text}", file=sys.stderr)
         return 1
 
 

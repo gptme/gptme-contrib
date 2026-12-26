@@ -201,14 +201,14 @@ def test_non_utf8_text_change_is_a_generation_error(pristine):
     [
         "open('src/crlf.py','ab').write(b'y = 2\\r\\n')",
         "open('src/crlf.py','wb').write(b'x = 1\\n')",
-        "open('src/crlf.py','ab').write(b'#' * 9000 + b'\\0\\n')",
+        "open('src/late_nul.py','wb').write(b'#' * 9000 + b'\\0\\n')",
     ],
     ids=["edit-crlf", "convert-to-lf", "late-nul"],
 )
 def test_cr_or_nul_in_patch_is_refused_before_publish(pristine, code):
     (pristine / "src" / "crlf.py").write_bytes(b"x = 1\r\n")
     other = "; open('src/a.py','w').write('x = 2\\n')"
-    with pytest.raises(GenerationError, match=r"CR or NUL.*src/crlf\.py"):
+    with pytest.raises(GenerationError, match=r"CR or NUL.*src/(crlf|late_nul)\.py"):
         run_generation(pristine, agent(code + other))
 
 
