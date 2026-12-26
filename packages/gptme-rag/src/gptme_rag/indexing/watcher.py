@@ -289,6 +289,12 @@ class IndexEventHandler(FileSystemEventHandler):
                         return
             self._update_file(path)
 
+    def _index_file(self, path: Path) -> int:
+        """Index ``path``, passing ``allowed_roots`` only when roots are configured."""
+        if self._roots is None:
+            return self.indexer.index_file(path)
+        return self.indexer.index_file(path, allowed_roots=self._roots)
+
     def _read_content(self, path: Path, *, errors: str = "strict") -> str:
         """Use the same root-bound read for verification as for indexing."""
         if self._roots is None:
@@ -328,7 +334,7 @@ class IndexEventHandler(FileSystemEventHandler):
             # Indexer.index_file add-then-sweeps, so a failed embed keeps the
             # previous chunks. Do not delete first.
             logger.debug(f"Indexing new content for {canonical_path}")
-            n_indexed = self.indexer.index_file(path, allowed_roots=self._roots)
+            n_indexed = self._index_file(path)
 
             # Clear search cache to ensure fresh results. A tombstone reindex
             # (zero documents) also changes what is searchable, so this must
@@ -513,7 +519,7 @@ class IndexEventHandler(FileSystemEventHandler):
                 for attempt in range(max_attempts):
                     try:
                         # Index the file
-                        n_indexed = self.indexer.index_file(dest_path, allowed_roots=self._roots)
+                        n_indexed = self._index_file(dest_path)
                         drop_source()
 
                         # Clear search cache to ensure fresh results. A
