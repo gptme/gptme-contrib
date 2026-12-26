@@ -185,6 +185,27 @@ def test_partial_overlap_charged_once():
     assert "dive in" in {h["label"] for h in detect_smells("Let's dive in.")["hits"]}
 
 
+def test_status_sentence_is_not_negative_parallelism():
+    """A period between "is not X" and "It is Y" is two sentences, not a reversal."""
+    text = "The issue is not fixed yet. It is tracked in the follow-up."
+    labels = {h["label"] for h in detect_smells(text)["hits"]}
+    assert "the answer isn't X, it's Y" not in labels
+    assert "the answer isn't X, it's Y" not in {
+        h["label"] for h in detect_smells("The issue is not fixed yet. It's tracked.")["hits"]
+    }
+
+
+def test_answer_isnt_x_its_y_still_detected():
+    """The reversal survives in its comma and contracted-period forms."""
+    for text in (
+        "The answer isn't speed, it's clarity.",
+        "The answer is not speed, it is clarity.",
+        "The problem isn't the cache. It's the loader.",
+    ):
+        labels = {h["label"] for h in detect_smells(text)["hits"]}
+        assert "the answer isn't X, it's Y" in labels, text
+
+
 def test_short_status_note_is_not_staccato():
     """A terse status note has no lexical tells and must not hit the score ceiling."""
     text = "Tests pass. CI is green. Merged the PR."
@@ -194,17 +215,30 @@ def test_short_status_note_is_not_staccato():
 
 
 def test_staccato_cadence_flagged_in_long_prose():
-    """A clipped passage inside a real journal still registers once."""
-    text = (
+    """Repeated clipped passages inside a real journal register once per run."""
+    filler = (
         "The first paragraph explains the change in enough words to sound like "
-        "ordinary engineering prose about a cache fix. "
-        * 6
-        + "It had no preference for symmetry. No aesthetic prior. No instinct to "
-        "preserve harmony. "
-        + "Then the closing paragraph returns to ordinary sentences of a normal length."
+        "ordinary engineering prose about a cache fix. " * 6
     )
+    clipped = (
+        "It had no preference for symmetry. No aesthetic prior. No instinct to preserve harmony."
+    )
+    text = f"{filler}{clipped}\n\n{filler}{clipped}\n\nThen a closing paragraph of normal length."
     report = detect_smells(text)
-    assert report["by_category"].get("staccato") == 1
+    assert report["by_category"].get("staccato") == 2
+
+
+def test_lone_staccato_run_is_not_charged():
+    """One clipped passage is a flourish; ordinary status journals end this way."""
+    loader = (
+        "We changed the loader so that it reads the config file once and caches "
+        "the parsed result for later calls in the same process. "
+    )
+    text = loader * 5 + "\n\nTests pass. CI is green. Merged the PR."
+    report = detect_smells(text)
+    assert report["word_count"] > 100  # past the prose floor, so only the run count gates
+    assert "staccato" not in report["by_category"]
+    assert report["weighted_score"] == 0
 
 
 def test_section_boundaries_reset_staccato_streak():
