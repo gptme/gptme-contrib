@@ -691,9 +691,9 @@ def _read_codex_rollout_linkage(
             subagent = source.get("subagent") if isinstance(source, dict) else None
             spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
             raw_parent = (
-                spawn.get("parent_thread_id")
-                if isinstance(spawn, dict)
-                else payload.get("parent_thread_id")
+                (spawn.get("parent_thread_id") if isinstance(spawn, dict) else None)
+                or payload.get("parent_thread_id")
+                or payload.get("forked_from_id")
             )
             parent = raw_parent if isinstance(raw_parent, str) and raw_parent else None
             try:

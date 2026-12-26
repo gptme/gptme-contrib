@@ -673,6 +673,10 @@ class SessionRecord:
         default_factory=dict, init=False, repr=False, compare=False
     )
 
+    # Own-transcript usage, per-request pricing inputs, tool counts and quota
+    # observations for cross-harness comparison. None means not extracted yet.
+    comparison_metrics: dict[str, Any] | None = None
+
     def __setattr__(self, name: str, value: Any) -> None:
         # An explicit assignment, including None -> None, supersedes an opaque
         # enum value loaded from disk. Annotation edits instead merge with the

@@ -61,6 +61,7 @@ _RECORD_COMMANDS: frozenset[str] = frozenset(
         "classify",
         "classify-stats",
         "cost",
+        "compare",
         "cost-attribution",
         "dedup",
         "export",

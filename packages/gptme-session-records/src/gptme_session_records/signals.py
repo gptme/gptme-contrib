@@ -3951,6 +3951,7 @@ def extract_from_path(jsonl_path: Path) -> dict:
     msgs = parse_trajectory(jsonl_path)
     parent_msgs = list(msgs)
     subagent_msgs: list[list[dict]] = []
+    comparison_child_paths: list[str] = []
     child_specs: list = []
     # Include subagent records so their tool calls and file writes count toward
     # the parent session (trajectory attribution, item 1). Keep each transcript
@@ -3976,6 +3977,7 @@ def extract_from_path(jsonl_path: Path) -> dict:
             # fleet totals do not double-count their tokens or deliverables.
             if not meta.get("standalone_session"):
                 subagent_msgs.append(child_msgs)
+                comparison_child_paths.append(str(sub_file.resolve()))
                 msgs.extend(child_msgs)
             child_specs.append(
                 ChildSpec(
@@ -4083,10 +4085,24 @@ def extract_from_path(jsonl_path: Path) -> dict:
                 # with retained children): no byte metrics means ``parent_usage``
                 # is ``{}`` and the child's model/served identity would leak.
                 usage.pop(key, None)
+    from .comparison import extract_comparison_metrics
+
+    comparison_metrics = None
+    if fmt in {"gptme", "claude_code", "codex"}:
+        comparison_harness = {"claude_code": "claude-code"}.get(fmt, fmt)
+        comparison_metrics = extract_comparison_metrics(parent_msgs, comparison_harness)
+        comparison_metrics["embedded_children"] = [
+            {
+                **extract_comparison_metrics(child_msgs, comparison_harness),
+                "trajectory_path": child_path,
+            }
+            for child_msgs, child_path in zip(subagent_msgs, comparison_child_paths)
+        ]
     inferred_category = infer_category(signals)
     grade = grade_signals(signals, category=inferred_category)
     result: dict = {
         **signals,
+        "comparison_metrics": comparison_metrics,
         "format": fmt,
         "productive": is_productive(signals),
         "grade": round(grade, 4),

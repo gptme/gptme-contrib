@@ -1,0 +1,423 @@
+"""Cross-harness comparisons keep own usage separate from descendant totals."""
+
+import json
+
+import pytest
+from click.testing import CliRunner
+
+from gptme_session_records.comparison import (
+    compare_records,
+    extract_comparison_metrics,
+    link_codex_parents,
+    validate_prices,
+)
+from gptme_session_records.record import SessionRecord
+from gptme_session_records.store import SessionStore
+from gptme_sessions.reader_cli import cli
+
+
+def event(second, total, pct=None, *, window=10080, reset=9999):
+    payload = {
+        "type": "token_count",
+        "info": {"total_token_usage": total, "last_token_usage": total},
+    }
+    if pct is not None:
+        payload["rate_limits"] = {
+            "primary": {"used_percent": pct, "window_minutes": window, "resets_at": reset}
+        }
+    return {"type": "event_msg", "timestamp": f"2026-12-01T00:00:{second:02d}Z", "payload": payload}
+
+
+def codex_rows(native="root", parent=None):
+    meta = {"id": native, "originator": "codex_cli_rs"}
+    if parent:
+        meta["forked_from_id"] = parent
+    return [
+        {"type": "session_meta", "timestamp": "2026-12-01T00:00:00Z", "payload": meta},
+        {"type": "turn_context", "payload": {"model": "custom"}},
+        event(
+            1,
+            {
+                "input_tokens": 100,
+                "cached_input_tokens": 80,
+                "output_tokens": 10,
+                "total_tokens": 110,
+            },
+            10,
+        ),
+        event(
+            3,
+            {
+                "input_tokens": 200,
+                "cached_input_tokens": 160,
+                "output_tokens": 20,
+                "total_tokens": 220,
+            },
+            12,
+        ),
+    ]
+
+
+def record(sid="r", **kwargs):
+    rows = kwargs.pop("rows", codex_rows())
+    return SessionRecord(
+        session_id=sid,
+        harness="codex",
+        model="custom",
+        timestamp="2026-12-01T00:00:00Z",
+        comparison_metrics=extract_comparison_metrics(rows, "codex"),
+        **kwargs,
+    )
+
+
+PRICES = {"custom": {"input": 8, "cache_read": 0.4, "output": 40}}
+
+
+def test_codex_own_usage_and_explicit_cache_prices():
+    r = record()
+    r.cost_usd = 999  # A reported number must not override list price.
+    row = compare_records([r], prices=PRICES)[0]
+    assert row["input_tokens"] == 200
+    assert row["list_price_usd"] == pytest.approx((40 * 8 + 160 * 0.4 + 20 * 40) / 1e6)
+    assert row["reported_usd"] is None
+    assert row["billed_usd"] is None
+    assert row["subscription_equivalent_usd"] is None
+
+
+def test_codex_long_context_is_priced_per_request():
+    prices = {
+        "custom": {
+            **PRICES["custom"],
+            "long_context_threshold": 90,
+            "long_context": {"input": 16, "cache_read": 0.8, "output": 60},
+        }
+    }
+    result = compare_records([record()], prices=prices)[0]
+    assert result["list_price_usd"] == pytest.approx((40 * 16 + 160 * 0.8 + 20 * 60) / 1e6)
+
+
+def test_root_rollup_counts_each_child_once_and_uses_wall_time():
+    root = record("root")
+    child = record("child", parent_session_id="root")
+    grandchild = record("grandchild", parent_session_id="child")
+    rows = compare_records([root, child, grandchild], roll_up=True, prices=PRICES)
+    assert len(rows) == 1
+    assert rows[0]["subagent_count"] == 2
+    assert rows[0]["input_tokens"] == 600
+    assert rows[0]["wall_seconds"] == 3
+    assert rows[0]["session_seconds"] == 9
+    assert rows[0]["list_price_usd"] == pytest.approx(3 * 0.001184)
+
+
+def test_unknown_cost_or_tokens_never_becomes_a_partial_total():
+    parent = record("root")
+    child = record("child", parent_session_id="root")
+    child.comparison_metrics["usage"]["model"] = "unpriced"
+    for sample in child.comparison_metrics["turn_usage"]:
+        sample["model"] = "unpriced"
+    row = compare_records([parent, child], roll_up=True, prices=PRICES)[0]
+    assert row["list_price_usd"] is None
+    child.comparison_metrics = None
+    row = compare_records([parent, child], roll_up=True, prices=PRICES)[0]
+    assert row["input_tokens"] is None
+    assert row["metrics_coverage"] == "1/2"
+
+
+def test_shared_quota_is_allocated_once_and_short_windows_are_ignored():
+    a, b = record("a"), record("b")
+    rows = compare_records([a, b], prices=PRICES, monthly_usd=200)
+    weekly = 200 * 12 * 7 / 365.25
+    assert sum(r["subscription_equivalent_usd"] for r in rows) == pytest.approx(0.02 * weekly)
+    assert rows[0]["subscription_equivalent_usd"] == pytest.approx(0.01 * weekly)
+    short = record(
+        rows=[
+            *codex_rows()[:2],
+            event(1, {"input_tokens": 100}, 10, window=300),
+            event(3, {"input_tokens": 200}, 12, window=300),
+        ]
+    )
+    assert (
+        compare_records([short], prices=PRICES, monthly_usd=200)[0]["subscription_equivalent_usd"]
+        is None
+    )
+
+
+def test_quota_reset_is_unknown_instead_of_charged_as_usage():
+    rows = codex_rows()
+    rows[-1]["payload"]["rate_limits"]["primary"]["resets_at"] = 10000
+    assert (
+        compare_records([record(rows=rows)], prices=PRICES, monthly_usd=200)[0][
+            "subscription_equivalent_usd"
+        ]
+        is None
+    )
+
+
+def test_gptme_billed_zero_and_cc_stream_usage_are_distinct():
+    gptme = [
+        {
+            "role": "assistant",
+            "timestamp": "2026-12-01T00:00:01Z",
+            "metadata": {
+                "model": "custom",
+                "cost": 0,
+                "usage": {"input_tokens": 100, "output_tokens": 20},
+            },
+        }
+    ]
+    metrics = extract_comparison_metrics(gptme, "gptme")
+    assert metrics["billed_usd"] == 0
+    cc = [
+        {
+            "type": "assistant",
+            "message": {
+                "id": "x",
+                "model": "custom",
+                "usage": {"input_tokens": 100, "output_tokens": 20},
+            },
+        }
+    ]
+    metrics = extract_comparison_metrics(cc + cc, "claude-code")
+    assert metrics["usage"]["input_tokens"] == 100
+    assert len(metrics["turn_usage"]) == 1
+    assert metrics["billed_usd"] is None
+
+
+def test_linkage_backfills_existing_records_and_both_parent_spellings(tmp_path):
+    root, child, grandchild = [
+        SessionRecord(session_id=n, harness="codex") for n in ("r", "c", "g")
+    ]
+    for rec, native, parent_key, parent in [
+        (root, "native-r", None, None),
+        (child, "native-c", "forked_from_id", "native-r"),
+        (grandchild, "native-g", "parent_thread_id", "native-c"),
+    ]:
+        path = tmp_path / f"rollout-{native}.jsonl"
+        meta = {"id": native}
+        if parent_key:
+            meta[parent_key] = parent
+        path.write_text(json.dumps({"type": "session_meta", "payload": meta}) + "\n")
+        rec.trajectory_path = str(path)
+    assert link_codex_parents([grandchild, root, child]) == {"c", "g"}
+    assert child.parent_session_id == "r"
+    assert grandchild.parent_session_id == "c"
+    assert link_codex_parents([root, child, grandchild]) == set()
+
+
+def test_compare_cli_json(tmp_path):
+    SessionStore(sessions_dir=tmp_path).append(record())
+    prices = tmp_path / "prices.json"
+    prices.write_text(json.dumps(PRICES))
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--sessions-dir",
+            str(tmp_path),
+            "compare",
+            "--since",
+            "all",
+            "--pricing",
+            str(prices),
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["sessions"][0]["list_price_usd"] == pytest.approx(0.001184)
+
+
+@pytest.mark.parametrize(
+    "prices",
+    [
+        {"x": {"input": -1}},
+        {"x": {"input": True}},
+        {"x": {"input": float("nan")}},
+        {"x": {"input": 1, "output": 1, "cache_read": 1, "long_context": {}}},
+    ],
+)
+def test_invalid_pricing_rejected(prices):
+    with pytest.raises(ValueError):
+        validate_prices(prices)
+
+
+def test_sync_links_and_comparison_report_end_to_end(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    day = logs / "2026" / "12" / "01"
+    day.mkdir(parents=True)
+    for native, parent in [("root", None), ("child", "root")]:
+        rows = codex_rows(native, parent)
+        path = day / f"rollout-2026-12-01T00-00-00-{native}.jsonl"
+        path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    runner = CliRunner()
+    store = tmp_path / "store"
+    args = [
+        "--sessions-dir",
+        str(store),
+        "sync",
+        "--harness",
+        "codex",
+        "--root",
+        f"codex={logs}",
+        "--since",
+        "all",
+        "--signals",
+    ]
+    first = runner.invoke(cli, args)
+    assert first.exit_code == 0, first.output
+    records = SessionStore(sessions_dir=store).load_all()
+    assert len(records) == 2
+    root = next(r for r in records if r.trajectory_path.endswith("root.jsonl"))
+    child = next(r for r in records if r.trajectory_path.endswith("child.jsonl"))
+    assert child.parent_session_id == root.session_id
+    assert child.comparison_metrics["usage"]["input_tokens"] == 200
+    prices = tmp_path / "prices.json"
+    prices.write_text(json.dumps(PRICES))
+    result = runner.invoke(
+        cli,
+        [
+            "--sessions-dir",
+            str(store),
+            "compare",
+            "--since",
+            "all",
+            "--roll-up",
+            "--pricing",
+            str(prices),
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    (row,) = json.loads(result.output)["sessions"]
+    assert row["input_tokens"] == 400
+    assert row["subagent_count"] == 1
+    assert runner.invoke(cli, args).exit_code == 0
+    assert len(SessionStore(sessions_dir=store).load_all()) == 2
+
+
+def test_missing_usage_is_unknown_even_with_tool_metrics():
+    r = record(rows=[{"type": "session_meta", "payload": {"originator": "codex_exec"}}])
+    assert compare_records([r], prices=PRICES)[0]["input_tokens"] is None
+
+
+def test_quota_gap_after_valid_increment_keeps_whole_estimate_unknown():
+    rows = codex_rows()
+    rows.append(event(5, {"input_tokens": 300, "output_tokens": 30}, 1, reset=10000))
+    assert (
+        compare_records([record(rows=rows)], prices=PRICES, monthly_usd=200)[0][
+            "subscription_equivalent_usd"
+        ]
+        is None
+    )
+
+
+def test_embedded_cc_child_usage_never_replaces_parent(tmp_path):
+    from gptme_session_records.signals import extract_from_path
+
+    parent = tmp_path / "parent.jsonl"
+    parent.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-01T00:00:00Z",
+                "message": {
+                    "id": "p",
+                    "model": "custom",
+                    "usage": {"input_tokens": 100, "output_tokens": 10},
+                    "content": [],
+                },
+            }
+        )
+        + "\n"
+    )
+    child_dir = tmp_path / "parent" / "subagents"
+    child_dir.mkdir(parents=True)
+    child_rows = [
+        {
+            "type": "assistant",
+            "timestamp": "2026-12-01T00:00:01Z",
+            "message": {
+                "id": "c",
+                "model": "cheap",
+                "usage": {"input_tokens": 20, "output_tokens": 2},
+                "content": [],
+            },
+        },
+        {
+            "type": "result",
+            "timestamp": "2026-12-01T00:00:02Z",
+            "usage": {"input_tokens": 20, "output_tokens": 2},
+        },
+    ]
+    (child_dir / "agent-c.jsonl").write_text("\n".join(json.dumps(r) for r in child_rows) + "\n")
+    result = extract_from_path(parent)
+    r = SessionRecord(
+        harness="claude-code", model="custom", comparison_metrics=result["comparison_metrics"]
+    )
+    rows = compare_records(
+        [r], prices={**PRICES, "cheap": {"input": 1, "cache_read": 0.1, "output": 2}}
+    )
+    assert rows[0]["input_tokens"] == 120
+    assert rows[0]["model"] == "custom"
+    assert rows[0]["subagent_count"] == 1
+    assert rows[0]["list_price_usd"] == pytest.approx((100 * 8 + 10 * 40 + 20 * 1 + 2 * 2) / 1e6)
+
+
+def test_codex_inherited_history_is_excluded_at_native_ordinal_boundary():
+    rows = codex_rows("child", "root")
+    rows[0]["payload"]["subagent_history_start_ordinal"] = 4
+    rows.insert(
+        2,
+        {
+            "type": "response_item",
+            "payload": {"type": "function_call", "name": "spawn_agent", "call_id": "inherited"},
+        },
+    )
+    rows.insert(
+        4,
+        {
+            "type": "response_item",
+            "payload": {"type": "function_call", "name": "view_image", "call_id": "own"},
+        },
+    )
+    for ordinal, row in enumerate(rows):
+        row["ordinal"] = ordinal
+    metrics = extract_comparison_metrics(rows, "codex")
+    assert metrics["tools"]["tool_calls"] == {"view_image": 1}
+    # Cumulative usage continues from 100 at the inherited boundary to 200.
+    assert metrics["usage"]["input_tokens"] == 100
+
+
+def test_codex_inherited_usage_can_reset_in_child():
+    rows = codex_rows("child", "root")
+    rows[0]["payload"]["subagent_history_start_ordinal"] = 3
+    rows[-1]["payload"]["info"]["total_token_usage"] = {
+        "input_tokens": 30,
+        "output_tokens": 3,
+        "total_tokens": 33,
+    }
+    for ordinal, row in enumerate(rows):
+        row["ordinal"] = ordinal
+    metrics = extract_comparison_metrics(rows, "codex")
+    assert metrics["usage"]["input_tokens"] == 30
+
+
+def test_embedded_child_is_not_also_counted_as_an_independent_import(tmp_path):
+    root = record("root")
+    child = record("child")
+    child.trajectory_path = str(tmp_path / "child.jsonl")
+    child_metrics = {**child.comparison_metrics, "trajectory_path": child.trajectory_path}
+    root.comparison_metrics["embedded_children"] = [child_metrics]
+    result = compare_records([root, child], prices=PRICES, roll_up=True)
+    assert len(result) == 1
+    assert result[0]["input_tokens"] == 400
+    assert result[0]["subagent_count"] == 1
+    assert result[0]["session_seconds"] == 6
+
+
+def test_known_missing_descendants_make_root_totals_unknown():
+    root = record("root", subagent_summary={"subagents_total": 2})
+    row = compare_records([root], roll_up=True, prices=PRICES)[0]
+    assert row["missing_subagent_count"] == 2
+    assert row["input_tokens"] is None
+    assert row["list_price_usd"] is None

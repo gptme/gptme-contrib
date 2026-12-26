@@ -1525,6 +1525,8 @@ def post_session(
         record_kwargs["gen_ms_total"] = gen_ms_total
     if tool_ms_total is not None:
         record_kwargs["tool_ms_total"] = tool_ms_total
+    if signals and isinstance(signals.get("comparison_metrics"), dict):
+        record_kwargs["comparison_metrics"] = signals["comparison_metrics"]
     if subagent_summary is not None:
         record_kwargs["subagent_summary"] = subagent_summary
     if wake_summary is not None:
