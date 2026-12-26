@@ -26,7 +26,7 @@ issue_comment (/gptme-resolve, OWNER/MEMBER/COLLABORATOR)
 | `loopback_forward.py` | Binds 127.0.0.1 inside the sandbox netns, relays to the proxy socket, then execs the agent. If the relay dies, connections are refused (fail closed). |
 | `patch_gate.py` | Deny-by-default patch parser. It accepts only mode-100644 text modify/add/delete and refuses `.git*`, `.github/`, symlinks, submodules, renames, binary or quoted paths, and lines smuggled past a hunk's count. |
 | `publish.py` | Trusted publisher. Trigger-derived metadata; refuses a dirty or off-base checkout, auth persisted in local config, URL rewrites, and its own code inside the checkout. Hooks are off and auth lives only in the push env. |
-| `jobs.py` | One CLI entry point per job: `generate` (bwrap preflight that refuses without a working sandbox, `git archive` export) and `publish` (artifact as bounded data, `base_sha` must equal `GITHUB_SHA`). |
+| `jobs.py` | One CLI entry point per job: `generate` (bwrap preflight that refuses without a working sandbox, `git archive` export with the repository's export attributes off) and `publish` (artifact as bounded data, `base_sha` must equal `GITHUB_SHA`). |
 | `agent-requirements.txt` | Hash-locked, wheels-only agent install (`gptme==0.39.0`, 79 pins), compiled from `agent-requirements.in` with `uv pip compile --generate-hashes --python-version 3.12 --python-platform x86_64-manylinux_2_39`. |
 | `resolve-workflow.template.yml` | The two-job workflow. Copy it into the target repository. |
 
@@ -51,7 +51,7 @@ unsandboxed fallback.
 
 ## Verification
 
-- `pytest scripts/github_isolated_resolver`: 145 passed, 1 skipped. No network,
+- `pytest scripts/github_isolated_resolver`: 153 passed, 1 skipped. No network,
   no model, temp Git repos and a local bare remote only. Most tests need `bwrap`
   and are skipped without it.
 - Live smoke (2026-12-14, private disposable repository, GitHub-hosted
@@ -64,7 +64,8 @@ unsandboxed fallback.
   without opening a second PR.
 
 Not yet exercised: the hash-locked install on a runner (the smoke installed
-unhashed `gptme==0.39.0`; the lock was verified locally on Python 3.12),
+unhashed `gptme==0.39.0`; all 79 locked wheels download with the workflow's pip
+flags for Python 3.12),
 self-hosted/ARC runners, and a trigger attempt from a non-member account.
 
 ## Limits

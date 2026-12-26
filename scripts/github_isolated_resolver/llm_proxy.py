@@ -78,8 +78,8 @@ INLINE_SOURCE_TYPES = frozenset({"base64", "text", "content"})
 def _refuse_url_sources(node: object) -> None:
     """Content ``source`` blocks other than inline data make the provider fetch something.
 
-    Only ``source`` objects are checked: a ``url`` key in a client tool's input is
-    data the provider does not fetch.
+    Only ``source`` objects are checked. The ``input`` of a ``tool_use`` block is
+    skipped: it is free-form data the provider does not fetch.
     """
     stack = [node]
     while stack:
@@ -90,7 +90,10 @@ def _refuse_url_sources(node: object) -> None:
                 not isinstance(src, dict) or src.get("type") not in INLINE_SOURCE_TYPES
             ):
                 raise ValueError("provider-fetched source not allowed")
-            stack.extend(cur.values())
+            is_tool_use = cur.get("type") == "tool_use"
+            stack.extend(
+                v for k, v in cur.items() if not (is_tool_use and k == "input")
+            )
         elif isinstance(cur, list):
             stack.extend(cur)
 

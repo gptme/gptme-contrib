@@ -75,22 +75,39 @@ def export_tree(checkout: Path, base_sha: str, dest: Path, home: Path) -> None:
 
     Fails closed on links that escape the tree (``filter="data"``): such a repo
     is refused rather than exported with links pointing at the runner.
+
+    The publisher applies the patch to a plain checkout, so ``export-subst`` and
+    ``export-ignore`` must not apply here. Only ``info/attributes`` overrides the
+    tree's own ``.gitattributes``, so the archive is made from an empty repository
+    that borrows the checkout's objects. The checkout itself is not changed.
     """
-    try:
-        archive = subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "archive",
-                "--format=tar",
-                base_sha,
-            ],
-            cwd=checkout,
-            env=safe_git_env(home),
+    env = safe_git_env(home)
+
+    def git(cwd: Path, *args: str, **extra_env: str) -> bytes:
+        return subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=cwd,
+            env={**env, **extra_env},
             capture_output=True,
             check=True,
         ).stdout
+
+    try:
+        objects = os.fsdecode(git(checkout, "rev-parse", "--git-path", "objects"))
+        with tempfile.TemporaryDirectory(prefix="isolated-resolver-export-") as tmp:
+            bare = Path(tmp)
+            git(bare, "init", "-q", "--bare", "--template=", ".")
+            (bare / "info").mkdir(exist_ok=True)
+            (bare / "info" / "attributes").write_text(
+                "* -export-subst -export-ignore\n"
+            )
+            archive = git(
+                bare,
+                "archive",
+                "--format=tar",
+                base_sha,
+                GIT_OBJECT_DIRECTORY=str((checkout / objects.rstrip("\n")).resolve()),
+            )
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tf:
             tf.extractall(dest, filter="data")
     except subprocess.CalledProcessError as err:

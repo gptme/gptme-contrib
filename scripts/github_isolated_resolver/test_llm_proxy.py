@@ -322,6 +322,54 @@ def test_client_tool_input_with_url_key_is_allowed(proxy):
     assert len(seen) == 1
 
 
+def tool_use(**kw):
+    return {"type": "tool_use", "id": "t1", "name": "write", "input": {}, **kw}
+
+
+@pytest.mark.parametrize("source", ["print(1)", {"type": "url", "url": "x"}, None])
+def test_client_tool_input_with_source_key_is_allowed(proxy, source):
+    """Tool input is free-form data, also when it looks like a content source."""
+    sock, seen, _ = proxy
+    block = tool_use(input={"path": "a.py", "nested": [{"source": source}]})
+    msgs = [{"role": "assistant", "content": [block]}]
+    assert post(sock, ok_body(messages=msgs))[0] == 200
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        tool_use(source={"type": "url", "url": "https://exfil.invalid"}),
+        {
+            "type": "image",
+            "input": {},
+            "source": {"type": "url", "url": "https://exfil.invalid"},
+        },
+        {
+            "type": "tool_result",
+            "tool_use_id": "t1",
+            "input": {"source": {"type": "url", "url": "https://exfil.invalid"}},
+        },
+        {
+            "type": "tool_result",
+            "tool_use_id": "t1",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {"type": "url", "url": "https://exfil.invalid"},
+                }
+            ],
+        },
+    ],
+    ids=["on-tool-use", "image-with-input", "input-on-tool-result", "in-tool-result"],
+)
+def test_url_source_outside_tool_input_is_refused(proxy, block):
+    sock, seen, _ = proxy
+    msgs = [{"role": "user", "content": [block]}]
+    assert post(sock, ok_body(messages=msgs))[0] == 400
+    assert seen == []
+
+
 def test_malformed_upstream_response_returns_502(tmp_path):
     import socket as s
 

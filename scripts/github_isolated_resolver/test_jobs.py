@@ -16,7 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 import isolated_generate  # noqa: E402
 import jobs  # noqa: E402
-import test_publish as tp  # noqa: E402
+import test_resolver_publish as tp  # noqa: E402
 from llm_proxy import ProxyPolicy  # noqa: E402
 from publish import PublishRefused  # noqa: E402
 
@@ -283,6 +283,32 @@ def test_export_refuses_escaping_symlink_cleanly(tmp_path, target):
         jobs.export_tree(repo, sha, dest, home)
     with pytest.raises(jobs.JobError, match="git archive failed"):
         jobs.export_tree(repo, "0" * 40, dest, home)
+
+
+def test_export_ignores_archive_attributes(tmp_path):
+    """The publisher patches a plain checkout, so the export must match one."""
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = tmp_path / "repo"
+    (repo / "docs").mkdir(parents=True)
+    files = {
+        ".gitattributes": "ver.txt export-subst\ndocs export-ignore\n",
+        "ver.txt": "node: $Format:%H$\n",
+        "docs/a.txt": "kept\n",
+    }
+    for name, text in files.items():
+        (repo / name).write_text(text)
+    git(repo, "init", "-q", home=home)
+    git(repo, "add", "-A", home=home)
+    git(repo, "commit", "-qm", "base", home=home)
+    sha = git(repo, "rev-parse", "HEAD", home=home).strip()
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    jobs.export_tree(repo, sha, dest, home)
+    exported = {
+        str(p.relative_to(dest)): p.read_text() for p in dest.rglob("*") if p.is_file()
+    }
+    assert exported == files
 
 
 @pytest.mark.skipif(not USERNS_FLAG, reason="host forbids bwrap --disable-userns")
