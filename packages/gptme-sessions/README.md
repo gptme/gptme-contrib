@@ -794,3 +794,39 @@ errors, not passes):
 ```bash
 cd packages/gptme-sessions && uv run python3 scripts/check_pi_compat.py
 ```
+
+
+### Repeatable ATIF adapter and search comparison
+
+`scripts/compare-atif-parity.py` (repository root) compares the native reader,
+native accounting extractors and maintained ATIF adapters on the same immutable
+local snapshots. It supports `claude-code`, `codex` and `antigravity-cli` manifests.
+It is an offline research command for #3891; it changes no parser selection,
+production index, native archive or ledger. The standalone script can import both
+reader and records packages without adding a records dependency to the reader.
+
+Use a Python 3.12+ environment with `atif[adapters,pydantic]==2.0.0`,
+`gptme-sessions` and `gptme-session-records` installed. A private JSON manifest is
+a list of objects with `harness`, absolute snapshot `path` and `expected_sha256`.
+Give each distinct source its own content-addressed path. Keep the manifest and
+snapshots outside git, including when several harness files share a basename.
+
+```bash
+python3 scripts/compare-atif-parity.py --manifest /private/snapshots/manifest.json \
+  --output /tmp/atif-parity-aggregate.json
+```
+
+The report contains counts, source hashes, usage counters, single-pass timing
+observations and CLI validation exits. It also compares eight fixed queries,
+globally and per harness, using the production FTS schema/tokenizer/renderer and
+search function. A visible-text ATIF flattening and an ATIF-with-reasoning control
+expose membership/ranking and row-identity differences. They are experimental
+views: an ATIF ordinal is not a native transcript citation. No transcript text or
+snippets enter the report; temporary indexes stay in a private temporary directory.
+Parser errors print their exception class only, since detailed errors may quote
+private records. A source change during the run fails the comparison.
+
+Timing fields have different interface costs and are not a controlled benchmark.
+Schema validation does not establish accounting, lineage or search fidelity.
+Run the comparison again after changing a reader or the installed ATIF version;
+retain native formats as the archive of record.

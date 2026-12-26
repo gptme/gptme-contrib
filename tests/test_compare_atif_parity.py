@@ -1,0 +1,113 @@
+"""Offline controls for the ATIF parity experiment; no real transcripts."""
+
+import hashlib
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("atif", reason="optional ATIF comparison dependency")
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "compare-atif-parity.py"
+
+
+@pytest.fixture
+def parity():
+    spec = importlib.util.spec_from_file_location("compare_atif_parity", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def manifest(tmp_path):
+    source = tmp_path / "rollout.jsonl"
+    rows = [
+        {
+            "type": "session_meta",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "payload": {
+                "id": "synthetic",
+                "originator": "codex_cli_rs",
+                "cwd": "/example",
+            },
+        },
+        {
+            "type": "response_item",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "pytest PRIVATE_SENTINEL"}],
+            },
+        },
+        {
+            "type": "response_item",
+            "timestamp": "2026-01-01T00:00:02Z",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Visible reply."}],
+            },
+        },
+    ]
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    path = tmp_path / "manifest.json"
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "harness": "codex",
+                    "path": str(source),
+                    "expected_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                }
+            ]
+        )
+    )
+    return path, source
+
+
+def test_real_adapters_and_fts_keep_report_content_free(parity, tmp_path):
+    path, _ = manifest(tmp_path)
+    report = parity.run(path)
+    assert len(report["rows"]) == 1
+    assert len(report["searches"]) == 16
+    assert report["rows"][0]["atif_validate_exit"] == 0
+    query = next(
+        r
+        for r in report["searches"]
+        if r["harness"] == "all" and r["query"] == "pytest"
+    )
+    assert query["native_sessions"] == query["atif_sessions"] == 1
+    serialized = json.dumps(report)
+    assert "PRIVATE_SENTINEL" not in serialized
+    assert str(tmp_path) not in serialized
+
+
+def test_changed_snapshot_is_rejected_before_comparison(parity, tmp_path):
+    path, source = manifest(tmp_path)
+    source.write_text(source.read_text() + "\n")
+    with pytest.raises(ValueError, match="Snapshot hash differs"):
+        parity.run(path)
+
+
+def test_parser_failure_does_not_quote_private_record(
+    parity, tmp_path, monkeypatch, capsys
+):
+    def fail(_manifest):
+        raise ValueError("PRIVATE_SENTINEL from a malformed transcript")
+
+    monkeypatch.setattr(parity, "run", fail)
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(
+        sys, "argv", [str(SCRIPT), "--manifest", "unused", "--output", str(output)]
+    )
+    with pytest.raises(SystemExit) as exc:
+        parity.main()
+    assert "ValueError" in str(exc.value)
+    assert "PRIVATE_SENTINEL" not in str(exc.value)
+    captured = capsys.readouterr()
+    assert "PRIVATE_SENTINEL" not in captured.out + captured.err
+    assert not output.exists()
