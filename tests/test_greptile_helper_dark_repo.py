@@ -61,3 +61,13 @@ def test_trigger_posts_nothing_in_a_dark_repo(
     assert result.returncode == 0, f"stderr: {result.stderr}"
     assert bool(gh_log) is posts, result.stdout
     assert ("not reviewing gptme/gptme" in result.stdout) is not posts
+
+    env = {"GREPTILE_AVAILABILITY_FILE": str(avail_file)}
+    if review_exists:
+        check = _run_helper("check", fixture, extra_env=env)
+        assert check.returncode == (0 if posts else 1), check.stderr
+    # The merge gate reads the status, so a pause must not change it.
+    status = _run_helper("status", fixture, extra_env=env)
+    assert status.stdout.strip() == (
+        "needs-re-review" if review_exists else "awaiting-initial-review"
+    )

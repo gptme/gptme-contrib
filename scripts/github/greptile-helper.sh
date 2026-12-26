@@ -9,7 +9,8 @@
 #
 # Exit codes for 'check':
 #   0 = safe to trigger (re-review needed: new commits since the last Greptile review)
-#   1 = skip: no review yet (awaiting Greptile auto-review), or re-review trigger in-flight
+#   1 = skip: no review yet (awaiting Greptile auto-review), re-review trigger in-flight,
+#       or Greptile is not reviewing this repo now (see GREPTILE_AVAILABILITY_FILE)
 #   2 = skip: reviewed by greptile-apps[bot], and no new commits since review (or ceiling hit)
 #   3 = api error (fail-safe = skip)
 #
@@ -841,7 +842,7 @@ _our_trigger_status() {
 # unset/missing/unparseable, the repo is absent from it, or it is still dark.
 # The file is written by scripts/monitoring/greptile-repo-darkness.py
 # --record-state as {"repos": {"<repo>": {"status": "dark"|"responding",
-# "since": "<iso8601>"}, ...}}.
+# "since": "<iso8601>", "checked_at": "<iso8601>"}, ...}}.
 _repo_recovery_since() {
     [ -n "$GREPTILE_AVAILABILITY_FILE" ] && [ -f "$GREPTILE_AVAILABILITY_FILE" ] || return 0
     python3 - "$GREPTILE_AVAILABILITY_FILE" "$REPO" <<'PY' 2>/dev/null
@@ -936,6 +937,10 @@ check)
             # bypassed this guard, causing re-triggers every 15+ min with zero new commits.
             if [ "$trigger_status" != "stale-acked" ] && _no_new_commit_since_our_last_trigger "$reviewed_at"; then
                 exit 2  # Nothing pushed since our last in-cycle trigger — treat as up-to-date.
+            fi
+            if _repo_is_dark; then
+                echo "  [greptile] Greptile is not reviewing $REPO at the moment ($GREPTILE_AVAILABILITY_FILE). Skipping." >&2
+                exit 1
             fi
             exit 0  # Re-review needed
         fi
