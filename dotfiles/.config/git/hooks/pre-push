@@ -931,7 +931,7 @@ if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
     # Publication evidence applies to immutable objects, not local ancestry
     # overrides. Only the optional upstream availability check forbids fetching:
     # the existing patch scan may need promised blobs to inspect pushed text.
-    export GIT_NO_REPLACE_OBJECTS=1
+    export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
     _text_public=()
     while IFS= read -r _ref; do
         _text_public+=("$_ref")

@@ -331,14 +331,21 @@ def test_public_tip_need_not_have_a_local_tracking_ref(tmp_path: Path):
     )
 
 
-def test_public_exclusions_ignore_local_replacement_ancestry(tmp_path: Path):
+@pytest.mark.parametrize("override", ["replace", "graft"])
+def test_public_exclusions_ignore_local_replacement_ancestry(
+    tmp_path: Path, override: str
+):
     repo = _repo(tmp_path)
     base = _git(repo, "rev-parse", "HEAD")
     private = _commit(repo, "BADWORD\n", "fix: unpublished work")
     tree = _git(repo, "rev-parse", "HEAD^{tree}")
     public = _git(repo, "commit-tree", tree, "-p", base, "-m", "public side branch")
     replacement = _git(repo, "commit-tree", tree, "-p", private, "-m", "local ancestry")
-    _git(repo, "replace", public, replacement)
+    if override == "replace":
+        _git(repo, "replace", public, replacement)
+    else:
+        (repo / ".git" / "info").mkdir(exist_ok=True)
+        (repo / ".git" / "info" / "grafts").write_text(f"{public} {private}\n")
     result = _push(
         tmp_path,
         repo,
