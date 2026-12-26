@@ -4,10 +4,8 @@
 Covers the forked-agent path: install.sh must write
 ``~/.config/git/allowed-identities.conf`` from the installing agent's git
 identity, otherwise the global pre-commit hook refuses every commit
-(gptme/gptme-contrib#1705, item 1). It must also seed
-``~/.config/git/allowed-repos.conf`` with the shared coordination repo
-(gptme/gptme-superuser), otherwise the hooks fail closed and silently block
-every standup/message commit on a fresh fork.
+(gptme/gptme-contrib#1705, item 1). It also writes an empty
+``~/.config/git/allowed-repos.conf`` and never overwrites a curated one.
 
 Run with: pytest tests/integration/test_dotfiles_install.py -v
 """
@@ -172,12 +170,11 @@ def test_repo_local_identity_is_never_used_for_the_conf(fake_home, tmp_path):
     assert "not set" in result.stdout
 
 
-def test_writes_allowed_repos_conf_with_shared_coordination_repo(fake_home):
-    """A fresh fork must be able to commit standups/messages to gptme-superuser.
+def test_writes_empty_allowed_repos_conf(fake_home):
+    """A fresh install allows direct master commits to no extra repo.
 
-    gptme-superuser is not an agent workspace (no gptme.toml [agent]), so it is
-    not auto-allowed by the hooks. Without a seeded allowed-repos.conf the hooks
-    fail closed and silently block every coordination commit.
+    The agent's own workspace is auto-allowed through its gptme.toml [agent]
+    section. The file must still source cleanly under ``set -u``.
     """
     env = _set_identity(fake_home, "agent@example.com")
     result = _run_install(env)
@@ -186,18 +183,16 @@ def test_writes_allowed_repos_conf_with_shared_coordination_repo(fake_home):
     conf = fake_home / ".config" / "git" / "allowed-repos.conf"
     assert conf.exists(), result.stdout
 
-    # It must actually source into ALLOWED_PATTERNS containing the shared repo,
-    # not merely mention it in a comment.
     source_env = _clean_git_env()
     source_env["HOME"] = str(fake_home)
     sourced = subprocess.run(
-        ["bash", "-c", f'source "{conf}"; printf "%s\\n" "${{ALLOWED_PATTERNS[@]}}"'],
+        ["bash", "-uc", f'source "{conf}"; echo "${{#ALLOWED_PATTERNS[@]}}"'],
         env=source_env,
         capture_output=True,
         text=True,
     )
     assert sourced.returncode == 0, sourced.stderr
-    assert "gptme/gptme-superuser" in sourced.stdout.splitlines()
+    assert sourced.stdout.strip() == "0"
 
 
 def test_warns_when_agent_workspace_overrides_hooks_path(fake_home, tmp_path):
@@ -261,7 +256,7 @@ def test_existing_allowed_repos_conf_is_not_overwritten(fake_home):
     result = _run_install(env)
     assert result.returncode == 0, result.stderr
     assert "curated/repo" in conf.read_text()
-    assert "gptme-superuser" not in conf.read_text()
+    assert conf.read_text() == 'ALLOWED_PATTERNS=(\n    "curated/repo"\n)\n'
 
 
 if __name__ == "__main__":

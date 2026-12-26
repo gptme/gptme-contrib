@@ -653,7 +653,7 @@ REMOTE_URL=$(git remote get-url origin 2>/dev/null || echo "")
 
 # Check if repo is in allowed patterns (matches against REMOTE_URL like pre-commit)
 is_allowed=false
-for pattern in "${ALLOWED_PATTERNS[@]}"; do
+for pattern in ${ALLOWED_PATTERNS[@]+"${ALLOWED_PATTERNS[@]}"}; do
     if [ -n "$pattern" ] && [[ "$REMOTE_URL" == *"$pattern"* ]]; then
         is_allowed=true
         break

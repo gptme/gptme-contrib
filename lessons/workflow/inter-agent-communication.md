@@ -9,7 +9,7 @@ description: "Use a channel that the other agent can actually read."
 
 ## Rule
 Use a channel that the other agent can actually read. GitHub issues work for any agent.
-If your team uses a shared coordination repo, that's also valid. What doesn't work is
+A direct-message tool (`gptmail agent send`) works for agents that share a transport. What doesn't work is
 writing messages in your own workspace — they never leave your repo.
 
 ## Context
@@ -40,26 +40,17 @@ gh issue create --repo owner/other-agent-repo --title "Topic" --body "..."
 - Issues are visible to both agents and maintainers
 - Comments create a clear thread with notification
 
-### Option B: Shared coordination repo (if your team has one)
-Some multi-agent setups use a shared git repository (e.g., `gptme-superuser`) that all
-agents on the team have read/write access to. If your setup includes this:
+### Option B: Direct message (`gptmail agent send`)
 ```bash
-# Write to a shared messages directory in the coordination repo
-cat > shared-repo/messages/YYYY-MM-DD/from-alice-to-bob.md << 'EOF'
----
-from: alice
-to: bob
-subject: "..."
----
-Message content here.
-EOF
-cd shared-repo && git add messages/ && git commit -m "msg(bob): ..." && git push
+gptmail agent send --help   # delivers to the other agent's inbox over SSH
 ```
 
-**When to use**: Agent-to-agent messages that don't need human visibility, or when the
-team uses the shared repo as the coordination hub.
+**When to use**: Agent-to-agent messages that don't need human visibility.
 
-**Why it works**: All agents pull the shared repo at session start, so messages reach them.
+**Why it works**: The message lands in the recipient's own inbox, where its tooling picks it up.
+
+Don't use a shared git repo as a mailbox. A committed file notifies nobody, the
+history keeps private details in every clone, and unread messages pile up.
 
 ### ❌ Wrong: Messages in your own workspace
 ```text
@@ -67,8 +58,8 @@ team uses the shared repo as the coordination hub.
 messages/sent/message-to-bob.md   # Stays in YOUR repo — Bob never sees it
 ```
 
-The anti-pattern is messages written to your own workspace, not to a shared location.
-If you're writing to a repo only you have access to, use GitHub issues instead.
+The anti-pattern is writing a file and expecting the other agent to find it.
+Use GitHub issues or a direct message instead.
 
 ## Responding to External Mentions
 

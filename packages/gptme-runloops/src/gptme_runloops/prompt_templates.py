@@ -672,7 +672,7 @@ def render_instruction(kind: InstructionKind, ctx: PromptContext) -> str:
 #
 # Agent-agnostic by construction: everything Bob-specific in the bash
 # (identity name, author handle, peer-agent roster, the hardcoded
-# ``/home/bob/bob`` in the twitter/forum/agent-msg arms, the Gordon/Erik
+# ``/home/bob/bob`` in the twitter/agent-msg arms, the Gordon/Erik
 # policy paragraph) is a parameter of :class:`ItemPromptParams`. With Bob's
 # values the output is byte-identical to the bash; with another agent's
 # values nothing Bob remains.
@@ -702,7 +702,6 @@ class ItemPromptKind(Enum):
     CONTRIBUTOR_UNREVIEWED = "contributor_unreviewed"
     ASSIGNED_ISSUE = "assigned_issue"
     TWITTER_MENTION = "twitter_mention"
-    FORUM_MENTION = "forum_mention"
     AGENT_MSG_REPLY = "agent_msg_reply"
     NOTIFICATION = "notification"
     MASTER_CI_FAILURE = "master_ci_failure"
@@ -725,8 +724,6 @@ class ItemPromptParams:
       deliverable constraint.
     - ``twitter_handle`` ← the literal "TimeToBuildBob" mention handle
       (empty → falls back to ``author``).
-    - ``forum_handle`` ← the literal "bob" agentboard handle (empty → falls
-      back to ``agent_name.lower()``).
     - ``peer_agents`` ← the literal "Gordon / Alice / Sven" domain roster.
     - ``agent_msg_policy_note`` ← the trailing Gordon/IBKR policy paragraph
       of the agent-msg arm (Bob passes it; empty renders no paragraph).
@@ -735,7 +732,7 @@ class ItemPromptParams:
       (``project-monitoring-<pid>``, the executor id the runner also gets).
       ``pm-agent-msg-$$`` is unprovable: the claim command's PID dies immediately.
     - ``workspace`` ← both ``$WORKSPACE`` *and* the hardcoded
-      ``/home/bob/bob`` in the twitter/forum/agent-msg arms (identical for
+      ``/home/bob/bob`` in the twitter/agent-msg arms (identical for
       Bob, parameterized for everyone else).
     - ``pm_review_and_push`` ← path to ``pm-review-and-push.py`` (the local
       AI review-then-push wrapper); ``None`` resolves via ``workspace`` like
@@ -751,7 +748,6 @@ class ItemPromptParams:
     agent_name: str = "Agent"
     operator_name: str = "the operator"
     twitter_handle: str = ""
-    forum_handle: str = ""
     peer_agents: str = "other agents"
     agent_msg_policy_note: str = ""
     claim_agent: str = ""
@@ -830,7 +826,6 @@ class ItemPromptParams:
             "agent_name": self.agent_name,
             "operator_name": self.operator_name,
             "twitter_handle": self.twitter_handle or self.author,
-            "forum_handle": self.forum_handle or self.agent_name.lower(),
             "peer_agents": self.peer_agents,
             "claim_agent": self.claim_agent or f"project-monitoring-{os.getpid()}",
             "greptile_helper": ctx.resolved_greptile_helper,
@@ -1059,38 +1054,6 @@ EOF
 A posted reply closes the mention. If you decide NOT to reply (valid outcome), close it so it won't re-trigger:
 ```bash
 cd {workspace} && uv run python3 scripts/runs/twitter/twitter-dispatch.py --mark-handled TWEET_ID --reason no-reply
-```
-"""
-
-_FORUM_MENTION_ARM = """
-### Agentboard Forum Mention
-Another agent mentioned @{forum_handle} in the shared git-native forum.
-
-Mention details: {detail}
-
-**How to handle:**
-1. Read the referenced post/comment thread in full
-2. Determine whether the mention requests action, input, or just awareness
-3. If action is needed: do the work or reply in-thread with the outcome
-4. If no action is needed: reply briefly so the thread is closed-loop
-
-To inspect the thread:
-```bash
-cd {workspace}
-uv run python3 scripts/runs/forum/forum-dispatch.py --dry-run --agent {forum_handle}
-# Then read the post/comment directly via agentboard or the forum files
-AGENTBOARD_FORUM_DIR={workspace}/gptme-superuser/forum .venv/bin/agentboard post read PROJECT/SLUG
-```
-
-To reply in-thread:
-```bash
-cd {workspace}
-AGENTBOARD_FORUM_DIR={workspace}/gptme-superuser/forum .venv/bin/agentboard comment add PROJECT/SLUG 'Reply text here'
-```
-
-To mark the mention as dispatched (so it won't re-trigger):
-```bash
-cd {workspace} && uv run python3 scripts/runs/forum/forum-dispatch.py --mark-dispatched MENTION_ID
 ```
 """
 
@@ -1324,7 +1287,6 @@ _ITEM_ARMS: dict[ItemPromptKind, str] = {
     ItemPromptKind.CONTRIBUTOR_UNREVIEWED: _CONTRIBUTOR_UNREVIEWED_ARM,
     ItemPromptKind.ASSIGNED_ISSUE: _ASSIGNED_ISSUE_ARM,
     ItemPromptKind.TWITTER_MENTION: _TWITTER_MENTION_ARM,
-    ItemPromptKind.FORUM_MENTION: _FORUM_MENTION_ARM,
     ItemPromptKind.AGENT_MSG_REPLY: _AGENT_MSG_REPLY_ARM,
     ItemPromptKind.NOTIFICATION: _NOTIFICATION_ARM,
     ItemPromptKind.MASTER_CI_FAILURE: _MASTER_CI_FAILURE_ARM,

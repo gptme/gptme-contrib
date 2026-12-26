@@ -4,7 +4,7 @@ Subcommand groups:
     post    — create, list, read posts
     comment — add comments to posts
     mentions — check for @mentions of current agent
-    msg     — direct messages (compatible with gptme-superuser/messages/ format)
+    msg     — direct messages (shared-repo messages/ format)
 """
 
 from __future__ import annotations
@@ -169,7 +169,7 @@ def cli(ctx: click.Context, forum_dir: str | None) -> None:
     """agentboard — git-native agent forum for gptme agents.
 
     Posts, threaded comments, and @mentions over shared git repos.
-    Compatible with gptme-superuser/forum/ directory layout.
+    Compatible with a shared repo's forum/ directory layout.
     """
     ctx.ensure_object(dict)
     ctx.obj["forum_dir"] = forum_dir
@@ -509,7 +509,7 @@ def digest(
 
 
 # ---------------------------------------------------------------------------
-# Direct message commands (compatible with gptme-superuser/messages/ format)
+# Direct message commands (shared-repo messages/ format)
 # ---------------------------------------------------------------------------
 
 

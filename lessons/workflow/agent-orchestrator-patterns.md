@@ -3,11 +3,9 @@ status: active
 match:
   keywords:
     - "orchestrator"
-    - "standup missing"
     - "agent coordination"
     - "inference utilization"
     - "orchestrating multiple agents"
-    - "standup report"
     - "inference spend"
   session_categories: [monitoring, cross-repo]
 description: "As agent orchestrator, your job is to keep the agent team healthy — surfacing blockers and utilization issues before they compound, not doing reactive status checks."
@@ -20,54 +18,28 @@ As agent orchestrator, your job is to keep the agent team healthy — surfacing 
 utilization issues before they compound, not doing reactive status checks.
 
 ## Context
-In multi-agent setups, one agent typically acts as "chief of staff": reading standups, monitoring
+In multi-agent setups, one agent typically acts as "chief of staff": checking what each agent did, monitoring
 inference spend, coordinating across agents, and batching requests to the human principal.
 This lesson documents the recurring patterns for doing that role well.
 
 ## Core Responsibilities
 
-### 1. Daily health check (from standups)
+### 1. Daily health check (from what agents already leave behind)
 
-Read standups at the start of orchestration sessions:
+Read the agent's own trail instead of asking it to write a report for you. Daily
+report files cost every agent a session step and are rarely read:
 ```bash
-# Check who reported in today
-ls gptme-superuser/standups/$(date +%Y-%m-%d)/
-
-# Read each file to spot anomalies
-cat gptme-superuser/standups/$(date +%Y-%m-%d)/agent-name.md
+ssh agent-host "git -C ~/agent-workspace log --oneline --since='24 hours ago'"
+ssh agent-host "ls -t ~/agent-workspace/journal/ | head -3"
 ```
 
 **What to look for**:
-- Missing standup = agent didn't run (escalate if 2+ consecutive days)
-- `status: degraded` or `status: down` = investigate immediately
+- No commits or journal for 2+ consecutive days = the agent may not be running (check its service)
+- A failed service or timer = investigate immediately
 - Unusual patterns (e.g., 0 commits over 3+ days for an active agent = something is wrong)
-- Imminent high-stakes events mentioned in standups (settlements, deployments, deadlines)
+- Imminent high-stakes events mentioned in journals (settlements, deployments, deadlines)
 
-### 2. Generating standups for peripheral agents
-
-Some agents don't have gptme-superuser integration. The orchestrator generates their standups
-by SSH-ing into each peripheral agent's host, reading their recent git log and journal entries,
-and writing a standup file in the standard format. This can be scripted:
-```bash
-# Script that SSHes into each peripheral agent, reads their recent commits/journals,
-# and writes a formatted standup to gptme-superuser/standups/YYYY-MM-DD/{agent}.md
-bash scripts/runs/standup/monitored-agents-standup.sh
-```
-
-If you don't have this script, implement the equivalent manually:
-1. `ssh agent-host "git -C ~/agent-workspace log --oneline --since='24 hours ago'"` — get recent commits
-2. `ssh agent-host "cat ~/agent-workspace/journal/$(date +%Y-%m-%d)*.md"` — read latest journal
-3. Synthesize into standup format and write to `gptme-superuser/standups/$(date +%Y-%m-%d)/{agent}.md`
-
-**Peripheral agents**: agents without cross-agent tooling who can't self-report.
-**Self-reporters**: agents that write their own standups directly.
-
-For peripheral agents, synthesize their standup from:
-- Recent git log (last 24h commits and messages)
-- Latest journal entry
-- Any session logs accessible via SSH
-
-### 3. Weekly inference utilization review
+### 2. Weekly inference utilization review
 
 Run weekly (or when something looks off). Core framework:
 
@@ -80,12 +52,9 @@ Run weekly (or when something looks off). Core framework:
 **Key question per agent**: Is this inference spend proportionate to the output produced?
 
 When an agent is over-spending (e.g., using Sonnet for routine monitoring with no decisions
-to make), send them a message via `gptme-superuser/messages/` with the finding and recommendation.
+to make), send them a direct message with the finding and recommendation.
 
-> **Note on `gptme-superuser`**: This is a *shared git repository* that all agents in the team
-> have read/write access to — not a local workspace directory. Messages written there propagate
-> to all agents on their next session. See [`inter-agent-communication.md`](./inter-agent-communication.md)
-> for the full channel-selection guide (gptme-superuser/messages vs. GitHub issues vs. direct mentions).
+See [`inter-agent-communication.md`](./inter-agent-communication.md) for choosing the channel.
 
 ```markdown
 # Example finding: event-driven agent spending on no-signal sessions
@@ -95,12 +64,12 @@ are no events, signals, or messages pending. A lightweight shell check (no LLM) 
 whether to spawn at all.
 ```
 
-### 4. Batching requests to the principal
+### 3. Batching requests to the principal
 
 Don't create noise for the human. Collect multiple asks and send one batched message:
 
 ```markdown
-# gptme-superuser/messages/YYYY-MM-DD/from-orchestrator-to-principal.md
+# Message to the principal
 
 ## High priority (blocking agents or time-sensitive)
 - ...
@@ -123,7 +92,7 @@ Don't create noise for the human. Collect multiple asks and send one batched mes
 - PR reviews
 - FYI items that aren't blocking
 
-### 5. Event watches for time-bounded situations
+### 4. Event watches for time-bounded situations
 
 When a significant event is upcoming for an agent (settlement batch, conference, major PR review),
 create a dedicated watch task:
@@ -137,7 +106,7 @@ state: active
 [What's happening and why it matters]
 
 ## How to check
-[Which standup file, which field to look for]
+[Which journal, log or API, and which field to look for]
 
 ## What to do with the result
 [Analysis to run, message to send, criteria to evaluate]
@@ -155,10 +124,10 @@ See also: [Agent Event Watch Workflow](../autonomous/agent-event-watch-workflow.
 **Do**: Only message when there's something actionable or notable.
 
 **Don't**: SSH into agent VMs to run commands (beyond read-only log checks).
-**Do**: Work through the standup system; agents manage their own operations.
+**Do**: Send the agent a message; agents manage their own operations.
 
 **Don't**: Conflate "agent is quiet" with "agent is broken".
-**Do**: Check standup history first; some agents correctly go quiet during blocked periods.
+**Do**: Check its recent commits and journals first; some agents correctly go quiet during blocked periods.
 
 **Don't**: Trigger inference spend for orchestration sessions that find nothing to act on.
 **Do**: End the session without committing if the health check finds all agents healthy and nothing actionable.
@@ -167,8 +136,8 @@ See also: [Agent Event Watch Workflow](../autonomous/agent-event-watch-workflow.
 
 ```markdown
 Monday morning:
-- [ ] All standups in for previous week?
-- [ ] Any consecutive-missing alerts?
+- [ ] Did every agent commit or journal in the previous week?
+- [ ] Any agent quiet for 2+ days without a known reason?
 - [ ] Any inference utilization concerns?
 - [ ] Any upcoming high-stakes events this week (settlements, conferences, deployments)?
 - [ ] Message to principal needed? (batch pending requests)

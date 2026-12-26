@@ -210,14 +210,9 @@ install_allowed_identities() {
 # Both hooks source ~/.config/git/allowed-repos.conf and, on a repo whose remote
 # matches none of ALLOWED_PATTERNS (and which is not an auto-detected agent
 # workspace), fail closed — refusing the commit/push. The agent's own workspace
-# is auto-allowed via its gptme.toml [agent] section, but the SHARED coordination
-# repo (gptme-superuser: standups, cross-agent messages, task updates) is not a
-# workspace and is not covered by any built-in default. So without this file a
-# fresh fork silently blocks every standup/message commit — and because that
-# failure happens *inside* the standup/message automation, the agent looks
-# healthy while its coordination commits pile up staged-but-uncommitted.
-# Mirror install_allowed_identities: seed the shared repo, never clobber a
-# curated file.
+# is auto-allowed via its gptme.toml [agent] section, so the list starts empty:
+# write the file so there is an obvious place to add a repo, and never clobber a
+# curated one.
 install_allowed_repos() {
     local conf="$HOME/.config/git/allowed-repos.conf"
 
@@ -234,12 +229,10 @@ install_allowed_repos() {
         echo "# against the full remote URL. Your own workspace is auto-allowed via its"
         echo "# gptme.toml [agent] section, so it does not need listing here."
         echo "ALLOWED_PATTERNS=("
-        echo "    # Shared cross-agent coordination repo (standups, messages, task updates)."
-        echo "    # Direct master writes are required — a missing standup is a failure signal."
-        printf '    %q\n' "gptme/gptme-superuser"
+        echo "    # \"owner/repo\""
         echo ")"
     } >"$conf"
-    echo -e "${GREEN}✓${NC} Wrote allowed-repos.conf (seeded gptme/gptme-superuser)"
+    echo -e "${GREEN}✓${NC} Wrote allowed-repos.conf (empty list)"
 }
 
 # --- Main installation ---
@@ -270,7 +263,7 @@ warn_or_chain_local_hooks_override
 # Ensure the hook's identity allowlist covers this agent (no-op for Bob)
 install_allowed_identities
 
-# Ensure the shared coordination repo is on the direct-master allowlist
+# Ensure there is a direct-master allowlist to edit
 install_allowed_repos
 
 # Set up template directory for pre-commit (create if needed)
@@ -295,6 +288,6 @@ echo ""
 echo "If a repo sets core.hooksPath locally (prek does this), global hooks do not run."
 echo "Chain them with: $DOTFILES_DIR/chain-global-hooks.sh /path/to/repo"
 echo ""
-echo "Seeded allowed-repos.conf (gptme/gptme-superuser) and allowed-identities.conf"
+echo "Seeded allowed-repos.conf (empty) and allowed-identities.conf"
 echo "under \$HOME/.config/git/. Add more repos where direct master commits/pushes"
 echo "are permitted, or more commit identities, by editing those files."
