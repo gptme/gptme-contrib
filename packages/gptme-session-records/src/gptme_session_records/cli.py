@@ -1768,6 +1768,12 @@ def annotate(
 
         # Resolve by prefix — short IDs like "a1b2" are common; IDs are lowercase hex
         matches = match_session_id(records, session_id)
+        if not any(r.session_id == session_id for r in matches) and any(
+            r.session_id == session_id for r in store.load_all(include_archives=True)
+        ):
+            raise click.ClickException(
+                f"Session {session_id!r} is in a rotated archive and cannot be annotated."
+            )
         if not matches:
             raise click.ClickException(
                 f"No session found with ID prefix {session_id!r}. "
@@ -3931,6 +3937,12 @@ def stamp_attempt_kind(ctx: click.Context, session_id: str, attempt_kind: str) -
     # post_session() ran twice), and stamp_attempt_kind is designed to stamp
     # all of them; resolve_session_record_prefix would falsely raise on those.
     matches = match_session_id(records, session_id)
+    if not any(r.session_id == session_id for r in matches) and any(
+        r.session_id == session_id for r in store.load_all(include_archives=True)
+    ):
+        raise click.ClickException(
+            f"Session {session_id!r} is in a rotated archive and cannot be stamped."
+        )
     unique_ids = list(dict.fromkeys(r.session_id for r in matches))
     if not unique_ids:
         raise click.ClickException(

@@ -179,3 +179,36 @@ def test_cli_stamp_ambiguous_prefix_raises(tmp_path: Path) -> None:
     )
     assert result.exit_code != 0
     assert "Ambiguous" in result.output
+
+
+def test_archived_exact_id_is_not_shadowed_by_active_prefix_match(tmp_path) -> None:
+    """annotate and stamp-attempt-kind must not silently mutate abcd1234 when abcd is archived."""
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(SessionRecord(session_id="abcd1234", harness="claude-code", outcome="productive"))
+    archive_path = tmp_path / "session-records-archive-2026-01.jsonl"
+    archive_path.write_text(
+        SessionRecord(session_id="abcd", harness="claude-code", outcome="productive").to_json()
+        + "\n"
+    )
+
+    runner = CliRunner()
+    res_annotate = runner.invoke(
+        cli,
+        ["--sessions-dir", str(tmp_path), "annotate", "abcd", "--outcome", "noop"],
+    )
+    assert res_annotate.exit_code != 0
+    assert "rotated archive" in res_annotate.output
+
+    res_stamp = runner.invoke(
+        cli,
+        ["--sessions-dir", str(tmp_path), "stamp-attempt-kind", "abcd", "infra_retry"],
+    )
+    assert res_stamp.exit_code != 0
+    assert "rotated archive" in res_stamp.output
+
+    # Active record must remain untouched.
+    active = store.load_all()
+    assert len(active) == 1
+    assert active[0].session_id == "abcd1234"
+    assert active[0].outcome == "productive"
+    assert active[0].attempt_kind is None
