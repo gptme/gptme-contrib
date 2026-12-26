@@ -771,12 +771,22 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     return normalized
 
 
+def _codex_rejection(entry: dict) -> str | None:
+    """Why Codex could not run a command, or None if *entry* does not say so.
+
+    A script may print its own ``rejected`` rows. Codex's reason starts with the
+    name of the tool: ``exec_command failed: ...``.
+    """
+    reason = entry.get("reason") if entry.get("status") == "rejected" else None
+    return reason if isinstance(reason, str) and re.match(r"\w+ failed\b", reason) else None
+
+
 def _is_codex_result(entry: object) -> bool:
     """Whether an array entry is a command result, and not JSON a script printed."""
     if not isinstance(entry, dict):
         return False
-    if entry.get("status") == "rejected":
-        return "reason" in entry
+    if _codex_rejection(entry) is not None:
+        return True
     result = entry.get("value") if entry.get("status") == "fulfilled" else entry
     return isinstance(result, dict) and "chunk_id" in result and "output" in result
 
@@ -803,10 +813,10 @@ def _codex_output_text(output: object) -> tuple[str, bool]:
             if not isinstance(chunk, dict):
                 lines.append(raw)
                 continue
-            if chunk.get("status") == "rejected" and "reason" in chunk:
+            rejection = _codex_rejection(chunk)
+            if rejection is not None:
                 # The command could not run at all, so there is no exit code.
-                reason = chunk["reason"]
-                lines.append(reason if isinstance(reason, str) else json.dumps(reason))
+                lines.append(rejection)
                 is_error = True
                 continue
             inner = chunk.get("value")

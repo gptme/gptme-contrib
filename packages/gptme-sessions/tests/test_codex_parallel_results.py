@@ -51,7 +51,7 @@ def test_an_array_of_successes_is_not_an_error(tmp_path):
 
 @pytest.mark.parametrize("as_array", [True, False])
 def test_a_command_that_could_not_run_is_an_error(tmp_path, as_array):
-    entry = {"status": "rejected", "reason": "sandbox denied"}
+    entry = {"status": "rejected", "reason": "exec_command failed: sandbox denied"}
     message = result_of(tmp_path, json.dumps([entry] if as_array else entry))
     assert message.is_error
     assert message.content.endswith("sandbox denied")
@@ -71,6 +71,8 @@ def test_a_command_still_running_in_an_array_keeps_its_session(tmp_path):
         [],
         [{"output": "a script's own rows", "exit_code": 1}],
         [{"status": "rejected"}],
+        [{"status": "rejected", "reason": "duplicate"}, {"id": 3}],
+        {"status": "rejected", "reason": "duplicate"},
         [fulfilled("text")],
     ],
 )
