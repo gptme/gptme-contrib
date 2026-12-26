@@ -235,7 +235,8 @@ def _block(block: Any, first: bool) -> Iterator[CodexPart]:
             yield from parts
             return
         yield CodexPart(warning, cut=cut)
-        yield from _scan_lines(body)
+        # Older results, with no ``chunk_id``, can follow the warning in a later block.
+        yield from _scan_lines(body, older=not first)
         return
     if not first:
         # A block of serialized results can hold several lines. Mixed prose

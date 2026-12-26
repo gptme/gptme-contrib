@@ -45,6 +45,16 @@ def test_a_result_that_codex_cut_out_is_reported():
     assert result.cut
 
 
+def test_a_legacy_failure_below_a_truncation_warning_is_an_error():
+    # Older results have no chunk_id; a successful sibling must not mask one.
+    legacy_line = json.dumps({"exit_code": 2, "output": "push failed"})
+    output = blocks(done("ok"), truncated(legacy_line))
+    result = decode_codex_result(output)
+    assert result.exit_code == 2
+    assert not result.cut
+    assert _codex_output_text(output)[1]
+
+
 def test_a_failure_without_an_output_field_is_an_error():
     status = json.dumps({"chunk_id": "a", "wall_time_seconds": 0.1, "exit_code": 1})
     text, failed = _codex_output_text(blocks(status, "refused"))
