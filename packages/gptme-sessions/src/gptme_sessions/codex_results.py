@@ -35,6 +35,7 @@ _HEADER_RE = re.compile(r"(?:Chunk ID:|Wall time|Process |Exit code:|Script )")
 # Codex's own reason for a command it could not run: ``exec_command failed: ...``.
 # Tool names have an underscore; a script's own "Upload failed" does not.
 _CODEX_REASON_RE = re.compile(r"[a-z]+(?:_[a-z]+)+ failed\b")
+_RESULT_BODY = frozenset({"output", "exit_code"})
 
 
 @dataclass(frozen=True)
@@ -108,16 +109,18 @@ def _settled(entry: Any) -> Any:
 
 
 def _has_result_keys(value: Any) -> bool:
-    return isinstance(value, dict) and "chunk_id" in value and "output" in value
+    # A failure can come without ``output``.
+    return isinstance(value, dict) and "chunk_id" in value and bool(value.keys() & _RESULT_BODY)
 
 
 def _is_rejection(entry: Any) -> bool:
     return isinstance(entry, dict) and entry.get("status") == "rejected" and "reason" in entry
 
 
-def _rejection(entry: dict[str, Any], raw: str) -> CodexPart:
+def _rejection(entry: dict[str, Any], raw: str, *, beside_results: bool = False) -> CodexPart:
+    """A rejected entry. Beside real results it is the ``allSettled`` array's own."""
     reason = entry["reason"]
-    if isinstance(reason, str) and _CODEX_REASON_RE.match(reason):
+    if isinstance(reason, str) and (beside_results or _CODEX_REASON_RE.match(reason)):
         return CodexPart(reason, rejected=True, could_not_run=True, structured=True)
     return CodexPart(raw, rejected=True)
 
@@ -165,7 +168,7 @@ def _entries(data: Any, raw: str) -> list[CodexPart] | None:
         text = json.dumps(entry, ensure_ascii=False) if isinstance(data, list) else raw
         value = _settled(entry)
         if _is_rejection(entry):
-            parts.append(_rejection(entry, text))
+            parts.append(_rejection(entry, text, beside_results=has_result))
         elif _has_result_keys(value):
             parts.append(_result(value, text))
         else:
@@ -237,6 +240,19 @@ def _block(block: Any, first: bool) -> Iterator[CodexPart]:
     yield from _framed(text)
 
 
+def _below_header(body: str) -> Iterator[CodexPart]:
+    """What follows ``Output:`` in an older block, possibly after a truncation warning."""
+    truncated = _TRUNCATED_RE.match(body)
+    if truncated is None:
+        yield from _scan_lines(body, older=True)
+        return
+    rest = body[truncated.end() :]
+    total = truncated.group(1)
+    cut = total is None or len(rest.splitlines()) < int(total)
+    yield CodexPart(body[: truncated.end()].removesuffix("\n"), cut=cut)
+    yield from _scan_lines(rest, older=True)
+
+
 def _framed(text: str) -> Iterator[CodexPart]:
     """The first block of an output: Codex's header, then what was printed."""
     # Only the text before ``Output:`` is Codex's own.
@@ -251,7 +267,7 @@ def _framed(text: str) -> Iterator[CodexPart]:
         yield CodexPart(text[: end.end()])
         body = text[end.end() :]
         if body:
-            yield from _scan_lines(body[1:] if body[0] == "\n" else body, older=True)
+            yield from _below_header(body[1:] if body[0] == "\n" else body)
         return
     yield CodexPart(text, exit_code=code, handles=handles)
 

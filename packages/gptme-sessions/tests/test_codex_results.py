@@ -108,3 +108,32 @@ def test_a_rejection_with_a_scripts_own_wording_does_not_fail_the_result():
     text, failed = _codex_output_text(blocks(row))
     assert not failed
     assert text.endswith(row)
+
+
+def test_an_outputless_failure_beside_a_success_in_an_array_is_an_error():
+    status = {"chunk_id": "b", "exit_code": 1}
+    array = json.dumps([{"chunk_id": "a", "exit_code": 0, "output": "ok"}, status])
+    result = decode_codex_result(blocks(array))
+    assert result.exit_code == 1
+    assert _codex_output_text(blocks(array))[1]
+    wrapped = json.dumps([{"status": "fulfilled", "value": status}, json.loads(done())])
+    assert decode_codex_result(blocks(wrapped)).exit_code == 1
+
+
+def test_a_rejection_beside_results_is_a_command_that_could_not_run():
+    array = json.dumps(
+        [json.loads(done()), {"status": "rejected", "reason": "sandbox denied git push"}]
+    )
+    result = decode_codex_result(blocks(array))
+    assert result.could_not_run
+    assert _codex_output_text(blocks(array))[1]
+
+
+def test_a_truncation_warning_below_an_older_header_marks_the_cut():
+    old_header = "Script completed\nOutput:\n"
+    body = truncated(done(), total=2)
+    result = decode_codex_result([{"type": "input_text", "text": old_header + body}])
+    assert result.exit_code == 0
+    assert result.cut
+    whole = decode_codex_result([{"type": "input_text", "text": old_header + truncated(done())}])
+    assert not whole.cut
