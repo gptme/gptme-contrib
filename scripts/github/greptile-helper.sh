@@ -9,7 +9,8 @@
 #
 # Exit codes for 'check':
 #   0 = safe to trigger (re-review needed: new commits since the last Greptile review)
-#   1 = skip: no review yet (awaiting Greptile auto-review), or re-review trigger in-flight
+#   1 = skip: no review yet (awaiting Greptile auto-review), re-review trigger in-flight,
+#       or Greptile is not reviewing this repo now (see GREPTILE_AVAILABILITY_FILE)
 #   2 = skip: reviewed by greptile-apps[bot], and no new commits since review (or ceiling hit)
 #   3 = api error (fail-safe = skip)
 #
@@ -81,6 +82,9 @@ GREPTILE_POST_RECOVERY="${GREPTILE_POST_RECOVERY:-0}"
 # state/greptile-availability.json, written by
 # scripts/monitoring/greptile-repo-darkness.py --record-state). Unset ->
 # GREPTILE_POST_RECOVERY has no effect even if =1.
+#
+# With the file set, `trigger` also posts nothing in a repo it records as "dark"
+# (Greptile paused or not answering there). A row not checked for 24 h is ignored.
 GREPTILE_AVAILABILITY_FILE="${GREPTILE_AVAILABILITY_FILE:-}"
 GITHUB_AUTHOR="${GITHUB_AUTHOR:-$(gh api user --jq .login 2>/dev/null || echo "")}"
 
@@ -838,7 +842,7 @@ _our_trigger_status() {
 # unset/missing/unparseable, the repo is absent from it, or it is still dark.
 # The file is written by scripts/monitoring/greptile-repo-darkness.py
 # --record-state as {"repos": {"<repo>": {"status": "dark"|"responding",
-# "since": "<iso8601>"}, ...}}.
+# "since": "<iso8601>", "checked_at": "<iso8601>"}, ...}}.
 _repo_recovery_since() {
     [ -n "$GREPTILE_AVAILABILITY_FILE" ] && [ -f "$GREPTILE_AVAILABILITY_FILE" ] || return 0
     python3 - "$GREPTILE_AVAILABILITY_FILE" "$REPO" <<'PY' 2>/dev/null
@@ -852,6 +856,22 @@ except (OSError, json.JSONDecodeError):
 repo = (data.get("repos") or {}).get(sys.argv[2]) or {}
 if repo.get("status") == "responding" and repo.get("since"):
     print(repo["since"])
+PY
+}
+
+# True (0) when GREPTILE_AVAILABILITY_FILE says Greptile doesn't review this repo
+# now. Anything unreadable, unset or older than 24 h is "not known", so we trigger.
+_repo_is_dark() {
+    [ -n "$GREPTILE_AVAILABILITY_FILE" ] && [ -f "$GREPTILE_AVAILABILITY_FILE" ] || return 1
+    python3 - "$GREPTILE_AVAILABILITY_FILE" "$REPO" <<'PY' 2>/dev/null
+import json, sys
+from datetime import datetime, timedelta, timezone
+
+with open(sys.argv[1]) as f:
+    repo = json.load(f)["repos"][sys.argv[2]]
+checked = datetime.fromisoformat(repo["checked_at"].replace("Z", "+00:00"))
+age = datetime.now(timezone.utc) - checked
+sys.exit(0 if repo["status"] == "dark" and age < timedelta(hours=24) else 1)
 PY
 }
 
@@ -918,6 +938,10 @@ check)
             if [ "$trigger_status" != "stale-acked" ] && _no_new_commit_since_our_last_trigger "$reviewed_at"; then
                 exit 2  # Nothing pushed since our last in-cycle trigger — treat as up-to-date.
             fi
+            if _repo_is_dark; then
+                echo "  [greptile] Greptile is not reviewing $REPO at the moment ($GREPTILE_AVAILABILITY_FILE). Skipping." >&2
+                exit 1
+            fi
             exit 0  # Re-review needed
         fi
         exit 2  # Reviewed and no new commits since latest review
@@ -927,6 +951,11 @@ check)
     ;;
 
 trigger)
+    if _repo_is_dark; then
+        echo "  [greptile] Greptile is not reviewing $REPO at the moment ($GREPTILE_AVAILABILITY_FILE). Not triggering."
+        exit 0
+    fi
+
     # Exclusive file lock — prevents concurrent sessions from racing on the same PR.
     # Root cause of 2026-03-18 spam on gptme-agent-template#72,#73: multiple sessions
     # each called `gh api` for comments, all saw 0, all posted. flock makes check+post
