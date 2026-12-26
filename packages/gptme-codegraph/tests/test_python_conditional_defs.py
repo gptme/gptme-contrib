@@ -187,6 +187,36 @@ def test_parse_json_has_no_internal_flags(tmp_path: Path):
     assert "in_branch" not in core._symbol_dict(extract_symbols(tmp_path / "mod.py")[0])
 
 
+def test_property_setter_in_a_conditional_class_is_kept(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "if True:\n    class C:\n"
+        "        @property\n        def x(self): ...\n"
+        "        @x.setter\n        def x(self, v): ...\n"
+    )
+    assert len(lookup_index_entries(build_index(tmp_path), "x")) == 2
+
+
+def test_plain_redefinition_replaces_the_calls_of_the_first(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "def old(): pass\ndef new(): pass\n"
+        "def run():\n    old()\n"
+        "def run():\n    new()\n"
+    )
+    callees, callers = build_call_graph(extract_symbols(tmp_path / "mod.py"))
+    assert callees["::run"] == {"::new"}
+    assert "::run" not in callers["::old"]
+
+
+def test_import_next_to_a_conditional_def_resolves_the_call(tmp_path: Path):
+    (tmp_path / "alpha.py").write_text("def helper(): pass\n")
+    (tmp_path / "zeta.py").write_text("def helper(): pass\n")
+    (tmp_path / "mod.py").write_text(
+        "if True:\n    from zeta import helper\n    def run():\n        helper()\n"
+    )
+    callees, _ = build_cross_file_call_graph(build_index(tmp_path), tmp_path)
+    assert callees["mod::run"] == {"zeta::helper"}
+
+
 def test_overloads_in_other_languages_keep_every_definition(tmp_path: Path):
     (tmp_path / "A.java").write_text(
         "class A {\n  void f(int x) {}\n  void f(String s) {}\n}\n"

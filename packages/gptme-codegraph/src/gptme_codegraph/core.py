@@ -1161,6 +1161,15 @@ def _strip_include_delimiters(text: str) -> str:
     return text
 
 
+def _iter_python_module_statements(root):
+    """Yield module-level statements, including those inside if/try/loop blocks."""
+    for node in root.named_children:
+        if node.type in _PYTHON_COMPOUND_NODES:
+            yield from _iter_python_module_statements(node)
+        else:
+            yield node
+
+
 def _extract_imports(root) -> list[ImportInfo]:
     """Extract all import statements from a parsed Python file.
 
@@ -1173,7 +1182,7 @@ def _extract_imports(root) -> list[ImportInfo]:
     """
     imports: list[ImportInfo] = []
     try:
-        for node in root.named_children:
+        for node in _iter_python_module_statements(root):
             if node.type == "import_statement":
                 # import foo, foo.bar
                 # import numpy as np
@@ -1539,7 +1548,7 @@ def _extract_symbols_python(root, filepath: str) -> list[Symbol]:
                 )
                 if body_node:
                     for child in body_node.named_children:
-                        walk(child, parent_class=name, in_branch=in_branch)
+                        walk(child, parent_class=name)
             return
 
     for child in root.named_children:
@@ -3347,18 +3356,33 @@ def extract_symbols(filepath: Path) -> list[Symbol]:
     return parse_file(filepath).symbols
 
 
-def _first_definition(sym: Symbol, seen_ids: set[str]) -> bool:
-    """False for a branch definition that repeats one already seen in the file.
+def _drop_repeated_branch_definitions(symbols: list[Symbol]) -> list[Symbol]:
+    """Keep one symbol where the arms of an if/try define the same thing.
 
-    A fallback defined in both arms of an ``if``/``try`` is one symbol to a
-    reader. Definitions at the same level stay separate (``@overload`` stubs,
-    property setters), as do overloads in other languages.
+    A fallback defined in both arms is one symbol to a reader. Definitions at
+    the same level stay separate (``@overload`` stubs, property setters), as do
+    overloads in other languages. When a repeated class is dropped, its methods
+    are dropped too if the first copy already has them.
     """
-    qid = f"{sym.kind}:{sym.qualified_id()}"
-    if sym.in_branch and qid in seen_ids:
-        return False
-    seen_ids.add(qid)
-    return True
+    kept: list[Symbol] = []
+    seen: set[str] = set()
+    dropped_class: str | None = None
+    for sym in symbols:
+        qid = f"{sym.kind}:{sym.qualified_id()}"
+        in_dropped_class = (
+            dropped_class is not None
+            and sym.kind == "method"
+            and sym.parent_class == dropped_class
+        )
+        if not in_dropped_class:
+            dropped_class = None
+        if (sym.in_branch or in_dropped_class) and qid in seen:
+            if sym.kind == "class":
+                dropped_class = sym.name
+            continue
+        seen.add(qid)
+        kept.append(sym)
+    return kept
 
 
 def _symbol_dict(sym: Symbol) -> dict[str, object]:
@@ -3376,12 +3400,7 @@ def build_index(directory: str | Path) -> SymbolIndex:
     for fp in _iter_source_files(directory):
         result = parse_file(fp)
         mp = _module_path(str(fp), dir_str)
-        # A fallback defined in both branches of an if/try is one symbol to
-        # a reader: keep the first definition per qualified ID.
-        seen_ids: set[str] = set()
-        for sym in result.symbols:
-            if not _first_definition(sym, seen_ids):
-                continue
+        for sym in _drop_repeated_branch_definitions(result.symbols):
             entry = IndexEntry(
                 name=sym.name,
                 kind=sym.kind,
@@ -3395,6 +3414,23 @@ def build_index(directory: str | Path) -> SymbolIndex:
         if result.imports:
             index.imports[result.imports[0].file] = result.imports
     return index
+
+
+def _record_calls(
+    callees: dict[str, set[str]],
+    callers: dict[str, set[str]],
+    sym: Symbol,
+    calls: set[str],
+) -> None:
+    """Record a symbol's calls: branch definitions add, a plain redefinition replaces."""
+    qid = sym.qualified_id()
+    if not sym.in_branch:
+        for old in callees.get(qid, set()) - calls:
+            callers[old].discard(qid)
+        callees[qid] = set()
+    callees.setdefault(qid, set()).update(calls)
+    for called in calls:
+        callers[called].add(qid)
 
 
 def build_call_graph(
@@ -3461,10 +3497,7 @@ def build_call_graph(
             for c in sym.calls
             if c in known_names and (resolved := _resolve_call(c, sym)) is not None
         }
-        # Branches can define one symbol twice, so its calls accumulate.
-        callees.setdefault(qid, set()).update(filtered_calls)
-        for called_qid in filtered_calls:
-            callers[called_qid].add(qid)
+        _record_calls(callees, callers, sym, filtered_calls)
 
     return callees, callers
 
@@ -3785,10 +3818,7 @@ def build_cross_file_call_graph(
                                 _qid_for(last_segment, file_path, modules, owner=owner)
                             )
                     # else: external builtin/library — ignore
-            qid = sym.qualified_id()
-            callees.setdefault(qid, set()).update(qid_calls)
-            for called in qid_calls:
-                callers[called].add(qid)
+            _record_calls(callees, callers, sym, qid_calls)
 
     return callees, callers
 
@@ -4005,11 +4035,8 @@ def _build_file_outline(symbols: list[Symbol]) -> list[dict[str, object]]:
     """Group class methods under their parent class for repo-map output."""
     outline: list[dict[str, object]] = []
     classes: dict[str, dict[str, object]] = {}
-    seen_ids: set[str] = set()
 
-    for sym in symbols:
-        if not _first_definition(sym, seen_ids):
-            continue
+    for sym in _drop_repeated_branch_definitions(symbols):
         if sym.kind == "class":
             item: dict[str, object] = {
                 "kind": "class",
