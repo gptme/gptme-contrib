@@ -193,6 +193,13 @@ def test_status_sentence_is_not_negative_parallelism():
     assert "the answer isn't X, it's Y" not in {
         h["label"] for h in detect_smells("The issue is not fixed yet. It's tracked.")["hits"]
     }
+    # The body must not run past the sentence end to a later ", it's" lead-in.
+    for text in (
+        "The issue is not fixed yet. For now, it's tracked.",
+        "The issue isn't fixed yet. As noted, it is tracked.",
+    ):
+        labels = {h["label"] for h in detect_smells(text)["hits"]}
+        assert "the answer isn't X, it's Y" not in labels, text
 
 
 def test_answer_isnt_x_its_y_still_detected():

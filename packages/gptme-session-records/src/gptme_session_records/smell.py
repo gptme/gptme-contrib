@@ -139,7 +139,7 @@ _RAW_PATTERNS: list[tuple[str, int, str, str]] = [
     (
         "parallelism",
         3,
-        r"\bthe (?:answer|question|problem|point|issue) (?:isn't .{1,40}?[,.] it's|(?:isn't|is not) .{1,40}?, it(?:'s| is))\b",
+        r"\bthe (?:answer|question|problem|point|issue) (?:isn't [^.!?]{1,40}?[,.] it's|(?:isn't|is not) [^.!?]{1,40}?, it(?:'s| is))\b",
         "the answer isn't X, it's Y",
     ),
     (
