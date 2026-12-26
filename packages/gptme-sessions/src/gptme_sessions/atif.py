@@ -427,12 +427,18 @@ def session_transcript_to_atif_v2(
         if ts:
             action["end_time"] = ts
 
-    def _record_unlinked(step: dict[str, Any], msg: Any, text: str) -> None:
+    # Results with no owning step (truncated log start, or after a user/system turn).
+    orphan_observations: list[dict[str, Any]] = []
+
+    def _record_unlinked(step: dict[str, Any] | None, msg: Any, text: str) -> None:
         obs_entry: dict[str, Any] = {"content": text}
         if msg.timestamp:
             obs_entry["timestamp"] = msg.timestamp
         if msg.is_error:
             obs_entry["is_error"] = True
+        if step is None:
+            orphan_observations.append(obs_entry)
+            return
         step["extensions"].setdefault(_GPTME_EXTENSION_NS, {}).setdefault(
             "unlinked_observations", []
         ).append(obs_entry)
@@ -450,7 +456,7 @@ def session_transcript_to_atif_v2(
                     _append_output(
                         action, result_text, is_error=bool(msg.is_error), ts=msg.timestamp
                     )
-                elif implicit_target is not None:
+                else:
                     # The call was never parsed or fell outside a truncated log window.
                     _record_unlinked(implicit_target, msg, result_text)
                 continue
@@ -459,6 +465,7 @@ def session_transcript_to_atif_v2(
             # ID is normally answered by it. Never assign a second result to an
             # already completed action; preserve unmatched observations instead.
             if implicit_target is None:
+                _record_unlinked(None, msg, result_text)
                 continue
             unanswered = [a for a in implicit_target["actions"] if "output" not in a]
             action = min(unanswered, key=lambda a: a["action_id"] in source_call_ids, default=None)
@@ -621,6 +628,8 @@ def session_transcript_to_atif_v2(
     traj_ext: dict[str, Any] = {}
     if transcript.harness:
         traj_ext["harness"] = transcript.harness
+    if orphan_observations:
+        traj_ext["unlinked_observations"] = orphan_observations
     if traj_ext:
         traj_kwargs["extensions"] = {_GPTME_EXTENSION_NS: traj_ext}
 

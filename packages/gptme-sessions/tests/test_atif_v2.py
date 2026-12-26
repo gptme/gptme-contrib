@@ -173,6 +173,29 @@ def test_v2_result_with_unknown_call_id_is_kept_as_unlinked_observation():
     assert ext["unlinked_observations"] == [{"content": "stale output", "is_error": True}]
 
 
+@pytest.mark.parametrize("call_id", ["missing", None])
+def test_v2_result_without_an_owning_step_is_kept_on_the_trajectory(call_id):
+    t = _make_transcript(
+        [
+            NormalizedMessage(
+                role="tool_result",
+                content="saved output",
+                tool_result="saved output",
+                tool_call_id=call_id,
+                timestamp="2026-01-01T00:00:00Z",
+            ),
+            NormalizedMessage(role="user", content="continue"),
+        ]
+    )
+    doc = session_transcript_to_atif_v2(t)
+    assert atif.validate_document(doc) == []
+
+    ext = doc.trajectories[0].trajectory.extensions["org.gptme.sessions"]
+    assert ext["unlinked_observations"] == [
+        {"content": "saved output", "timestamp": "2026-01-01T00:00:00Z"}
+    ]
+
+
 @pytest.mark.parametrize("linked_first", [True, False])
 def test_v2_batched_linked_and_idless_results_are_both_kept(linked_first):
     linked = NormalizedMessage(
