@@ -25,7 +25,9 @@ UTC = timezone.utc
 
 # A timer never fires at exactly the same second. Without this, a daily schedule
 # that starts a moment earlier than yesterday is "not due yet" and loses the day.
-TIMER_JITTER = timedelta(minutes=5)
+# Covers systemd's default accuracy (1 min), and stays below a five-minute timer's
+# step, so such a timer doesn't run a whole tick early.
+TIMER_JITTER = timedelta(minutes=2)
 
 
 def parse_dt(value: str | None) -> datetime | None:
