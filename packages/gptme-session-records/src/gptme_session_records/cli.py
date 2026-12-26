@@ -1773,13 +1773,15 @@ def annotate(
                 f"No session found with ID prefix {session_id!r}. "
                 "Run 'gptme-sessions query' to list available session IDs."
             )
-        if len(matches) > 1:
-            ids = ", ".join(r.session_id for r in matches)
+        unique_ids = list(dict.fromkeys(r.session_id for r in matches))
+        if len(unique_ids) > 1:
             raise click.ClickException(
-                f"Ambiguous prefix {session_id!r} matches {len(matches)} sessions: {ids}"
+                f"Ambiguous prefix {session_id!r} matches {len(unique_ids)} sessions: "
+                + ", ".join(unique_ids)
             )
 
-        record = matches[0]
+        # Several rows for one session: change the newest, the one `show` prints.
+        record = matches[-1]
 
         def set_annotated(field: str, value: object) -> None:
             """Apply an explicit override and retain its operator provenance."""

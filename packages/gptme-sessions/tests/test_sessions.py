@@ -8203,6 +8203,23 @@ def test_show_takes_the_newest_of_two_rows_for_one_session(tmp_path: Path):
     assert json.loads(result.output)["outcome"] == "productive"
 
 
+def test_annotate_changes_the_newest_of_two_rows_for_one_session(tmp_path: Path):
+    from click.testing import CliRunner
+
+    from gptme_sessions import SessionRecord, SessionStore
+    from gptme_sessions.cli import cli
+
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(SessionRecord(session_id="abcd", outcome="unknown"))
+    store.append(SessionRecord(session_id="abcd", outcome="productive"))
+
+    args = ["--sessions-dir", str(tmp_path), "annotate", "abcd", "--category", "code"]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    rows = [(r.outcome, r.category) for r in store.load_all()]
+    assert rows == [("unknown", None), ("productive", "code")]
+
+
 def test_show_json_output(tmp_path: Path, capsys, monkeypatch):
     """show --json outputs valid JSON with all session fields."""
     import sys
