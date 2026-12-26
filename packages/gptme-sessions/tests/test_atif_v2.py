@@ -11,6 +11,7 @@ import pytest
 
 from gptme_sessions.atif import (
     atif_v2_to_v1_dict,
+    session_transcript_to_atif,
     session_transcript_to_atif_v2,
     transcript_to_atif_v2_ndjson,
 )
@@ -221,6 +222,56 @@ def test_v2_batched_linked_and_idless_results_are_both_kept(linked_first):
         ["idless"],
     ]
     assert '"extra"' in transcript_to_atif_v2_ndjson(t)
+
+
+def _calls_and_results(call_ids, results):
+    return _make_transcript(
+        [
+            *(
+                NormalizedMessage(role="assistant", content="", tool_name="shell", tool_call_id=i)
+                for i in call_ids
+            ),
+            *(NormalizedMessage(role="tool_result", content=r, tool_result=r) for r in results),
+        ]
+    )
+
+
+@pytest.mark.parametrize("call_ids", [("call-1", None), (None, "call-1")])
+@pytest.mark.parametrize("results", [("out A",), ("out A", "out B")])
+def test_v2_idless_results_are_not_guessed_between_calls_with_and_without_an_id(call_ids, results):
+    doc = session_transcript_to_atif_v2(_calls_and_results(call_ids, results))
+    assert atif.validate_document(doc) == []
+    (step,) = doc.trajectories[0].steps
+    assert [a.output or [] for a in step.actions or []] == [[], []]
+    kept = step.extensions["org.gptme.sessions"]["unlinked_observations"]
+    assert [o["content"] for o in kept] == list(results)
+
+
+def test_v2_idless_results_follow_call_order_when_every_call_has_an_id():
+    doc = session_transcript_to_atif_v2(_calls_and_results(("c1", "c2"), ("out A", "out B")))
+    (step,) = doc.trajectories[0].steps
+    assert [[p.text for p in a.output or []] for a in step.actions or []] == [["out A"], ["out B"]]
+
+
+def test_v2_assistant_messages_keep_the_v1_step_boundaries():
+    usage = {"input_tokens": 10, "output_tokens": 1}
+    t = _make_transcript(
+        [
+            NormalizedMessage(role="assistant", content="", tool_name="shell"),
+            NormalizedMessage(role="assistant", content="first", usage=usage),
+            NormalizedMessage(role="assistant", content="second", usage=usage),
+            # Still answers the call in the first step.
+            NormalizedMessage(role="tool_result", content="late", tool_result="late"),
+        ]
+    )
+    doc = session_transcript_to_atif_v2(t)
+    assert atif.validate_document(doc) == []
+    steps = doc.trajectories[0].steps
+    assert [[p.text for p in s.content or []] for s in steps] == [[], ["first"], ["second"]]
+    assert [s.metrics.input_tokens for s in steps[1:]] == [10, 10]
+    assert [p.text for p in steps[0].actions[0].output] == ["late"]
+    v1 = session_transcript_to_atif(t)["steps"]
+    assert [s["message"] for s in v1] == ["", "first", "second"]
 
 
 def test_v2_duplicate_tool_call_id_raises():
@@ -454,7 +505,12 @@ def test_v2_partial_cost_is_unknown(separate_steps, unknown_first, unknown_usage
     usages = [{"input_tokens": 10, "cost": 0.01}, unknown_usage]
     if unknown_first:
         usages.reverse()
-    messages = [NormalizedMessage(role="assistant", content="first", usage=usages[0])]
+    # Reasoning shares a step with the text after it; two texts would not.
+    messages = [
+        NormalizedMessage(
+            role="assistant", content="first", usage=usages[0], is_reasoning=not separate_steps
+        )
+    ]
     if separate_steps:
         messages.append(NormalizedMessage(role="user", content="next"))
     messages.append(NormalizedMessage(role="assistant", content="second", usage=usages[1]))

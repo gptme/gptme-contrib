@@ -374,7 +374,8 @@ def session_transcript_to_atif_v2(
     Preserves the turn-grouping and call-ID linking contract of
     ``session_transcript_to_atif()``, while using official ATIF v2.0 models
     (first-class reasoning parts, ``actions[]``, cache-inclusive ``StepMetrics``,
-    and reverse-DNS ``extensions``).
+    and reverse-DNS ``extensions``). One grouping difference: a reasoning message
+    joins the text that follows it in one step, as a ``reasoning`` content part.
 
     Raises
     ------
@@ -387,6 +388,12 @@ def session_transcript_to_atif_v2(
 
     raw_steps: list[dict[str, Any]] = []
     source_call_ids = {msg.tool_call_id for msg in transcript.messages if msg.tool_call_id}
+    # Calls that some result names by ID; an ID-less result is never theirs.
+    answered_ids = {
+        msg.tool_call_id
+        for msg in transcript.messages
+        if msg.role == "tool_result" and msg.tool_call_id
+    }
     # Maps action_id -> action dict (mutated in place as tool results arrive).
     action_by_id: dict[str, dict[str, Any]] = {}
     # Step dict that accepts the next unlinked tool_result.
@@ -461,17 +468,21 @@ def session_transcript_to_atif_v2(
                     _record_unlinked(implicit_target, msg, result_text)
                 continue
 
-            # ID-less results follow call order, ID-less calls first: a call with an
-            # ID is normally answered by it. Never assign a second result to an
-            # already completed action; preserve unmatched observations instead.
+            # ID-less results follow call order over the calls no result names by ID.
+            # When calls with and without an ID are both open, the owner is unknown:
+            # keep the result as an observation instead of guessing. The same goes
+            # for a result with no open call left.
             if implicit_target is None:
                 _record_unlinked(None, msg, result_text)
                 continue
-            unanswered = [a for a in implicit_target["actions"] if "output" not in a]
-            action = min(unanswered, key=lambda a: a["action_id"] in source_call_ids, default=None)
-            if action is not None:
+            unanswered = [
+                a
+                for a in implicit_target["actions"]
+                if "output" not in a and a["action_id"] not in answered_ids
+            ]
+            if len({a["action_id"] in source_call_ids for a in unanswered}) == 1:
                 _append_output(
-                    action,
+                    unanswered[0],
                     result_text,
                     is_error=bool(msg.is_error),
                     ts=msg.timestamp,
@@ -519,6 +530,14 @@ def session_transcript_to_atif_v2(
                 # without stealing implicit_target from the flushed tool step.
                 _flush_pending()
                 pending = _new_pending(msg.timestamp, update_implicit=False)
+            elif pending is not None and any(p["type"] == "text" for p in pending["content"]):
+                # A message after finished text is its own step, as in v1.7. Keep an
+                # earlier tool step as the target of ID-less results.
+                _flush_pending()
+                pending = _new_pending(
+                    msg.timestamp,
+                    update_implicit=implicit_target is None or not implicit_target["actions"],
+                )
             elif pending is None:
                 pending = _new_pending(msg.timestamp)
             elif msg.timestamp and "start_time" not in pending:
