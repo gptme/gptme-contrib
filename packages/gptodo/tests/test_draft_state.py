@@ -148,7 +148,7 @@ def test_status_renders_draft_distinctly(tmp_path: Path, monkeypatch: pytest.Mon
     write_task(tasks_dir, "in-progress-plan", state="draft", created="2026-09-08T00:00:00")
     monkeypatch.chdir(tmp_path)
 
-    result = CliRunner().invoke(cli, ["status"])
+    result = CliRunner().invoke(cli, ["status", "--full"])
     assert result.exit_code == 0, result.output
     assert "in-progress-plan" in result.output
     assert "📝" in result.output

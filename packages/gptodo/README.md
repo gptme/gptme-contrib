@@ -60,7 +60,7 @@ echo "Run lint and tests on every push." | gptodo add "Set up CI"   # piped text
 
 gptodo next       # the one to start with
 gptodo ready      # everything that can be started
-gptodo status     # everything, by state
+gptodo status     # open work, by state; --full lists every task
 ```
 
 The file name is the task's ID, made from the title: `tasks/write-the-landing-page.md`.
@@ -117,7 +117,7 @@ gptodo import --source github --repo owner/repo --limit 10
 |---------|---------|
 | A task is missing from `ready` | `gptodo explain <id>` names the reason. |
 | You renamed or deleted a task file | `gptodo check` lists tasks that still require the old ID, and tasks that wait for each other. |
-| `Error reading tasks/x.md`, or a task is gone from `status` | `gptodo lint` names the file and the line. YAML allows no tabs. |
+| `Error reading tasks/x.md`, or a task is gone from `status --full` | `gptodo lint` names the file and the line. YAML allows no tabs. |
 | `Task not found` | Use the file name, not the title. `gptodo list` shows them. |
 
 ### Details of `add`

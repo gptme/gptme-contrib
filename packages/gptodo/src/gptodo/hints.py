@@ -66,7 +66,7 @@ def print_nothing_ready(
     blocked = [(t, _blockers(t, all_tasks, issue_cache)) for t in tasks]
     blocked = [(t, reasons) for t, reasons in blocked if reasons]
     if not blocked:
-        console.print("[dim]No open task matches. All tasks: gptodo status[/]")
+        console.print("[dim]No open task matches. All tasks: gptodo status --full[/]")
         return
     for task, reasons in blocked[:MAX_BLOCKED_SHOWN]:
         console.print(f"  {escape(task.name)}: {escape('; '.join(reasons))}", soft_wrap=True)
