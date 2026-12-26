@@ -429,7 +429,7 @@ def _parse_gptme_toolcalls(content: str) -> list[dict[str, Any]]:
             continue
         tool_name = _LANG_TO_TOOL.get(lang_first, lang_first)
         body = m.group(3) or ""
-        if tool_name in ("save", "append", "patch"):
+        if tool_name in ("save", "append", "patch", "morph", "hashline_edit"):
             path = lang_tag[len(lang_first) :].strip()
             tool_input: dict[str, Any] = (
                 {"path": path, "content": body} if path else {"content": body}

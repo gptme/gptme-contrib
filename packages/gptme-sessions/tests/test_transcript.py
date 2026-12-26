@@ -384,19 +384,20 @@ class TestNormalizeGptme:
         assert len(tool_msgs) == 1
         assert tool_msgs[0].tool_name == "ipython"
 
-    def test_markdown_save_with_path(self):
-        """```save path/to/file.py extracts path into tool_input."""
+    @pytest.mark.parametrize("tool", ["save", "morph", "hashline_edit"])
+    def test_markdown_edit_with_path(self, tool: str):
+        """```save path/to/file.py, and the other edit tools, extract path into tool_input."""
         records = [
             {
                 "role": "assistant",
-                "content": "```save hello.py\nprint('hello')\n```",
+                "content": f"```{tool} hello.py\nprint('hello')\n```",
                 "timestamp": "2026-03-01T10:00:00+00:00",
             },
         ]
         norm = _normalize_gptme(records)
         tool_msgs = [m for m in norm if m.tool_name]
         assert len(tool_msgs) == 1
-        assert tool_msgs[0].tool_name == "save"
+        assert tool_msgs[0].tool_name == tool
         assert tool_msgs[0].tool_input == {"path": "hello.py", "content": "print('hello')"}
 
     def test_xml_format(self):
