@@ -181,3 +181,33 @@ def test_legacy_codex_numeric_dates_keep_seconds_and_milliseconds(tmp_path: Path
 def test_a_native_gptme_file_is_not_credited_as_a_codex_session(tmp_path: Path):
     path = write(tmp_path / "not-codex.jsonl", [{"role": "user", "content": "Native question"}])
     assert parse_codex_session(path) is None
+
+
+def test_codex_schema_does_not_depend_on_a_known_client_name(tmp_path: Path):
+    rows = modern_rows()
+    rows[0]["payload"]["originator"] = "test-ide-client"
+    path = write(tmp_path / "modern.jsonl", rows)
+    assert parse_codex_session(path) is not None
+
+
+def test_legacy_metadata_preamble_does_not_hide_typed_messages(tmp_path: Path):
+    path = write(
+        tmp_path / "legacy.jsonl",
+        [
+            {"id": "legacy", "timestamp": "2025-01-02T10:00:00Z"},
+            {"type": "message", "role": "user", "content": "Legacy question"},
+            {"type": "message", "role": "assistant", "content": "Legacy answer"},
+        ],
+    )
+    doc = parse_codex_session(path)
+    assert doc is not None
+    assert doc.content == "[user] Legacy question\n\n[assistant] Legacy answer"
+
+
+def test_numeric_metadata_timestamp_does_not_crash_codex_conversion(tmp_path: Path):
+    rows = modern_rows()
+    rows[0]["timestamp"] = 1798286400
+    path = write(tmp_path / "modern.jsonl", rows)
+    doc = parse_codex_session(path)
+    assert doc is not None
+    assert "codexsearchneedle" in doc.content

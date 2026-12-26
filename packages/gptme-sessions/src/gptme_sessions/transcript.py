@@ -895,9 +895,7 @@ def _normalize_codex(
             rec_type = "response_item"
 
         raw_ts = record.get("timestamp", "")
-        if record.get("type") in ("message", "tool_call", "tool_result") and isinstance(
-            raw_ts, (int, float)
-        ):
+        if isinstance(raw_ts, (int, float)):
             # The legacy flat format accepted epoch seconds or milliseconds.
             try:
                 seconds = raw_ts / 1000 if raw_ts > 1e12 else raw_ts
@@ -905,7 +903,7 @@ def _normalize_codex(
             except (ValueError, OverflowError, OSError):
                 ts = None
         else:
-            ts = _ts_str(_parse_timestamp(raw_ts))
+            ts = _ts_str(_parse_timestamp(raw_ts)) if isinstance(raw_ts, str) else None
 
         if rec_type in ("session_meta", "turn_context"):
             payload = record.get("payload") or {}

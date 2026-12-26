@@ -353,6 +353,14 @@ def _detect_format(msgs: list[dict]) -> str:
                 "codex_cli_rs",
             ):
                 return "codex"
+            # The client name is not the format: alternate clients may record
+            # another originator while emitting the same Codex envelope.
+            if any(
+                row.get("type") in ("response_item", "event_msg", "turn_context")
+                and isinstance(row.get("payload"), dict)
+                for row in msgs[1:]
+            ):
+                return "codex"
         # Copilot: first line is always session.start
         if first.get("type") == "session.start":
             data = first.get("data") or {}
@@ -362,21 +370,19 @@ def _detect_format(msgs: list[dict]) -> str:
         if first.get("type") == "available_commands":
             return "grok"
 
-        # Before response_item wrappers, Codex stored typed messages and tools
-        # at the top level. Only the first record identifies that format; a
-        # stray tool-shaped row must not reclassify a native gptme/CC log.
-        kind = first.get("type")
+    for msg in msgs:
+        # Ignore metadata preambles, but stop at the first recognizable
+        # harness record so later tool-shaped rows cannot reclassify it.
+        kind = msg.get("type")
         if (
-            (kind == "message" and "role" in first and "content" in first)
-            or (kind == "tool_call" and "name" in first and "input" in first)
-            or (kind == "tool_result" and "output" in first)
+            (kind == "message" and "role" in msg and "content" in msg)
+            or (kind == "tool_call" and "name" in msg and "input" in msg)
+            or (kind == "tool_result" and "output" in msg)
         ):
             return "codex"
-
-    for msg in msgs:
         if "role" in msg:
             return "gptme"
-        if msg.get("type") in ("user", "assistant", "result"):
+        if kind in ("user", "assistant", "result"):
             return "claude_code"
     return "gptme"  # default
 
