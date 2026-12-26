@@ -144,3 +144,10 @@ def test_stdout_that_starts_with_script_failed_is_not_a_failed_script():
     result = decode_codex_result([{"type": "input_text", "text": printed}])
     assert not result.script_failed
     assert result.exit_code == 0
+
+
+def test_a_rejection_with_an_error_object_beside_results_could_not_run():
+    array = json.dumps([json.loads(done()), {"status": "rejected", "reason": {}}])
+    result = decode_codex_result(blocks(array))
+    assert result.could_not_run
+    assert _codex_output_text(blocks(array))[1]

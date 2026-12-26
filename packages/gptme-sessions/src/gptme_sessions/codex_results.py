@@ -120,8 +120,11 @@ def _is_rejection(entry: Any) -> bool:
 def _rejection(entry: dict[str, Any], raw: str, *, beside_results: bool = False) -> CodexPart:
     """A rejected entry. Beside real results it is the ``allSettled`` array's own."""
     reason = entry["reason"]
-    if isinstance(reason, str) and (beside_results or _CODEX_REASON_RE.match(reason)):
-        return CodexPart(reason, rejected=True, could_not_run=True, structured=True)
+    own = isinstance(reason, str) and _CODEX_REASON_RE.match(reason)
+    if beside_results or own:
+        # ``reason`` is ``{}`` when the script rejected with an Error object.
+        text = reason if isinstance(reason, str) else raw
+        return CodexPart(text, rejected=True, could_not_run=True, structured=True)
     return CodexPart(raw, rejected=True)
 
 
