@@ -12,12 +12,31 @@ HOOK = Path(__file__).resolve().parents[1] / "dotfiles/.config/git/hooks/pre-pus
 URL = "https://example.com/some/repo.git"
 
 
+@pytest.fixture(params=[False, True], ids=["clean-caller", "agent-caller"])
+def caller_environment(request, monkeypatch):
+    variables = {
+        "AGENT_WORKTREE_PUSH_GUARD_DENY": "1",
+        "BOB_WORKTREE_PUSH_GUARD_DENY": "1",
+        "BOB_AUTONOMOUS_AGENT_ID": "test-local-guard",
+        "CC_SESSION_ID": "test-local-guard",
+        "BOB_SKIP_REPO_PREPUSH": "1",
+    }
+    for key, value in variables.items():
+        if request.param:
+            monkeypatch.setenv(key, value)
+        else:
+            monkeypatch.delenv(key, raising=False)
+    return variables
+
+
 @pytest.fixture
-def push(tmp_path: Path):
+def push(tmp_path: Path, caller_environment):
     """Run the hook in a small repo; ``setup`` adds git config (scope, value)."""
     repo = tmp_path / "repo"
     env = {
-        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": str(tmp_path),
+        "LANG": "C",
         "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig"),
         "GIT_CONFIG_NOSYSTEM": "1",
     }
@@ -38,14 +57,16 @@ def push(tmp_path: Path):
     git("-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "one")
     line = f"refs/heads/work {git('rev-parse', 'HEAD')} refs/heads/work {'0' * 40}\n"
 
-    def run(scope: str = "", guard: Path | None = None):
+    def run(
+        scope: str = "", guard: Path | None = None, *, ref_lines: str | None = None
+    ):
         if scope:
             git("config", scope, "pre-push.localGuard", str(guard))
         proc = subprocess.run(
             [str(HOOK), "origin", URL],
             cwd=repo,
             env=env,
-            input=line,
+            input=line if ref_lines is None else ref_lines,
             capture_output=True,
             text=True,
             timeout=60,
@@ -59,6 +80,7 @@ def _guard(tmp_path: Path, rc: int) -> Path:
     guard = tmp_path / "my guard"
     guard.write_text(
         f'#!/bin/sh\nprintf "%s\\n" "$@" > "{tmp_path}/seen"\n'
+        f'env > "{tmp_path}/guard-env"\n'
         f'cat >> "{tmp_path}/seen"\nexit {rc}\n'
     )
     guard.chmod(0o755)
@@ -71,6 +93,30 @@ def test_the_guard_sees_the_push_and_its_exit_code_decides(push, tmp_path, rc):
     assert (tmp_path / "seen").read_text() == f"origin\n{URL}\n{line}"
     assert proc.returncode == (1 if rc else 0), proc.stderr
     assert ("refused by" in proc.stderr) is bool(rc)
+
+
+@pytest.mark.parametrize("rc", [0, 3])
+def test_guard_can_decide_without_reading_stdin(push, tmp_path, rc):
+    guard = tmp_path / "argument-only-guard"
+    guard.write_text(f'#!/bin/sh\n[ "$1" = origin ] || exit 9\nexit {rc}\n')
+    guard.chmod(0o755)
+    # One real pre-push ref tuple larger than the pipe buffer makes the writer
+    # hit EPIPE when the guard exits without reading, without a timing loop.
+    _, line = push()
+    line = line.replace("refs/heads/work ", "refs/heads/" + "x" * 65536 + " ", 1)
+    proc, _ = push("--global", guard, ref_lines=line)
+    assert proc.returncode == (1 if rc else 0), proc.stderr
+    assert ("refused by" in proc.stderr) is bool(rc)
+
+
+def test_guard_environment_is_isolated(push, tmp_path, caller_environment):
+    proc, _ = push("--global", _guard(tmp_path, 0))
+    assert proc.returncode == 0, proc.stderr
+    env = dict(
+        line.split("=", 1) for line in (tmp_path / "guard-env").read_text().splitlines()
+    )
+    assert not caller_environment.keys() & env.keys()
+    assert env["HOME"] == str(tmp_path)
 
 
 def test_a_repository_cannot_set_the_guard(push, tmp_path):

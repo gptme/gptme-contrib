@@ -981,7 +981,8 @@ fi
 _LOCAL_GUARD="$(git config --global --type=path pre-push.localGuard 2>/dev/null || true)"
 if [ -n "$_LOCAL_GUARD" ] && [ -n "${STDIN_LINES[0]:-}" ]; then
     if [ -x "$_LOCAL_GUARD" ] && [ ! -d "$_LOCAL_GUARD" ]; then
-        printf '%s\n' "${STDIN_LINES[@]}" | "$_LOCAL_GUARD" "$@" || {
+        # Only the guard's status decides; an accepting guard need not read stdin.
+        "$_LOCAL_GUARD" "$@" < <(printf '%s\n' "${STDIN_LINES[@]}") || {
             echo "PUSH BLOCKED: refused by $_LOCAL_GUARD" >&2
             exit 1
         }
