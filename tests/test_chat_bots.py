@@ -246,6 +246,62 @@ def test_stop_ends_a_command_that_outlives_gptme(tmp_path, monkeypatch):
     assert not chats.busy(1)
 
 
+@pytest.mark.parametrize("ending", ["normal_exit", "kill_all"])
+def test_normal_exit_and_shutdown_end_descendants(tmp_path, monkeypatch, ending):
+    """An inherited output pipe must not keep the chat busy after shutdown."""
+    monkeypatch.setattr(agent_chat, "STOP_GRACE", 0.1)
+    seconds = f"500.{os.getpid()}"
+    _fake_gptme(
+        tmp_path,
+        monkeypatch,
+        "import signal, subprocess\n"
+        "signal.signal(signal.SIGTERM, lambda *a: os._exit(0))\n"
+        "subprocess.Popen(['sh', '-c', "
+        f"\"trap '' TERM; echo ready > child-ready; exec sleep {seconds}\"])\n"
+        "while not os.path.exists('child-ready'): time.sleep(0.01)\n"
+        "say('assistant', 'started')\n"
+        "while not os.path.exists('exit-parent'): time.sleep(0.01)\n",
+    )
+    chats = AgentChats("test", tmp_path)
+    replies: list[str] = []
+
+    async def send(text: str) -> None:
+        replies.append(text)
+
+    async def run() -> None:
+        first = asyncio.create_task(chats.ask(1, "one", send))
+        group: int | None = None
+        try:
+
+            async def started() -> None:
+                while not replies:
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(started(), 2)
+            group = chats._running["1"].pid
+            assert _sleeping(seconds)
+            if ending == "normal_exit":
+                (tmp_path / "exit-parent").touch()
+            else:
+                chats.kill_all()
+            await asyncio.wait_for(asyncio.shield(first), 2)
+            assert not _sleeping(seconds)
+            assert not chats.busy(1)
+        finally:
+            # The regression must leave no sleeper behind even before the fix.
+            process = chats._running.get("1")
+            group = group or (process.pid if process else None)
+            if group is not None:
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            await asyncio.wait_for(asyncio.gather(first, return_exceptions=True), 2)
+
+    asyncio.run(run())
+    assert replies == ["started"]
+
+
 def test_stop_while_gptme_is_being_started(tmp_path, monkeypatch):
     """The process isn't known yet, but "Stopped" must be true."""
     _fake_gptme(tmp_path, monkeypatch, "time.sleep(1)\nopen('worked', 'w').close()\n")
@@ -324,8 +380,20 @@ class Bot:
             k: v
             for k, v in os.environ.items()
             if not k.startswith(("GPTME_", "OTLP_", "OTEL_"))
-            and k not in ("MODEL", "TRUSTED_USERS", "AGENT_WORKSPACE", "VIRTUAL_ENV")
+            and k
+            not in (
+                "MODEL",
+                "TRUSTED_USERS",
+                "AGENT_WORKSPACE",
+                "VIRTUAL_ENV",
+                "CLAUDE_CONFIG_DIR",
+                "CODEX_HOME",
+            )
         } | {
+            "HOME": str(tmp_path / "home"),
+            "UV_CACHE_DIR": os.environ.get(
+                "UV_CACHE_DIR", str(Path.home() / ".cache" / "uv")
+            ),
             "PYTHONPATH": str(tmp_path),
             "CHAT_STANDIN": url,
             "XDG_CONFIG_HOME": str(tmp_path / "config"),

@@ -249,9 +249,11 @@ class AgentChats:
 
     def kill_all(self) -> None:
         """For shutdown: don't leave agents running without their bot."""
-        for key, process in self._running.items():
+        for key in self._locks:
             self._stops[key] = self._stops.get(key, 0) + 1
-            _signal_group(process, signal.SIGTERM)
+        # Also runs at atexit, when there is no event loop for a grace timer.
+        for process in self._running.values():
+            _kill_group(process.pid, signal.SIGKILL)
 
     async def ask(
         self,
@@ -317,7 +319,15 @@ class AgentChats:
                 if decoded := line.decode(errors="replace").strip():
                     errors.append(decoded)
 
+        async def reap_descendants() -> None:
+            # Process.wait() can wait for inherited pipes as well as the
+            # leader, so observe its returncode independently of the readers.
+            while process.returncode is None:
+                await asyncio.sleep(0.1)
+            _kill_group(process.pid, signal.SIGKILL)
+
         reader = asyncio.create_task(read_errors())
+        reaper = asyncio.create_task(reap_descendants())
         said = False
 
         async def say(text: str) -> None:
@@ -393,6 +403,9 @@ class AgentChats:
             # Also what outlived gptme, such as a command that ignores SIGTERM
             _kill_group(process.pid, signal.SIGKILL)
             reader.cancel()
+            reaper.cancel()
+            await asyncio.gather(reader, reaper, return_exceptions=True)
+            await process.wait()
             del self._running[key]
 
 
