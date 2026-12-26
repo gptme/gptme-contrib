@@ -543,6 +543,19 @@ def grok_cli_transport(
     )
 
 
+def _copilot_error(proc: subprocess.CompletedProcess[str]) -> ReviewError:
+    """The stream ends in session IDs and usage, so its tail hides the cause."""
+    for line in reversed((proc.stdout or "").splitlines()):
+        try:
+            event = json.loads(line)
+            if event["type"] == "session.error" and event["data"]["message"]:
+                cause = _one_line(str(event["data"]["message"]))
+                return ReviewError(f"copilot rc={proc.returncode}: {cause}")
+        except (ValueError, KeyError, TypeError):
+            continue
+    return _transport_error("copilot", proc)
+
+
 def copilot_transport(
     reviewer: PanelReviewer, prompt: str, timeout: float
 ) -> tuple[str, dict, float | None]:
@@ -568,9 +581,10 @@ def copilot_transport(
         proc = _run_bounded(
             [*cmd, "-C", work], stdin_text=prompt, timeout=timeout, cwd=work
         )
+    if proc.returncode != 0:
+        raise _copilot_error(proc)
     text = ""
     usage: dict = {}
-    cause = ""
     for line in proc.stdout.splitlines():
         try:
             event = json.loads(line)
@@ -581,8 +595,6 @@ def copilot_transport(
         data = event.get("data") or {}
         if not isinstance(data, dict):
             raise ReviewError("Copilot malformed tool/usage evidence")
-        if event.get("type") == "session.error":
-            cause = str(data.get("message") or "") or cause
         if event.get("type") == "assistant.message":
             content = data.get("content")
             if isinstance(content, str) and content:
@@ -611,11 +623,8 @@ def copilot_transport(
                 raise ReviewError(
                     "Copilot tool_count must be confirmed 0 in usage checkpoint"
                 ) from None
-    if proc.returncode != 0 or not text:
-        if cause:
-            # The stream ends in session IDs and usage; its tail hides the cause.
-            raise ReviewError(f"copilot rc={proc.returncode}: {_one_line(cause)}")
-        raise _transport_error("copilot", proc)
+    if not text:
+        raise _copilot_error(proc)
     if not usage:
         raise ReviewError("Copilot missing zero-tool usage checkpoint")
     return text, usage, None

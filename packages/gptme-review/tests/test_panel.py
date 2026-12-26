@@ -793,6 +793,7 @@ class TestCopilotTransport:
                         "message": 'Execution failed: Model "x" is not available.'
                     },
                 },
+                self.checkpoint(tool_count=None),
                 {"type": "result", "sessionId": "s" * 400, "exitCode": 1},
             ],
             rc=1,
