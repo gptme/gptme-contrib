@@ -72,6 +72,8 @@ class SearchResult:
     started_at: datetime | None
     snippets: list[Snippet] = field(default_factory=list)
     summary: str | None = None  # first substantial user/assistant message
+    kind: str | None = None  # work, eval, test or unknown; None without the index
+    parent_session_id: str | None = None
 
     @property
     def display_date(self) -> str:

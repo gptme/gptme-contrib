@@ -51,6 +51,14 @@ or footers between entries or after the last one.
   `~/.config/gptme-sessions/config.toml` instead. See "Extra roots" in `packages/gptme-sessions/README.md`.
   The variables keep working.
 
+## 2026-12-27 - The session index covers subagents and evals
+
+- **Action:** recommended
+- **Do:** run `gptme-sessions index` once; it rebuilds the whole index. Counts over `sessions` in
+  `gptme-sessions sql` go up. For the rows it held before, add `WHERE session_id NOT LIKE '%gptme-evals-%'
+  AND NOT (harness = 'claude-code' AND parent_reason IS 'subagent')`. `search` and `refs` leave out
+  evals unless you pass `--kind`; subagents appear with their parent, and `--no-subagents` drops them.
+
 ## 2026-12-26 - Codex signals use the shared result decoder
 
 - **Action:** recommended

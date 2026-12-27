@@ -36,7 +36,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import archived_rows
+from . import archived_rows, lineage
 from .agy import native_full_companion
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
@@ -88,7 +88,8 @@ class IndexRecord(Protocol):
 # 10: record refs_error separately on files; rebuild recovers transcripts previously dropped on ref-extraction errors.
 # 11: render nested tool-input strings verbatim instead of JSON-escaping them.
 # 13: rows number SessionTranscript.turns, so a reply that showed nothing is not a turn.
-INDEX_VERSION = 13
+# 14: parent, kind of run and host on sessions; Claude Code subagents and gptme evals are indexed.
+INDEX_VERSION = 14
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -122,11 +123,20 @@ CREATE TABLE sessions (
     deliverables TEXT,
     -- Set when the transcript left the disk but a verified sealed bundle holds
     -- it: the rows stay, so search and read keep working.
-    archived_at TEXT
+    archived_at TEXT,
+    -- Who started it, for a subagent or a fork; reason is 'subagent' or 'fork'.
+    parent_session_id TEXT,
+    parent_reason TEXT,
+    -- work, eval, test or unknown; kind_source says how that is known.
+    kind TEXT NOT NULL DEFAULT 'unknown',
+    kind_source TEXT NOT NULL DEFAULT 'inferred',
+    -- NULL when the transcript is not in one of this host's own log directories.
+    host TEXT
 );
 CREATE INDEX sessions_by_id ON sessions(session_id);
 CREATE INDEX sessions_by_record ON sessions(record_id);
 CREATE INDEX sessions_by_recency ON sessions(recency_at);
+CREATE INDEX sessions_by_parent ON sessions(parent_session_id);
 CREATE TABLE files (
     path TEXT PRIMARY KEY,
     size INTEGER NOT NULL,
@@ -498,6 +508,7 @@ def render_turn(msg: NormalizedMessage) -> str:
 _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
     "gptme": lambda start, end: discover_gptme_sessions(start, end),
     "claude-code": lambda start, end: discover_cc_sessions(start, end),
+    "claude-code-subagents": lambda start, end: lineage.discover_cc_subagents(start),
     "codex": lambda start, end: discover_codex_sessions(start, end),
     "copilot": lambda start, end: discover_copilot_sessions(start, end),
     "pi": lambda start, end: discover_pi_sessions(start, end),
@@ -606,6 +617,7 @@ def discover_paths(
     env-configured roots, as in ``discover``/``sync``; other harnesses keep
     their defaults. Custom gptme roots also replace ``GPTME_EXTRA_LOGS_DIRS``.
     *include_evals* adds gptme's eval runs, which discovery otherwise leaves out.
+    Claude Code subagents are listed as sessions of their own.
     """
     end = date.max if days is None else date.today() + timedelta(days=1)
     start = date.min if days is None else date.today() - timedelta(days=days)
@@ -613,6 +625,8 @@ def discover_paths(
     replaced = {_ROOT_DISCOVERER_KEYS.get(h, h) for h in roots}
     if "gptme" in replaced:
         replaced.add("gptme-extra")
+    if "claude-code" in replaced:
+        replaced.add("claude-code-subagents")
     found: set[Path] = set()
     sources = [
         discover(start, end) for key, discover in _DISCOVERERS.items() if key not in replaced
@@ -621,6 +635,8 @@ def discover_paths(
         discover_harness_sessions(h, start, end, list(r), include_evals=include_evals)
         for h, r in roots.items()
     ]
+    if "claude-code" in roots:
+        sources.append(lineage.discover_cc_subagents(start, roots["claude-code"]))
     if include_evals and "gptme" not in replaced:
         sources.append(discover_harness_sessions("gptme", start, end, include_evals=True))
     for paths in sources:
@@ -785,8 +801,9 @@ def _index_file(
         _delete_session(conn, str(path))
         cur = conn.execute(
             "INSERT INTO sessions (session_id, harness, session_name, project, model,"
-            " started_at, last_activity, recency_at, path, turn_count)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            " started_at, last_activity, recency_at, path, turn_count,"
+            " parent_session_id, parent_reason)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 citable_session_id(transcript, path),
                 transcript.harness,
@@ -798,6 +815,8 @@ def _index_file(
                 transcript.started_at or transcript.file_modified_at,
                 str(path),
                 len(rendered),
+                transcript.parent_session_id,
+                transcript.parent_reason,
             ),
         )
         if joined:
@@ -942,7 +961,9 @@ def build_index(
             raise SessionIndexError(str(exc)) from exc
         unmounted = empty_dirs(archives or ())
         found = (
-            discover_paths(days, roots) if paths is None else sorted({p.resolve() for p in paths})
+            discover_paths(days, roots, include_evals=True)
+            if paths is None
+            else sorted({p.resolve() for p in paths})
         )
         stats.discovered = len(found)
         if paths is None:
@@ -1015,6 +1036,7 @@ def build_index(
                     pending = 0
             if progress:
                 progress(i + 1, len(found))
+        lineage.label_sessions(conn)
         if records is not None:
             _join_records(conn, records)
         conn.execute(
@@ -1033,7 +1055,8 @@ def content_digest(conn: sqlite3.Connection) -> str:
     for query in (
         "SELECT session_id, harness, session_name, project, model, started_at, last_activity,"
         " recency_at, path, turn_count, record_id, category, outcome, duration_seconds, token_count,"
-        " cost_usd, deliverables FROM sessions ORDER BY path",
+        " cost_usd, deliverables, parent_session_id, parent_reason, kind, kind_source, host"
+        " FROM sessions ORDER BY path",
         "SELECT s.path, t.seq, t.ts, t.role, t.tool_name, t.is_error, t.text FROM turn_rows t"
         " JOIN sessions s ON s.key = t.session_key ORDER BY s.path, t.seq",
         "SELECT s.path, r.seq, r.repo, r.number, r.branch, r.head_repo, r.kind, r.action, r.ok, r.ts"
@@ -1077,6 +1100,7 @@ class IndexSearch:
     partial: bool = False  # no turn matched every term; ranked by any-term match
     updated_at: str | None = None
     source_fingerprints: dict[str, tuple[int, int]] = field(default_factory=dict)
+    coverage: lineage.Coverage | None = None  # None for a search scoped to given sources
 
 
 # The caller owns authorization (logs root, harness, symlinks, test exclusions).
@@ -1132,6 +1156,10 @@ def _scope_fingerprint(conn: sqlite3.Connection, source: str) -> tuple[int, int]
     return expected
 
 
+def _since(days: int | None) -> str | None:
+    return None if days is None else (date.today() - timedelta(days=days)).isoformat()
+
+
 def _ranked_turns(
     conn: sqlite3.Connection,
     match: str,
@@ -1142,6 +1170,7 @@ def _ranked_turns(
     max_results: int,
     scoped: bool = False,
     exclude_roles: tuple[str, ...] = (),
+    runs: tuple[str, list[Any]] | None = None,
 ) -> list[tuple[Any, ...]]:
     """The best turns of the best sessions, ranked by each session's best turn.
 
@@ -1159,6 +1188,9 @@ def _ranked_turns(
     if exclude_roles:
         where.append("t.role NOT IN (SELECT value FROM json_each(?))")
         params.append(json.dumps(exclude_roles))
+    if runs:
+        where.append(runs[0])
+        params.extend(runs[1])
     if harness:
         where.append("s.harness = ?")
         params.append(harness)
@@ -1167,7 +1199,7 @@ def _ranked_turns(
         params.append(role)
     if days is not None:
         where.append("s.recency_at >= ?")
-        params.append((date.today() - timedelta(days=days)).isoformat())
+        params.append(_since(days))
     touched = ""
     if file_path:
         touched = (
@@ -1191,7 +1223,8 @@ def _ranked_turns(
             SELECT key FROM r WHERE n = 1{touched} ORDER BY best, path LIMIT ?
         )
         SELECT s.key, s.session_id, s.harness, s.path, s.started_at, r.seq, r.role, r.id, r.hits,
-               (SELECT count(*) FROM sessions o WHERE o.session_id = s.session_id)
+               (SELECT count(*) FROM sessions o WHERE o.session_id = s.session_id),
+               s.kind, s.parent_session_id
         FROM top JOIN r ON r.key = top.key JOIN sessions s ON s.key = top.key
         WHERE r.n <= ? ORDER BY r.best, r.path, r.n
     """  # noqa: S608 — fixed fragments, bound values
@@ -1233,6 +1266,8 @@ def search_index(
     file_path: str | None = None,
     sources: SourceScope | None = None,
     exclude_roles: tuple[str, ...] = (),
+    kinds: Sequence[str] | None = None,
+    subagents: bool = True,
 ) -> IndexSearch:
     """Ranked full-text search, best sessions first.
 
@@ -1243,6 +1278,10 @@ def search_index(
     always cite exact source paths and include their snapshot fingerprints.
     The caller owns root/harness authorization; metadata checks are best-effort
     mutation detection, not an atomic snapshot of source files and SQLite.
+
+    ``kinds`` defaults to every kind of run but evals, and ``subagents=False``
+    leaves subagents out; ``coverage`` says what that took in. A search over
+    ``sources`` covers all of them unless ``kinds`` is given.
     """
     terms = query_terms(query)
     with closing(open_reader(path)) as conn:
@@ -1252,6 +1291,12 @@ def search_index(
         out = IndexSearch(updated_at=updated_at(conn))
         if sources is not None:
             _prepare_scope(conn, sources)
+            runs = lineage.run_filter(lineage.KINDS if kinds is None else kinds, subagents)
+        else:
+            runs = lineage.run_filter(kinds, subagents)
+            out.coverage = lineage.coverage(
+                conn, kinds, subagents, harness=harness, since=_since(days)
+            )
         if not terms:
             return out
         match = " ".join(terms)
@@ -1265,6 +1310,7 @@ def search_index(
             max_results,
             sources is not None,
             exclude_roles,
+            runs,
         )
         if not rows and len(terms) > 1:
             match = " OR ".join(terms)
@@ -1278,10 +1324,11 @@ def search_index(
                 max_results,
                 sources is not None,
                 exclude_roles,
+                runs,
             )
             out.partial = bool(rows)
         grouped: dict[int, SearchResult] = {}
-        for key, session_id, h, p, started_at, seq, turn_role, turn_id, hits, same_id in rows:
+        for key, session_id, h, p, started_at, seq, turn_role, turn_id, hits, same_id, *run in rows:
             result = grouped.get(key)
             if result is None:
                 started = None
@@ -1297,6 +1344,8 @@ def search_index(
                     hit_count=hits,
                     started_at=started,
                     summary=_summary(conn, key, exclude_roles),
+                    kind=run[0],
+                    parent_session_id=run[1],
                 )
             # Copies of a session share its id; only the path tells them apart.
             cited = session_id if sources is None and same_id == 1 else p
@@ -1621,6 +1670,8 @@ class RefSessionHit:
     resume: str | None
     project: str | None = None
     path: str | None = None
+    kind: str | None = None
+    parent_session_id: str | None = None
 
 
 @dataclass
@@ -1667,6 +1718,8 @@ def refs_for(
     min_action: str | None = None,
     head_branch: str | None = None,
     head_repo: str | None = None,
+    kinds: Sequence[str] | None = None,
+    subagents: bool = True,
 ) -> RefsForResult:
     """Find all indexed sessions that touched *ref* (``owner/repo#N`` or GitHub URL).
 
@@ -1674,6 +1727,7 @@ def refs_for(
     branch rows to the PR using any branch recorded on ``created``/``checked_out``
     rows for that ref (or *head_branch* and *head_repo* supplied by ``--gh``).
     Fork pushes match the head repository, never arbitrary same-named branches.
+    ``kinds`` and ``subagents`` choose the runs, as in :func:`search_index`.
     """
     parsed = parse_ref(ref)
     if parsed is None:
@@ -1711,10 +1765,14 @@ def refs_for(
         if since:
             where = f"({where}) AND julianday(COALESCE(r.ts, s.recency_at)) >= julianday(?)"
             params.append(since)
+        runs, run_params = lineage.run_filter(kinds, subagents)
+        where = f"({where}) AND {runs}"
+        params.extend(run_params)
 
         rows = conn.execute(
             "SELECT s.key, s.session_id, s.harness, s.session_name, s.project, s.path,"
-            " s.outcome, s.cost_usd, r.action, r.seq, r.ts"
+            " s.outcome, s.cost_usd, r.action, r.seq, r.ts, s.kind, s.parent_session_id,"
+            " s.parent_reason"
             " FROM session_refs r JOIN sessions s ON s.key = r.session_key"
             f" WHERE {where}"  # noqa: S608
             " ORDER BY s.key, r.seq",
@@ -1733,6 +1791,9 @@ def refs_for(
         hits: list[RefSessionHit] = []
         for skey, srows in grouped.items():
             _, sid, harness, sname, project, spath, outcome, cost_usd = srows[0][:8]
+            kind, parent, reason = srows[0][11:]
+            # Claude Code resumes sessions, not their subagents.
+            to_resume = parent if harness == "claude-code" and reason == "subagent" else sid
             counts: dict[str, int] = {}
             strongest = "referenced"
             best_rank = -1
@@ -1763,9 +1824,11 @@ def refs_for(
                     last_ts=max(timestamps) if timestamps else None,
                     outcome=outcome,
                     cost_usd=cost_usd,
-                    resume=resume_hint(harness, sid, project, sname),
+                    resume=resume_hint(harness, to_resume, project, sname),
                     project=project,
                     path=spath,
+                    kind=kind,
+                    parent_session_id=parent,
                 )
             )
 

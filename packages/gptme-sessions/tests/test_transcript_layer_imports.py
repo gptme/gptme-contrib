@@ -38,6 +38,7 @@ TRANSCRIPT_LAYER = {
     "github_refs",
     "gptme_fences",
     "letta",
+    "lineage",
     "pi",
     "search",
     "session_index",

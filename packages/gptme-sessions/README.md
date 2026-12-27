@@ -365,7 +365,7 @@ FTS5 database, one row per turn. It is a cache of the transcripts on disk: delet
 `--rebuild`, at any time, until you `prune`. `index` reads only transcripts on disk, so a pruned
 session's rows live only in the index. `--rebuild` carries them across, but deleting the file loses
 them, even when a bundle still holds the bytes. After `prune --receipt` there may be no local copy at all.
-Subagent transcripts that discovery does not list are not indexed.
+It also indexes Claude Code subagents and gptme eval runs, which `discover` and `sync` leave out.
 
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
   is 0600 and is refused inside a git work tree, because it holds full transcript text.
@@ -375,6 +375,15 @@ Subagent transcripts that discovery does not list are not indexed.
   transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
   only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.
   When copies share a session id, indexed search, `read` and SQL use `<transcript_path>:<seq>`.
+- **Which sessions count**: `sessions` has `parent_session_id` and `parent_reason` (`subagent` or
+  `fork`), `kind` (`work`, `eval`, `test` or `unknown`) and `host`. Every subagent is a session of its
+  own. The kind is inferred, so `kind_source` is `inferred`: a `gptme-evals-` name means `eval`, a pytest
+  temp directory as workspace means `test`, and a name that only starts with `test` stays `unknown`. A
+  subagent of an eval or test counts as one too. `host` is this machine for transcripts in its own log
+  directories, and empty for copies elsewhere.
+  `search` and `refs` leave evals out; `--kind eval`, `--kind all` and `--no-subagents` change that, and
+  `search` prints how many sessions that covered, within `--harness` and `--days`. SQL sees every row, so filter it yourself:
+  `SELECT kind, host, parent_session_id, count(*) FROM sessions GROUP BY 1, 2, 3`.
 - **`search`**: with an index, every word must occur in the same turn, `"quoted phrases"` match in
   order, and there is no default day window. If no turn has every word it shows partial matches and
   says so. Without an index, or with `--scan`/`--case-sensitive`, it is the substring scan of the
