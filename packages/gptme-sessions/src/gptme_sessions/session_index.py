@@ -590,13 +590,17 @@ _ROOT_DISCOVERER_KEYS = {"copilot-cli": "copilot"}
 
 
 def discover_paths(
-    days: int | None = None, roots: Mapping[str, Sequence[Path]] | None = None
+    days: int | None = None,
+    roots: Mapping[str, Sequence[Path]] | None = None,
+    *,
+    include_evals: bool = False,
 ) -> list[Path]:
     """Trajectory files of every discoverable session, sorted and deduplicated.
 
     *roots* (from ``--root HARNESS=PATH``) replace that harness's default and
     env-configured roots, as in ``discover``/``sync``; other harnesses keep
     their defaults. Custom gptme roots also replace ``GPTME_EXTRA_LOGS_DIRS``.
+    *include_evals* adds gptme's eval runs, which discovery otherwise leaves out.
     """
     end = date.max if days is None else date.today() + timedelta(days=1)
     start = date.min if days is None else date.today() - timedelta(days=days)
@@ -608,7 +612,12 @@ def discover_paths(
     sources = [
         discover(start, end) for key, discover in _DISCOVERERS.items() if key not in replaced
     ]
-    sources += [discover_harness_sessions(h, start, end, list(r)) for h, r in roots.items()]
+    sources += [
+        discover_harness_sessions(h, start, end, list(r), include_evals=include_evals)
+        for h, r in roots.items()
+    ]
+    if include_evals and "gptme" not in replaced:
+        sources.append(discover_harness_sessions("gptme", start, end, include_evals=True))
     for paths in sources:
         for path in paths:
             jsonl = path / "conversation.jsonl" if path.is_dir() else path

@@ -394,6 +394,14 @@ gptme-sessions seal --out ~/archive/sessions --older-than 14
 Transcripts already listed in a manifest under `--out` are skipped, and a file that changes while it
 is read is left out. Sealing deletes nothing: the raw transcripts stay where they are.
 
+Bundles hold the native files, not a converted copy. They include what the harness keeps with a
+session: Claude Code's `<session-id>/` directory (subagent and workflow transcripts, large tool
+results), and for gptme the rest of the session directory except `workspace`. The manifest lists
+these under `session_files`, apart from the transcripts in `members`. `index --archive` and `prune`
+act on `members` only, so pruning leaves the raw side files in place. gptme's eval runs
+(`gptme-evals-*`), which the other commands leave out, are sealed too. Bundles sealed before this
+lack both; the next `seal` adds them.
+
 ### Archived sessions
 
 ```bash

@@ -74,8 +74,10 @@ def seal_command(
 ) -> None:
     """Pack finished transcripts into xz bundles with a sha256 manifest.
 
-    Transcripts already listed in a manifest under --out are skipped. Nothing
-    is deleted: the raw files stay where they are.
+    Files the harness keeps with a session are sealed too: subagent transcripts,
+    tool output, gptme's config and branches. So are gptme's eval runs, which the
+    other commands leave out. Files already listed in a manifest
+    under --out are skipped. Nothing is deleted: the raw files stay where they are.
     """
     try:
         roots = parse_root_specs(root_specs)
@@ -83,7 +85,7 @@ def seal_command(
         raise click.BadParameter(str(exc), param_hint="--root") from exc
     try:
         result = archive.seal(
-            session_index.discover_paths(None, roots),
+            session_index.discover_paths(None, roots, include_evals=True),
             out_dir,
             older_than_days=older_than_days,
             max_bundle_bytes=max_bundle_mb << 20,
@@ -101,7 +103,7 @@ def seal_command(
     # A dry run plans no bundles, so it has no number to give.
     into = "" if dry_run else f" into {len(result.bundles)} bundles"
     click.echo(
-        f"{verb} {result.sealed} transcripts ({result.sealed_bytes / 2**20:.1f} MiB)"
+        f"{verb} {result.sealed} files ({result.sealed_bytes / 2**20:.1f} MiB)"
         f"{into}; {result.already_sealed} already sealed, "
         f"{result.too_recent} too recent, {result.changed} changed while reading, "
         f"{result.unreadable} unreadable"

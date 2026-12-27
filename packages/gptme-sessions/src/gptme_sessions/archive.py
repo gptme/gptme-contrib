@@ -3,6 +3,9 @@
 A bundle is an xz-compressed tar archive with a JSON manifest beside it. The
 manifest lists every member's original path, size, sha256 and inode identity,
 so a later step can verify the bundle and decide what raw files it may free.
+Transcripts are its ``members``. What the harness kept with them, such as subagent
+transcripts and tool output, is listed apart as ``session_files``: the index and prune
+act on ``members`` only.
 Sealing never deletes or modifies a transcript.
 
 Bundles and manifests are written once and made read-only, in a directory the
@@ -20,7 +23,7 @@ import os
 import stat
 import tarfile
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -78,7 +81,40 @@ def sealed_versions(out_dir: Path) -> set[tuple[str, int, int, int]]:
     if not out_dir.is_dir():
         return found
     for manifest in sorted(out_dir.glob(f"*{MANIFEST_SUFFIX}")):
-        found.update((m.path, m.size, m.mtime_ns, m.ino) for m in read_manifest(manifest))
+        for key in ("members", "session_files"):
+            found.update((m.path, m.size, m.mtime_ns, m.ino) for m in read_manifest(manifest, key))
+    return found
+
+
+def _files_beside(transcripts: Iterable[Path]) -> set[Path]:
+    """Files harnesses keep with the sessions of *transcripts* that discovery does not list.
+
+    - Claude Code: ``<session-id>/`` beside ``<session-id>.jsonl``, with subagent
+      and workflow transcripts and large tool results.
+    - gptme: the rest of the session directory, except its ``workspace``. A
+      subagent is a session of its own.
+
+    Symlinks are not followed: they lead out of the session.
+    """
+    dirs = {
+        path.parent if path.name == "conversation.jsonl" else path.with_suffix("")
+        for path in transcripts
+    }
+    found: set[Path] = set()
+    for directory in dirs:
+        if directory.is_symlink():
+            continue
+        for parent, subdirs, names in os.walk(directory):
+            if Path(parent) == directory and "workspace" in subdirs:
+                subdirs.remove("workspace")
+            for name in names:
+                file = Path(parent, name)
+                try:
+                    st = file.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and st.st_size:
+                    found.add(file)
     return found
 
 
@@ -115,12 +151,15 @@ def _companion(path: Path) -> Path | None:
     return full if is_file and full != path else None
 
 
-def read_manifest(manifest: Path) -> list[Member]:
+def read_manifest(manifest: Path, key: str = "members") -> list[Member]:
+    """The transcripts in *manifest*, or with ``key="session_files"`` what was sealed beside them."""
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
         if data.get("version") != MANIFEST_VERSION:
             raise ArchiveError(f"{manifest}: unsupported manifest version {data.get('version')!r}")
-        return [Member(**m) for m in data["members"]]
+        # Manifests written before whole sessions were sealed have no "session_files".
+        listed = data["members"] if key == "members" else data.get(key, [])
+        return [Member(**m) for m in listed]
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ArchiveError(f"{manifest}: unreadable manifest: {exc}") from exc
 
@@ -235,6 +274,7 @@ def seal(
 
     A transcript is finished when its mtime is older than *older_than_days*.
     A file that changes while it is being read is left out of the bundle.
+    The files kept beside a transcript are sealed too, each by its own age.
     """
     if older_than_days < 0:
         raise ValueError("older_than_days must be >= 0")
@@ -279,7 +319,10 @@ def _seal(
     done = sealed_versions(out_dir)
     batch: list[tuple[Path, ...]] = []
     batch_bytes = 0
-    for group in _groups(paths, result):
+    groups = _groups(paths, result)
+    transcripts = {path for group in groups for path in group}
+    beside = _files_beside(transcripts) - transcripts
+    for group in [*groups, *((path,) for path in sorted(beside))]:
         try:
             stats = [path.stat() for path in group]
         except OSError:
@@ -295,16 +338,17 @@ def _seal(
             continue
         size = sum(st.st_size for st in stats)
         if batch and batch_bytes + size > max_bundle_bytes:
-            _flush(batch, out_dir, result, dry_run, cutoff_ns)
+            _flush(batch, beside, out_dir, result, dry_run, cutoff_ns)
             batch, batch_bytes = [], 0
         batch.append(group)
         batch_bytes += size
     if batch:
-        _flush(batch, out_dir, result, dry_run, cutoff_ns)
+        _flush(batch, beside, out_dir, result, dry_run, cutoff_ns)
 
 
 def _flush(
     batch: Sequence[tuple[Path, ...]],
+    beside: Collection[Path],
     out_dir: Path,
     result: SealResult,
     dry_run: bool,
@@ -326,6 +370,7 @@ def _flush(
         raise ArchiveError(f"refusing to overwrite an existing bundle: {bundle}")
     tmp = out_dir / f".{name}{BUNDLE_SUFFIX}.tmp"
     members: list[Member] = []
+    files: list[Member] = []
     manifest_tmp = out_dir / f".{manifest.name}.tmp"
     published = False
     try:
@@ -340,11 +385,13 @@ def _flush(
                         result.changed += len(group)
                     continue
                 for path, (st, data) in zip(group, good):
-                    members.append(_add(tar, path, f"{len(members):06d}-{path.name}", st, data))
+                    arcname = f"{len(members) + len(files):06d}-{path.name}"
+                    member = _add(tar, path, arcname, st, data)
+                    (files if path in beside else members).append(member)
             tar.close()
             raw.flush()
             os.fsync(raw.fileno())
-        if not members:
+        if not members and not files:
             tmp.unlink()
             return
         os.chmod(tmp, 0o400)
@@ -356,6 +403,8 @@ def _flush(
                 "bundle_sha256": bundle_sha256,
                 "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "members": [asdict(m) for m in members],
+                # Not "files": prune would take a manifest for a receipt.
+                "session_files": [asdict(m) for m in files],
             },
             indent=1,
         )
@@ -375,8 +424,8 @@ def _flush(
             bundle.unlink(missing_ok=True)
         raise
     result.bundles.append(bundle)
-    result.sealed += len(members)
-    result.sealed_bytes += sum(m.size for m in members)
+    result.sealed += len(members) + len(files)
+    result.sealed_bytes += sum(m.size for m in (*members, *files))
 
 
 def _read(path: Path, cutoff_ns: int) -> tuple[os.stat_result, bytes] | OSError | None:

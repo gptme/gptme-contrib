@@ -14,7 +14,7 @@ import pytest
 from click.testing import CliRunner
 
 from gptme_sessions import archive
-from gptme_sessions import archive_cli
+from gptme_sessions import archive_cli, session_index
 
 DAY = 86400
 
@@ -166,7 +166,7 @@ def test_seal_cli_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out = tmp_path / "out"
     seen: list[dict[str, list[Path]]] = []
 
-    def fake_discover(days: object, roots: dict[str, list[Path]]) -> list[Path]:
+    def fake_discover(days: object, roots: dict[str, list[Path]], **_: object) -> list[Path]:
         # Never scan the host's real transcript roots from a test.
         seen.append(roots)
         return [old]
@@ -261,7 +261,7 @@ def test_seal_cli_reports_an_unwritable_out_dir_without_a_traceback(tmp_path: Pa
     blocker = tmp_path / "file"
     blocker.write_text("not a directory")
 
-    def discover(days: object, roots: dict[str, list[Path]]) -> list[Path]:
+    def discover(days: object, roots: dict[str, list[Path]], **_: object) -> list[Path]:
         return [old]
 
     cli_module = archive_cli
@@ -451,14 +451,14 @@ def test_seal_cli_dry_run_names_no_bundle_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     old = _transcript(tmp_path / "logs", "a", b"x\n", 10)
-    monkeypatch.setattr(archive_cli.session_index, "discover_paths", lambda *_: [old])
+    monkeypatch.setattr(archive_cli.session_index, "discover_paths", lambda *_, **__: [old])
     args = ["--out", str(tmp_path / "out")]
 
     dry = CliRunner().invoke(archive_cli.seal_command, [*args, "--dry-run"])
     real = CliRunner().invoke(archive_cli.seal_command, args)
 
-    assert dry.output.startswith("would seal 1 transcripts (0.0 MiB); 0 already sealed")
-    assert real.output.startswith("sealed 1 transcripts (0.0 MiB) into 1 bundles; ")
+    assert dry.output.startswith("would seal 1 files (0.0 MiB); 0 already sealed")
+    assert real.output.startswith("sealed 1 files (0.0 MiB) into 1 bundles; ")
 
 
 @pytest.mark.parametrize("days", ["nan", "inf", "1e308"])
@@ -472,3 +472,103 @@ def test_older_than_must_be_a_finite_number(tmp_path: Path, days: str) -> None:
         run = CliRunner().invoke(command, [*args, "--older-than", days])
         assert run.exit_code == 2, run.output
         assert "not a finite number of days" in run.output
+
+
+def _old(path: Path, body: bytes = b"x\n", age_days: float = 10) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(body)
+    when = time.time() - age_days * DAY
+    os.utime(path, (when, when))
+    return path
+
+
+def _sealed(out: Path, key: str) -> set[str]:
+    manifests = sorted(out.glob(f"*{archive.MANIFEST_SUFFIX}"))
+    return {m.path for manifest in manifests for m in archive.read_manifest(manifest, key)}
+
+
+def test_seal_takes_a_claude_sessions_own_directory(tmp_path: Path) -> None:
+    project = tmp_path.resolve() / "projects" / "-home-me"
+    main = _old(project / "s1.jsonl")
+    beside = {
+        _old(project / "s1" / "subagents" / "agent-a.jsonl", b"child\n"),
+        _old(project / "s1" / "subagents" / "workflows" / "wf_1" / "agent-b.jsonl"),
+        _old(project / "s1" / "tool-results" / "r.txt"),
+    }
+    # Neither another session's files nor the project's memory belong to s1.
+    _old(project / "s2" / "subagents" / "agent-c.jsonl")
+    _old(project / "memory" / "MEMORY.md")
+    out = tmp_path / "bundles"
+
+    result = archive.seal([main], out, older_than_days=7)
+
+    assert _sealed(out, "members") == {str(main)}
+    assert _sealed(out, "session_files") == {str(p) for p in beside}
+    assert result.sealed == 4
+    (manifest,) = out.glob(f"*{archive.MANIFEST_SUFFIX}")
+    child = next(m for m in archive.read_manifest(manifest, "session_files") if "agent-a" in m.path)
+    assert archive.read_member(result.bundles[0], child.arcname) == b"child\n"
+    # The index looks transcripts up here; side files would only cost it memory.
+    assert set(archive.load_sealed([out])) == {str(main)}
+
+
+def test_seal_takes_a_gptme_session_directory_but_no_workspace(tmp_path: Path) -> None:
+    logs = tmp_path.resolve() / "logs"
+    main = _old(logs / "2026-03-01-talk" / "conversation.jsonl")
+    beside = {
+        _old(logs / "2026-03-01-talk" / "config.toml"),
+        _old(logs / "2026-03-01-talk" / "branches" / "b.jsonl"),
+    }
+    _old(logs / "2026-03-01-talk" / "workspace" / "repo.txt")
+    _old(logs / "2026-03-02-other" / "config.toml")
+    outside = _old(tmp_path / "outside" / "secret.txt")
+    (logs / "2026-03-01-talk" / "files").symlink_to(outside.parent)
+    (logs / "2026-03-01-talk" / "link.txt").symlink_to(outside)
+
+    archive.seal([main], tmp_path / "bundles", older_than_days=7)
+
+    assert _sealed(tmp_path / "bundles", "session_files") == {str(p) for p in beside}
+
+
+def test_seal_adds_side_files_to_an_older_archive_without_repeating_transcripts(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path.resolve() / "projects" / "p"
+    main = _old(project / "s1.jsonl")
+    out = tmp_path / "bundles"
+    archive.seal([main], out, older_than_days=7)
+    # As written before side files were sealed.
+    (manifest,) = out.glob(f"*{archive.MANIFEST_SUFFIX}")
+    data = json.loads(manifest.read_text())
+    del data["session_files"]
+    manifest.chmod(0o600)
+    manifest.write_text(json.dumps(data))
+    child = _old(project / "s1" / "subagents" / "agent-a.jsonl")
+    recent = _old(project / "s1" / "subagents" / "agent-b.jsonl", age_days=0)
+
+    result = archive.seal([main], out, older_than_days=7)
+
+    assert (result.sealed, result.already_sealed, result.too_recent) == (1, 1, 1)
+    assert _sealed(out, "session_files") == {str(child)}
+    assert recent.exists()
+    again = archive.seal([main], out, older_than_days=7)
+    assert (again.sealed, again.already_sealed) == (0, 2)
+
+
+def test_seal_command_includes_eval_runs_that_the_index_leaves_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs = tmp_path.resolve() / "logs"
+    work = _old(logs / "my-run" / "conversation.jsonl")
+    evals = _old(logs / "2026-03-01-gptme-evals-hello" / "conversation.jsonl")
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / "none"))
+    monkeypatch.setenv("CODEX_SESSIONS_DIR", str(tmp_path / "none"))
+    monkeypatch.setenv("COPILOT_STATE_DIR", str(tmp_path / "none"))
+    for name, args in (("default", []), ("root", ["--root", f"gptme={logs}"])):
+        monkeypatch.setenv("GPTME_LOGS_DIR", str(logs if name == "default" else tmp_path / "none"))
+        out = tmp_path / name
+        result = CliRunner().invoke(archive_cli.seal_command, ["--out", str(out), *args])
+        assert result.exit_code == 0, result.output
+        assert _sealed(out, "members") == {str(work), str(evals)}, name
+    monkeypatch.setenv("GPTME_LOGS_DIR", str(logs))
+    assert session_index.discover_paths() == [work]
