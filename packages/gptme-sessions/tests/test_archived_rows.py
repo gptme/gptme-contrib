@@ -639,7 +639,8 @@ from pathlib import Path
 from gptme_sessions import archived_rows
 conn = sqlite3.connect(sys.argv[1])
 conn.execute("PRAGMA temp_store=MEMORY")  # as the index writer sets it
-conn.execute("PRAGMA hard_heap_limit=12000000")
+# Read back: a SQLite without this pragma ignores it, and the test would prove nothing.
+assert conn.execute("PRAGMA hard_heap_limit=12000000").fetchone() == (12000000,)
 print(archived_rows.carry_over(conn, Path(sys.argv[2])))
 """
     # The heap limit is per process and cannot be raised again.
