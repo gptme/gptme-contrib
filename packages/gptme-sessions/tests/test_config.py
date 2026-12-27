@@ -231,7 +231,6 @@ def test_configured_archives_reach_index(
         ("[[roots]]\nharness = 'codex'\n", "exactly 'harness' and 'path'"),
         ("[[roots]]\nharness = 'codex'\npath = 'sessions'\n", "absolute path"),
         ("archives = '/x'\n", "list of directories"),
-        ("archives = ['/x/*/sealed']\n", "globs are not supported"),
     ],
 )
 def test_invalid_config_is_an_error(write_config, text: str, message: str) -> None:
@@ -272,6 +271,22 @@ def test_a_harness_home_is_an_error(tmp_path: Path, write_config, harness: str, 
     write_config(f'[[roots]]\nharness = "{harness}"\npath = "{tmp_path / "home"}"\n')
     with pytest.raises(ConfigError, match=f"use .*/home/{child} instead"):
         load_config()
+
+
+def test_paths_are_literal(tmp_path: Path, write_config) -> None:
+    """A glob would hide that one of its matches is gone, so it counts as missing."""
+    odd = tmp_path / "backup[laptop]"
+    codex = _sessions(tmp_path / "other")["codex"]
+    roots = _roots(tmp_path / "other", ["codex"])
+    _claude(odd)
+    write_config(roots + f'[[roots]]\nharness = "claude-code"\npath = "{odd}"\n')
+    assert load_config().roots["claude-code"] == [odd]
+    odd.rename(tmp_path / "unmounted")
+    config = load_config()
+    assert config.missing == [odd]
+    assert config.roots == {"codex": [codex.parents[3]]}
+    write_config(f'archives = ["{tmp_path}/*"]\n')
+    assert load_config().missing == [tmp_path / "*"]
 
 
 def test_no_file_changes_nothing() -> None:

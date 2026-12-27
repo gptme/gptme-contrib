@@ -122,9 +122,6 @@ def _directory(value: object, path: Path) -> Path:
     directory = Path(os.path.expanduser(value.strip()))
     if not directory.is_absolute():
         raise ConfigError(f"{path}: {value!r} must be an absolute path or start with ~")
-    if any(ch in value for ch in "*?[") and not _is_dir(directory):
-        # A glob cannot tell a directory that is gone from one that never was.
-        raise ConfigError(f"{path}: {value!r}: list each directory, globs are not supported")
     return directory
 
 
