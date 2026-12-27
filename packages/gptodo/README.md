@@ -57,6 +57,7 @@ Start in any git repository. The first `add` creates the `tasks/` directory.
 ```bash
 gptodo add "Write the landing page" --priority high
 echo "Run lint and tests on every push." | gptodo add "Set up CI"   # piped text is the body
+gptodo add "Fix the signup form" --next-action "Reproduce it on a phone"
 
 gptodo next       # the one to start with
 gptodo ready      # everything that can be started
