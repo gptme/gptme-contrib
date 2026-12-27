@@ -769,3 +769,46 @@ def test_codex_compactions_either_side_of_hidden_reply_keep_source_order(
         "first summary",
         "second summary",
     ]
+
+
+def test_codex_compactions_with_no_message_between_are_all_kept(tmp_path):
+    answer = {"role": "assistant", "content": [{"type": "output_text", "text": "answer"}]}
+    rows = [
+        _codex("session_meta", id="x", originator="codex_exec"),
+        *({"type": "compacted", "payload": {"message": m}} for m in ("one", "two", "three")),
+        {"type": "response_item", "payload": {"type": "message", **answer}},
+    ]
+    path = tmp_path / "rollout-x.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    transcript = read_transcript(path)
+    assert [m.content for m in transcript.messages] == ["answer"]
+    assert transcript.messages[0].compaction == {
+        "summary": "three",
+        "earlier": [{"summary": "one"}, {"summary": "two"}],
+    }
+    steps = _v2(transcript).steps
+    assert [s.compaction.summary if s.compaction else None for s in steps] == [
+        "one",
+        "two",
+        "three",
+        None,
+    ]
+
+
+@pytest.mark.parametrize("summary", [False, True])
+def test_cc_compactions_with_no_message_between_are_all_kept(tmp_path, summary):
+    last = _cc_user("Summary: x", isCompactSummary=True) if summary else _cc_user("more")
+    rows = [
+        _cc_user("go"),
+        BOUNDARY,
+        {**BOUNDARY, "compactMetadata": {"trigger": "manual", "preTokens": 700}},
+        last,
+    ]
+    path = tmp_path / "s.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    transcript = read_transcript(path)
+    assert len(transcript.messages) == 2
+    steps = _v2(transcript).steps
+    assert [s.compaction.tokens_before for s in steps if s.compaction] == [900, 700]
+    # The summary is a step of its own; otherwise each boundary gets one.
+    assert len(steps) == (3 if summary else 4)

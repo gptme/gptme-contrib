@@ -36,6 +36,7 @@ from .source_evidence import (
     shift_marks,
     annotate_models,
     cc_approval,
+    codex_compaction,
     known,
     normalize_usage,
     parent_session,
@@ -103,8 +104,9 @@ class NormalizedMessage:
     compaction : dict | None
         The context was compacted just before this message. Known keys only:
         ``trigger`` (the harness's word), ``tokens_before``, ``tokens_after``,
-        ``summary`` (when it is not a message of its own) and ``is_summary``
-        (this message is the summary). It annotates an existing message so row
+        ``summary`` (when it is not a message of its own), ``is_summary``
+        (this message is the summary) and ``earlier`` (compactions before this
+        one with no message between, oldest first). It annotates an existing message so row
         numbers, which citations use, do not move; a compaction with no later
         message is therefore not represented.
     approval : dict | None
@@ -1081,14 +1083,7 @@ def _normalize_codex(
             continue
 
         if rec_type == "compacted":
-            payload = record.get("payload")
-            summary = payload.get("message") if isinstance(payload, dict) else None
-            compactions.append(
-                (
-                    len(normalized),
-                    known(summary=summary if isinstance(summary, str) and summary else None),
-                )
-            )
+            compactions.append((len(normalized), codex_compaction(record)))
             continue
 
         if rec_type == "event_msg":

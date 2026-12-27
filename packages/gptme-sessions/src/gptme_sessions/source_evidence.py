@@ -67,13 +67,28 @@ def annotate_models(messages: list[NormalizedMessage], starts: list[tuple[int, o
                 message.model = model
 
 
+def codex_compaction(record: dict) -> dict[str, Any]:
+    """What a Codex ``compacted`` record says: the summary, when it has one."""
+    payload = record.get("payload")
+    summary = payload.get("message") if isinstance(payload, dict) else None
+    return known(summary=summary if isinstance(summary, str) and summary else None)
+
+
+def _attach_compaction(message: NormalizedMessage, info: dict[str, Any]) -> None:
+    """Put ``info`` on ``message``, keeping compactions already recorded there."""
+    if message.compaction is not None:
+        before = dict(message.compaction)
+        info = {**info, "earlier": [*before.pop("earlier", []), before]}
+    message.compaction = info
+
+
 def annotate_compactions(
     messages: list[NormalizedMessage], compactions: list[tuple[int, dict[str, Any]]]
 ) -> None:
     """Attach each compaction to the message that follows it."""
     for index, info in compactions:
         if index < len(messages):
-            messages[index].compaction = info
+            _attach_compaction(messages[index], info)
 
 
 def known(**values: object) -> dict[str, Any]:
@@ -185,7 +200,7 @@ def merge_placeholders(
             normalized[index] if index < len(normalized) else None,
         )
         if anchor is not None:
-            anchor.compaction = info
+            _attach_compaction(anchor, info)
     merged: list[NormalizedMessage] = []
     for index in range(len(normalized) + 1):
         merged.extend(message for _, message in placeholders.get(index, []))

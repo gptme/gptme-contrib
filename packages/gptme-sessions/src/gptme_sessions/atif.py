@@ -515,12 +515,16 @@ def session_transcript_to_atif_v2(
     for msg in transcript.messages:
         role = msg.role
 
-        if msg.compaction is not None and not msg.compaction.get("is_summary"):
+        compaction = msg.compaction or {}
+        boundaries = list(compaction.get("earlier", []))
+        if msg.compaction is not None and not compaction.get("is_summary"):
+            boundaries.append(compaction)
+        for info in boundaries:
             # Nothing in the transcript stands for this compaction: give it a step.
             _flush_pending()
             implicit_target = None
             boundary = _new_step("system", msg.timestamp)
-            boundary["compaction"] = _compaction_v2(msg.compaction)
+            boundary["compaction"] = _compaction_v2(info)
             raw_steps.append(boundary)
         if (
             role == "assistant"

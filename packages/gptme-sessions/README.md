@@ -701,7 +701,8 @@ recorded. A field that is absent was not recorded; it is never filled with a zer
   trajectory is exported under the whole file name stem, so match the parent by that suffix.
 - `input_tokens` on a message excludes cached tokens; ATIF counts them in. Codex usage is
   per reply; the cumulative session total stays with the ledger's own extractors.
-- A compaction is attached to the message after it. One that ends the transcript has no such
+- A compaction is attached to the message after it; several in a row share that message, and ATIF
+  gets a step for each. One that ends the transcript has no such
   message and is not represented.
 - ATIF v2 actions also get a `canonical` type, derived from the tool name and arguments by the
   `atif` package. The recorded name and arguments are kept beside it.
