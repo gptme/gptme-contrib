@@ -17,7 +17,7 @@ from typing import Any, TextIO, cast
 
 import click
 
-from gptme_sessions.compressed import COMPRESSED_SUFFIX, is_compressed
+from gptme_sessions.compressed import other_form
 from gptme_sessions.discovery import (
     ROOT_ENV_HELP,
     discover_harness_sessions,
@@ -2561,12 +2561,11 @@ def sync(
     # Warn when a large number of new sessions would be imported.
     # This catches accidental wide-window syncs (e.g. --since 90d) that inflate stats.
     discovered_paths = {_normalize_session_path(entry["path"]) for entry in discovered}
-    # Codex replaces ``X.jsonl`` by ``X.jsonl.zst``: the same session, so its record moves.
+    # Codex compresses a rollout, or writes the plain one again: the same session, so its
+    # record moves. Discovery never returns both forms.
     moved_paths: set[str] = set()
     for path_str in discovered_paths - existing_by_path.keys():
-        if not is_compressed(Path(path_str)):
-            continue
-        moved = existing_by_path.get(path_str.removesuffix(COMPRESSED_SUFFIX))
+        moved = existing_by_path.get(other_form(path_str))
         if moved is not None:
             moved.trajectory_path = path_str
             existing_by_path[path_str] = moved

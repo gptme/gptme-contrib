@@ -314,23 +314,26 @@ def archive_gone(
     return kept
 
 
-def compressed_since(conn: sqlite3.Connection) -> list[tuple[str, str]]:
-    """Archived sessions that are also indexed as a compressed file: ``(old, new)`` paths.
+def replaced_since(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+    """Archived sessions also indexed in their other form: ``(old, new)`` paths.
 
-    Codex replaces ``X.jsonl`` by ``X.jsonl.zst``. When ``X.jsonl`` was sealed, its
-    row would stay beside the new one, and the session id would name two sessions.
-    Only a compressed file that was read without error counts, on disk or in a
-    verified bundle, and only if no turn is missing (a cut-off compression):
-    otherwise the archived rows may be the last readable copy.
+    Codex replaces ``X.jsonl`` by ``X.jsonl.zst``, and back when the session is
+    resumed. When the old file was sealed, its row would stay beside the new one,
+    and the session id would name two sessions. Only a new file that was read
+    without error counts, and only if no turn is missing (a cut-off compression):
+    otherwise the archived rows may be the last readable copy. A compressed file
+    may also be in a verified bundle; a plain one must be on disk, or two
+    archived rows would each replace the other.
     """
     return conn.execute(
         "SELECT old.path, new.path FROM sessions old"
-        " JOIN sessions new ON new.path = old.path || ? AND new.session_id = old.session_id"
+        " JOIN sessions new ON new.session_id = old.session_id AND (new.path = old.path || ?"
+        "  OR (old.path = new.path || ? AND new.archived_at IS NULL))"
         " JOIN files ON files.path = new.path"
         " WHERE old.archived_at IS NOT NULL AND files.error IS NULL"
         " AND new.turn_count >= old.turn_count"
         " AND (new.archived_at IS NULL OR new.archived_at NOT LIKE ?)",
-        (COMPRESSED_SUFFIX, UNVERIFIED + "%"),
+        (COMPRESSED_SUFFIX, COMPRESSED_SUFFIX, UNVERIFIED + "%"),
     ).fetchall()
 
 
@@ -340,7 +343,7 @@ def fall_back_to_plain(
     known: dict[str, Fingerprint],
     sealed: Sealed,
 ) -> list[str]:
-    """Undo ``compressed_since`` for a compressed file that left the disk unsealed.
+    """Undo ``replaced_since`` for a compressed file that left the disk unsealed.
 
     If a bundle holds the plain rollout, the rows go back to that path, so
     ``archive_gone`` can verify and keep them. The compressed file may have held

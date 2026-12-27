@@ -39,7 +39,7 @@ from typing import Any, Protocol
 from . import archived_rows, lineage
 from .agy import native_full_companion
 from .archive import ArchiveError, empty_dirs, load_sealed
-from .compressed import COMPRESSED_SUFFIX
+from .compressed import other_form
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
 from .config import ConfigError, config_path, load_config
 from .discovery import (
@@ -896,9 +896,7 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
         if key is not None:
             exact.add(key)
         else:  # Codex compressed the rollout since, or only the sealed plain one is left
-            plain = resolved[raw].removesuffix(COMPRESSED_SUFFIX)
-            other = plain if plain != resolved[raw] else plain + COMPRESSED_SUFFIX
-            key = key_by_path.get(other)
+            key = key_by_path.get(other_form(resolved[raw]))
             if key in exact:
                 continue
         if key is not None:
@@ -1048,8 +1046,8 @@ def build_index(
                     pending = 0
             if progress:
                 progress(i + 1, len(found))
-        for replaced, compressed in archived_rows.compressed_since(conn):
-            archived_rows.hand_over(conn, replaced, compressed)
+        for replaced, current in archived_rows.replaced_since(conn):
+            archived_rows.hand_over(conn, replaced, current)
             _delete_session(conn, replaced)
             conn.execute("DELETE FROM files WHERE path = ?", (replaced,))
             stats.removed += 1

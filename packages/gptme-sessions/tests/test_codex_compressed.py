@@ -488,7 +488,7 @@ def test_two_archived_forms_of_one_rollout_become_one(
     index, bundles, compressed = _sealed_then_compressed(tmp_path)
     before = _citations(index)
     with monkeypatch.context() as unfixed:
-        unfixed.setattr(archived_rows, "compressed_since", lambda conn: [])
+        unfixed.setattr(archived_rows, "replaced_since", lambda conn: [])
         build_index(index, paths=[compressed], archives=[bundles])
         archive.seal([compressed], bundles, older_than_days=0)
         compressed.unlink()
@@ -586,6 +586,13 @@ def test_sync_keeps_one_record_when_codex_compresses_a_rollout(
     assert (second.outcome, second.duration_seconds) == (first.outcome, first.duration_seconds)
     assert sync().to_dict() == second.to_dict()
 
+    # Resuming the session makes Codex write the plain file again.
+    plain.write_text(_codex_rollout_text())
+    compressed.unlink()
+    resumed = sync()
+    assert resumed.session_id == first.session_id
+    assert resumed.trajectory_path == str(plain.resolve())
+
 
 def test_compressed_rollout_parses_like_the_plain_one(tmp_path: Path) -> None:
     """Signal extraction reads through ``parse_trajectory``."""
@@ -664,3 +671,20 @@ def test_a_record_that_names_the_compressed_rollout_joins_the_sealed_plain_one(
     assert _sql(index, "SELECT record_id, outcome FROM sessions") == [
         (record.session_id, "productive")
     ]
+
+
+def test_a_sealed_compressed_rollout_stays_one_session_once_resumed(tmp_path: Path) -> None:
+    """To append to a compressed rollout, Codex writes the plain file again and drops the other."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    build_index(index, paths=[compressed], archives=[bundles])
+    _sql(index, "UPDATE sessions SET outcome = 'productive'")
+    archive.seal([compressed], bundles, older_than_days=0)
+    compressed.unlink()
+    plain = compressed.with_suffix("")
+    lines = _codex_rollout_text().splitlines(keepends=True)
+    plain.write_text("".join([*lines, lines[-1]]))
+
+    for _ in range(2):
+        build_index(index, paths=[plain], archives=[bundles])
+        assert _indexed(index) == [(".jsonl", False)]
+        assert _sql(index, "SELECT turn_count, outcome FROM sessions") == [(2, "productive")]
