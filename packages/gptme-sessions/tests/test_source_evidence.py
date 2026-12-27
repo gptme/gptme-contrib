@@ -705,3 +705,67 @@ def test_cc_each_summary_replaces_its_own_boundary(tmp_path, include_reasoning):
         ("Summary: first", 900),
         ("Summary: second", 700),
     ]
+
+
+@pytest.mark.parametrize("include_reasoning", [False, True])
+@pytest.mark.parametrize(
+    "content", [[{"type": "text", "text": "answer"}], [{"type": "thinking", "thinking": "hm"}]]
+)
+def test_cc_reasoning_counter_does_not_require_base_counters(tmp_path, include_reasoning, content):
+    reply = _cc_reply("m1", *content)
+    reply["message"]["usage"] = {"output_tokens_details": {"thinking_tokens": 7}}
+    path = tmp_path / "s.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in [_cc_user("go"), reply]))
+    transcript = read_transcript(path, include_reasoning=include_reasoning)
+    assert [m.usage for m in transcript.messages if m.usage] == [{"reasoning_tokens": 7}]
+    metrics = _v2(transcript).trajectory.final_metrics
+    assert metrics.total_reasoning_tokens == 7
+    assert metrics.total_input_tokens is None
+    assert metrics.total_output_tokens is None
+
+
+def test_cc_reply_without_usage_ends_prior_reasoning_deduplication():
+    middle = _cc_reply("m2", {"type": "text", "text": "no counters"})
+    del middle["message"]["usage"]
+    rows = [_cc_reply("m1", _tool_use("t1")), middle, _cc_reply("m1", _tool_use("t2"))]
+    assert extract_usage_cc(rows)["reasoning_tokens"] == 14
+
+
+@pytest.mark.parametrize("include_reasoning", [False, True])
+def test_codex_compactions_either_side_of_hidden_reply_keep_source_order(
+    tmp_path, include_reasoning
+):
+    rows = [
+        _codex("session_meta", id="x", originator="codex_exec"),
+        _codex("turn_context", model="a"),
+        {"type": "compacted", "payload": {"message": "first summary"}},
+        {"type": "response_item", "payload": {"type": "reasoning", "summary": []}},
+        {"type": "compacted", "payload": {"message": "second summary"}},
+        {"type": "turn_context", "payload": {"model": "b"}},
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {"last_token_usage": {"input_tokens": 3, "output_tokens": 7}},
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "answer"}],
+            },
+        },
+    ]
+    path = tmp_path / "rollout-x.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    transcript = read_transcript(path, include_reasoning=include_reasoning)
+    assert [(m.model, m.compaction["summary"]) for m in transcript.messages if m.compaction] == [
+        ("a", "first summary"),
+        ("b", "second summary"),
+    ]
+    assert [s.compaction.summary for s in _v2(transcript).steps if s.compaction] == [
+        "first summary",
+        "second summary",
+    ]

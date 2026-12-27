@@ -706,6 +706,8 @@ def _cc_reasoning_telemetry(msgs: list[dict]) -> tuple[str | None, int | None]:
             continue
         usage = message.get("usage")
         if not isinstance(usage, dict):
+            if message.get("id") != (prior_key[0] if prior_key else None):
+                prior_key, counted = None, 0
             continue
         details = usage.get("output_tokens_details")
         thinking = _as_int(details.get("thinking_tokens")) if isinstance(details, dict) else None

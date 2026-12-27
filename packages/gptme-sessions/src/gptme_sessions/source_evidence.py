@@ -68,10 +68,10 @@ def annotate_models(messages: list[NormalizedMessage], starts: list[tuple[int, o
 
 
 def annotate_compactions(
-    messages: list[NormalizedMessage], compactions: dict[int, dict[str, Any]]
+    messages: list[NormalizedMessage], compactions: list[tuple[int, dict[str, Any]]]
 ) -> None:
     """Attach each compaction to the message that follows it."""
-    for index, info in compactions.items():
+    for index, info in compactions:
         if index < len(messages):
             messages[index].compaction = info
 
@@ -138,7 +138,7 @@ def parent_session(fmt: str, msgs: list[dict], path: Path) -> tuple[str | None, 
 
 def shift_marks(
     model_starts: list[tuple[int, object]],
-    compactions: dict[int, dict[str, Any]],
+    compactions: list[tuple[int, dict[str, Any]]],
     index: int,
     models_before: int,
     compactions_before: int,
@@ -151,11 +151,9 @@ def shift_marks(
     model_starts[models_before:] = [
         (i + 1 if i >= index else i, m) for i, m in model_starts[models_before:]
     ]
-    later = list(compactions.items())[compactions_before:]
-    for key, _ in later:
-        compactions.pop(key)
-    for key, info in later:
-        compactions[key + 1 if key >= index else key] = info
+    compactions[compactions_before:] = [
+        (i + 1 if i >= index else i, info) for i, info in compactions[compactions_before:]
+    ]
 
 
 def merge_placeholders(

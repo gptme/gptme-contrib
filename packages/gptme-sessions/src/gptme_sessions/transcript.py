@@ -815,11 +815,12 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 continue
             raw_usage = msg_obj.get("usage")
             usage = normalize_usage(raw_usage, CC_USAGE_FIELDS)
-            if usage is not None and isinstance(raw_usage, dict):
-                usage.update(
-                    normalize_usage(raw_usage.get("output_tokens_details"), CC_REASONING_FIELDS)
-                    or {}
-                )
+            details = (
+                raw_usage.get("output_tokens_details") if isinstance(raw_usage, dict) else None
+            )
+            reasoning_usage = normalize_usage(details, CC_REASONING_FIELDS)
+            if reasoning_usage is not None:
+                usage = {**(usage or {}), **reasoning_usage}
             raw_msg_id = msg_obj.get("id")
             msg_id = raw_msg_id if isinstance(raw_msg_id, str) and raw_msg_id else None
 
@@ -1064,7 +1065,7 @@ def _normalize_codex(
     reply_ended = False
     last_total_usage: dict | None = None
     model_starts: list[tuple[int, object]] = []
-    compactions: dict[int, dict[str, Any]] = {}
+    compactions: list[tuple[int, dict[str, Any]]] = []
 
     for record in msgs:
         rec_type = record.get("type", "")
@@ -1082,8 +1083,11 @@ def _normalize_codex(
         if rec_type == "compacted":
             payload = record.get("payload")
             summary = payload.get("message") if isinstance(payload, dict) else None
-            compactions[len(normalized)] = known(
-                summary=summary if isinstance(summary, str) and summary else None
+            compactions.append(
+                (
+                    len(normalized),
+                    known(summary=summary if isinstance(summary, str) and summary else None),
+                )
             )
             continue
 
