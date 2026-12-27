@@ -252,9 +252,11 @@ def _read_body(content: str | None) -> str:
 
 
 def _load_agents(*, warn_missing: bool = True) -> dict[str, dict[str, str]]:
-    """Load the agent registry from ``messages/agents.yaml`` ({} if absent)."""
+    """Load the agent registry from ``messages/agents.yaml`` ({} if absent or invalid)."""
     config_path = _messages_dir() / "agents.yaml"
-    if not config_path.exists():
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         if warn_missing:
             click.echo(
                 f"Warning: no agent registry at {config_path}\n"
@@ -262,10 +264,28 @@ def _load_agents(*, warn_missing: bool = True) -> dict[str, dict[str, str]]:
                 err=True,
             )
         return {}
-    raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError, ValueError) as exc:
+        click.echo(f"Warning: invalid agent registry at {config_path}: {exc}", err=True)
+        return {}
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        click.echo(
+            f"Warning: invalid agent registry at {config_path}: expected a YAML mapping.", err=True
+        )
+        return {}
     # Normalise keys to lowercase so lookups (which use ``to.lower()``) match
     # registries that use mixed-case agent names like ``Bob``.
-    return {k.lower(): v for k, v in raw.items()}
+    agents: dict[str, dict[str, str]] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            click.echo(f"Warning: ignoring invalid agent key {k!r} in {config_path}.", err=True)
+            continue
+        if not isinstance(v, dict):
+            click.echo(f"Warning: ignoring non-mapping agent {k!r} in {config_path}.", err=True)
+            continue
+        agents[k.strip().lower()] = v
+    return agents
 
 
 def _resolve_alias(agents: dict[str, dict[str, str]], name: str) -> str:
