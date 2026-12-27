@@ -11,6 +11,7 @@ from gptme_sessions.cli import cli
 from gptme_sessions.grade_history import (
     GradeEvent,
     GradeHistory,
+    current,
     diff_versions,
     mixed_versions_note,
     with_unknown,
@@ -171,3 +172,34 @@ def test_history_survives_a_torn_line(tmp_path: Path) -> None:
     with open(history.path, "a", encoding="utf-8") as f:
         f.write('{"session_id": "b", "dim')
     assert [e.session_id for e in history.load()] == ["a"]
+
+
+def test_regrade_does_not_record_operator_or_process_outcomes(tmp_path: Path, monkeypatch) -> None:
+    store = _seed(tmp_path, 3)
+    recs = store.load_all()
+    by_id = {r.session_id: r for r in recs}
+    by_id["s0"].outcome = "failed"  # process outcome: not the extractor's call
+    by_id["s1"].outcome = "productive"
+    by_id["s1"].annotated_fields = ["outcome"]  # operator decision
+    store.rewrite(recs)
+    store.grade_history().path.unlink(missing_ok=True)
+
+    _regrade_with(monkeypatch, tmp_path, "ext-v1", [True, False, False])
+
+    rows = {e.session_id for e in store.grade_history().load() if e.dimension == "outcome"}
+    assert rows == {"s2"}
+    assert {r.session_id: r.outcome for r in store.load_all()}["s0"] == "failed"
+    assert {r.session_id: r.outcome for r in store.load_all()}["s1"] == "productive"
+
+
+def test_a_value_that_returns_after_another_is_written_again(tmp_path: Path) -> None:
+    history = GradeHistory(tmp_path)
+    for value, at in [(0.4, "2026-01-01"), (0.9, "2026-01-02"), (0.4, "2026-01-03")]:
+        history.append([GradeEvent("j", "alignment", value, "judge", "judge-v1", model="m", at=at)])
+    # an unchanged repeat of the newest row is still dropped
+    history.append(
+        [GradeEvent("j", "alignment", 0.4, "judge", "judge-v1", model="m", at="2026-01-04")]
+    )
+    rows = history.load()
+    assert [e.value for e in rows] == [0.4, 0.9, 0.4]
+    assert current(rows)[("j", "alignment")].value == 0.4

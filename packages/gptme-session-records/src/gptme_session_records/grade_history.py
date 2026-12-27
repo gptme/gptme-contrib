@@ -126,8 +126,8 @@ class GradeHistory:
     def append(self, events: Iterable[GradeEvent]) -> int:
         """Append ``events``; return how many rows were written.
 
-        A value already recorded for the same session, dimension, version and
-        transcript revision is not written again, so re-running a grader over
+        A value that repeats the newest row for the same session, dimension,
+        version, model and transcript revision is not written again, so re-running a grader over
         an unchanged transcript adds nothing.
         """
         pending = list(events)
@@ -150,15 +150,18 @@ class GradeHistory:
                 )
                 seen.append(before)
                 lines.append(json.dumps(before.to_row(), sort_keys=True))
-            duplicate = any(
-                e.producer_version == event.producer_version
-                and e.producer_kind == event.producer_kind
-                and e.model == event.model
-                and e.value == event.value
-                and e.transcript_revision == event.transcript_revision
-                for e in seen
-            )
-            if duplicate:
+            # Only the newest row counts: A, B, A is a real sequence (a judge
+            # is not deterministic), and dropping the second A would leave
+            # ``current()`` on B while the record holds A.
+            newest = max(enumerate(seen), key=lambda ie: (ie[1].at, ie[0]))[1] if seen else None
+            if (
+                newest is not None
+                and newest.producer_version == event.producer_version
+                and newest.producer_kind == event.producer_kind
+                and newest.model == event.model
+                and newest.value == event.value
+                and newest.transcript_revision == event.transcript_revision
+            ):
                 continue
             seen.append(event)
             lines.append(json.dumps(event.to_row(), sort_keys=True))

@@ -2971,9 +2971,14 @@ def regrade(
         )
         record_changed = False
 
-        if not dry_run:
+        extractor_decided = (
+            "outcome" not in rec.annotated_fields and rec.outcome not in _PROCESS_OUTCOMES
+        )
+        if not dry_run and extractor_decided:
             # Kept even when the value did not change: a version that agrees
             # with the old one is what a version comparison needs to see.
+            # Operator-annotated and process outcomes are not the extractor's
+            # verdict, so they are not recorded under its version.
             rec.record_outcome(new_outcome)
 
         if rec.outcome != new_outcome:
