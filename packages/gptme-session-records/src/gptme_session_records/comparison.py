@@ -61,6 +61,7 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
         harness, extract_usage_gptme
     )
     previous: dict[str, int] = {}
+    previous_last: object = None
     inherited_model = None
     if harness == "codex" and msgs and msgs[0].get("type") == "session_meta":
         boundary = (msgs[0].get("payload") or {}).get("subagent_history_start_ordinal")
@@ -108,7 +109,11 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
                 counters = {k: current[k] for k in _TOKEN_KEYS if k in current}
                 counter_keys.update(counters)
                 delta = {k: v - previous.get(k, 0) for k, v in counters.items()}
-                restarted = counters != previous and total == info.get("last_token_usage")
+                last = info.get("last_token_usage")
+                # Equal counts are a repeated snapshot only if the last request is
+                # the same one too.
+                repeated = counters == previous and previous_last in (None, last)
+                restarted = total == last and not repeated
                 if restarted or any(v < 0 for v in delta.values()):
                     # A cumulative reset is not evidence of negative spending. The
                     # total is that of the last request only when a count starts.
@@ -123,7 +128,7 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
                             ),
                         }
                     )
-                previous = counters
+                previous, previous_last = counters, last
             limits = _dict(payload.get("rate_limits"))
             for name in ("primary", "secondary"):
                 window = _dict(limits.get(name))

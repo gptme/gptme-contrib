@@ -460,6 +460,24 @@ def test_codex_inherited_usage_can_reset_in_child():
     assert metrics["usage"]["input_tokens"] == 30
 
 
+def test_codex_restart_with_the_same_counts_is_not_a_repeated_snapshot():
+    def event(total, last):
+        def usage(n):
+            return {"input_tokens": n, "output_tokens": 0, "total_tokens": n}
+
+        info = {"total_token_usage": usage(total), "last_token_usage": usage(last)}
+        return {"type": "event_msg", "payload": {"type": "token_count", "info": info}}
+
+    def tokens(*events):
+        rows = [{"type": "session_meta", "payload": {"id": "s"}}, *(event(*e) for e in events)]
+        return extract_comparison_metrics(rows, "codex")["usage"]["input_tokens"]
+
+    # 60 + 40, then the count starts again with one request of 100.
+    assert tokens((60, 60), (100, 40), (100, 100)) == 200
+    assert tokens((60, 60), (100, 40), (100, 40)) == 100
+    assert tokens((60, 60), (60, 60)) == 60
+
+
 def test_embedded_child_is_not_also_counted_as_an_independent_import(tmp_path):
     root = record("root")
     child = record("child")
