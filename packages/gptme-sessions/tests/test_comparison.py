@@ -485,6 +485,17 @@ def test_codex_child_is_priced_by_the_context_it_inherited():
     assert compare_records([r], prices=PRICES)[0]["list_price_usd"] is not None
 
 
+def test_codex_child_turns_before_its_own_turn_context_use_the_inherited_model():
+    rows = codex_rows("child", "root")
+    rows[0]["payload"]["subagent_history_start_ordinal"] = 2
+    # The child switches model only after its first request.
+    rows.insert(3, {"type": "turn_context", "payload": {"model": "switched"}})
+    for ordinal, row in enumerate(rows):
+        row["ordinal"] = ordinal
+    metrics = extract_comparison_metrics(rows, "codex")
+    assert [t["model"] for t in metrics["turn_usage"]] == ["custom", "switched"]
+
+
 def test_codex_inherited_usage_can_reset_in_child():
     rows = codex_rows("child", "root")
     rows[0]["payload"]["subagent_history_start_ordinal"] = 3
@@ -575,7 +586,9 @@ def test_rollup_window_resolves_a_team_cycle_from_every_start(tmp_path, old):
 
     a, b = record("a"), record("b")
     a.trajectory_path, b.trajectory_path = str(tmp_path / "a.jsonl"), str(tmp_path / "b.jsonl")
-    a.timestamp, b.timestamp = (days_ago(20), days_ago(1)) if old == "a" else (days_ago(1),) * 2
+    a.timestamp, b.timestamp = (
+        (days_ago(20), days_ago(1)) if old == "a" else (days_ago(1), days_ago(20))
+    )
     a.comparison_metrics["embedded_children"] = [
         {**b.comparison_metrics, "trajectory_path": b.trajectory_path}
     ]
