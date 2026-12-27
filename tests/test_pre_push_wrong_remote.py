@@ -83,10 +83,13 @@ def test_every_push_url_of_origin_is_checked(repo: Path, tmp_path: Path) -> None
     assert _branches(repo, str(second)) == ""
 
 
-def test_push_url_added_to_origin_later(repo: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("first_push", ["origin", "upstream"])
+def test_push_url_added_to_origin_later(
+    repo: Path, tmp_path: Path, first_push: str
+) -> None:
     second = tmp_path / "second.git"
     _git(tmp_path, "init", "-q", "--bare", str(second))
-    _git(repo, "push", "origin", "HEAD")
+    _git(repo, "push", first_push, "HEAD")
     for url in (tmp_path / "origin.git", second):
         _git(repo, "remote", "set-url", "--add", "--push", "origin", str(url))
     _git(repo, "push", "origin", "HEAD")
