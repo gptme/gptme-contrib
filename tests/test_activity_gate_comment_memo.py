@@ -51,10 +51,11 @@ def test_threads_do_not_share_an_answer(tmp_path):
     lines, reads = _run(
         tmp_path,
         "fetch_issue_comments_json o/r 7; fetch_issue_comments_json o/r 8;"
-        "fetch_issue_comments_json o/q 7",
+        "fetch_issue_comments_json o/q 7; fetch_issue_comments_json o-r/q 7;"
+        "fetch_issue_comments_json o/r-q 7",
     )
-    assert reads == 3
-    assert len(set(lines)) == 3
+    assert reads == 5
+    assert len(set(lines)) == 5
 
 
 def test_failed_read_is_retried(tmp_path):

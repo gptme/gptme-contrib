@@ -221,8 +221,9 @@ portable_hash() {
 fetch_issue_comments_json() {
     local repo=$1 number=$2 raw memo=""
     if [ -n "${PARALLEL_TMPDIR:-}" ]; then
-        # Dot-prefixed: the result collector globs $PARALLEL_TMPDIR/*.
-        memo="$PARALLEL_TMPDIR/.comments-${repo//\//-}-${number}"
+        # Dot-prefixed: the result collector globs $PARALLEL_TMPDIR/*. "__" keeps
+        # a-b/c and a/b-c apart: an owner login cannot contain an underscore.
+        memo="$PARALLEL_TMPDIR/.comments-${repo//\//__}-${number}"
         if [ -s "$memo" ]; then
             cat "$memo"
             return 0
