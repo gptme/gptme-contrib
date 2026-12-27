@@ -2902,7 +2902,9 @@ def regrade(
 
     Process-level outcomes (``failed``, ``violated_policy``) are never
     overwritten — the extractor cannot reconstruct them from a trajectory.
-    A stored ``trajectory_grade`` is not changed either, despite the name.
+    A stored ``trajectory_grade`` is not changed either, despite the name: it
+    can use evidence the transcript lacks. The new grade from the transcript
+    alone is kept in the grade history as ``transcript_grade``.
     Records whose transcript is missing (including after pruning) are skipped
     without changing their outcome or other stored fields.
 
@@ -2979,6 +2981,8 @@ def regrade(
             # Operator-annotated and process outcomes are not the extractor's
             # verdict, so they are not recorded under its version.
             rec.record_outcome(new_outcome)
+        if not dry_run:
+            rec.record_transcript_grade(result)
 
         if rec.outcome != new_outcome:
             if dry_run:
@@ -4171,7 +4175,9 @@ def _grade_events(ctx: click.Context):
 
 @grades_group.command("show")
 @click.argument("session_id", required=False)
-@click.option("--dimension", default=None, help="outcome, productivity or alignment")
+@click.option(
+    "--dimension", default=None, help="outcome, transcript_grade, productivity or alignment"
+)
 @click.option("--version", default=None, help="Only rows produced by this grader version")
 @click.option("--current", "only_current", is_flag=True, help="Only the current row per session")
 @click.option("--json", "as_json", is_flag=True)
@@ -4227,7 +4233,7 @@ def grades_versions(ctx: click.Context) -> None:
     "--dimension",
     default="outcome",
     show_default=True,
-    help="outcome, productivity or alignment",
+    help="outcome, transcript_grade, productivity or alignment",
 )
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_context

@@ -17,6 +17,7 @@ from .grade_history import (
     DIM_ALIGNMENT,
     DIM_OUTCOME,
     DIM_PRODUCTIVITY,
+    DIM_TRANSCRIPT_GRADE,
     KIND_EXTRACTOR,
     KIND_JUDGE,
     GradeEvent,
@@ -824,6 +825,17 @@ class SessionRecord:
             producer_version=extractor_version(),
             prior=self.outcome if self.outcome != "unknown" else None,
         )
+
+    def record_transcript_grade(self, result: dict[str, Any]) -> None:
+        """Queue the grade in ``extract_from_path`` output; no stored field changes."""
+        grade = result.get("grade")
+        if isinstance(grade, (int, float)):
+            self.record_grade(
+                DIM_TRANSCRIPT_GRADE,
+                float(grade),
+                producer_kind=KIND_EXTRACTOR,
+                producer_version=extractor_version(),
+            )
 
     def set_productivity_grade(self, score: float) -> None:
         """Store the productivity dimension alongside the legacy scalar field."""
