@@ -793,8 +793,12 @@ For agy, the session id is the brain directory's full UUID. Fields the compact l
 `truncated_fields` are restored from the matching step in `transcript_full.jsonl`, and the index
 re-reads a session when only that companion changes. Native results carry no call IDs, so tool
 results are not paired with calls and git commits are not inferred. agy records no price, so
-cost stays unknown. A runner-wrapper log (`session_meta` with `harness: "agy"`) is read as a
-prompt/response summary when passed explicitly; it is not auto-discovered.
+cost stays unknown. A runner-wrapper log (`session_meta` with `harness: "agy"`) retains
+recorded `stream_event` text and completed tool calls/results when passed explicitly;
+older summary-only wrappers retain the prompt and response. Wrapper tool pairs use the
+recorded conversation/step identity, with the first active timestamp for the call
+(completion time if absent) and completion timestamp for its result. Wrappers are not
+auto-discovered.
 
 ## Records and storage
 
