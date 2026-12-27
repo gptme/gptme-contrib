@@ -358,7 +358,9 @@ def apply_filters(
         try:
             pattern = re.compile(filter_source, re.IGNORECASE)
             filtered = [
-                (dt, src, entry) for dt, src, entry in filtered if pattern.search(src)
+                (dt, src, entry)
+                for dt, src, entry in filtered
+                if pattern.search(str(src))
             ]
         except re.error as e:
             console.print(
@@ -380,21 +382,108 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
         )
         sys.exit(1)
 
-    with open(path, encoding="utf-8") as f:
-        config: dict[str, Any] = yaml.safe_load(f)
-        return config
+    try:
+        with open(path, encoding="utf-8") as f:
+            config = yaml.safe_load(f)
+    except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
+        console.print(
+            f"[red]Error: Failed to load config file {escape(str(config_path))}: {escape(str(e))}[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+
+    if not isinstance(config, dict):
+        console.print(
+            f"[red]Error: Invalid config file {escape(str(config_path))}: expected a YAML mapping[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+
+    return config
+
+
+def _get_domains(config: dict[str, Any]) -> dict[str, Any]:
+    """Return validated domains mapping from config."""
+    domains = config.get("domains")
+    if domains is None:
+        return {}
+    if not isinstance(domains, dict):
+        console.print(
+            "[red]Error: Invalid 'domains' section in config: expected a mapping[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+    return domains
+
+
+def _get_domain_sources(domain_name: str, domain_config: Any) -> list[dict[str, Any]]:
+    """Return validated list of source entries for a domain."""
+    if domain_config is None:
+        return []
+    if not isinstance(domain_config, dict):
+        console.print(
+            f"[red]Error: Invalid config for domain '{escape(str(domain_name))}': expected a mapping[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+    sources = domain_config.get("sources")
+    if sources is None:
+        return []
+    if not isinstance(sources, list):
+        console.print(
+            f"[red]Error: Invalid 'sources' for domain '{escape(str(domain_name))}': expected a list[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+    validated: list[dict[str, Any]] = []
+    for source in sources:
+        if not isinstance(source, dict) or "name" not in source or "url" not in source:
+            console.print(
+                f"[red]Error: Invalid source entry in domain '{escape(str(domain_name))}': expected mapping with 'name' and 'url'[/red]",
+                emoji=False,
+            )
+            sys.exit(1)
+        name = source["name"]
+        url = source["url"]
+        if (
+            name is None
+            or isinstance(name, dict | list)
+            or not isinstance(url, str)
+            or not url.strip()
+        ):
+            console.print(
+                f"[red]Error: Invalid source entry in domain '{escape(str(domain_name))}': expected valid 'name' and non-empty string 'url'[/red]",
+                emoji=False,
+            )
+            sys.exit(1)
+        validated.append(source)
+    return validated
+
+
+def _get_source_keywords(domain_name: str, source: dict[str, Any]) -> list[str]:
+    """Return validated list of keyword strings for a source entry."""
+    keywords = source.get("keywords")
+    if keywords is None:
+        return []
+    if not isinstance(keywords, list) or not all(isinstance(k, str) for k in keywords):
+        console.print(
+            f"[red]Error: Invalid 'keywords' for source '{escape(str(source['name']))}' in domain '{escape(str(domain_name))}': expected a list of strings[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+    return keywords
 
 
 def get_feeds_for_domain(config: dict[str, Any], domain: str) -> dict[str, str]:
     """Extract feed URLs for a specific domain."""
-    domains = config.get("domains", {})
+    domains = _get_domains(config)
     if domain not in domains:
         console.print(
             f"[red]Error: Domain '{escape(domain)}' not found in config[/red]",
             emoji=False,
         )
         console.print(
-            f"Available domains: {', '.join(domains.keys())}",
+            f"Available domains: {', '.join(str(k) for k in domains.keys())}",
             markup=False,
             emoji=False,
         )
@@ -402,7 +491,7 @@ def get_feeds_for_domain(config: dict[str, Any], domain: str) -> dict[str, str]:
 
     # Convert sources list to feeds dict
     feeds = {}
-    for source in domains[domain].get("sources", []):
+    for source in _get_domain_sources(domain, domains[domain]):
         feeds[source["name"]] = source["url"]
     return feeds
 
@@ -410,8 +499,8 @@ def get_feeds_for_domain(config: dict[str, Any], domain: str) -> dict[str, str]:
 def get_all_feeds(config: dict[str, Any]) -> dict[str, str]:
     """Get all feeds across all domains."""
     all_feeds = {}
-    for domain_config in config.get("domains", {}).values():
-        for source in domain_config.get("sources", []):
+    for domain_name, domain_config in _get_domains(config).items():
+        for source in _get_domain_sources(domain_name, domain_config):
             all_feeds[source["name"]] = source["url"]
     return all_feeds
 
@@ -424,10 +513,10 @@ def get_all_tags(config: dict[str, Any]) -> dict[str, list[str]]:
     """
     tag_map: dict[str, list[str]] = {}
 
-    for _domain_name, domain_config in config.get("domains", {}).items():
-        for source in domain_config.get("sources", []):
+    for domain_name, domain_config in _get_domains(config).items():
+        for source in _get_domain_sources(domain_name, domain_config):
             source_name = source["name"]
-            keywords = source.get("keywords", [])
+            keywords = _get_source_keywords(domain_name, source)
 
             for keyword in keywords:
                 tag = keyword.lower()  # Normalize to lowercase
@@ -455,11 +544,13 @@ def get_feeds_by_tags(
     feeds: dict[str, str] = {}
     normalized_tags = [t.lower() for t in tags]
 
-    for _domain_name, domain_config in config.get("domains", {}).items():
-        for source in domain_config.get("sources", []):
+    for domain_name, domain_config in _get_domains(config).items():
+        for source in _get_domain_sources(domain_name, domain_config):
             source_name = source["name"]
             source_url = source["url"]
-            source_keywords = [k.lower() for k in source.get("keywords", [])]
+            source_keywords = [
+                k.lower() for k in _get_source_keywords(domain_name, source)
+            ]
 
             # Check if source matches tags
             if match_mode == "any":
@@ -494,7 +585,7 @@ def list_tags_info(config: dict[str, Any]) -> str:
         lines.append(
             f"  {tag}: {source_count} source{'s' if source_count != 1 else ''}"
         )
-        lines.append(f"    Sources: {', '.join(sources)}")
+        lines.append(f"    Sources: {', '.join(str(s) for s in sources)}")
 
     return "\n".join(lines)
 
@@ -981,19 +1072,13 @@ def format_multi_feed_output(
     domain_feeds: dict[str, list[tuple[str, feedparser.FeedParserDict]]] = {}
     for source_name, feed in feeds.items():
         # Find which domain this source belongs to
-        domain_name = None
-        for d_name, d_config in config.get("domains", {}).items():
-            for source in d_config.get("sources", []):
-                if source["name"] == source_name:
-                    domain_name = d_name
-                    break
-            if domain_name:
+        for d_name, d_config in _get_domains(config).items():
+            if any(
+                source_config["name"] == source_name
+                for source_config in _get_domain_sources(d_name, d_config)
+            ):
+                domain_feeds.setdefault(d_name, []).append((source_name, feed))
                 break
-
-        if domain_name:
-            if domain_name not in domain_feeds:
-                domain_feeds[domain_name] = []
-            domain_feeds[domain_name].append((source_name, feed))
 
     # Collect all entries with source info
     all_entries: list[tuple[str, feedparser.FeedParserDict]] = []
@@ -1067,10 +1152,10 @@ def format_by_tag_groups(
     """
     # Build source -> tags mapping
     source_tags: dict[str, list[str]] = {}
-    for _domain_name, domain_config in config.get("domains", {}).items():
-        for source in domain_config.get("sources", []):
+    for domain_name, domain_config in _get_domains(config).items():
+        for source in _get_domain_sources(domain_name, domain_config):
             source_name = source["name"]
-            keywords = [k.lower() for k in source.get("keywords", [])]
+            keywords = [k.lower() for k in _get_source_keywords(domain_name, source)]
             source_tags[source_name] = keywords if keywords else ["untagged"]
 
     # Group entries by tag

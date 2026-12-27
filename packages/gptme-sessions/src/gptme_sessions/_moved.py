@@ -43,6 +43,7 @@ MOVED = frozenset(
         "export_record",
         "failure_capture",
         "gptme_tool_calls",
+        "grade_history",
         "harm_detect",
         "journal_path",
         "judge",

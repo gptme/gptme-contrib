@@ -66,6 +66,7 @@ _RECORD_COMMANDS: frozenset[str] = frozenset(
         "cost-attribution",
         "dedup",
         "export",
+        "grades",
         "judge",
         "post-session",
         "prompts",

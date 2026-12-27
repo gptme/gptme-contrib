@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .codex_results import decode_codex_result
+from .compressed import is_compressed, read_session_bytes
 
 from .agy import (
     is_agy_native,
@@ -147,6 +148,8 @@ def parse_trajectory(jsonl_path: Path, data: bytes | None = None) -> list[dict]:
     warning, because the same symptom also covers a file that is not UTF-8 at
     all (for example a Latin-1 log), where real non-ASCII records are lost.
     """
+    if data is None and is_compressed(jsonl_path):
+        data = read_session_bytes(jsonl_path)
     msgs, _ = _parse_trajectory_with_tail(jsonl_path, data)
     return msgs
 

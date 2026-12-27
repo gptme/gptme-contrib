@@ -38,6 +38,16 @@ def is_compressed(path: Path) -> bool:
     return path.name.endswith(COMPRESSED_SUFFIX)
 
 
+def other_form(path: str) -> str:
+    """The path the same rollout has in its other form, compressed or plain.
+
+    Codex replaces ``X.jsonl`` by ``X.jsonl.zst`` when it is old, and writes the
+    plain file again, dropping the compressed one, to resume the session.
+    """
+    plain = path.removesuffix(COMPRESSED_SUFFIX)
+    return plain if plain != path else path + COMPRESSED_SUFFIX
+
+
 def session_stem(path: Path) -> str:
     """The session stem without the compression suffix.
 
