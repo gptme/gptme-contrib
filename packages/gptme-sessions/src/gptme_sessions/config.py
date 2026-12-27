@@ -8,11 +8,13 @@ others; ``--root`` still replaces both.
 
 from __future__ import annotations
 
-import glob
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 CONFIG_ENV = "GPTME_SESSIONS_CONFIG"
 
@@ -76,31 +78,41 @@ def _parse(data: dict[str, Any], path: Path) -> Config:
             raise ConfigError(
                 f"{path}: unknown harness {harness!r}; choose from {', '.join(ROOT_HARNESSES)}"
             )
-        for directory in _expand(entry["path"], path, config.missing):
+        directory = _directory(entry["path"], path)
+        if directory.is_dir():
             config.roots.setdefault(harness, []).append(directory)
+        else:
+            config.missing.append(directory)
     archives = data.get("archives", [])
     if not isinstance(archives, list):
         raise ConfigError(f"{path}: archives must be a list of directories")
     for value in archives:
-        config.archives.extend(_expand(value, path, config.missing))
+        directory = _directory(value, path)
+        (config.archives if directory.is_dir() else config.missing).append(directory)
     return config
 
 
-def _expand(value: object, path: Path, missing: list[Path]) -> list[Path]:
-    """Existing directories named by *value* (``~`` and globs ok); others go to *missing*."""
+def _directory(value: object, path: Path) -> Path:
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"{path}: expected a directory path, got {value!r}")
-    pattern = os.path.expanduser(value.strip())
-    if not os.path.isabs(pattern):
+    directory = Path(os.path.expanduser(value.strip()))
+    if not directory.is_absolute():
         raise ConfigError(f"{path}: {value!r} must be an absolute path or start with ~")
-    if os.path.isdir(pattern):
-        return [Path(pattern)]
-    if found := [Path(m) for m in sorted(glob.glob(pattern)) if os.path.isdir(m)]:
-        return found
-    missing.append(Path(pattern))
-    return []
+    if any(ch in value for ch in "*?[") and not directory.is_dir():
+        # A glob cannot tell a directory that is gone from one that never was.
+        raise ConfigError(f"{path}: {value!r}: list each directory, globs are not supported")
+    return directory
 
 
 def configured_roots(harness: str) -> list[Path]:
-    """Extra roots for *harness* that exist now."""
-    return list(load_config().roots.get(harness, ()))
+    """Extra roots for *harness* that exist now.
+
+    Discovery is also used as a library, where a mistake in this file must not
+    break a lookup: it is logged, and the defaults still apply. ``index`` calls
+    :func:`load_config` itself and stops.
+    """
+    try:
+        return load_config().roots.get(harness, [])
+    except ConfigError as exc:
+        logger.warning("Ignoring the gptme-sessions config file: %s", exc)
+        return []

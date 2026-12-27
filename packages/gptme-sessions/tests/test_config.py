@@ -116,9 +116,11 @@ def test_index_refuses_while_a_configured_root_is_missing(tmp_path: Path, write_
     run = CliRunner()
     assert run.invoke(cli, ["index"]).exit_code == 0
     laptop.rename(tmp_path / "unmounted")
-    result = run.invoke(cli, ["index"])
-    assert result.exit_code == 1
-    assert "configured directory not found" in result.output
+    # --root does not help: sessions are dropped by path, not by the roots scanned.
+    for args in ([], ["--root", f"claude-code={tmp_path / 'default'}"]):
+        result = run.invoke(cli, ["index", *args])
+        assert result.exit_code == 1
+        assert "configured directory not found" in result.output
     # The session is still in the index.
     count = run.invoke(cli, ["sql", "SELECT count(*) AS n FROM sessions", "--json"])
     assert json.loads(count.output)["rows"] == [[1]]
@@ -151,6 +153,7 @@ def test_configured_archives_reach_index(
         ("[[roots]]\nharness = 'codex'\n", "exactly 'harness' and 'path'"),
         ("[[roots]]\nharness = 'codex'\npath = 'sessions'\n", "absolute path"),
         ("archives = '/x'\n", "list of directories"),
+        ("archives = ['/x/*/sealed']\n", "globs are not supported"),
     ],
 )
 def test_invalid_config_is_an_error(write_config, text: str, message: str) -> None:
@@ -160,6 +163,28 @@ def test_invalid_config_is_an_error(write_config, text: str, message: str) -> No
     result = CliRunner().invoke(cli, ["index"])
     assert result.exit_code == 1
     assert message in result.output
+
+
+@pytest.mark.usefixtures("empty_defaults")
+def test_a_mistake_in_the_file_does_not_break_a_lookup(
+    write_config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    here = _claude(tmp_path / "here" / "projects")
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / "here"))
+    write_config("[[root]]\n")
+    assert discovery.find_cc_session_file("s1") == here
+    assert "unknown key root" in caplog.text
+
+
+@pytest.mark.usefixtures("empty_defaults")
+def test_order_is_by_date_across_roots(
+    tmp_path: Path, write_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    newer = _write(tmp_path / "here/sessions/2026/03/02/rollout-2.jsonl", {"timestamp": STAMP})
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "here"))
+    older = _sessions(tmp_path / "laptop")["codex"]
+    write_config(_roots(tmp_path / "laptop", ["codex"]))
+    assert discovery.discover_codex_sessions(*ALL) == [older, newer]
 
 
 def test_no_file_changes_nothing() -> None:

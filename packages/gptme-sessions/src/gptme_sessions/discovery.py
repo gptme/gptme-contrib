@@ -792,14 +792,19 @@ def discover_codex_sessions(
 
     Returns sorted list of session JSONL file paths.
     """
-    if codex_dir is None:
-        dirs = [
+    roots = (
+        [codex_dir]
+        if codex_dir is not None
+        else [
             _get_codex_sessions_dir(),
             *(_nested_root(root, "sessions") for root in configured_roots("codex")),
         ]
-        return [
-            path for root in _unique(dirs) for path in discover_codex_sessions(start, end, root)
-        ]
+    )
+    found = [item for root in _unique(roots) for item in _dated_codex_sessions(start, end, root)]
+    return [path for _, path in sorted(found)]
+
+
+def _dated_codex_sessions(start: date, end: date, codex_dir: Path) -> list[tuple[date, Path]]:
     if not codex_dir.exists():
         logger.debug("Codex sessions directory does not exist: %s", codex_dir)
         return []
@@ -823,7 +828,7 @@ def discover_codex_sessions(
                         dated_sessions.append((dir_date, jsonl_file))
     except PermissionError:
         logger.warning("Permission denied reading: %s", codex_dir)
-    return [path for _, path in sorted(dated_sessions)]
+    return dated_sessions
 
 
 def _safe_iterdir(path: Path) -> list[Path]:
@@ -964,9 +969,12 @@ def discover_pi_sessions(
     historical session. This function is strictly read-only and never moves,
     rewrites, truncates, or deletes a source trajectory.
     """
-    if pi_dir is None:
-        dirs = [_get_pi_sessions_dir(), *configured_roots("pi")]
-        return [path for root in _unique(dirs) for path in discover_pi_sessions(start, end, root)]
+    roots = [pi_dir] if pi_dir is not None else [_get_pi_sessions_dir(), *configured_roots("pi")]
+    found = [item for root in _unique(roots) for item in _dated_pi_sessions(start, end, root)]
+    return [path for _, path in sorted(found)]
+
+
+def _dated_pi_sessions(start: date, end: date, pi_dir: Path) -> list[tuple[datetime, Path]]:
     # ``_get_pi_sessions_dir`` already applies exactly Pi's supported `~`
     # spellings. A second Path.expanduser() would reinterpret literal
     # ``~username`` paths that Pi resolves relative to its startup cwd.
@@ -1021,7 +1029,7 @@ def discover_pi_sessions(
                 if resolved not in seen_paths:
                     seen_paths.add(resolved)
                     sessions_with_dates.append((session_datetime, resolved))
-    return [path for _, path in sorted(sessions_with_dates)]
+    return sessions_with_dates
 
 
 def session_date_from_path(harness: str, path: Path) -> date | None:
@@ -1233,9 +1241,12 @@ def discover_agy_sessions(
 
     Returns sorted list of compact transcript paths.
     """
-    if agy_dir is None:
-        dirs = [_get_agy_brain_dir(), *configured_roots("agy")]
-        return [path for root in _unique(dirs) for path in discover_agy_sessions(start, end, root)]
+    roots = [agy_dir] if agy_dir is not None else [_get_agy_brain_dir(), *configured_roots("agy")]
+    found = [item for root in _unique(roots) for item in _dated_agy_sessions(start, end, root)]
+    return [path for _, path in sorted(found)]
+
+
+def _dated_agy_sessions(start: date, end: date, agy_dir: Path) -> list[tuple[date, Path]]:
     if not agy_dir.exists():
         logger.debug("agy brain directory does not exist: %s", agy_dir)
         return []
@@ -1253,7 +1264,7 @@ def discover_agy_sessions(
                 sessions_with_dates.append((started.date(), transcript))
         except OSError as exc:
             logger.warning("Skipping unreadable session %s: %s", session_dir, exc)
-    return [path for _, path in sorted(sessions_with_dates)]
+    return sessions_with_dates
 
 
 def discover_cursor_sessions(
@@ -1443,11 +1454,16 @@ def discover_copilot_sessions(
 
     Returns sorted list of session JSONL file paths.
     """
-    if copilot_dir is None:
-        dirs = [_get_copilot_state_dir(), *configured_roots("copilot-cli")]
-        return [
-            path for root in _unique(dirs) for path in discover_copilot_sessions(start, end, root)
-        ]
+    roots = (
+        [copilot_dir]
+        if copilot_dir is not None
+        else [_get_copilot_state_dir(), *configured_roots("copilot-cli")]
+    )
+    found = [item for root in _unique(roots) for item in _dated_copilot_sessions(start, end, root)]
+    return [path for _, path in sorted(found)]
+
+
+def _dated_copilot_sessions(start: date, end: date, copilot_dir: Path) -> list[tuple[date, Path]]:
     if not copilot_dir.exists():
         logger.debug("Copilot session-state directory does not exist: %s", copilot_dir)
         return []
@@ -1467,7 +1483,7 @@ def discover_copilot_sessions(
                 sessions_with_dates.append((session_date, events_file))
         except OSError as exc:
             logger.warning("Skipping unreadable session %s: %s", session_dir, exc)
-    return [path for _, path in sorted(sessions_with_dates)]
+    return sessions_with_dates
 
 
 # Env overrides for default log roots, listed in ``discover``/``sync`` help.

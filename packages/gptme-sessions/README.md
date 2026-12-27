@@ -788,7 +788,7 @@ another file):
 # Directories of sealed bundles, as with `index --archive`.
 archives = ["~/agent-archive/sealed/laptop"]
 
-# Scanned in addition to this host's default location. Globs are ok.
+# Scanned in addition to this host's default location. One entry per directory, no globs.
 [[roots]]
 harness = "claude-code"   # gptme, claude-code, codex, copilot-cli, pi or agy
 path = "~/agent-archive/raw/laptop/.claude/projects"
@@ -799,8 +799,10 @@ path = "~/agent-archive/raw/laptop/.codex/sessions"
 ```
 
 `discover`, `sync`, `search`, `index` and `seal` all use these roots. `--root` replaces them, like
-the defaults, for its harness. `index` refuses to run while a listed directory is missing: the
-sessions in it would look deleted and be dropped. An unknown key or harness is an error.
+the defaults, for its harness. `index` refuses to run while a listed directory is missing, whatever
+`--root` says: the sessions in it would look deleted and be dropped from the index. It also stops on
+a mistake in the file, such as an unknown key or harness; the other commands log a warning and use
+the defaults.
 
 Grok Build trajectories are parsed by the signal/transcript extractors but are not auto-discovered.
 
