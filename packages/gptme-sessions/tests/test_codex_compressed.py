@@ -9,18 +9,27 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import sys
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 
 import pytest
 import zstandard as zstd
+from click.testing import CliRunner
 
+from gptme_sessions import archive, archived_rows, session_index
+from gptme_sessions.cli import cli
 from gptme_sessions.discovery import (
     discover_codex_sessions,
     extract_project,
     extract_session_name,
 )
+from gptme_sessions.record import SessionRecord
+from gptme_sessions.session_index import build_index, open_reader
+from gptme_sessions.store import SessionStore
+from gptme_sessions.trajectory import parse_trajectory
 from gptme_sessions.transcript import read_transcript
 
 # --- compressed Codex rollouts (.jsonl.zst) ---
@@ -396,3 +405,286 @@ def test_extra_dirs_are_scanned_without_a_codex_dir(
     monkeypatch.setattr("gptme_sessions.discovery.configured_roots", lambda _h: [])
     result = discover_codex_sessions(date(2026, 3, 5), date(2026, 3, 5), extra_dirs=[extra])
     assert result == [path]
+
+
+def _sealed_then_compressed(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Index and seal a plain rollout, then let Codex replace it by a compressed one."""
+    index, bundles = tmp_path / "index.db", tmp_path / "bundles"
+    plain = tmp_path / "rollout-2026-03-05T10-00-00-01a078c0-2ff3-7080-a370-221c9c968dae.jsonl"
+    plain.write_text(_codex_rollout_text())
+    build_index(index, paths=[plain])
+    archive.seal([plain], bundles, older_than_days=0)
+    compressed = plain.with_name(plain.name + ".zst")
+    _write_zst(compressed, plain.read_text())
+    plain.unlink()
+    return index, bundles, compressed
+
+
+def _indexed(index: Path) -> list[tuple[str, bool]]:
+    with closing(sqlite3.connect(index)) as conn:
+        rows = conn.execute("SELECT path, archived_at FROM sessions ORDER BY path").fetchall()
+    return [(Path(path).suffix, mark is not None) for path, mark in rows]
+
+
+def _citations(index: Path) -> list[str]:
+    with closing(open_reader(index)) as conn:
+        return [c for (c,) in conn.execute("SELECT citation FROM turns ORDER BY citation")]
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_sealed_rollout_stays_one_session_once_compressed(tmp_path: Path, rebuild: bool) -> None:
+    """The bundle still holds the plain file, so its row was kept beside the new one."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    before = _citations(index)
+    assert before
+
+    stats = build_index(index, paths=[compressed], archives=[bundles], rebuild=rebuild)
+
+    assert _indexed(index) == [(".zst", False)]
+    assert _citations(index) == before
+    assert (stats.archived, stats.removed) == (0, 1)
+
+    # Once the compressed file is sealed and gone too, it is still one session.
+    archive.seal([compressed], bundles, older_than_days=0)
+    compressed.unlink()
+    build_index(index, paths=[], archives=[bundles])
+    assert _indexed(index) == [(".zst", True)]
+    assert _citations(index) == before
+
+
+def test_archived_rollout_stays_while_its_compressed_copy_is_unreadable(tmp_path: Path) -> None:
+    """The archived rows may be the last readable copy."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    before = _citations(index)
+    good = compressed.read_bytes()
+    compressed.write_bytes(b"not zstd")
+
+    build_index(index, paths=[compressed], archives=[bundles])
+    assert (".jsonl", True) in _indexed(index)
+    assert _citations(index) == before
+
+    compressed.write_bytes(good)
+    build_index(index, paths=[compressed], archives=[bundles])
+    assert _indexed(index) == [(".zst", False)]
+    assert _citations(index) == before
+
+
+def test_replaced_rollout_with_a_damaged_bundle_is_counted_once(tmp_path: Path) -> None:
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    (bundle,) = bundles.glob("*.tar.xz")
+    bundle.chmod(0o600)
+    bundle.write_bytes(b"damaged")
+
+    stats = build_index(index, paths=[compressed], archives=[bundles])
+
+    assert _indexed(index) == [(".zst", False)]
+    assert (stats.archived, stats.unverified, stats.removed) == (0, 0, 1)
+
+
+def test_two_archived_forms_of_one_rollout_become_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An index from before the fix can hold both, with neither file on disk."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    before = _citations(index)
+    with monkeypatch.context() as unfixed:
+        unfixed.setattr(archived_rows, "replaced_since", lambda conn: [])
+        build_index(index, paths=[compressed], archives=[bundles])
+        archive.seal([compressed], bundles, older_than_days=0)
+        compressed.unlink()
+        build_index(index, paths=[], archives=[bundles])
+    assert _indexed(index) == [(".jsonl", True), (".zst", True)]
+
+    build_index(index, paths=[], archives=[bundles])
+    assert _indexed(index) == [(".zst", True)]
+    assert _citations(index) == before
+
+
+def _sql(index: Path, statement: str) -> list[tuple]:
+    with closing(sqlite3.connect(index)) as conn, conn:
+        return conn.execute(statement).fetchall()
+
+
+def test_replacing_an_archived_rollout_keeps_what_only_its_row_knew(tmp_path: Path) -> None:
+    """Outcome and cost come from the ledger, a bare ``gh`` command's repo from its directory."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    _sql(index, "UPDATE sessions SET outcome = 'productive', cost_usd = 1.5, project = '/work/app'")
+    ref = "INSERT INTO session_refs (session_key, seq, kind, action, number, repo)"
+    _sql(index, f"{ref} SELECT key, 0, 'pr', 'create', 7, 'owner/app' FROM sessions")
+    indexed = session_index._index_file
+
+    def without_the_directory(conn, path, *args, **kwargs):
+        """Read the file as today, when the command's directory is gone."""
+        ok = indexed(conn, path, *args, **kwargs)
+        conn.execute(
+            f"{ref} SELECT key, 0, 'pr', 'create', 7, NULL FROM sessions WHERE path = ?",
+            (str(path),),
+        )
+        return ok
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(session_index, "_index_file", without_the_directory)
+        build_index(index, paths=[compressed], archives=[bundles])
+
+    assert _indexed(index) == [(".zst", False)]
+    assert _sql(index, "SELECT outcome, cost_usd, project FROM sessions") == [
+        ("productive", 1.5, "/work/app")
+    ]
+    assert _sql(index, "SELECT number, repo FROM session_refs") == [(7, "owner/app")]
+
+
+def test_a_record_that_names_the_plain_rollout_joins_the_compressed_one(tmp_path: Path) -> None:
+    """The record was written before Codex compressed the file, sealed or not."""
+    index, _, compressed = _sealed_then_compressed(tmp_path)
+    record = SessionRecord(trajectory_path=str(compressed.with_suffix("")), outcome="productive")
+
+    build_index(index, paths=[compressed], records=[record])
+
+    assert _sql(index, "SELECT record_id, outcome FROM sessions") == [
+        (record.session_id, "productive")
+    ]
+
+
+def test_a_record_that_names_the_compressed_rollout_wins(tmp_path: Path) -> None:
+    index, _, compressed = _sealed_then_compressed(tmp_path)
+    exact = SessionRecord(trajectory_path=str(compressed), outcome="productive")
+    plain = SessionRecord(trajectory_path=str(compressed.with_suffix("")), outcome="noop")
+
+    for records in ([exact, plain], [plain, exact]):
+        build_index(index, paths=[compressed], records=records)
+        assert _sql(index, "SELECT record_id FROM sessions") == [(exact.session_id,)]
+
+
+def test_sync_keeps_one_record_when_codex_compresses_a_rollout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, ledger = tmp_path / "codex", tmp_path / "ledger"
+    plain = (
+        home / "2026/03/05/rollout-2026-03-05T10-00-00-01a078c0-2ff3-7080-a370-221c9c968dae.jsonl"
+    )
+    plain.parent.mkdir(parents=True)
+    plain.write_text(_codex_rollout_text())
+    monkeypatch.setenv("CODEX_SESSIONS_DIR", str(home))
+    command = ["--sessions-dir", str(ledger), "sync", "--harness", "codex", "--since", "all"]
+    command.append("--signals")
+
+    def sync() -> SessionRecord:
+        result = CliRunner().invoke(cli, command)
+        assert result.exit_code == 0, result.output
+        assert "extraction failed" not in result.output
+        (record,) = SessionStore(sessions_dir=ledger).load_all()
+        return record
+
+    first = sync()
+    compressed = plain.with_name(plain.name + ".zst")
+    _write_zst(compressed, plain.read_text())
+    plain.unlink()
+    second = sync()
+
+    assert second.session_id == first.session_id
+    assert second.trajectory_path == str(compressed.resolve())
+    assert (second.outcome, second.duration_seconds) == (first.outcome, first.duration_seconds)
+    assert sync().to_dict() == second.to_dict()
+
+    # Resuming the session makes Codex write the plain file again.
+    plain.write_text(_codex_rollout_text())
+    compressed.unlink()
+    resumed = sync()
+    assert resumed.session_id == first.session_id
+    assert resumed.trajectory_path == str(plain.resolve())
+
+
+def test_compressed_rollout_parses_like_the_plain_one(tmp_path: Path) -> None:
+    """Signal extraction reads through ``parse_trajectory``."""
+    plain, compressed = tmp_path / "rollout-a.jsonl", tmp_path / "rollout-a.jsonl.zst"
+    plain.write_text(_codex_rollout_text())
+    _write_zst(compressed, plain.read_text())
+    assert parse_trajectory(compressed) == parse_trajectory(plain) != []
+
+
+def test_a_shorter_compressed_copy_does_not_replace_the_archived_rollout(tmp_path: Path) -> None:
+    """Compression cut off between two frames leaves a file that still reads without error."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    full = compressed.read_bytes()
+    _write_zst(compressed, _codex_rollout_text().splitlines(keepends=True)[0])
+
+    build_index(index, paths=[compressed], archives=[bundles])
+    assert (".jsonl", True) in _indexed(index)
+    assert _sql(index, "SELECT count(*) FROM turns WHERE text LIKE '%hello compressed%'") == [(1,)]
+
+    compressed.write_bytes(full)
+    build_index(index, paths=[compressed], archives=[bundles])
+    assert _indexed(index) == [(".zst", False)]
+
+
+def test_compressed_rollout_that_vanishes_unsealed_falls_back_to_the_sealed_plain_one(
+    tmp_path: Path,
+) -> None:
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    build_index(index, paths=[compressed], archives=[bundles])
+    before = _citations(index)
+    compressed.unlink()
+
+    stats = build_index(index, paths=[], archives=[bundles])
+    assert _indexed(index) == [(".jsonl", True)]
+    assert _citations(index) == before
+    assert (stats.archived, stats.removed) == (1, 0)
+
+    # The bundle can be read for it again, also by a later rebuild.
+    build_index(index, paths=[], archives=[bundles], rebuild=True)
+    assert _indexed(index) == [(".jsonl", True)]
+    assert _citations(index) == before
+
+
+def test_fallback_shows_what_the_bundle_holds(tmp_path: Path) -> None:
+    """Resumed after sealing, then compressed and deleted: the later turns have no source left."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    sealed_only = _citations(index)
+    lines = _codex_rollout_text().splitlines(keepends=True)
+    _write_zst(compressed, "".join([*lines, lines[-1]]))
+    build_index(index, paths=[compressed], archives=[bundles])
+    assert len(_citations(index)) > len(sealed_only)
+    _sql(index, "UPDATE sessions SET outcome = 'productive', project = '/work/app'")
+    compressed.unlink()
+
+    build_index(index, paths=[], archives=[bundles])
+    assert _indexed(index) == [(".jsonl", True)]
+    assert _citations(index) == sealed_only
+    assert _sql(index, "SELECT outcome, project FROM sessions") == [("productive", "/work/app")]
+
+    build_index(index, paths=[], archives=[bundles], rebuild=True)
+    assert _citations(index) == sealed_only
+
+
+def test_a_record_that_names_the_compressed_rollout_joins_the_sealed_plain_one(
+    tmp_path: Path,
+) -> None:
+    """``sync`` moved the record to the compressed file, which then vanished unsealed."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    record = SessionRecord(trajectory_path=str(compressed), outcome="productive")
+    build_index(index, paths=[compressed], archives=[bundles], records=[record])
+    compressed.unlink()
+
+    build_index(index, paths=[], archives=[bundles], records=[record])
+
+    assert _indexed(index) == [(".jsonl", True)]
+    assert _sql(index, "SELECT record_id, outcome FROM sessions") == [
+        (record.session_id, "productive")
+    ]
+
+
+def test_a_sealed_compressed_rollout_stays_one_session_once_resumed(tmp_path: Path) -> None:
+    """To append to a compressed rollout, Codex writes the plain file again and drops the other."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    build_index(index, paths=[compressed], archives=[bundles])
+    _sql(index, "UPDATE sessions SET outcome = 'productive'")
+    archive.seal([compressed], bundles, older_than_days=0)
+    compressed.unlink()
+    plain = compressed.with_suffix("")
+    lines = _codex_rollout_text().splitlines(keepends=True)
+    plain.write_text("".join([*lines, lines[-1]]))
+
+    for _ in range(2):
+        build_index(index, paths=[plain], archives=[bundles])
+        assert _indexed(index) == [(".jsonl", False)]
+        assert _sql(index, "SELECT turn_count, outcome FROM sessions") == [(2, "productive")]

@@ -39,6 +39,7 @@ from typing import Any, Protocol
 from . import archived_rows, lineage
 from .agy import native_full_companion
 from .archive import ArchiveError, empty_dirs, load_sealed
+from .compressed import other_form
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
 from .config import ConfigError, config_path, load_config
 from .discovery import (
@@ -882,6 +883,7 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
     key_by_path = {p: k for p, k in conn.execute("SELECT path, key FROM sessions")}
     wanted: dict[int, tuple[Any, ...]] = {}
     resolved: dict[str, str] = {}
+    exact: set[int] = set()
     seen = False
     for rec in records:
         if not rec.trajectory_path:
@@ -891,6 +893,12 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
         if raw not in resolved:
             resolved[raw] = raw if raw in key_by_path else os.path.realpath(raw)
         key = key_by_path.get(resolved[raw])
+        if key is not None:
+            exact.add(key)
+        else:  # Codex compressed the rollout since, or only the sealed plain one is left
+            key = key_by_path.get(other_form(resolved[raw]))
+            if key in exact:
+                continue
         if key is not None:
             wanted[key] = (
                 rec.session_id,
@@ -982,6 +990,7 @@ def build_index(
         gone = [p for p in known if not os.path.lexists(p)]
         if gone:
             _check_configured_roots(gone)
+        gone = archived_rows.fall_back_to_plain(conn, gone, known, sealed)
         kept = archived_rows.archive_gone(conn, gone, known, sealed, empty_dirs=unmounted)
         for known_path in gone:
             if known_path in kept:
@@ -1037,6 +1046,13 @@ def build_index(
                     pending = 0
             if progress:
                 progress(i + 1, len(found))
+        for replaced, current in archived_rows.replaced_since(conn):
+            archived_rows.hand_over(conn, replaced, current)
+            _delete_session(conn, replaced)
+            conn.execute("DELETE FROM files WHERE path = ?", (replaced,))
+            stats.removed += 1
+            stats.archived -= replaced in kept.newly
+            stats.unverified -= replaced in kept.unverified
         lineage.label_sessions(conn)
         if records is not None:
             _join_records(conn, records)

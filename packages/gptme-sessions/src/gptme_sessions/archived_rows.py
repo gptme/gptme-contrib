@@ -21,6 +21,7 @@ from pathlib import Path
 from . import session_index
 from .agy import full_companion_path
 from .archive import SealedMember, iter_verified, verify_members
+from .compressed import COMPRESSED_SUFFIX
 
 logger = logging.getLogger(__name__)
 
@@ -311,6 +312,91 @@ def archive_gone(
         [(UNVERIFIED + now, p) for p in kept.unverified],
     )
     return kept
+
+
+def replaced_since(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+    """Archived sessions also indexed in their other form: ``(old, new)`` paths.
+
+    Codex replaces ``X.jsonl`` by ``X.jsonl.zst``, and back when the session is
+    resumed. When the old file was sealed, its row would stay beside the new one,
+    and the session id would name two sessions. Only a new file that was read
+    without error counts, and only if no turn is missing (a cut-off compression):
+    otherwise the archived rows may be the last readable copy. A compressed file
+    may also be in a verified bundle; a plain one must be on disk, or two
+    archived rows would each replace the other.
+    """
+    return conn.execute(
+        "SELECT old.path, new.path FROM sessions old"
+        " JOIN sessions new ON new.session_id = old.session_id AND (new.path = old.path || ?"
+        "  OR (old.path = new.path || ? AND new.archived_at IS NULL))"
+        " JOIN files ON files.path = new.path"
+        " WHERE old.archived_at IS NOT NULL AND files.error IS NULL"
+        " AND new.turn_count >= old.turn_count"
+        " AND (new.archived_at IS NULL OR new.archived_at NOT LIKE ?)",
+        (COMPRESSED_SUFFIX, COMPRESSED_SUFFIX, UNVERIFIED + "%"),
+    ).fetchall()
+
+
+def fall_back_to_plain(
+    conn: sqlite3.Connection,
+    gone: Sequence[str],
+    known: dict[str, Fingerprint],
+    sealed: Sealed,
+) -> list[str]:
+    """Undo ``replaced_since`` for a compressed file that left the disk unsealed.
+
+    If a bundle holds the plain rollout, the rows go back to that path, so
+    ``archive_gone`` can verify and keep them. The compressed file may have held
+    more turns than were sealed, so the sessions are also marked for a re-read:
+    the index must show what the bundle holds, as a rebuild would. Updates
+    *known* and returns the gone paths under their new names.
+    """
+    paths = []
+    restored = set()
+    for path in gone:
+        plain = path.removesuffix(COMPRESSED_SUFFIX)
+        if (
+            plain == path
+            or plain not in sealed
+            or plain in known
+            or os.path.lexists(plain)
+            or sealed_as(path, known[path], sealed)
+            or not conn.execute(
+                "SELECT 1 FROM sessions WHERE path = ? AND archived_at IS NULL", (path,)
+            ).fetchone()
+        ):
+            paths.append(path)
+            continue
+        member = max((m.member for m in sealed[plain]), key=lambda m: m.mtime_ns)
+        file_id = f"0:{member.ino}"  # the device is not recorded, and not compared
+        token = session_index._stamp_token(f"{member.mtime_ns}:{file_id}")
+        conn.execute("UPDATE sessions SET path = ? WHERE path = ?", (plain, path))
+        conn.execute(
+            "UPDATE files SET path = ?, size = ?, mtime_ns = ?, file_id = ? WHERE path = ?",
+            (plain, member.size, token, file_id, path),
+        )
+        del known[path]
+        known[plain] = (member.size, token, file_id)
+        paths.append(plain)
+        restored.add(plain)
+    if restored:
+        pending, only = take_reparse_pending(conn)
+        if not pending or only is not None:  # None: every session is already due
+            only = [*(only or ()), *restored]
+        mark_reparse_pending(conn, only)
+    return paths
+
+
+def hand_over(conn: sqlite3.Connection, old: str, new: str) -> None:
+    """Give the row at *new* what only the row at *old* knows, before *old* is dropped:
+    the context the parser can no longer read, and the ledger fields."""
+    _restore_context(conn, new, _live_context(conn, old))
+    fields = ", ".join(session_index._JOIN_FIELDS)
+    conn.execute(
+        f"UPDATE sessions SET ({fields}) = (SELECT {fields} FROM sessions WHERE path = ?)"  # noqa: S608
+        " WHERE path = ? AND record_id IS NULL",
+        (old, new),
+    )
 
 
 def reparse(

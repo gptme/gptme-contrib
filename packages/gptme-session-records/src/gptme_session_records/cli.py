@@ -17,6 +17,7 @@ from typing import Any, TextIO, cast
 
 import click
 
+from gptme_sessions.compressed import other_form
 from gptme_sessions.discovery import (
     ROOT_ENV_HELP,
     discover_harness_sessions,
@@ -2560,6 +2561,15 @@ def sync(
     # Warn when a large number of new sessions would be imported.
     # This catches accidental wide-window syncs (e.g. --since 90d) that inflate stats.
     discovered_paths = {_normalize_session_path(entry["path"]) for entry in discovered}
+    # Codex compresses a rollout, or writes the plain one again: the same session, so its
+    # record moves. Discovery never returns both forms.
+    moved_paths: set[str] = set()
+    for path_str in discovered_paths - existing_by_path.keys():
+        moved = existing_by_path.get(other_form(path_str))
+        if moved is not None:
+            moved.trajectory_path = path_str
+            existing_by_path[path_str] = moved
+            moved_paths.add(path_str)
     new_count_estimate = len(discovered_paths - existing_by_path.keys())
     if not dry_run and new_count_estimate > 100:
         window_warn = _fmt_since(since_days)
@@ -2590,7 +2600,7 @@ def sync(
                 except TrajectoryIdentityError as exc:
                     click.echo(f"  skipping {existing.session_id}: {exc}", err=True)
                     continue
-            needs_update = False
+            needs_update = path_str in moved_paths
             signal_extraction_failed = False
 
             # Update model if it was previously unknown and we now know it.
