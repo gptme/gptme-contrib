@@ -17,6 +17,7 @@ _DIRECT = re.compile(
     r"(\{(?:" + _STRING + r"|[^{}\"])*\})\s*\)\s*\)\s*;?"
 )
 _PROPERTY = re.compile(r"([,{]\s*)([A-Za-z_]\w*)(\s*:)")
+_TRAILING_COMMA = re.compile(r",(\s*\})")
 
 
 def _literal_args(source: str) -> dict | None:
@@ -24,7 +25,7 @@ def _literal_args(source: str) -> dict | None:
     # can themselves contain text such as {session_id:123}.
     pieces = re.split("(" + _STRING + ")", source)
     for i in range(0, len(pieces), 2):
-        pieces[i] = _PROPERTY.sub(r'\1"\2"\3', pieces[i])
+        pieces[i] = _TRAILING_COMMA.sub(r"\1", _PROPERTY.sub(r'\1"\2"\3', pieces[i]))
     try:
         value = json.loads("".join(pieces))
     except ValueError:
@@ -108,7 +109,7 @@ class CodexPRTracker:
                 not p.structured
                 and p.exit_code is None
                 and not p.handles
-                and re.fullmatch(r"Script completed\n[^\n]*\nOutput:\s*", p.text)
+                and re.fullmatch(r"Script completed\n(?:[^\n]*\n)?Output:\s*", p.text)
             )
         ]
         if len(operations) > 1 and any(op == "other" for op, _ in operations):

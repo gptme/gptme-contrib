@@ -253,3 +253,26 @@ def test_opaque_prints_keep_their_own_blocks_even_when_empty_or_result_shaped():
     signals = extract_signals_codex(messages)
     assert signals["prs_submitted"] == ["PR #42"]
     assert OTHER_URL not in signals["deliverables"]
+
+
+def test_javascript_trailing_comma_still_credits_a_created_pr():
+    source = 'text(await tools.exec_command({cmd: "gh pr create", yield_time_ms: 1000,}));'
+    assert extract_signals_codex(cell("create", source, result(PR_URL)))["prs_submitted"] == [
+        "PR #42"
+    ]
+
+
+def test_trailing_comma_inside_a_shell_string_is_left_alone():
+    source = 'text(await tools.exec_command({cmd: "gh pr create --body \\"{a: 1,}\\""}));'
+    assert extract_signals_codex(cell("create", source, result(PR_URL)))["prs_submitted"] == [
+        "PR #42"
+    ]
+
+
+def test_older_script_header_without_wall_time_still_credits_a_created_pr():
+    source = 'text(await tools.exec_command({cmd: "gh pr create"}));'
+    messages = cell("create", source, result(PR_URL))
+    messages[1]["payload"]["output"] = messages[1]["payload"]["output"].replace(
+        "Wall time 0.1 seconds\n", ""
+    )
+    assert extract_signals_codex(messages)["prs_submitted"] == ["PR #42"]
