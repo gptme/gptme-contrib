@@ -317,21 +317,18 @@ _FUNCTION_CALLS_RE = re.compile(r"<function_calls>(.*?)</function_calls>", re.DO
 _INVOKE_RE = re.compile(r'<invoke\s+name="([\w-]+)">(.*?)</invoke>', re.DOTALL)
 
 # Markdown lang tags that map to a different canonical tool name.
-_LANG_TO_TOOL: dict[str, str] = {
-    "bash": "shell",
-    "sh": "shell",
-    "python": "ipython",
-}
+_LANG_TO_TOOL: dict[str, str] = {"py": "ipython"}
+# Tags gptme ran until v0.20.0. Since then they are code samples in a reply.
+_LEGACY_LANG_TO_TOOL: dict[str, str] = {"bash": "shell", "sh": "shell", "python": "ipython"}
+_LEGACY_FENCES_UNTIL = "2024-10-10"
 
 # First-word lang tags that are known gptme tools (the ``block_types`` of
 # ``gptme/tools/*.py``).  Others are ignored.
 _KNOWN_TOOL_LANGS: frozenset[str] = frozenset(
     {
         "shell",
-        "bash",
-        "sh",
-        "python",
         "ipython",
+        "py",
         "save",
         "append",
         "patch",
@@ -385,7 +382,7 @@ def _find_json_end(s: str, start: int) -> int | None:
     return None
 
 
-def parse_gptme_toolcalls(content: str) -> list[dict[str, Any]]:
+def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[dict[str, Any]]:
     """Parse tool calls from a gptme assistant message.
 
     Handles three formats:
@@ -393,6 +390,9 @@ def parse_gptme_toolcalls(content: str) -> list[dict[str, Any]]:
     * **Native** (``@tool(id): {json}``) — has explicit call IDs.
     * **Markdown** (fenced code blocks) — call IDs are ``None``.
     * **XML** (``<tool-use>`` or ``<function_calls>``) — call IDs are ``None``.
+
+    ``legacy_fences`` also reads ``bash``, ``sh`` and ``python`` fences as calls,
+    for messages from before gptme v0.20.0. gptme no longer runs those.
 
     Returns a list of dicts sorted by start position, each with keys:
     ``tool_name``, ``tool_input``, ``call_id``, ``start``, ``end``.
@@ -449,9 +449,12 @@ def parse_gptme_toolcalls(content: str) -> list[dict[str, Any]]:
         if not lang_tag:
             continue
         lang_first = lang_tag.split()[0].lower()
-        if lang_first not in _KNOWN_TOOL_LANGS:
+        if lang_first in _KNOWN_TOOL_LANGS:
+            tool_name = _LANG_TO_TOOL.get(lang_first, lang_first)
+        elif legacy_fences and lang_first in _LEGACY_LANG_TO_TOOL:
+            tool_name = _LEGACY_LANG_TO_TOOL[lang_first]
+        else:
             continue
-        tool_name = _LANG_TO_TOOL.get(lang_first, lang_first)
         if tool_name in _FILE_CONTENT_TOOLS:
             path = lang_tag[len(lang_first) :].strip()
             tool_input: dict[str, Any] = (
@@ -602,7 +605,9 @@ def _normalize_gptme(
                 )
             if marked and not content:
                 continue
-        tool_calls = parse_gptme_toolcalls(content)
+        tool_calls = parse_gptme_toolcalls(
+            content, legacy_fences=ts is not None and ts < _LEGACY_FENCES_UNTIL
+        )
         if not tool_calls:
             normalized.append(
                 NormalizedMessage(role="assistant", content=content, timestamp=ts, usage=usage)

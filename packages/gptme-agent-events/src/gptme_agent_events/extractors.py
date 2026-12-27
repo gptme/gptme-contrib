@@ -324,9 +324,6 @@ class ClaudeCodeExtractor(Extractor):
         return out
 
 
-# gptme ran these fences as tools until 2024. Now they are only code samples in a
-# reply, but the shared parser still reads them as calls for the sake of old logs.
-_GPTME_EXAMPLE_FENCE_RE = re.compile(r"\s*(?:`{3,}|~{3,})\s*(?:bash|sh|python)\b", re.IGNORECASE)
 # gptme's own result framing, outside the fenced stdout/stderr blocks: a tool
 # exception ("Error executing tool ...") or a shell status line. Matching only
 # there keeps a line like "error: ..." printed by a hook during a successful
@@ -380,8 +377,6 @@ class GptmeExtractor(Extractor):
         """``(tool, call id, shell command, path)`` of each call in a message."""
         calls = []
         for call in parse_gptme_toolcalls(content):
-            if _GPTME_EXAMPLE_FENCE_RE.match(content, call["start"]):
-                continue
             name, args = call["tool_name"], call["tool_input"]
             command = args.get("command")
             if command is None and name in ("shell", "gh", "tmux"):
