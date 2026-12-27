@@ -96,16 +96,16 @@ def save(rec: dict) -> dict:
     return rec
 
 
-def created_at_timestamp(rec: dict) -> float:
-    val = rec.get("created_at", 0)
+def created_at_timestamp(rec: dict) -> float | None:
+    val = rec.get("created_at")
     if isinstance(val, int | float) and not isinstance(val, bool):
         try:
             fval = float(val)
         except OverflowError:
-            return 0.0
+            return None
         if math.isfinite(fval):
             return fval
-    return 0.0
+    return None
 
 
 def load(rid: str) -> dict | None:
@@ -125,7 +125,11 @@ def all_records() -> list[dict]:
             continue
         if isinstance(data, dict):
             out.append(data)
-    return sorted(out, key=created_at_timestamp, reverse=True)
+    return sorted(
+        out,
+        key=lambda r: ts if (ts := created_at_timestamp(r)) is not None else 0.0,
+        reverse=True,
+    )
 
 
 def pending_for(*, session_id: str | None, pane: str | None) -> list[dict]:

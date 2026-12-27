@@ -338,6 +338,8 @@ def new_cmd(text: tuple[str, ...], cwd: str | None, tmux_session: str | None) ->
 
 def _format_created_at(rec: dict) -> str:
     ts = records.created_at_timestamp(rec)
+    if ts is None:
+        return "??:??"
     try:
         return time.strftime("%H:%M", time.localtime(ts))
     except (OSError, OverflowError, ValueError):
