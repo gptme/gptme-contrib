@@ -96,6 +96,28 @@ def test_skipped_warning_ignores_compressed_copies_with_a_plain_sibling(
     assert any("Skipped 1 compressed Codex rollout" in r.getMessage() for r in caplog.records)
 
 
+def test_skipped_warning_ignores_a_plain_copy_in_another_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A compressed copy in an archive root whose plain copy sits in the live root is not lost."""
+    live, archive = tmp_path / "live", tmp_path / "archive"
+    stem = "rollout-2026-03-05T10-00-00-01a078c0-2ff3-7080-a370-221c9c968dae"
+    plain = live / "2026" / "03" / "05" / f"{stem}.jsonl"
+    plain.parent.mkdir(parents=True)
+    plain.write_text(_codex_rollout_text())
+    archived = archive / "2026" / "03" / "05" / f"{stem}.jsonl.zst"
+    archived.parent.mkdir(parents=True)
+    _write_zst(archived, _codex_rollout_text())
+
+    monkeypatch.setattr("gptme_sessions.discovery._get_codex_sessions_dir", lambda: live)
+    monkeypatch.setattr("gptme_sessions.discovery.configured_roots", lambda _h: [archive])
+    monkeypatch.setattr("gptme_sessions.discovery.decompressor_available", lambda: False)
+    with caplog.at_level("WARNING", logger="gptme_sessions.discovery"):
+        result = discover_codex_sessions(date(2026, 3, 5), date(2026, 3, 5))
+    assert result == [plain]
+    assert not any("Skipped" in r.getMessage() for r in caplog.records)
+
+
 def test_compressed_rollout_keeps_session_name_and_transcript(tmp_path: Path) -> None:
     """A rollout compressed from .jsonl stays one session with the same content."""
     stem = "rollout-2026-03-05T10-00-00-01a078c0-2ff3-7080-a370-221c9c968dae"

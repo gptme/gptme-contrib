@@ -812,6 +812,21 @@ def discover_codex_sessions(
         ]
     )
     found = [item for root in _unique(roots) for item in _dated_codex_sessions(start, end, root)]
+    # Dedup across all roots first: a compressed copy in an archive root with a
+    # plain sibling in the live root is still discovered through the plain file,
+    # so it must not count as a lost session.
+    found = _one_copy_per_session(found)
+    if not decompressor_available():
+        # Codex compresses older rollouts; without a decompressor they cannot
+        # be read, so say how many are missing instead of dropping them quietly.
+        skipped = sum(1 for _, path in found if is_compressed(path))
+        if skipped:
+            logger.warning(
+                "Skipped %d compressed Codex rollout(s): no zstd decompressor "
+                "(install the 'zstandard' package or the 'zstd' CLI)",
+                skipped,
+            )
+            found = [(d, p) for d, p in found if not is_compressed(p)]
     return [path for _, path in sorted(found)]
 
 
@@ -840,20 +855,6 @@ def _dated_codex_sessions(start: date, end: date, codex_dir: Path) -> list[tuple
                             dated_sessions.append((dir_date, jsonl_file))
     except PermissionError:
         logger.warning("Permission denied reading: %s", codex_dir)
-    # Dedup first: a compressed copy with a plain sibling is still discovered
-    # through the plain file, so it must not count as a lost session.
-    dated_sessions = _one_copy_per_session(dated_sessions)
-    if not decompressor_available():
-        # Codex compresses older rollouts; without a decompressor they cannot
-        # be read, so say how many are missing instead of dropping them quietly.
-        skipped = sum(1 for _, path in dated_sessions if is_compressed(path))
-        if skipped:
-            logger.warning(
-                "Skipped %d compressed Codex rollout(s): no zstd decompressor "
-                "(install the 'zstandard' package or the 'zstd' CLI)",
-                skipped,
-            )
-            dated_sessions = [(d, p) for d, p in dated_sessions if not is_compressed(p)]
     return dated_sessions
 
 
