@@ -114,10 +114,12 @@ several models, how much each of them used: the list price stays unknown.
 share one account. It converts the plan price to a week (`monthly × 12 × 7 /
 365.25`), observes changes in the **10080-minute window**, and allocates each
 account-wide increment once by overlapping sessions' list-price shares. This
-is an estimate over observed intervals and the selected population, not an
-invoice: whole-percent counters are coarse, work on that account outside this
-store is invisible, and missing/reset/conflicting windows or unknown prices
-leave the estimate unknown. No subscription price is assumed by default.
+is a lower-bound estimate, not an invoice: only increments between two samples
+that every overlapping session fully spans are charged, so usage in the gap
+between sequential sessions (which may be other work on the account) is left
+uncharged rather than billed to the next run. Whole-percent counters are coarse,
+and missing/reset/conflicting windows or unknown prices leave the estimate
+unknown. No subscription price is assumed by default.
 
 `tools` contains top-level `tool_calls`, separate static Codex
 `nested_tool_calls`, `subagent_spawns`, `compactions`, and `image_views`.

@@ -696,3 +696,38 @@ def test_claude_reply_split_by_a_tool_result_is_one_turn():
     )
     assert [turn["input_tokens"] for turn in metrics["turn_usage"]] == [100, 100]
     assert metrics["models_mixed"] is False
+
+
+def _shifted(rows, seconds):
+    """The same run starting `seconds` later, with its quota percentages continuing on."""
+    out = []
+    for row in rows:
+        row = json.loads(json.dumps(row))
+        if "timestamp" in row:
+            second = int(row["timestamp"][-3:-1]) + seconds
+            row["timestamp"] = f"2026-12-01T00:{second // 60:02d}:{second % 60:02d}Z"
+        out.append(row)
+    return out
+
+
+def test_quota_used_between_sequential_sessions_is_not_charged_to_the_later_one():
+    # A samples 10% then 12%. Account use outside the store lifts it to 20% before
+    # B's first sample; B's own second sample reads 22%.
+    first = codex_rows()
+    second = _shifted(codex_rows(), 60)
+    second[2]["payload"]["rate_limits"]["primary"]["used_percent"] = 20
+    second[3]["payload"]["rate_limits"]["primary"]["used_percent"] = 22
+    rows = compare_records(
+        [record("a", rows=first), record("b", rows=second)], prices=PRICES, monthly_usd=200
+    )
+    weekly = 200 * 12 * 7 / 365.25
+    by_id = {r["session_id"]: r["subscription_equivalent_usd"] for r in rows}
+    assert by_id["a"] == pytest.approx(0.02 * weekly)
+    assert by_id["b"] == pytest.approx(0.02 * weekly)  # never the 8% gap
+
+
+def test_malformed_rows_do_not_abort_comparison_extraction():
+    rows = codex_rows()
+    rows[2]["payload"]["info"]["last_token_usage"] = "x"
+    assert extract_comparison_metrics(rows, "codex")["usage"]["input_tokens"] == 200
+    extract_comparison_metrics([{"type": "assistant", "message": "x"}], "claude-code")

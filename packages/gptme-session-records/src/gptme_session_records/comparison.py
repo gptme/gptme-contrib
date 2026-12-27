@@ -76,13 +76,13 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
     counter_keys: set[str] = set()
     cost_complete = True
     for row in msgs:
-        payload = row.get("payload") or {}
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         if harness == "codex":
             if row.get("type") == "turn_context":
                 model = payload.get("model") or model
             if row.get("type") != "event_msg" or payload.get("type") != "token_count":
                 continue
-            info = payload.get("info") or {}
+            info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
             total = info.get("total_token_usage")
             if isinstance(total, dict):
                 current = extract_usage_codex(
@@ -107,15 +107,19 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
                         {
                             **delta,
                             "model": model,
-                            "context_tokens": (info.get("last_token_usage") or {}).get(
-                                "input_tokens"
-                            ),
+                            "context_tokens": (
+                                info["last_token_usage"]
+                                if isinstance(info.get("last_token_usage"), dict)
+                                else {}
+                            ).get("input_tokens"),
                         }
                     )
                 previous = counters
-            limits = payload.get("rate_limits") or {}
+            limits = (
+                payload.get("rate_limits") if isinstance(payload.get("rate_limits"), dict) else {}
+            )
             for name in ("primary", "secondary"):
-                window = limits.get(name) or {}
+                window = limits.get(name) if isinstance(limits.get(name), dict) else {}
                 pct = _number(window.get("used_percent"))
                 ts = _timestamp(row.get("timestamp"))
                 # Choose the actual 7-day window by duration, not its name.
@@ -136,7 +140,7 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
         elif harness == "claude-code":
             if row.get("type") != "assistant":
                 continue
-            message = row.get("message") or {}
+            message = row.get("message") if isinstance(row.get("message"), dict) else {}
             key = CCUsage.parse(message.get("usage")).key(message.get("id"))
             if key is not None and key == previous_cc:
                 continue
@@ -323,7 +327,12 @@ def _complete_sum(values: list[float | None]) -> float | None:
 
 
 def _subscription_costs(rows: list[dict], monthly_usd: float) -> dict[str, float | None]:
-    """Allocate each observed account quota increment once by active list share."""
+    """Allocate each account quota increment once by active list share.
+
+    Only increments between two samples that every active session spans are
+    charged, so the result is a lower bound: usage in gaps or at the edge of a
+    session, which may belong to the account's other work, is left uncharged.
+    """
     codex = [r for r in rows if r["harness"] == "codex"]
     allocations: dict[str, float | None] = {r["session_id"]: None for r in codex}
     samples: dict[float, list[dict]] = defaultdict(list)
@@ -346,6 +355,11 @@ def _subscription_costs(rows: list[dict], monthly_usd: float) -> dict[str, float
                 and r["_start"] < timestamp
                 and r["_end"] > start
             ]
+            if any(r["_start"] > start or r["_end"] < timestamp for r in active):
+                # Usage between samples that no selected session fully spans came
+                # partly from outside the store; charge nobody instead of a neighbour.
+                previous = (timestamp, pct, reset)
+                continue
             valid = (
                 pct is not None
                 and old_pct is not None
