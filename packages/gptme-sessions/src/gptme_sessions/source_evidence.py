@@ -161,8 +161,7 @@ def shift_marks(
 def merge_placeholders(
     normalized: list[NormalizedMessage],
     placeholders: dict[int, list[tuple[str, NormalizedMessage]]],
-    compactions: dict[int, dict[str, Any]],
-    waiting: dict[int, frozenset[str]],
+    compactions: list[tuple[int, dict[str, Any], frozenset[str]]],
     summaries: set[int],
 ) -> list[NormalizedMessage]:
     """Interleave usage-only placeholders in file order and anchor compactions.
@@ -173,23 +172,25 @@ def merge_placeholders(
     boundary before it, however many messages came between.
     """
     for at in sorted(summaries):
-        boundary = max((k for k in compactions if k <= at), default=None)
-        earlier = compactions.pop(boundary, {}) if boundary is not None else {}
-        compactions[at] = {**earlier, "is_summary": True}
+        boundary = max(
+            (i for i, (index, _, _) in enumerate(compactions) if index <= at),
+            key=lambda i: (compactions[i][0], i),
+            default=None,
+        )
+        earlier = compactions.pop(boundary)[1] if boundary is not None else {}
+        # All placeholders at this index preceded the summary itself.
+        waiting = frozenset(msg_id for msg_id, _ in placeholders.get(at, []))
+        compactions.append((at, {**earlier, "is_summary": True}, waiting))
+    for index, info, waiting in compactions:
+        anchor = next(
+            (message for msg_id, message in placeholders.get(index, []) if msg_id not in waiting),
+            normalized[index] if index < len(normalized) else None,
+        )
+        if anchor is not None:
+            anchor.compaction = info
     merged: list[NormalizedMessage] = []
     for index in range(len(normalized) + 1):
-        info = compactions.get(index)
-        summary = index in summaries
-        anchor: NormalizedMessage | None = None
-        for msg_id, placeholder in placeholders.get(index, []):
-            if info is not None and anchor is None and not summary:
-                if msg_id not in waiting.get(index, frozenset()):
-                    anchor = placeholder
-            merged.append(placeholder)
+        merged.extend(message for _, message in placeholders.get(index, []))
         if index < len(normalized):
-            if info is not None and anchor is None:
-                anchor = normalized[index]
             merged.append(normalized[index])
-        if info is not None and anchor is not None:
-            anchor.compaction = info
     return merged

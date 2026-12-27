@@ -790,9 +790,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     normalized: list[NormalizedMessage] = []
     model_starts: list[tuple[int, object]] = []
     model_by_msg_id: dict[str, object] = {}
-    compactions: dict[int, dict[str, Any]] = {}
-    # Replies waiting for a placeholder at each compaction: those sort before it.
-    compaction_waiting: dict[int, frozenset[str]] = {}
+    # Keep every boundary, including those between deferred hidden replies.
+    compactions: list[tuple[int, dict[str, Any], frozenset[str]]] = []
     summaries_at: set[int] = set()
     usage_target_by_msg_id: dict[str, NormalizedMessage] = {}
     pending_usage_by_msg_id: dict[
@@ -872,20 +871,19 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
             non_reasoning = next((m for m in emitted if not m.is_reasoning), None)
             if msg_id is not None and msg_id in usage_target_by_msg_id:
                 prev_target = usage_target_by_msg_id[msg_id]
-                latest_usage = usage if usage is not None else prev_target.usage
+                latest_usage = {**(prev_target.usage or {}), **(usage or {})}
                 if prev_target.is_reasoning and non_reasoning is not None:
                     prev_target.usage = None
                     non_reasoning.usage = latest_usage
                     usage_target_by_msg_id[msg_id] = non_reasoning
                 elif usage is not None:
-                    prev_target.usage = usage
+                    prev_target.usage = latest_usage
             else:
                 pending_entry = pending_usage_by_msg_id.get(msg_id) if msg_id is not None else None
-                effective_usage = (
-                    usage
-                    if usage is not None
-                    else (pending_entry[1] if pending_entry is not None else None)
-                )
+                effective_usage = {
+                    **(pending_entry[1] if pending_entry is not None else {}),
+                    **(usage or {}),
+                } or None
                 if effective_usage is not None:
                     if emitted:
                         target = non_reasoning if non_reasoning is not None else emitted[0]
@@ -928,12 +926,17 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
             raw_meta = record.get("compactMetadata")
             meta = raw_meta if isinstance(raw_meta, dict) else {}
             trigger = meta.get("trigger")
-            compactions[len(normalized)] = known(
-                trigger=trigger if isinstance(trigger, str) else None,
-                tokens_before=token_counter(meta.get("preTokens")),
-                tokens_after=token_counter(meta.get("postTokens")),
+            compactions.append(
+                (
+                    len(normalized),
+                    known(
+                        trigger=trigger if isinstance(trigger, str) else None,
+                        tokens_before=token_counter(meta.get("preTokens")),
+                        tokens_after=token_counter(meta.get("postTokens")),
+                    ),
+                    frozenset(pending_usage_by_msg_id),
+                )
             )
-            compaction_waiting[len(normalized)] = frozenset(pending_usage_by_msg_id)
 
         elif rec_type == "user":
             if record.get("isCompactSummary") is True:
@@ -1021,9 +1024,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
         annotate_models([placeholder], [(0, model_by_msg_id.get(msg_id))])
         placeholders.setdefault(insert_idx, []).append((msg_id, placeholder))
 
-    return merge_placeholders(
-        normalized, placeholders, compactions, compaction_waiting, summaries_at
-    )
+    return merge_placeholders(normalized, placeholders, compactions, summaries_at)
 
 
 def _codex_output_text(output: object) -> tuple[str, bool]:

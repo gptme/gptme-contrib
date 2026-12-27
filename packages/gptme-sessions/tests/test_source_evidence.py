@@ -628,6 +628,80 @@ def test_codex_hidden_reasoning_keeps_later_models_and_compactions_after_it():
         ]
     )
     held = [m for m in messages if m.usage_only]
-    if held:  # only when this shape yields a placeholder
-        assert held[0].model == "a"
-        assert held[0].compaction is None
+    assert len(held) == 1
+    assert held[0].model == "a"
+    assert held[0].compaction is None
+
+
+@pytest.mark.parametrize("first_kind", ["text", "thinking", "empty"])
+@pytest.mark.parametrize("include_reasoning", [False, True])
+def test_cc_later_block_without_details_keeps_recorded_reasoning(
+    tmp_path, first_kind, include_reasoning
+):
+    first = {
+        "text": [{"type": "text", "text": "on it"}],
+        "thinking": [{"type": "thinking", "thinking": "hm"}],
+        "empty": [],
+    }[first_kind]
+    later = _cc_reply("m1", _tool_use("t1"))
+    del later["message"]["usage"]["output_tokens_details"]
+    rows = [_cc_user("go"), _cc_reply("m1", *first), later]
+    path = tmp_path / "s.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    transcript = read_transcript(path, include_reasoning=include_reasoning)
+    assert [m.usage["reasoning_tokens"] for m in transcript.messages if m.usage] == [7]
+    assert _v2(transcript).trajectory.final_metrics.total_reasoning_tokens == 7
+    assert extract_usage_cc(rows)["reasoning_tokens"] == 7
+
+
+@pytest.mark.parametrize("include_reasoning", [False, True])
+@pytest.mark.parametrize("summary", [False, True])
+def test_cc_consecutive_compactions_keep_each_hidden_reply_boundary(
+    tmp_path, include_reasoning, summary
+):
+    second_boundary = {
+        **BOUNDARY,
+        "compactMetadata": {"trigger": "manual", "preTokens": 700, "postTokens": 60},
+    }
+    rows = [
+        _cc_user("go"),
+        BOUNDARY,
+        _cc_reply("m1", {"type": "thinking", "thinking": "one"}),
+        second_boundary,
+        _cc_reply("m2", {"type": "thinking", "thinking": "two"}),
+    ]
+    if summary:
+        rows.append(_cc_user("Summary: x", isCompactSummary=True))
+    rows.append(_cc_user("more"))
+    path = tmp_path / "s.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    transcript = read_transcript(path, include_reasoning=include_reasoning)
+    marked = [m for m in transcript.messages if m.compaction]
+    assert [m.compaction["tokens_before"] for m in marked] == [900, 700]
+    assert [m.compaction["tokens_after"] for m in marked] == [80, 60]
+    assert marked[0].role == "assistant"
+    assert marked[1].content == ("Summary: x" if summary else "two" if include_reasoning else "")
+    exported = [s.compaction for s in _v2(transcript).steps if s.compaction]
+    assert [(c.tokens_before, c.tokens_after) for c in exported] == [(900, 80), (700, 60)]
+
+
+@pytest.mark.parametrize("include_reasoning", [False, True])
+def test_cc_each_summary_replaces_its_own_boundary(tmp_path, include_reasoning):
+    rows = [
+        _cc_user("go"),
+        BOUNDARY,
+        _cc_reply("m1", {"type": "thinking", "thinking": "one"}),
+        _cc_user("Summary: first", isCompactSummary=True),
+        {**BOUNDARY, "compactMetadata": {"preTokens": 700}},
+        _cc_reply("m2", {"type": "thinking", "thinking": "two"}),
+        _cc_user("Summary: second", isCompactSummary=True),
+    ]
+    path = tmp_path / "s.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    transcript = read_transcript(path, include_reasoning=include_reasoning)
+    assert [
+        (m.content, m.compaction["tokens_before"]) for m in transcript.messages if m.compaction
+    ] == [
+        ("Summary: first", 900),
+        ("Summary: second", 700),
+    ]
