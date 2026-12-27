@@ -142,6 +142,15 @@ def test_pre_history_values_are_marked_unknown_not_guessed() -> None:
     }
 
 
+@pytest.mark.parametrize("grades", [{}, {"productivity": 0.6}])
+def test_pre_history_productivity_does_not_guess_producer(grades: dict[str, float]) -> None:
+    rec = SessionRecord(session_id="old", harness="gptme", grades=grades, trajectory_grade=0.6)
+    (event,) = [e for e in with_unknown([], [rec]) if e.dimension == "productivity"]
+    assert event.value == 0.6
+    assert event.producer_version == "unknown"
+    assert event.producer_kind == "unknown"
+
+
 def test_mixed_versions_are_named() -> None:
     events = [
         GradeEvent("a", "alignment", 0.5, "judge", "j1", at="2026-01-01T00:00:00+00:00"),

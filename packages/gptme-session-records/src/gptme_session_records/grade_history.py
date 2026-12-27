@@ -232,7 +232,7 @@ def with_unknown(events: list[GradeEvent], records: Iterable[Any]) -> list[Grade
             (
                 DIM_PRODUCTIVITY,
                 rec.grades.get(DIM_PRODUCTIVITY, rec.trajectory_grade),
-                KIND_EXTRACTOR,
+                KIND_UNKNOWN,
             ),
             (DIM_ALIGNMENT, rec.grades.get(DIM_ALIGNMENT, rec.llm_judge_score), KIND_JUDGE),
         ]
