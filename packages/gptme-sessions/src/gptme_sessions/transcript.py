@@ -46,9 +46,11 @@ from .source_evidence import (
     parent_session,
 )
 from .trajectory import _parse_timestamp
+from .transcript_metadata import cc_session_metadata
 from .transcript_metadata import extract_model as _extract_model
 from .transcript_source import (
-    claude_injected,
+    cc_origin,
+    message_text,
     codex_source,
     codex_summary,
     gptme_parts,
@@ -95,6 +97,10 @@ class NormalizedMessage:
         auto-continuation prompts), or the harness's own ``origin.kind``
         (e.g. ``"task-notification"``). Every non-``"human"`` turn is
         emitted as ``system``: it is not the user's request.
+    mid_turn : bool
+        True for a message delivered while the agent was already working (a
+        background job result, or something typed or sent by a peer). It did
+        not start a turn, so it must not be counted as a wake or a new prompt.
     usage_carried : bool
         True for a fragment of one source record that was split into several
         messages when the record's usage sits on another fragment, and for a
@@ -137,6 +143,7 @@ class NormalizedMessage:
     model: str | None = None
     compaction: dict | None = None
     approval: dict | None = None
+    mid_turn: bool = False
 
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict (omits ``None`` and ``False`` values)."""
@@ -775,55 +782,30 @@ def _normalize_gptme(
     return normalized
 
 
-def _cc_origin(record: dict) -> str:
-    """Who produced a Claude Code user record (see ``NormalizedMessage.origin``)."""
-    origin = record.get("origin")
-    kind = origin.get("kind") if isinstance(origin, dict) else None
-    if kind == "peer" or record.get("turnOrigin") == "peer":
-        return "peer"
-    if isinstance(kind, str) and kind and kind != "human":
-        return kind
-    if claude_injected(record):
-        return "injected"
-    return "human"
+def _cc_queued_message(record: dict, ts: str | None) -> NormalizedMessage | None:
+    """A message Claude Code delivered mid-turn, or None for other attachments.
 
-
-def cc_session_metadata(msgs: list[dict]) -> dict[str, Any]:
-    """Title, linked PRs and latest git branch from Claude Code records. Pure."""
-    titles: dict[str, str] = {}
-    pr_links: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    branch: str | None = None
-    for record in msgs:
-        rec_type = record.get("type")
-        if rec_type == "custom-title" and isinstance(record.get("customTitle"), str):
-            titles["custom"] = record["customTitle"]
-        elif rec_type == "ai-title" and isinstance(record.get("aiTitle"), str):
-            titles["ai"] = record["aiTitle"]
-        elif rec_type == "pr-link" and isinstance(record.get("prUrl"), str):
-            url = record["prUrl"]
-            if url not in seen:
-                seen.add(url)
-                number = record.get("prNumber")
-                pr_links.append(
-                    {
-                        "url": url,
-                        "number": number if isinstance(number, int) else None,
-                        "repo": record.get("prRepository")
-                        if isinstance(record.get("prRepository"), str)
-                        else None,
-                    }
-                )
-        git_branch = record.get("gitBranch")
-        if isinstance(git_branch, str) and git_branch:
-            branch = git_branch
-    source = "custom" if titles.get("custom") else ("ai" if titles.get("ai") else None)
-    return {
-        "title": titles[source] if source else None,
-        "title_source": source,
-        "pr_links": pr_links,
-        "git_branch": branch,
-    }
+    These are ``queued_command`` attachments; no user record repeats them.
+    """
+    att = record.get("attachment")
+    if not isinstance(att, dict) or att.get("type") != "queued_command":
+        return None
+    content = message_text(att.get("prompt"))
+    if not content:
+        return None
+    origin = cc_origin(att)
+    # Records without an origin still name the mode or carry the tag.
+    if not att.get("origin") and (
+        att.get("commandMode") == "task-notification" or content.startswith("<task-notification>")
+    ):
+        origin = "task-notification"
+    return NormalizedMessage(
+        role="user" if origin == "human" else "system",
+        content=content,
+        timestamp=ts,
+        origin=origin,
+        mid_turn=True,
+    )
 
 
 def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[NormalizedMessage]:
@@ -832,6 +814,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     CC format: each record has ``type`` in (``"user"``, ``"assistant"``, ``"result"``).
     - assistant: message.content is a list of blocks (text or tool_use)
     - user: message.content is a prompt string, or a list of text/tool_result blocks
+    - attachment: a ``queued_command`` is a message that arrived mid-turn
     """
     normalized: list[NormalizedMessage] = []
     model_starts: list[tuple[int, object]] = []
@@ -990,7 +973,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 summaries_at.add(len(normalized))
             approval = cc_approval(record)
             content_list = record.get("message", {}).get("content", [])
-            origin = _cc_origin(record)
+            origin = cc_origin(record)
             injected = origin != "human"
             if isinstance(content_list, str):
                 # A typed prompt (and `claude -p` input) is a bare string.
@@ -1041,6 +1024,11 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                                 origin=origin,
                             )
                         )
+
+        elif rec_type == "attachment":
+            queued = _cc_queued_message(record, ts)
+            if queued is not None:
+                normalized.append(queued)
 
         elif rec_type == "result":
             # Final result record — emit as system message if it has content

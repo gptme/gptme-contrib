@@ -89,7 +89,8 @@ class IndexRecord(Protocol):
 # 11: render nested tool-input strings verbatim instead of JSON-escaping them.
 # 13: rows number SessionTranscript.turns, so a reply that showed nothing is not a turn.
 # 14: parent, kind of run and host on sessions; Claude Code subagents and gptme evals are indexed.
-INDEX_VERSION = 14
+# 15: messages that reached Claude Code mid-turn are turns.
+INDEX_VERSION = 15
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction

@@ -1,6 +1,7 @@
-"""Model metadata extraction for the transcript layer."""
+"""Session and model metadata extraction for the transcript layer."""
 
 from pathlib import Path
+from typing import Any
 
 from .agy import agy_model
 
@@ -58,3 +59,41 @@ def extract_model(fmt: str, msgs: list[dict], path: Path) -> str | None:
         return None
 
     return None
+
+
+def cc_session_metadata(msgs: list[dict]) -> dict[str, Any]:
+    """Title, linked PRs and latest git branch from Claude Code records. Pure."""
+    titles: dict[str, str] = {}
+    pr_links: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    branch: str | None = None
+    for record in msgs:
+        rec_type = record.get("type")
+        if rec_type == "custom-title" and isinstance(record.get("customTitle"), str):
+            titles["custom"] = record["customTitle"]
+        elif rec_type == "ai-title" and isinstance(record.get("aiTitle"), str):
+            titles["ai"] = record["aiTitle"]
+        elif rec_type == "pr-link" and isinstance(record.get("prUrl"), str):
+            url = record["prUrl"]
+            if url not in seen:
+                seen.add(url)
+                number = record.get("prNumber")
+                pr_links.append(
+                    {
+                        "url": url,
+                        "number": number if isinstance(number, int) else None,
+                        "repo": record.get("prRepository")
+                        if isinstance(record.get("prRepository"), str)
+                        else None,
+                    }
+                )
+        git_branch = record.get("gitBranch")
+        if isinstance(git_branch, str) and git_branch:
+            branch = git_branch
+    source = "custom" if titles.get("custom") else ("ai" if titles.get("ai") else None)
+    return {
+        "title": titles[source] if source else None,
+        "title_source": source,
+        "pr_links": pr_links,
+        "git_branch": branch,
+    }

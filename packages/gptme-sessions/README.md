@@ -740,6 +740,10 @@ recorded. A field that is absent was not recorded; it is never filled with a zer
   holds its usage. `SESSION#turn` numbers skip those (`SessionTranscript.turns`), so citations do
   not move. Empty messages the reader always emitted, such as a cut-off gptme reasoning turn,
   stay turns.
+- A message that reached Claude Code while it was working (a background job result, a subagent
+  report, something typed) has `mid_turn` set, and `origin` says who sent it. It did not start a
+  turn, so leave it out when counting prompts or wakes. Its place is where the agent received it;
+  its timestamp is when it was queued, which can be earlier than the message before it.
 - A Codex parent is the parent's thread ID, which is the end of its rollout file name. A Codex
   trajectory is exported under the whole file name stem, so match the parent by that suffix.
 - `input_tokens` on a message excludes cached tokens; ATIF counts them in. Codex usage is

@@ -138,7 +138,11 @@ def read_transcript_source(
             if not _cc_row_is_owned(row, owner):
                 continue
             uid = row.get("uuid")
-            if isinstance(uid, str) and uid and row.get("type") in ("assistant", "user"):
+            if (
+                isinstance(uid, str)
+                and uid
+                and row.get("type") in ("assistant", "user", "attachment")
+            ):
                 if uid in seen:
                     continue
                 seen.add(uid)
@@ -271,6 +275,19 @@ def claude_injected(r: dict) -> bool:
         or source == "system"
         or turn in ("task_notification", "scheduled", "peer", "auto_continuation")
     )
+
+
+def cc_origin(record: dict) -> str:
+    """Who produced a Claude Code user record (see ``NormalizedMessage.origin``)."""
+    origin = record.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    if kind == "peer" or record.get("turnOrigin") == "peer":
+        return "peer"
+    if isinstance(kind, str) and kind and kind != "human":
+        return kind
+    if claude_injected(record):
+        return "injected"
+    return "human"
 
 
 def message_text(content: object) -> str:
