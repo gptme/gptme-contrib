@@ -445,7 +445,7 @@ def _get_domain_sources(domain_name: str, domain_config: Any) -> list[dict[str, 
         url = source["url"]
         if (
             name is None
-            or isinstance(name, (dict, list))
+            or isinstance(name, dict | list)
             or not isinstance(url, str)
             or not url.strip()
         ):
@@ -1072,8 +1072,8 @@ def format_multi_feed_output(
         # Find which domain this source belongs to
         domain_name = None
         for d_name, d_config in _get_domains(config).items():
-            for source in _get_domain_sources(d_name, d_config):
-                if source["name"] == source_name:
+            for source_config in _get_domain_sources(d_name, d_config):
+                if source_config["name"] == source_name:
                     domain_name = d_name
                     break
             if domain_name:
