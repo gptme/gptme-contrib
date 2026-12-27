@@ -53,7 +53,8 @@ def test_a_new_call_silences_the_last_goodbye():
     assert page["cut_off_by_next_call"] == 3
 
 
-def test_a_normal_close_with_nothing_queued_leaves_nothing_open():
-    page = _run("silent")
+def test_a_normal_close_after_the_speech_has_played_closes_playback():
+    page = _run("played")
+    assert page["open_before"] == 1
     assert not page["speaking"]
     assert page["open_contexts"] == 0

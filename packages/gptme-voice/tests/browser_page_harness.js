@@ -63,8 +63,10 @@ const cutOff = () => sources.filter(s => s.stopped || s.ctx.state === 'closed').
   const socket = sockets[0];
   socket.onopen();
   // Speech arrives faster than it plays: 3 s are queued when the server closes.
-  const queued = scenario === 'silent' ? 0 : 3;
-  for (let i = 0; i < queued; i++) socket.onmessage({ data: new ArrayBuffer(48000) });
+  for (let i = 0; i < 3; i++) socket.onmessage({ data: new ArrayBuffer(48000) });
+
+  if (scenario === 'played') for (const source of sources) source.onended();
+  const openBefore = contexts.filter(c => c.state !== 'closed').length;
 
   if (scenario === 'disconnect') elements.connectBtn.click();
   else if (scenario === 'error') socket.onmessage({ data: '{"type":"error","message":"no key"}' });
@@ -73,6 +75,7 @@ const cutOff = () => sources.filter(s => s.stopped || s.ctx.state === 'closed').
 
   const result = {
     queued: sources.length,
+    open_before: openBefore,
     cut_off: cutOff(),
     mic_stopped: micTracks[0].stopped === true,
     status: elements.status.textContent,
