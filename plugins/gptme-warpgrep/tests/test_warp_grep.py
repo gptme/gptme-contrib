@@ -162,6 +162,20 @@ class TestLocalProvider:
         assert "error" in result
         assert "invalid regexp" in result["error"]
 
+    def test_grep_reports_a_signal_killed_search(self, tmp_path, monkeypatch):
+        """A child killed by a signal reports a negative code, not 0 or 1."""
+        (tmp_path / "app.py").write_text("x")
+        provider = LocalProvider(tmp_path)
+
+        def fake_run(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=[], returncode=-9, stdout="", stderr=""
+            )
+
+        monkeypatch.setattr("gptme_warp_grep.tools.warp_grep.subprocess.run", fake_run)
+        result = provider.grep("zzz", ".")
+        assert result == {"lines": [], "error": "search failed (exit -9)"}
+
     def test_grep_caps_a_long_error(self, tmp_path, monkeypatch):
         """One 'Permission denied' line per unreadable entry must not flood the prompt."""
         (tmp_path / "app.py").write_text("x")
