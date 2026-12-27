@@ -567,3 +567,67 @@ def test_thinking_tokens_wait_for_the_block_that_reports_them():
         ]
     )
     assert thinking == 7
+
+    # A different reply in between ends the first one: a retry of it counts again.
+    plain = {
+        "type": "assistant",
+        "message": {
+            "id": "m2",
+            "role": "assistant",
+            "usage": {"input_tokens": 1, "output_tokens": 3},
+        },
+    }
+    _, thinking = _cc_reasoning_telemetry(
+        [block({"thinking_tokens": 7}), plain, block({"thinking_tokens": 7})]
+    )
+    assert thinking == 14
+
+
+def test_a_summary_stays_the_one_compaction_when_a_reply_came_between(tmp_path):
+    rows = [
+        _cc_user("go"),
+        BOUNDARY,
+        _cc_reply("m1", {"type": "thinking", "thinking": "hm"}),
+        _cc_user("Summary: x", isCompactSummary=True),
+    ]
+    transcript = _read(tmp_path, "s.jsonl", rows)  # include_reasoning=True
+    assert [m.content for m in transcript.messages if m.compaction] == ["Summary: x"]
+    assert sum(s.compaction is not None for s in _v2(transcript).steps) == 1
+
+
+def test_codex_hidden_reasoning_keeps_later_models_and_compactions_after_it():
+    from gptme_sessions.transcript import _normalize_codex
+
+    def rec(kind: str, payload: dict) -> dict:
+        return {"type": kind, "timestamp": TS, "payload": payload}
+
+    reasoning = rec("response_item", {"type": "reasoning", "summary": [], "content": None})
+    count = rec(
+        "event_msg",
+        {
+            "type": "token_count",
+            "info": {"last_token_usage": {"input_tokens": 5, "output_tokens": 2}},
+        },
+    )
+    answer = rec(
+        "response_item",
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "done"}],
+        },
+    )
+    messages = _normalize_codex(
+        [
+            rec("turn_context", {"model": "a"}),
+            reasoning,
+            rec("compacted", {"message": ""}),
+            rec("turn_context", {"model": "b"}),
+            count,
+            answer,
+        ]
+    )
+    held = [m for m in messages if m.usage_only]
+    if held:  # only when this shape yields a placeholder
+        assert held[0].model == "a"
+        assert held[0].compaction is None

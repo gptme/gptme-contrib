@@ -32,6 +32,8 @@ from .source_evidence import (
     CC_USAGE_FIELDS,
     CODEX_USAGE_FIELDS,
     annotate_compactions,
+    merge_placeholders,
+    shift_marks,
     annotate_models,
     cc_approval,
     known,
@@ -1019,28 +1021,9 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
         annotate_models([placeholder], [(0, model_by_msg_id.get(msg_id))])
         placeholders.setdefault(insert_idx, []).append((msg_id, placeholder))
 
-    # Merge in file order; a compaction belongs to the first message after it,
-    # which may be a placeholder (a reply that showed nothing).
-    merged: list[NormalizedMessage] = []
-    for index in range(len(normalized) + 1):
-        queued = placeholders.get(index, [])
-        info = compactions.get(index)
-        if summary := index in summaries_at:
-            # The summary is the message that stands for the compaction.
-            info = {**(info or {}), "is_summary": True}
-        anchor: NormalizedMessage | None = None
-        for msg_id, placeholder in queued:
-            waiting = compaction_waiting.get(index, frozenset())
-            if info is not None and anchor is None and not summary and msg_id not in waiting:
-                anchor = placeholder
-            merged.append(placeholder)
-        if index < len(normalized):
-            if info is not None and anchor is None:
-                anchor = normalized[index]
-            merged.append(normalized[index])
-        if info is not None and anchor is not None:
-            anchor.compaction = info
-    return merged
+    return merge_placeholders(
+        normalized, placeholders, compactions, compaction_waiting, summaries_at
+    )
 
 
 def _codex_output_text(output: object) -> tuple[str, bool]:
@@ -1076,7 +1059,7 @@ def _normalize_codex(
     normalized: list[NormalizedMessage] = []
     current_cwd: str | None = None
     pending_assistant_idx: int | None = None
-    pending_hidden_reasoning: tuple[int, str | None] | None = None
+    pending_hidden_reasoning: tuple[int, str | None, int, int] | None = None
     reply_ended = False
     last_total_usage: dict | None = None
     model_starts: list[tuple[int, object]] = []
@@ -1125,7 +1108,8 @@ def _normalize_codex(
                             normalized[pending_assistant_idx].usage = usage
                             pending_assistant_idx = None
                         elif pending_hidden_reasoning is not None:
-                            idx, hidden_ts = pending_hidden_reasoning
+                            idx, hidden_ts, n_models, n_compactions = pending_hidden_reasoning
+                            shift_marks(model_starts, compactions, idx, n_models, n_compactions)
                             normalized.insert(
                                 idx,
                                 NormalizedMessage(
@@ -1160,7 +1144,12 @@ def _normalize_codex(
                         pending_assistant_idx = len(normalized) - 1
                     pending_hidden_reasoning = None
                 elif pending_assistant_idx is None and pending_hidden_reasoning is None:
-                    pending_hidden_reasoning = (len(normalized), ts)
+                    pending_hidden_reasoning = (
+                        len(normalized),
+                        ts,
+                        len(model_starts),
+                        len(compactions),
+                    )
             elif payload_type == "message":
                 role = payload.get("role", "assistant")
                 # content can be a list of content blocks or a plain string

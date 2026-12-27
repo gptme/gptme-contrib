@@ -134,3 +134,62 @@ def parent_session(fmt: str, msgs: list[dict], path: Path) -> tuple[str | None, 
         if isinstance(logdir, str) and Path(logdir).name:
             return Path(logdir).name, "subagent"
     return None, None
+
+
+def shift_marks(
+    model_starts: list[tuple[int, object]],
+    compactions: dict[int, dict[str, Any]],
+    index: int,
+    models_before: int,
+    compactions_before: int,
+) -> None:
+    """Move what was recorded after a message that is now inserted at ``index``.
+
+    Entries recorded before it was noticed (the first ``*_before``) keep their
+    index and so still come before it; later ones come after it.
+    """
+    model_starts[models_before:] = [
+        (i + 1 if i >= index else i, m) for i, m in model_starts[models_before:]
+    ]
+    later = list(compactions.items())[compactions_before:]
+    for key, _ in later:
+        compactions.pop(key)
+    for key, info in later:
+        compactions[key + 1 if key >= index else key] = info
+
+
+def merge_placeholders(
+    normalized: list[NormalizedMessage],
+    placeholders: dict[int, list[tuple[str, NormalizedMessage]]],
+    compactions: dict[int, dict[str, Any]],
+    waiting: dict[int, frozenset[str]],
+    summaries: set[int],
+) -> list[NormalizedMessage]:
+    """Interleave usage-only placeholders in file order and anchor compactions.
+
+    A placeholder sits before the message recorded at its index. A compaction
+    belongs to the first message after it, which may be a placeholder (a reply
+    that showed nothing). A summary is the message that stands for the latest
+    boundary before it, however many messages came between.
+    """
+    for at in sorted(summaries):
+        boundary = max((k for k in compactions if k <= at), default=None)
+        earlier = compactions.pop(boundary, {}) if boundary is not None else {}
+        compactions[at] = {**earlier, "is_summary": True}
+    merged: list[NormalizedMessage] = []
+    for index in range(len(normalized) + 1):
+        info = compactions.get(index)
+        summary = index in summaries
+        anchor: NormalizedMessage | None = None
+        for msg_id, placeholder in placeholders.get(index, []):
+            if info is not None and anchor is None and not summary:
+                if msg_id not in waiting.get(index, frozenset()):
+                    anchor = placeholder
+            merged.append(placeholder)
+        if index < len(normalized):
+            if info is not None and anchor is None:
+                anchor = normalized[index]
+            merged.append(normalized[index])
+        if info is not None and anchor is not None:
+            anchor.compaction = info
+    return merged

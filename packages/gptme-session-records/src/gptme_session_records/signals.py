@@ -708,12 +708,13 @@ def _cc_reasoning_telemetry(msgs: list[dict]) -> tuple[str | None, int | None]:
         if not isinstance(usage, dict):
             continue
         details = usage.get("output_tokens_details")
-        if not isinstance(details, dict):
-            continue
-        thinking = _as_int(details.get("thinking_tokens"))
+        thinking = _as_int(details.get("thinking_tokens")) if isinstance(details, dict) else None
         key = CCUsage.parse(usage).key(message.get("id"))
         if thinking is None:
-            # Nothing counted: it must not hide a later block of the same reply.
+            # Nothing counted, but it still ends an earlier reply and must not
+            # hide a later block of its own.
+            if key is None or key != prior_key:
+                prior_key, counted = key, 0
             continue
         repeated = key is not None and key == prior_key
         prior_key = key
