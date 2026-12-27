@@ -4,8 +4,7 @@ The unquoted secret_assignment branch accepts any non-space run after
 ``key:``/``token =``/``KEY=``. Status reports routinely say things like
 ``drained key: the probe ...``. Those values are still masked (HIGH) so exports
 never leak a tail, but they no longer reach the CRITICAL gate that
-``guard_outbound`` blocks on. Tight assignments with punctuation-only values
-remain ambiguous with actual credentials and must still block.
+``guard_outbound`` blocks on.
 """
 
 import pytest
@@ -153,18 +152,27 @@ def test_short_value_overlapping_literal_stays_critical():
 @pytest.mark.parametrize(
     "text",
     [
-        # Prose is ambiguous with real punctuation-only credentials. Preserve
-        # blocking until a context-aware design can distinguish the two.
+        # A gptme PR title that blocked a weekly digest from being published.
         "refuse a secret file named behind key=, @ or <",
         "drop `token=`, keep the rest",
         "the flag (password=) is gone",
         "it reads api_key=.",
     ],
 )
-def test_punctuation_after_a_bare_name_remains_ambiguous(text):
+def test_punctuation_after_a_bare_name_does_not_block(text):
     result = redact(text, literals=[])
-    assert result.blocked
-    assert any(f.severity == Severity.CRITICAL for f in result.findings)
+    assert not result.blocked
+    assert {f.severity for f in result.findings} == {Severity.HIGH}
+
+
+@pytest.mark.parametrize("text", ["token=,.", "password=;"])
+def test_punctuation_only_value_is_masked_but_does_not_block(text):
+    # Even a value that is nothing but one or two closing marks is found and
+    # masked in the output; it only stops failing the whole post.
+    result = redact(text, literals=[])
+    assert not result.blocked
+    assert {f.severity for f in result.findings} == {Severity.HIGH}
+    assert result.redacted == text.split("=", 1)[0] + "=[REDACTED:secret_assignment]"
 
 
 @pytest.mark.parametrize(
@@ -189,9 +197,7 @@ def test_other_short_tight_values_still_block(text):
 @pytest.mark.parametrize(
     "text",
     [
-        # Exact punctuation-only and trailing-punctuation review examples.
-        "token=,.",
-        "password=;",
+        # Exact trailing-punctuation examples from the review of this change.
         "api_key=q8Zp2Rt9x,",
         "password=Sup3rS3cret)",
         "password=Abc123.",
