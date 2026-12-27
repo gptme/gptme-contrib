@@ -138,6 +138,7 @@ def stub_post_session(
     duration_seconds: int,
     trajectory_path: Path | None,
     session_id: str,
+    harness_session_id: str | None = None,  # not in the bash goldens
 ) -> _StubResult:
     data = {
         "harness": harness,
@@ -280,6 +281,39 @@ def test_post_session_record_golden(case: dict[str, Any], ws: Path) -> None:
     assert json.loads(record_file.read_text(encoding="utf-8")) == subst(
         case["expected_record"], ws
     )
+
+
+@pytest.mark.parametrize(
+    ("harness", "lessons"), [("claude-code", ["Own lesson"]), ("codex", [])]
+)
+def test_post_session_record_has_the_lessons_the_hook_injected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, lessons: list[str]
+) -> None:
+    """The parent process has no $CC_SESSION_ID, so the id must be passed on."""
+    from gptme_sessions import SessionStore
+    from gptme_sessions.post_session import post_session
+
+    session_id = "4a190ae3-868a-544e-999a-ca7206e4cfcd"
+    monkeypatch.delenv("CC_SESSION_ID", raising=False)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    (tmp_path / f"cc-session-{session_id}-lessons.jsonl").write_text(
+        json.dumps({"lesson_name": "Own lesson"}) + "\n"
+    )
+    record_file = tmp_path / "sessions" / "record.json"
+    write_post_session_record(
+        record_file,
+        harness=harness,
+        model="some-model",
+        session_id=session_id,
+        exit_code=0,
+        duration_seconds=60,
+        item_timeout=900,
+        trajectory_path=None,
+        post_session=post_session,
+        make_store=lambda path: SessionStore(sessions_dir=path),
+    )
+    events = json.loads(record_file.read_text()).get("lesson_events") or []
+    assert [e["lesson_name"] for e in events] == lessons
 
 
 @pytest.mark.parametrize("lock_busy_exit", [75, 76])
