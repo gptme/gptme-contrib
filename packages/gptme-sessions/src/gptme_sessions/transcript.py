@@ -473,8 +473,13 @@ def _block_input(tool_name: str, args: str, body: str) -> dict[str, Any]:
 
 
 def _xml_args(attrs: str) -> str:
-    """The attribute values of an XML call, as gptme's own output joins them."""
-    return " ".join(unescape(a or b) for a, b in _XML_ATTR_VALUE_RE.findall(attrs))
+    """The attribute values of an XML call, as gptme's own output joins them.
+
+    In an attribute, unlike in text, gptme's HTML parser leaves ``&copy=2`` alone:
+    only entities that end in a semicolon count.
+    """
+    values = " ".join(a or b for a, b in _XML_ATTR_VALUE_RE.findall(attrs))
+    return re.sub(r"&#?\w+;", lambda m: unescape(m.group()), values)
 
 
 def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[dict[str, Any]]:
@@ -586,16 +591,18 @@ def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[
         invokes = list(_INVOKE_RE.finditer(wrapper.group(1)))
         for index, m in enumerate(invokes):
             tool_name = m.group(1)
+            args = _xml_args(m.group(2))
             body = m.group(3).strip()
-            # Extract simple <param>value</param> pairs inside invoke body
+            # Extract simple <param>value</param> pairs inside invoke body. With
+            # attributes, the body is the tool's content and may hold any tags.
             params: dict[str, Any] = {}
-            for pm in re.finditer(r"<([\w]+)>(.*?)</\1>", body, re.DOTALL):
-                params[pm.group(1)] = unescape(pm.group(2).strip())
+            if not args:
+                for pm in re.finditer(r"<([\w]+)>(.*?)</\1>", body, re.DOTALL):
+                    params[pm.group(1)] = unescape(pm.group(2).strip())
             results.append(
                 {
                     "tool_name": tool_name,
-                    "tool_input": params
-                    or _block_input(tool_name, _xml_args(m.group(2)), unescape(body)),
+                    "tool_input": params or _block_input(tool_name, args, unescape(body)),
                     "call_id": None,
                     # Consume wrapper tags with the first/last call so they
                     # do not become assistant prose during normalization.

@@ -463,6 +463,10 @@ class TestNormalizeGptme:
                 ("save", {"path": "x & y.md", "content": "text"}),
             ),
             (
+                '<save args="a.html?x=1&copy=2"><b>hi</b></save>',
+                ("save", {"path": "a.html?x=1&copy=2", "content": "<b>hi</b>"}),
+            ),
+            (
                 '<read args="a.py 1-20"></read>',
                 ("read", {"args": ["a.py", "1-20"], "content": ""}),
             ),
