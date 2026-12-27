@@ -89,6 +89,7 @@ from gptmail.communication_utils.monitoring import (
 from gptmail.communication_utils.outbound_redact import guard_outbound
 from gptme.init import init as init_gptme
 from rich.console import Console
+from rich.markup import escape
 from rich.prompt import Confirm, Prompt
 from trusted_users import is_trusted_user  # type: ignore
 from twitter.llm import (
@@ -1620,7 +1621,9 @@ def review(
                         )
                         for dup_path in duplicates["posted"]:
                             dup_draft = TweetDraft.load(dup_path)
-                            console.print(f"[red]  - Posted: {dup_draft.text[:80]}...")
+                            console.print(
+                                f"[red]  - Posted: {escape(dup_draft.text[:80])}..."
+                            )
                     if "approved" in duplicates:
                         console.print(
                             f"[yellow]Found {len(duplicates['approved'])} approved draft(s) for this tweet"
@@ -1628,14 +1631,14 @@ def review(
                         for dup_path in duplicates["approved"]:
                             dup_draft = TweetDraft.load(dup_path)
                             console.print(
-                                f"[yellow]  - Approved: {dup_draft.text[:80]}..."
+                                f"[yellow]  - Approved: {escape(dup_draft.text[:80])}..."
                             )
                     console.print(
                         "[yellow]Consider rejecting this duplicate or editing to make it distinct\n"
                     )
             if draft.scheduled_time:
                 console.print(f"[cyan]Scheduled: {draft.scheduled_time}")
-            console.print(f"[white]{draft.text}")
+            console.print(f"[white]{escape(draft.text)}")
 
             # Show context if requested
             if show_context and draft.context:
@@ -1643,13 +1646,13 @@ def review(
                 if "original_tweet" in draft.context:
                     orig = draft.context["original_tweet"]
                     console.print(f"[blue]Original tweet by @{orig['author']}:[/blue]")
-                    console.print(f"[white]{orig['text']}[/white]")
+                    console.print(f"[white]{escape(orig['text'])}[/white]")
                 if "evaluation" in draft.context:
                     eval_data = draft.context["evaluation"]
                     console.print("[blue]Evaluation:[/blue]")
                     console.print(f"Relevance: {eval_data['relevance']}/100")
                     console.print(f"Priority: {eval_data['priority']}/100")
-                    console.print(f"Reasoning: {eval_data['reasoning']}")
+                    console.print(f"Reasoning: {escape(str(eval_data['reasoning']))}")
 
             # Reuse a saved review when the draft already carries its score (drafts
             # auto() parked in review/ or approved/). Re-running the LLM would pay
@@ -1689,12 +1692,14 @@ def review(
                 console.print("\n[bold]Review Results:[/bold]")
                 for criterion, result in review_result.criteria_results.items():
                     mark = "✅" if result.passed else "❌"
-                    console.print(f"{mark} {criterion}: {result.notes}")
+                    console.print(
+                        f"{mark} {escape(str(criterion))}: {escape(str(result.notes))}"
+                    )
 
                 if review_result.improvements:
                     console.print("\n[yellow]Suggested improvements:[/yellow]")
                     for improvement in review_result.improvements:
-                        console.print(f"• {improvement}")
+                        console.print(f"• {escape(str(improvement))}")
 
             # Handle auto-approve or ask for action
             if auto_approve and approved and not dry_run:
@@ -1768,7 +1773,9 @@ def list_command(status: str) -> None:
         draft = TweetDraft.load(path)
         score = "—" if draft.quality_score is None else f"{draft.quality_score}/3"
         preview = " ".join(draft.text.split())[:70]
-        console.print(f"  [cyan]{path.stem}[/cyan]  [{draft.type}] {score}  {preview}")
+        console.print(
+            f"  [cyan]{escape(path.stem)}[/cyan]  \\[{escape(draft.type)}] {score}  {escape(preview)}"
+        )
 
     console.print(f"\n[blue]Act with: {sys.argv[0]} approve/reject/edit <id>[/blue]")
 
@@ -1809,7 +1816,7 @@ def reject(draft_id: str, reason: str | None) -> None:
     new_path = move_draft(draft_path, "rejected")
     console.print(f"[red]Draft rejected: {draft_path.name} → {new_path.name}")
     if reason:
-        console.print(f"[yellow]Reason: {reason}")
+        console.print(f"[yellow]Reason: {escape(reason)}")
 
 
 @cli.command()
@@ -1826,7 +1833,7 @@ def edit(draft_id: str, new_text: str) -> None:
         return
 
     draft = TweetDraft.load(draft_path)
-    console.print(f"[cyan]Original text: {draft.text}")
+    console.print(f"[cyan]Original text: {escape(draft.text)}")
     draft.text = new_text
     # The saved score describes the old text; clearing it is what makes
     # auto() review the edited draft again.
@@ -1835,7 +1842,7 @@ def edit(draft_id: str, new_text: str) -> None:
     if draft_path.parent in (REVIEW_DIR, APPROVED_DIR):
         draft_path = move_draft(draft_path, "new")
     console.print(f"[green]Draft updated: {draft_path.name}")
-    console.print(f"[cyan]New text: {draft.text}")
+    console.print(f"[cyan]New text: {escape(draft.text)}")
 
 
 def _outbound_text(draft: TweetDraft) -> str:
@@ -2082,7 +2089,7 @@ def post(
                     for dup_path in duplicates["posted"]:
                         dup_draft = TweetDraft.load(dup_path)
                         console.print(
-                            f"[red]  - Posted to {dup_draft.in_reply_to}: {dup_draft.text[:80]}...[/red]"
+                            f"[red]  - Posted to {dup_draft.in_reply_to}: {escape(dup_draft.text[:80])}...[/red]"
                         )
                 for live_tweet_id in live_duplicate_ids:
                     console.print(
@@ -2100,7 +2107,7 @@ def post(
                 move_draft(path, "rejected")
                 continue
 
-        console.print(f"[white]{draft.text}")
+        console.print(f"[white]{escape(draft.text)}")
 
         # Three possible actions:
         # 1. --dry-run: Just show what would happen
@@ -2515,7 +2522,7 @@ def process_timeline_tweets(
 
             # Process tweet
             console.print(f"\n[cyan]Processing tweet from @{author_username}:[/cyan]")
-            console.print(f"[white]{tweet.text}[/white]")
+            console.print(f"[white]{escape(tweet.text)}[/white]")
 
             if tweet_is_cached:
                 console.print(f"[blue]Using cached results for tweet {tweet_id_str}")
@@ -2824,7 +2831,7 @@ def process_timeline_tweets(
                         _replied_tweet_ids.add(tweet_id_str)
                 else:
                     console.print("[yellow]Would create draft response:")
-                    console.print(f"[white]{draft.text}")
+                    console.print(f"[white]{escape(draft.text)}")
 
             if times and tweets_processed >= times:
                 console.print(f"[yellow]Processed {times} tweet(s), stopping...")
@@ -3202,7 +3209,7 @@ def auto(
             console.print(f"[cyan]Type: {draft.type}")
             if draft.in_reply_to:
                 console.print(f"[cyan]Reply to: {draft.in_reply_to}")
-            console.print(f"[white]{draft.text}")
+            console.print(f"[white]{escape(draft.text)}")
 
             # Reuse the completed review rather than paying for it every cycle.
             # Three stars requires all criteria passed and an approve recommendation.
@@ -3252,12 +3259,14 @@ def auto(
             console.print("\n[bold]Review Results:[/bold]")
             for criterion, result in review_result.criteria_results.items():
                 status = "✅" if result.passed else "❌"
-                console.print(f"{status} {criterion}: {result.notes}")
+                console.print(
+                    f"{status} {escape(str(criterion))}: {escape(str(result.notes))}"
+                )
 
             if review_result.improvements:
                 console.print("\n[yellow]Suggested improvements:[/yellow]")
                 for improvement in review_result.improvements:
-                    console.print(f"• {improvement}")
+                    console.print(f"• {escape(str(improvement))}")
 
             # Handle auto-approve or mark for human review
             if auto_approve and approved_by_llm:
@@ -3351,7 +3360,7 @@ def auto(
                         move_draft(path, "rejected")
                         continue
 
-                console.print(f"[white]{draft.text}")
+                console.print(f"[white]{escape(draft.text)}")
                 if draft.thread:
                     console.print(
                         f"[cyan]Thread: {len(draft.thread)} follow-up tweet(s)"
