@@ -784,9 +784,9 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     model_starts: list[tuple[int, object]] = []
     model_by_msg_id: dict[str, object] = {}
     compactions: dict[int, dict[str, Any]] = {}
-    # Replies already waiting for a placeholder when each compaction was read; a
-    # placeholder for one of them comes before the compaction, any other after it.
+    # Replies waiting for a placeholder at each compaction: those sort before it.
     compaction_waiting: dict[int, frozenset[str]] = {}
+    summaries_at: set[int] = set()
     usage_target_by_msg_id: dict[str, NormalizedMessage] = {}
     pending_usage_by_msg_id: dict[
         str, tuple[int, dict[str, int], str | None, str | None, bool]
@@ -930,8 +930,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
 
         elif rec_type == "user":
             if record.get("isCompactSummary") is True:
-                compactions.setdefault(len(normalized), {})["is_summary"] = True
-                compaction_waiting.setdefault(len(normalized), frozenset(pending_usage_by_msg_id))
+                summaries_at.add(len(normalized))
             approval = cc_approval(record)
             content_list = record.get("message", {}).get("content", [])
             origin = _cc_origin(record)
@@ -1015,17 +1014,19 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
         annotate_models([placeholder], [(0, model_by_msg_id.get(msg_id))])
         placeholders.setdefault(insert_idx, []).append((msg_id, placeholder))
 
-    # Merge in file order: a placeholder sits before the message recorded at its
-    # index, and a compaction belongs to the first message after it, which may be
-    # a placeholder (a reply that showed nothing) rather than a normalized one.
+    # Merge in file order; a compaction belongs to the first message after it,
+    # which may be a placeholder (a reply that showed nothing).
     merged: list[NormalizedMessage] = []
     for index in range(len(normalized) + 1):
         queued = placeholders.get(index, [])
         info = compactions.get(index)
-        waiting = compaction_waiting.get(index, frozenset())
+        if summary := index in summaries_at:
+            # The summary is the message that stands for the compaction.
+            info = {**(info or {}), "is_summary": True}
         anchor: NormalizedMessage | None = None
         for msg_id, placeholder in queued:
-            if info is not None and anchor is None and msg_id not in waiting:
+            waiting = compaction_waiting.get(index, frozenset())
+            if info is not None and anchor is None and not summary and msg_id not in waiting:
                 anchor = placeholder
             merged.append(placeholder)
         if index < len(normalized):

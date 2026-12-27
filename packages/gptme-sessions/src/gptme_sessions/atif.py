@@ -86,13 +86,17 @@ def _accumulate_metrics(step: dict[str, Any], usage: dict[str, Any]) -> None:
         step["metrics"] = metrics
 
 
-def _changes_model(step_model: str | None, message_model: str | None) -> bool:
+def _changes_model(step_model: str | None, message_model: str | None, has_calls: bool) -> bool:
     """Whether a message was written by another model than its open step.
 
     A message with no model after a modelled step is a change too: the step's
     model is not recorded for it (a command the user ran), so it must not join.
+    So is a modelled message after calls that carry no model: the model did not
+    make those calls.
     """
-    return bool(step_model) and step_model != message_model
+    if step_model:
+        return step_model != message_model
+    return has_calls and bool(message_model)
 
 
 def _new_agent_step(step_id: int, content: str, timestamp: str | None) -> dict[str, Any]:
@@ -163,7 +167,13 @@ def session_transcript_to_atif(
 
     for msg in transcript.messages:
         role = msg.role
-        if role == "assistant" and pending and _changes_model(pending.get("model_name"), msg.model):
+        if (
+            role == "assistant"
+            and pending
+            and _changes_model(
+                pending.get("model_name"), msg.model, bool(pending.get("tool_calls"))
+            )
+        ):
             _flush_pending()
 
         # ---- Tool result -----------------------------------------------
@@ -257,7 +267,14 @@ def session_transcript_to_atif(
                 _flush_pending()
                 pending = _new_pending(msg.content, msg.timestamp, update_implicit=False)
             else:
-                pending = _new_pending(msg.content, msg.timestamp)
+                # Also reached after a model-change flush: keep a tool step that
+                # still owns ID-less results.
+                pending = _new_pending(
+                    msg.content,
+                    msg.timestamp,
+                    update_implicit=implicit_target is None
+                    or not implicit_target.get("tool_calls"),
+                )
             if msg.is_reasoning:
                 pending.setdefault("extra", {})["is_reasoning"] = True
             if msg.usage:
@@ -505,7 +522,11 @@ def session_transcript_to_atif_v2(
             boundary = _new_step("system", msg.timestamp)
             boundary["compaction"] = _compaction_v2(msg.compaction)
             raw_steps.append(boundary)
-        if role == "assistant" and pending and _changes_model(pending.get("model"), msg.model):
+        if (
+            role == "assistant"
+            and pending
+            and _changes_model(pending.get("model"), msg.model, bool(pending["actions"]))
+        ):
             _flush_pending()
 
         # ---- Tool result -----------------------------------------------

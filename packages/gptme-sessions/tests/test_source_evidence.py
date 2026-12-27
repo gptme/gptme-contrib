@@ -475,26 +475,79 @@ def test_compaction_stays_before_the_reply_that_followed_it(tmp_path):
     ]
 
 
-def test_a_model_change_keeps_idless_results_on_the_tool_step():
+def _idless_tool_then_two_models():
     from gptme_sessions.transcript import NormalizedMessage as M
 
-    messages = [
-        M(role="user", content="go", timestamp=TS),
-        M(
-            role="assistant",
-            content="",
-            timestamp=TS,
-            tool_name="shell",
-            tool_input={"command": "ls"},
-            model="a",
-        ),
-        M(role="assistant", content="one", timestamp=TS, model="a"),
-        M(role="assistant", content="two", timestamp=TS, model="b"),
-        M(role="tool_result", content="out", timestamp=TS),
-    ]
-    steps = _v2(SessionTranscript(1, "s", "agy", "x", messages=messages)).steps
-    tool_step = next(s for s in steps if s.actions)
+    return SessionTranscript(
+        1,
+        "s",
+        "agy",
+        "x",
+        messages=[
+            M(role="user", content="go", timestamp=TS),
+            M(
+                role="assistant",
+                content="",
+                timestamp=TS,
+                tool_name="shell",
+                tool_input={"command": "ls"},
+                model="a",
+            ),
+            M(role="assistant", content="one", timestamp=TS, model="a"),
+            M(role="assistant", content="two", timestamp=TS, model="b"),
+            M(role="tool_result", content="out", timestamp=TS),
+        ],
+    )
+
+
+def test_a_model_change_keeps_idless_results_on_the_tool_step():
+    transcript = _idless_tool_then_two_models()
+    tool_step = next(s for s in _v2(transcript).steps if s.actions)
     assert tool_step.actions[0].output
+    v1 = session_transcript_to_atif(transcript)["steps"]
+    assert next(s for s in v1 if s.get("tool_calls"))["observation"]["results"]
+
+
+def test_a_command_the_user_ran_is_not_joined_by_the_models_next_call():
+    from gptme_sessions.transcript import NormalizedMessage as M
+
+    command = M(
+        role="assistant",
+        content="",
+        timestamp=TS,
+        tool_name="bash",
+        tool_input={"command": "ls"},
+        usage_carried=True,
+    )
+    call = M(
+        role="assistant",
+        content="",
+        timestamp=TS,
+        tool_name="bash",
+        tool_input={"command": "pwd"},
+        model="pi-m",
+    )
+    transcript = SessionTranscript(1, "s", "pi", "x", messages=[command, call])
+    assert [s.get("model_name") for s in session_transcript_to_atif(transcript)["steps"]] == [
+        None,
+        "pi-m",
+    ]
+    assert [s.model and s.model.name for s in _v2(transcript).steps] == [None, "pi-m"]
+
+
+def test_a_summary_after_a_reply_that_showed_nothing_stays_the_compaction(tmp_path):
+    rows = [
+        _cc_user("go"),
+        BOUNDARY,
+        _cc_reply("m1", {"type": "thinking", "thinking": "hm"}),
+        _cc_user("Summary: x", isCompactSummary=True),
+    ]
+    path = tmp_path / "s.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    messages = read_transcript(path).messages
+    marked = [m for m in messages if m.compaction]
+    assert [(m.content, m.compaction["is_summary"]) for m in marked] == [("Summary: x", True)]
+    assert (marked[0].compaction["tokens_before"]) == 900
 
 
 def test_thinking_tokens_wait_for_the_block_that_reports_them():
