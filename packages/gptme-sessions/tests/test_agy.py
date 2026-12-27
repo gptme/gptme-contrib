@@ -244,7 +244,12 @@ def test_native_transcript_identity_and_messages(tmp_path: Path) -> None:
     assert ("assistant", False, "edit_file") in roles
     results = [m for m in t.messages if m.role == "tool_result"]
     assert results[0].tool_result == FULL
-    assert results[0].tool_call_id is None  # no guessed call/result pairing
+    # The first step's single call pairs with its single result; the second step
+    # has two calls and one result, so neither is guessed at.
+    assert results[0].tool_call_id == "seq-1"
+    assert next(m for m in t.messages if m.tool_name == "read_file").tool_call_id == "seq-1"
+    assert results[1].tool_call_id is None
+    assert next(m for m in t.messages if m.tool_name == "edit_file").tool_call_id is None
     assert results[1].is_error and results[1].content == "command exited 1"
     assert t.messages[-1].content == "Done: parser fixed."
 
@@ -626,3 +631,204 @@ def test_cli_signals_shows_unknown_duration_without_two_timestamps(tmp_path: Pat
     assert out.exit_code == 0, (out.output, out.exception)
     assert "Duration: unknown" in out.output
     assert "Nones" not in out.output
+
+
+def _planner(calls: list[tuple[str, dict]], idx: int = 1) -> dict:
+    return {
+        "step_index": idx,
+        "type": "PLANNER_RESPONSE",
+        "tool_calls": [{"name": n, "args": a} for n, a in calls],
+    }
+
+
+def _generic(content: str, idx: int = 2) -> dict:
+    return {"step_index": idx, "type": "GENERIC", "status": "DONE", "content": content}
+
+
+def _background(description: str) -> str:
+    return (
+        "Created At: 2026-12-26T06:38:30Z\n"
+        "Tool is running as a background task with task id: s/task-1\n"
+        f"Task Description: {description}"
+    )
+
+
+def _pairs(messages) -> list[tuple[str | None, str | None]]:
+    return [(m.tool_name or m.role, m.tool_call_id) for m in messages if m.tool_call_id is not None]
+
+
+def test_native_agy_pairs_several_calls_in_one_step_in_order() -> None:
+    from gptme_sessions.agy_transcript import normalize_agy
+
+    msgs = normalize_agy(
+        [
+            {"type": "USER_INPUT", "content": "go"},
+            _planner(
+                [
+                    ("read_file", {"Path": '"/a"'}),
+                    ("run_command", {"CommandLine": '"ls"'}),
+                ]
+            ),
+            _generic("contents of a"),
+            _generic(_background("ls") + "\nLog output:\nfoo"),
+            _planner([("read_file", {"Path": '"/b"'})]),
+            _generic("contents of b"),
+        ]
+    )
+    calls = [m for m in msgs if m.tool_name]
+    results = [m for m in msgs if m.role == "tool_result"]
+    assert [c.tool_call_id for c in calls] == ["seq-1", "seq-2", "seq-3"]
+    assert [r.tool_call_id for r in results] == ["seq-1", "seq-2", "seq-3"]
+    assert results[1].content.endswith("foo")
+
+
+def test_native_agy_log_cut_after_a_call_pairs_what_it_has() -> None:
+    from gptme_sessions.agy_transcript import normalize_agy
+
+    msgs = normalize_agy(
+        [
+            {"type": "USER_INPUT", "content": "go"},
+            _planner([("read_file", {"Path": '"/a"'})]),
+            _generic("a"),
+            _planner([("read_file", {"Path": '"/b"'}), ("read_file", {"Path": '"/c"'})]),
+            _generic("b"),
+        ]
+    )
+    assert _pairs(msgs) == [
+        ("read_file", "seq-1"),
+        ("tool_result", "seq-1"),
+        ("read_file", "seq-2"),
+        ("tool_result", "seq-2"),
+    ]
+    assert msgs[-1].role == "tool_result" and msgs[-1].tool_call_id == "seq-2"
+    assert [m.tool_call_id for m in msgs if m.tool_name][-1] is None
+
+
+def test_native_agy_unanswered_call_mid_log_drops_pairing_for_the_rest() -> None:
+    from gptme_sessions.agy_transcript import normalize_agy
+
+    msgs = normalize_agy(
+        [
+            {"type": "USER_INPUT", "content": "go"},
+            _planner([("read_file", {"Path": '"/a"'})]),
+            _generic("a"),
+            _planner([("read_file", {"Path": '"/b"'}), ("read_file", {"Path": '"/c"'})]),
+            _generic("b"),
+            _planner([("read_file", {"Path": '"/d"'})]),
+            _generic("d"),
+        ]
+    )
+    # Step 2 lost a result: its surviving pair is unreliable, and so is everything after.
+    assert [m.tool_call_id for m in msgs if m.tool_call_id] == ["seq-1", "seq-1"]
+
+
+def test_native_agy_result_quoting_another_command_drops_pairing() -> None:
+    from gptme_sessions.agy_transcript import normalize_agy
+
+    msgs = normalize_agy(
+        [
+            {"type": "USER_INPUT", "content": "go"},
+            _planner([("run_command", {"CommandLine": '"git status"'})]),
+            _generic(_background("git status")),
+            _planner([("run_command", {"CommandLine": '"pytest -q"'})]),
+            _generic(_background("gh pr list --state open")),
+            _planner([("read_file", {"Path": '"/x"'})]),
+            _generic("x"),
+        ]
+    )
+    assert [m.tool_call_id for m in msgs if m.tool_call_id] == ["seq-1", "seq-1"]
+    # The step that broke the pairing loses its ids too: the call it made and the
+    # result that contradicted it are both unlinked, as is everything after.
+    broken = [m for m in msgs if m.tool_name == "run_command"][1]
+    assert broken.tool_input == {"CommandLine": '"pytest -q"'}
+    assert broken.tool_call_id is None
+    assert [m.tool_call_id for m in msgs if m.role == "tool_result"] == ["seq-1", None, None]
+
+
+def test_native_agy_contradiction_is_found_in_a_full_agy_background_header() -> None:
+    """The header as agy writes it (recorded 2026-12-17, all 3,145 background
+    results in 620 local transcripts have this shape): the quoted command sits on
+    the line right after the marker, followed by the log location and the output.
+    """
+    from gptme_sessions.agy_transcript import normalize_agy
+
+    def background(command: str) -> str:
+        return (
+            "Created At: 2026-12-17T10:23:28Z\n"
+            "Tool is running as a background task with task id: 002c5313/task-14\n"
+            f"Task Description: {command}\n"
+            "Task logs are available at: file:///brain/002c5313/.system_generated/tasks/task-14.log\n"
+            "Log output:\n<truncated 2 lines>\nTask Description: git status\r\n"
+        )
+
+    matching = normalize_agy(
+        [
+            _planner([("run_command", {"CommandLine": '"cargo test -j 2"'})]),
+            _generic(background("cargo test -j 2")),
+        ]
+    )
+    assert [m.tool_call_id for m in matching] == ["seq-1", "seq-1"]
+
+    contradicting = normalize_agy(
+        [
+            _planner([("run_command", {"CommandLine": '"cargo test -j 2"'})]),
+            _generic(background("npm run build")),
+        ]
+    )
+    assert [m.tool_call_id for m in contradicting] == [None, None]
+
+
+def test_native_agy_schedule_result_quoting_a_timer_is_not_a_contradiction() -> None:
+    from gptme_sessions.agy_transcript import normalize_agy
+
+    msgs = normalize_agy(
+        [
+            {"type": "USER_INPUT", "content": "go"},
+            _planner([("schedule", {"Seconds": "120"})]),
+            _generic(_background("Timer: 2m, Prompt: check the build")),
+        ]
+    )
+    assert [m.tool_call_id for m in msgs if m.tool_call_id] == ["seq-1", "seq-1"]
+
+
+def test_native_agy_extra_result_without_a_call_is_not_paired() -> None:
+    from gptme_sessions.agy_transcript import normalize_agy
+
+    msgs = normalize_agy(
+        [
+            {"type": "USER_INPUT", "content": "go"},
+            _generic("orphan"),
+            _planner([("read_file", {"Path": '"/x"'})]),
+            _generic("x"),
+        ]
+    )
+    assert not any(m.tool_call_id for m in msgs)
+
+
+def test_native_agy_empty_result_answers_its_call() -> None:
+    from gptme_sessions.agy_transcript import normalize_agy
+
+    msgs = normalize_agy(
+        [
+            _planner([("write_file", {"Path": '"/a"'}), ("read_file", {"Path": '"/b"'})]),
+            _generic(""),
+            _generic("contents of b"),
+        ]
+    )
+    results = [m for m in msgs if m.role == "tool_result"]
+    assert [(m.content, m.tool_call_id) for m in results] == [
+        ("", "seq-1"),
+        ("contents of b", "seq-2"),
+    ]
+
+
+def test_native_agy_output_that_mentions_a_task_description_keeps_the_pair() -> None:
+    from gptme_sessions.agy_transcript import normalize_agy
+
+    msgs = normalize_agy(
+        [
+            _planner([("run_command", {"CommandLine": '"cat old.log"'})]),
+            _generic("Created At: x\nCompleted At: y\n" + _background("git status")),
+        ]
+    )
+    assert [m.tool_call_id for m in msgs] == ["seq-1", "seq-1"]

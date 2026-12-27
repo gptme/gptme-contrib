@@ -58,6 +58,19 @@ class LessonImpact:
     last_used: datetime | None = None
 
 
+def _parse_source_insight_ids(raw: Any) -> list[str]:
+    """Safely parse a JSON-encoded list of source insight IDs."""
+    if not isinstance(raw, str):
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [item for item in parsed if isinstance(item, str)]
+
+
 class MetricsDB:
     """Database for ACE curation metrics"""
 
@@ -286,7 +299,7 @@ class MetricsDB:
                 LessonImpact(
                     lesson_id=row[0],
                     created_timestamp=datetime.fromisoformat(row[1]),
-                    source_insight_ids=json.loads(row[2]),
+                    source_insight_ids=_parse_source_insight_ids(row[2]),
                     total_uses=row[3],
                     helpful_count=row[4],
                     harmful_count=row[5],

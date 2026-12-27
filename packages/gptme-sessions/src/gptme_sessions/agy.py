@@ -15,8 +15,9 @@ Two on-disk shapes exist:
   wrappers carry the prompt and final response only.
 
 Native planner tool calls carry ``{name, args}`` and no call ID, and ``GENERIC``
-results carry no reference back to a call. This module does not invent links
-between the two.
+results carry no reference back to a call. ``normalize_agy`` pairs them first-in,
+first-out within a planner step and gives each pair a generated ``seq-N`` id; see
+:mod:`gptme_sessions.agy_transcript` for when it declines to.
 """
 
 from __future__ import annotations

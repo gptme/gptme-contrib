@@ -336,6 +336,16 @@ def new_cmd(text: tuple[str, ...], cwd: str | None, tmux_session: str | None) ->
     )
 
 
+def _format_created_at(rec: dict) -> str:
+    ts = records.created_at_timestamp(rec)
+    if ts is None:
+        return "??:??"
+    try:
+        return time.strftime("%H:%M", time.localtime(ts))
+    except (OSError, OverflowError, ValueError):
+        return "??:??"
+
+
 @cli.command("inbox")
 @click.option("-n", "limit", default=15)
 @click.option("--json", "as_json", is_flag=True)
@@ -346,7 +356,7 @@ def inbox_cmd(limit: int, as_json: bool) -> None:
         click.echo(json.dumps(recs, indent=1))
         return
     for r in recs:
-        when = time.strftime("%H:%M", time.localtime(r.get("created_at", 0)))
+        when = _format_created_at(r)
         to = (
             _label(None, r.get("session_id"))
             if r.get("session_id") or r.get("status") != "routed"

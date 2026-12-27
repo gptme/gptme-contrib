@@ -96,10 +96,22 @@ rate penalties in `grade_signals` can increase, while recovered commits and PRs
 can increase delivery credit. Consumers comparing grades or fitting rewards must
 use one extractor version across the comparison window, or keep the deployment
 of this change as a boundary. The date above describes the semantics change;
-the actual boundary is when the consumer installs the commit. `regrade` cannot
-refresh a historical window for this: it updates the outcome, fills in missing
-deliverables and duration, and leaves a stored `trajectory_grade` as it is. To compare across the
-boundary, grade the transcripts of the whole window again with one version.
+the actual boundary is when the consumer installs the commit. `regrade` does not
+refresh the stored grades of a historical window for this: it updates the outcome,
+fills in missing deliverables and duration, and leaves a stored `trajectory_grade`
+as it is, because that grade can use evidence the transcript lacks.
+
+To compare across the boundary, use the grade from the transcript alone. Each
+recorded session and each `regrade --outcome all` keeps it in the grade history as
+`transcript_grade`, with the extractor version:
+
+```bash
+gptme-sessions grades versions
+gptme-sessions grades diff --dimension transcript_grade --from V1 --to V2
+```
+
+A session from before the history has no `transcript_grade` for the old version
+unless it was regraded while that version was installed.
 
 ## Native gptme child sessions
 
@@ -433,7 +445,8 @@ When a transcript has left the disk but a sealed bundle holds the exact file the
 size, mtime and inode, and the member's sha256 still verifies), `index --archive` keeps the
 session's turns, refs and citations and sets `sessions.archived_at`. `search`, `read` and `sql`
 work on it as before. A session with no such bundle is dropped, as it always was. A transcript that
-reappears on disk is re-read and is no longer archived. An unreadable manifest is an error rather
+reappears on disk is re-read and is no longer archived. The same goes for a sealed Codex rollout
+that Codex later compresses to `.jsonl.zst`, or back when it is resumed: it stays one session. An unreadable manifest is an error rather
 than a silent drop, and when the bundle itself cannot be read or verified (an unmounted drive, a
 damaged file) the rows stay and the next run checks again.
 

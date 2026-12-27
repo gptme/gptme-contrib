@@ -37,8 +37,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from . import archived_rows, index_stage, lineage
-from .agy import native_full_companion
 from .archive import ArchiveError, empty_dirs, load_sealed
+from .compressed import other_form
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
 from .config import ConfigError, config_path, load_config
 from .discovery import (
@@ -58,6 +58,13 @@ from .search import (
     _extract_summary,
     _message_text,
     citable_session_id,
+)
+from .source_stat import (  # noqa: F401  (some are used through this module)
+    _only_device_changed,
+    _source_fingerprint,
+    _source_identity,
+    _stamp_token,
+    source_fingerprint,
 )
 from .transcript import NormalizedMessage, SessionTranscript, read_transcript
 
@@ -566,89 +573,6 @@ _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
 }
 
 
-def source_fingerprint(source: Path) -> tuple[int, int]:
-    """Return ``(size, metadata_token)``, including native log companions.
-
-    The token includes timestamps and file identities; it is not an mtime.
-    Compare for equality only and retain the whole tuple as a read receipt.
-
-    Call only after authorizing the source path; companion detection may inspect
-    the source. Filesystem errors propagate to the caller.
-    """
-    return _source_fingerprint(source)
-
-
-def _source_fingerprint(source: Path) -> tuple[int, int]:
-    """Size and opaque metadata token, including atomic-replacement identity.
-
-    A native agy log is read together with its full companion, so a rewrite of
-    the companion alone must invalidate the indexed transcript.
-    """
-    stats = _source_stats(source)
-    return sum(st.st_size for st in stats), _metadata_token(stats, map(_stat_id, stats))
-
-
-def _source_stats(source: Path) -> list[os.stat_result]:
-    """Stat of the source, then of its agy companion if it has a readable one."""
-    stats = [source.stat()]
-    companion = native_full_companion(source)
-    if companion is not None:
-        try:
-            stats.append(companion.stat())
-        except OSError:
-            pass
-    return stats
-
-
-def _metadata_token(stats: Iterable[os.stat_result], ids: Iterable[str]) -> int:
-    # Keep the two-integer receipt shape, but bind it to file identity too.
-    # Otherwise an old receipt becomes valid again after an atomic rewrite and
-    # rebuild with the same size/mtime, silently changing citation coordinates.
-    return _stamp_token(":".join(f"{st.st_mtime_ns}:{file_id}" for st, file_id in zip(stats, ids)))
-
-
-def _stamp_token(stamp: str) -> int:
-    return int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
-
-
-def _stat_id(st: os.stat_result) -> str:
-    return f"{st.st_dev}:{st.st_ino}"
-
-
-def _source_identity(source: Path) -> str:
-    """Device and inode of the source (and its agy companion), as ``dev:ino[|dev:ino]``.
-
-    Trajectories are appended in place, which keeps the inode, but gptme
-    rewrites conversation.jsonl on undo, edit and fork through a temp file and
-    ``os.replace``, which installs a new inode. A same-size rewrite in the same
-    timestamp tick keeps (size, mtime_ns), so the inode is what reveals it.
-    Fingerprint receipts also include this identity in their metadata token.
-    """
-    return "|".join(map(_stat_id, _source_stats(source)))
-
-
-def _only_device_changed(source: Path, stored: tuple[int, int, str | None]) -> bool:
-    """Whether a stored ``(size, token, file_id)`` differs only in device number.
-
-    Device numbers are assigned at mount time, so a reboot can renumber a whole
-    filesystem. Recomputing the token with the stored device numbers proves that
-    the size, mtime and inode still match.
-    """
-    size, token, file_id = stored
-    if file_id is None:
-        return False
-    try:
-        stats = _source_stats(source)
-    except OSError:
-        return False
-    ids = file_id.split("|")
-    return (
-        [i.rpartition(":")[2] for i in ids] == [str(st.st_ino) for st in stats]
-        and size == sum(st.st_size for st in stats)
-        and token == _metadata_token(stats, ids)
-    )
-
-
 # ``--root`` harness names that differ from their ``_DISCOVERERS`` key.
 _ROOT_DISCOVERER_KEYS = {"copilot-cli": "copilot"}
 
@@ -929,6 +853,7 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
     key_by_path = {p: k for p, k in conn.execute("SELECT path, key FROM sessions")}
     wanted: dict[int, tuple[Any, ...]] = {}
     resolved: dict[str, str] = {}
+    exact: set[int] = set()
     seen = False
     for rec in records:
         if not rec.trajectory_path:
@@ -938,6 +863,12 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
         if raw not in resolved:
             resolved[raw] = raw if raw in key_by_path else os.path.realpath(raw)
         key = key_by_path.get(resolved[raw])
+        if key is not None:
+            exact.add(key)
+        else:  # Codex compressed the rollout since, or only the sealed plain one is left
+            key = key_by_path.get(other_form(resolved[raw]))
+            if key in exact:
+                continue
         if key is not None:
             wanted[key] = (
                 rec.session_id,
@@ -1030,6 +961,7 @@ def build_index(
         gone = [p for p in known if not os.path.lexists(p)]
         if gone:
             _check_configured_roots(gone)
+        gone = archived_rows.fall_back_to_plain(conn, gone, known, sealed)
         kept = archived_rows.archive_gone(conn, gone, known, sealed, empty_dirs=unmounted)
         for known_path in gone:
             if known_path in kept:
@@ -1085,6 +1017,13 @@ def build_index(
                     pending = 0
             if progress:
                 progress(i + 1, len(found))
+        for replaced, current in archived_rows.replaced_since(conn):
+            archived_rows.hand_over(conn, replaced, current)
+            _delete_session(conn, replaced)
+            conn.execute("DELETE FROM files WHERE path = ?", (replaced,))
+            stats.removed += 1
+            stats.archived -= replaced in kept.newly
+            stats.unverified -= replaced in kept.unverified
         lineage.label_sessions(conn)
         if records is not None:
             _join_records(conn, records)

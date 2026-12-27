@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from gptme_sessions import session_index
+from gptme_sessions import session_index, source_stat
 from gptme_sessions.session_index import (
     INDEX_VERSION,
     SessionIndexError,
@@ -42,7 +42,7 @@ def reads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
 
 def _renumber_device(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make every later stat in the index report another device number."""
-    monkeypatch.setattr(session_index, "_stat_id", lambda st: f"{st.st_dev + 1}:{st.st_ino}")
+    monkeypatch.setattr(source_stat, "_stat_id", lambda st: f"{st.st_dev + 1}:{st.st_ino}")
 
 
 @pytest.mark.parametrize("companion", [False, True])
@@ -53,7 +53,7 @@ def test_new_device_number_alone_is_not_a_reread(
     if companion:
         full = tmp_path / "full.jsonl"
         full.write_text("{}\n")
-        monkeypatch.setattr(session_index, "native_full_companion", lambda _: full)
+        monkeypatch.setattr(source_stat, "native_full_companion", lambda _: full)
     db = tmp_path / "index.db"
     build_index(db, paths=[log])
     reads.clear()
