@@ -226,6 +226,8 @@ class HybridLessonMatcher:
             # Recency from metadata
             last_update = metadata.get("updated")
             if isinstance(last_update, str):
+                if last_update.endswith(("Z", "z")):
+                    last_update = f"{last_update[:-1]}+00:00"
                 last_update = datetime.fromisoformat(last_update)
             elif last_update is None:
                 last_update = datetime.now(timezone.utc)

@@ -33,10 +33,8 @@ def test_recency_score_utc_aware_datetime():
         math.exp(-1.0)
     )
 
-    parsed_z = datetime.fromisoformat(
-        thirty_days_ago_utc.isoformat().replace("+00:00", "Z")
-    )
-    assert recency_score(parsed_z, decay_days=30.0) == pytest.approx(math.exp(-1.0))
+    parsed_utc = datetime.fromisoformat(thirty_days_ago_utc.isoformat())
+    assert recency_score(parsed_utc, decay_days=30.0) == pytest.approx(math.exp(-1.0))
 
 
 def test_recency_score_non_utc_offset_aware_datetime():
