@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -449,7 +450,7 @@ def test_session_index_refs_v6_rebuild_incremental_and_cli(
     idx_path = tmp_path / "index.sqlite"
     # Build once, then simulate an old version-3 index (missing session_refs) to verify auto-rebuild
     session_index.build_index(path=idx_path, paths=[s1])
-    with sqlite3.connect(idx_path) as conn:
+    with closing(sqlite3.connect(idx_path)) as conn, conn:  # closed, or the rebuild waits for it
         conn.execute("UPDATE meta SET value = ? WHERE key = 'version'", (str(old_version),))
         conn.execute("DROP TABLE session_refs")
         conn.commit()

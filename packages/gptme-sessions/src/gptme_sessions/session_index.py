@@ -36,8 +36,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import archived_rows, lineage
-from .agy import native_full_companion
+from . import archived_rows, index_stage, lineage
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .compressed import other_form
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
@@ -59,6 +58,13 @@ from .search import (
     _extract_summary,
     _message_text,
     citable_session_id,
+)
+from .source_stat import (  # noqa: F401  (some are used through this module)
+    _only_device_changed,
+    _source_fingerprint,
+    _source_identity,
+    _stamp_token,
+    source_fingerprint,
 )
 from .transcript import NormalizedMessage, SessionTranscript, read_transcript
 
@@ -92,6 +98,13 @@ class IndexRecord(Protocol):
 # 14: parent, kind of run and host on sessions; Claude Code subagents and gptme evals are indexed.
 # 15: messages that reached Claude Code mid-turn are turns.
 INDEX_VERSION = 15
+# Oldest version the read commands (search, read, sql, schema, refs) still serve
+# while a rebuild is due or running. They select the columns that 14 added. 15
+# renumbered turns, so a call scoped to ``sources``, whose caller compares ``seq``
+# with the current transcript reader, still needs the current version.
+# Raise this when a bump changes a column or table the readers select from.
+MIN_READABLE_VERSION = 14
+STAGE_SUFFIX = ".new"  # a rebuild is built here and swapped in when complete
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -388,17 +401,45 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     return _open_writer_counting(path, rebuild)[0]
 
 
+def _existing_version(path: Path) -> int | None:
+    """Version of the index at *path*; refuses a file that is not a session index.
+
+    Inspect read-only before chmod, WAL setup or deletion. Even --rebuild only
+    discards a recognizable index, never an arbitrary file at a misconfigured
+    path. An unrecognizable corrupt index must be moved aside by its owner,
+    since we cannot distinguish it from unrelated data.
+    """
+    try:
+        version, tables = _probe_index(path)
+        recognized = (
+            version is not None
+            and {"meta", "sessions", "files", "turn_rows", "turns_fts"} <= tables
+        )
+    except OSError as exc:
+        # Unreadable path, or no room for the probe's scratch copy: the file may
+        # well be our index, so don't tell the user to discard it.
+        raise SessionIndexError(
+            f"could not inspect the existing session index at {path}: {exc}; "
+            f"free disk space or fix its permissions, or set {INDEX_ENV} to a new path"
+        ) from exc
+    except (sqlite3.DatabaseError, ValueError, TypeError):
+        recognized = False
+    if not recognized:
+        raise SessionIndexError(
+            f"refusing to overwrite a file that is not a recognizable session index: {path}; "
+            f"set {INDEX_ENV} to a new path or move this file aside yourself"
+        )
+    return version
+
+
 def _open_writer_counting(
     path: Path, rebuild: bool, sealing: bool = False, empty_dirs: Sequence[Path] = ()
 ) -> tuple[sqlite3.Connection, int]:
-    """Open the index for writing; caller holds the writer lock.
+    """Open the index for writing in place; caller holds the writer lock.
 
     Also returns how many sessions with no transcript were carried into a fresh index.
-
-    Inspect existing files read-only before chmod, WAL setup or deletion. Even
-    --rebuild only discards a recognizable index, never an arbitrary file at a
-    misconfigured path. An unrecognizable corrupt index must be moved aside by
-    its owner, since we cannot distinguish it from unrelated data.
+    A rebuild or version change discards the old index first; :func:`build_index`
+    builds those beside it instead (:func:`.index_stage.open_build_writer`).
     """
     version = None
     _sweep_stale_probes(path)
@@ -406,26 +447,7 @@ def _open_writer_counting(
     if carry.exists() and not path.exists():
         carry.rename(path)  # an earlier run stopped between parking and rebuilding
     if path.exists():
-        try:
-            version, tables = _probe_index(path)
-            recognized = (
-                version is not None
-                and {"meta", "sessions", "files", "turn_rows", "turns_fts"} <= tables
-            )
-        except OSError as exc:
-            # Unreadable path, or no room for the probe's scratch copy: the file may
-            # well be our index, so don't tell the user to discard it.
-            raise SessionIndexError(
-                f"could not inspect the existing session index at {path}: {exc}; "
-                f"free disk space or fix its permissions, or set {INDEX_ENV} to a new path"
-            ) from exc
-        except (sqlite3.DatabaseError, ValueError, TypeError):
-            recognized = False
-        if not recognized:
-            raise SessionIndexError(
-                f"refusing to overwrite a file that is not a recognizable session index: {path}; "
-                f"set {INDEX_ENV} to a new path or move this file aside yourself"
-            )
+        version = _existing_version(path)
         if rebuild or version != INDEX_VERSION:
             if not archived_rows.park(path, carry, sealing=sealing, empty_dirs=empty_dirs):
                 # A carry left by an earlier run duplicates this index; importing
@@ -433,6 +455,10 @@ def _open_writer_counting(
                 archived_rows.drop_stale_carry(path, carry)
                 _remove_db(path)
             version = None
+    return _connect_writer(path, version is None, carry)
+
+
+def _connect_writer(path: Path, fresh: bool, carry: Path) -> tuple[sqlite3.Connection, int]:
     _create_private(path)
     conn = sqlite3.connect(path)
     try:
@@ -440,8 +466,8 @@ def _open_writer_counting(
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA cache_size=-65536")
-        if version is None:
-            conn.executescript(_SCHEMA)
+        if fresh:
+            conn.executescript(f"BEGIN;{_SCHEMA}COMMIT;")  # never half a schema on disk
             conn.execute("INSERT INTO meta VALUES ('version', ?)", (str(INDEX_VERSION),))
             conn.commit()
             # Keep the recognition schema in the main file, even if a later
@@ -454,18 +480,45 @@ def _open_writer_counting(
         raise SessionIndexError(f"could not initialize the session index at {path}: {exc}") from exc
 
 
-def open_reader(path: Path | None = None) -> sqlite3.Connection:
-    """Open the index read-only. Raises :class:`IndexMissing` if unusable."""
+def open_reader(path: Path | None = None, *, allow_older: bool = False) -> sqlite3.Connection:
+    """Open the index read-only. Raises :class:`IndexMissing` if unusable.
+
+    With ``allow_older`` an index built by a version back to
+    :data:`MIN_READABLE_VERSION` is served too, so the read commands keep
+    working until a rebuild replaces it (see :func:`stale_index_note`).
+    """
     path = path or default_index_path()
     if not path.is_file():
         raise IndexMissing(f"no session index at {path}; run 'gptme-sessions index' first")
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-    if _stored_version(conn) != INDEX_VERSION:
-        conn.close()
-        raise IndexMissing(
-            "the session index is unreadable or from another version; run 'gptme-sessions index'"
-        )
-    return conn
+    version = _stored_version(conn)
+    if version == INDEX_VERSION or (
+        allow_older and version is not None and MIN_READABLE_VERSION <= version < INDEX_VERSION
+    ):
+        return conn
+    conn.close()
+    if version is None:
+        raise IndexMissing(f"the session index at {path} is unreadable; run 'gptme-sessions index'")
+    raise IndexMissing(
+        f"the session index at {path} was built by version {version}, this is {INDEX_VERSION}; "
+        "run 'gptme-sessions index' to rebuild it"
+    )
+
+
+def stale_index_note(path: Path | None = None) -> str | None:
+    """A one-line note when the index is from an older version that is still served."""
+    path = path or default_index_path()
+    try:
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+            version = _stored_version(conn)
+    except (OSError, sqlite3.Error):
+        return None
+    if version is None or not MIN_READABLE_VERSION <= version < INDEX_VERSION:
+        return None
+    return (
+        f"note: the session index is from version {version}, this is {INDEX_VERSION}; "
+        "answering from it until 'gptme-sessions index' has rebuilt it; turn numbers may change then"
+    )
 
 
 def indexed_fingerprints(path: Path | None = None) -> dict[str, tuple[int, int]]:
@@ -518,89 +571,6 @@ _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
     "grok": lambda start, end: discover_grok_sessions(start, end),
     "gptme-extra": lambda start, end: discover_gptme_extra_sessions(start, end),
 }
-
-
-def source_fingerprint(source: Path) -> tuple[int, int]:
-    """Return ``(size, metadata_token)``, including native log companions.
-
-    The token includes timestamps and file identities; it is not an mtime.
-    Compare for equality only and retain the whole tuple as a read receipt.
-
-    Call only after authorizing the source path; companion detection may inspect
-    the source. Filesystem errors propagate to the caller.
-    """
-    return _source_fingerprint(source)
-
-
-def _source_fingerprint(source: Path) -> tuple[int, int]:
-    """Size and opaque metadata token, including atomic-replacement identity.
-
-    A native agy log is read together with its full companion, so a rewrite of
-    the companion alone must invalidate the indexed transcript.
-    """
-    stats = _source_stats(source)
-    return sum(st.st_size for st in stats), _metadata_token(stats, map(_stat_id, stats))
-
-
-def _source_stats(source: Path) -> list[os.stat_result]:
-    """Stat of the source, then of its agy companion if it has a readable one."""
-    stats = [source.stat()]
-    companion = native_full_companion(source)
-    if companion is not None:
-        try:
-            stats.append(companion.stat())
-        except OSError:
-            pass
-    return stats
-
-
-def _metadata_token(stats: Iterable[os.stat_result], ids: Iterable[str]) -> int:
-    # Keep the two-integer receipt shape, but bind it to file identity too.
-    # Otherwise an old receipt becomes valid again after an atomic rewrite and
-    # rebuild with the same size/mtime, silently changing citation coordinates.
-    return _stamp_token(":".join(f"{st.st_mtime_ns}:{file_id}" for st, file_id in zip(stats, ids)))
-
-
-def _stamp_token(stamp: str) -> int:
-    return int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
-
-
-def _stat_id(st: os.stat_result) -> str:
-    return f"{st.st_dev}:{st.st_ino}"
-
-
-def _source_identity(source: Path) -> str:
-    """Device and inode of the source (and its agy companion), as ``dev:ino[|dev:ino]``.
-
-    Trajectories are appended in place, which keeps the inode, but gptme
-    rewrites conversation.jsonl on undo, edit and fork through a temp file and
-    ``os.replace``, which installs a new inode. A same-size rewrite in the same
-    timestamp tick keeps (size, mtime_ns), so the inode is what reveals it.
-    Fingerprint receipts also include this identity in their metadata token.
-    """
-    return "|".join(map(_stat_id, _source_stats(source)))
-
-
-def _only_device_changed(source: Path, stored: tuple[int, int, str | None]) -> bool:
-    """Whether a stored ``(size, token, file_id)`` differs only in device number.
-
-    Device numbers are assigned at mount time, so a reboot can renumber a whole
-    filesystem. Recomputing the token with the stored device numbers proves that
-    the size, mtime and inode still match.
-    """
-    size, token, file_id = stored
-    if file_id is None:
-        return False
-    try:
-        stats = _source_stats(source)
-    except OSError:
-        return False
-    ids = file_id.split("|")
-    return (
-        [i.rpartition(":")[2] for i in ids] == [str(st.st_ino) for st in stats]
-        and size == sum(st.st_size for st in stats)
-        and token == _metadata_token(stats, ids)
-    )
 
 
 # ``--root`` harness names that differ from their ``_DISCOVERERS`` key.
@@ -974,15 +944,16 @@ def build_index(
             if paths is None
             else sorted({p.resolve() for p in paths})
         )
-        stats.discovered = len(found)
         if paths is None:
             # After discovery, so that a disk that disappeared during it is noticed,
-            # and before opening the index, because a rebuild discards the old one.
+            # and before opening the index, because a rebuild replaces the old one.
             _check_configured_roots()
-        conn, carried = _open_writer_counting(
-            path, rebuild, sealing=bool(archives), empty_dirs=unmounted
+        conn, carried, owed, publish = index_stage.open_build_writer(
+            path, rebuild, sealed, sealing=bool(archives), empty_dirs=unmounted
         )
         stack.callback(conn.close)
+        found += sorted(set(owed).difference(found))
+        stats.discovered = len(found)
         known = {
             row[0]: (row[1], row[2], row[3])
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
@@ -1062,6 +1033,7 @@ def build_index(
         )
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        publish()
     stats.seconds = time.monotonic() - began
     return stats
 
@@ -1285,6 +1257,7 @@ def search_index(
     exclude_roles: tuple[str, ...] = (),
     kinds: Sequence[str] | None = None,
     subagents: bool = True,
+    allow_older: bool = False,
 ) -> IndexSearch:
     """Ranked full-text search, best sessions first.
 
@@ -1299,9 +1272,13 @@ def search_index(
     ``kinds`` defaults to every kind of run but evals, and ``subagents=False``
     leaves subagents out; ``coverage`` says what that took in. A search over
     ``sources`` covers all of them unless ``kinds`` is given.
+
+    ``allow_older`` serves an index from an older readable version too (never
+    with ``sources``). Its turn numbers change at the rebuild, so a caller that
+    sets it should say so (see :func:`stale_index_note`); the default refuses.
     """
     terms = query_terms(query)
-    with closing(open_reader(path)) as conn:
+    with closing(open_reader(path, allow_older=allow_older and sources is None)) as conn:
         # Ranking and follow-up lookups must see the same rows while a writer
         # replaces sessions (SQLite may reuse their integer keys).
         conn.execute("BEGIN")
@@ -1439,6 +1416,7 @@ def read_turns(
     path: Path | None = None,
     sources: SourceScope | None = None,
     exclude_roles: tuple[str, ...] = (),
+    allow_older: bool = False,
 ) -> tuple[str, int, list[Turn]]:
     """Verbatim turns around ``seq``: (session_id, session turn count, turns).
 
@@ -1450,11 +1428,13 @@ def read_turns(
     fetching, and stale receipts fail instead of silently changing coordinates.
     ``exclude_roles`` omits roles without renumbering seq; an excluded center
     turn is refused. Unscoped CLI reads retain their cached-snapshot behavior.
+    ``allow_older`` serves an older readable index (never with ``sources``); the
+    turn numbers then change at the rebuild, as for :func:`search_index`.
     """
     session_ref, cited = parse_citation(ref)
     if sources is not None and Path(ref) in sources:
         session_ref, cited = ref, None
-    with closing(open_reader(path)) as conn:
+    with closing(open_reader(path, allow_older=allow_older and sources is None)) as conn:
         conn.execute("BEGIN")
         if sources is not None:
             # Scoped callers must cite the exact source, never an id/prefix that
@@ -1590,13 +1570,15 @@ def run_sql(
     limit: int = 100,
     max_chars: int | None = None,
     timeout: float = SQL_TIMEOUT_SECONDS,
+    allow_older: bool = False,
 ) -> tuple[list[str], list[tuple[Any, ...]], bool]:
     """Run one read-only statement: (columns, rows, truncated).
 
     ``max_chars`` shortens long values as rows arrive, so a wide result is
-    never held in memory whole.
+    never held in memory whole. ``allow_older`` serves an older readable index,
+    whose ``turns.citation`` numbers change at the rebuild.
     """
-    with closing(open_reader(path)) as conn:
+    with closing(open_reader(path, allow_older=allow_older)) as conn:
         conn.execute("PRAGMA query_only=ON")
         if hasattr(conn, "setlimit"):  # Python 3.11+
             conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, SQL_MAX_VALUE_BYTES)
@@ -1625,10 +1607,12 @@ def run_sql(
         return columns, rows, truncated
 
 
-def describe(path: Path | None = None, samples: int = 2) -> list[dict[str, Any]]:
+def describe(
+    path: Path | None = None, samples: int = 2, *, allow_older: bool = False
+) -> list[dict[str, Any]]:
     """Tables, columns, row counts and sample rows, for writing queries."""
     out: list[dict[str, Any]] = []
-    with closing(open_reader(path)) as conn:
+    with closing(open_reader(path, allow_older=allow_older)) as conn:
         for name in PUBLIC_TABLES:
             columns = [
                 {"name": row[1], "type": row[2] or ""}
@@ -1737,6 +1721,7 @@ def refs_for(
     head_repo: str | None = None,
     kinds: Sequence[str] | None = None,
     subagents: bool = True,
+    allow_older: bool = False,
 ) -> RefsForResult:
     """Find all indexed sessions that touched *ref* (``owner/repo#N`` or GitHub URL).
 
@@ -1744,7 +1729,8 @@ def refs_for(
     branch rows to the PR using any branch recorded on ``created``/``checked_out``
     rows for that ref (or *head_branch* and *head_repo* supplied by ``--gh``).
     Fork pushes match the head repository, never arbitrary same-named branches.
-    ``kinds`` and ``subagents`` choose the runs, as in :func:`search_index`.
+    ``kinds`` and ``subagents`` choose the runs, as in :func:`search_index`, and
+    so does ``allow_older``: its citations are renumbered at the rebuild.
     """
     parsed = parse_ref(ref)
     if parsed is None:
@@ -1758,7 +1744,7 @@ def refs_for(
             raise SessionIndexError(f"unknown action {min_action!r} (valid: {valid})")
         min_rank = ACTION_RANK[min_action]
 
-    with closing(open_reader(path)) as conn:
+    with closing(open_reader(path, allow_older=allow_older)) as conn:
         # Only explicit head provenance may associate a push with this PR.
         # Checkout output names a local branch, not its remote repository.
         branch_repos: set[tuple[str, str]] = set()
@@ -1870,8 +1856,13 @@ def refs_of(
     path: Path | None = None,
     min_action: str | None = None,
     since: str | None = None,
+    allow_older: bool = False,
 ) -> list[SessionRefHit]:
-    """Return every GitHub ref touched by *session* (session_id or path)."""
+    """Return every GitHub ref touched by *session* (session_id or path).
+
+    ``allow_older`` serves an older readable index; its citations are renumbered
+    at the rebuild, as for :func:`search_index`.
+    """
     min_rank = 0
     if min_action is not None:
         if min_action not in ACTION_RANK:
@@ -1879,7 +1870,7 @@ def refs_of(
             raise SessionIndexError(f"unknown action {min_action!r} (valid: {valid})")
         min_rank = ACTION_RANK[min_action]
 
-    with closing(open_reader(path)) as conn:
+    with closing(open_reader(path, allow_older=allow_older)) as conn:
         skey, sid, _ = _resolve_session(conn, session)
         spath = conn.execute("SELECT path FROM sessions WHERE key = ?", (skey,)).fetchone()[0]
         prefix = _session_citation_prefix(conn, skey, sid, spath)

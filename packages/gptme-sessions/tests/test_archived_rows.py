@@ -183,17 +183,19 @@ def test_one_unmounted_archive_among_several_drops_nothing(env: dict, tmp_path: 
     assert _citations(index, "zebra")
 
 
-def test_rebuild_without_archived_sessions_ignores_a_reader(env: dict) -> None:
-    """Nothing here was archived, so a reader holding the WAL has nothing to protect."""
+def test_rebuild_without_archived_sessions_is_swapped_in_after_the_reader(env: dict) -> None:
+    """Nothing here was archived, so a reader only delays the swap to the next run."""
     index = env["index"]
     build_index(index, paths=env["paths"])
     env["paths"][0].unlink()
     with closing(sqlite3.connect(index)) as reader:
         reader.execute("BEGIN")
         reader.execute("SELECT count(*) FROM sessions").fetchone()
-        stats = build_index(index, rebuild=True, paths=env["paths"][1:])
+        with pytest.raises(SessionIndexError, match="is being read"):
+            build_index(index, rebuild=True, paths=env["paths"][1:])
         reader.rollback()
-    assert stats.removed == 0  # rebuilt from the files on disk
+    stats = build_index(index, paths=env["paths"][1:])
+    assert (stats.indexed, stats.removed) == (0, 0)  # the finished build, from the files on disk
     assert not _citations(index, "zebra")
 
 
@@ -453,6 +455,86 @@ def test_interrupted_rebuild_restores_parked_index(env: dict) -> None:
     assert not carry.exists()
 
 
+@pytest.mark.parametrize("rebuild", [False, True])
+@pytest.mark.parametrize("upgraded", [False, True])
+@pytest.mark.parametrize("copied", [False, True])
+def test_index_deleted_during_a_rebuild_keeps_the_archived_rows(
+    env: dict, monkeypatch: pytest.MonkeyPatch, copied: bool, upgraded: bool, rebuild: bool
+) -> None:
+    """The unfinished build, or the old index kept beside it, then holds the only copy."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    stage = index.with_name(index.name + session_index.STAGE_SUFFIX)
+    carry = stage.with_name(stage.name + archived_rows.CARRY_SUFFIX)
+
+    def crash(done: int, total: int) -> None:
+        raise KeyboardInterrupt
+
+    if copied:
+        with pytest.raises(KeyboardInterrupt):
+            build_index(index, rebuild=True, paths=env["paths"][1:], progress=crash)
+        assert stage.exists() and not carry.exists()
+    else:
+        assert archived_rows.park(index, carry, keep=True)
+        stage.touch()
+    index.unlink()
+    if upgraded:
+        monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
+
+    build_index(index, rebuild=rebuild, paths=env["paths"][1:])
+
+    assert _citations(index, "zebra")
+    assert _citations(index, "gnu")
+    assert not stage.exists() and not carry.exists()
+
+
+def test_session_archived_after_an_interrupted_rebuild_is_kept(env: dict) -> None:
+    """``prune`` marks sessions in the live index, which the unfinished build lacks."""
+    index = env["index"]
+    build_index(index, paths=env["paths"])
+
+    def crash(done: int, total: int) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        build_index(index, rebuild=True, paths=env["paths"], progress=crash)
+    stage = index.with_name(index.name + session_index.STAGE_SUFFIX)
+    assert stage.exists()
+    with closing(sqlite3.connect(index)) as conn:
+        conn.execute(
+            "UPDATE sessions SET archived_at = '2026-03-02' WHERE path = ?", (str(env["paths"][0]),)
+        )
+        conn.commit()
+    env["paths"][0].unlink()
+
+    build_index(index, paths=env["paths"][1:])
+
+    assert _citations(index, "zebra")
+    assert not stage.exists()
+
+
+def test_kept_copy_of_the_index_is_private(env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise OSError("no hard links here")
+
+    monkeypatch.setattr(os, "link", refuse)
+    carry = index.with_name(index.name + archived_rows.CARRY_SUFFIX)
+    old_umask = os.umask(0o022)
+    try:
+        assert archived_rows.park(index, carry, keep=True)
+    finally:
+        os.umask(old_umask)
+    assert carry.stat().st_mode & 0o777 == 0o600
+    assert _citations(carry, "zebra")
+
+
 def test_reappearing_transcript_wins_over_the_archived_row(env: dict) -> None:
     index = env["index"]
     original = env["paths"][0].read_bytes()
@@ -689,7 +771,7 @@ print(archived_rows.carry_over(conn, Path(sys.argv[2])))
 def test_a_killed_reread_is_continued_by_the_next_run(
     env: dict, monkeypatch: pytest.MonkeyPatch, killed_after: int
 ) -> None:
-    """The parked index is gone by then, so only the pending mark can say what is left."""
+    """Only the pending mark in the unfinished build can say what is left."""
     index = env["index"]
     more = _gptme(env["logs"], "gamma", "find the yak")
     archive.seal([more], env["bundles"], older_than_days=7)
@@ -712,7 +794,8 @@ def test_a_killed_reread_is_continued_by_the_next_run(
         patch.setattr(archived_rows, "iter_verified", killed)
         with pytest.raises(KeyboardInterrupt):
             build_index(index, paths=[], archives=[env["bundles"]])
-    first = len(_citations(index, "v2 find"))
+    stage = index.with_name(index.name + session_index.STAGE_SUFFIX)
+    first = len(_citations(stage, "v2 find"))
     assert bool(first) == bool(killed_after)  # a finished bundle is kept
 
     stats = build_index(index, paths=[], archives=[env["bundles"]])
@@ -827,3 +910,146 @@ def test_upgrade_from_an_index_without_archived_at(env: dict, sealed: bool) -> N
 
     assert _citations(index, "zebra") == (before if sealed else [])
     assert _citations(index, "gnu")
+
+
+def test_copying_archived_sessions_leaves_no_wal_behind(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The copy is one transaction, so its WAL is as large as all archived text (13 GB once)."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    carry_over = archived_rows.carry_over
+    sizes: list[int] = []
+
+    def measured(conn: sqlite3.Connection, carry: Path) -> int:
+        carried = carry_over(conn, carry)
+        sizes.append(index.with_name(index.name + ".new-wal").stat().st_size)
+        return carried
+
+    monkeypatch.setattr(archived_rows, "carry_over", measured)
+    build_index(index, rebuild=True, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert sizes == [0]
+    assert _citations(index, "zebra")
+
+
+def test_interrupted_rebuild_is_not_continued_after_a_sealed_transcript_is_deleted(
+    env: dict,
+) -> None:
+    """The stage never saw the session, and the unchanged old index must not be replaced by it."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+
+    def crash(done: int, total: int) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        build_index(
+            index, rebuild=True, paths=env["paths"], archives=[env["bundles"]], progress=crash
+        )
+    assert index.with_name(index.name + session_index.STAGE_SUFFIX).exists()
+    env["paths"][0].unlink()
+
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert (stats.archived, stats.removed) == (1, 0)
+    assert _citations(index, "zebra")
+
+
+def test_rebuild_with_archives_survives_an_unsealed_deletion_and_two_interruptions(
+    env: dict,
+) -> None:
+    """No bundle holds the deleted session, so each run drops it; that must not restart the build."""
+    index = env["index"]
+    unsealed = _gptme(env["logs"], "gamma", "find the yak")
+    paths, sealed = env["paths"], [env["bundles"]]
+    build_index(index, paths=[*paths, unsealed], archives=sealed)
+
+    def crash(done: int, total: int) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        build_index(index, rebuild=True, paths=paths, archives=sealed, progress=crash)
+    stage = index.with_name(index.name + session_index.STAGE_SUFFIX)
+    inode = stage.stat().st_ino
+    unsealed.unlink()
+    with pytest.raises(KeyboardInterrupt):
+        build_index(index, paths=paths, archives=sealed, progress=crash)
+    build_index(index, paths=paths, archives=sealed)
+
+    assert index.stat().st_ino == inode
+    assert _citations(index, "zebra") and not _citations(index, "yak")
+
+
+def test_unmounted_archive_does_not_throw_away_an_interrupted_rebuild(
+    env: dict, tmp_path: Path
+) -> None:
+    """The run is refused anyway, so the hours of staged work must survive it."""
+    index = env["index"]
+    build_index(index, paths=env["paths"])
+
+    def crash(done: int, total: int) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        build_index(index, rebuild=True, paths=env["paths"], progress=crash)
+    stage = index.with_name(index.name + session_index.STAGE_SUFFIX)
+    inode = stage.stat().st_ino
+    env["paths"][0].unlink()
+    mount_point = tmp_path / "usb"
+    mount_point.mkdir()
+
+    with pytest.raises(SessionIndexError, match="drive mounted"):
+        build_index(index, paths=env["paths"][1:], archives=[mount_point])
+
+    assert stage.exists() and stage.stat().st_ino == inode
+    assert _citations(index, "gnu")
+
+
+def test_failed_copy_of_the_index_leaves_no_carry(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    carry = index.with_name(index.name + archived_rows.CARRY_SUFFIX)
+
+    def refuse(src: Path, dst: Path) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(archived_rows.os, "link", refuse)
+    monkeypatch.setattr(archived_rows.shutil, "copyfile", refuse)
+    with pytest.raises(SessionIndexError, match="room for three indexes"):
+        archived_rows.park(index, carry, keep=True)
+    assert not carry.exists()
+
+
+def test_upgrade_stopped_before_the_bundles_are_read_still_reads_them(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    with closing(sqlite3.connect(index)) as conn:
+        conn.execute(
+            "UPDATE meta SET value = ? WHERE key = 'version'", (session_index.INDEX_VERSION - 1,)
+        )
+        conn.commit()
+
+    def killed(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archived_rows, "archive_gone", killed)
+        with pytest.raises(KeyboardInterrupt):
+            build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    assert index.with_name(index.name + session_index.STAGE_SUFFIX).exists()
+
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert stats.reparsed == 1
+    assert _citations(index, "zebra")

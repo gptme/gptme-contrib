@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import sqlite3
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import closing
@@ -53,8 +54,36 @@ def _unmounted(empty_dirs: Sequence[Path], count: int) -> session_index.SessionI
     )
 
 
+def refuse_unmounted(path: Path, empty_dirs: Sequence[Path]) -> None:
+    """Raise what :func:`park` would raise for an unmounted archive, but earlier.
+
+    For a caller that is about to throw something away and then park: the run
+    refuses anyway, so what it would have thrown away must stay.
+    """
+    if not empty_dirs:
+        return
+    try:
+        with closing(sqlite3.connect(path)) as old:
+            columns = {row[1] for row in old.execute("PRAGMA table_info(sessions)")}
+            files = {row[1] for row in old.execute("PRAGMA table_info(files)")}
+            if "path" not in columns or "file_id" not in files:
+                return
+            mark = "archived_at" if "archived_at" in columns else "NULL"
+            rows = old.execute(f"SELECT path, {mark} FROM sessions").fetchall()  # noqa: S608
+    except sqlite3.DatabaseError:
+        return
+    unmarked = [p for p, m in rows if m is None and not os.path.lexists(p)]
+    if unmarked:
+        raise _unmounted(empty_dirs, len(unmarked))
+
+
 def park(
-    path: Path, carry: Path, *, sealing: bool = False, empty_dirs: Sequence[Path] = ()
+    path: Path,
+    carry: Path,
+    *,
+    sealing: bool = False,
+    empty_dirs: Sequence[Path] = (),
+    keep: bool = False,
 ) -> bool:
     """Move an index aside if it holds sessions whose transcript is gone.
 
@@ -68,6 +97,10 @@ def park(
     when ``empty_dirs`` (see :func:`archive_gone`) could hold the bundle of an
     unmarked gone session: parking first would leave a rebuilt index with only
     the carried sessions when :func:`archive_gone` then refuses.
+
+    With ``keep`` the index stays where it is, readable, and *carry* is a hard
+    link to it (a copy where links are refused): the caller builds the new index
+    beside it and swaps it in when done.
     """
     try:
         with closing(sqlite3.connect(path)) as old:
@@ -98,6 +131,21 @@ def park(
             f"{path} is being read and holds archived sessions; retry the rebuild when the "
             "reader is done"
         )
+    if keep:
+        carry.unlink(missing_ok=True)
+        try:
+            os.link(path, carry)
+        except OSError:
+            session_index._create_private(carry)  # copyfile alone would follow the umask
+            try:
+                shutil.copyfile(path, carry)
+            except OSError as exc:
+                carry.unlink(missing_ok=True)  # a truncated copy would pass for the index
+                raise session_index.SessionIndexError(
+                    f"could not copy {path} to {carry} ({exc}); a rebuild needs room for "
+                    "three indexes"
+                ) from exc
+        return True
     for suffix in ("-wal", "-shm"):
         path.with_name(path.name + suffix).unlink(missing_ok=True)
     os.replace(path, carry)
@@ -164,8 +212,10 @@ def carry_over(conn: sqlite3.Connection, carry: Path) -> int:
             conn.execute("DETACH DATABASE old")
     # A synchronous=NORMAL commit is not durable until a checkpoint, and the
     # parked index is the only other copy. If a reader blocks it, the parked
-    # file stays and the next run drops it.
-    if not conn.execute("PRAGMA wal_checkpoint(FULL)").fetchone()[0]:
+    # file stays and the next run drops it. TRUNCATE, because the copy is one
+    # transaction: its WAL is as large as all archived sessions together and
+    # would keep that size on disk for the rest of the build.
+    if not conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
         carry.unlink(missing_ok=True)
     return carried
 
