@@ -91,6 +91,10 @@ class NormalizedMessage:
         True for a fragment of one source record that was split into several
         messages when the record's usage sits on another fragment, and for a
         command the user ran. A missing ``usage`` here is not an unknown cost.
+    usage_only : bool
+        True for an empty message added only to hold the usage of a reply that
+        showed nothing (hidden reasoning, an empty content list). The source
+        record never was a message, so it is not a citable turn.
     model : str | None
         Model the harness recorded for this assistant message. ``None`` means
         not recorded, not "same as the session's".
@@ -120,6 +124,7 @@ class NormalizedMessage:
     cwd: str | None = None
     origin: str | None = None
     usage_carried: bool = False
+    usage_only: bool = False
     model: str | None = None
     compaction: dict | None = None
     approval: dict | None = None
@@ -264,11 +269,12 @@ class SessionTranscript:
     def turns(self) -> list[NormalizedMessage]:
         """The messages a ``SESSION#turn`` citation counts.
 
-        A reply that only reasoned, without readable text, is kept as an empty
-        reasoning message because it has usage. It is not a turn: there is
-        nothing to cite, and counting it would move every later citation.
+        A reply that showed nothing is kept as an empty ``usage_only`` message
+        to hold its usage. It is not a turn: there is nothing to cite, and
+        counting it would move every later citation. Empty messages the reader
+        always emitted, such as a cut-off gptme reasoning turn, stay turns.
         """
-        return [m for m in self.messages if m.content or not m.is_reasoning]
+        return [m for m in self.messages if not m.usage_only]
 
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict."""
@@ -897,6 +903,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                                 cwd=cwd,
                                 is_reasoning=has_thinking,
                                 usage=effective_usage,
+                                usage_only=True,
                             )
                         )
             normalized.extend(emitted)
@@ -993,6 +1000,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
             cwd=pending_cwd,
             is_reasoning=is_reasoning,
             usage=pending_usage,
+            usage_only=True,
         )
         annotate_models([placeholder], [(0, model_by_msg_id.get(msg_id))])
         normalized.insert(insert_idx, placeholder)
@@ -1091,6 +1099,7 @@ def _normalize_codex(
                                     timestamp=hidden_ts or ts,
                                     is_reasoning=True,
                                     usage=usage,
+                                    usage_only=True,
                                 ),
                             )
                         pending_hidden_reasoning = None

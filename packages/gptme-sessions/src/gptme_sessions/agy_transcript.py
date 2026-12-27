@@ -102,7 +102,13 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
             }
             if usage and len(messages) == first:
                 messages.append(
-                    NormalizedMessage(role="assistant", content="", is_reasoning=True, timestamp=ts)
+                    NormalizedMessage(
+                        role="assistant",
+                        content="",
+                        is_reasoning=True,
+                        timestamp=ts,
+                        usage_only=True,
+                    )
                 )
             attach_usage(messages[first:], usage or None)
             model = record.get("model")

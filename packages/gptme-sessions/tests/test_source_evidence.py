@@ -355,6 +355,39 @@ def test_a_reply_that_only_reasoned_does_not_move_citations(tmp_path):
     assert (total, [t.text for t in turns]) == (2, ["needle"])
 
 
+def test_an_empty_claude_code_reply_with_usage_does_not_move_citations(tmp_path):
+    rows = [
+        _cc("user", message={"role": "user", "content": "go"}),
+        _cc(
+            "assistant",
+            message={
+                "id": "m1",
+                "role": "assistant",
+                "content": [],
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+            },
+        ),
+        _cc("assistant", message={"id": "m2", "role": "assistant", "content": "needle"}),
+    ]
+    transcript = _read(tmp_path, "cc.jsonl", rows)
+    assert [m.usage_only for m in transcript.messages] == [False, True, False]
+    assert [m.content for m in transcript.turns] == ["go", "needle"]
+
+
+def test_a_cut_off_gptme_reasoning_turn_stays_a_citable_turn(tmp_path):
+    # The reader has always numbered this empty message; master's index cites it.
+    rows = [
+        {"role": "user", "content": "go", "timestamp": TS},
+        {"role": "assistant", "content": "<think>half a thought", "timestamp": TS},
+        {"role": "assistant", "content": "needle", "timestamp": TS},
+    ]
+    path = tmp_path / "conversation.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    transcript = read_transcript(path)
+    assert [m.content for m in transcript.messages] == ["go", "", "needle"]
+    assert transcript.turns == transcript.messages
+
+
 def test_a_command_the_pi_user_ran_has_no_model_and_no_unknown_cost():
     from gptme_sessions.pi_transcript import normalize_pi_active
 
