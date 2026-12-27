@@ -19,6 +19,8 @@ from gptme_sessions.grade_history import (
 from gptme_sessions.record import SessionRecord
 from gptme_sessions.store import SessionStore
 
+FIXTURES = Path(__file__).parent / "fixtures"
+
 
 def _invoke(args: list[str], tmp_path: Path) -> tuple[int, str]:
     result = CliRunner().invoke(cli, ["--sessions-dir", str(tmp_path)] + args)
@@ -94,6 +96,37 @@ def test_regrade_at_same_version_adds_nothing(tmp_path: Path, monkeypatch) -> No
     before = store.grade_history().path.read_text()
     _regrade_with(monkeypatch, tmp_path, "ext-v1", [True, False])
     assert store.grade_history().path.read_text() == before
+
+
+@pytest.mark.parametrize("stored", ["noop", "unknown"])
+def test_sync_records_the_outcome_it_assigns(tmp_path: Path, monkeypatch, stored: str) -> None:
+    """A resumed or never-graded session must not keep an older row as current."""
+    store = SessionStore(sessions_dir=tmp_path)
+    traj = tmp_path / "pi.jsonl"
+    traj.write_bytes((FIXTURES / "pi" / "productive-codex.jsonl").read_bytes())
+    store.append(
+        SessionRecord(session_id="s0", harness="pi", outcome=stored, trajectory_path=str(traj))
+    )
+    store.grade_history().append(
+        [GradeEvent("s0", "outcome", "noop", "extractor", "ext-v1", at="2026-01-01T00:00:00+00:00")]
+    )
+    monkeypatch.setattr("gptme_sessions.record.extractor_version", lambda: "ext-v2")
+    monkeypatch.setattr("gptme_sessions.discovery.discover_pi_sessions", lambda start, end: [traj])
+    monkeypatch.setattr(
+        "gptme_sessions.cli.extract_from_path", lambda path, **_: _extract(True)(path)
+    )
+
+    for _ in range(2):  # the second sync finds nothing new
+        rc, out = _invoke(["sync", "--harness", "pi", "--signals"], tmp_path)
+        assert rc == 0, out
+
+    assert [r.outcome for r in store.load_all()] == ["productive"]
+    rows = store.grade_history().load()
+    assert [(e.producer_version, e.value) for e in rows] == [
+        ("ext-v1", "noop"),
+        ("ext-v2", "productive"),
+    ]
+    assert current(rows)[("s0", "outcome")].transcript_revision
 
 
 def test_dry_run_regrade_writes_no_history(tmp_path: Path, monkeypatch) -> None:
