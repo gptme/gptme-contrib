@@ -177,7 +177,11 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
         for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
     ):
         # Nor can the total be split between models when the snapshots name several.
-        models_mixed = len({t.get("model") for t in turns}) > 1
+        # Claude Code's own error messages ("<synthetic>") used no tokens.
+        models = {t.get("model") for t in turns if t.get("total_tokens")}
+        models_mixed = len(models) > 1
+        if len(models) == 1:
+            usage["model"] = models.pop()
         turns = []
     reported = _number(usage.get("cost")) if cost_complete else None
     if harness == "claude-code":

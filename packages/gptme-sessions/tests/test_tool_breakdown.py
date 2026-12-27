@@ -86,8 +86,9 @@ def test_compactions_use_only_explicit_event_markers():
         {"type": "event_msg", "payload": {"type": "agent_message", "message": "compacted"}},
     ]
     report = extract_tool_breakdown(records, "codex")
-    assert report["compactions"] == 2
+    assert report["compactions"] == 1  # both records describe the same compaction
     assert not report["tool_calls"]
+    assert extract_tool_breakdown(records[1:], "codex")["compactions"] == 1
 
 
 def test_cc_native_calls_deduplicate_repeated_stream_records():

@@ -138,7 +138,7 @@ def extract_tool_breakdown(records: list[dict], harness: str) -> dict[str, Any]:
     calls: Counter[str] = Counter()
     nested: Counter[str] = Counter()
     seen: set[str] = set()
-    compactions = 0
+    compactions = compaction_events = 0
     image_reads = 0
     markdown = not any(
         record.get("role") == "assistant"
@@ -169,10 +169,10 @@ def extract_tool_breakdown(records: list[dict], harness: str) -> dict[str, Any]:
         payload = record.get("payload")
         payload = payload if isinstance(payload, dict) else {}
         if harness == "codex":
-            if kind == "compacted" or (
-                kind == "event_msg" and payload.get("type") == "context_compacted"
-            ):
+            if kind == "compacted":
                 compactions += 1
+            elif kind == "event_msg" and payload.get("type") == "context_compacted":
+                compaction_events += 1
             if kind == "response_item" and payload.get("type") in {
                 "function_call",
                 "custom_tool_call",
@@ -235,6 +235,7 @@ def extract_tool_breakdown(records: list[dict], harness: str) -> dict[str, Any]:
         "tool_calls": dict(calls),
         "nested_tool_calls": dict(nested),
         "subagent_spawns": sum(calls[name] + nested[name] for name in _SPAWNS),
-        "compactions": compactions,
+        # A Codex version may write both records for one compaction.
+        "compactions": compactions or compaction_events,
         "image_views": image_reads + sum(calls[name] + nested[name] for name in _IMAGES),
     }

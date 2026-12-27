@@ -713,6 +713,24 @@ def test_total_that_several_models_share_has_no_price(second_model, expected):
     assert row["list_price_usd"] == expected
 
 
+@pytest.mark.parametrize("error_last", [True, False])
+def test_claude_error_message_without_tokens_is_not_a_second_model(error_last):
+    def assistant(ident, model, tokens):
+        usage = {"input_tokens": tokens, "output_tokens": 0}
+        return {"type": "assistant", "message": {"id": ident, "model": model, "usage": usage}}
+
+    rows = [assistant("one", "model-a", 100), assistant("err", "<synthetic>", 0)]
+    if not error_last:
+        rows.reverse()
+    result = {"type": "result", "usage": {"input_tokens": 300, "output_tokens": 0}}
+    metrics = extract_comparison_metrics([*rows, result], "claude-code")
+    row = compare_records(
+        [SessionRecord(session_id="s", harness="claude-code", comparison_metrics=metrics)],
+        prices={"model-a": {"input": 1, "cache_read": 0, "output": 0}},
+    )[0]
+    assert row["list_price_usd"] == pytest.approx(0.0003)
+
+
 def test_counts_a_claude_log_does_not_state_are_unknown():
     def row(**usage):
         usage = {"input_tokens": 10, "output_tokens": 1, **usage}
