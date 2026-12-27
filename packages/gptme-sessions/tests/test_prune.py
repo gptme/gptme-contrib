@@ -172,6 +172,22 @@ def test_unindexed_transcript_stays(env: Env) -> None:
     assert env.paths[0].exists()
 
 
+def test_eval_runs_stay_without_a_line_each(env: Env) -> None:
+    evals = [
+        _gptme(env.tmp / "logs", f"2026-03-01-gptme-evals-{n}", f"case {n}") for n in ("x", "y")
+    ]
+    work = list(env.paths)
+    env.paths += evals
+    bundle = env.seal()
+    build_index(env.index, paths=work)
+
+    result = prune_local_bundles([bundle], index=env.index, apply=True)
+
+    assert (result.sessions, result.evals, result.kept) == (2, 2, {})
+    assert all(p.exists() for p in evals)
+    assert not any(p.exists() for p in work)
+
+
 def test_no_index_is_an_error(env: Env) -> None:
     with pytest.raises(SessionIndexError, match="no session index"):
         prune_local_bundles([env.seal()], index=env.index, apply=True)

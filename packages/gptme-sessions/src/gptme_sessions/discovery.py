@@ -623,7 +623,7 @@ def discover_gptme_sessions(
                 continue
             # Skip eval benchmark sessions — they are not real work sessions
             # and inflate NOOP counts when synced into session records.
-            if not include_evals and _strip_date_prefix(entry.name).startswith("gptme-evals-"):
+            if not include_evals and is_eval_run(entry.name):
                 continue
             day = _gptme_conversation_day(entry)
             if day is not None and start <= day <= end:
@@ -1380,6 +1380,11 @@ def _gptme_conversation_day(entry: Path) -> date | None:
     return datetime.fromtimestamp(mtime).date()
 
 
+def is_eval_run(name: str) -> bool:
+    """Whether a gptme conversation directory called *name* holds an eval run."""
+    return _strip_date_prefix(name).startswith("gptme-evals-")
+
+
 def discover_gptme_extra_sessions(
     start: date,
     end: date,
@@ -1416,8 +1421,7 @@ def discover_gptme_extra_sessions(
                     # strip the optional YYYY-MM-DD- prefix (only when the name
                     # actually carries one), then match the remainder by
                     # prefix, not substring.
-                    is_eval = _strip_date_prefix(entry.name).startswith("gptme-evals-")
-                    if is_eval and not include_evals:
+                    if not include_evals and is_eval_run(entry.name):
                         continue
                     day = _gptme_conversation_day(entry)
                     if day is not None and start <= day <= end:

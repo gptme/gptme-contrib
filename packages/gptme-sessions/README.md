@@ -441,7 +441,7 @@ gptme-sessions prune --local-bundle ~/archive/sessions/sessions-X.tar.xz --apply
 manifest sha256; one mismatch removes nothing. A raw transcript is then removed only if it still is
 the sealed file (size, mtime, inode and sha256) and the index holds that same version, so run
 `index` first. Its session is marked archived and stays searchable. The bundle becomes the only copy
-of the bytes on this host.
+of the bytes on this host. Eval runs stay on disk, because the index leaves them out.
 
 All hard links go together. When a transcript has a link outside the bundle, name its directory with
 `--link-dir`; if a link is still not found, the transcript stays. The reported bytes are the

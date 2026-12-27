@@ -189,5 +189,7 @@ def prune_command(
         f"{result.freed_bytes / 2**20:.1f} MiB on disk; {result.already_gone} already gone, "
         f"{len(result.kept)} kept"
     )
+    if result.evals:
+        click.echo(f"  kept {result.evals} eval runs: the index leaves them out")
     for path, why in sorted(result.kept.items()):
         click.echo(f"  kept {path}: {why}")
