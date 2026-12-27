@@ -329,6 +329,28 @@ def mixed_versions_note(events: Iterable[GradeEvent], dimension: str) -> str | N
     return f"mixes {len(counts)} {dimension} grader versions: {parts}"
 
 
+def averaged_grades_note(
+    events: Iterable[GradeEvent], graded: Iterable[tuple[str, str]]
+) -> str | None:
+    """A one-line warning when an average takes in more than one grader.
+
+    ``graded`` holds the ``(session_id, dimension)`` pair each averaged value
+    came from. The judge's alignment and the extractor's productivity are
+    different measures, so they count as different graders, as do two versions
+    of one grader. ``None`` when every averaged value has the same producer.
+    """
+    held = current(events)
+    counts: dict[str, int] = defaultdict(int)
+    for key in graded:
+        event = held.get(key)
+        version = event.producer_version if event else UNKNOWN_VERSION
+        counts[f"{key[1]} {version}"] += 1
+    if len(counts) <= 1:
+        return None
+    parts = ", ".join(f"{label} ({n})" for label, n in sorted(counts.items()))
+    return f"averages {len(counts)} graders: {parts}"
+
+
 def select_version(events: Iterable[GradeEvent], version: str) -> list[GradeEvent]:
     """Rows produced by one version only."""
     return [e for e in events if e.producer_version == version]
