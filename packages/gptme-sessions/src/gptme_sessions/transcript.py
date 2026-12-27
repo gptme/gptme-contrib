@@ -33,6 +33,7 @@ from .source_evidence import (
     CODEX_USAGE_FIELDS,
     annotate_compactions,
     merge_placeholders,
+    merge_usage,
     shift_marks,
     annotate_models,
     cc_approval,
@@ -874,7 +875,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
             non_reasoning = next((m for m in emitted if not m.is_reasoning), None)
             if msg_id is not None and msg_id in usage_target_by_msg_id:
                 prev_target = usage_target_by_msg_id[msg_id]
-                latest_usage = {**(prev_target.usage or {}), **(usage or {})}
+                latest_usage = merge_usage(prev_target.usage, usage)
                 if prev_target.is_reasoning and non_reasoning is not None:
                     prev_target.usage = None
                     non_reasoning.usage = latest_usage
@@ -883,10 +884,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                     prev_target.usage = latest_usage
             else:
                 pending_entry = pending_usage_by_msg_id.get(msg_id) if msg_id is not None else None
-                effective_usage = {
-                    **(pending_entry[1] if pending_entry is not None else {}),
-                    **(usage or {}),
-                } or None
+                effective_usage = merge_usage(pending_entry[1] if pending_entry else None, usage)
                 if effective_usage is not None:
                     if emitted:
                         target = non_reasoning if non_reasoning is not None else emitted[0]

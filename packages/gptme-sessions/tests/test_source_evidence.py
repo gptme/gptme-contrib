@@ -812,3 +812,18 @@ def test_cc_compactions_with_no_message_between_are_all_kept(tmp_path, summary):
     assert [s.compaction.tokens_before for s in steps if s.compaction] == [900, 700]
     # The summary is a step of its own; otherwise each boundary gets one.
     assert len(steps) == (3 if summary else 4)
+
+
+@pytest.mark.parametrize("shown", [False, True])
+def test_cc_later_block_with_a_smaller_reasoning_count_keeps_the_larger(tmp_path, shown):
+    kind = "text" if shown else "thinking"
+    rows = [_cc_user("go")]
+    for thinking in (7, 0):
+        reply = _cc_reply("m1", {"type": kind, kind: "a"})
+        reply["message"]["usage"]["output_tokens_details"] = {"thinking_tokens": thinking}
+        rows.append(reply)
+    path = tmp_path / "s.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    used = [m.usage for m in read_transcript(path).messages if m.usage]
+    assert [u["reasoning_tokens"] for u in used] == [7]
+    assert extract_usage_cc(rows)["reasoning_tokens"] == 7

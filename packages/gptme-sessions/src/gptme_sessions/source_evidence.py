@@ -44,6 +44,20 @@ def normalize_usage(raw: object, field_map: dict[str, str]) -> dict[str, int] | 
     return usage or None
 
 
+def merge_usage(before: dict | None, now: dict | None) -> dict[str, int] | None:
+    """Counters of one reply after another block of it reported ``now``.
+
+    Each block repeats the reply's counters so far, so the later value counts.
+    Reasoning is the exception: a later block can report less, and the ledger
+    keeps the largest.
+    """
+    merged = {**(before or {}), **(now or {})}
+    reasoning = [u["reasoning_tokens"] for u in (before, now) if u and "reasoning_tokens" in u]
+    if reasoning:
+        merged["reasoning_tokens"] = max(reasoning)
+    return merged or None
+
+
 def attach_usage(fragments: list[NormalizedMessage], usage: dict | None) -> None:
     """Put one source record's usage on the first visible message it became."""
     if usage is None or not fragments:
