@@ -451,7 +451,12 @@ class SessionStore:
         events = [event for record in records for event in record._grade_events]
         if not events:
             return
-        self.grade_history().append(events)
+        try:
+            self.grade_history().append(events)
+        except OSError as exc:
+            # The record is already stored; a failed history write must not
+            # make the caller retry it. The value then reads as ``unknown``.
+            logger.warning("grade history not written (%d row(s) lost): %s", len(events), exc)
         for record in records:
             record._grade_events.clear()
 

@@ -34,10 +34,16 @@ UNKNOWN_VERSION = "unknown"
 
 KIND_EXTRACTOR = "extractor"
 KIND_JUDGE = "judge"
+KIND_UNKNOWN = "unknown"  # a stored value whose producer is not known
 
 DIM_OUTCOME = "outcome"
 DIM_PRODUCTIVITY = "productivity"
 DIM_ALIGNMENT = "alignment"
+
+# Process-level outcomes that trajectory extraction cannot reconstruct.
+# post_session() sets these from exit_code / policy checks, which outrank
+# the extractor's binary productive/noop mapping.
+PROCESS_OUTCOMES = frozenset({"failed", "violated_policy"})
 
 
 @lru_cache(maxsize=1)
@@ -206,7 +212,14 @@ def with_unknown(events: list[GradeEvent], records: Iterable[Any]) -> list[Grade
     extra: list[GradeEvent] = []
     for rec in records:
         fields: list[tuple[str, Any, str]] = [
-            (DIM_OUTCOME, rec.outcome if rec.outcome != "unknown" else None, KIND_EXTRACTOR),
+            (
+                DIM_OUTCOME,
+                rec.outcome if rec.outcome != "unknown" else None,
+                # An operator's or a process's outcome is not the extractor's.
+                KIND_UNKNOWN
+                if DIM_OUTCOME in rec.annotated_fields or rec.outcome in PROCESS_OUTCOMES
+                else KIND_EXTRACTOR,
+            ),
             (
                 DIM_PRODUCTIVITY,
                 rec.grades.get(DIM_PRODUCTIVITY, rec.trajectory_grade),
@@ -259,7 +272,7 @@ class VersionDiff:
 def diff_versions(
     events: Iterable[GradeEvent], dimension: str, from_version: str, to_version: str
 ) -> VersionDiff:
-    """Compare two versions on the sessions that both graded."""
+    """Compare two versions on the sessions that both graded, the older one first."""
     deltas: list[float] = []
     transitions: dict[str, int] = defaultdict(int)
     compared = changed = 0
@@ -267,6 +280,8 @@ def diff_versions(
         old, new = versions.get(from_version), versions.get(to_version)
         if old is None or new is None:
             continue
+        if old.at > new.at:
+            continue  # the older version ran last: not an upgrade
         compared += 1
         if old.value != new.value:
             changed += 1

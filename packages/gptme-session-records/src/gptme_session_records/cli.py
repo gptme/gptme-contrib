@@ -44,6 +44,7 @@ from gptme_sessions.reader_cli import (
     transcript,  # noqa: F401
 )
 from .grade_history import (
+    PROCESS_OUTCOMES,
     current as _current_grades,
     diff_versions,
     extractor_version,
@@ -2830,10 +2831,7 @@ def sync(
         click.echo(f"{still_writing} session(s) written in the last 10 minutes: sync again later.")
 
 
-# Process-level outcomes that trajectory extraction cannot reconstruct.
-# post_session() sets these from exit_code / policy checks, which outrank
-# the extractor's binary productive/noop mapping.
-_PROCESS_OUTCOMES = frozenset({"failed", "violated_policy"})
+_PROCESS_OUTCOMES = PROCESS_OUTCOMES
 
 
 def _regrade_outcome(
@@ -3009,9 +3007,14 @@ def regrade(
         # Under the store lock, like the flush inside rewrite(): the history
         # append reads before it writes, so two overlapping writers could
         # both emit the same row.
+        # A record that was rewritten is not flushed here: rewrite() flushed
+        # it, or dropped it (rotate() archived it meanwhile) and its grade was
+        # never stored.
+        rewritten = {id(rec) for rec in mutated}
+        unchanged_recs = [rec for rec in candidates if id(rec) not in rewritten]
         with store.lock():
             store.grade_history().append(
-                [event for rec in candidates for event in rec._grade_events]
+                [event for rec in unchanged_recs for event in rec._grade_events]
             )
         for rec in candidates:
             rec._grade_events.clear()

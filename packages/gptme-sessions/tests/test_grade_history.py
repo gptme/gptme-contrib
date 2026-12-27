@@ -248,23 +248,15 @@ def test_regrade_keeps_no_history_for_a_rewrite_that_failed(tmp_path: Path, monk
 
 
 def test_regrade_appends_unchanged_grades_under_the_store_lock(tmp_path: Path, monkeypatch) -> None:
+    from contextlib import contextmanager
+
     from gptme_sessions.grade_history import GradeHistory as GH
 
     store = _seed(tmp_path, 1)
     held: list[int] = []
-    real_append = GH.append
-
-    def _append(self, events):
-        held.append(SessionStore._lock_depth_of_current)
-        return real_append(self, events)
-
-    # Seeded as noop and graded noop again: nothing is rewritten, so the history
-    # append is the one in the regrade command itself.
-    orig_lock = SessionStore.lock
-
     depth = {"n": 0}
-
-    from contextlib import contextmanager
+    orig_lock = SessionStore.lock
+    real_append = GH.append
 
     @contextmanager
     def _lock(self):
@@ -286,3 +278,58 @@ def test_regrade_appends_unchanged_grades_under_the_store_lock(tmp_path: Path, m
     assert rc == 0, out
     assert held and all(n > 0 for n in held)
     assert [e.value for e in store.grade_history().load() if e.dimension == "outcome"]
+
+
+def test_regrade_keeps_no_history_for_a_record_rewrite_dropped(tmp_path: Path, monkeypatch) -> None:
+    # rewrite() drops a record that rotate() archived meanwhile and flushes
+    # nothing for it; regrade must not append that record's queued grade.
+    store = _seed(tmp_path, 1)
+    monkeypatch.setattr(SessionStore, "rewrite", lambda self, records: self.path)
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _extract(True))
+    rc, out = _invoke(["regrade", "--harness", "codex", "--outcome", "all"], tmp_path)
+    assert rc == 0, out
+    assert not store.grade_history().load()
+
+
+def test_append_survives_a_history_write_failure(tmp_path: Path, monkeypatch) -> None:
+    from gptme_sessions.grade_history import GradeHistory as GH
+
+    def _boom(self, events):  # noqa: ARG001
+        raise OSError("disk full")
+
+    monkeypatch.setattr(GH, "append", _boom)
+    store = SessionStore(sessions_dir=tmp_path)
+    rec = SessionRecord(session_id="a1", harness="codex")
+    rec.set_productivity_grade(0.5)
+    store.append(rec)  # the record row is already durable: no exception
+    assert [r.session_id for r in store.load_all()] == ["a1"]
+
+
+def test_unknown_outcome_rows_do_not_claim_the_extractor_for_process_or_annotated(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(SessionRecord(session_id="f", harness="codex", outcome="failed"))
+    store.append(SessionRecord(session_id="n", harness="codex", outcome="noop"))
+    rows = {
+        e.session_id: e.producer_kind
+        for e in with_unknown([], store.load_all())
+        if e.dimension == "outcome"
+    }
+    assert rows == {"f": "unknown", "n": "extractor"}
+
+
+def test_diff_ignores_a_session_regraded_by_the_older_version_afterwards() -> None:
+    def ev(sid, value, version, at):
+        return GradeEvent(sid, "outcome", value, "extractor", version, at=at)
+
+    events = [
+        ev("up", "noop", "v1", "2026-01-01T00:00:00+00:00"),
+        ev("up", "productive", "v2", "2026-01-02T00:00:00+00:00"),
+        # v2 first, then an old v1 run: not an upgrade
+        ev("down", "productive", "v2", "2026-01-01T00:00:00+00:00"),
+        ev("down", "noop", "v1", "2026-01-02T00:00:00+00:00"),
+    ]
+    d = diff_versions(events, "outcome", "v1", "v2")
+    assert (d.compared, d.changed) == (1, 1)
+    assert d.transitions == {"noop -> productive": 1}
