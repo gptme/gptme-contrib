@@ -162,6 +162,25 @@ class TestLocalProvider:
         assert "error" in result
         assert "invalid regexp" in result["error"]
 
+    def test_grep_keeps_matches_when_rg_reports_a_walk_error(
+        self, tmp_path, monkeypatch
+    ):
+        """ripgrep exits 2 for an unreadable file but can still print matches."""
+        (tmp_path / "app.py").write_text("x")
+        provider = LocalProvider(tmp_path)
+
+        def fake_run(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=[],
+                returncode=2,
+                stdout="app.py:1:def hello():\n",
+                stderr="rg: ./secret: Permission denied",
+            )
+
+        monkeypatch.setattr("gptme_warp_grep.tools.warp_grep.subprocess.run", fake_run)
+        result = provider.grep("def", ".")
+        assert result == {"lines": ["app.py:1:def hello():"]}
+
     def test_grep_no_match_is_not_an_error(self, tmp_path, monkeypatch):
         """Exit 1 means 'no matches' for both git grep and ripgrep."""
         (tmp_path / "app.py").write_text("x")

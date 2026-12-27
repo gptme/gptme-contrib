@@ -402,7 +402,9 @@ class LocalProvider:
             # git grep exits 1 for "no matches" and >1 for a real error (e.g. an
             # invalid pattern); ripgrep exits 1 for "no matches" and 2 for an
             # error. Returning [] for an error reads as "the string is absent".
-            if result.returncode > 1:
+            # ripgrep can also exit 2 after printing matches (an unreadable file
+            # or subdirectory): keep those matches rather than dropping them.
+            if result.returncode > 1 and not result.stdout.strip():
                 detail = (
                     result.stderr.strip() or f"search failed (exit {result.returncode})"
                 )
