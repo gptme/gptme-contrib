@@ -23,6 +23,7 @@ from .agy import agy_session_id
 from .cc_usage import token_counter
 from .codex_legacy import project_legacy_record, record_datetime
 from .codex_results import decode_codex_result
+from .compressed import is_compressed, session_stem
 from .cursor import cursor_session_id, cursor_title, normalize_cursor
 from .discovery import (
     extract_project,
@@ -1927,7 +1928,10 @@ def read_transcript(
     elif path.suffix == ".jsonl" and fmt == "gptme":
         session_id = path.parent.name
     else:
-        session_id = path.stem if path.suffix == ".jsonl" else path.name
+        # A compressed rollout (.jsonl.zst) keeps the plain file's stem, so
+        # Codex compressing a session does not change its id or citations.
+        stem = session_stem(path) if is_compressed(path) else path.stem
+        session_id = stem if path.suffix == ".jsonl" or is_compressed(path) else path.name
 
     capabilities: list[str] = []
     if norm_msgs:

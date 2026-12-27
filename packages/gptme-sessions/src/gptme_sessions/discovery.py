@@ -24,6 +24,14 @@ from typing import Any
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
+from .compressed import (
+    CODEX_ROLLOUT_PATTERNS,
+    decompressor_available,
+    is_compressed,
+    open_session_text,
+    read_session_head,
+    session_stem,
+)
 from .config import ROOT_HARNESSES, configured_roots
 from .pi import (
     PiSessionFormatError,
@@ -286,7 +294,7 @@ def _quick_datetime_from_jsonl(
     names the per-line field (agy step events use ``created_at``).
     """
     try:
-        with open(jsonl_path, encoding="utf-8") as f:
+        with open_session_text(jsonl_path) as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -303,7 +311,7 @@ def _quick_datetime_from_jsonl(
                         return datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
                     except (ValueError, TypeError):
                         continue
-    except (OSError, UnicodeDecodeError) as e:
+    except (OSError, UnicodeDecodeError, RuntimeError) as e:
         logger.debug("Failed to read %s: %s", jsonl_path, e)
     return None
 
@@ -827,11 +835,44 @@ def _dated_codex_sessions(start: date, end: date, codex_dir: Path) -> list[tuple
                         continue
                     if not (start <= dir_date <= end):
                         continue
-                    for jsonl_file in sorted(day_dir.glob("*.jsonl")):
-                        dated_sessions.append((dir_date, jsonl_file))
+                    for pattern in CODEX_ROLLOUT_PATTERNS:
+                        for jsonl_file in sorted(day_dir.glob(pattern)):
+                            dated_sessions.append((dir_date, jsonl_file))
     except PermissionError:
         logger.warning("Permission denied reading: %s", codex_dir)
-    return dated_sessions
+    if not decompressor_available():
+        # Codex compresses older rollouts; without a decompressor they cannot
+        # be read, so say how many are missing instead of dropping them quietly.
+        skipped = sum(1 for _, path in dated_sessions if is_compressed(path))
+        if skipped:
+            logger.warning(
+                "Skipped %d compressed Codex rollout(s): no zstd decompressor "
+                "(install the 'zstandard' package or the 'zstd' CLI)",
+                skipped,
+            )
+            dated_sessions = [(d, p) for d, p in dated_sessions if not is_compressed(p)]
+    return _one_copy_per_session(dated_sessions)
+
+
+def _one_copy_per_session(dated_sessions: list[tuple[date, Path]]) -> list[tuple[date, Path]]:
+    """Keep one file per Codex session when both a plain and a compressed copy exist.
+
+    Codex can leave ``X.jsonl`` and ``X.jsonl.zst`` side by side while it
+    rewrites a rollout. Both would share one session id, so discovery would
+    report the same session twice. Prefer the plain file while both exist:
+    the compressed copy may still be in progress even if its mtime is newer.
+    """
+    chosen: dict[tuple[date, str], tuple[date, Path]] = {}
+    for dir_date, path in dated_sessions:
+        key = (dir_date, session_stem(path))
+        current = chosen.get(key)
+        if current is None or _prefer_session_copy(path, current[1]):
+            chosen[key] = (dir_date, path)
+    return list(chosen.values())
+
+
+def _prefer_session_copy(candidate: Path, current: Path) -> bool:
+    return is_compressed(current) and not is_compressed(candidate)
 
 
 def _safe_iterdir(path: Path) -> list[Path]:
@@ -1147,7 +1188,9 @@ def extract_session_name(harness: str, path: Path) -> str | None:
         # JSONL filename is a UUID like "abc12345-...-def67890.jsonl"
         return path.stem[:8]
     elif harness == "codex":
-        return _codex_session_name(path.stem)
+        # A compressed rollout keeps the same name as its plain form, so the
+        # session stays one session when Codex rewrites it as .jsonl.zst.
+        return _codex_session_name(session_stem(path))
     elif harness == "copilot":
         return path.parent.name[:8]
     elif harness == "agy":
@@ -1219,15 +1262,19 @@ _CODEX_FIRST_LINE_LIMIT = 1 << 20
 def _first_event_cwd(jsonl_path: Path) -> str | None:
     """Extract ``payload.cwd`` from the first event in a Codex JSONL file."""
     try:
-        with jsonl_path.open(encoding="utf-8") as f:
-            first_line = f.readline(_CODEX_FIRST_LINE_LIMIT).strip()
+        # Bounded for plain rollouts; a compressed one has to be decompressed
+        # first, but only its first line is decoded.
+        raw = read_session_head(jsonl_path, _CODEX_FIRST_LINE_LIMIT)
+        first_line = (
+            raw.split(b"\n", 1)[0][:_CODEX_FIRST_LINE_LIMIT].decode("utf-8", "replace").strip()
+        )
         if not first_line:
             return None
         event = json.loads(first_line)
         payload: dict[str, object] = event.get("payload", {})
         cwd: object = payload.get("cwd")
         return str(cwd) if isinstance(cwd, str) else None
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError, RuntimeError):
         return None
 
 
