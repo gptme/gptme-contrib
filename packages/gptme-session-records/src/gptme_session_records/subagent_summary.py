@@ -406,7 +406,9 @@ def _graphql_only_reads(cmd: str) -> bool:
 
     def hide(m: re.Match[str]) -> str:
         if m.group(1) is None and m.group(2) is None:
-            return "''"  # a quoted string elsewhere: its contents are not commands
+            # A quoted string elsewhere: its contents are not commands. A whole
+            # quoted ``'query=…'`` argument stays visible as a second document.
+            return "query=''" if m.group(0)[1:].startswith("query=") else "''"
         documents.append(m.group(1) if m.group(1) is not None else m.group(2))
         return f"query=<doc{len(documents) - 1}>"
 
@@ -423,7 +425,10 @@ def _graphql_only_reads(cmd: str) -> bool:
         if re.search(r"\s--input\b", seg):
             return False  # the request body comes from there, not from ``query=``
         seg_docs = re.findall(r"\bquery=<doc(\d+)>", seg)
-        if len(seg_docs) != 1 or not _GRAPHQL_READ_RE.match(documents[int(seg_docs[0])]):
+        # Any other ``query=`` (a file, a variable) may be the document that is sent.
+        if len(re.findall(r"\bquery=", seg)) != 1 or len(seg_docs) != 1:
+            return False
+        if not _GRAPHQL_READ_RE.match(documents[int(seg_docs[0])]):
             return False
     return True
 
@@ -883,7 +888,9 @@ _GPTME_WRITE_LANGS = {
 _GPTME_READ_TOOLS = {"read", "chats", "vision"}
 
 
-_IPYTHON_SHELL_MAGIC_RE = re.compile(r"^\s*%%(?:bash|sh|system|script)\b.*$")
+_IPYTHON_SHELL_MAGIC_RE = re.compile(
+    r"^\s*%%(?:(?:bash|sh|system)\b|script\b.*[\s/](?:ba|da|k|z)?sh\b)"
+)
 _IPYTHON_SHELL_LINE_RE = re.compile(r"^\s*(?:!!?|%(?:sx?|system)\s+)(.+)$")
 
 

@@ -147,6 +147,11 @@ def test_cmd_mutation_graphql_query_is_a_read(command: str) -> None:
         "gh api graphql --input m.json -f query='{a}'",
         "gh api graphql -f query='{a}' --input=-",
         "gh api graphql -f query=$Q",
+        # a second document beside the visible read
+        "gh api graphql -f query='{a}' -F query=@m.graphql",
+        "gh api graphql -f query=$Q -f query='{a}'",
+        "gh api graphql -f query='{a}' -F 'query=@m.graphql'",
+        "gh api graphql -f query='{a}' --raw-field query=$(cat m.graphql)",
         # A document that only appears inside quoted text is not the call's.
         "echo \"e.g. gh api graphql -f query='{a}'\"; gh api graphql -F query=@m.graphql",
         # A query does not hide a write next to it.
@@ -1104,6 +1109,7 @@ def test_scan_gptme_reads_calls_from_message_text() -> None:
         "```ipython\n%%bash\ngit push origin fix\n```\n",
         "```ipython\n%%bash -e\ngit push origin fix\n```\n",
         "```ipython\n%%script bash --bg\ngit push origin fix\n```\n",
+        "```ipython\n%%script --bg /bin/sh\ngit push origin fix\n```\n",
         "```ipython\nx = 1\n!git push origin fix\n```\n",
         '@ipython(c1): {"code": "%%sh\\nrm -rf /home/alice/repo/build"}',
         """@ipython(c1): {"code": "open('/home/alice/repo/x.py', 'w').write('y')"}""",
@@ -1120,10 +1126,11 @@ def test_gptme_child_that_writes_from_python_or_gh_is_acting(call: str) -> None:
     assert classify_agent(scan.tools, scan.bash_cmds, scan.write_paths)[0] == "acting"
 
 
-def test_gptme_child_that_only_compares_in_python_is_readonly() -> None:
+@pytest.mark.parametrize("magic", ["", "%%script python3\n", "%%script --bg /usr/bin/node\n"])
+def test_gptme_child_that_only_compares_in_python_is_readonly(magic: str) -> None:
     from gptme_sessions.subagent_summary import _scan_gptme, classify_agent
 
-    call = "```ipython\nif len(rows) > self.limit:\n    print(rows)\n```\n"
+    call = f"```ipython\n{magic}if len(rows) > self.limit:\n    print(rows)\n```\n"
     scan = _scan_gptme(
         [{"role": "assistant", "content": call, "timestamp": "2026-03-01T10:00:01Z"}]
     )
