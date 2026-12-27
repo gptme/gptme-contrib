@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
+import types
 from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -199,3 +201,81 @@ def test_error_handlers_preserve_brackets_in_exceptions(gd_mod, monkeypatch, arg
     assert result.exit_code == 1
     assert result.exception is None or isinstance(result.exception, SystemExit)
     assert "API failure at [/err] [bold]" in buf.getvalue()
+
+
+def _stub_google_imports(monkeypatch, *, creds_obj=None, build_fn=None):
+    google_mod = types.ModuleType("google")
+    auth_mod = types.ModuleType("google.auth")
+    transport_mod = types.ModuleType("google.auth.transport")
+    requests_mod = types.ModuleType("google.auth.transport.requests")
+    requests_mod.Request = MagicMock()
+
+    oauth2_mod = types.ModuleType("google.oauth2")
+    credentials_mod = types.ModuleType("google.oauth2.credentials")
+    credentials_mod.Credentials = MagicMock()
+
+    oauthlib_mod = types.ModuleType("google_auth_oauthlib")
+    flow_mod = types.ModuleType("google_auth_oauthlib.flow")
+    flow_cls = MagicMock()
+    flow_cls.from_client_secrets_file.return_value.run_local_server.return_value = (
+        creds_obj
+    )
+    flow_mod.InstalledAppFlow = flow_cls
+
+    apiclient_mod = types.ModuleType("googleapiclient")
+    discovery_mod = types.ModuleType("googleapiclient.discovery")
+    discovery_mod.build = build_fn or MagicMock()
+
+    for name, module in {
+        "google": google_mod,
+        "google.auth": auth_mod,
+        "google.auth.transport": transport_mod,
+        "google.auth.transport.requests": requests_mod,
+        "google.oauth2": oauth2_mod,
+        "google.oauth2.credentials": credentials_mod,
+        "google_auth_oauthlib": oauthlib_mod,
+        "google_auth_oauthlib.flow": flow_mod,
+        "googleapiclient": apiclient_mod,
+        "googleapiclient.discovery": discovery_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+def test_get_google_service_missing_creds_preserves_brackets(
+    gd_mod, monkeypatch, tmp_path
+):
+    mod, buf = gd_mod
+    _stub_google_imports(monkeypatch)
+    creds_path = tmp_path / "dir[/bad][bold]" / "creds.json"
+    token_path = tmp_path / "token.json"
+    monkeypatch.setenv("GOOGLE_CREDENTIALS_PATH", str(creds_path))
+    monkeypatch.setenv("GOOGLE_TOKEN_PATH", str(token_path))
+
+    with pytest.raises(SystemExit) as exc_info:
+        mod.get_google_service()
+
+    assert exc_info.value.code == 1
+    assert str(creds_path) in buf.getvalue()
+
+
+def test_get_google_service_saved_token_preserves_brackets(
+    gd_mod, monkeypatch, tmp_path
+):
+    mod, buf = gd_mod
+    creds_path = tmp_path / "creds.json"
+    creds_path.write_text("{}", encoding="utf-8")
+    token_path = tmp_path / "tok[/bad][bold]" / "token.json"
+    monkeypatch.setenv("GOOGLE_CREDENTIALS_PATH", str(creds_path))
+    monkeypatch.setenv("GOOGLE_TOKEN_PATH", str(token_path))
+
+    fake_creds = MagicMock()
+    fake_creds.to_json.return_value = '{"token": "ok"}'
+    fake_service = object()
+    build_fn = MagicMock(return_value=fake_service)
+    _stub_google_imports(monkeypatch, creds_obj=fake_creds, build_fn=build_fn)
+
+    service = mod.get_google_service()
+
+    assert service is fake_service
+    assert token_path.exists()
+    assert str(token_path) in buf.getvalue()
