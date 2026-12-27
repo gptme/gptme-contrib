@@ -23,7 +23,7 @@ import os
 import subprocess
 import sys
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import (
     Dict,
@@ -43,6 +43,13 @@ logger = logging.getLogger(__name__)
 # Standalone uv invocation must use the same directory states as gptodo.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages/gptodo/src"))
 from gptodo.utils import CONFIGS, DirectoryConfig  # noqa: E402
+
+
+def _to_utc(dt: datetime) -> datetime:
+    """Normalize a datetime to timezone-aware UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def find_repo_root(start_path: Path) -> Path:
@@ -92,8 +99,10 @@ class StateChecker:
 
         # Get timestamps from frontmatter or git
         try:
-            created = datetime.fromisoformat(str(metadata.get("created", "")))
-            modified = datetime.fromisoformat(str(metadata.get("modified", "")))
+            created = _to_utc(datetime.fromisoformat(str(metadata.get("created", ""))))
+            modified = _to_utc(
+                datetime.fromisoformat(str(metadata.get("modified", "")))
+            )
         except (ValueError, TypeError):
             # Fallback to git timestamps
             try:
@@ -105,7 +114,7 @@ class StateChecker:
                     check=True,
                 )
                 timestamp = int(result.stdout.strip())
-                modified = datetime.fromtimestamp(timestamp)
+                modified = datetime.fromtimestamp(timestamp, tz=timezone.utc)
 
                 # Get first commit time (creation)
                 result = subprocess.run(
@@ -115,12 +124,12 @@ class StateChecker:
                     check=True,
                 )
                 timestamp = int(result.stdout.strip().split("\n")[0])
-                created = datetime.fromtimestamp(timestamp)
+                created = datetime.fromtimestamp(timestamp, tz=timezone.utc)
             except (subprocess.CalledProcessError, ValueError, IndexError):
                 # Fallback to filesystem timestamps if git fails
                 stats = file.stat()
-                created = datetime.fromtimestamp(stats.st_ctime)
-                modified = datetime.fromtimestamp(stats.st_mtime)
+                created = datetime.fromtimestamp(stats.st_ctime, tz=timezone.utc)
+                modified = datetime.fromtimestamp(stats.st_mtime, tz=timezone.utc)
 
         return FileStatus(
             path=file,
@@ -161,7 +170,7 @@ class StateChecker:
 
 def format_time_ago(dt: datetime) -> str:
     """Format a datetime as a human-readable time ago string."""
-    now = datetime.now()
+    now = datetime.now(dt.tzinfo) if dt.tzinfo is not None else datetime.now()
     delta = now - dt
 
     if delta < timedelta(minutes=1):
@@ -216,7 +225,7 @@ def print_status_section(
     )
 
     # Sort items by modified time
-    sorted_items = sorted(items, key=lambda x: x.modified, reverse=True)
+    sorted_items = sorted(items, key=lambda x: _to_utc(x.modified), reverse=True)
 
     # Limit new tasks to 5, show count of remaining
     if title.lower().endswith("new"):
