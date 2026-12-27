@@ -588,7 +588,12 @@ def test_fetch_greptile_status_paginates_review_threads() -> None:
     ) as mock_run_gh:
         result = self_merge_check.fetch_greptile_status("gptme/gptme-contrib", 504)
 
-    assert result == {"has_review": True, "unresolved": 1, "total": 2}
+    assert result == {
+        "has_review": True,
+        "unresolved": 1,
+        "total": 2,
+        "unresolved_blocking": 0,
+    }
     assert mock_run_gh.call_count == 2
     # Query is now passed as "-f", "query=<body>" — extract body from index 3
     first_args = mock_run_gh.call_args_list[0].args[0]

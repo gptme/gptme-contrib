@@ -111,7 +111,8 @@ def test_native_string_tool_calls_classified(tmp_path: Path) -> None:
     a.write_text("\n".join(json.dumps(r) for r in records) + "\n")
     result = extract_from_path(parent)
     assert result["subagent_summary"]["subagents_acting"] == 1
-    assert result["tool_calls"]["shell"] == 1
+    # The parent's fenced call and the child's native one.
+    assert result["tool_calls"]["shell"] == 2
 
 
 def test_native_string_tool_calls_multiline_json_classified(tmp_path: Path) -> None:
@@ -124,7 +125,8 @@ def test_native_string_tool_calls_multiline_json_classified(tmp_path: Path) -> N
     a.write_text("\n".join(json.dumps(r) for r in records) + "\n")
     result = extract_from_path(parent)
     assert result["subagent_summary"]["subagents_acting"] == 1
-    assert result["tool_calls"]["shell"] == 1
+    # The parent's fenced call and the child's native one.
+    assert result["tool_calls"]["shell"] == 2
 
 
 def test_native_empty_parent_does_not_adopt_child_identity(tmp_path: Path) -> None:

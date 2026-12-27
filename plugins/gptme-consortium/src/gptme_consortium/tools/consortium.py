@@ -8,6 +8,7 @@ consensus responses with confidence scoring.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -246,6 +247,17 @@ def _query_single_model(model: str, prompt: str) -> str:
         raise Exception(f"Failed to query {model}: {error_msg}") from e
 
 
+def _parse_confidence(raw: Any, default: float = 0.5) -> float:
+    """Parse confidence score from arbiter JSON, falling back to default on invalid values."""
+    if isinstance(raw, bool):
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return value if math.isfinite(value) and 0.0 <= value <= 1.0 else default
+
+
 def _synthesize_consensus(
     question: str,
     responses: dict[str, str],
@@ -337,7 +349,7 @@ Respond in JSON format:
     if result:
         return {
             "consensus": result.get("consensus", "Unable to reach consensus"),
-            "confidence": float(result.get("confidence", 0.5)),
+            "confidence": _parse_confidence(result.get("confidence", 0.5)),
             "reasoning": result.get("reasoning", "No reasoning provided"),
         }
     else:

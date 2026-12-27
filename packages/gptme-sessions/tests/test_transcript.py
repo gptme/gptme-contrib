@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 
 from gptme_sessions.transcript import (
+    parse_gptme_toolcalls,
     NormalizedMessage,
     TRANSCRIPT_SCHEMA_VERSION,
     _normalize_cc,
@@ -448,6 +450,110 @@ class TestNormalizeGptme:
         assert "printf" in (tool_msgs[0].tool_input or {}).get("content", "")
         results = [m for m in norm if m.role == "tool_result"]
         assert len(results) == 1
+
+    @pytest.mark.parametrize(
+        ("call", "expected"),
+        [
+            (
+                '<patch args="src/a b.py">\nold &lt; new\n</patch>',
+                ("patch", {"path": "src/a b.py", "content": "old < new"}),
+            ),
+            (
+                "<save path='x &amp; y.md'>text</save>",
+                ("save", {"path": "x & y.md", "content": "text"}),
+            ),
+            (
+                '<save args="a.html?x=1&copy=2"><b>hi</b></save>',
+                ("save", {"path": "a.html?x=1&copy=2", "content": "<b>hi</b>"}),
+            ),
+            (
+                '<read args="a.py 1-20"></read>',
+                ("read", {"args": ["a.py", "1-20"], "content": ""}),
+            ),
+            (
+                "<shell>make &amp;&amp; echo ok</shell>",
+                ("shell", {"content": "make && echo ok"}),
+            ),
+        ],
+    )
+    def test_xml_call_arguments(self, call, expected):
+        """gptme reads attributes as arguments and decodes entities."""
+        invoke = re.sub(r"^<(\w+)(.*)</\w+>$", r'<invoke name="\1"\2</invoke>', call, flags=re.S)
+        for content in (
+            f"<tool-use>\n{call}\n</tool-use>",
+            f"<function_calls>\n{invoke}\n</function_calls>",
+        ):
+            [parsed] = parse_gptme_toolcalls(content)
+            assert (parsed["tool_name"], parsed["tool_input"]) == expected
+            assert content[parsed["start"] : parsed["end"]] == content
+
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            # The cases of gptme's own test_xml_call_content_is_kept_as_written.
+            (
+                "<h1>T</h1>\n<p>&lt;b&gt; &amp; &nbsp;</p>",
+                "<h1>T</h1>\n<p>&lt;b&gt; &amp; &nbsp;</p>",
+            ),
+            ("cat <<EOF > f\n<b>x</b>\nEOF", "cat <<EOF > f\n<b>x</b>\nEOF"),
+            ("curl 'x?a=1&copy=2&notify=3'", "curl 'x?a=1&copy=2&notify=3'"),
+            ("ls <file> 2>&1 | sort", "ls <file> 2>&1 | sort"),
+            ("make &amp;&amp; sort &lt; in", "make && sort < in"),
+            ("echo &amp;lt; &#39;x&#39;", "echo &lt; 'x'"),
+            ("echo '</shell>' done", "echo '</shell>' done"),
+            ("<![CDATA[echo '<b>' &amp;]]>", "echo '<b>' &amp;"),
+            (
+                "<![CDATA[echo '<tool-use><shell>x</shell></tool-use>']]>",
+                "echo '<tool-use><shell>x</shell></tool-use>'",
+            ),
+        ],
+    )
+    def test_xml_call_content_is_kept_as_written(self, body, expected):
+        """Only escapes are decoded, and none if the content has a closing tag."""
+        content = f"Is 1 < 2?\n<tool-use>\n<shell>\n{body}\n</shell>\n</tool-use> after"
+        [call] = parse_gptme_toolcalls(content)
+        assert (call["tool_name"], call["tool_input"]) == ("shell", {"content": expected})
+        assert content[: call["start"]] == "Is 1 < 2?\n"
+        assert content[call["end"] :] == " after"
+
+    def test_xml_block_with_several_calls(self):
+        """Every call of a block counts, and none in a comment or a fence."""
+        content = (
+            "<!-- <tool-use><shell>no</shell></tool-use> -->\n"
+            "```txt\n<!-- <tool-use>\n```\n"
+            '<tool-use><save args="a.html"><i>1</i></save><Shell>2</Shell>'
+            "<github.getIssue>{}</github.getIssue><todo/></tool-use>"
+            '<function_calls><invoke name="shell"><command>3</command></invoke></function_calls>'
+        )
+        calls = parse_gptme_toolcalls(content)
+        assert [(c["tool_name"], c["tool_input"]) for c in calls] == [
+            ("save", {"path": "a.html", "content": "<i>1</i>"}),
+            ("shell", {"content": "2"}),
+            ("github.getIssue", {"content": "{}"}),
+            ("todo", {"content": ""}),
+            ("shell", {"command": "3"}),
+        ]
+        spans = [content[c["start"] : c["end"]] for c in calls]
+        assert "".join(spans) == content[content.index("<tool-use><save") :]
+
+    @pytest.mark.parametrize(
+        "before", ["A `<tool-use>` block:\n", "<tool-use>\n", "<tool-use>x</tool-use> "]
+    )
+    def test_mentioned_xml_tag_does_not_hide_the_call(self, before):
+        """gptme's lenient parser runs the call that follows such a tag."""
+        content = f"{before}<tool-use><shell>ls</shell></tool-use>"
+        [call] = parse_gptme_toolcalls(content)
+        assert (call["tool_name"], call["tool_input"]) == ("shell", {"content": "ls"})
+        assert content[: call["start"]] == before
+
+    def test_mentioned_function_calls_tag_does_not_hide_the_calls(self):
+        prose = "Use a `<function_calls>` block.\n"
+        tool_use = "<tool-use><shell>ls</shell></tool-use>"
+        invoke = '<function_calls>Now: <invoke name="read">a</invoke></function_calls>'
+        content = f"{prose}{tool_use}\n{prose}{invoke}"
+        calls = parse_gptme_toolcalls(content)
+        assert [c["tool_name"] for c in calls] == ["shell", "read"]
+        assert [content[c["start"] : c["end"]] for c in calls] == [tool_use, invoke]
 
     def test_function_calls_multiple_invokes(self):
         """Each invoke keeps its own arguments, without leaking wrapper prose."""

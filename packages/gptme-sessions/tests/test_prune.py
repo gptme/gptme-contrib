@@ -66,10 +66,10 @@ def env(tmp_path: Path) -> Env:
 TURNS = "SELECT citation, text FROM turns ORDER BY citation"
 
 
-def test_dry_run_counts_and_removes_nothing(env: Env) -> None:
+def test_dry_run_counts_and_removes_nothing(env: Env, allocated_bytes) -> None:
     bundle = env.seal()
     env.build()
-    blocks = sum(p.stat().st_blocks * 512 for p in env.paths)
+    blocks = sum(allocated_bytes(env.paths))
 
     result = prune_local_bundles([bundle], index=env.index)
 
@@ -79,15 +79,17 @@ def test_dry_run_counts_and_removes_nothing(env: Env) -> None:
     assert env.rows("SELECT count(archived_at) FROM sessions") == [(0,)]
 
 
-def test_apply_frees_the_files_and_keeps_every_citation(env: Env) -> None:
+def test_apply_frees_the_files_and_keeps_every_citation(env: Env, allocated_bytes) -> None:
     bundle = env.seal()
     env.build()
+    blocks = sum(allocated_bytes(env.paths))
     before = env.rows(TURNS)
     expected = prune_local_bundles([bundle], index=env.index).freed_bytes
+    assert expected == blocks
 
     result = prune_local_bundles([bundle], index=env.index, apply=True)
 
-    assert (result.sessions, result.files, result.freed_bytes) == (2, 2, expected)
+    assert (result.sessions, result.files, result.freed_bytes) == (2, 2, blocks)
     assert result.kept == {}
     assert not any(p.exists() for p in env.paths)
     assert bundle.exists()
@@ -97,6 +99,23 @@ def test_apply_frees_the_files_and_keeps_every_citation(env: Env) -> None:
     assert env.rows(TURNS) == before
     again = prune_local_bundles([bundle], index=env.index, apply=True)
     assert (again.sessions, again.already_gone, again.freed_bytes) == (0, 2, 0)
+
+
+def test_a_deleted_index_cannot_get_pruned_rows_back(env: Env) -> None:
+    """The docs say the index is the only home of a pruned session's rows
+    (gptme/gptme-contrib#3853): ``index`` reads transcripts on disk, not bundles,
+    so only ``--rebuild`` (which carries them) keeps them, not a fresh file."""
+    bundle = env.seal()
+    env.build()
+    prune_local_bundles([bundle], index=env.index, apply=True)
+    assert len(env.rows(TURNS)) == 4
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{env.index}{suffix}").unlink(missing_ok=True)
+
+    env.build(archives=[env.out])
+
+    assert bundle.exists()
+    assert env.rows(TURNS) == []
 
 
 def test_one_bad_member_removes_nothing(env: Env) -> None:
@@ -155,20 +174,36 @@ def test_unindexed_transcript_stays(env: Env) -> None:
     assert env.paths[0].exists()
 
 
+def test_eval_runs_stay_without_a_line_each(env: Env) -> None:
+    evals = [
+        _gptme(env.tmp / "logs", f"2026-03-01-gptme-evals-{n}", f"case {n}") for n in ("x", "y")
+    ]
+    work = list(env.paths)
+    env.paths += evals
+    bundle = env.seal()
+    build_index(env.index, paths=work)
+
+    result = prune_local_bundles([bundle], index=env.index, apply=True)
+
+    assert (result.sessions, result.evals, result.kept) == (2, 2, {})
+    assert all(p.exists() for p in evals)
+    assert not any(p.exists() for p in work)
+
+
 def test_no_index_is_an_error(env: Env) -> None:
     with pytest.raises(SessionIndexError, match="no session index"):
         prune_local_bundles([env.seal()], index=env.index, apply=True)
     assert all(p.exists() for p in env.paths)
 
 
-def test_hard_links_go_together_or_not_at_all(env: Env) -> None:
+def test_hard_links_go_together_or_not_at_all(env: Env, allocated_bytes) -> None:
     copies = env.tmp / "copies"
     copies.mkdir()
     link = copies / "a.jsonl"
     os.link(env.paths[0], link)
     bundle = env.seal()
     env.build()
-    blocks = [p.stat().st_blocks * 512 for p in env.paths]
+    blocks = allocated_bytes([*env.paths, link])
 
     result = prune_local_bundles([bundle], index=env.index, apply=True)
     assert "--link-dir" in result.kept[str(env.paths[0])]
@@ -180,14 +215,14 @@ def test_hard_links_go_together_or_not_at_all(env: Env) -> None:
     assert not env.paths[0].exists() and not link.exists()
 
 
-def test_two_sealed_names_of_one_inode_count_once(env: Env) -> None:
+def test_two_sealed_names_of_one_inode_count_once(env: Env, allocated_bytes) -> None:
     twin = env.tmp / "logs" / "twin" / "conversation.jsonl"
     twin.parent.mkdir()
     os.link(env.paths[0], twin)
     env.paths.append(twin.resolve())
     bundle = env.seal()
     env.build()
-    blocks = sum(p.stat().st_blocks * 512 for p in env.paths[:2])
+    blocks = sum(allocated_bytes(env.paths[:2]))
 
     result = prune_local_bundles([bundle], index=env.index, apply=True)
 
@@ -296,3 +331,17 @@ def test_cli_search_and_read_work_after_prune(env: Env, monkeypatch: pytest.Monk
     assert json.loads(run("prune", "--local-bundle", manifest, "--apply", "--json"))["files"] == 2
 
     assert (run("search", "zebra", "--json"), run("read", citation, "--around", "1")) == before
+
+
+def test_planning_many_sessions_is_not_quadratic() -> None:
+    # Comparing every session with every inode took minutes for 75,000 sessions.
+    # At this size that is over 10 s, and one pass over the sessions about 0.1 s.
+    units = [
+        prune._Unit(f"/s/{i}", {f"/s/{i}": os.stat_result((0o100600, i, 1, 1, 0, 0, 1, 0, 0, 0))})
+        for i in range(20_000)
+    ]
+    known: prune.Known = {u.path: (1, 1, None) for u in units}
+    began = time.process_time()
+    plan = prune._plan(units, known, known, "listed", [], prune.PruneResult())
+    assert len(plan.units) == len(units)
+    assert time.process_time() - began < 5

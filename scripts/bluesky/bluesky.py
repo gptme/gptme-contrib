@@ -62,6 +62,7 @@ import click
 from atproto import Client, client_utils, models  # type: ignore
 from dotenv import load_dotenv
 from rich.console import Console
+from rich.markup import escape
 
 
 def validate_post_uri(uri: str) -> Tuple[str, str, str]:
@@ -112,10 +113,12 @@ def load_bluesky_client() -> Client:
     client = Client()
     try:
         client.login(handle, password)
-        console.print(f"[green]Successfully logged in as {handle}")
+        console.print(
+            f"[green]Successfully logged in as {escape(str(handle))}", emoji=False
+        )
         return client
     except Exception as e:
-        console.print(f"[red]Login failed: {e}")
+        console.print(f"[red]Login failed: {escape(str(e))}", emoji=False)
         sys.exit(1)
 
 
@@ -151,10 +154,10 @@ def display_post(feed_view, author_info: str | None = None) -> None:
 
     # Show author info either from parameter or post
     display_author = author_info or f"{author.display_name} (@{author.handle})"
-    console.print(f"[green]From: {display_author}[/green]")
+    console.print(f"[green]From: {escape(str(display_author))}[/green]", emoji=False)
 
-    console.print(f"[magenta]Post URI: {post.uri}[/magenta]")
-    console.print(f"[white]Post: {record.text}[/white]")
+    console.print(f"[magenta]Post URI: {escape(str(post.uri))}[/magenta]", emoji=False)
+    console.print(f"[white]Post: {escape(str(record.text))}[/white]", emoji=False)
 
     # Format engagement stats
     stats = []
@@ -173,10 +176,12 @@ def display_post(feed_view, author_info: str | None = None) -> None:
 def display_posts(feed: models.AppBskyFeedGetAuthorFeed.Response, handle: str) -> None:
     """Display posts in a consistent format"""
     if not feed or not feed.feed:
-        console.print(f"[yellow]No posts found for {handle}")
+        console.print(f"[yellow]No posts found for {escape(str(handle))}", emoji=False)
         return
 
-    console.print(f"\n[bold]Recent posts from {handle}:[/bold]\n")
+    console.print(
+        f"\n[bold]Recent posts from {escape(str(handle))}:[/bold]\n", emoji=False
+    )
     for post in feed.feed:
         display_post(post.post)
 
@@ -230,10 +235,11 @@ def feed(limit: int, cursor: str | None) -> None:
         if hasattr(feed, "cursor"):
             console.print("\n[blue]For older posts, use:[/blue]")
             console.print(
-                f"[green]./scripts/bluesky.py feed --cursor {feed.cursor}[/green]"
+                f"[green]./scripts/bluesky.py feed --cursor {escape(str(feed.cursor))}[/green]",
+                emoji=False,
             )
     except Exception as e:
-        console.print(f"[red]Error getting feed: {e}")
+        console.print(f"[red]Error getting feed: {escape(str(e))}", emoji=False)
         sys.exit(1)
 
 
@@ -268,7 +274,7 @@ def me(limit: int, cursor: str | None) -> None:
         profile = client.app.bsky.actor.get_profile({"actor": client.me.did})
         handle = profile.handle
 
-        console.print(f"[yellow]Fetching posts for {handle}")
+        console.print(f"[yellow]Fetching posts for {escape(str(handle))}", emoji=False)
 
         # Get author feed using app.bsky.feed namespace
         feed = client.app.bsky.feed.get_author_feed(
@@ -288,10 +294,11 @@ def me(limit: int, cursor: str | None) -> None:
         if hasattr(feed, "cursor"):
             console.print("\n[blue]For older posts, use:[/blue]")
             console.print(
-                f"[green]./scripts/bluesky.py me --cursor {feed.cursor}[/green]"
+                f"[green]./scripts/bluesky.py me --cursor {escape(str(feed.cursor))}[/green]",
+                emoji=False,
             )
     except Exception as e:
-        console.print(f"[red]Error getting posts: {e}")
+        console.print(f"[red]Error getting posts: {escape(str(e))}", emoji=False)
         sys.exit(1)
 
 
@@ -314,7 +321,8 @@ def process_post_text(client: Client, text: str) -> client_utils.TextBuilder:
                 text_builder.mention(word, resolved.did)
             except Exception as e:
                 console.print(
-                    f"[yellow]Warning: Could not resolve handle {handle}: {str(e)}"
+                    f"[yellow]Warning: Could not resolve handle {escape(str(handle))}: {escape(str(e))}",
+                    emoji=False,
                 )
                 text_builder.text(word)
         else:
@@ -343,7 +351,9 @@ def get_post_refs(client: Client, post_uri: str) -> dict:
 
         return {"uri": post_uri, "cid": record.cid}
     except Exception as e:
-        console.print(f"[red]Error getting post references: {e}")
+        console.print(
+            f"[red]Error getting post references: {escape(str(e))}", emoji=False
+        )
         sys.exit(1)
 
 
@@ -395,10 +405,10 @@ def get_reply_refs(client: Client, parent_uri: str) -> dict:
                 raise ValueError(f"Parent post not found: {parent_uri}")
             raise
     except ValueError as e:
-        console.print(f"[red]{str(e)}")
+        console.print(f"[red]{escape(str(e))}", emoji=False)
         sys.exit(1)
     except Exception as e:
-        console.print(f"[red]Error setting up reply: {e}")
+        console.print(f"[red]Error setting up reply: {escape(str(e))}", emoji=False)
         sys.exit(1)
 
 
@@ -463,10 +473,14 @@ def post(text: str, reply_to: str | None, thread: bool, stdin: bool) -> None:
                 )
 
                 reply_to_uri = response.uri
-                console.print(f"[green]Posted: {post_text.strip()}")
-                console.print(f"[blue]Post URI: {response.uri}")
+                console.print(
+                    f"[green]Posted: {escape(post_text.strip())}", emoji=False
+                )
+                console.print(
+                    f"[blue]Post URI: {escape(str(response.uri))}", emoji=False
+                )
             except Exception as e:
-                console.print(f"[red]Error posting: {e}")
+                console.print(f"[red]Error posting: {escape(str(e))}", emoji=False)
                 sys.exit(1)
     else:
         # Single post
@@ -483,12 +497,17 @@ def post(text: str, reply_to: str | None, thread: bool, stdin: bool) -> None:
             # Add reply refs if this is a reply
             if reply_to:
                 try:
-                    console.print(f"[yellow]Setting up reply to: {reply_to}")
+                    console.print(
+                        f"[yellow]Setting up reply to: {escape(str(reply_to))}",
+                        emoji=False,
+                    )
                     reply_refs = get_reply_refs(client, reply_to)
                     post_record["reply"] = reply_refs
                     console.print("[green]Reply references validated successfully")
                 except Exception as e:
-                    console.print(f"[red]Failed to set up reply: {e}")
+                    console.print(
+                        f"[red]Failed to set up reply: {escape(str(e))}", emoji=False
+                    )
                     sys.exit(1)
 
             try:
@@ -502,21 +521,27 @@ def post(text: str, reply_to: str | None, thread: bool, stdin: bool) -> None:
                 )
 
                 console.print("[green]Successfully posted:[/green]")
-                console.print(f"[white]{text}[/white]")
-                console.print(f"[blue]Post URI: {response.uri}")
+                console.print(f"[white]{escape(text)}[/white]", emoji=False)
+                console.print(
+                    f"[blue]Post URI: {escape(str(response.uri))}", emoji=False
+                )
                 if hasattr(response, "cid"):
-                    console.print(f"[blue]CID: {response.cid}")
+                    console.print(
+                        f"[blue]CID: {escape(str(response.cid))}", emoji=False
+                    )
 
                 # Show link to post
                 post_id = response.uri.split("/")[-1]
                 post_url = f"https://bsky.app/profile/{client.me.handle}/post/{post_id}"
-                console.print(f"[dim]View at: {post_url}[/dim]")
+                console.print(f"[dim]View at: {escape(post_url)}[/dim]", emoji=False)
 
             except Exception as e:
-                console.print(f"[red]Error creating post: {e}")
+                console.print(
+                    f"[red]Error creating post: {escape(str(e))}", emoji=False
+                )
                 sys.exit(1)
         except Exception as e:
-            console.print(f"[red]Error: {e}")
+            console.print(f"[red]Error: {escape(str(e))}", emoji=False)
             sys.exit(1)
 
 
@@ -551,7 +576,7 @@ def user(handle: str, limit: int, cursor: str | None) -> None:
             resolved = client.resolve_handle(handle)
             did = resolved.did
         except Exception:
-            console.print(f"[red]Error: User '{handle}' not found")
+            console.print(f"[red]Error: User '{escape(handle)}' not found", emoji=False)
             return
 
         # Get author feed using proper namespace
@@ -564,10 +589,10 @@ def user(handle: str, limit: int, cursor: str | None) -> None:
         )
 
         if not feed or not feed.feed:
-            console.print(f"[yellow]No posts found for {handle}")
+            console.print(f"[yellow]No posts found for {escape(handle)}", emoji=False)
             return
 
-        console.print(f"\n[bold]Posts from {handle}:[/bold]\n")
+        console.print(f"\n[bold]Posts from {escape(handle)}:[/bold]\n", emoji=False)
 
         for item in feed.feed:
             display_post(item)  # Pass the feed item directly
@@ -576,10 +601,11 @@ def user(handle: str, limit: int, cursor: str | None) -> None:
         if hasattr(feed, "cursor"):
             console.print("\n[blue]For older posts, use:[/blue]")
             console.print(
-                f"[green]./scripts/bluesky.py user {handle} --cursor {feed.cursor}[/green]"
+                f"[green]./scripts/bluesky.py user {escape(handle)} --cursor {escape(str(feed.cursor))}[/green]",
+                emoji=False,
             )
     except Exception as e:
-        console.print(f"[red]Error getting posts: {e}")
+        console.print(f"[red]Error getting posts: {escape(str(e))}", emoji=False)
         sys.exit(1)
 
 
@@ -626,7 +652,8 @@ def replies(since: str, limit: int, unanswered: bool) -> None:
                 since_time = datetime.now(timezone.utc) - delta
             except (ValueError, IndexError):
                 console.print(
-                    f"[red]Error: Invalid time format '{since}'. Use format: 24h, 7d, etc."
+                    f"[red]Error: Invalid time format '{escape(str(since))}'. Use format: 24h, 7d, etc.",
+                    emoji=False,
                 )
                 return
         else:
@@ -669,11 +696,11 @@ def replies(since: str, limit: int, unanswered: bool) -> None:
         filter_text = f" ({', '.join(filters)})" if filters else ""
 
         if not replies:
-            console.print(f"[yellow]No replies found{filter_text}")
+            console.print(f"[yellow]No replies found{escape(filter_text)}", emoji=False)
             return
 
         # Display replies
-        console.print(f"\n[bold]Replies{filter_text}:[/bold]\n")
+        console.print(f"\n[bold]Replies{escape(filter_text)}:[/bold]\n", emoji=False)
 
         for reply in replies:
             try:
@@ -692,10 +719,13 @@ def replies(since: str, limit: int, unanswered: bool) -> None:
 
                 # Display reply with all information
                 console.print(
-                    f"[green]{author_info}[/green] • [blue]{timestamp}[/blue]"
+                    f"[green]{escape(author_info)}[/green] • [blue]{timestamp}[/blue]",
+                    emoji=False,
                 )
-                console.print(f"[white]{reply.record.text}[/white]")
-                console.print(f"[dim]{post_url}[/dim]")
+                console.print(
+                    f"[white]{escape(str(reply.record.text))}[/white]", emoji=False
+                )
+                console.print(f"[dim]{escape(post_url)}[/dim]", emoji=False)
 
                 # Show engagement stats if any
                 stats = []
@@ -713,11 +743,12 @@ def replies(since: str, limit: int, unanswered: bool) -> None:
             except AttributeError as e:
                 # If there's an error processing a reply, skip it
                 console.print(
-                    f"[yellow]Warning: Could not process reply: {str(e)}[/yellow]"
+                    f"[yellow]Warning: Could not process reply: {escape(str(e))}[/yellow]",
+                    emoji=False,
                 )
 
     except Exception as e:
-        console.print(f"[red]Error getting replies: {e}")
+        console.print(f"[red]Error getting replies: {escape(str(e))}", emoji=False)
         sys.exit(1)
 
 

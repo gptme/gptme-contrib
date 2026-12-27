@@ -31,10 +31,13 @@ ANNOUNCE_AFTER = 3.0
 STOP_GRACE = 10
 # Longest JSON line read from gptme (a message with a large tool output)
 LINE_LIMIT = 64 * 1024 * 1024
-# Fence languages that gptme runs as a tool call
+# Fence languages that gptme runs as a tool call. Others, like bash and python,
+# are code samples for the reader. A copy of gptme-sessions' list, because the
+# bots run without that package; tests/test_chat_bots.py compares the two.
 TOOL_LANGS = set(
-    "append bash browser chats complete computer gh ipython morph patch python rag "
-    "read save screenshot sh shell subagent tmux todo vision".split()
+    "append browser choice clarify complete computer elicit form gh gptme_tool "
+    "hashline_edit ipython mcp memory morph patch patch_many progress py read "
+    "request_tool_change restart save shell tmux todo vent watch yield".split()
 )
 FENCE = re.compile(r"^(`{3,})(.*)$")
 NATIVE_CALL = re.compile(r"^@([\w-]+)\([^)\n]*\):[ \t]*", re.MULTILINE)

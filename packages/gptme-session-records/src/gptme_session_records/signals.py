@@ -29,15 +29,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from gptme_sessions.codex_results import decode_codex_result
+from .codex_prs import CodexPRTracker
 from gptme_sessions.cc_usage import CCUsage, token_counter as _as_int
 from .deliverables import build_deliverable_detail, project_deliverable_details
 from gptme_sessions.github_posts import github_post_urls, is_single_creating_post
-from .gptme_tool_calls import (
-    has_tool_format_call,
-    markdown_format_calls,
-    result_call_index,
-    tool_format_calls,
-)
+from .gptme_tool_calls import message_calls, result_call_index
 from gptme_sessions.agy import (
     extract_signals_agy,
     extract_usage_agy,
@@ -47,9 +44,9 @@ from gptme_sessions.pi import (
     validate_pi_records,
 )
 from gptme_sessions.trajectory import (
-    _CODEX_SCRIPT_WRAPPER_HEADER_RE,
-    _codex_output_metadata,
-    _codex_output_text,
+    _codex_output_text as _codex_output_text,
+    _codex_output_metadata as _codex_output_metadata,
+    _CODEX_SCRIPT_WRAPPER_HEADER_RE as _CODEX_SCRIPT_WRAPPER_HEADER_RE,
     _parse_timestamp,
     detect_format,
     parse_trajectory,
@@ -686,12 +683,15 @@ def _cc_reasoning_telemetry(msgs: list[dict]) -> tuple[str | None, int | None]:
 
     ``reasoning_effort`` is the dominant top-level ``effort`` across assistant
     records (ties → first seen).  ``thinking_tokens`` sums
-    ``message.usage.output_tokens_details.thinking_tokens`` and is ``None``
-    when no assistant record carried the detail block.
+    ``message.usage.output_tokens_details.thinking_tokens`` once per reply: a
+    reply is written as one record per content block, each repeating its usage.
+    It is ``None`` when no assistant record carried the detail block.
     """
     efforts: list[str] = []
     thinking_total = 0
     thinking_seen = False
+    prior_key = None
+    counted = 0
     for record in msgs:
         if record.get("type") != "assistant":
             continue
@@ -703,14 +703,24 @@ def _cc_reasoning_telemetry(msgs: list[dict]) -> tuple[str | None, int | None]:
             continue
         usage = message.get("usage")
         if not isinstance(usage, dict):
+            if message.get("id") != (prior_key[0] if prior_key else None):
+                prior_key, counted = None, 0
             continue
         details = usage.get("output_tokens_details")
-        if not isinstance(details, dict):
+        thinking = _as_int(details.get("thinking_tokens")) if isinstance(details, dict) else None
+        key = CCUsage.parse(usage).key(message.get("id"))
+        if thinking is None:
+            # Nothing counted, but it still ends an earlier reply and must not
+            # hide a later block of its own.
+            if key is None or key != prior_key:
+                prior_key, counted = key, 0
             continue
-        thinking = _as_int(details.get("thinking_tokens"))
-        if thinking is not None:
-            thinking_total += thinking
-            thinking_seen = True
+        repeated = key is not None and key == prior_key
+        prior_key = key
+        # A later block of the same reply may report more than an earlier zero.
+        thinking_total += max(thinking - counted, 0) if repeated else thinking
+        counted = max(counted, thinking) if repeated else thinking
+        thinking_seen = True
     return _dominant_value(efforts), (thinking_total if thinking_seen else None)
 
 
@@ -755,12 +765,6 @@ def _codex_reasoning_effort(msgs: list[dict]) -> str | None:
             if effort is not None:
                 efforts.append(effort)
     return _dominant_value(efforts)
-
-
-def _extract_path_from_args(args_str: str) -> str | None:
-    """Extract the 'path' field from a tool call's JSON args string."""
-    m = re.search(r'"path"\s*:\s*"([^"]+)"', args_str)
-    return m.group(1) if m else None
 
 
 def _resolve_merge_shas(pr_merges: list[str], pr_context: dict[int, str]) -> list[str]:
@@ -852,9 +856,7 @@ def extract_signals(msgs: list[dict]) -> dict:
 
     Returns a dict with counts and extracted deliverables — no LLM needed.
 
-    Tool call formats in gptme trajectories:
-      @tool_name(call_id): {"arg": "value", ...}   (tool format)
-      ```tool_name [arg] ... ```                   (markdown format)
+    Tool calls are read by ``gptme_tool_calls.message_calls``.
     Tool results are system messages with timestamps.
     """
     tool_calls: dict[str, int] = {}
@@ -880,18 +882,8 @@ def extract_signals(msgs: list[dict]) -> dict:
     # Track recent (tool, path) pairs for retry detection
     recent_sigs: list[str] = []
     reasoning_efforts: list[str] = []
-    # A conversation with no @tool(...) call used the markdown tool format.
-    # Deciding per conversation keeps prose examples in tool-format sessions
-    # from counting as calls.
-    markdown_format = not any(
-        msg.get("role") == "assistant"
-        and isinstance(msg.get("content"), str)
-        and has_tool_format_call(msg["content"])
-        for msg in msgs
-    )
-    # Markdown results have no call_id; pair stamps only when the whole turn's
-    # block sequence is understood, including calls with no observed result.
-    md_turn_ids: list[str] = []
+    # Ids of the last turn's calls by the position gptme stamps on their results.
+    stamped_ids: list[str] = []
 
     for msg_index, msg in enumerate(msgs):
         role = msg.get("role", "")
@@ -911,42 +903,23 @@ def extract_signals(msgs: list[dict]) -> dict:
                 timestamps.append(ts)
 
         if role == "assistant":
-            # gptme writes either @tool_name(call_id): JSON_ARGS calls (tool
-            # format) or fenced tool blocks (markdown format).
-            if markdown_format:
-                calls = markdown_format_calls(content, f"md{msg_index}")
-                md_turn_ids = [
-                    c[1]
-                    for c in markdown_format_calls(
-                        content, f"md{msg_index}", require_alignment=True
-                    )
-                ]
-            else:
-                calls = tool_format_calls(content)
+            calls, stamped_ids = message_calls(msg, f"msg{msg_index}")
             step_has_tool = False
-            for tool, _call_id, args_str in calls:
+            for call in calls:
+                tool, _call_id = call.tool, call.call_id
                 if tool in ("shell", "gh"):
-                    try:
-                        args = json.loads(args_str)
-                    except (ValueError, TypeError):
-                        args = {}
-                    if isinstance(args, dict):
-                        command = args.get("command", "")
-                        if isinstance(command, str):
-                            if tool == "gh":
-                                command = "gh " + command
-                            if _has_pr_create_command(command):
-                                pr_create_calls[_call_id] = tool
-                            if _github_side_write(command):
-                                gh_interactions += 1
-                            if tool == "shell" and _COMMIT_CMD_RE.search(command):
-                                commit_cmd_calls[_call_id] = command
+                    if _has_pr_create_command(call.command):
+                        pr_create_calls[_call_id] = tool
+                    if _github_side_write(call.command):
+                        gh_interactions += 1
+                    if tool == "shell" and _COMMIT_CMD_RE.search(call.command):
+                        commit_cmd_calls[_call_id] = call.command
                 tool_calls[tool] = tool_calls.get(tool, 0) + 1
                 step_has_tool = True
 
                 if tool in ("save", "write", "patch", "edit"):
-                    path = _extract_path_from_args(args_str)
-                    if path:
+                    path = call.args.get("path")
+                    if isinstance(path, str) and path:
                         if not _is_journal_path(path):
                             file_writes.append(path)
                             _record_deliverable_detail(
@@ -974,10 +947,10 @@ def extract_signals(msgs: list[dict]) -> dict:
         elif role == "system" and (ts_str or msg.get("call_id")):
             content_stripped = content.strip()
             _call_id = msg.get("call_id", "")
-            if not _call_id and markdown_format:
+            if not _call_id:
                 _stamp = result_call_index(msg)
-                if _stamp is not None and _stamp < len(md_turn_ids):
-                    _call_id = md_turn_ids[_stamp]
+                if _stamp is not None and _stamp < len(stamped_ids):
+                    _call_id = stamped_ids[_stamp]
             pr_tool = pr_create_calls.get(_call_id)
             if pr_tool and not re.search(r"(?:Return code:|exit code[: ]+)\s*-?[1-9]\d*", content):
                 # Ignore the echoed command (which may contain a URL in --body).
@@ -2593,9 +2566,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
 
     # Track function_call ids for matching with their outputs
     call_id_to_name: dict[str, str] = {}
-    pr_create_calls: set[str] = set()
-    pr_create_sessions: dict[str, str] = {}
-    pr_poll_sessions: dict[str, str] = {}
+    pr_tracker = CodexPRTracker()
     prs_submitted: list[str] = []
     pr_urls: list[str] = []
 
@@ -2661,21 +2632,13 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                     if call_id:
                         call_id_to_name[call_id] = tool
 
-                    if tool == "write_stdin":
-                        args = payload.get("arguments", "")
-                        if isinstance(args, str):
-                            try:
-                                args = json.loads(args)
-                            except ValueError:
-                                args = {}
-                        if isinstance(args, dict):
-                            session_id = str(args.get("session_id"))
-                            if session_id in pr_create_sessions:
-                                if args.get("chars", ""):
-                                    pr_create_sessions.pop(session_id)
-                                else:
-                                    pr_create_calls.add(call_id)
-                                    pr_poll_sessions[call_id] = session_id
+                    args = payload.get("arguments", "")
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            args = {}
+                    pr_tracker.call(call_id, tool, args)
 
                     # Detect file writes from exec_command arguments
                     if tool == "exec_command":
@@ -2687,8 +2650,6 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                                 pass
                         if isinstance(args, dict):
                             cmd = args.get("cmd") or ""
-                            if isinstance(cmd, str) and _has_pr_create_command(cmd):
-                                pr_create_calls.add(call_id)
                             _detect_codex_shell_file_writes(
                                 cmd,
                                 tool_name="exec_command",
@@ -2715,6 +2676,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
 
                 exec_input = payload.get("input", "") or ""
                 if isinstance(exec_input, str):
+                    pr_tracker.exec(call_id, exec_input)
                     for cmd_match in re.finditer(
                         r'tools\.exec_command\s*\(\s*[^)]*?(?:"cmd"|\bcmd)\s*:\s*("(?:[^"\\]|\\.)*")',
                         exec_input,
@@ -2723,10 +2685,6 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                             cmd = json.loads(cmd_match.group(1))
                         except (json.JSONDecodeError, ValueError):
                             continue
-                        if exec_input.count("tools.exec_command") == 1 and _has_pr_create_command(
-                            cmd
-                        ):
-                            pr_create_calls.add(call_id)
                         _detect_codex_shell_file_writes(
                             cmd,
                             tool_name="exec",
@@ -2738,37 +2696,22 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                         )
 
             elif payload_type == "function_call_output":
-                output = _codex_output_text(payload.get("output"))
                 call_id = payload.get("call_id", "")
                 tool_name = call_id_to_name.get(call_id, "")
 
-                # Error detection from shell output. Async ``wait`` output often
-                # nests the actual command result as escaped JSON.
-                scan_output, exit_code = _codex_output_metadata(
-                    output,
-                    allow_legacy_exec_command=(tool_name in ("exec_command", "write_stdin")),
+                result = decode_codex_result(
+                    payload.get("output"),
+                    allow_legacy_shell_result=tool_name in ("exec_command", "write_stdin"),
                 )
-                if exit_code is not None and exit_code != 0:
+                scan_output = result.text
+                if tool_name in ("exec_command", "write_stdin", "wait") and (
+                    result.script_failed
+                    or result.could_not_run
+                    or result.exit_code not in (None, 0)
+                ):
                     error_count += 1
-                if call_id in pr_create_calls:
-                    poll_session_id = pr_poll_sessions.get(call_id)
-                    previous = (
-                        pr_create_sessions.get(poll_session_id, "") if poll_session_id else ""
-                    )
-                    running = re.search(r"Process running with session ID (\d+)", output)
-                    if running:
-                        pr_create_sessions[running.group(1)] = previous + "\n" + scan_output
-                    else:
-                        if poll_session_id:
-                            pr_create_sessions.pop(poll_session_id, None)
-                        if exit_code == 0:
-                            _record_created_prs(
-                                previous + "\n" + scan_output,
-                                tool_name,
-                                prs_submitted,
-                                pr_urls,
-                                detail_by_value,
-                            )
+                for created in pr_tracker.outputs(call_id, result, payload.get("output")):
+                    _record_created_prs(created, tool_name, prs_submitted, pr_urls, detail_by_value)
 
                 # Git commit detection from shell output. Codex uses a persistent
                 # shell session: an initial exec_command spawns the shell, and
@@ -2799,33 +2742,20 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                 tool_name = call_id_to_name.get(call_id, "")
 
                 if tool_name == "exec":
-                    output = _codex_output_text(payload.get("output"))
-
-                    # Error detection from shell output
-                    scan_output, exit_code = _codex_output_metadata(output)
-                    if exit_code is not None and exit_code != 0:
+                    result = decode_codex_result(
+                        payload.get("output"), allow_legacy_shell_result=False
+                    )
+                    scan_output = result.text
+                    if (
+                        result.script_failed
+                        or result.could_not_run
+                        or result.exit_code not in (None, 0)
+                    ):
                         error_count += 1
-                    elif call_id in pr_create_calls:
-                        if exit_code == 0:
-                            _record_created_prs(
-                                scan_output, tool_name, prs_submitted, pr_urls, detail_by_value
-                            )
-                        elif exit_code is None:
-                            # A single structured shell result can hand its live
-                            # session to later read-only write_stdin polls.
-                            header = _CODEX_SCRIPT_WRAPPER_HEADER_RE.match(output)
-                            if header:
-                                try:
-                                    result = json.loads(output[header.end() :])
-                                except ValueError:
-                                    result = None
-                                if (
-                                    isinstance(result, dict)
-                                    and result.get("exit_code") is None
-                                    and type(result.get("session_id")) is int
-                                    and isinstance(result.get("output"), str)
-                                ):
-                                    pr_create_sessions[str(result["session_id"])] = result["output"]
+                    for created in pr_tracker.outputs(call_id, result, payload.get("output")):
+                        _record_created_prs(
+                            created, tool_name, prs_submitted, pr_urls, detail_by_value
+                        )
 
                     for commit_match in _iter_commit_matches(scan_output):
                         commit_hash = commit_match.group(1)
@@ -3929,7 +3859,59 @@ def extract_usage_grok(msgs: list[dict]) -> dict:
     return result
 
 
-def extract_from_path(jsonl_path: Path) -> dict:
+def _without_inherited_responses(transcripts: list[list[dict]]) -> list[list[dict]]:
+    """Drop Claude responses that an earlier transcript in the list already has.
+
+    A forked child starts with its parent's last response, under the same
+    message id. Counted in both, its usage and tool calls would be doubled.
+    The replay also carries user rows with the parent's timestamps (those
+    before the last replayed response, and results of replayed calls); kept,
+    they would stretch the child's own timing back into the parent's run.
+    """
+    seen: set[str] = set()
+    result = []
+    for rows in transcripts:
+        ids: set[str] = set()
+        replayed: list[int] = []
+        calls: set[str] = set()
+        for index, row in enumerate(rows):
+            message = row.get("message") if row.get("type") == "assistant" else None
+            message_id = message.get("id") if isinstance(message, dict) else None
+            if isinstance(message_id, str) and message_id:
+                if message_id in seen:
+                    replayed.append(index)
+                    calls |= {
+                        str(b.get("id")) for b in _blocks(message) if b.get("type") == "tool_use"
+                    }
+                else:
+                    ids.add(message_id)
+        end = replayed[-1] if replayed else -1
+        result.append(
+            [
+                row
+                for index, row in enumerate(rows)
+                if index not in replayed
+                and not (
+                    row.get("type") == "user"
+                    and (
+                        index < end
+                        or any(
+                            str(b.get("tool_use_id")) in calls for b in _blocks(row.get("message"))
+                        )
+                    )
+                )
+            ]
+        )
+        seen |= ids
+    return result
+
+
+def _blocks(message: object) -> list[dict]:
+    content = message.get("content") if isinstance(message, dict) else None
+    return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+
+
+def extract_from_path(jsonl_path: Path, *, comparison: bool = False) -> dict:
     """Parse trajectory and return signals + grade in one call.
 
     Auto-detects format: gptme, Claude Code, Codex, Copilot, Grok Build, or Pi.
@@ -3951,6 +3933,7 @@ def extract_from_path(jsonl_path: Path) -> dict:
     msgs = parse_trajectory(jsonl_path)
     parent_msgs = list(msgs)
     subagent_msgs: list[list[dict]] = []
+    comparison_children: list[tuple[str, list[dict]]] = []
     child_specs: list = []
     # Include subagent records so their tool calls and file writes count toward
     # the parent session (trajectory attribution, item 1). Keep each transcript
@@ -3973,7 +3956,9 @@ def extract_from_path(jsonl_path: Path) -> dict:
                 continue
             # Separately discovered sessions (CC teammates, agy child brains)
             # feed subagent_summary only, matching the Codex rollout contract so
-            # fleet totals do not double-count their tokens or deliverables.
+            # fleet totals do not double-count their tokens or deliverables. A
+            # comparison takes them too: it drops the separately imported record.
+            comparison_children.append((str(sub_file.resolve()), child_msgs))
             if not meta.get("standalone_session"):
                 subagent_msgs.append(child_msgs)
                 msgs.extend(child_msgs)
@@ -4083,10 +4068,34 @@ def extract_from_path(jsonl_path: Path) -> dict:
                 # with retained children): no byte metrics means ``parent_usage``
                 # is ``{}`` and the child's model/served identity would leak.
                 usage.pop(key, None)
+    comparison_result: dict = {}
+    if comparison and fmt in {"gptme", "claude_code", "codex"}:
+        from .comparison import extract_comparison_metrics
+
+        try:
+            comparison_harness = {"claude_code": "claude-code"}.get(fmt, fmt)
+            comparison_msgs = [parent_msgs, *(child for _, child in comparison_children)]
+            if fmt == "claude_code":
+                comparison_msgs = _without_inherited_responses(comparison_msgs)
+            comparison_metrics = extract_comparison_metrics(comparison_msgs[0], comparison_harness)
+            comparison_metrics["embedded_children"] = [
+                {
+                    **extract_comparison_metrics(child_msgs, comparison_harness),
+                    "trajectory_path": child_path,
+                }
+                for child_msgs, (child_path, _) in zip(comparison_msgs[1:], comparison_children)
+            ]
+            comparison_result["comparison_metrics"] = comparison_metrics
+        except Exception as exc:
+            # An optional report must not cost the record its ordinary signals.
+            logging.getLogger(__name__).warning(
+                "comparison metrics failed for %s: %s", jsonl_path, exc
+            )
     inferred_category = infer_category(signals)
     grade = grade_signals(signals, category=inferred_category)
     result: dict = {
         **signals,
+        **comparison_result,
         "format": fmt,
         "productive": is_productive(signals),
         "grade": round(grade, 4),

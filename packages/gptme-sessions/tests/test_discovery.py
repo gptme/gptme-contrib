@@ -156,7 +156,7 @@ def test_parse_gptme_config_full(tmp_path: Path) -> None:
 
 def test_parse_gptme_config_missing(tmp_path: Path) -> None:
     result = parse_gptme_config(tmp_path)
-    assert result == {"model": "", "workspace": "", "interactive": True}
+    assert result == {"model": "", "workspace": "", "interactive": True, "run_kind": ""}
 
 
 def test_parse_gptme_config_minimal(tmp_path: Path) -> None:

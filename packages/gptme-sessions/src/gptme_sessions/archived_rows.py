@@ -133,26 +133,32 @@ def carry_over(conn: sqlite3.Connection, carry: Path) -> int:
         conn.execute("ATTACH DATABASE ? AS old", (str(carry),))
         try:
             gone = _gone(p for (p,) in conn.execute("SELECT path FROM old.sessions"))
-            conn.execute("CREATE TEMP TABLE gone (path TEXT PRIMARY KEY)")
-            keys = "SELECT key FROM old.sessions WHERE path IN (SELECT path FROM temp.gone)"
+            # One statement per session: ``turn_rows`` has an insert trigger, so
+            # SQLite first collects all rows of an INSERT ... SELECT in a temp
+            # table, and the writer keeps those in memory. In a single statement
+            # that is the text of every archived session at once.
+            by_key = "session_key = (SELECT key FROM old.sessions WHERE path = ?)"
             where = {
-                "sessions": "path IN (SELECT path FROM temp.gone)",
-                "turn_rows": f"session_key IN ({keys})",
-                "session_refs": f"session_key IN ({keys})",
-                "files": "path IN (SELECT path FROM temp.gone)",
+                "sessions": "path = ?",
+                "turn_rows": by_key,
+                "session_refs": by_key,
+                "files": "path = ?",
             }
             with conn:
-                conn.executemany("INSERT INTO temp.gone VALUES (?)", [(p,) for p in gone])
                 for table in _CARRIED:
                     new_cols = [r[1] for r in conn.execute(f"PRAGMA main.table_info({table})")]
                     old_cols = {r[1] for r in conn.execute(f"PRAGMA old.table_info({table})")}
                     cols = ", ".join(c for c in new_cols if c in old_cols)
-                    conn.execute(
+                    conn.executemany(
                         f"INSERT INTO main.{table} ({cols}) SELECT {cols} FROM old.{table}"  # noqa: S608
-                        f" WHERE {where[table]}"
+                        f" WHERE {where[table]}",
+                        [(p,) for p in gone],
                     )
+                # In the same transaction: a run killed before the re-read is done
+                # no longer has the parked index to tell it that one is due.
+                if gone:
+                    mark_reparse_pending(conn)
             carried = len(gone)
-            conn.execute("DROP TABLE temp.gone")
         finally:
             conn.execute("DETACH DATABASE old")
     # A synchronous=NORMAL commit is not durable until a checkpoint, and the
@@ -312,15 +318,20 @@ def reparse(
     known: Mapping[str, Fingerprint],
     sealed: Sealed,
     only: Collection[str] | None = None,
-) -> tuple[int, set[str]]:
+) -> int:
     """Re-read carried archived sessions from their bundles, so they follow the
     current parser. A session whose member no longer verifies keeps its carried
     rows, and so does an agy session with a companion, whose two files the
     parser only reads from disk.
 
-    With *only*, just those sessions. Returns the number re-read and the sessions
-    to retry later: no bundle in *sealed* holds them, or the member did not verify
-    or did not parse. The agy case is not one: no later run could re-read it.
+    With *only*, just those sessions. Returns the number re-read. Sessions to
+    retry later are left marked as pending: no bundle in *sealed* holds them, or
+    the member did not verify or did not parse. The agy case is not one: no later
+    run could re-read it.
+
+    Commits after every bundle, with the sessions still to do in the pending mark.
+    Re-reading a large archive takes hours, and a run that is killed part-way must
+    neither start over nor forget the rest.
     """
     wanted: dict[Path, dict[str, str]] = {}
     by_member: dict[tuple[Path, str], tuple[str, str, SealedMember]] = {}
@@ -338,6 +349,7 @@ def reparse(
         elif not found:
             unreadable.add(path)  # its bundle may be in a directory not named this time
     done = 0
+    todo = {path for path, _, _ in by_member.values()}
     for bundle, expected in wanted.items():
         read: set[str] = set()
         for arcname, data in iter_verified(bundle, expected):
@@ -370,7 +382,19 @@ def reparse(
                 )
                 unreadable.add(path)
         unreadable.update(by_member[(bundle, name)][0] for name in set(expected) - read)
-    return done, unreadable
+        todo.difference_update(by_member[(bundle, name)][0] for name in expected)
+        _save_pending(conn, todo | unreadable)
+    if not wanted:
+        _save_pending(conn, unreadable)
+    return done
+
+
+def _save_pending(conn: sqlite3.Connection, paths: Collection[str]) -> None:
+    if paths:
+        mark_reparse_pending(conn, paths)
+    else:
+        conn.execute("DELETE FROM meta WHERE key = ?", (REPARSE_PENDING,))
+    conn.commit()
 
 
 _RefKey = tuple[object, ...]

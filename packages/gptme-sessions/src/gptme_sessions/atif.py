@@ -12,7 +12,10 @@ implementation of the same grouping and linking rules.
 
 - Tool call grouping: consecutive tool-call NormalizedMessages from the same
   assistant turn are merged onto one ATIF step. Text + tools from the same turn
-  are merged when the text comes immediately before the tool calls.
+  are merged when the text comes immediately before the tool calls. A call that
+  follows a tool result starts a new step: the model sees a result only in its
+  next turn. Fragments of one source record (``usage_carried``) stay together,
+  because a harness can log a result before the rest of the turn.
 - Call ID linking: tool_call_id is authoritative; duplicate call IDs raise
   ValueError rather than guessing which invocation owns a result. Unlinked
   results attach to the latest tool-owning step, or the latest text step if
@@ -86,6 +89,19 @@ def _accumulate_metrics(step: dict[str, Any], usage: dict[str, Any]) -> None:
         step["metrics"] = metrics
 
 
+def _changes_model(step_model: str | None, message_model: str | None, has_calls: bool) -> bool:
+    """Whether a message was written by another model than its open step.
+
+    A message with no model after a modelled step is a change too: the step's
+    model is not recorded for it (a command the user ran), so it must not join.
+    So is a modelled message after calls that carry no model: the model did not
+    make those calls.
+    """
+    if step_model:
+        return step_model != message_model
+    return has_calls and bool(message_model)
+
+
 def _new_agent_step(step_id: int, content: str, timestamp: str | None) -> dict[str, Any]:
     step: dict[str, Any] = {"step_id": step_id, "source": "agent", "message": content}
     if timestamp:
@@ -135,6 +151,8 @@ def session_transcript_to_atif(
     implicit_target: dict[str, Any] | None = None
     # Accumulator for the current agent turn (text + tool calls).
     pending: dict[str, Any] | None = None
+    # A tool result came in after the pending step was opened.
+    pending_has_result = False
 
     def _flush_pending() -> None:
         nonlocal pending
@@ -146,7 +164,8 @@ def session_transcript_to_atif(
     def _new_pending(
         content: str, timestamp: str | None, *, update_implicit: bool = True
     ) -> dict[str, Any]:
-        nonlocal implicit_target
+        nonlocal implicit_target, pending_has_result
+        pending_has_result = False
         step = _new_agent_step(len(steps) + 1, content, timestamp)
         if update_implicit:
             implicit_target = step
@@ -154,9 +173,18 @@ def session_transcript_to_atif(
 
     for msg in transcript.messages:
         role = msg.role
+        if (
+            role == "assistant"
+            and pending
+            and _changes_model(
+                pending.get("model_name"), msg.model, bool(pending.get("tool_calls"))
+            )
+        ):
+            _flush_pending()
 
         # ---- Tool result -----------------------------------------------
         if role == "tool_result":
+            pending_has_result = True
             call_id = msg.tool_call_id
             # Explicit call-ID → look up the registered step.
             # No call-ID → use the implicit target (cleared by prior explicit result).
@@ -183,6 +211,8 @@ def session_transcript_to_atif(
 
         # ---- Tool-call assistant message --------------------------------
         if role == "assistant" and msg.tool_name:
+            if pending_has_result and not msg.usage_carried:
+                _flush_pending()
             if pending is None:
                 # Start a new agent turn. Native tool-call formats emit the
                 # assistant text and the call in one message, so seed the step
@@ -213,6 +243,8 @@ def session_transcript_to_atif(
             )
             if msg.usage:
                 _accumulate_metrics(pending, msg.usage)
+            if msg.model:
+                pending["model_name"] = msg.model
             # A new call opens its own implicit result window, even when text
             # or an explicitly linked result previously changed the target.
             implicit_target = pending
@@ -244,11 +276,20 @@ def session_transcript_to_atif(
                 _flush_pending()
                 pending = _new_pending(msg.content, msg.timestamp, update_implicit=False)
             else:
-                pending = _new_pending(msg.content, msg.timestamp)
+                # Also reached after a model-change flush: keep a tool step that
+                # still owns ID-less results.
+                pending = _new_pending(
+                    msg.content,
+                    msg.timestamp,
+                    update_implicit=implicit_target is None
+                    or not implicit_target.get("tool_calls"),
+                )
             if msg.is_reasoning:
                 pending.setdefault("extra", {})["is_reasoning"] = True
             if msg.usage:
                 _accumulate_metrics(pending, msg.usage)
+            if msg.model:
+                pending["model_name"] = msg.model
             continue
 
         # ---- User / system messages ------------------------------------
@@ -335,22 +376,23 @@ def _accumulate_v2_metrics(cur: dict[str, Any], usage: dict[str, Any]) -> None:
     ``cache_read_tokens`` / ``cache_write_tokens``. Unknown costs stay absent
     (never fabricated as 0.0).
     """
-    inp = int(cur.get("input_tokens") or 0) + int(usage.get("input_tokens") or 0)
-    cache_read = int(usage.get("cache_read_tokens") or 0)
-    cache_write = int(usage.get("cache_creation_tokens") or usage.get("cache_write_tokens") or 0)
-    inp += cache_read + cache_write
-    out = int(cur.get("output_tokens") or 0) + int(usage.get("output_tokens") or 0)
-    total_read = int(cur.get("cache_read_tokens") or 0) + cache_read
-    total_write = int(cur.get("cache_write_tokens") or 0) + cache_write
-
-    if inp:
-        cur["input_tokens"] = inp
-    if out:
-        cur["output_tokens"] = out
-    if total_read:
-        cur["cache_read_tokens"] = total_read
-    if total_write:
-        cur["cache_write_tokens"] = total_write
+    cache_write = usage.get("cache_creation_tokens")
+    if cache_write is None:
+        cache_write = usage.get("cache_write_tokens")
+    parts = (usage.get("input_tokens"), usage.get("cache_read_tokens"), cache_write)
+    counts = {
+        "input_tokens": sum(int(p) for p in parts if p is not None)
+        if any(p is not None for p in parts)
+        else None,
+        "output_tokens": usage.get("output_tokens"),
+        "cache_read_tokens": usage.get("cache_read_tokens"),
+        "cache_write_tokens": cache_write,
+        "reasoning_tokens": usage.get("reasoning_tokens"),
+    }
+    # A recorded zero is kept; a counter the harness did not report stays absent.
+    for key, count in counts.items():
+        if count is not None:
+            cur[key] = int(cur.get(key) or 0) + int(count)
 
     cost = usage.get("cost")
     if cost is None:
@@ -360,6 +402,25 @@ def _accumulate_v2_metrics(cur: dict[str, Any], usage: dict[str, Any]) -> None:
         cur.pop("cost_usd", None)
     elif not cur.get("_cost_incomplete"):
         cur["cost_usd"] = float(cur.get("cost_usd") or 0.0) + float(cost)
+
+
+# Harness words for why the context was compacted -> ATIF ``CompactionTrigger``.
+_COMPACTION_TRIGGERS = {"auto": "limit"}
+
+
+def _compaction_v2(info: dict[str, Any]) -> dict[str, Any]:
+    """Map a message's ``compaction`` annotation to ATIF ``CompactionInfo``.
+
+    A summary that is its own message stays in the step's content only.
+    """
+    out: dict[str, Any] = {"boundary": "replace"}
+    trigger = info.get("trigger")
+    if trigger:
+        out["trigger"] = _COMPACTION_TRIGGERS.get(trigger, trigger)
+    for key in ("tokens_before", "tokens_after", "summary"):
+        if info.get(key) is not None:
+            out[key] = info[key]
+    return out
 
 
 def session_transcript_to_atif_v2(
@@ -385,6 +446,7 @@ def session_transcript_to_atif_v2(
         Two tool invocations share a source call ID.
     """
     _, v2 = _import_atif_v2()
+    from atif.normalization import BuiltinActionNormalizer  # type: ignore[import-not-found]
 
     raw_steps: list[dict[str, Any]] = []
     source_call_ids = {msg.tool_call_id for msg in transcript.messages if msg.tool_call_id}
@@ -400,6 +462,8 @@ def session_transcript_to_atif_v2(
     implicit_target: dict[str, Any] | None = None
     # Pending agent step accumulator.
     pending: dict[str, Any] | None = None
+    # A tool result came in after the pending step was opened.
+    pending_has_result = False
 
     def _flush_pending() -> None:
         nonlocal pending
@@ -408,11 +472,10 @@ def session_transcript_to_atif_v2(
         raw_steps.append(pending)
         pending = None
 
-    def _new_pending(timestamp: str | None, *, update_implicit: bool = True) -> dict[str, Any]:
-        nonlocal implicit_target
+    def _new_step(source: str, timestamp: str | None) -> dict[str, Any]:
         step: dict[str, Any] = {
             "step_id": len(raw_steps) + 1,
-            "source": "agent",
+            "source": source,
             "content": [],
             "actions": [],
             "metrics": {},
@@ -420,6 +483,12 @@ def session_transcript_to_atif_v2(
         }
         if timestamp:
             step["start_time"] = timestamp
+        return step
+
+    def _new_pending(timestamp: str | None, *, update_implicit: bool = True) -> dict[str, Any]:
+        nonlocal implicit_target, pending_has_result
+        pending_has_result = False
+        step = _new_step("agent", timestamp)
         if update_implicit:
             implicit_target = step
         return step
@@ -433,6 +502,11 @@ def session_transcript_to_atif_v2(
             action["error"] = {"message": text}
         if ts:
             action["end_time"] = ts
+
+    def _set_approval(action: dict[str, Any], msg: Any) -> None:
+        # ATIF requires both; a decision with no known authority is not guessed.
+        if msg.approval and {"decision", "authority"} <= msg.approval.keys():
+            action["approval"] = dict(msg.approval)
 
     # Results with no owning step (truncated log start, or after a user/system turn).
     orphan_observations: list[dict[str, Any]] = []
@@ -453,8 +527,27 @@ def session_transcript_to_atif_v2(
     for msg in transcript.messages:
         role = msg.role
 
+        compaction = msg.compaction or {}
+        boundaries = list(compaction.get("earlier", []))
+        if msg.compaction is not None and not compaction.get("is_summary"):
+            boundaries.append(compaction)
+        for info in boundaries:
+            # Nothing in the transcript stands for this compaction: give it a step.
+            _flush_pending()
+            implicit_target = None
+            boundary = _new_step("system", msg.timestamp)
+            boundary["compaction"] = _compaction_v2(info)
+            raw_steps.append(boundary)
+        if (
+            role == "assistant"
+            and pending
+            and _changes_model(pending.get("model"), msg.model, bool(pending["actions"]))
+        ):
+            _flush_pending()
+
         # ---- Tool result -----------------------------------------------
         if role == "tool_result":
+            pending_has_result = True
             call_id = msg.tool_call_id
             result_text = msg.tool_result if msg.tool_result is not None else msg.content
             if call_id:
@@ -463,6 +556,7 @@ def session_transcript_to_atif_v2(
                     _append_output(
                         action, result_text, is_error=bool(msg.is_error), ts=msg.timestamp
                     )
+                    _set_approval(action, msg)
                 else:
                     # The call was never parsed or fell outside a truncated log window.
                     _record_unlinked(implicit_target, msg, result_text)
@@ -487,12 +581,15 @@ def session_transcript_to_atif_v2(
                     is_error=bool(msg.is_error),
                     ts=msg.timestamp,
                 )
+                _set_approval(unanswered[0], msg)
             else:
                 _record_unlinked(implicit_target, msg, result_text)
             continue
 
         # ---- Tool-call assistant message --------------------------------
         if role == "assistant" and msg.tool_name:
+            if pending_has_result and not msg.usage_carried:
+                _flush_pending()
             if pending is None:
                 pending = _new_pending(msg.timestamp)
             if msg.content:
@@ -521,6 +618,8 @@ def session_transcript_to_atif_v2(
 
             if not msg.usage_carried:
                 _accumulate_v2_metrics(pending["metrics"], msg.usage or {})
+            if msg.model:
+                pending["model"] = msg.model
             implicit_target = pending
             continue
 
@@ -540,7 +639,12 @@ def session_transcript_to_atif_v2(
                     update_implicit=implicit_target is None or not implicit_target["actions"],
                 )
             elif pending is None:
-                pending = _new_pending(msg.timestamp)
+                # Also reached after a model-change flush: keep a tool step that
+                # still owns ID-less results.
+                pending = _new_pending(
+                    msg.timestamp,
+                    update_implicit=implicit_target is None or not implicit_target["actions"],
+                )
             elif msg.timestamp and "start_time" not in pending:
                 pending["start_time"] = msg.timestamp
 
@@ -554,6 +658,8 @@ def session_transcript_to_atif_v2(
 
             if not msg.usage_carried:
                 _accumulate_v2_metrics(pending["metrics"], msg.usage or {})
+            if msg.model:
+                pending["model"] = msg.model
             continue
 
         # ---- User / system messages ------------------------------------
@@ -561,29 +667,25 @@ def session_transcript_to_atif_v2(
         implicit_target = None
 
         source = "user" if role == "user" else "system"
-        step_dict: dict[str, Any] = {
-            "step_id": len(raw_steps) + 1,
-            "source": source,
-            "content": [{"type": "text", "text": msg.content}] if msg.content else [],
-            "actions": [],
-            "metrics": {},
-            "extensions": {},
-        }
-        if msg.timestamp:
-            step_dict["start_time"] = msg.timestamp
+        step_dict = _new_step(source, msg.timestamp)
+        if msg.content:
+            step_dict["content"].append({"type": "text", "text": msg.content})
+        if msg.compaction is not None and msg.compaction.get("is_summary"):
+            step_dict["compaction"] = _compaction_v2(msg.compaction)
+        if msg.usage:
+            # Writing a compaction summary is a billed model call.
+            _accumulate_v2_metrics(step_dict["metrics"], msg.usage)
         raw_steps.append(step_dict)
 
     _flush_pending()
 
     # Build official v2 Step models and roll up FinalMetrics.
     steps = []
-    tot_in = 0
-    tot_out = 0
-    tot_read = 0
-    tot_write = 0
+    totals: dict[str, int] = {}
     tot_cost: float | None = None
     cost_complete = True
     has_any_metrics = False
+    normalizer = BuiltinActionNormalizer()
 
     for rs in raw_steps:
         step_kwargs: dict[str, Any] = {
@@ -595,16 +697,23 @@ def session_transcript_to_atif_v2(
         if rs["content"]:
             step_kwargs["content"] = [v2.ContentPart.model_validate(c) for c in rs["content"]]
         if rs["actions"]:
-            step_kwargs["actions"] = [v2.Action.model_validate(a) for a in rs["actions"]]
+            actions = [v2.Action.model_validate(a) for a in rs["actions"]]
+            for action in actions:
+                # Derived from name and arguments, which stay as recorded.
+                action.canonical = normalizer.normalize(action)
+            step_kwargs["actions"] = actions
+        if rs.get("model"):
+            step_kwargs["model"] = v2.ModelMetadata(name=rs["model"])
+        if rs.get("compaction"):
+            step_kwargs["compaction"] = v2.CompactionInfo(**rs["compaction"])
         if rs["metrics"]:
             m = dict(rs["metrics"])
             if m.pop("_cost_incomplete", False) or "cost_usd" not in m:
                 cost_complete = False
             has_any_metrics = has_any_metrics or bool(m)
-            tot_in += int(m.get("input_tokens") or 0)
-            tot_out += int(m.get("output_tokens") or 0)
-            tot_read += int(m.get("cache_read_tokens") or 0)
-            tot_write += int(m.get("cache_write_tokens") or 0)
+            for key, count in m.items():
+                if key.endswith("_tokens"):
+                    totals[key] = totals.get(key, 0) + count
             if "cost_usd" in m:
                 tot_cost = (tot_cost or 0.0) + float(m["cost_usd"])
             if m:
@@ -633,17 +742,14 @@ def session_transcript_to_atif_v2(
         traj_kwargs["notes"] = notes
     if has_any_metrics:
         fm_kwargs: dict[str, Any] = {"total_steps": len(steps)}
-        if tot_in:
-            fm_kwargs["total_input_tokens"] = tot_in
-        if tot_out:
-            fm_kwargs["total_output_tokens"] = tot_out
-        if tot_read:
-            fm_kwargs["total_cache_read_tokens"] = tot_read
-        if tot_write:
-            fm_kwargs["total_cache_write_tokens"] = tot_write
+        fm_kwargs.update({f"total_{key}": count for key, count in totals.items()})
         if cost_complete and tot_cost is not None:
             fm_kwargs["total_cost_usd"] = tot_cost
         traj_kwargs["final_metrics"] = v2.FinalMetrics(**fm_kwargs)
+
+    if transcript.parent_session_id:
+        traj_kwargs["parent_trajectory_id"] = transcript.parent_session_id
+        traj_kwargs["parent_reason"] = transcript.parent_reason
 
     # No trajectory_path: it names the user and folders, and exports get shared.
     traj_ext: dict[str, Any] = {}

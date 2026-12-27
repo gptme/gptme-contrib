@@ -315,11 +315,26 @@ def format_turn_message(turn: int, max_turns: int = MAX_TURNS) -> str:
     return f"\n\n[Turn {turn}/{max_turns}] You have {remaining} turns remaining."
 
 
+def _cap_error(detail: str, max_lines: int = 20) -> str:
+    """Cap an error blob: one 'Permission denied' line per entry can be thousands."""
+    lines = detail.splitlines()
+    if len(lines) > max_lines:
+        return "\n".join(
+            lines[:max_lines] + [f"... ({len(lines) - max_lines} more lines)"]
+        )
+    return detail
+
+
 def format_analyse_tree(entries: list[dict]) -> str:
     """Format directory listing entries as a tree."""
     lines = []
     for entry in entries:
         indent = "  " * entry.get("depth", 0)
+        if entry["type"] == "error":
+            error_msg = entry.get("error")
+            suffix = f": {error_msg}" if error_msg else ""
+            lines.append(f"{indent}- [E] {entry['name']}{suffix}")
+            continue
         marker = "[D]" if entry["type"] == "dir" else "[F]"
         lines.append(f"{indent}- {marker} {entry['name']}")
     return "\n".join(lines)
@@ -375,7 +390,16 @@ class LocalProvider:
                     else Path(".")
                 )
                 result = subprocess.run(
-                    ["git", "grep", "-n", "--no-color", pattern, "--", str(rel_path)],
+                    [
+                        "git",
+                        "grep",
+                        "-n",
+                        "--no-color",
+                        "-e",
+                        pattern,
+                        "--",
+                        str(rel_path),
+                    ],
                     capture_output=True,
                     text=True,
                     cwd=self.repo_root,
@@ -387,17 +411,44 @@ class LocalProvider:
                 for exc in DEFAULT_EXCLUDES:
                     exclude_args.extend(["--glob", f"!{exc}"])
                 result = subprocess.run(
-                    ["rg", "--line-number", "--no-heading", pattern, str(search_path)]
+                    [
+                        "rg",
+                        "--line-number",
+                        "--no-heading",
+                        "-e",
+                        pattern,
+                        str(search_path),
+                    ]
                     + exclude_args,
                     capture_output=True,
                     text=True,
                     timeout=30,
                 )
 
+            # git grep exits 1 for "no matches" and >1 for a real error (e.g. an
+            # invalid pattern); ripgrep exits 1 for "no matches" and 2 for an
+            # error. A child killed by a signal reports a negative code (-9, -11).
+            # Returning [] for an error reads as "the string is absent".
             lines = result.stdout.strip().split("\n") if result.stdout.strip() else []
             # Limit output to prevent token explosion
             if len(lines) > 100:
                 lines = lines[:100] + [f"... ({len(lines) - 100} more matches)"]
+
+            if result.returncode not in (0, 1):
+                detail = _cap_error(
+                    result.stderr.strip() or f"search failed (exit {result.returncode})"
+                )
+                if not lines:
+                    # No hits and a failed search: a bad pattern, a killed child
+                    # or an unreadable tree. None of those is "the string is
+                    # absent", so say the result is unknown and don't guess why.
+                    return {
+                        "lines": [],
+                        "error": f"search failed, results unknown: {detail}",
+                    }
+                # Keep the matches, but say the search did not complete: an
+                # unreadable path or a killed child means some hits are missing.
+                return {"lines": lines, "error": f"search incomplete: {detail}"}
             return {"lines": lines}
         except subprocess.TimeoutExpired:
             return {"lines": [], "error": "Search timed out"}
@@ -466,7 +517,20 @@ class LocalProvider:
             return [{"name": path, "path": path, "type": "error", "depth": 0}]
 
         entries: list[dict] = []
-        pattern_re = re.compile(pattern) if pattern else None
+        pattern_re: re.Pattern | None = None
+        if pattern:
+            try:
+                pattern_re = re.compile(pattern)
+            except re.error as e:
+                return [
+                    {
+                        "name": path,
+                        "path": path,
+                        "type": "error",
+                        "depth": 0,
+                        "error": f"Invalid regex pattern: {e}",
+                    }
+                ]
 
         # For git repos, use git ls-files to only show tracked files
         if self._is_git_repo:
@@ -734,7 +798,10 @@ def warp_grep_search(
         for call in tool_calls:
             if call.name == "grep":
                 r = provider.grep(call.arguments["pattern"], call.arguments["path"])
-                output = r.get("error") or "\n".join(r["lines"]) or "no matches"
+                if r.get("error") and r.get("lines"):
+                    output = "\n".join(r["lines"]) + "\n\n" + r["error"]
+                else:
+                    output = r.get("error") or "\n".join(r["lines"]) or "no matches"
             elif call.name == "read":
                 r = provider.read(
                     call.arguments["path"],

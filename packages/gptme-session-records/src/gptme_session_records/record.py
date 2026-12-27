@@ -13,6 +13,16 @@ from typing import Any
 
 from gptme_sessions.agy import native_full_companion
 from .deliverables import looks_like_sha
+from .grade_history import (
+    DIM_ALIGNMENT,
+    DIM_OUTCOME,
+    DIM_PRODUCTIVITY,
+    KIND_EXTRACTOR,
+    KIND_JUDGE,
+    GradeEvent,
+    extractor_version,
+    judge_version,
+)
 
 # Harm category taxonomy (idea #191 — ESRRSim-inspired, 7×~3 subcategories).
 # See knowledge/technical-designs/dual-rubric-harm-category-taxonomy.md.
@@ -667,11 +677,21 @@ class SessionRecord:
     # written back with a made-up id and a "now" timestamp. In-memory only:
     # never serialized, never read from input.
     _store_invented: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    # Grades computed since the record was loaded or built, not yet in the
+    # grade history. ``SessionStore`` flushes them on append/rewrite.
+    # In-memory only: never serialized.
+    _grade_events: list[GradeEvent] = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
     # Raw wire values that this reader cannot represent in the typed view,
     # paired with an independent snapshot of that view to detect edits.
     _roundtrip_fields: dict[str, tuple[Any, Any]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+
+    # Own-transcript usage, per-request pricing inputs, tool counts and quota
+    # observations for cross-harness comparison. Only ``sync --comparison`` stores them.
+    comparison_metrics: dict[str, Any] | None = None
 
     def __setattr__(self, name: str, value: Any) -> None:
         # An explicit assignment, including None -> None, supersedes an opaque
@@ -764,8 +784,56 @@ class SessionRecord:
             self.dropout_reason = None
             self.dropout_depth = None
 
+    def record_grade(
+        self,
+        dimension: str,
+        value: float | str,
+        *,
+        producer_kind: str,
+        producer_version: str,
+        model: str | None = None,
+        prior: float | str | None = None,
+    ) -> None:
+        """Queue a computed grade for the grade history.
+
+        Call this before overwriting the stored value and pass the old one as
+        ``prior``, so a first overwrite keeps it as an "unknown version" row.
+        """
+        revision = None
+        if self.trajectory_path:
+            revision = trajectory_revision_for(Path(self.trajectory_path))
+        self._grade_events.append(
+            GradeEvent(
+                session_id=self.session_id,
+                dimension=dimension,
+                value=value,
+                producer_kind=producer_kind,
+                producer_version=producer_version,
+                model=model,
+                transcript_revision=revision,
+                prior=prior,
+            )
+        )
+
+    def record_outcome(self, outcome: str) -> None:
+        """Queue the extractor's outcome for this record (see :meth:`record_grade`)."""
+        self.record_grade(
+            DIM_OUTCOME,
+            outcome,
+            producer_kind=KIND_EXTRACTOR,
+            producer_version=extractor_version(),
+            prior=self.outcome if self.outcome != "unknown" else None,
+        )
+
     def set_productivity_grade(self, score: float) -> None:
         """Store the productivity dimension alongside the legacy scalar field."""
+        self.record_grade(
+            DIM_PRODUCTIVITY,
+            score,
+            producer_kind=KIND_EXTRACTOR,
+            producer_version=extractor_version(),
+            prior=self.grades.get(DIM_PRODUCTIVITY, self.trajectory_grade),
+        )
         self.grades["productivity"] = score
         self.trajectory_grade = score
 
@@ -777,6 +845,14 @@ class SessionRecord:
         model: str | None = None,
     ) -> None:
         """Store the alignment dimension alongside legacy judge fields."""
+        self.record_grade(
+            DIM_ALIGNMENT,
+            score,
+            producer_kind=KIND_JUDGE,
+            producer_version=judge_version(),
+            model=model or self.llm_judge_model,
+            prior=self.grades.get(DIM_ALIGNMENT, self.llm_judge_score),
+        )
         self.llm_judge_score = score
         self.grades["alignment"] = score
         self.llm_judge_reason = reason
@@ -1091,6 +1167,7 @@ class SessionRecord:
         """
         d = asdict(self)
         d.pop("_store_invented", None)
+        d.pop("_grade_events", None)
         roundtrip = d.pop("_roundtrip_fields")
         legacy = d.pop("_legacy_fields", {}) or {}
         for k, v in legacy.items():
