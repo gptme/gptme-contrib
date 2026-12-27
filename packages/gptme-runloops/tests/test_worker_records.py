@@ -290,8 +290,9 @@ def test_post_session_record_has_the_lessons_the_hook_injected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, lessons: list[str]
 ) -> None:
     """The parent process has no $CC_SESSION_ID, so the id must be passed on."""
-    from gptme_sessions import SessionStore
-    from gptme_sessions.post_session import post_session
+    # The only test here that needs the real package: skip where it is absent.
+    SessionStore = pytest.importorskip("gptme_sessions").SessionStore
+    post_session = pytest.importorskip("gptme_sessions.post_session").post_session
 
     session_id = "4a190ae3-868a-544e-999a-ca7206e4cfcd"
     monkeypatch.delenv("CC_SESSION_ID", raising=False)
@@ -314,6 +315,36 @@ def test_post_session_record_has_the_lessons_the_hook_injected(
     )
     events = json.loads(record_file.read_text()).get("lesson_events") or []
     assert [e["lesson_name"] for e in events] == lessons
+
+
+@pytest.mark.parametrize(
+    ("harness", "passed"), [("claude-code", True), ("codex", False), ("gptme", False)]
+)
+def test_post_session_record_passes_harness_session_id_only_to_claude_code(
+    tmp_path: Path, harness: str, passed: bool
+) -> None:
+    """Other harnesses must work with a post_session that lacks the keyword."""
+    seen: list[dict[str, Any]] = []
+
+    def post_session(**kwargs: Any) -> _StubResult:
+        seen.append(kwargs)
+        return _StubResult(_StubRecord({"exit_code": kwargs["exit_code"]}), "g")
+
+    write_post_session_record(
+        tmp_path / "record.json",
+        harness=harness,
+        model="m",
+        session_id="sid",
+        exit_code=0,
+        duration_seconds=1,
+        item_timeout=900,
+        trajectory_path=None,
+        post_session=post_session,
+        make_store=StubStore,
+    )
+    assert ("harness_session_id" in seen[0]) is passed
+    if passed:
+        assert seen[0]["harness_session_id"] == "sid"
 
 
 @pytest.mark.parametrize("lock_busy_exit", [75, 76])

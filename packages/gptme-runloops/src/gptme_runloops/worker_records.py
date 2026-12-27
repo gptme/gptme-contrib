@@ -418,6 +418,13 @@ def write_post_session_record(
         return
 
     store = make_store(record_path.parent)
+    # run.sh starts Claude Code with this id, and the lesson hook names its
+    # events file after it. The parent has no $CC_SESSION_ID to fall back to.
+    # Only Claude Code gets the keyword, so other harnesses keep the old
+    # post_session signature (this package does not pin gptme-sessions).
+    extra: dict[str, str] = (
+        {"harness_session_id": session_id} if harness == "claude-code" else {}
+    )
     result = post_session(
         store=store,
         harness=harness,
@@ -431,9 +438,7 @@ def write_post_session_record(
         duration_seconds=duration_seconds,
         trajectory_path=trajectory,
         session_id=session_id,
-        # run.sh starts Claude Code with this id, and the lesson hook names its
-        # events file after it. The parent has no $CC_SESSION_ID to fall back to.
-        harness_session_id=session_id if harness == "claude-code" else None,
+        **extra,
     )
     record = finalize_post_session_record(
         result.record.to_dict(), result.grade, item_timeout
