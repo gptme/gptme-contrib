@@ -910,6 +910,9 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                                 has_thinking,
                             )
                     else:
+                        # Holds the usage of a reply that showed nothing. Before
+                        # gptme-contrib#3917 no message stood here, so ``turns``
+                        # skips it and citation numbers match that baseline.
                         emitted.append(
                             NormalizedMessage(
                                 role="assistant",

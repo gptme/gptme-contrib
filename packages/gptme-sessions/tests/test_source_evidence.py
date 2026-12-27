@@ -356,6 +356,8 @@ def test_a_reply_that_only_reasoned_does_not_move_citations(tmp_path):
 
 
 def test_an_empty_claude_code_reply_with_usage_does_not_move_citations(tmp_path):
+    # Before gptme-contrib#3917 this reader gave ["go", "needle"]; #3917 alone
+    # would make "needle" turn 2. ``turns`` restores the original numbering.
     rows = [
         _cc("user", message={"role": "user", "content": "go"}),
         _cc(
@@ -372,6 +374,14 @@ def test_an_empty_claude_code_reply_with_usage_does_not_move_citations(tmp_path)
     transcript = _read(tmp_path, "cc.jsonl", rows)
     assert [m.usage_only for m in transcript.messages] == [False, True, False]
     assert [m.content for m in transcript.turns] == ["go", "needle"]
+
+    from gptme_sessions.session_index import build_index, citable_session_id, read_turns
+
+    index = tmp_path / "index.db"
+    build_index(index, paths=[tmp_path / "cc.jsonl"])
+    cited = f"{citable_session_id(transcript, tmp_path / 'cc.jsonl')}:1"
+    _, total, turns = read_turns(cited, window=0, path=index)
+    assert (total, [t.text for t in turns]) == (2, ["needle"])
 
 
 def test_a_cut_off_gptme_reasoning_turn_stays_a_citable_turn(tmp_path):
