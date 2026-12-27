@@ -181,6 +181,12 @@ class TestGptme:
         fence = gptme_msg("assistant", "```shell\ngit commit -m x\n```")
         assert kinds(ex.feed(fence)) == [("tool", "shell"), "commit"]
 
+    def test_shell_fence_beside_a_native_call_runs_too(self):
+        # gptme's tool format parses Markdown blocks as well, and runs both.
+        content = '@shell(call_1): {"command": "ls"}\n\n```shell\ngit push\n```'
+        events = GptmeExtractor("c").feed(gptme_msg("assistant", content))
+        assert kinds(events) == [("tool", "shell"), ("tool", "shell"), "push"]
+
     def test_quoted_native_syntax_is_not_a_call(self):
         content = 'It looks like:\n```\n@shell(call_1): {"command": "git push"}\n```'
         ex = GptmeExtractor("c")
