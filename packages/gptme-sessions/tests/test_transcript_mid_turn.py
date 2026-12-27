@@ -106,3 +106,77 @@ def test_replayed_mid_turn_record_appears_once(tmp_path: Path) -> None:
     queued = {**_queued(NOTE, 2), "uuid": "u2"}
     messages = _read(tmp_path, [_user("go", 1, uuid="u1"), queued, queued])
     assert [m.mid_turn for m in messages] == [False, True]
+
+
+SESSION = "0195d898-a0a2-4477-902b-919b32d754d6"
+OTHER = "0195d898-0000-4000-8000-000000000000"
+
+
+def _recorded(uuid: str, session: str, second: int) -> dict:
+    """A queued_command row as Claude Code writes it (fields from a real transcript)."""
+    prompt = "<task-notification>\n<task-id>bvjv4nome</task-id>\n</task-notification>"
+    stamp = f"2026-12-26T10:06:{second:02}.139Z"
+    return {
+        "parentUuid": "699efb1f-138b-4998-9bd6-3cc916b05855",
+        "isSidechain": False,
+        "attachment": {
+            "type": "queued_command",
+            "prompt": prompt,
+            "source_uuid": "7928c05a-8b72-46ff-a879-696415a42a46",
+            "delivery_id": "854d2dd7-9eb4-4b80-9239-4bed6188213f",
+            "commandMode": "task-notification",
+            "origin": {"kind": "task-notification", "producer": "session-task"},
+            "rowSource": "recorded",
+            "timestamp": stamp,
+        },
+        "type": "attachment",
+        "uuid": uuid,
+        "timestamp": stamp,
+        "rendered": [{"content": f"<system-reminder>{prompt}</system-reminder>"}],
+        "renderedRole": "system",
+        "sessionId": session,
+    }
+
+
+def _resumed_file() -> list[dict]:
+    mine = _recorded("a1", SESSION, 5)
+    return [
+        _user("go", 1, uuid="u1", sessionId=SESSION),
+        _recorded("a0", OTHER, 2),  # another session's row, copied in by a resume
+        mine,
+        mine,  # replayed
+    ]
+
+
+def test_real_row_shape_in_a_resumed_file_is_read_once_per_owner(tmp_path: Path) -> None:
+    path = tmp_path / f"{SESSION}.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in _resumed_file()))
+    mine = read_transcript(path, owner=SESSION).messages
+    assert [(m.role, m.origin, m.mid_turn) for m in mine] == [
+        ("user", "human", False),
+        ("system", "task-notification", True),
+    ]
+    assert mine[1].timestamp == "2026-12-26T10:06:05.139000+00:00"
+
+
+def test_indexed_citations_count_mid_turn_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gptme_sessions import session_index
+
+    claude = tmp_path / "claude"
+    path = claude / "projects" / "-repo" / f"{SESSION}.jsonl"
+    path.parent.mkdir(parents=True)
+    rows = [{**r, "cwd": "/home/me/repo"} for r in _resumed_file() if r.get("sessionId") != OTHER]
+    rows[0]["message"]["content"] = "go " * 3000  # short files are not indexed
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    for name in ("CODEX_HOME", "GPTME_LOGS_DIR", "COPILOT_STATE_DIR", "AGY_BRAIN_DIR"):
+        (tmp_path / name).mkdir()
+        monkeypatch.setenv(name, str(tmp_path / name))
+    monkeypatch.delenv("CODEX_SESSIONS_DIR", raising=False)
+    monkeypatch.setenv("CLAUDE_HOME", str(claude))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "pi"))
+    monkeypatch.setenv("GPTME_SESSIONS_INDEX", str(tmp_path / "index" / "index.db"))
+    assert session_index.build_index().indexed == 1
+    _, found, _ = session_index.run_sql("SELECT seq, role FROM turns ORDER BY seq")
+    assert found == [(0, "user"), (1, "system")], found
