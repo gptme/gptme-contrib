@@ -22,6 +22,7 @@ from .agy import agy_model, agy_session_id
 from .cc_usage import token_counter
 from .codex_legacy import project_legacy_record, record_datetime
 from .codex_results import decode_codex_result
+from .cursor import cursor_file_id
 from .discovery import (
     extract_project,
     extract_session_name,
@@ -1970,7 +1971,7 @@ def read_transcript(
     elif fmt == "cursor":
         # A file can hold several conversations; only a lone one names the session.
         ids = {row["conversation_id"] for row in msgs}
-        session_id = ids.pop() if len(ids) == 1 else path.stem
+        session_id = ids.pop() if len(ids) == 1 else cursor_file_id(path)
     elif path.suffix == ".jsonl" and fmt == "gptme":
         session_id = path.parent.name
     else:

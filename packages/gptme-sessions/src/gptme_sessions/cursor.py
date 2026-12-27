@@ -50,8 +50,7 @@ def cursor_rows(document: dict, path: Path) -> list[dict]:
     ``conversation_id`` and ``title``. A file with several conversations keeps
     them apart by ``conversation_id``. Malformed messages are skipped.
     """
-    fallback_id = path.parent.name if path.name == "conversation.json" else path.stem
-    document_id = _label(document.get("id")) or fallback_id
+    document_id = _label(document.get("id")) or cursor_file_id(path)
     title = _label(document.get("title"))
 
     rows = []
@@ -72,6 +71,14 @@ def cursor_rows(document: dict, path: Path) -> list[dict]:
                 role = "user" if bubble.get("type") == "user" else "assistant"
                 rows.append(_row(role, content, bubble, conversation_id, name))
     return [row for row in rows if row["content"]]
+
+
+def cursor_file_id(path: Path) -> str:
+    """Name a file by its directory where every file of that kind is called the same."""
+    per_directory = (
+        path.name == "conversation.json" or path.parent.parent.name == "workspaceStorage"
+    )
+    return path.parent.name if per_directory else path.stem
 
 
 def _row(role: str, content: object, source: dict, conversation_id: str, title: str | None) -> dict:

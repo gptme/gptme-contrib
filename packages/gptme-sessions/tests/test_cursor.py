@@ -74,6 +74,18 @@ def test_workspace_history_keeps_conversations_apart(tmp_path: Path):
     assert read_transcript(path).session_id == "cursor-chat-history"
 
 
+def test_workspace_histories_have_distinct_session_ids(tmp_path: Path):
+    bubbles = [{"type": "user", "text": "Hi"}]
+    named = {"allConversations": [{"composerId": c, "bubbles": bubbles} for c in "ab"]}
+    unnamed = {"allConversations": [{"bubbles": bubbles}]}
+    storage = tmp_path / "User" / "workspaceStorage"
+    ids = [
+        read_transcript(write(storage / name / "cursor-chat-history.json", document)).session_id
+        for name, document in (("one", named), ("two", unnamed))
+    ]
+    assert ids == ["one", "two"]
+
+
 def test_malformed_messages_do_not_hide_valid_ones(tmp_path: Path):
     document = {
         "messages": [
