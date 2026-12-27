@@ -76,6 +76,30 @@ def test_load_config_directory_path_exits_cleanly(tmp_path: Path) -> None:
     assert "Failed to load config file" in buf.getvalue()
 
 
+def test_load_config_invalid_utf8_exits_cleanly(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "binary.yaml"
+    cfg_file.write_bytes(b"\xff\xfe\x00invalid")
+    console, buf = _capture_console()
+
+    with patch.object(rss_reader, "console", console):
+        with pytest.raises(SystemExit) as exc_info:
+            rss_reader.load_config(cfg_file)
+
+    assert exc_info.value.code == 1
+    assert "Failed to load config file" in buf.getvalue()
+
+
+def test_get_feeds_for_domain_numeric_domain_key_in_error_message() -> None:
+    console, buf = _capture_console()
+
+    with patch.object(rss_reader, "console", console):
+        with pytest.raises(SystemExit) as exc_info:
+            rss_reader.get_feeds_for_domain({"domains": {2600: None}}, "ai")
+
+    assert exc_info.value.code == 1
+    assert "Available domains: 2600" in buf.getvalue()
+
+
 def test_get_feeds_for_domain_null_domains_exits_cleanly() -> None:
     console, buf = _capture_console()
 
@@ -128,6 +152,13 @@ def test_get_feeds_for_domain_non_list_sources_exits_cleanly() -> None:
         "not-a-dict",
         {"name": "Only Name"},
         {"url": "https://example.com/rss"},
+        {"name": "A", "url": None},
+        {"name": "A", "url": ""},
+        {"name": "A", "url": "   "},
+        {"name": "A", "url": 123},
+        {"name": None, "url": "https://example.com/rss"},
+        {"name": ["A"], "url": "https://example.com/rss"},
+        {"name": {"a": 1}, "url": "https://example.com/rss"},
     ],
 )
 def test_get_feeds_for_domain_malformed_source_exits_cleanly(
@@ -143,6 +174,79 @@ def test_get_feeds_for_domain_malformed_source_exits_cleanly(
 
     assert exc_info.value.code == 1
     assert "Invalid source entry in domain 'ai'" in buf.getvalue()
+
+
+def test_get_feeds_for_domain_allows_numeric_source_name() -> None:
+    cfg = {
+        "domains": {
+            "security": {
+                "sources": [{"name": 2600, "url": "https://example.com/2600.xml"}]
+            }
+        }
+    }
+    assert rss_reader.get_feeds_for_domain(cfg, "security") == {
+        2600: "https://example.com/2600.xml"
+    }
+
+
+def test_keywords_null_treated_as_empty() -> None:
+    cfg = {
+        "domains": {
+            "ai": {
+                "sources": [
+                    {
+                        "name": "Example AI",
+                        "url": "https://example.com/ai.xml",
+                        "keywords": None,
+                    }
+                ]
+            }
+        }
+    }
+    assert rss_reader.get_all_tags(cfg) == {}
+    assert rss_reader.get_feeds_by_tags(cfg, ["llm"]) == {}
+    assert rss_reader.format_by_tag_groups([], cfg) == ""
+
+
+@pytest.mark.parametrize("bad_keywords", ["llm", 123, [123]])
+def test_invalid_keywords_exits_cleanly(bad_keywords: object) -> None:
+    cfg = {
+        "domains": {
+            "ai": {
+                "sources": [
+                    {
+                        "name": "Example AI",
+                        "url": "https://example.com/ai.xml",
+                        "keywords": bad_keywords,
+                    }
+                ]
+            }
+        }
+    }
+    for fn in (
+        lambda: rss_reader.get_all_tags(cfg),
+        lambda: rss_reader.get_feeds_by_tags(cfg, ["llm"]),
+        lambda: rss_reader.format_by_tag_groups([], cfg),
+    ):
+        console, buf = _capture_console()
+        with patch.object(rss_reader, "console", console):
+            with pytest.raises(SystemExit) as exc_info:
+                fn()
+        assert exc_info.value.code == 1
+        assert "Invalid 'keywords' for source 'Example AI'" in buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        {"domains": None},
+        {"domains": {"ai": None}},
+        {"domains": {"ai": {"sources": None}}},
+    ],
+)
+def test_format_helpers_handle_null_sections(cfg: dict[str, object]) -> None:
+    assert rss_reader.format_multi_feed_output({"Example AI": object()}, cfg) == ""
+    assert rss_reader.format_by_tag_groups([], cfg) == ""
 
 
 def test_get_all_feeds_handles_null_domains_and_sources() -> None:
