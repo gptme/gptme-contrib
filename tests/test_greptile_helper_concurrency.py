@@ -7,7 +7,6 @@ Reuses its fake gh stub and fixture builders.
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import stat
 import subprocess
@@ -25,6 +24,7 @@ from test_greptile_helper import (  # type: ignore[import-not-found]  # noqa: E4
     _iso_ago,
     _make_commit,
     _make_greptile_comment,
+    host_env,
 )
 
 # --- Concurrent triggers -------------------------------------------------------
@@ -53,9 +53,7 @@ def _spawn_helper(
     if not fake_gh.exists():
         fake_gh.write_text(FAKE_GH)
         fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
-    env = os.environ.copy()
-    # An agent's shell may export its live state file, which can pause any repo.
-    env.pop("GREPTILE_AVAILABILITY_FILE", None)
+    env = host_env()
     env["GH_FIXTURE"] = str(fixture_path)
     env["GH_LOG"] = str(tmp_path / "gh-log.json")
     env["GH_CALLS"] = str(tmp_path / "gh-calls.jsonl")
