@@ -87,7 +87,10 @@ def test_skipped_warning_ignores_compressed_copies_with_a_plain_sibling(
     plain = day / f"{both}.jsonl"
     plain.write_text(_codex_rollout_text())
     _write_zst(day / f"{both}.jsonl.zst", _codex_rollout_text())
-    _write_zst(day / f"{only_zst}.jsonl.zst", _codex_rollout_text())
+    _write_zst(
+        day / f"{only_zst}.jsonl.zst",
+        _codex_rollout_text("0bb178c0-2ff3-7080-a370-221c9c968dae"),
+    )
 
     monkeypatch.setattr("gptme_sessions.discovery.decompressor_available", lambda: False)
     with caplog.at_level("WARNING", logger="gptme_sessions.discovery"):
@@ -116,6 +119,35 @@ def test_skipped_warning_ignores_a_plain_copy_in_another_root(
         result = discover_codex_sessions(date(2026, 3, 5), date(2026, 3, 5))
     assert result == [plain]
     assert not any("Skipped" in r.getMessage() for r in caplog.records)
+
+
+def test_explicit_roots_dedup_a_plain_and_compressed_copy_across_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """discover_harness_sessions with roots=[live, archive] matches copies across roots."""
+    from gptme_sessions.discovery import discover_harness_sessions
+
+    live, archive = tmp_path / "live", tmp_path / "archive"
+    stem = "rollout-2026-03-05T10-00-00-01a078c0-2ff3-7080-a370-221c9c968dae"
+    plain = live / "2026" / "03" / "05" / f"{stem}.jsonl"
+    plain.parent.mkdir(parents=True)
+    plain.write_text(_codex_rollout_text())
+    archived = archive / "2026" / "03" / "05" / f"{stem}.jsonl.zst"
+    archived.parent.mkdir(parents=True)
+    _write_zst(archived, _codex_rollout_text())
+
+    for available in (False, True):
+        monkeypatch.setattr(
+            "gptme_sessions.discovery.decompressor_available", lambda a=available: a
+        )
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="gptme_sessions.discovery"):
+            result = discover_harness_sessions(
+                "codex", date(2026, 3, 5), date(2026, 3, 5), [live, archive]
+            )
+        assert result == [plain]
+        assert not any("Skipped" in r.getMessage() for r in caplog.records)
+    assert discover_harness_sessions("codex", date(2026, 3, 5), date(2026, 3, 5), []) == []
 
 
 def test_compressed_rollout_keeps_session_name_and_transcript(tmp_path: Path) -> None:

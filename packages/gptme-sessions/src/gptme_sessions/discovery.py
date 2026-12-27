@@ -795,6 +795,7 @@ def discover_codex_sessions(
     start: date,
     end: date,
     codex_dir: Path | None = None,
+    extra_dirs: Sequence[Path] = (),
 ) -> list[Path]:
     """Find Codex CLI session JSONL files within a date range.
 
@@ -804,7 +805,7 @@ def discover_codex_sessions(
     Returns sorted list of session JSONL file paths.
     """
     roots = (
-        [codex_dir]
+        [codex_dir, *extra_dirs]
         if codex_dir is not None
         else [
             _get_codex_sessions_dir(),
@@ -1666,7 +1667,12 @@ def discover_harness_sessions(
             found = discover(start, end)
         else:
             dirs = [_nested_root(r, child) if child else r for r in roots]
-            found = [p for d in dirs for p in discover(start, end, **{dir_kwarg: d})]
+            if harness == "codex":
+                # One call for all roots, so a compressed copy in one root is
+                # matched with its plain sibling in another.
+                found = discover(start, end, codex_dir=dirs[0], extra_dirs=dirs[1:]) if dirs else []
+            else:
+                found = [p for d in dirs for p in discover(start, end, **{dir_kwarg: d})]
     else:
         raise ValueError(f"unknown harness {harness!r}")
     seen: set[str] = set()
