@@ -93,6 +93,8 @@ if argv[0] == "api":
     endpoint, jq_expr = parse_endpoint_and_jq(argv)
     if os.environ.get("TEST_FAIL_ENDPOINT") and os.environ["TEST_FAIL_ENDPOINT"] in endpoint:
         sys.exit(1)
+    if endpoint and endpoint == os.environ.get("TEST_FAIL_EXACT_ENDPOINT"):
+        sys.exit(1)
     if endpoint == "graphql" and "TEST_THREADS_RESOLVED" in os.environ:
         nodes = [{"isResolved": r} for r in json.loads(os.environ["TEST_THREADS_RESOLVED"])]
         threads = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}
@@ -464,7 +466,7 @@ def test_first_sight_self_comment_emits_with_actor_class() -> None:
         ("closed", "[]", "", True, True),
         # Failed lookups must not swallow the notification.
         ("closed", "[]", "graphql", False, True),
-        ("closed", "[]", f"/issues/{NOTIF_NUMBER}", False, True),
+        ("closed", "[]", f"repos/{NOTIF_REPO}/issues/{NOTIF_NUMBER}", False, True),
     ],
 )
 def test_first_sight_self_comment_on_closed_pr(
@@ -485,7 +487,7 @@ def test_first_sight_self_comment_on_closed_pr(
     state_dir.mkdir()
     monkeypatch.setenv("TEST_SUBJECT_STATE", state)
     monkeypatch.setenv("TEST_THREADS_RESOLVED", threads)
-    monkeypatch.setenv("TEST_FAIL_ENDPOINT", fail_endpoint)
+    monkeypatch.setenv("TEST_FAIL_EXACT_ENDPOINT", fail_endpoint)
     own = {
         "user": {"login": "test-author", "type": "User"},
         "body": "Review: no findings.",
@@ -501,7 +503,10 @@ def test_first_sight_self_comment_on_closed_pr(
     )
     assert result.returncode in (0, 1), result.stderr
     if output_format == "jsonl":
-        assert len(_emitted_notifications(result.stdout)) == int(emits), result.stdout
+        actor = "human" if human else "self"
+        assert [item["detail"] for item in _emitted_notifications(result.stdout)] == (
+            [f"comment; actor_class={actor}"] if emits else []
+        )
     else:
         assert ("notification" in result.stdout.lower()) == emits, result.stdout
     # Consumed either way, so the next poll does not look it up again.
