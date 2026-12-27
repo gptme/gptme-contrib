@@ -106,6 +106,23 @@ def test_codex_long_context_is_priced_per_request():
     assert result["list_price_usd"] == pytest.approx((40 * 16 + 160 * 0.8 + 20 * 60) / 1e6)
 
 
+def test_codex_increment_over_an_unseen_request_has_no_known_tier():
+    # 100 -> 300 tokens, but the last request had 50: another one had 150.
+    rows = codex_rows()
+    total = {"input_tokens": 300, "output_tokens": 20, "total_tokens": 320}
+    last = {"input_tokens": 50, "output_tokens": 5, "total_tokens": 55}
+    rows[-1] = event(3, total, 12, last=last)
+    tiers = {
+        "long_context_threshold": 120,
+        "long_context": {"input": 16, "cache_read": 0.8, "output": 60},
+    }
+    tiered = compare_records([record(rows=rows)], prices={"custom": {**PRICES["custom"], **tiers}})
+    assert tiered[0]["list_price_usd"] is None
+    assert tiered[0]["input_tokens"] == 300
+    flat = compare_records([record(rows=rows)], prices=PRICES)
+    assert flat[0]["list_price_usd"] is not None
+
+
 def test_root_rollup_counts_each_child_once_and_uses_wall_time():
     root = record("root")
     child = record("child", parent_session_id="root")

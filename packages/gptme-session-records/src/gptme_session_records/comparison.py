@@ -119,15 +119,12 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
                     # total is that of the last request only when a count starts.
                     delta = counters
                 if any(delta.values()):
-                    turns.append(
-                        {
-                            **delta,
-                            "model": model,
-                            "context_tokens": _dict(info.get("last_token_usage")).get(
-                                "input_tokens"
-                            ),
-                        }
-                    )
+                    context = _dict(last).get("input_tokens")
+                    if context != delta.get("input_tokens"):
+                        # Requests without a snapshot of their own are in here too,
+                        # and the last one's context says nothing about theirs.
+                        context = None
+                    turns.append({**delta, "model": model, "context_tokens": context})
                 previous, previous_last = counters, last
             limits = _dict(payload.get("rate_limits"))
             for name in ("primary", "secondary"):
