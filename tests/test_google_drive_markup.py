@@ -208,11 +208,11 @@ def _stub_google_imports(monkeypatch, *, creds_obj=None, build_fn=None):
     auth_mod = types.ModuleType("google.auth")
     transport_mod = types.ModuleType("google.auth.transport")
     requests_mod = types.ModuleType("google.auth.transport.requests")
-    requests_mod.Request = MagicMock()
+    setattr(requests_mod, "Request", MagicMock())
 
     oauth2_mod = types.ModuleType("google.oauth2")
     credentials_mod = types.ModuleType("google.oauth2.credentials")
-    credentials_mod.Credentials = MagicMock()
+    setattr(credentials_mod, "Credentials", MagicMock())
 
     oauthlib_mod = types.ModuleType("google_auth_oauthlib")
     flow_mod = types.ModuleType("google_auth_oauthlib.flow")
@@ -220,11 +220,11 @@ def _stub_google_imports(monkeypatch, *, creds_obj=None, build_fn=None):
     flow_cls.from_client_secrets_file.return_value.run_local_server.return_value = (
         creds_obj
     )
-    flow_mod.InstalledAppFlow = flow_cls
+    setattr(flow_mod, "InstalledAppFlow", flow_cls)
 
     apiclient_mod = types.ModuleType("googleapiclient")
     discovery_mod = types.ModuleType("googleapiclient.discovery")
-    discovery_mod.build = build_fn or MagicMock()
+    setattr(discovery_mod, "build", build_fn or MagicMock())
 
     for name, module in {
         "google": google_mod,
