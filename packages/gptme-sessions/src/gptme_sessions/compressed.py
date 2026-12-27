@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import io
 import shutil
+import signal
 import subprocess
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TextIO
+from typing import IO, TextIO
 
 COMPRESSED_SUFFIX = ".zst"
 
@@ -99,13 +101,42 @@ def read_session_head(path: Path, limit: int) -> bytes:
     if not is_compressed(path):
         with path.open("rb") as fh:
             return fh.read(limit)
+    with _open_compressed(path) as reader:
+        return reader.read(limit)
+
+
+@contextmanager
+def _open_compressed(path: Path) -> Iterator[IO[bytes]]:
+    """Stream a compressed file; closing early must also reap the CLI child."""
     try:
         import zstandard
     except ImportError:
-        return _decompress_with_cli(path.read_bytes())[:limit]
-    with path.open("rb") as fh:
-        with zstandard.ZstdDecompressor().stream_reader(fh) as reader:
-            return reader.read(limit)
+        executable = shutil.which("zstd")
+        if executable is None:
+            raise DecompressorUnavailable(
+                "cannot read a .jsonl.zst session: install the 'zstandard' package or the 'zstd' CLI"
+            ) from None
+        # A file for stderr avoids a full pipe deadlocking a reader of stdout.
+        with path.open("rb") as source, tempfile.TemporaryFile() as errors:
+            with subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+                [executable, "-dc"], stdin=source, stdout=subprocess.PIPE, stderr=errors
+            ) as process:
+                assert process.stdout is not None
+                try:
+                    yield process.stdout
+                finally:
+                    # Early metadata returns close the pipe, unblocking the writer.
+                    process.stdout.close()
+                    code = process.wait()
+                if code not in (0, -getattr(signal, "SIGPIPE", 13)):
+                    errors.seek(0)
+                    raise DecompressorUnavailable(
+                        f"zstd failed to decompress session data: {errors.read().decode('utf-8', 'replace').strip()}"
+                    )
+        return
+    with path.open("rb") as source:
+        with zstandard.ZstdDecompressor().stream_reader(source) as reader:
+            yield reader
 
 
 @contextmanager
@@ -115,6 +146,6 @@ def open_session_text(path: Path) -> Iterator[TextIO]:
         with path.open(encoding="utf-8") as fh:
             yield fh
         return
-    data = read_session_bytes(path)
-    with io.StringIO(data.decode("utf-8")) as fh:
-        yield fh
+    with _open_compressed(path) as reader:
+        with io.TextIOWrapper(reader, encoding="utf-8") as fh:
+            yield fh

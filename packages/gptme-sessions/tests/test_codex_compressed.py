@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import sys
 from datetime import date
 from pathlib import Path
 
 import pytest
+import zstandard as zstd
 
 from gptme_sessions.discovery import (
     discover_codex_sessions,
@@ -24,9 +27,7 @@ from gptme_sessions.transcript import read_transcript
 
 
 def _write_zst(path: Path, text: str) -> None:
-    import zstandard
-
-    path.write_bytes(zstandard.ZstdCompressor().compress(text.encode()))
+    path.write_bytes(zstd.ZstdCompressor().compress(text.encode()))
 
 
 def _codex_rollout_text(session_id: str = "01a078c0-2ff3-7080-a370-221c9c968dae") -> str:
@@ -137,3 +138,78 @@ def test_session_start_comes_from_compressed_rollout(tmp_path: Path) -> None:
     started = _quick_datetime_from_jsonl(compressed)
     assert started is not None
     assert started.isoformat() == "2026-03-05T10:00:00+00:00"
+
+
+@pytest.fixture(params=["python", "cli"])
+def decompressor_backend(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    if request.param == "cli":
+        if shutil.which("zstd") is None:
+            pytest.skip("zstd CLI not installed")
+        monkeypatch.setitem(sys.modules, "zstandard", None)
+    return request.param
+
+
+def test_compressed_transcript_from_supplied_bytes(
+    tmp_path: Path, decompressor_backend: str
+) -> None:
+    """Sealed members supply the original bytes with a now-missing source path."""
+    compressed = tmp_path / "rollout-2026-03-05T10-00-00-example.jsonl.zst"
+    _write_zst(compressed, _codex_rollout_text())
+    expected = read_transcript(compressed)
+    data = compressed.read_bytes()
+    mtime_ns = compressed.stat().st_mtime_ns
+    compressed.unlink()
+
+    restored = read_transcript(compressed, data=data, mtime_ns=mtime_ns)
+    assert restored.harness == expected.harness == "codex"
+    assert restored.session_id == expected.session_id
+    assert restored.messages == expected.messages
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_timestamp_read_does_not_expand_whole_rollout(
+    tmp_path: Path, compressed: bool, decompressor_backend: str
+) -> None:
+    """Metadata extraction must stop at the timestamp, even with a large tail."""
+    import tracemalloc
+
+    from gptme_sessions.discovery import _quick_datetime_from_jsonl
+
+    path = tmp_path / ("rollout.jsonl.zst" if compressed else "rollout.jsonl")
+    text = _codex_rollout_text() + ('{"padding":"' + "x" * 1024 + '"}\n') * 32768
+    if compressed:
+        _write_zst(path, text)
+    else:
+        path.write_text(text)
+    del text
+
+    tracemalloc.start()
+    try:
+        started = _quick_datetime_from_jsonl(path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert started is not None
+    assert started.isoformat() == "2026-03-05T10:00:00+00:00"
+    assert peak < 4 * 1024 * 1024
+
+
+def test_streamed_reads(tmp_path: Path, decompressor_backend: str) -> None:
+    from gptme_sessions.compressed import open_session_text, read_session_head
+
+    path = tmp_path / "rollout.jsonl.zst"
+    text = _codex_rollout_text() + "é" * 100000
+    _write_zst(path, text)
+    assert read_session_head(path, 10) == text.encode()[:10]
+    with open_session_text(path) as source:
+        assert source.read() == text
+
+
+def test_invalid_compressed_text_is_reported(tmp_path: Path, decompressor_backend: str) -> None:
+    from gptme_sessions.compressed import open_session_text
+
+    path = tmp_path / "rollout.jsonl.zst"
+    path.write_bytes(b"not a zstd frame")
+    with pytest.raises((RuntimeError, zstd.ZstdError)):
+        with open_session_text(path) as source:
+            source.read()

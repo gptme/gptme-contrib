@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .compressed import is_compressed, read_session_bytes
+from .compressed import decompress, is_compressed, read_session_bytes
 from .cursor import cursor_rows, load_cursor_document
 from .pi import active_pi_records
 from .trajectory import _parse_trajectory_with_tail, detect_format
@@ -102,9 +102,9 @@ def read_transcript_source(
                 f"{path} is a directory and does not contain conversation.jsonl"
             )
         path = jsonl
-    if data is None and is_compressed(path):
-        # Codex compresses older rollouts; the parser wants plain JSONL bytes.
-        data = read_session_bytes(path)
+    if is_compressed(path):
+        # Supplied bytes are the original source, including for sealed members.
+        data = read_session_bytes(path) if data is None else decompress(data)
     # A Cursor file is one JSON document, so it never reaches the JSONL parser.
     cursor_document = load_cursor_document(path, data)
     if cursor_document is not None:
