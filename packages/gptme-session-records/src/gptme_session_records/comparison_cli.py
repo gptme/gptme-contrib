@@ -66,11 +66,23 @@ def compare(
             # Filter by each run's root: a child that starts after the cutoff (or runs
             # on another harness) must not be promoted to a root row with partial totals.
             by_id = {r.session_id: r for r in records}
+            # A Claude team lead owns its teammates by transcript path, not parent id.
+            lead_of: dict[str, SessionRecord] = {}
+            for r in records:
+                for child in (r.comparison_metrics or {}).get("embedded_children") or []:
+                    if child.get("trajectory_path"):
+                        lead_of.setdefault(str(Path(child["trajectory_path"]).resolve()), r)
+
+            def parent_of(r: SessionRecord) -> SessionRecord | None:
+                if r.parent_session_id in by_id:
+                    return by_id[r.parent_session_id]
+                path = str(Path(r.trajectory_path).resolve()) if r.trajectory_path else ""
+                return lead_of.get(path)
 
             def root_of(r: SessionRecord) -> SessionRecord:
                 seen = {r.session_id}
-                while r.parent_session_id in by_id and r.parent_session_id not in seen:
-                    r = by_id[r.parent_session_id]
+                while (up := parent_of(r)) is not None and up.session_id not in seen:
+                    r = up
                     seen.add(r.session_id)
                 return r
 

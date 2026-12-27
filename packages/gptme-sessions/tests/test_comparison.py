@@ -472,6 +472,30 @@ def test_rollup_harness_filter_follows_the_root(tmp_path):
     assert members("--roll-up", "--harness", "claude-code") == []
 
 
+def test_rollup_window_follows_the_lead_of_an_embedded_team(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    def days_ago(days):
+        return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    lead = record("lead", trajectory_path=str(tmp_path / "lead.jsonl"))
+    lead.timestamp = days_ago(20)
+    mate = record("mate", trajectory_path=str(tmp_path / "mate.jsonl"))
+    mate.timestamp = days_ago(1)
+    lead.comparison_metrics["embedded_children"] = [
+        {**mate.comparison_metrics, "trajectory_path": str((tmp_path / "mate.jsonl").resolve())}
+    ]
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(lead)
+    store.append(mate)
+    result = CliRunner().invoke(
+        cli, ["--sessions-dir", str(tmp_path), "compare", "--json", "--roll-up"]
+    )
+    assert result.exit_code == 0, result.output
+    # The team belongs to its 20-day-old lead: no partial row for the teammate.
+    assert json.loads(result.output)["sessions"] == []
+
+
 def test_codex_child_that_only_repeats_the_inherited_counter_used_nothing():
     rows = codex_rows("child", "root")
     rows[0]["payload"]["subagent_history_start_ordinal"] = 3
