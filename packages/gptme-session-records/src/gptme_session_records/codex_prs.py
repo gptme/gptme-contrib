@@ -16,6 +16,8 @@ _DIRECT = re.compile(
     r"\s*text\(\s*await\s+tools\.(\w+)\s*\(\s*"
     r"(\{(?:" + _STRING + r"|[^{}\"])*\})\s*\)\s*\)\s*;?"
 )
+# The exec tool's ``// @exec: {...}`` directive and other leading comment lines.
+_LEADING_COMMENTS = re.compile(r"(?:\s*//[^\n]*(?:\n|$))*")
 _PROPERTY = re.compile(r"([,{]\s*)([A-Za-z_]\w*)(\s*:)")
 _TRAILING_COMMA = re.compile(r",(\s*\})")
 
@@ -62,7 +64,7 @@ class CodexPRTracker:
 
     def exec(self, call_id: str, source: str) -> None:
         operations = []
-        position = 0
+        position = _LEADING_COMMENTS.match(source).end()  # type: ignore[union-attr]
         while match := _DIRECT.match(source, position):
             args = _literal_args(match[2])
             if args is None:

@@ -276,3 +276,11 @@ def test_older_script_header_without_wall_time_still_credits_a_created_pr():
         "Wall time 0.1 seconds\n", ""
     )
     assert extract_signals_codex(messages)["prs_submitted"] == ["PR #42"]
+
+
+def test_exec_directive_comment_does_not_disable_poll_pairing():
+    directive = '// @exec: {"yield_time_ms": 1000}\n'
+    source = directive + poll() + "\n" + 'text(await tools.exec_command({cmd: "gh pr view 99"}));'
+    messages = create() + cell("poll", source, result(PR_URL), result(OTHER_URL))
+    signals = extract_signals_codex(messages)
+    assert signals["prs_submitted"] == ["PR #42"]
