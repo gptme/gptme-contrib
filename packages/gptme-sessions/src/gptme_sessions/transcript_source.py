@@ -273,6 +273,19 @@ def claude_injected(r: dict) -> bool:
     )
 
 
+def cc_origin(record: dict) -> str:
+    """Who produced a Claude Code user record (see ``NormalizedMessage.origin``)."""
+    origin = record.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    if kind == "peer" or record.get("turnOrigin") == "peer":
+        return "peer"
+    if isinstance(kind, str) and kind and kind != "human":
+        return kind
+    if claude_injected(record):
+        return "injected"
+    return "human"
+
+
 def message_text(content: object) -> str:
     if isinstance(content, str):
         return content.strip()
