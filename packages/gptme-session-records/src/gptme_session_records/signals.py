@@ -3893,22 +3893,51 @@ def _without_inherited_responses(transcripts: list[list[dict]]) -> list[list[dic
 
     A forked child starts with its parent's last response, under the same
     message id. Counted in both, its usage and tool calls would be doubled.
+    The replay also carries user rows with the parent's timestamps (those
+    before the last replayed response, and results of replayed calls); kept,
+    they would stretch the child's own timing back into the parent's run.
     """
     seen: set[str] = set()
     result = []
     for rows in transcripts:
-        kept, ids = [], set()
-        for row in rows:
+        ids: set[str] = set()
+        replayed: list[int] = []
+        calls: set[str] = set()
+        for index, row in enumerate(rows):
             message = row.get("message") if row.get("type") == "assistant" else None
             message_id = message.get("id") if isinstance(message, dict) else None
             if isinstance(message_id, str) and message_id:
                 if message_id in seen:
-                    continue
-                ids.add(message_id)
-            kept.append(row)
+                    replayed.append(index)
+                    calls |= {
+                        str(b.get("id")) for b in _blocks(message) if b.get("type") == "tool_use"
+                    }
+                else:
+                    ids.add(message_id)
+        end = replayed[-1] if replayed else -1
+        result.append(
+            [
+                row
+                for index, row in enumerate(rows)
+                if index not in replayed
+                and not (
+                    row.get("type") == "user"
+                    and (
+                        index < end
+                        or any(
+                            str(b.get("tool_use_id")) in calls for b in _blocks(row.get("message"))
+                        )
+                    )
+                )
+            ]
+        )
         seen |= ids
-        result.append(kept)
     return result
+
+
+def _blocks(message: object) -> list[dict]:
+    content = message.get("content") if isinstance(message, dict) else None
+    return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
 
 
 def extract_from_path(jsonl_path: Path, *, comparison: bool = False) -> dict:

@@ -79,11 +79,16 @@ def compare(
             return lead_of.get(path)
 
         def root_of(r: SessionRecord) -> SessionRecord:
-            seen = {r.session_id}
-            while (up := parent_of(r)) is not None and up.session_id not in seen:
-                r = up
-                seen.add(r.session_id)
-            return r
+            chain = [r]
+            while (up := parent_of(chain[-1])) is not None:
+                if any(up is member for member in chain):
+                    # A corrupt parent cycle resolves as in compare_records, so that
+                    # every record in it starts from the same root: its smallest
+                    # session id. (team_leads already breaks cycles of teams.)
+                    cycle = chain[next(i for i, m in enumerate(chain) if m is up) :]
+                    return min(cycle, key=lambda c: c.session_id)
+                chain.append(up)
+            return chain[-1]
 
         records = [r for r in records if selected(root_of(r))]
         rows = compare_records(
