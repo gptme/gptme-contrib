@@ -28,7 +28,8 @@ from .compressed import (
     CODEX_ROLLOUT_PATTERNS,
     decompressor_available,
     is_compressed,
-    read_session_bytes,
+    open_session_text,
+    read_session_head,
     session_stem,
 )
 from .config import ROOT_HARNESSES, configured_roots
@@ -293,7 +294,7 @@ def _quick_datetime_from_jsonl(
     names the per-line field (agy step events use ``created_at``).
     """
     try:
-        with open(jsonl_path, encoding="utf-8") as f:
+        with open_session_text(jsonl_path) as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -310,7 +311,7 @@ def _quick_datetime_from_jsonl(
                         return datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
                     except (ValueError, TypeError):
                         continue
-    except (OSError, UnicodeDecodeError) as e:
+    except (OSError, UnicodeDecodeError, RuntimeError) as e:
         logger.debug("Failed to read %s: %s", jsonl_path, e)
     return None
 
@@ -849,7 +850,35 @@ def _dated_codex_sessions(start: date, end: date, codex_dir: Path) -> list[tuple
                 skipped,
             )
             dated_sessions = [(d, p) for d, p in dated_sessions if not is_compressed(p)]
-    return dated_sessions
+    return _one_copy_per_session(dated_sessions)
+
+
+def _one_copy_per_session(dated_sessions: list[tuple[date, Path]]) -> list[tuple[date, Path]]:
+    """Keep one file per Codex session when both a plain and a compressed copy exist.
+
+    Codex can leave ``X.jsonl`` and ``X.jsonl.zst`` side by side while it
+    rewrites a rollout. Both would share one session id, so discovery would
+    report the same session twice. Prefer the newer file; on a tie prefer the
+    plain one, which is the form Codex appends to.
+    """
+    chosen: dict[tuple[date, str], tuple[date, Path]] = {}
+    for dir_date, path in dated_sessions:
+        key = (dir_date, session_stem(path))
+        current = chosen.get(key)
+        if current is None or _prefer_session_copy(path, current[1]):
+            chosen[key] = (dir_date, path)
+    return list(chosen.values())
+
+
+def _prefer_session_copy(candidate: Path, current: Path) -> bool:
+    try:
+        candidate_mtime = candidate.stat().st_mtime
+        current_mtime = current.stat().st_mtime
+    except OSError:
+        return not is_compressed(candidate)
+    if candidate_mtime != current_mtime:
+        return candidate_mtime > current_mtime
+    return is_compressed(current) and not is_compressed(candidate)
 
 
 def _safe_iterdir(path: Path) -> list[Path]:
@@ -1239,7 +1268,9 @@ _CODEX_FIRST_LINE_LIMIT = 1 << 20
 def _first_event_cwd(jsonl_path: Path) -> str | None:
     """Extract ``payload.cwd`` from the first event in a Codex JSONL file."""
     try:
-        raw = read_session_bytes(jsonl_path)
+        # Bounded for plain rollouts; a compressed one has to be decompressed
+        # first, but only its first line is decoded.
+        raw = read_session_head(jsonl_path, _CODEX_FIRST_LINE_LIMIT)
         first_line = (
             raw.split(b"\n", 1)[0][:_CODEX_FIRST_LINE_LIMIT].decode("utf-8", "replace").strip()
         )

@@ -7,6 +7,7 @@ session identity must treat them like the plain file.
 from __future__ import annotations
 
 import json
+import os
 from datetime import date
 from pathlib import Path
 
@@ -101,3 +102,38 @@ def test_first_event_cwd_reads_compressed_rollout(tmp_path: Path) -> None:
     _write_zst(compressed, _codex_rollout_text())
 
     assert extract_project("codex", compressed) == "/tmp/project"
+
+
+def test_one_copy_per_session_when_both_forms_exist(tmp_path: Path) -> None:
+    """Codex can leave X.jsonl and X.jsonl.zst side by side; report one session."""
+    day = tmp_path / "2026" / "03" / "05"
+    day.mkdir(parents=True)
+    stem = "rollout-2026-03-05T10-00-00-01a078c0-2ff3-7080-a370-221c9c968dae"
+    plain = day / f"{stem}.jsonl"
+    plain.write_text(_codex_rollout_text())
+    compressed = day / f"{stem}.jsonl.zst"
+    _write_zst(compressed, _codex_rollout_text())
+    os.utime(plain, (1_700_000_000, 1_700_000_000))
+    os.utime(compressed, (1_700_000_100, 1_700_000_100))
+
+    result = discover_codex_sessions(date(2026, 3, 5), date(2026, 3, 5), codex_dir=tmp_path)
+    assert result == [compressed]
+
+    # On a tie the plain rollout wins: it is the form Codex appends to.
+    os.utime(compressed, (1_700_000_000, 1_700_000_000))
+    result = discover_codex_sessions(date(2026, 3, 5), date(2026, 3, 5), codex_dir=tmp_path)
+    assert result == [plain]
+
+
+def test_session_start_comes_from_compressed_rollout(tmp_path: Path) -> None:
+    """A compressed rollout keeps its recorded start time, not a placeholder."""
+    from gptme_sessions.discovery import _quick_datetime_from_jsonl
+
+    compressed = (
+        tmp_path / "rollout-2026-03-05T10-00-00-01a078c0-2ff3-7080-a370-221c9c968dae.jsonl.zst"
+    )
+    _write_zst(compressed, _codex_rollout_text())
+
+    started = _quick_datetime_from_jsonl(compressed)
+    assert started is not None
+    assert started.isoformat() == "2026-03-05T10:00:00+00:00"

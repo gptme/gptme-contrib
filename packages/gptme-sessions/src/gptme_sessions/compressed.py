@@ -16,7 +16,10 @@ from __future__ import annotations
 import io
 import shutil
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import TextIO
 
 COMPRESSED_SUFFIX = ".zst"
 
@@ -84,3 +87,34 @@ def read_session_bytes(path: Path) -> bytes:
     """Read a session file, decompressing it when it is ``.jsonl.zst``."""
     data = path.read_bytes()
     return decompress(data) if is_compressed(path) else data
+
+
+def read_session_head(path: Path, limit: int) -> bytes:
+    """Read at most *limit* bytes from the start of a session file.
+
+    A plain rollout is read with a bounded read, so a huge file costs one
+    buffer of *limit*. A compressed one is decompressed from the front and cut
+    at *limit*, so the decompressed bytes beyond the bound are never held.
+    """
+    if not is_compressed(path):
+        with path.open("rb") as fh:
+            return fh.read(limit)
+    try:
+        import zstandard
+    except ImportError:
+        return _decompress_with_cli(path.read_bytes())[:limit]
+    with path.open("rb") as fh:
+        with zstandard.ZstdDecompressor().stream_reader(fh) as reader:
+            return reader.read(limit)
+
+
+@contextmanager
+def open_session_text(path: Path) -> Iterator[TextIO]:
+    """Open a session file as text, decompressing it when it is ``.jsonl.zst``."""
+    if not is_compressed(path):
+        with path.open(encoding="utf-8") as fh:
+            yield fh
+        return
+    data = read_session_bytes(path)
+    with io.StringIO(data.decode("utf-8")) as fh:
+        yield fh
