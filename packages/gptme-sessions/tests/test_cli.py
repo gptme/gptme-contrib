@@ -2470,7 +2470,7 @@ class TestRegradeCommand:
         assert persisted.outcome == outcome
         assert store.path.read_bytes() == before
         assert "not regraded: transcript missing" in out
-        assert "missing-traj" in out
+        assert ("missing-traj" in out) == dry_run
         assert f"{'Would regrade' if dry_run else 'Regraded'} 0 record(s)" in out
         assert "reset to unknown" not in out
 

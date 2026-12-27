@@ -58,8 +58,9 @@ failure; package build, import and dependency-declaration errors still fail.
 record has no transcript path or its file is gone, including after an intentional
 prune, it reports `not regraded: transcript missing` and preserves the entire
 record. These skips are counted separately from regraded and already-correct
-records, including with `--outcome all` or `--dry-run`. Regrade does not currently
-look for the transcript in a sealed bundle.
+records, including with `--outcome all`; `--dry-run` also lists the affected
+sessions individually. Regrade does not currently look for the transcript in a
+sealed bundle.
 
 ## Compare harness runs
 

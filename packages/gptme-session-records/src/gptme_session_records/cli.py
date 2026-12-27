@@ -2925,9 +2925,10 @@ def regrade(
         traj = Path(rec.trajectory_path) if rec.trajectory_path else None
         if traj is None or not traj.is_file():
             no_trajectory += 1
-            click.echo(
-                f"  not regraded: transcript missing: {rec.session_id}  outcome={rec.outcome}"
-            )
+            if dry_run:
+                click.echo(
+                    f"  not regraded: transcript missing: {rec.session_id}  outcome={rec.outcome}"
+                )
             continue
 
         try:
