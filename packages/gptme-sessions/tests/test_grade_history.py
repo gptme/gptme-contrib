@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 
 import pytest
@@ -88,6 +89,73 @@ def test_regrade_with_changed_extractor_keeps_old_and_new(tmp_path: Path, monkey
     assert rc == 0, out
     assert "2 of 4 sessions graded by both changed" in out
     assert "noop -> productive: 2" in out
+
+
+def test_regrade_keeps_both_transcript_grades_and_the_stored_grade(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _seed(tmp_path, 1)
+    recs = store.load_all()
+    # stored with commit evidence that a re-extraction does not have
+    recs[0].trajectory_grade = 0.65
+    recs[0].grades = {"productivity": 0.65}
+    store.rewrite(recs)
+
+    for version, grade in [("ext-v1", 0.8), ("ext-v2", 0.7), ("ext-v2", 0.7)]:
+        monkeypatch.setattr("gptme_sessions.record.extractor_version", lambda v=version: v)
+        monkeypatch.setattr(
+            "gptme_sessions.cli.extract_from_path",
+            lambda path, g=grade: {**_extract(False)(path), "grade": g},
+        )
+        rc, out = _invoke(["regrade", "--outcome", "all"], tmp_path)
+        assert rc == 0, out
+
+    rows = [e for e in store.grade_history().load() if e.dimension == "transcript_grade"]
+    assert [(e.producer_version, e.value) for e in rows] == [("ext-v1", 0.8), ("ext-v2", 0.7)]
+    [rec] = store.load_all()
+    assert (rec.trajectory_grade, rec.grades) == (0.65, {"productivity": 0.65})
+
+    rc, out = _invoke(
+        ["grades", "diff", "--dimension", "transcript_grade", "--from", "ext-v1", "--to", "ext-v2"],
+        tmp_path,
+    )
+    assert rc == 0, out
+    assert "1 of 1 sessions graded by both changed" in out
+
+
+def test_post_session_keeps_the_transcript_grade_beside_the_adjusted_one(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # importlib: the package exports a function under the module's name
+    module = importlib.import_module("gptme_session_records.post_session")
+
+    traj = tmp_path / "codex.jsonl"
+    traj.write_text("{}\n", encoding="utf-8")
+    sha = "a" * 40
+    signals = {
+        **_extract(True)(traj),
+        "git_commits": [f"docs: journal ({sha})"],
+        "deliverables": [f"docs: journal ({sha})"],
+        "tool_calls": {},
+        "error_count": 0,
+        "retry_count": 0,
+        "grade": 0.91,
+    }
+    monkeypatch.setattr(module, "extract_from_path", lambda path: signals)
+    store = SessionStore(sessions_dir=tmp_path)
+    module.post_session(
+        store=store,
+        harness="codex",
+        model="m",
+        trajectory_path=traj,
+        commit_files={sha: ["journal/a.md"]},
+        bookkeeping_path_prefixes=["journal/"],
+    )
+
+    values = {e.dimension: e.value for e in store.grade_history().load()}
+    assert values["transcript_grade"] == 0.91
+    assert values["productivity"] != 0.91
+    assert [r.trajectory_grade for r in store.load_all()] == [values["productivity"]]
 
 
 def test_regrade_at_same_version_adds_nothing(tmp_path: Path, monkeypatch) -> None:

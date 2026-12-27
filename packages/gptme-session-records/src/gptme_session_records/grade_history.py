@@ -39,6 +39,11 @@ KIND_UNKNOWN = "unknown"  # a stored value whose producer is not known
 DIM_OUTCOME = "outcome"
 DIM_PRODUCTIVITY = "productivity"
 DIM_ALIGNMENT = "alignment"
+# The extractor's grade from the transcript alone. The stored productivity can
+# also use evidence the transcript lacks (commit ownership, bookkeeping paths),
+# so a later re-extraction is comparable with this, not with that. History
+# only: no record field holds it.
+DIM_TRANSCRIPT_GRADE = "transcript_grade"
 
 # Process-level outcomes that trajectory extraction cannot reconstruct.
 # post_session() sets these from exit_code / policy checks, which outrank

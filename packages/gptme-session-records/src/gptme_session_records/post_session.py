@@ -1587,6 +1587,8 @@ def post_session(
         if estimated is not None:
             record.cost_usd = estimated
             cost_usd = estimated
+    if signals is not None:
+        record.record_transcript_grade(signals)
     if grade is not None:
         record.set_productivity_grade(grade)
         if bookkeeping_reclassified:
