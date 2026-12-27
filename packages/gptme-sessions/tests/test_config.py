@@ -1,0 +1,167 @@
+"""``config.toml``: extra roots and archives for every command."""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from gptme_sessions import discovery, session_index
+from gptme_sessions.config import ConfigError, load_config
+from gptme_sessions.reader_cli import cli
+
+STAMP = "2026-03-01T10:00:00Z"
+ALL = (date(2026, 1, 1), date(2026, 12, 31))
+
+
+@pytest.fixture
+def write_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = tmp_path / "config.toml"
+
+    def write(text: str) -> Path:
+        path.write_text(text)
+        monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(path))
+        return path
+
+    return write
+
+
+@pytest.fixture
+def empty_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point every default location at an empty directory."""
+    for name in ("CLAUDE_HOME", "CODEX_HOME", "GPTME_LOGS_DIR", "COPILOT_STATE_DIR"):
+        directory = tmp_path / "default" / name
+        directory.mkdir(parents=True)
+        monkeypatch.setenv(name, str(directory))
+    monkeypatch.delenv("CODEX_SESSIONS_DIR", raising=False)
+    monkeypatch.setenv("GPTME_SESSIONS_INDEX", str(tmp_path / "index" / "index.db"))
+
+
+def _write(path: Path, *rows: dict) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return path
+
+
+def _claude(root: Path) -> Path:
+    # Discovery skips transcripts under 4 KiB.
+    message = {"role": "user", "content": "hello from laptop " * 300}
+    row = {"type": "user", "sessionId": "s1", "timestamp": STAMP, "message": message}
+    return _write(root / "-home-me" / "s1.jsonl", row)
+
+
+def _sessions(root: Path) -> dict[str, Path]:
+    """One session per harness under *root*, in that harness's own layout."""
+    gptme = _write(
+        root / "gptme" / "2026-03-01-talk" / "conversation.jsonl",
+        {"role": "user", "content": "hi", "timestamp": STAMP},
+    )
+    return {
+        "gptme": gptme.parent,
+        "claude-code": _claude(root / "claude-code"),
+        "codex": _write(root / "codex/2026/03/01/rollout-1.jsonl", {"timestamp": STAMP}),
+        "copilot-cli": _write(root / "copilot-cli/u1/events.jsonl", {"timestamp": STAMP}),
+        "agy": _write(
+            root / "agy/u1/.system_generated/logs/transcript.jsonl", {"created_at": STAMP}
+        ),
+    }
+
+
+def _roots(root: Path, harnesses) -> str:
+    return "".join(f'[[roots]]\nharness = "{h}"\npath = "{root / h}"\n' for h in harnesses)
+
+
+@pytest.mark.usefixtures("empty_defaults")
+def test_roots_add_to_the_defaults_of_every_harness(tmp_path: Path, write_config) -> None:
+    sessions = _sessions(tmp_path / "laptop")
+    for harness in sessions:
+        assert discovery.discover_harness_sessions(harness, *ALL) == []
+    write_config(_roots(tmp_path / "laptop", sessions))
+    for harness, path in sessions.items():
+        assert discovery.discover_harness_sessions(harness, *ALL) == [path], harness
+    # index and seal go through discover_paths.
+    expected = {p / "conversation.jsonl" if p.is_dir() else p for p in sessions.values()}
+    assert set(session_index.discover_paths()) == {p.resolve() for p in expected}
+
+
+@pytest.mark.usefixtures("empty_defaults")
+def test_default_and_configured_roots_are_both_found(
+    tmp_path: Path, write_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    here = _write(tmp_path / "here/sessions/2026/03/02/rollout-2.jsonl", {"timestamp": STAMP})
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "here"))
+    there = _sessions(tmp_path / "laptop")["codex"]
+    write_config(_roots(tmp_path / "laptop", ["codex"]))
+    assert set(discovery.discover_codex_sessions(*ALL)) == {here, there}
+
+
+@pytest.mark.usefixtures("empty_defaults")
+def test_explicit_root_replaces_configured_roots(tmp_path: Path, write_config) -> None:
+    sessions = _sessions(tmp_path / "laptop")
+    write_config(_roots(tmp_path / "laptop", sessions))
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    for harness in sessions:
+        assert discovery.discover_harness_sessions(harness, *ALL, roots=[empty]) == []
+
+
+@pytest.mark.usefixtures("empty_defaults")
+def test_index_refuses_while_a_configured_root_is_missing(tmp_path: Path, write_config) -> None:
+    laptop = tmp_path / "laptop"
+    _claude(laptop / "claude-code")
+    write_config(_roots(laptop, ["claude-code"]))
+    run = CliRunner()
+    assert run.invoke(cli, ["index"]).exit_code == 0
+    laptop.rename(tmp_path / "unmounted")
+    result = run.invoke(cli, ["index"])
+    assert result.exit_code == 1
+    assert "configured directory not found" in result.output
+    # The session is still in the index.
+    count = run.invoke(cli, ["sql", "SELECT count(*) AS n FROM sessions", "--json"])
+    assert json.loads(count.output)["rows"] == [[1]]
+
+
+@pytest.mark.usefixtures("empty_defaults")
+def test_configured_archives_reach_index(
+    tmp_path: Path, write_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sealed = tmp_path / "sealed"
+    sealed.mkdir()
+    write_config(f'archives = ["{sealed}"]\n')
+    seen: dict = {}
+
+    def build_index(**kwargs):
+        seen.update(kwargs)
+        return session_index.BuildStats()
+
+    monkeypatch.setattr(session_index, "build_index", build_index)
+    assert CliRunner().invoke(cli, ["index"]).exit_code == 0
+    assert seen["archives"] == (sealed,)
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("roots = [", "config.toml"),
+        ("[[root]]\nharness = 'codex'\npath = '/x'\n", "unknown key root"),
+        ("[[roots]]\nharness = 'claude'\npath = '/x'\n", "unknown harness 'claude'"),
+        ("[[roots]]\nharness = 'codex'\n", "exactly 'harness' and 'path'"),
+        ("[[roots]]\nharness = 'codex'\npath = 'sessions'\n", "absolute path"),
+        ("archives = '/x'\n", "list of directories"),
+    ],
+)
+def test_invalid_config_is_an_error(write_config, text: str, message: str) -> None:
+    write_config(text)
+    with pytest.raises(ConfigError, match=message):
+        load_config()
+    result = CliRunner().invoke(cli, ["index"])
+    assert result.exit_code == 1
+    assert message in result.output
+
+
+def test_no_file_changes_nothing() -> None:
+    config = load_config()
+    assert (config.roots, config.archives, config.missing) == ({}, [], [])

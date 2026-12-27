@@ -54,6 +54,15 @@ def isolate_ambient_log_root_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def isolate_user_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Never add the roots in a developer's own config file to a test."""
+    missing = tmp_path_factory.getbasetemp() / "no-config" / "config.toml"
+    monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(missing))
+
+
+@pytest.fixture(autouse=True)
 def isolate_ambient_claude_session_id(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep a launcher's ``CC_SESSION_ID`` out of fixture transcript ownership.
 

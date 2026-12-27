@@ -24,6 +24,7 @@ from typing import Any
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
+from .config import ROOT_HARNESSES, configured_roots
 from .pi import (
     PiSessionFormatError,
     active_pi_records,
@@ -99,21 +100,19 @@ def _get_cc_extra_projects_dirs() -> list[Path]:
     separated) so discovery and session-id lookups keep seeing them.
     """
     raw = os.environ.get("GPTME_CC_EXTRA_PROJECTS_DIRS", "")
-    return [Path(part).expanduser() for part in raw.split(os.pathsep) if part.strip()]
+    dirs = [Path(part).expanduser() for part in raw.split(os.pathsep) if part.strip()]
+    return dirs + [_nested_root(root, "projects") for root in configured_roots("claude-code")]
+
+
+def _unique(roots: Sequence[Path]) -> list[Path]:
+    return list(dict.fromkeys(roots))
 
 
 def _cc_roots(cc_dir: Path | None, extra_dirs: Sequence[Path] | None) -> list[Path]:
     """Live projects dir first, then archive roots; duplicates removed."""
-    roots: list[Path] = [cc_dir if cc_dir is not None else _get_cc_projects_dir()]
-    roots.extend(extra_dirs if extra_dirs is not None else _get_cc_extra_projects_dirs())
-    seen: set[Path] = set()
-    out: list[Path] = []
-    for root in roots:
-        if root in seen:
-            continue
-        seen.add(root)
-        out.append(root)
-    return out
+    live = cc_dir if cc_dir is not None else _get_cc_projects_dir()
+    extra = extra_dirs if extra_dirs is not None else _get_cc_extra_projects_dirs()
+    return _unique([live, *extra])
 
 
 def find_cc_session_file(
@@ -794,7 +793,13 @@ def discover_codex_sessions(
     Returns sorted list of session JSONL file paths.
     """
     if codex_dir is None:
-        codex_dir = _get_codex_sessions_dir()
+        dirs = [
+            _get_codex_sessions_dir(),
+            *(_nested_root(root, "sessions") for root in configured_roots("codex")),
+        ]
+        return [
+            path for root in _unique(dirs) for path in discover_codex_sessions(start, end, root)
+        ]
     if not codex_dir.exists():
         logger.debug("Codex sessions directory does not exist: %s", codex_dir)
         return []
@@ -960,7 +965,8 @@ def discover_pi_sessions(
     rewrites, truncates, or deletes a source trajectory.
     """
     if pi_dir is None:
-        pi_dir = _get_pi_sessions_dir()
+        dirs = [_get_pi_sessions_dir(), *configured_roots("pi")]
+        return [path for root in _unique(dirs) for path in discover_pi_sessions(start, end, root)]
     # ``_get_pi_sessions_dir`` already applies exactly Pi's supported `~`
     # spellings. A second Path.expanduser() would reinterpret literal
     # ``~username`` paths that Pi resolves relative to its startup cwd.
@@ -1228,7 +1234,8 @@ def discover_agy_sessions(
     Returns sorted list of compact transcript paths.
     """
     if agy_dir is None:
-        agy_dir = _get_agy_brain_dir()
+        dirs = [_get_agy_brain_dir(), *configured_roots("agy")]
+        return [path for root in _unique(dirs) for path in discover_agy_sessions(start, end, root)]
     if not agy_dir.exists():
         logger.debug("agy brain directory does not exist: %s", agy_dir)
         return []
@@ -1346,7 +1353,7 @@ def _get_gptme_extra_logs_dirs() -> list[Path]:
             dirs.extend(Path(match) for match in sorted(glob.glob(pattern)))
         else:
             dirs.append(Path(pattern))
-    return dirs
+    return dirs + configured_roots("gptme")
 
 
 def _strip_date_prefix(name: str) -> str:
@@ -1437,7 +1444,10 @@ def discover_copilot_sessions(
     Returns sorted list of session JSONL file paths.
     """
     if copilot_dir is None:
-        copilot_dir = _get_copilot_state_dir()
+        dirs = [_get_copilot_state_dir(), *configured_roots("copilot-cli")]
+        return [
+            path for root in _unique(dirs) for path in discover_copilot_sessions(start, end, root)
+        ]
     if not copilot_dir.exists():
         logger.debug("Copilot session-state directory does not exist: %s", copilot_dir)
         return []
@@ -1460,16 +1470,13 @@ def discover_copilot_sessions(
     return [path for _, path in sorted(sessions_with_dates)]
 
 
-# Harness names accepted by ``--root`` / :func:`discover_harness_sessions`.
-ROOT_HARNESSES = ("gptme", "claude-code", "codex", "copilot-cli", "pi", "agy")
-
 # Env overrides for default log roots, listed in ``discover``/``sync`` help.
 ROOT_ENV_HELP = (
     "gptme: GPTME_LOGS_DIR (else XDG_DATA_HOME/gptme/logs), plus GPTME_EXTRA_LOGS_DIRS; "
     "claude-code: CLAUDE_HOME or CLAUDE_CONFIG_DIR (+/projects), plus "
     "GPTME_CC_EXTRA_PROJECTS_DIRS; codex: CODEX_SESSIONS_DIR or CODEX_HOME/sessions; "
     "copilot-cli: COPILOT_STATE_DIR; pi: PI_CODING_AGENT_SESSION_DIR or PI_CODING_AGENT_DIR; "
-    "agy: AGY_BRAIN_DIR"
+    "agy: AGY_BRAIN_DIR. [[roots]] in the config file add to them"
 )
 
 

@@ -43,6 +43,14 @@ or footers between entries or after the last one.
 
 ## Entries
 
+## 2026-12-27 - gptme-sessions reads extra log roots from a config file
+
+- **Action:** optional
+- **Do:** if you pass the same `--root` or `--archive` to `gptme-sessions` every time, or set
+  `GPTME_CC_EXTRA_PROJECTS_DIRS` or `GPTME_EXTRA_LOGS_DIRS`, you can list those directories in
+  `~/.config/gptme-sessions/config.toml` instead. See "Extra roots" in `packages/gptme-sessions/README.md`.
+  The variables keep working.
+
 ## 2026-12-26 - Codex signals use the shared result decoder
 
 - **Action:** recommended

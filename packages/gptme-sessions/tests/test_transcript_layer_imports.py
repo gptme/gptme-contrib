@@ -33,6 +33,7 @@ TRANSCRIPT_LAYER = {
     "codex_legacy",
     "codex_results",
     "cursor",
+    "config",
     "discovery",
     "github_refs",
     "gptme_fences",
