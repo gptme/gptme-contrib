@@ -23,6 +23,7 @@ import contextlib
 import json
 import os
 import sys
+from collections.abc import Callable
 
 from gptme_coordination.db import (
     DEFAULT_DB_PATH,
@@ -63,6 +64,26 @@ def _print_stderr_best_effort(line: str) -> None:
                 sys.__stderr__.close()
 
 
+def _print_stdout_best_effort(line: str) -> None:
+    """Print the result of a committed change.
+
+    An unwritable stdout (broken pipe, closed file, unencodable task id) must
+    not turn it into a failure exit.
+    """
+    try:
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        line = line.encode(encoding, "backslashreplace").decode(encoding)
+        print(line, flush=True)
+    except (OSError, ValueError):
+        # On the process's own stdout, text may still be buffered and the
+        # flush at interpreter exit would fail too (exit 120). Closing drops
+        # it and leaves fd 1 open. A stream assigned by an in-process caller
+        # may own its descriptor, so it is left to the caller.
+        if sys.__stdout__ is not None and sys.stdout is sys.__stdout__:
+            with contextlib.suppress(OSError, ValueError):
+                sys.__stdout__.close()
+
+
 def cmd_work_claim(args: argparse.Namespace) -> int:
     claim = None
     try:
@@ -89,55 +110,58 @@ def cmd_work_claim(args: argparse.Namespace) -> int:
             return EXIT_ERROR
 
     if claim:
-        # An unwritable stdout (broken pipe, closed file, unencodable task id)
-        # must not turn a held claim into a failure exit.
-        try:
-            line = f"claimed {claim.task_id} (expires {claim.expires_at})"
-            encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-            line = line.encode(encoding, "backslashreplace").decode(encoding)
-            print(line, flush=True)
-        except (OSError, ValueError):
-            # On the process's own stdout, text may still be buffered and the
-            # flush at interpreter exit would fail too (exit 120). Closing drops
-            # it and leaves fd 1 open. A stream assigned by an in-process caller
-            # may own its descriptor, so it is left to the caller.
-            if sys.__stdout__ is not None and sys.stdout is sys.__stdout__:
-                with contextlib.suppress(OSError, ValueError):
-                    sys.__stdout__.close()
+        _print_stdout_best_effort(
+            f"claimed {claim.task_id} (expires {claim.expires_at})"
+        )
         return 0
     holder = existing.claimer if existing else "unknown"
     _print_stderr_best_effort(f"DENIED — {args.task_id} held by {holder}")
     return 1
 
 
-def cmd_work_complete(args: argparse.Namespace) -> int:
-    db_path = args.db or get_db_path()
-    with CoordinationDB(db_path) as db:
-        work = WorkClaimManager(db)
-        ok = work.complete(args.agent_id, args.task_id, result=args.result)
-        if ok:
-            print(f"completed {args.task_id}")
-            return 0
-        print(
-            f"FAILED — no active claim on {args.task_id} by {args.agent_id}",
-            file=sys.stderr,
+def _finish_claim(
+    args: argparse.Namespace, command: str, finish: Callable[[WorkClaimManager], bool]
+) -> int:
+    """Run work-complete or work-abandon: 0 = done, 1 = no active claim, 2 = attempt failed."""
+    ok = None
+    try:
+        with CoordinationDB(args.db or get_db_path()) as db:
+            ok = finish(WorkClaimManager(db))
+    except Exception as exc:
+        # With an answer in hand the change is committed, so a later failure
+        # (closing the DB) is not reported. See cmd_work_claim.
+        if ok is None:
+            _print_stderr_best_effort(
+                f"ERROR — {command} {args.task_id} failed: {type(exc).__name__}: {exc}"
+            )
+            from gptme_coordination.remote import EXIT_ERROR
+
+            return EXIT_ERROR
+    if ok:
+        _print_stdout_best_effort(
+            f"{'completed' if command == 'work-complete' else 'abandoned'} {args.task_id}"
         )
-        return 1
+        return 0
+    _print_stderr_best_effort(
+        f"FAILED — no active claim on {args.task_id} by {args.agent_id}"
+    )
+    return 1
+
+
+def cmd_work_complete(args: argparse.Namespace) -> int:
+    return _finish_claim(
+        args,
+        "work-complete",
+        lambda work: work.complete(args.agent_id, args.task_id, result=args.result),
+    )
 
 
 def cmd_work_abandon(args: argparse.Namespace) -> int:
-    db_path = args.db or get_db_path()
-    with CoordinationDB(db_path) as db:
-        work = WorkClaimManager(db)
-        ok = work.abandon(args.agent_id, args.task_id, reason=args.reason)
-        if ok:
-            print(f"abandoned {args.task_id}")
-            return 0
-        print(
-            f"FAILED — no active claim on {args.task_id} by {args.agent_id}",
-            file=sys.stderr,
-        )
-        return 1
+    return _finish_claim(
+        args,
+        "work-abandon",
+        lambda work: work.abandon(args.agent_id, args.task_id, reason=args.reason),
+    )
 
 
 def cmd_work_list(args: argparse.Namespace) -> int:
