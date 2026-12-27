@@ -115,13 +115,16 @@ def iter_xml_calls(
             continue
         pos = block.end()
         if block["tool_use"]:
-            if pos > last_end:
+            if pos > last_end or not _OPEN_TAG.match(text, pos):
                 continue
             ends = _TOOL_USE_END.finditer(text, pos)
             end = next((m for m in ends if m["end"]), None)
             if end is None:
                 continue
             calls = _tool_use_calls(text, pos, end.start())
+            if not calls:
+                # A tag that prose only mentions must not hide the call after it.
+                continue
             pos = end.end()
             # Models write <Shell> too, but an MCP tool may have capitals.
             calls = [

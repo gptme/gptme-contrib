@@ -536,6 +536,16 @@ class TestNormalizeGptme:
         spans = [content[c["start"] : c["end"]] for c in calls]
         assert "".join(spans) == content[content.index("<tool-use><save") :]
 
+    @pytest.mark.parametrize(
+        "before", ["A `<tool-use>` block:\n", "<tool-use>\n", "<tool-use>x</tool-use> "]
+    )
+    def test_mentioned_xml_tag_does_not_hide_the_call(self, before):
+        """gptme's lenient parser runs the call that follows such a tag."""
+        content = f"{before}<tool-use><shell>ls</shell></tool-use>"
+        [call] = parse_gptme_toolcalls(content)
+        assert (call["tool_name"], call["tool_input"]) == ("shell", {"content": "ls"})
+        assert content[: call["start"]] == before
+
     def test_function_calls_multiple_invokes(self):
         """Each invoke keeps its own arguments, without leaking wrapper prose."""
         norm = _normalize_gptme(
