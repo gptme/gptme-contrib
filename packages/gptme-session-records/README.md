@@ -105,7 +105,8 @@ Optional `cache_write` and `cache_write_1h` rates price cache creation; absent
 rates with observed writes stay unknown. So does a transcript that doesn't say
 how long its writes were kept, unless both rates are given and equal. Long-context pricing requires complete
 per-request usage/context evidence. Aggregate-only stream summaries with no
-request breakdown cannot establish which tier applied.
+request breakdown cannot establish which tier applied, nor, when a session used
+several models, how much each of them used: the list price stays unknown.
 
 `--subscription-monthly-usd 200` explicitly assumes the selected Codex sessions
 share one account. It converts the plan price to a week (`monthly × 12 × 7 /

@@ -603,3 +603,32 @@ def test_gptme_cost_missing_on_one_message_is_not_a_complete_total():
 
     assert costs(message(cost=0.1), message(cost=0.2)) == pytest.approx((0.3, 0.3))
     assert costs(message(cost=0.1), message()) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("second_model", "expected"), [("model-b", None), ("model-a", pytest.approx(0.0003))]
+)
+def test_total_that_several_models_share_has_no_price(second_model, expected):
+    # The result counts 100 tokens no snapshot has, so the split by model is unknown.
+    def assistant(ident, model):
+        usage = {"input_tokens": 100, "output_tokens": 0}
+        return {"type": "assistant", "message": {"id": ident, "model": model, "usage": usage}}
+
+    metrics = extract_comparison_metrics(
+        [
+            assistant("one", "model-a"),
+            assistant("two", second_model),
+            {"type": "result", "usage": {"input_tokens": 300, "output_tokens": 0}},
+        ],
+        "claude-code",
+    )
+    rates = {
+        "model-a": {"input": 1, "cache_read": 0, "output": 0},
+        "model-b": {"input": 10, "cache_read": 0, "output": 0},
+    }
+    row = compare_records(
+        [SessionRecord(session_id="s", harness="claude-code", comparison_metrics=metrics)],
+        prices=rates,
+    )[0]
+    assert row["input_tokens"] == 300
+    assert row["list_price_usd"] == expected

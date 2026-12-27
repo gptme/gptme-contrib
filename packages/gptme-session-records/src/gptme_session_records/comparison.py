@@ -161,10 +161,13 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
             usage.pop(counter_key, None)
     # Stream-json result totals can supersede incomplete assistant snapshots.
     # In that case per-request tiers cannot be inferred from those snapshots.
+    models_mixed = False
     if any(
         sum(t.get(k) or 0 for t in turns) != (usage.get(k) or 0)
         for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
     ):
+        # Nor can the total be split between models when the snapshots name several.
+        models_mixed = len({t.get("model") for t in turns}) > 1
         turns = []
     reported = _number(usage.get("cost")) if cost_complete else None
     if harness == "claude-code":
@@ -175,6 +178,7 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
         "version": 1,
         "usage": usage,
         "turn_usage": turns,
+        "models_mixed": models_mixed,
         "reported_usd": reported,
         "billed_usd": reported if harness == "gptme" else None,
         "start": min(timestamps) if timestamps else None,
@@ -241,6 +245,8 @@ def validate_prices(value: object) -> dict[str, dict[str, Any]]:
 
 
 def _list_price(metrics: dict, harness: str, prices: dict) -> float | None:
+    if metrics.get("models_mixed"):
+        return None
     usage = metrics.get("usage") or {}
     samples = metrics.get("turn_usage") or [usage]
     total = 0.0
