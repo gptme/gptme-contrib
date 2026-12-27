@@ -210,7 +210,7 @@ def compare_search(native_db, atif_db, reasoning_db, native_text, atif_text, har
                     "atif_reasoning_control_sessions": len(control_ids),
                     "native_only_restored_by_reasoning": (
                         len((set(native_ids) - set(atif_ids)) & control_ids)
-                        if comparable
+                        if comparable and control.partial == left.partial
                         else None
                     ),
                     "same_top5_order": (

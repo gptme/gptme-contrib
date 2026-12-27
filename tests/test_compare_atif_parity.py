@@ -159,3 +159,20 @@ def test_exact_and_partial_matches_are_not_compared_as_overlap(parity, monkeypat
     monkeypatch.setattr(parity.index, "search_index", same_mode)
     row = parity.compare_search("native", "atif", "atif", {}, {}, [])[0]
     assert row["match_mode_comparable"] is True and row["shared_sessions"] == 1
+
+
+def test_reasoning_control_in_other_match_mode_is_not_counted(parity, monkeypatch):
+    from types import SimpleNamespace
+
+    def fake_search(query, path, harness=None, max_results=100):
+        sessions = {"native": ["a", "b"], "atif": ["b"], "control": ["a"]}[path]
+        return SimpleNamespace(
+            results=[SimpleNamespace(session_id=s, snippets=[]) for s in sessions],
+            partial=path != "control",
+        )
+
+    monkeypatch.setattr(parity.index, "search_index", fake_search)
+    row = parity.compare_search("native", "atif", "control", {}, {}, [])[0]
+    assert row["match_mode_comparable"] is True
+    assert row["native_only_sessions"] == 1
+    assert row["native_only_restored_by_reasoning"] is None
