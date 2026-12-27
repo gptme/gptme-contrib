@@ -593,3 +593,18 @@ def test_compressed_rollout_parses_like_the_plain_one(tmp_path: Path) -> None:
     plain.write_text(_codex_rollout_text())
     _write_zst(compressed, plain.read_text())
     assert parse_trajectory(compressed) == parse_trajectory(plain) != []
+
+
+def test_a_shorter_compressed_copy_does_not_replace_the_archived_rollout(tmp_path: Path) -> None:
+    """Compression cut off between two frames leaves a file that still reads without error."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    full = compressed.read_bytes()
+    _write_zst(compressed, _codex_rollout_text().splitlines(keepends=True)[0])
+
+    build_index(index, paths=[compressed], archives=[bundles])
+    assert (".jsonl", True) in _indexed(index)
+    assert _sql(index, "SELECT count(*) FROM turns WHERE text LIKE '%hello compressed%'") == [(1,)]
+
+    compressed.write_bytes(full)
+    build_index(index, paths=[compressed], archives=[bundles])
+    assert _indexed(index) == [(".zst", False)]

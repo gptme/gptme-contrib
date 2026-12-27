@@ -320,13 +320,15 @@ def compressed_since(conn: sqlite3.Connection) -> list[tuple[str, str]]:
     Codex replaces ``X.jsonl`` by ``X.jsonl.zst``. When ``X.jsonl`` was sealed, its
     row would stay beside the new one, and the session id would name two sessions.
     Only a compressed file that was read without error counts, on disk or in a
-    verified bundle: otherwise the archived rows may be the last readable copy.
+    verified bundle, and only if no turn is missing (a cut-off compression):
+    otherwise the archived rows may be the last readable copy.
     """
     return conn.execute(
         "SELECT old.path, new.path FROM sessions old"
         " JOIN sessions new ON new.path = old.path || ? AND new.session_id = old.session_id"
         " JOIN files ON files.path = new.path"
         " WHERE old.archived_at IS NOT NULL AND files.error IS NULL"
+        " AND new.turn_count >= old.turn_count"
         " AND (new.archived_at IS NULL OR new.archived_at NOT LIKE ?)",
         (COMPRESSED_SUFFIX, UNVERIFIED + "%"),
     ).fetchall()
