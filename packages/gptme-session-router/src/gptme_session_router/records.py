@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import secrets
 import time
@@ -95,12 +96,22 @@ def save(rec: dict) -> dict:
     return rec
 
 
+def created_at_timestamp(rec: dict) -> float:
+    val = rec.get("created_at", 0)
+    if isinstance(val, int | float) and not isinstance(val, bool):
+        try:
+            fval = float(val)
+        except OverflowError:
+            return 0.0
+        if math.isfinite(fval):
+            return fval
+    return 0.0
+
+
 def load(rid: str) -> dict | None:
     try:
-        data: dict = json.loads(
-            (records_dir() / f"{rid}.json").read_text(encoding="utf-8")
-        )
-        return data
+        data = json.loads((records_dir() / f"{rid}.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
 
@@ -109,10 +120,12 @@ def all_records() -> list[dict]:
     out = []
     for p in records_dir().glob("r-*.json"):
         try:
-            out.append(json.loads(p.read_text(encoding="utf-8")))
+            data = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-    return sorted(out, key=lambda r: r.get("created_at", 0), reverse=True)
+        if isinstance(data, dict):
+            out.append(data)
+    return sorted(out, key=created_at_timestamp, reverse=True)
 
 
 def pending_for(*, session_id: str | None, pane: str | None) -> list[dict]:
