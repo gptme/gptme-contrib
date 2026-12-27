@@ -42,7 +42,9 @@ test-integration:  ## Run integration tests (git hooks, etc.)
 
 test-unit:  ## Run unit tests (tests/ excluding tests/integration/)
 	@echo "Running unit tests..."
-	uv run --with pytest --with pytest-xdist --with rich --with ./packages/gptmail pytest tests/ \
+	uv run --with pytest --with pytest-xdist --with rich --with ./packages/gptmail \
+		--with feedparser --with beautifulsoup4 --with python-dotenv --with requests --with pyyaml --with click \
+		pytest tests/ \
 		--ignore=tests/integration/ \
 		-n auto \
 		-v
