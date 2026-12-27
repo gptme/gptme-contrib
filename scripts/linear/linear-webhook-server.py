@@ -120,7 +120,7 @@ SESSION_DEDUP_TTL = 60 * 60  # 1 hour
 session_locks: dict[str, threading.Lock] = {}
 
 # Track active issues to handle elicitation responses
-# Maps issue_identifier -> (session_id, worktree_path)
+# Maps issue identifier (or session ID, without an issue) -> (session_id, worktree_path)
 active_issues: dict[str, tuple[str, Path]] = {}
 active_issues_lock = threading.Lock()
 
@@ -226,10 +226,9 @@ def store_notification(payload: dict) -> Path:
     filepath = NOTIFICATIONS_DIR / filename
 
     # Extract key identifiers for logging
-    session_id = payload.get("agentSession", {}).get("id", "no-session")
-    issue_id = (
-        payload.get("agentSession", {}).get("issue", {}).get("identifier", "no-issue")
-    )
+    agent_session = payload.get("agentSession") or {}
+    session_id = agent_session.get("id", "no-session")
+    issue_id = (agent_session.get("issue") or {}).get("identifier", "no-issue")
 
     notification = {
         "timestamp": timestamp,
@@ -289,12 +288,10 @@ def emit_activity(
         )
         result = response.json()
 
-        if result.get("data", {}).get("agentActivityCreate", {}).get("success"):
-            activity_id = (
-                result.get("data", {})
-                .get("agentActivityCreate", {})
-                .get("agentActivity", {})
-                .get("id", "unknown")
+        activity_create = (result.get("data") or {}).get("agentActivityCreate") or {}
+        if activity_create.get("success"):
+            activity_id = (activity_create.get("agentActivity") or {}).get(
+                "id", "unknown"
             )
             log.info(
                 f"SESSION_ACTIVITY_SENT | session={session_id} type={activity_type} activity_id={activity_id}"
@@ -470,7 +467,7 @@ def build_gptme_prompt(session_data: dict) -> str:
     """Build the prompt for gptme."""
     session_id = session_data["session_id"]
     action = session_data["action"]
-    issue = session_data.get("issue", {})
+    issue = session_data.get("issue") or {}
     prompt_context = session_data.get("prompt_context", "")
     linear_activity_path = LINEAR_ACTIVITY_CLI
     branch_name = f"linear-session-{session_id}"
@@ -612,17 +609,21 @@ def spawn_gptme(worktree_path: Path, prompt: str, session_id: str) -> int:
 
 def process_agent_session_event(payload: dict, filepath: Path):
     """Process an AgentSessionEvent webhook."""
-    agent_session = payload.get("agentSession", {})
+    agent_session = payload.get("agentSession") or {}
     session_id = agent_session.get("id")
     action = payload.get("action")
     prompt_context = payload.get("promptContext", "")
-    issue = agent_session.get("issue", {})
+    issue = agent_session.get("issue") or {}
     issue_identifier = issue.get("identifier", "unknown")
     issue_title = issue.get("title", "Unknown")
 
     if not session_id:
         log.error("SESSION_NO_ID | payload missing session ID")
         return
+
+    # A session without an issue is tracked under its own ID: under a shared
+    # "unknown" key, the next such session would clean up its live worktree.
+    issue_key = issue.get("identifier") or f"session:{session_id}"
 
     log.info(
         f'SESSION_RECEIVED | session={session_id} action={action} issue={issue_identifier} title="{issue_title}"'
@@ -684,8 +685,8 @@ def process_agent_session_event(payload: dict, filepath: Path):
         try:
             # Check if there's an existing worktree for this issue (e.g., from elicitation)
             with active_issues_lock:
-                if issue_identifier in active_issues:
-                    old_session_id, old_worktree_path = active_issues[issue_identifier]
+                if issue_key in active_issues:
+                    old_session_id, old_worktree_path = active_issues[issue_key]
                     if old_worktree_path.exists():
                         log.info(
                             f"SESSION_EXISTING_WORKTREE | session={session_id} issue={issue_identifier} old_session={old_session_id}"
@@ -694,14 +695,14 @@ def process_agent_session_event(payload: dict, filepath: Path):
                         cleanup_worktree(old_session_id, old_worktree_path)
 
                     # Remove from tracking
-                    del active_issues[issue_identifier]
+                    del active_issues[issue_key]
 
             # Create worktree
             worktree_path = create_worktree(session_id)
 
             # Track this session for the issue
             with active_issues_lock:
-                active_issues[issue_identifier] = (session_id, worktree_path)
+                active_issues[issue_key] = (session_id, worktree_path)
 
             # Build prompt
             session_data = {
@@ -759,10 +760,10 @@ def process_agent_session_event(payload: dict, filepath: Path):
         finally:
             # Clean up issue tracking
             with active_issues_lock:
-                if issue_identifier in active_issues:
-                    tracked_session, _ = active_issues[issue_identifier]
+                if issue_key in active_issues:
+                    tracked_session, _ = active_issues[issue_key]
                     if tracked_session == session_id:
-                        del active_issues[issue_identifier]
+                        del active_issues[issue_key]
 
             if worktree_path:
                 cleanup_worktree(session_id, worktree_path)
@@ -789,10 +790,9 @@ def webhook():
 
     event_type = payload.get("type", "unknown")
     action = payload.get("action", "unknown")
-    session_id = payload.get("agentSession", {}).get("id", "no-session")
-    issue_id = (
-        payload.get("agentSession", {}).get("issue", {}).get("identifier", "no-issue")
-    )
+    agent_session = payload.get("agentSession") or {}
+    session_id = agent_session.get("id", "no-session")
+    issue_id = (agent_session.get("issue") or {}).get("identifier", "no-issue")
 
     log.info(
         f"WEBHOOK_RECEIVED | type={event_type} action={action} session={session_id} issue={issue_id}"
