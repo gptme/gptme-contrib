@@ -711,9 +711,12 @@ def _cc_reasoning_telemetry(msgs: list[dict]) -> tuple[str | None, int | None]:
             continue
         thinking = _as_int(details.get("thinking_tokens"))
         key = CCUsage.parse(usage).key(message.get("id"))
+        if thinking is None:
+            # Nothing counted: it must not hide a later block of the same reply.
+            continue
         repeated = key is not None and key == prior_key
         prior_key = key
-        if thinking is not None and not repeated:
+        if not repeated:
             thinking_total += thinking
             thinking_seen = True
     return _dominant_value(efforts), (thinking_total if thinking_seen else None)

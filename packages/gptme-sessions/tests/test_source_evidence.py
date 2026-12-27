@@ -402,7 +402,9 @@ def test_a_command_the_pi_user_ran_has_no_model_and_no_unknown_cost():
     messages = normalize_pi_active([reply("one"), ran, reply("two")])
     assert [m.model for m in messages] == ["pi-m", None, None, "pi-m"]
     transcript = SessionTranscript(1, "s", "pi", "x", messages=messages)
-    assert _v2(transcript).trajectory.final_metrics.total_cost_usd == 1.0
+    traj = _v2(transcript)
+    assert traj.trajectory.final_metrics.total_cost_usd == 1.0
+    assert [s.model.name if s.model else None for s in traj.steps] == ["pi-m", None, "pi-m"]
 
 
 def test_a_pi_reply_that_showed_nothing_keeps_its_usage_but_is_not_a_turn():
@@ -416,3 +418,29 @@ def test_a_pi_reply_that_showed_nothing_keeps_its_usage_but_is_not_a_turn():
     transcript = SessionTranscript(1, "s", "pi", "x", messages=messages)
     assert transcript.turns == []
     assert _v2(transcript).trajectory.final_metrics.total_cost_usd == 0.25
+
+
+def test_gptme_cost_without_counters_is_kept(tmp_path):
+    rows = [
+        {"role": "user", "content": "go", "timestamp": TS},
+        {
+            "role": "assistant",
+            "content": "ok",
+            "timestamp": TS,
+            "metadata": {"model": "openai/x", "cost": 0.25},
+        },
+    ]
+    transcript = _read(tmp_path, "conversation.jsonl", rows)
+    assert transcript.messages[1].usage == {"cost": 0.25}
+    assert _v2(transcript).trajectory.final_metrics.total_cost_usd == 0.25
+
+
+def test_thinking_tokens_wait_for_the_block_that_reports_them():
+    from gptme_session_records.signals import _cc_reasoning_telemetry
+
+    def block(details: dict) -> dict:
+        usage = {"input_tokens": 1, "output_tokens": 9, "output_tokens_details": details}
+        return {"type": "assistant", "message": {"id": "m1", "role": "assistant", "usage": usage}}
+
+    _, thinking = _cc_reasoning_telemetry([block({}), block({"thinking_tokens": 7})])
+    assert thinking == 7

@@ -87,8 +87,12 @@ def _accumulate_metrics(step: dict[str, Any], usage: dict[str, Any]) -> None:
 
 
 def _changes_model(step_model: str | None, message_model: str | None) -> bool:
-    """Whether a message was written by another model than its open step."""
-    return bool(step_model and message_model and step_model != message_model)
+    """Whether a message was written by another model than its open step.
+
+    A message with no model after a modelled step is a change too: the step's
+    model is not recorded for it (a command the user ran), so it must not join.
+    """
+    return bool(step_model) and step_model != message_model
 
 
 def _new_agent_step(step_id: int, content: str, timestamp: str | None) -> dict[str, Any]:

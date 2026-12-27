@@ -610,8 +610,9 @@ def _normalize_gptme(
         metadata = metadata if isinstance(metadata, dict) else {}
         usage = metadata.get("usage") or None
         # gptme records the cost next to the counters, not among them.
-        if isinstance(usage, dict) and "cost" not in usage and metadata.get("cost") is not None:
-            usage = {**usage, "cost": metadata["cost"]}
+        if metadata.get("cost") is not None and (usage is None or isinstance(usage, dict)):
+            if not (isinstance(usage, dict) and "cost" in usage):
+                usage = {**(usage or {}), "cost": metadata["cost"]}
         model_starts.append((len(normalized), metadata.get("model")))
         call_id: str | None = msg.get("call_id") or None  # set on system msgs (native fmt)
 
