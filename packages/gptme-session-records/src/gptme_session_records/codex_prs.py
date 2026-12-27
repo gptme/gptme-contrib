@@ -39,8 +39,8 @@ def _literal_args(source: str) -> dict | None:
 def _split_top_level(body: str) -> list[str]:
     """Split an object literal's body on commas outside strings and brackets.
 
-    Empty if a string or bracket is left open, or a comment starts: then the
-    split can't be trusted.
+    Empty if a string or bracket is left open, or at a slash (a comment or a
+    regex, either of which can hold quotes): then the split can't be trusted.
     """
     parts, depth, start, quote, i = [], 0, 0, "", 0
     while i < len(body):
@@ -52,7 +52,7 @@ def _split_top_level(body: str) -> list[str]:
                 quote = ""
         elif c in "\"'`":
             quote = c
-        elif body.startswith(("//", "/*"), i):
+        elif c == "/":
             return []
         elif c in "{[(":
             depth += 1
