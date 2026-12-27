@@ -1,0 +1,961 @@
+"""Each guard with a made-up regression, and the rules behind the numbers."""
+
+from __future__ import annotations
+
+import json
+import random
+import sqlite3
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import pytest
+from gptme_ci_ledger import cli, collect, github, measure
+from gptme_ci_ledger.config import DEFAULT_LIMITS, GUARDS, Config, Repo, load
+from gptme_ci_ledger.store import connect
+
+NOW = datetime(2026, 3, 20, 12, 0, tzinfo=timezone.utc)
+REPO = Repo(
+    "o/r",
+    budget=100,
+    partial_on_pr=("test.yml",),
+    junit_artifacts=("junit-*",),
+    guards=GUARDS,
+)
+
+
+@pytest.fixture
+def db() -> sqlite3.Connection:
+    return connect(":memory:")
+
+
+def ago(**delta: float) -> str:
+    return github.iso(NOW - timedelta(**delta))
+
+
+def add_pr(db: sqlite3.Connection, number: int, merged: str | None = None) -> None:
+    db.execute(
+        "INSERT INTO prs VALUES ('o/r', ?, 'o/r', ?, ?, ?, '[]')",
+        (number, f"b{number}", ago(days=13), merged),
+    )
+
+
+def add_run(db: sqlite3.Connection, id: int, created: str, **values: Any) -> None:
+    row: dict[str, Any] = {
+        "repo": "o/r",
+        "id": id,
+        "workflow": "test.yml",
+        "stage": "queue",
+        "event": "merge_group",
+        "pr": None,
+        "head_sha": f"sha{id}",
+        "tree": f"tree{id}",
+        "status": "completed",
+        "conclusion": "success",
+        "attempt": 1,
+        "created": created,
+        "completed": created,
+        "minutes": 10.0,
+        "tests_read": 0,
+        **values,
+    }
+    marks = ", ".join(f":{name}" for name in row)
+    db.execute(f"INSERT INTO runs ({', '.join(row)}) VALUES ({marks})", row)
+
+
+def add_failure(
+    db: sqlite3.Connection, run: int, test: str, attempt: int = 1, left_out: Any = None
+) -> None:
+    db.execute(
+        "INSERT INTO failures VALUES ('o/r', ?, ?, ?, ?)",
+        (run, attempt, test, left_out),
+    )
+
+
+def guards(db: sqlite3.Connection) -> dict[str, Any]:
+    result = measure.report(db, Config((REPO,), DEFAULT_LIMITS), NOW)
+    found: dict[str, Any] = result["repos"]["o/r"]["guards"]
+    return found
+
+
+def broken(db: sqlite3.Connection) -> set[str]:
+    return {name for name, guard in guards(db).items() if guard["broken"]}
+
+
+# --- the guards ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("minutes", "expected"), [(124, set()), (126, {"cost"})])
+def test_cost_over_budget(db, minutes, expected) -> None:
+    add_pr(db, 1, merged=ago(days=1))
+    add_run(db, 1, ago(days=2), minutes=minutes)
+    assert broken(db) == expected
+
+
+def test_cost_uses_the_budget_file_and_only_seven_days(db) -> None:
+    add_pr(db, 1, merged=ago(days=1))
+    add_run(db, 1, ago(days=2), minutes=126)
+    add_run(db, 2, ago(days=9), minutes=5000)
+    db.execute("INSERT INTO budgets VALUES ('o/r', 110)")
+    assert broken(db) == set()
+
+
+def test_no_merges_gives_no_cost_instead_of_an_alert(db) -> None:
+    add_run(db, 1, ago(days=2), minutes=500)
+    assert "cost" not in guards(db)
+
+
+def test_repeat_of_a_passed_tree(db) -> None:
+    add_run(db, 1, ago(hours=5), tree="t", minutes=95)
+    add_run(db, 2, ago(hours=4), tree="t", stage="master", minutes=5)
+    assert broken(db) == {"repeats"}
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        {"conclusion": "failure"},
+        {"workflow": "lint.yml"},
+        {"stage": "pr"},  # test.yml runs only some of the tests there
+        {"stage": "draft", "workflow": "all.yml"},  # long jobs may be skipped there
+        {"completed": ago(hours=3)},  # not done yet when the second one started
+    ],
+)
+def test_not_a_repeat(db, first) -> None:
+    add_run(db, 1, ago(hours=5), **{"tree": "t", **first})
+    workflow = "all.yml" if first.get("stage") == "draft" else "test.yml"
+    add_run(db, 2, ago(hours=4), tree="t", workflow=workflow)
+    assert broken(db) == set()
+
+
+def test_false_alarm_three_times(db) -> None:
+    for i in range(3):
+        assert broken(db) == set() if i else True
+        # Failed, then passed on the second attempt.
+        add_run(db, i, ago(days=i + 1), attempt=2)
+        add_failure(db, i, "tests/test_a.py::flaky")
+    assert broken(db) == {"false_alarms"}
+
+
+def test_parameters_of_one_test_count_together(db) -> None:
+    for i in range(3):
+        add_run(db, i, ago(days=i + 1), attempt=2)
+        add_failure(db, i, f"tests/test_a.py::flaky[{i}]")
+        add_failure(db, i, f"tests/test_a.py::flaky[{i}-b]")
+    config = Config((REPO,), DEFAULT_LIMITS)
+    alarms = measure.report(db, config, NOW)["repos"]["o/r"]["false_alarms"]
+    assert alarms["tests"] == {"tests/test_a.py::flaky": 3}
+
+
+def test_false_alarm_seen_in_a_new_run_of_the_same_tree(db) -> None:
+    for i in range(3):
+        add_run(db, i, ago(days=i + 1), conclusion="failure", tree=f"t{i}")
+        add_run(db, 10 + i, ago(days=i + 0.9), conclusion="success", tree=f"t{i}")
+        add_failure(db, i, "tests/test_a.py::flaky")
+    assert "false_alarms" in broken(db)
+
+
+def test_a_real_failure_is_no_false_alarm(db) -> None:
+    for i in range(5):
+        add_run(db, i, ago(days=i + 1), conclusion="failure", attempt=2)
+        add_failure(db, i, "tests/test_a.py::real", attempt=1)
+        add_failure(db, i, "tests/test_a.py::real", attempt=2)
+        # Green on a pull request says nothing: its base may have changed.
+        add_run(db, 10 + i, ago(days=i), stage="pr", tree=f"tree{i}", minutes=0)
+    assert guards(db)["false_alarms"]["ratio"] < 1
+
+
+def test_missed_faults(db) -> None:
+    for pr in (1, 2):
+        add_run(db, pr, ago(days=pr), conclusion="failure", pr=pr)
+    add_failure(db, 1, "tests/test_a.py::x", left_out=1)
+    add_failure(db, 2, "tests/test_a.py::x", left_out=0)
+    assert "missed_faults" not in broken(db)  # one is within 1 in 100
+    add_run(db, 3, ago(days=3), conclusion="failure", pr=3)
+    add_failure(db, 3, "tests/test_b.py::y", left_out=1)
+    assert "missed_faults" in broken(db)
+    # The same test passing unchanged is a false alarm, not a missed fault.
+    add_run(db, 4, ago(days=2), tree="tree3", pr=3)
+    assert "missed_faults" not in broken(db)
+
+
+def test_one_fault_in_the_queue_is_missed_once(db) -> None:
+    for pr in (1, 2, 3):
+        add_run(db, pr, ago(days=4 - pr), conclusion="failure", pr=pr)
+        add_failure(db, pr, "tests/test_a.py::x", left_out=1)
+    numbers = measure.missed_faults(db, REPO, set(), 0, ago(days=14))
+    assert numbers is not None
+    assert numbers["prs"] == {1: ["tests/test_a.py::x"]}
+
+
+def full_runs(db: sqlite3.Connection, seconds: Sequence[float]) -> None:
+    for i, value in enumerate(seconds):
+        add_run(db, i, ago(hours=len(seconds) - i), pr=i, tests_read=1, minutes=1)
+        times = {f"tests.test_{name}::y": 30.0 for name in "bcd"}
+        times["tests.test_a::x"] = value
+        collect.store_test_times(db, "o/r", i, times)
+
+
+def test_slower_tests_names_the_pr_that_did_it(db) -> None:
+    full_runs(db, [10] * 8 + [95] * 5)
+    assert broken(db) == {"slower_tests"}
+    slower = measure.slower_tests(db, REPO, NOW)
+    assert slower is not None
+    assert list(slower["prs"]) == [8]
+    assert slower["prs"][8] == {
+        "seconds": 85.0,
+        "modules": {"tests.test_a": 85.0},
+        "tests": ["tests.test_a::x"],
+    }
+
+
+@pytest.mark.parametrize(
+    "seconds",
+    [
+        [10] * 8 + [95] + [10] * 4,  # once: noise
+        [10] * 8 + [95] * 2,  # not confirmed yet
+        [10] * 4 + [95] * 5,  # no usual time yet
+    ],
+)
+def test_not_slower(db, seconds) -> None:
+    full_runs(db, seconds)
+    assert broken(db) == set()
+
+
+def test_a_slow_machine_is_not_a_slower_test(db) -> None:
+    for i in range(12):
+        add_run(db, i, ago(hours=12 - i), pr=i, tests_read=1, minutes=1)
+        times = {f"tests.test_{m}::x": 100.0 * (2 if i >= 8 else 1) for m in "abc"}
+        collect.store_test_times(db, "o/r", i, times)
+    assert broken(db) == set()
+
+
+def test_a_new_module_counts_in_full(db) -> None:
+    full_runs(db, [10] * 12)
+    for i in range(8, 12):
+        collect.store_test_times(db, "o/r", i, {"tests.test_new::z": 70})
+    slower = measure.slower_tests(db, REPO, NOW)
+    assert slower is not None
+    assert slower["prs"][8]["modules"] == {"tests.test_new": 70.0}
+
+
+def test_note_is_posted_once(db, monkeypatch, capsys) -> None:
+    full_runs(db, [10] * 8 + [95] * 5)
+    calls = []
+
+    def run(command, **_):
+        calls.append(command)
+        return type("Result", (), {"returncode": 0})()
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    config = Config((REPO,), DEFAULT_LIMITS)
+    cli.note_prs(db, config, NOW, post=False)
+    assert not calls
+    for _ in range(2):
+        assert cli.note_prs(db, config, NOW, post=True) == 0
+    assert len(calls) == 1
+    assert calls[0][:6] == ["gh", "pr", "comment", "8", "--repo", "o/r"]
+    assert "about 85 seconds" in calls[0][-1]
+
+
+def test_a_guard_that_is_off_is_still_measured(db) -> None:
+    add_pr(db, 1, merged=ago(days=1))
+    add_run(db, 1, ago(days=2), minutes=500)
+    quiet = Config((Repo("o/r", budget=100),), DEFAULT_LIMITS)
+    guard = measure.report(db, quiet, NOW)["repos"]["o/r"]["guards"]["cost"]
+    assert guard["broken"] and not guard["enabled"]
+
+
+# --- estimates and sampling ---------------------------------------------------
+
+
+def test_unread_runs_get_the_mean_of_their_kind(db) -> None:
+    add_run(db, 1, ago(days=1), minutes=10)
+    add_run(db, 2, ago(days=1), minutes=30)
+    add_run(db, 3, ago(days=1), minutes=None)
+    add_run(db, 4, ago(days=1), minutes=2, conclusion="cancelled")
+    add_run(db, 5, ago(days=1), minutes=None, conclusion="cancelled")
+    add_run(db, 6, ago(days=1), minutes=None, conclusion="skipped")
+    runs = measure.run_minutes(db, "o/r", ago(days=7), ago(days=0))
+    assert {run["id"]: run["minutes"] for run in runs} == {
+        1: 10,
+        2: 30,
+        3: 20,
+        4: 2,
+        5: 2,
+    }
+
+
+def test_the_sample_goes_where_the_minutes_are(db) -> None:
+    for i in range(100):
+        add_run(db, i, ago(days=1), minutes=50 if i < 2 else None)
+        add_run(db, 1000 + i, ago(days=1), stage="pr", minutes=1 if i < 2 else None)
+    picked = collect.pick_sample(db, "o/r", ago(days=7), 20, random.Random(1))
+    assert len(set(picked)) == 20
+    assert sum(run < 1000 for run in picked) > 15
+
+
+def test_only_time_on_a_runner_counts() -> None:
+    job = {
+        "runner_name": "r",
+        "started_at": "2026-03-01T10:00:00Z",
+        "completed_at": "2026-03-01T10:06:00Z",
+    }
+    waited = {**job, "runner_name": ""}
+    skipped = {**job, "completed_at": "2026-03-01T09:59:59Z"}
+    assert collect.runner_minutes([job, waited, skipped]) == 6
+
+
+# --- reading GitHub -------------------------------------------------------------
+
+
+def pr_node(number: int, events: list[tuple[str, str]], draft: bool = False) -> dict:
+    return {
+        "number": number,
+        "isDraft": draft,
+        "createdAt": "2026-03-01T00:00:00Z",
+        "mergedAt": None,
+        "headRefName": "fix",
+        "headRepository": {"nameWithOwner": "fork/r"},
+        "timelineItems": {
+            "nodes": [{"__typename": kind, "createdAt": at} for kind, at in events]
+        },
+    }
+
+
+def api_run(**values: Any) -> dict[str, Any]:
+    return {
+        "id": 1,
+        "path": ".github/workflows/test.yml",
+        "event": "pull_request",
+        "head_branch": "fix",
+        "head_sha": "s",
+        "status": "completed",
+        "conclusion": "success",
+        "run_attempt": 1,
+        "created_at": "2026-03-01T01:00:00Z",
+        "updated_at": "2026-03-01T01:10:00Z",
+        "tree": "t",
+        "head_repo": "fork/r",
+        **values,
+    }
+
+
+@pytest.mark.parametrize(
+    ("run", "expected"),
+    [
+        ({}, ("draft", 7)),
+        ({"created_at": "2026-03-01T03:00:00Z"}, ("pr", 7)),
+        ({"head_repo": "other/r"}, ("pr", None)),
+        (
+            {
+                "event": "merge_group",
+                "head_branch": "gh-readonly-queue/master/pr-9-abc1",
+            },
+            ("queue", 9),
+        ),
+        ({"event": "push", "head_branch": "master"}, ("master", None)),
+        ({"event": "push", "path": ".github/workflows/deploy-x.yml"}, ("deploy", None)),
+        ({"event": "schedule"}, ("nightly", None)),
+        ({"event": "issue_comment"}, ("other", None)),
+    ],
+)
+def test_stage_and_pull_request(db, run, expected) -> None:
+    ready = [("ReadyForReviewEvent", "2026-03-01T02:00:00Z")]
+    collect.store_prs(db, "o/r", [pr_node(7, ready)])
+    collect.store_runs(db, "o/r", [api_run(**run)])
+    row = db.execute("SELECT stage, pr FROM runs").fetchone()
+    assert tuple(row) == expected
+
+
+def test_a_new_attempt_is_read_again(db) -> None:
+    collect.store_runs(db, "o/r", [api_run()])
+    db.execute("UPDATE runs SET minutes = 5")
+    collect.store_runs(db, "o/r", [api_run()])
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] == 5
+    collect.store_runs(db, "o/r", [api_run(run_attempt=2)])
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] is None
+
+
+def test_a_long_range_is_halved(monkeypatch) -> None:
+    asked = []
+
+    def gh(url: str, *_: str) -> bytes:
+        start, end = url.split("created=")[1].split("&")[0].split("..")
+        asked.append((start, end))
+        long = github.parse_time(end) - github.parse_time(start) > timedelta(hours=6)
+        return json.dumps(
+            {"total": 1500 if long else 1, "runs": [{"id": len(asked)}]}
+        ).encode()
+
+    monkeypatch.setattr(github, "_gh", gh)
+    found = list(github.runs("o/r", NOW - timedelta(hours=12), NOW))
+    assert [run["id"] for run in found] == [2, 3]
+
+
+def test_it_leaves_quota_for_others(db, monkeypatch) -> None:
+    monkeypatch.setattr(github, "calls_left", lambda: collect.CALLS_RESERVED - 1)
+    with pytest.raises(github.QuotaError, match="not started"):
+        collect.collect(db, REPO, NOW, timedelta(hours=1), 10)
+
+
+def test_a_gap_in_the_list_of_runs_is_an_error(db, monkeypatch) -> None:
+    def runs(repo: str, start: datetime, end: datetime) -> list[dict[str, Any]]:
+        if start == NOW - timedelta(days=1):
+            raise github.ApiError("server error")
+        return [api_run()]
+
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [])
+    monkeypatch.setattr(github, "default_branch", lambda *_: "master")
+    monkeypatch.setattr(github, "runs", runs)
+    with pytest.raises(github.ApiError, match="1 of 2 days"):
+        collect.collect(db, REPO, NOW, timedelta(days=2), 10)
+    # What was listed is kept for the next pass.
+    assert db.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+
+
+def test_reading_stops_when_the_quota_is_used_up(monkeypatch) -> None:
+    monkeypatch.setattr(collect, "THREADS", 1)
+    asked = []
+
+    def read(item: int) -> int:
+        asked.append(item)
+        if item == 2:
+            raise github.QuotaError("rate limit")
+        return item * 10
+
+    assert collect._each(range(5), read) == [(0, 0), (1, 10)]
+    assert asked == [0, 1, 2]
+
+
+def test_failed_tests_of_three_runners() -> None:
+    log = (
+        "2026-03-01T10:00:00.1Z FAILED tests/test_a.py::T::test_x[a b] - assert 1\n"
+        "2026-03-01T10:00:00.1Z \x1b[31mFAILED\x1b[0m tests/test_b.py::test_y\n"
+        "2026-03-01T10:00:00.1Z [gw2] [ 9%] FAILED tests/test_c.py::test_z[a-b] \n"
+        "2026-03-01T10:00:00.1Z  FAIL  src/a.test.ts > group > works\n"
+        "2026-03-01T10:00:00.1Z   1) [chromium] › e2e/a.spec.ts:12:3 › opens ─────\n"
+        "2026-03-01T10:00:00.1Z the build FAILED badly\n"
+    )
+    assert github.failed_tests(log) == {
+        "tests/test_a.py::T::test_x[a b]",
+        "tests/test_b.py::test_y",
+        "tests/test_c.py::test_z[a-b]",
+        "src/a.test.ts > group > works",
+        "[chromium] › e2e/a.spec.ts › opens",
+    }
+
+
+def test_junit_names_match_the_names_in_the_log() -> None:
+    xml = (
+        b'<testsuites><testsuite><testcase classname="tests.sub.test_a.TestT" '
+        b'name="test_x" time="1.5"/></testsuite></testsuites>'
+    )
+    times = github.junit_times(xml)
+    assert times == {"tests.sub.test_a::TestT::test_x": 1.5}
+    assert collect.module_of(next(iter(times))) == collect.module_of(
+        "tests/sub/test_a.py::TestT::test_x"
+    )
+
+
+def test_failures_the_guards_need_are_always_read(db, monkeypatch) -> None:
+    add_run(db, 1, ago(hours=5), stage="nightly", conclusion="failure", minutes=None)
+    add_run(
+        db, 2, ago(hours=5), stage="pr", conclusion="success", minutes=None, attempt=2
+    )
+    add_run(db, 3, ago(hours=5), stage="pr", conclusion="failure", minutes=None)
+
+    def jobs(repo: str, run_id: int) -> list[dict[str, Any]]:
+        job = {
+            "id": run_id * 10,
+            "conclusion": "failure",
+            "runner_name": "r",
+            "run_attempt": 1,
+            "started_at": "2026-03-01T10:00:00Z",
+            "completed_at": "2026-03-01T10:06:00Z",
+        }
+        return [job]
+
+    monkeypatch.setattr(github, "jobs", jobs)
+    monkeypatch.setattr(github, "job_failures", lambda repo, job: {f"test-{job}"})
+    collect._read_jobs(db, REPO, ago(days=7), 10)
+    rows = db.execute("SELECT run, test FROM failures ORDER BY run").fetchall()
+    assert [tuple(row) for row in rows] == [(1, "test-10"), (2, "test-20")]
+    minutes = db.execute("SELECT minutes FROM runs").fetchall()
+    assert [row[0] for row in minutes] == [6, 6, 6]
+
+
+@pytest.mark.parametrize(
+    ("junit", "expected"),
+    [
+        ({"tests.test_b::y": 1.0}, 1),
+        # The module ran, but another test in it: this one was left out.
+        ({"tests.test_a::y": 1.0}, 1),
+        ({"tests.test_a::x": 1.0}, 0),
+        # Another parameter ran; this one was left out.
+        ({"tests.test_a::x[1-2]": 1.0}, 1),
+        ({}, None),
+    ],
+)
+def test_left_out_reads_the_pull_requests_own_run(
+    db, monkeypatch, junit, expected
+) -> None:
+    add_run(db, 1, ago(hours=5), stage="pr", pr=4)
+    add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
+    add_failure(db, 2, "tests/test_a.py::x")
+    monkeypatch.setattr(github, "run_test_times", lambda repo, run, patterns: junit)
+    collect._read_left_out(db, REPO, ago(days=1))
+    assert db.execute("SELECT left_out FROM failures").fetchone()[0] == expected
+
+
+def test_other_test_runners_stay_unknown(db, monkeypatch) -> None:
+    add_run(db, 1, ago(hours=5), stage="pr", pr=4)
+    add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
+    add_failure(db, 2, "src/a.test.ts > group > works")
+    add_failure(db, 2, "tests/test_a.py::x")
+    monkeypatch.setattr(github, "run_test_times", lambda *_: {"tests.test_a::x": 1.0})
+    collect._read_left_out(db, REPO, ago(days=1))
+    rows = db.execute("SELECT left_out FROM failures ORDER BY test").fetchall()
+    assert [row[0] for row in rows] == [None, 0]
+
+
+@pytest.mark.parametrize("partial", [(), ("test.yml",)])
+def test_test_times_are_read_with_and_without_a_named_workflow(
+    db, monkeypatch, partial
+) -> None:
+    add_run(db, 1, ago(hours=5))
+    monkeypatch.setattr(github, "run_test_times", lambda *_: {"tests.test_a::x": 2.0})
+    repo = Repo("o/r", junit_artifacts=("junit-*",), partial_on_pr=partial)
+    collect._read_test_times(db, repo, ago(days=1), most=5)
+    assert db.execute("SELECT count(*) FROM test_times").fetchone()[0] == 2
+
+
+def test_a_run_started_again_is_no_test_time_measurement(db, monkeypatch) -> None:
+    """Its artifacts hold the reports of both attempts: 90 s would read as 180 s."""
+    add_run(db, 1, ago(hours=5), attempt=2)
+    monkeypatch.setattr(github, "run_test_times", lambda *_: {"tests.test_a::x": 180.0})
+    collect._read_test_times(db, REPO, ago(days=1), most=5)
+    assert db.execute("SELECT count(*) FROM test_times").fetchone()[0] == 0
+    # The slowdown guard only looks at runs whose times were read.
+    assert db.execute("SELECT tests_read FROM runs").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "text", [b"{", b"{}", b'{"runner_minutes_per_merged_pr": null}', b"[]"]
+)
+def test_a_bad_budget_file_is_an_api_error(monkeypatch, text) -> None:
+    monkeypatch.setattr(github, "_gh", lambda *_: text)
+    with pytest.raises(github.ApiError, match="ci-budget.json"):
+        github.budget("o/r")
+
+
+# --- configuration -------------------------------------------------------------
+
+
+def test_one_line_adds_a_repository(tmp_path) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text('[repos."a/b"]\n[limits]\nrepeat_share = 0.5\n')
+    config = load(path)
+    assert config.repos == (Repo("a/b"),)
+    assert config.limits["repeat_share"] == 0.5
+    assert config.limits["slower_seconds"] == 60
+
+
+@pytest.mark.parametrize(
+    "text", ['[repos."a/b"]\nguards = ["typo"]\n', "[repos]\n[limits]\ntypo = 1\n"]
+)
+def test_a_typo_is_an_error(tmp_path, text) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text(text)
+    with pytest.raises(ValueError, match="typo"):
+        load(path)
+
+
+@pytest.mark.parametrize(
+    "stage,attempt", [("queue", 1), ("master", 1), ("nightly", 1), ("pr", 2)]
+)
+def test_job_budget_never_loses_required_failure_logs(db, monkeypatch, stage, attempt):
+    for run_id in range(1, 4):
+        add_run(
+            db,
+            run_id,
+            ago(hours=run_id),
+            stage=stage,
+            attempt=attempt,
+            conclusion="failure",
+            minutes=None,
+        )
+    asked = []
+
+    def jobs(repo, run_id):
+        asked.append(run_id)
+        return [
+            {
+                "id": run_id * 10,
+                "conclusion": "failure",
+                "runner_name": "r",
+                "run_attempt": 1,
+                "started_at": "2026-03-01T10:00:00Z",
+                "completed_at": "2026-03-01T10:06:00Z",
+            }
+        ]
+
+    monkeypatch.setattr(github, "jobs", jobs)
+    monkeypatch.setattr(
+        github, "job_failures", lambda repo, job: {f"tests/test_a.py::test_{job}"}
+    )
+    # Make the old overflow sampling path deterministic: always sample run 3
+    # when there is budget, while required reads start with the newer runs.
+    monkeypatch.setattr(
+        collect,
+        "pick_sample",
+        lambda db, repo, since, budget, rng: [3] if budget else [],
+    )
+    for _ in range(3):
+        collect._read_jobs(db, REPO, ago(days=7), 1)
+    assert db.execute("SELECT count(*) FROM failures").fetchone()[0] == 3
+    assert sorted(asked) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("module", ["test_foo", "foo_test"])
+@pytest.mark.parametrize("class_name", ["", ".TestX", ".TestX.TestNested"])
+def test_junit_module_names_do_not_invent_missed_faults(
+    db, monkeypatch, module, class_name
+):
+    xml = (
+        f'<testsuites><testsuite><testcase classname="tests.{module}{class_name}" '
+        'name="test_y" time="1.5"/></testsuite></testsuites>'
+    ).encode()
+    path = class_name.replace(".", "::")
+    log = f"FAILED tests/{module}.py{path}::test_y - assertion"
+    add_run(db, 1, ago(hours=5), stage="pr", pr=4)
+    add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
+    for test in github.failed_tests(log):
+        add_failure(db, 2, test)
+    monkeypatch.setattr(github, "run_test_times", lambda *_: github.junit_times(xml))
+    collect._read_left_out(db, REPO, ago(days=1))
+    assert db.execute("SELECT left_out FROM failures").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("default_branch", ["master", "main"])
+@pytest.mark.parametrize("branch", ["fix", "v1.0", "master", "main"])
+def test_push_stage_uses_repository_default_branch(db, default_branch, branch):
+    collect.store_runs(
+        db,
+        "o/r",
+        [api_run(event="push", head_branch=branch)],
+        default_branch=default_branch,
+    )
+    stage = db.execute("SELECT stage FROM runs").fetchone()[0]
+    assert stage == ("master" if branch == default_branch else "other")
+
+
+def test_default_branch_is_read_from_repository_metadata(monkeypatch):
+    calls = []
+
+    def gh(*args):
+        calls.append(args)
+        return b"main\n"
+
+    monkeypatch.setattr(github, "_gh", gh)
+    assert github.default_branch("o/r") == "main"
+    assert calls == [("repos/o/r", "--jq", ".default_branch")]
+
+
+def test_collect_classifies_listed_and_late_pushes_with_default_branch(db, monkeypatch):
+    collect.store_runs(
+        db,
+        "o/r",
+        [
+            api_run(
+                id=10,
+                event="push",
+                head_branch="main",
+                status="in_progress",
+                created_at=ago(hours=2),
+            )
+        ],
+    )
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "default_branch", lambda repo: "main")
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [])
+    monkeypatch.setattr(
+        github,
+        "runs",
+        lambda *_: [
+            api_run(
+                id=11, event="push", head_branch="main", created_at=ago(minutes=30)
+            ),
+            api_run(id=12, event="push", head_branch="fix", created_at=ago(minutes=30)),
+        ],
+    )
+    monkeypatch.setattr(
+        github,
+        "run",
+        lambda *_: api_run(
+            id=10, event="push", head_branch="main", created_at=ago(hours=2)
+        ),
+    )
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=1), 0)
+    rows = db.execute("SELECT id, stage FROM runs ORDER BY id").fetchall()
+    assert [tuple(row) for row in rows] == [
+        (10, "master"),
+        (11, "master"),
+        (12, "other"),
+    ]
+
+
+def test_failed_log_download_keeps_run_retryable(db, monkeypatch):
+    add_run(db, 1, ago(hours=1), conclusion="failure", minutes=None)
+    monkeypatch.setattr(
+        github,
+        "jobs",
+        lambda *_: [
+            {
+                "id": 10,
+                "conclusion": "failure",
+                "run_attempt": 1,
+                "runner_name": "r",
+                "started_at": "2026-03-01T10:00:00Z",
+                "completed_at": "2026-03-01T10:06:00Z",
+            }
+        ],
+    )
+
+    def unavailable(*_):
+        raise github.ApiError("HTTP 503")
+
+    monkeypatch.setattr(github, "job_failures", unavailable)
+    collect._read_jobs(db, REPO, ago(days=7), 1)
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] is None
+    monkeypatch.setattr(github, "job_failures", lambda *_: {"tests/test_a.py::x"})
+    collect._read_jobs(db, REPO, ago(days=7), 1)
+    assert db.execute("SELECT test FROM failures").fetchone()[0] == "tests/test_a.py::x"
+    assert db.execute("SELECT minutes FROM runs").fetchone()[0] == 6
+
+
+def test_an_earlier_green_run_does_not_make_later_failures_false_alarms(db):
+    add_run(db, 10, ago(days=5), tree="unchanged", stage="nightly")
+    for i in range(3):
+        add_run(
+            db,
+            i,
+            ago(days=i + 1),
+            tree="unchanged",
+            stage="nightly",
+            conclusion="failure",
+        )
+        add_failure(db, i, "tests/test_a.py::real")
+    report = measure.report(db, Config((REPO,), DEFAULT_LIMITS), NOW)
+    assert report["repos"]["o/r"]["false_alarms"]["tests"] == {}
+
+
+def test_junit_matrix_artifacts_add_durations_instead_of_overwriting(monkeypatch):
+    import io
+    import zipfile
+
+    blobs = {}
+    for artifact, seconds in [(1, [40, 20]), (2, [50])]:
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            for i, duration in enumerate(seconds):
+                archive.writestr(
+                    f"junit-{i}.xml",
+                    f'<testsuite><testcase classname="tests.test_a" name="test_x" time="{duration}"/></testsuite>',
+                )
+        blobs[f"repos/o/r/actions/artifacts/{artifact}/zip"] = stream.getvalue()
+
+    def gh(url, *args):
+        if "artifacts?per_page=100" in url:
+            return json.dumps(
+                [{"id": i, "name": f"junit-{i}", "expired": False} for i in (1, 2)]
+            ).encode()
+        return blobs[url]
+
+    monkeypatch.setattr(github, "_gh", gh)
+    assert github.run_test_times("o/r", 1, ("junit-*",)) == {
+        "tests.test_a::test_x": 110
+    }
+
+
+def test_different_workflows_do_not_become_slowdown_baselines(db):
+    full_runs(db, [10] * 5 + [100] * 3)
+    db.execute("UPDATE runs SET workflow = 'different.yml' WHERE id >= 5")
+    slower = measure.slower_tests(db, REPO, NOW)
+    assert slower is not None
+    assert slower["prs"] == {}
+
+
+def test_interleaved_workflows_keep_their_own_slowdown_history(db):
+    full_runs(db, [10] * 8 + [95] * 5)
+    for i in range(13):
+        add_run(
+            db,
+            100 + i,
+            ago(hours=13 - i, minutes=-10),
+            pr=100 + i,
+            tests_read=1,
+            workflow="different.yml",
+        )
+        collect.store_test_times(
+            db, "o/r", 100 + i, {f"tests.test_{m}::x": 500 for m in "abcd"}
+        )
+    slower = measure.slower_tests(db, REPO, NOW)
+    assert slower is not None
+    assert list(slower["prs"]) == [8]
+    assert slower["prs"][8]["seconds"] == 85
+
+
+def test_two_workflows_adding_time_on_one_pr_are_both_counted(db):
+    full_runs(db, [10] * 8 + [95] * 5)
+    for i, seconds in enumerate([20] * 8 + [100] * 5):
+        add_run(
+            db,
+            100 + i,
+            ago(hours=13 - i, minutes=-10),
+            pr=i,
+            tests_read=1,
+            workflow="different.yml",
+        )
+        collect.store_test_times(
+            db,
+            "o/r",
+            100 + i,
+            {
+                "tests.test_a::x": seconds,
+                **{f"tests.test_{m}::y": 30 for m in "bcd"},
+            },
+        )
+    slower = measure.slower_tests(db, REPO, NOW)
+    assert slower is not None
+    assert list(slower["prs"]) == [8]
+    assert slower["prs"][8]["seconds"] == 165
+    assert slower["prs"][8]["modules"] == {"tests.test_a": 165}
+
+
+def test_a_failure_in_a_module_that_ran_other_tests_is_left_out(db, monkeypatch):
+    # The PR ran test_fast of the module; the queue failed on test_full_only.
+    xml = (
+        b'<testsuite><testcase classname="tests.test_a" name="test_fast" time="1"/>'
+        b"</testsuite>"
+    )
+    add_run(db, 1, ago(hours=5), stage="pr", pr=4)
+    add_run(db, 2, ago(hours=4), pr=4, conclusion="failure")
+    for test in github.failed_tests("FAILED tests/test_a.py::test_full_only - boom"):
+        add_failure(db, 2, test)
+    monkeypatch.setattr(github, "run_test_times", lambda *_: github.junit_times(xml))
+    collect._read_left_out(db, REPO, ago(days=1))
+    assert db.execute("SELECT left_out FROM failures").fetchone()[0] == 1
+
+
+def test_a_test_missing_from_a_later_failed_attempt_is_no_false_alarm(db):
+    # Attempt 2 failed in a prerequisite job; test_x's job was skipped, not passed.
+    add_run(db, 1, ago(days=1), conclusion="failure", attempt=2)
+    add_failure(db, 1, "tests/test_a.py::test_x", attempt=1)
+    add_failure(db, 1, "tests/test_b.py::test_y", attempt=2)
+    report = measure.report(db, Config((REPO,), DEFAULT_LIMITS), NOW)
+    assert report["repos"]["o/r"]["false_alarms"]["tests"] == {}
+
+
+def test_a_completed_failure_started_again_after_the_window_is_refreshed(
+    db, monkeypatch
+):
+    collect.store_runs(
+        db,
+        "o/r",
+        [api_run(id=10, conclusion="failure", created_at=ago(hours=30))],
+    )
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "default_branch", lambda repo: "master")
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [])
+    monkeypatch.setattr(github, "runs", lambda *_: [])
+    monkeypatch.setattr(
+        github,
+        "run",
+        lambda *_: api_run(
+            id=10, conclusion="success", run_attempt=2, created_at=ago(hours=30)
+        ),
+    )
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=1), 0)
+    row = db.execute("SELECT conclusion, attempt, minutes FROM runs").fetchone()
+    assert tuple(row) == ("success", 2, None)
+
+
+def test_junit_artifacts_are_read_from_every_page(monkeypatch):
+    import io
+    import zipfile
+
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr(
+            "junit.xml",
+            '<testsuite><testcase classname="tests.test_a" name="test_x" time="1"/></testsuite>',
+        )
+    pages = {
+        1: [{"id": i, "name": "junit-a", "expired": False} for i in range(100)],
+        2: [{"id": 100, "name": "junit-a", "expired": False}],
+    }
+
+    def gh(url, *args):
+        if "artifacts?per_page=100&page=" in url:
+            return json.dumps(pages[int(url.rsplit("=", 1)[1])]).encode()
+        return stream.getvalue()
+
+    monkeypatch.setattr(github, "_gh", gh)
+    assert github.run_test_times("o/r", 1, ("junit-*",)) == {
+        "tests.test_a::test_x": 101
+    }
+
+
+def test_a_skipped_test_is_no_evidence_that_it_ran(db, monkeypatch):
+    xml = (
+        b'<testsuite><testcase classname="tests.test_a" name="x"><skipped/></testcase>'
+        b'<testcase classname="tests.test_a" name="y" time="1"/></testsuite>'
+    )
+    assert github.junit_times(xml) == {"tests.test_a::y": 1.0}
+
+
+def test_a_removed_budget_file_restores_the_configured_budget(db, monkeypatch):
+    db.execute("INSERT INTO budgets VALUES ('o/r', 500)")
+    monkeypatch.setattr(github, "calls_left", lambda: 5000)
+    monkeypatch.setattr(github, "default_branch", lambda repo: "master")
+    monkeypatch.setattr(github, "pull_requests", lambda *_: [])
+    monkeypatch.setattr(github, "runs", lambda *_: [])
+    monkeypatch.setattr(github, "budget", lambda *_: None)
+    collect.collect(db, Repo("o/r"), NOW, timedelta(hours=1), 0)
+    assert db.execute("SELECT count(*) FROM budgets").fetchone()[0] == 0
+
+
+def test_a_new_attempt_makes_the_test_times_unread_again(db):
+    collect.store_runs(db, "o/r", [api_run(id=10)])
+    db.execute("UPDATE runs SET tests_read = 1, minutes = 5")
+    collect.store_runs(db, "o/r", [api_run(id=10, run_attempt=2)])
+    assert tuple(db.execute("SELECT tests_read, minutes FROM runs").fetchone()) == (
+        0,
+        None,
+    )
+
+
+def test_a_junit_report_may_have_any_xml_name(monkeypatch):
+    import io
+    import zipfile
+
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr(
+            "report.xml",
+            '<testsuite><testcase classname="tests.test_a" name="test_x" time="2"/></testsuite>',
+        )
+
+    def gh(url, *args):
+        if "artifacts?per_page=100" in url:
+            return json.dumps(
+                [{"id": 1, "name": "junit-py", "expired": False}]
+            ).encode()
+        return stream.getvalue()
+
+    monkeypatch.setattr(github, "_gh", gh)
+    assert github.run_test_times("o/r", 1, ("junit-*",)) == {"tests.test_a::test_x": 2}
