@@ -231,7 +231,7 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
 
 
 def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bool:
-    """Monotonically refresh source-derived fields on a resumed Pi/agy session.
+    """Monotonically refresh source-derived fields on a resumed session.
 
     A file whose latest assistant turn stopped normally can be resumed later.
     Preserve caller/manual annotations, while promoting trajectory outcomes,
@@ -244,7 +244,8 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
     # extractor has no cost key, that zero has no source evidence and must not
     # become permanent when we stamp the new extraction schema version.
     if (
-        record.cost_usd == 0.0
+        record.harness in {"pi", "agy"}
+        and record.cost_usd == 0.0
         and "cost_usd" not in record.annotated_fields
         and (not isinstance(usage, dict) or "cost" not in usage)
     ):
@@ -282,6 +283,10 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         return changed
 
     latest_fields = {"model", "provider", "stop_reason", "reasoning_effort"}
+    # post_session() stores these as its caller gave them, without annotating them.
+    caller_labels = (
+        set() if record.harness in {"pi", "agy"} else {"model", "provider", "reasoning_effort"}
+    )
     for usage_key, record_key in _USAGE_FIELD_MAP.items():
         if record_key in record.annotated_fields:
             continue
@@ -290,6 +295,8 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
             continue
         current = getattr(record, record_key)
         if record_key in latest_fields:
+            if record_key in caller_labels and current:
+                continue
             if current != value:
                 setattr(record, record_key, value)
                 changed = True
@@ -2600,15 +2607,20 @@ def sync(
             ):
                 existing.trajectory_revision = source_revision
                 needs_update = True
-            resumable_source_changed = (
-                existing.harness in {"pi", "agy"}
-                and source_revision is not None
-                and (
-                    source_revision != existing.trajectory_revision
-                    or (
-                        existing.harness == "pi"
-                        and existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
+            resumable_source_changed = source_revision is not None and (
+                (
+                    existing.harness in {"pi", "agy"}
+                    and (
+                        source_revision != existing.trajectory_revision
+                        or (
+                            existing.harness == "pi"
+                            and existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
+                        )
                     )
+                )
+                or (
+                    existing.trajectory_revision is not None
+                    and source_revision != existing.trajectory_revision
                 )
             )
 
@@ -2641,7 +2653,10 @@ def sync(
                                 existing.trajectory_extract_version = PI_EXTRACTION_SCHEMA_VERSION
                                 needs_update = True
                         else:
-                            needs_update |= _apply_extract_result_to_record(existing, result)
+                            if resumable_source_changed:
+                                needs_update |= _refresh_resumable_extract_result(existing, result)
+                            else:
+                                needs_update |= _apply_extract_result_to_record(existing, result)
                             if "trajectory_revision" not in existing.annotated_fields:
                                 needs_update |= existing.trajectory_revision != source_revision
                                 existing.trajectory_revision = source_revision
@@ -2657,6 +2672,7 @@ def sync(
             elif (
                 extract
                 and not traj_path.is_file()
+                and not traj_path.is_dir()
                 and (existing.outcome == "unknown" or usage_backfill_needed)
             ):
                 click.echo(
@@ -2710,7 +2726,7 @@ def sync(
             record_kwargs["project"] = entry["project"]
 
         extract = _wants_signals(with_signals, traj_path)
-        if with_signals is None and not extract:
+        if with_signals is None and not extract and traj_path.is_file():
             still_writing += 1
         if extract and traj_path.is_file() and not dry_run:
             try:
