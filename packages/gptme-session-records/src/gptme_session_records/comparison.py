@@ -135,7 +135,6 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
                     )
         elif harness == "claude-code":
             if row.get("type") != "assistant":
-                previous_cc = None
                 continue
             message = row.get("message") or {}
             key = CCUsage.parse(message.get("usage")).key(message.get("id"))

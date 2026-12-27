@@ -677,3 +677,22 @@ def test_sessions_that_embed_each_other_keep_one_row(tmp_path):
     b.comparison_metrics["embedded_children"] = [a_child]
     rows = compare_records([b, a], roll_up=True, prices=PRICES)
     assert [(row["session_id"], row["input_tokens"]) for row in rows] == [("a", 400)]
+
+
+def test_claude_reply_split_by_a_tool_result_is_one_turn():
+    # Parallel tool calls: a result can land between two blocks of one reply.
+    def block(ident, model):
+        usage = {"input_tokens": 100, "output_tokens": 5}
+        return {"type": "assistant", "message": {"id": ident, "model": model, "usage": usage}}
+
+    metrics = extract_comparison_metrics(
+        [
+            block("one", "model-a"),
+            {"type": "user", "message": {"content": []}},
+            block("one", "model-a"),
+            block("two", "model-b"),
+        ],
+        "claude-code",
+    )
+    assert [turn["input_tokens"] for turn in metrics["turn_usage"]] == [100, 100]
+    assert metrics["models_mixed"] is False
