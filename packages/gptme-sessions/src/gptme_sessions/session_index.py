@@ -36,6 +36,7 @@ from . import archived_rows
 from .agy import native_full_companion
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
+from .config import ConfigError, load_config
 from .discovery import (
     discover_cc_sessions,
     discover_codex_sessions,
@@ -642,6 +643,23 @@ _JOIN_FIELDS = (
 )
 
 
+def _check_configured_roots(gone: int) -> None:
+    """Refuse to drop sessions while a configured root is away.
+
+    Checked after listing the files that are gone, so that a disk that
+    disappears during the run is noticed too.
+    """
+    try:
+        missing = load_config().missing
+    except ConfigError as exc:
+        raise SessionIndexError(str(exc)) from exc
+    if missing:
+        raise SessionIndexError(
+            f"configured directory missing or empty: {', '.join(map(str, missing))}; "
+            f"stopped before dropping {gone} sessions whose files are gone"
+        )
+
+
 def _delete_session(conn: sqlite3.Connection, path: str) -> None:
     row = conn.execute("SELECT key FROM sessions WHERE path = ?", (path,)).fetchone()
     if row:
@@ -913,6 +931,8 @@ def build_index(
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
         gone = [p for p in known if not os.path.lexists(p)]
+        if gone:
+            _check_configured_roots(len(gone))
         kept = archived_rows.archive_gone(conn, gone, known, sealed, empty_dirs=unmounted)
         for known_path in gone:
             if known_path in kept:

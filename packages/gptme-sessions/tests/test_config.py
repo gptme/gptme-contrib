@@ -164,6 +164,29 @@ def test_index_refuses_when_a_disk_is_gone_but_its_path_is_not(
 
 
 @pytest.mark.usefixtures("empty_defaults")
+def test_a_disk_that_disappears_during_the_run_drops_nothing(
+    tmp_path: Path, write_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disk = tmp_path / "disk"
+    _claude(disk / "claude-code")
+    write_config(_roots(disk, ["claude-code"]))
+    run = CliRunner()
+    assert run.invoke(cli, ["index"]).exit_code == 0
+    discover = session_index.discover_paths
+
+    def unmount_then_discover(*args, **kwargs):
+        disk.rename(tmp_path / "unmounted")
+        return discover(*args, **kwargs)
+
+    monkeypatch.setattr(session_index, "discover_paths", unmount_then_discover)
+    result = run.invoke(cli, ["index"])
+    assert result.exit_code == 1
+    assert "stopped before dropping 1 sessions" in result.output
+    count = run.invoke(cli, ["sql", "SELECT count(*) AS n FROM sessions", "--json"])
+    assert json.loads(count.output)["rows"] == [[1]]
+
+
+@pytest.mark.usefixtures("empty_defaults")
 def test_configured_archives_reach_index(
     tmp_path: Path, write_config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
