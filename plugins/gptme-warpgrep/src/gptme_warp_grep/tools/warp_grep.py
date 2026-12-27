@@ -390,7 +390,16 @@ class LocalProvider:
                     else Path(".")
                 )
                 result = subprocess.run(
-                    ["git", "grep", "-n", "--no-color", pattern, "--", str(rel_path)],
+                    [
+                        "git",
+                        "grep",
+                        "-n",
+                        "--no-color",
+                        "-e",
+                        pattern,
+                        "--",
+                        str(rel_path),
+                    ],
                     capture_output=True,
                     text=True,
                     cwd=self.repo_root,
@@ -402,7 +411,14 @@ class LocalProvider:
                 for exc in DEFAULT_EXCLUDES:
                     exclude_args.extend(["--glob", f"!{exc}"])
                 result = subprocess.run(
-                    ["rg", "--line-number", "--no-heading", pattern, str(search_path)]
+                    [
+                        "rg",
+                        "--line-number",
+                        "--no-heading",
+                        "-e",
+                        pattern,
+                        str(search_path),
+                    ]
                     + exclude_args,
                     capture_output=True,
                     text=True,

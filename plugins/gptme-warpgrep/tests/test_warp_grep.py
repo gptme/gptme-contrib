@@ -233,6 +233,23 @@ class TestLocalProvider:
         result = provider.grep("zzz", ".")
         assert result == {"lines": []}
 
+    def test_grep_pattern_starting_with_a_dash_is_a_pattern(self, tmp_path):
+        """'-> Result' is a regex, not an option (git grep exit 129, rg exit 2)."""
+        (tmp_path / "app.py").write_text("def f() -> Result:\n    pass\n")
+        provider = LocalProvider(tmp_path)
+        provider._is_git_repo = False
+        result = provider.grep("-> Result", ".")
+        assert result.get("error") is None
+        assert result["lines"] and "-> Result" in result["lines"][0]
+
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        git_provider = LocalProvider(tmp_path)
+        assert git_provider._is_git_repo
+        result = git_provider.grep("-> Result", ".")
+        assert result.get("error") is None
+        assert result["lines"] == ["app.py:1:def f() -> Result:"]
+
     def test_read_file(self, tmp_path):
         # Create a test file
         test_file = tmp_path / "test.py"
