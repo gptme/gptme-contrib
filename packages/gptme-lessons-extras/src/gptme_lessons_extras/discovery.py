@@ -37,18 +37,18 @@ except ImportError:
 
 def _parse_finite_float(raw: object, default: float) -> float:
     """Convert a raw metric value to a finite float, or return default."""
-    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+    if isinstance(raw, bool) or not isinstance(raw, int | float | str):
         return default
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return value if math.isfinite(value) else default
 
 
 def _parse_non_negative_int(raw: object, default: int = 0) -> int:
     """Convert a raw metric value to a non-negative int, or return default."""
-    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+    if isinstance(raw, bool) or not isinstance(raw, int | float | str):
         return default
     if isinstance(raw, float) and not math.isfinite(raw):
         return default
@@ -300,7 +300,7 @@ class LessonDiscovery:
         )
 
         # Normalize: 0 adoptions=0.0, 5+ adoptions=1.0
-        return min(adoption_count / 5.0, 1.0)
+        return min(adoption_count, 5) / 5.0
 
     def recommend(
         self,

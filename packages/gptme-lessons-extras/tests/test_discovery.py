@@ -342,6 +342,7 @@ def test_load_metrics_handles_non_dict_json_root(tmp_path: Path, raw_json: str) 
         {"success_rate": "nan"},
         {"success_rate": "inf"},
         {"success_rate": "-inf"},
+        {"success_rate": 10**400},
     ],
 )
 def test_score_success_rate_handles_malformed_metrics(entry: object) -> None:
@@ -383,6 +384,15 @@ def test_score_adoption_handles_malformed_metrics(entry: object) -> None:
     discovery = LessonDiscovery()
 
     assert discovery.score_adoption("demo", {"demo": entry}) == 0.0
+
+
+def test_score_adoption_saturates_huge_integer() -> None:
+    """Huge integer adoption_count should clamp before float division and saturate to 1.0."""
+    discovery = LessonDiscovery()
+
+    assert (
+        discovery.score_adoption("demo", {"demo": {"adoption_count": 10**400}}) == 1.0
+    )
 
 
 def test_recommend_survives_malformed_metrics_json(tmp_path: Path) -> None:
