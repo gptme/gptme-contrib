@@ -54,6 +54,7 @@ class CodexPRTracker:
             if session in self.sessions:
                 if args.get("chars", ""):
                     self.sessions.pop(session)
+                    return "input", session
                 else:
                     return "poll", session
         return ("shell" if tool in ("exec_command", "write_stdin") else "other"), None
@@ -138,6 +139,11 @@ class CodexPRTracker:
             return []
         created = []
         for (operation, session), part in zip(operations, parts):
+            if operation == "input":
+                # An earlier poll in this cell may have restored the handle.
+                if session is not None:
+                    self.sessions.pop(session, None)
+                continue
             if operation in ("other", "shell"):
                 continue
             previous = self.sessions.pop(session, "") if session else ""

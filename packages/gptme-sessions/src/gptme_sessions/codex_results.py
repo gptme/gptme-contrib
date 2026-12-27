@@ -327,6 +327,21 @@ def decode_codex_result(output: object, *, allow_legacy_shell_result: bool = Tru
         else ()
     )
     rest = tuple(p for block in blocks[1:] for p in _block(block, False))
+    if (
+        len(first) == 1
+        and first[0].exit_code is not None
+        and _SCRIPT_RE.match(first[0].text)
+        and rest
+    ):
+        # Content-block boundaries do not change the explicit wrapper contract.
+        first = (
+            replace(
+                first[0],
+                text="\n".join(p.text for p in first + rest),
+                cut=any(p.cut for p in first + rest),
+            ),
+        )
+        rest = ()
     # allSettled entries may be printed in separate blocks, in either order.
     # A decoded sibling establishes the same result context as an array does.
     if any(p.structured for p in first + rest):

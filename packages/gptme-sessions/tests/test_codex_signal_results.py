@@ -319,3 +319,32 @@ def test_explicit_script_status_wins_without_leaving_escaped_output(wrapper_code
     assert code == wrapper_code
     assert "first\nsecond\n" in text
     assert '"output"' not in text
+
+
+@pytest.mark.parametrize("wrapper_code", [0, 7])
+def test_explicit_script_status_with_separate_result_blocks(wrapper_code):
+    messages = cell("create", 'text(await tools.exec_command({cmd:"gh pr create"}));')
+    messages[-1]["payload"]["output"] = [
+        {
+            "type": "input_text",
+            "text": f"Script completed\nProcess exited with code {wrapper_code}\nOutput:\n",
+        },
+        {"type": "input_text", "text": json.dumps(result(PR_URL))},
+    ]
+    signals = extract_signals_codex(messages)
+    assert signals["error_count"] == (wrapper_code != 0)
+    assert signals["prs_submitted"] == (["PR #42"] if wrapper_code == 0 else [])
+
+
+def test_later_stdin_in_same_cell_cannot_resurrect_a_creation_session():
+    messages = (
+        create()
+        + cell(
+            "input",
+            poll() + poll("gh pr view 99\n"),
+            result("", code=None, session=123),
+            result("", code=None, session=123),
+        )
+        + cell("finish", poll(), result(OTHER_URL))
+    )
+    assert extract_signals_codex(messages)["prs_submitted"] == []
