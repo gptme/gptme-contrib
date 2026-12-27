@@ -96,4 +96,60 @@ def test_score_candidates_with_iso_z_updated_metadata(monkeypatch):
         lessons, query="python", keywords=["python"], tools=["shell"]
     )
     assert len(scored) == 2
-    assert all(0.0 <= score <= 1.2 for score, _ in scored)
+    by_id = {lesson.path.stem: score for score, lesson in scored}
+    assert by_id["lesson-1"] == pytest.approx(0.25 + 0.36 + 0.25 * 2 / 3 + 0.10 + 0.2)
+    assert by_id["lesson-2"] == pytest.approx(0.25 + 0.36 + 0.125 + 0.10)
+
+
+def test_score_candidates_falls_back_on_empty_or_invalid_updated(monkeypatch):
+    """Empty or malformed metadata['updated'] falls back to now instead of raising ValueError."""
+    monkeypatch.setattr(hybrid_retriever, "semantic_score", lambda q, l: 0.9)
+
+    class FakeIndex:
+        def reconstruct(self, idx: int) -> list[float]:
+            return [1.0, 0.0]
+
+    class FakeEmbedder:
+        def __init__(self) -> None:
+            self.index = FakeIndex()
+            self.metadata = {
+                "lesson-empty": {
+                    "index": 0,
+                    "helpful_count": 1,
+                    "harmful_count": 0,
+                    "updated": "",
+                },
+                "lesson-bad": {
+                    "index": 1,
+                    "helpful_count": 1,
+                    "harmful_count": 0,
+                    "updated": "not-a-timestamp",
+                },
+            }
+
+        def generate_embedding(self, query: str) -> list[float]:
+            return [1.0, 0.0]
+
+        def _lesson_to_id(self, path: Path) -> str:
+            return path.stem
+
+    lessons = [
+        SimpleNamespace(
+            path=Path("lesson-empty.md"),
+            metadata=SimpleNamespace(keywords=["python"], tools=[]),
+        ),
+        SimpleNamespace(
+            path=Path("lesson-bad.md"),
+            metadata=SimpleNamespace(keywords=["python"], tools=[]),
+        ),
+    ]
+
+    matcher = HybridLessonMatcher(FakeEmbedder())
+    scored = matcher.score_candidates(
+        lessons, query="python", keywords=["python"], tools=[]
+    )
+    assert len(scored) == 2
+    by_id = {lesson.path.stem: score for score, lesson in scored}
+    expected = 0.25 + 0.36 + 0.125 + 0.10
+    assert by_id["lesson-empty"] == pytest.approx(expected)
+    assert by_id["lesson-bad"] == pytest.approx(expected)

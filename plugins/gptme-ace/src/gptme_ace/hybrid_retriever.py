@@ -228,7 +228,10 @@ class HybridLessonMatcher:
             if isinstance(last_update, str):
                 if last_update.endswith(("Z", "z")):
                     last_update = f"{last_update[:-1]}+00:00"
-                last_update = datetime.fromisoformat(last_update)
+                try:
+                    last_update = datetime.fromisoformat(last_update)
+                except ValueError:
+                    last_update = datetime.now(timezone.utc)
             elif last_update is None:
                 last_update = datetime.now(timezone.utc)
             rec = recency_score(last_update, self.config.recency_decay_days)
