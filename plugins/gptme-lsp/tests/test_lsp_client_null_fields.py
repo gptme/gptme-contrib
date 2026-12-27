@@ -52,6 +52,19 @@ def test_parse_signature_help_null_parameters(tmp_path: Path) -> None:
     assert info.signatures[0].parameters == []
 
 
+def test_parse_signature_help_null_active_signature(tmp_path: Path) -> None:
+    server = _make_server(tmp_path)
+    info = server._parse_signature_help(
+        {
+            "signatures": [{"label": "foo()", "parameters": []}],
+            "activeSignature": None,
+        }
+    )
+    assert info is not None
+    assert info.active_signature == 0
+    assert str(info) == "foo()"
+
+
 def test_parse_workspace_edit_null_changes(tmp_path: Path) -> None:
     server = _make_server(tmp_path)
     uri = (tmp_path / "mod.py").as_uri()
@@ -115,9 +128,15 @@ def test_parse_code_actions_null_diagnostics(tmp_path: Path) -> None:
         )
     ]
     actions = server._parse_code_actions(
-        [{"title": "Fix it", "kind": "quickfix", "diagnostics": None}],
+        [
+            {"title": "Fix it", "kind": "quickfix", "diagnostics": None},
+            {"title": "No diags key", "kind": "quickfix"},
+            {"title": "Empty diags", "kind": "quickfix", "diagnostics": []},
+        ],
         diags,
     )
-    assert len(actions) == 1
+    assert len(actions) == 3
     assert actions[0].title == "Fix it"
-    assert actions[0].diagnostics == []
+    assert actions[0].diagnostics is None
+    assert actions[1].diagnostics is None
+    assert actions[2].diagnostics == []
