@@ -326,3 +326,30 @@ def test_pi_step_metrics_add_up_to_the_ledger(name):
     compactions = [s.compaction for s in traj.steps if s.compaction]
     assert len(compactions) == (1 if name.startswith("compaction") else 0)
     assert all(c.tokens_before for c in compactions)
+
+
+def test_a_reply_that_only_reasoned_does_not_move_citations(tmp_path):
+    from gptme_sessions.session_index import build_index, citable_session_id, read_turns
+
+    def tokens(n: int) -> dict:
+        return _codex(
+            "event_msg", type="token_count", info={"last_token_usage": {"output_tokens": n}}
+        )
+
+    rows = [
+        _codex("session_meta", id="own", originator="codex_exec"),
+        _codex_text("user", "go"),
+        _codex("response_item", type="reasoning", summary=[], encrypted_content="x"),
+        tokens(5),
+        _codex_text("assistant", "needle"),
+        tokens(7),
+    ]
+    transcript = _read(tmp_path, "rollout-x.jsonl", rows)
+    assert [(m.usage or {}).get("output_tokens") for m in transcript.messages] == [None, 5, 7]
+    assert [m.content for m in transcript.turns] == ["go", "needle"]
+
+    index = tmp_path / "index.db"
+    build_index(index, paths=[tmp_path / "rollout-x.jsonl"])
+    cited = f"{citable_session_id(transcript, tmp_path / 'rollout-x.jsonl')}:1"
+    _, total, turns = read_turns(cited, window=0, path=index)
+    assert (total, [t.text for t in turns]) == (2, ["needle"])

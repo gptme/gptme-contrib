@@ -260,6 +260,16 @@ class SessionTranscript:
     parent_reason: str | None = None
     incomplete_trailing_row: bool = False
 
+    @property
+    def turns(self) -> list[NormalizedMessage]:
+        """The messages a ``SESSION#turn`` citation counts.
+
+        A reply that only reasoned, without readable text, is kept as an empty
+        reasoning message because it has usage. It is not a turn: there is
+        nothing to cite, and counting it would move every later citation.
+        """
+        return [m for m in self.messages if m.content or not m.is_reasoning]
+
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict."""
         d = asdict(self)

@@ -714,7 +714,7 @@ def _index_file(
             if data is None
             else read_transcript(path, data=data, mtime_ns=data_mtime_ns)
         )
-        rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.messages)]
+        rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.turns)]
     except Exception as exc:  # noqa: BLE001 — one bad trajectory must not stop the build
         error = f"{type(exc).__name__}: {exc}"[:200]
         logger.debug("cannot index %s: %s", path, exc)

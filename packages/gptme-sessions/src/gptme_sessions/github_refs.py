@@ -1015,7 +1015,7 @@ def extract_transcript_refs(
 ) -> list[RefEvent]:
     """Convenience wrapper extracting refs from a ``SessionTranscript``."""
     return extract_refs(
-        transcript.messages,
+        transcript.turns,
         default_cwd=transcript.project,
         repo_cache=repo_cache,
     )

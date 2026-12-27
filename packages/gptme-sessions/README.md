@@ -692,7 +692,9 @@ recorded. A field that is absent was not recorded; it is never filled with a zer
 | Grok | yes | no | not read | not read | not read |
 | Copilot | no | no | not read | not read | not read |
 
-- These are fields on existing messages. They add no rows, so `SESSION#turn` citations do not move.
+- These are fields on existing messages. The one exception is a reply that only reasoned, without
+  readable text: it becomes an empty reasoning message that holds its usage. `SESSION#turn` numbers
+  skip those (`SessionTranscript.turns`), so citations do not move.
 - `input_tokens` on a message excludes cached tokens; ATIF counts them in. Codex usage is
   per reply; the cumulative session total stays with the ledger's own extractors.
 - A compaction is attached to the message after it. One that ends the transcript has no such
