@@ -358,3 +358,15 @@ def test_create_and_completion_poll_in_same_cell_keep_creation_ownership():
         result(PR_URL),
     )
     assert extract_signals_codex(messages)["prs_submitted"] == ["PR #42"]
+
+
+def test_finished_poll_keeps_credit_when_the_same_cell_later_sends_stdin():
+    messages = create() + cell(
+        "poll-then-input",
+        poll() + poll("q\n"),
+        result(PR_URL),
+        result("", code=None, session=123),
+    )
+    signals = extract_signals_codex(messages)
+    assert signals["prs_submitted"] == ["PR #42"]
+    assert PR_URL in signals["deliverables"]

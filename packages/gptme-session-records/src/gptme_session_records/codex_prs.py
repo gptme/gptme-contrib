@@ -41,8 +41,9 @@ class CodexPRTracker:
     def __init__(self) -> None:
         self.sessions: dict[str, str] = {}
         self.calls: dict[str, list[tuple[str, str | None]]] = {}
+        self.pending_inputs: dict[str, list[str]] = {}
 
-    def _operation(self, tool: str, args: dict) -> tuple[str, str | None]:
+    def _operation(self, tool: str, args: dict, release: bool = True) -> tuple[str, str | None]:
         if (
             tool == "exec_command"
             and isinstance(args.get("cmd"), str)
@@ -52,7 +53,10 @@ class CodexPRTracker:
         if tool == "write_stdin":
             session = str(args.get("session_id"))
             if args.get("chars", ""):
-                self.sessions.pop(session, None)
+                # Within one cell, ``outputs`` releases the handle in result
+                # order so an earlier finished poll still gets credit.
+                if release:
+                    self.sessions.pop(session, None)
                 return "input", session
             return "poll", session
         return ("shell" if tool in ("exec_command", "write_stdin") else "other"), None
@@ -68,10 +72,12 @@ class CodexPRTracker:
             args = _literal_args(match[2])
             if args is None:
                 break
-            operations.append(self._operation(match[1], args))
+            operations.append(self._operation(match[1], args, release=False))
             position = match.end()
         if operations and not source[position:].strip():
             self.calls[call_id] = operations
+            # Release on every outcome, including results that earn no credit.
+            self.pending_inputs[call_id] = [s for op, s in operations if op == "input" and s]
             return
         # Retain historical single-command/poll wrappers, e.g. const r =
         # await tools.write_stdin(...); text(r). There is only one result.
@@ -98,6 +104,13 @@ class CodexPRTracker:
             self._operation("write_stdin", args)
 
     def outputs(self, call_id: str, result: CodexResult, raw_output: object = None) -> list[str]:
+        try:
+            return self._outputs(call_id, result, raw_output)
+        finally:
+            for session in self.pending_inputs.pop(call_id, []):
+                self.sessions.pop(session, None)
+
+    def _outputs(self, call_id: str, result: CodexResult, raw_output: object = None) -> list[str]:
         operations = self.calls.pop(call_id, [])
         if not operations or result.script_failed or result.cut:
             return []
