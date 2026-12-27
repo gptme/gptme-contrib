@@ -57,6 +57,16 @@ def test_quoted_and_commented_examples_are_not_nested_calls():
     assert report["nested_tool_calls"] == {"exec_command": 1}
 
 
+def test_regex_literal_after_an_arrow_or_comparison_is_not_code():
+    source = r"""
+        const ok = items.filter(v => /tools.fake_a()/.test(v));
+        const gt = a > /tools.fake_b()/.test(b);
+        await tools.exec_command({cmd: "ls"});
+    """
+    report = extract_tool_breakdown([codex_call("exec", source)], "codex")
+    assert report["nested_tool_calls"] == {"exec_command": 1}
+
+
 def test_template_interpolations_count_their_code_only():
     source = '`tools.fake_a() ${await tools.exec_command({cmd: "ls"})}`;'
     report = extract_tool_breakdown([codex_call("exec", source)], "codex")

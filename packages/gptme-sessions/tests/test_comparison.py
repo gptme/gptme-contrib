@@ -471,6 +471,31 @@ def test_codex_inherited_history_is_excluded_at_native_ordinal_boundary():
     assert metrics["usage"]["input_tokens"] == 100
 
 
+def test_codex_child_is_priced_by_the_context_it_inherited():
+    rows = codex_rows("child", "root")
+    # The only turn_context (ordinal 1) lies before the history boundary.
+    rows[0]["payload"]["subagent_history_start_ordinal"] = 2
+    for ordinal, row in enumerate(rows):
+        row["ordinal"] = ordinal
+    assert not any(r.get("type") == "turn_context" for r in rows[2:])
+    metrics = extract_comparison_metrics(rows, "codex")
+    assert metrics["usage"]["model"] == "custom"
+    assert {t["model"] for t in metrics["turn_usage"]} == {"custom"}
+    r = record("child", rows=rows)
+    assert compare_records([r], prices=PRICES)[0]["list_price_usd"] is not None
+
+
+def test_codex_child_turns_before_its_own_turn_context_use_the_inherited_model():
+    rows = codex_rows("child", "root")
+    rows[0]["payload"]["subagent_history_start_ordinal"] = 2
+    # The child switches model only after its first request.
+    rows.insert(3, {"type": "turn_context", "payload": {"model": "switched"}})
+    for ordinal, row in enumerate(rows):
+        row["ordinal"] = ordinal
+    metrics = extract_comparison_metrics(rows, "codex")
+    assert [t["model"] for t in metrics["turn_usage"]] == ["custom", "switched"]
+
+
 def test_codex_inherited_usage_can_reset_in_child():
     rows = codex_rows("child", "root")
     rows[0]["payload"]["subagent_history_start_ordinal"] = 3
@@ -550,6 +575,36 @@ def test_rollup_window_follows_the_root_so_a_straddling_run_is_never_partial(tmp
     assert run("--roll-up", "--since", "all")[0]["member_session_ids"] == ["root", "child"]
     # A flat (per-session) report still filters each record on its own timestamp.
     assert [r["session_id"] for r in run()] == ["child"]
+
+
+@pytest.mark.parametrize("old", ["a", "b"])
+def test_rollup_window_resolves_a_team_cycle_from_every_start(tmp_path, old):
+    from datetime import datetime, timedelta, timezone
+
+    def days_ago(days):
+        return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    a, b = record("a"), record("b")
+    a.trajectory_path, b.trajectory_path = str(tmp_path / "a.jsonl"), str(tmp_path / "b.jsonl")
+    a.timestamp, b.timestamp = (
+        (days_ago(20), days_ago(1)) if old == "a" else (days_ago(1), days_ago(20))
+    )
+    a.comparison_metrics["embedded_children"] = [
+        {**b.comparison_metrics, "trajectory_path": b.trajectory_path}
+    ]
+    b.comparison_metrics["embedded_children"] = [
+        {**a.comparison_metrics, "trajectory_path": a.trajectory_path}
+    ]
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(a)
+    store.append(b)
+    result = CliRunner().invoke(
+        cli, ["--sessions-dir", str(tmp_path), "compare", "--json", "--roll-up"]
+    )
+    assert result.exit_code == 0, result.output
+    # compare_records keeps the first trajectory, a: its age alone decides.
+    rows = json.loads(result.output)["sessions"]
+    assert [r["session_id"] for r in rows] == ([] if old == "a" else ["a"])
 
 
 def test_rollup_harness_filter_follows_the_root(tmp_path):
@@ -673,6 +728,38 @@ def test_response_inherited_by_an_embedded_claude_child_is_counted_once(tmp_path
     tools = row["tools"]
     assert tools["tool_calls"] == {"Agent": 1, "Bash": 1}
     assert tools["subagent_spawns"] == 1
+
+
+def test_replayed_user_rows_do_not_stretch_a_child_into_the_parent_run():
+    from gptme_session_records.signals import _without_inherited_responses
+
+    def reply(mid, second, call):
+        return {
+            "type": "assistant",
+            "timestamp": f"2026-12-01T00:00:{second:02d}Z",
+            "message": {
+                "id": mid,
+                "model": "custom",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+                "content": [{"type": "tool_use", "id": call, "name": "Agent", "input": {}}],
+            },
+        }
+
+    def user(second, call=None):
+        content = [{"type": "tool_result", "tool_use_id": call}] if call else "task"
+        return {
+            "type": "user",
+            "timestamp": f"2026-12-01T00:00:{second:02d}Z",
+            "message": {"content": content},
+        }
+
+    parent = [user(0), reply("p", 5, "spawn"), user(6, "spawn")]
+    child = [user(1), reply("p", 5, "spawn"), user(6, "spawn"), reply("c", 50, "own")]
+    kept_parent, kept_child = _without_inherited_responses([parent, child])
+    assert kept_parent == parent
+    assert kept_child == [child[3]]
+    own = extract_comparison_metrics(kept_child, "claude-code")
+    assert own["end"] - own["start"] == 0
 
 
 def test_gptme_log_without_usage_records_is_unknown_not_free():

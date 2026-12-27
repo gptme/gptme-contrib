@@ -17,7 +17,9 @@ from typing import Any
 from .gptme_tool_calls import has_tool_format_call, markdown_format_calls, tool_format_calls
 
 _JS_TOKEN = re.compile(r"[a-zA-Z_$][\w$]*|\d+(?:\.\d+)?|\?\.|[^\s]")
-_REGEX_PREFIX = frozenset({"=", "(", "[", "{", ",", ":", ";", "!", "?", "&", "|", "return"})
+# ">" ends an arrow ("=>") and is a comparison otherwise: a "/" after either
+# starts a regex, never a division.
+_REGEX_PREFIX = frozenset({"=", ">", "(", "[", "{", ",", ":", ";", "!", "?", "&", "|", "return"})
 _SPAWNS = frozenset({"spawn_agent", "Agent", "Task", "subagent"})
 _IMAGES = frozenset({"view_image", "read_image"})
 _IMAGE_PATH = re.compile(r"\.(?:png|jpe?g|gif|webp|bmp|tiff?|ico)$", re.IGNORECASE)
