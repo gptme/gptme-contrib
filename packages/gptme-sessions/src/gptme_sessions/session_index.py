@@ -647,12 +647,24 @@ _JOIN_FIELDS = (
 )
 
 
-def _check_configured_roots() -> None:
-    """Refuse to go on while a configured root is away: its sessions would look deleted."""
+def _check_configured_roots(gone: Sequence[str] | None = None) -> None:
+    """Refuse to go on while a configured root is away: its sessions would look deleted.
+
+    With *gone*, the indexed files that left the disk, only roots that held one
+    of them count. A caller with its own *paths* depends on no other root.
+    """
     try:
         missing = load_config().missing
     except ConfigError as exc:
+        if gone is not None:
+            return
         raise SessionIndexError(str(exc)) from exc
+    if gone is not None:
+        missing = [
+            root
+            for root in missing
+            if any(p.startswith(os.path.join(os.path.realpath(root), "")) for p in gone)
+        ]
     if missing:
         raise SessionIndexError(
             f"configured directory missing or empty: {', '.join(map(str, missing))}. "
@@ -924,9 +936,10 @@ def build_index(
             discover_paths(days, roots) if paths is None else sorted({p.resolve() for p in paths})
         )
         stats.discovered = len(found)
-        # After discovery, so that a disk that disappeared during it is noticed,
-        # and before opening the index, because a rebuild discards the old one.
-        _check_configured_roots()
+        if paths is None:
+            # After discovery, so that a disk that disappeared during it is noticed,
+            # and before opening the index, because a rebuild discards the old one.
+            _check_configured_roots()
         conn, carried = _open_writer_counting(
             path, rebuild, sealing=bool(archives), empty_dirs=unmounted
         )
@@ -937,7 +950,7 @@ def build_index(
         }
         gone = [p for p in known if not os.path.lexists(p)]
         if gone:
-            _check_configured_roots()
+            _check_configured_roots(gone)
         kept = archived_rows.archive_gone(conn, gone, known, sealed, empty_dirs=unmounted)
         for known_path in gone:
             if known_path in kept:

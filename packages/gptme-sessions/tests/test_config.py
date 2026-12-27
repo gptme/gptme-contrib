@@ -187,6 +187,23 @@ def test_a_disk_that_disappears_during_the_run_drops_nothing(
     assert json.loads(count.output)["rows"] == [[1]]
 
 
+def test_a_caller_with_its_own_paths_needs_no_other_root(tmp_path: Path, write_config) -> None:
+    index = tmp_path / "scoped.db"
+    disk = tmp_path / "disk"
+    on_disk, elsewhere = _claude(disk), _claude(tmp_path / "elsewhere")
+    session_index.build_index(index, paths=[on_disk, elsewhere])
+    write_config("[[root]]\n")
+    session_index.build_index(index, paths=[on_disk])
+    write_config(f'[[roots]]\nharness = "claude-code"\npath = "{tmp_path / "unrelated"}"\n')
+    elsewhere.unlink()
+    assert session_index.build_index(index, paths=[on_disk]).removed == 1
+    # But not when it would drop a session of a root that is away.
+    write_config(f'[[roots]]\nharness = "claude-code"\npath = "{disk}"\n')
+    disk.rename(tmp_path / "unmounted")
+    with pytest.raises(session_index.SessionIndexError, match="missing or empty"):
+        session_index.build_index(index, paths=[])
+
+
 @pytest.mark.usefixtures("empty_defaults")
 def test_configured_archives_reach_index(
     tmp_path: Path, write_config, monkeypatch: pytest.MonkeyPatch
