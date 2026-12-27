@@ -929,13 +929,9 @@ def build_index(
         if carried:
             only = None  # a new carry: every archived row needs the re-read
         if sealed and (carried or pending_reparse):
-            stats.reparsed, unreadable = archived_rows.reparse(conn, known, sealed, only)
-            if unreadable:
-                # A bundle that does not verify right now must not lose the
-                # pending re-read: keep it for the build that can read it, for
-                # its own sessions only, or every run would re-read all bundles.
-                archived_rows.mark_reparse_pending(conn, unreadable)
-                conn.commit()
+            # A bundle that does not verify right now keeps its own sessions
+            # pending, for the build that can read it; the others are done.
+            stats.reparsed = archived_rows.reparse(conn, known, sealed, only)
         elif carried or pending_reparse:
             archived_rows.mark_reparse_pending(conn, only)
             conn.commit()
