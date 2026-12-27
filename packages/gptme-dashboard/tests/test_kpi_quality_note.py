@@ -69,3 +69,18 @@ def test_one_grader_gets_no_note(tmp_path: Path) -> None:
     kpi = scan_kpi_data(ws)
     assert kpi["quality_score_30d"] == 0.7
     assert kpi["quality_note"] is None
+
+
+def test_a_failing_note_does_not_cost_the_other_kpis(tmp_path: Path, monkeypatch) -> None:
+    def broken(self):
+        raise OSError("grade-history.jsonl unreadable")
+
+    monkeypatch.setattr(GradeHistory, "load", broken)
+    ws = _workspace(
+        tmp_path,
+        [SessionRecord(session_id="a", harness="gptme", timestamp=_now(), llm_judge_score=0.7)],
+    )
+    kpi = scan_kpi_data(ws)
+    assert kpi["quality_note"] is None
+    assert kpi["strategic_fraction_30d"] == 0.0
+    assert kpi["quality_trend"]

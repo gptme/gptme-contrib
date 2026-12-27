@@ -1875,14 +1875,18 @@ def scan_kpi_data(workspace: Path, days: int = 30) -> dict:
             if scores_30d:
                 kpi["quality_score_30d"] = round(sum(scores_30d) / len(scores_30d), 3)
             if graded_30d:
-                from gptme_session_records.grade_history import (
-                    GradeHistory,
-                    averaged_grades_note,
-                    with_unknown,
-                )
+                # The note is extra: a failure here must not cost the KPIs below.
+                try:
+                    from gptme_session_records.grade_history import (
+                        GradeHistory,
+                        averaged_grades_note,
+                        with_unknown,
+                    )
 
-                events = with_unknown(GradeHistory(records_path.parent).load(), records)
-                kpi["quality_note"] = averaged_grades_note(events, graded_30d)
+                    events = with_unknown(GradeHistory(records_path.parent).load(), records)
+                    kpi["quality_note"] = averaged_grades_note(events, graded_30d)
+                except Exception as e:
+                    logger.warning("scan_kpi_data: no quality_note: %s", e)
             if total_count_30d > 0:
                 kpi["strategic_fraction_30d"] = round(strategic_count_30d / total_count_30d, 3)
 
