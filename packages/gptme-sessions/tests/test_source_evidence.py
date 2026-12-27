@@ -353,3 +353,20 @@ def test_a_reply_that_only_reasoned_does_not_move_citations(tmp_path):
     cited = f"{citable_session_id(transcript, tmp_path / 'rollout-x.jsonl')}:1"
     _, total, turns = read_turns(cited, window=0, path=index)
     assert (total, [t.text for t in turns]) == (2, ["needle"])
+
+
+def test_a_command_the_pi_user_ran_has_no_model_and_no_unknown_cost():
+    from gptme_sessions.pi_transcript import normalize_pi_active
+
+    def reply(text: str) -> dict:
+        usage = {"input": 1, "output": 2, "cost": {"total": 0.5}}
+        blocks = [{"type": "text", "text": text}]
+        message = {"role": "assistant", "content": blocks, "model": "pi-m", "usage": usage}
+        return {"type": "message", "timestamp": TS, "message": message}
+
+    command = {"role": "bashExecution", "command": "ls", "output": "a", "exitCode": 0}
+    ran = {"type": "message", "timestamp": TS, "message": command}
+    messages = normalize_pi_active([reply("one"), ran, reply("two")])
+    assert [m.model for m in messages] == ["pi-m", None, None, "pi-m"]
+    transcript = SessionTranscript(1, "s", "pi", "x", messages=messages)
+    assert _v2(transcript).trajectory.final_metrics.total_cost_usd == 1.0

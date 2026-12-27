@@ -89,8 +89,8 @@ class NormalizedMessage:
         emitted as ``system``: it is not the user's request.
     usage_carried : bool
         True for a fragment of one source record that was split into several
-        messages when the record's usage sits on another fragment, so a missing
-        ``usage`` here is not an unknown cost.
+        messages when the record's usage sits on another fragment, and for a
+        command the user ran. A missing ``usage`` here is not an unknown cost.
     model : str | None
         Model the harness recorded for this assistant message. ``None`` means
         not recorded, not "same as the session's".
@@ -103,8 +103,8 @@ class NormalizedMessage:
         message is therefore not represented.
     approval : dict | None
         Permission decision recorded with a tool result: ``decision``
-        (``"approved"``/``"rejected"``), ``authority`` (``"user"``/``"policy"``)
-        and ``reason``, the harness's own code.
+        (``"approved"``/``"rejected"``; any other word as recorded),
+        ``authority`` (``"user"``/``"policy"``) and ``reason``, the harness's code.
     """
 
     role: str

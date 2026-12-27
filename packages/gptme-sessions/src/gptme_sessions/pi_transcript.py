@@ -124,6 +124,8 @@ def normalize_pi_active(
         elif role == "bashExecution":
             command = message.get("command")
             output = message.get("output")
+            # The user ran this, not the model: it has no model and no unknown cost.
+            model_starts.append((len(normalized), None))
             normalized.append(
                 NormalizedMessage(
                     role="assistant",
@@ -131,6 +133,7 @@ def normalize_pi_active(
                     timestamp=ts,
                     tool_name="bash",
                     tool_input={"command": command} if isinstance(command, str) else {},
+                    usage_carried=True,
                 )
             )
             output_text = output if isinstance(output, str) else ""
