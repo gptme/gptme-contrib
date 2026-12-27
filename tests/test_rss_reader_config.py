@@ -290,3 +290,62 @@ def test_valid_config_still_works(tmp_path: Path) -> None:
     assert rss_reader.get_feeds_by_tags(cfg, ["llm"]) == {
         "Example AI": "https://example.com/ai.xml"
     }
+
+
+def test_list_tags_info_and_apply_filters_handle_numeric_source_names() -> None:
+    cfg = {
+        "domains": {
+            "security": {
+                "sources": [
+                    {
+                        "name": 2600,
+                        "url": "https://example.com/2600.xml",
+                        "keywords": ["security"],
+                    }
+                ]
+            }
+        }
+    }
+    tags_info = rss_reader.list_tags_info(cfg)
+    assert "security: 1 source" in tags_info
+    assert "Sources: 2600" in tags_info
+
+    entry = {"title": "Issue 1"}
+    filtered = rss_reader.apply_filters([(None, 2600, entry)], None, "26")
+    assert len(filtered) == 1
+    assert filtered[0][1] == 2600
+
+
+@pytest.mark.parametrize("domain_key", [0, "", False])
+def test_format_multi_feed_output_handles_falsy_domain_keys(
+    domain_key: object,
+) -> None:
+    cfg = {
+        "domains": {
+            domain_key: {
+                "sources": [
+                    {
+                        "name": "Example Feed",
+                        "url": "https://example.com/feed.xml",
+                    }
+                ]
+            }
+        }
+    }
+
+    class _Entry(dict):
+        def __getattr__(self, name: str) -> object:
+            return self[name]
+
+    class _Feed:
+        entries = [
+            _Entry(
+                title="Falsy Domain Entry",
+                link="https://example.com/1",
+                updated_parsed=None,
+                published_parsed=None,
+            )
+        ]
+
+    output = rss_reader.format_multi_feed_output({"Example Feed": _Feed()}, cfg)
+    assert "Falsy Domain Entry" in output

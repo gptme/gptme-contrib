@@ -358,7 +358,9 @@ def apply_filters(
         try:
             pattern = re.compile(filter_source, re.IGNORECASE)
             filtered = [
-                (dt, src, entry) for dt, src, entry in filtered if pattern.search(src)
+                (dt, src, entry)
+                for dt, src, entry in filtered
+                if pattern.search(str(src))
             ]
         except re.error as e:
             console.print(
@@ -583,7 +585,7 @@ def list_tags_info(config: dict[str, Any]) -> str:
         lines.append(
             f"  {tag}: {source_count} source{'s' if source_count != 1 else ''}"
         )
-        lines.append(f"    Sources: {', '.join(sources)}")
+        lines.append(f"    Sources: {', '.join(str(s) for s in sources)}")
 
     return "\n".join(lines)
 
@@ -1076,10 +1078,10 @@ def format_multi_feed_output(
                 if source_config["name"] == source_name:
                     domain_name = d_name
                     break
-            if domain_name:
+            if domain_name is not None:
                 break
 
-        if domain_name:
+        if domain_name is not None:
             if domain_name not in domain_feeds:
                 domain_feeds[domain_name] = []
             domain_feeds[domain_name].append((source_name, feed))
