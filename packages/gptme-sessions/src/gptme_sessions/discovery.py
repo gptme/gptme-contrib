@@ -840,6 +840,9 @@ def _dated_codex_sessions(start: date, end: date, codex_dir: Path) -> list[tuple
                             dated_sessions.append((dir_date, jsonl_file))
     except PermissionError:
         logger.warning("Permission denied reading: %s", codex_dir)
+    # Dedup first: a compressed copy with a plain sibling is still discovered
+    # through the plain file, so it must not count as a lost session.
+    dated_sessions = _one_copy_per_session(dated_sessions)
     if not decompressor_available():
         # Codex compresses older rollouts; without a decompressor they cannot
         # be read, so say how many are missing instead of dropping them quietly.
@@ -851,7 +854,7 @@ def _dated_codex_sessions(start: date, end: date, codex_dir: Path) -> list[tuple
                 skipped,
             )
             dated_sessions = [(d, p) for d, p in dated_sessions if not is_compressed(p)]
-    return _one_copy_per_session(dated_sessions)
+    return dated_sessions
 
 
 def _one_copy_per_session(dated_sessions: list[tuple[date, Path]]) -> list[tuple[date, Path]]:
