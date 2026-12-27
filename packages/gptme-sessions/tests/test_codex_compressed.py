@@ -18,12 +18,13 @@ from pathlib import Path
 import pytest
 import zstandard as zstd
 
-from gptme_sessions import archive, archived_rows
+from gptme_sessions import archive, archived_rows, session_index
 from gptme_sessions.discovery import (
     discover_codex_sessions,
     extract_project,
     extract_session_name,
 )
+from gptme_sessions.record import SessionRecord
 from gptme_sessions.session_index import build_index, open_reader
 from gptme_sessions.transcript import read_transcript
 
@@ -493,3 +494,48 @@ def test_two_archived_forms_of_one_rollout_become_one(
     build_index(index, paths=[], archives=[bundles])
     assert _indexed(index) == [(".zst", True)]
     assert _citations(index) == before
+
+
+def _sql(index: Path, statement: str) -> list[tuple]:
+    with closing(sqlite3.connect(index)) as conn, conn:
+        return conn.execute(statement).fetchall()
+
+
+def test_replacing_an_archived_rollout_keeps_what_only_its_row_knew(tmp_path: Path) -> None:
+    """Outcome and cost come from the ledger, a bare ``gh`` command's repo from its directory."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    _sql(index, "UPDATE sessions SET outcome = 'productive', cost_usd = 1.5, project = '/work/app'")
+    ref = "INSERT INTO session_refs (session_key, seq, kind, action, number, repo)"
+    _sql(index, f"{ref} SELECT key, 0, 'pr', 'create', 7, 'owner/app' FROM sessions")
+    indexed = session_index._index_file
+
+    def without_the_directory(conn, path, *args, **kwargs):
+        """Read the file as today, when the command's directory is gone."""
+        ok = indexed(conn, path, *args, **kwargs)
+        conn.execute(
+            f"{ref} SELECT key, 0, 'pr', 'create', 7, NULL FROM sessions WHERE path = ?",
+            (str(path),),
+        )
+        return ok
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(session_index, "_index_file", without_the_directory)
+        build_index(index, paths=[compressed], archives=[bundles])
+
+    assert _indexed(index) == [(".zst", False)]
+    assert _sql(index, "SELECT outcome, cost_usd, project FROM sessions") == [
+        ("productive", 1.5, "/work/app")
+    ]
+    assert _sql(index, "SELECT number, repo FROM session_refs") == [(7, "owner/app")]
+
+
+def test_a_record_that_names_the_plain_rollout_joins_the_compressed_one(tmp_path: Path) -> None:
+    """The record was written before Codex compressed the file, sealed or not."""
+    index, _, compressed = _sealed_then_compressed(tmp_path)
+    record = SessionRecord(trajectory_path=str(compressed.with_suffix("")), outcome="productive")
+
+    build_index(index, paths=[compressed], records=[record])
+
+    assert _sql(index, "SELECT record_id, outcome FROM sessions") == [
+        (record.session_id, "productive")
+    ]

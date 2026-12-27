@@ -314,25 +314,34 @@ def archive_gone(
     return kept
 
 
-def compressed_since(conn: sqlite3.Connection) -> list[str]:
-    """Archived sessions that are also indexed as a compressed file.
+def compressed_since(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+    """Archived sessions that are also indexed as a compressed file: ``(old, new)`` paths.
 
     Codex replaces ``X.jsonl`` by ``X.jsonl.zst``. When ``X.jsonl`` was sealed, its
     row would stay beside the new one, and the session id would name two sessions.
     Only a compressed file that was read without error counts, on disk or in a
     verified bundle: otherwise the archived rows may be the last readable copy.
     """
-    return [
-        path
-        for (path,) in conn.execute(
-            "SELECT old.path FROM sessions old"
-            " JOIN sessions new ON new.path = old.path || ? AND new.session_id = old.session_id"
-            " JOIN files ON files.path = new.path"
-            " WHERE old.archived_at IS NOT NULL AND files.error IS NULL"
-            " AND (new.archived_at IS NULL OR new.archived_at NOT LIKE ?)",
-            (COMPRESSED_SUFFIX, UNVERIFIED + "%"),
-        )
-    ]
+    return conn.execute(
+        "SELECT old.path, new.path FROM sessions old"
+        " JOIN sessions new ON new.path = old.path || ? AND new.session_id = old.session_id"
+        " JOIN files ON files.path = new.path"
+        " WHERE old.archived_at IS NOT NULL AND files.error IS NULL"
+        " AND (new.archived_at IS NULL OR new.archived_at NOT LIKE ?)",
+        (COMPRESSED_SUFFIX, UNVERIFIED + "%"),
+    ).fetchall()
+
+
+def hand_over(conn: sqlite3.Connection, old: str, new: str) -> None:
+    """Give the row at *new* what only the row at *old* knows, before *old* is dropped:
+    the context the parser can no longer read, and the ledger fields."""
+    _restore_context(conn, new, _live_context(conn, old))
+    fields = ", ".join(session_index._JOIN_FIELDS)
+    conn.execute(
+        f"UPDATE sessions SET ({fields}) = (SELECT {fields} FROM sessions WHERE path = ?)"  # noqa: S608
+        " WHERE path = ? AND record_id IS NULL",
+        (old, new),
+    )
 
 
 def reparse(
