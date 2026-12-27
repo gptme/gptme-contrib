@@ -196,11 +196,16 @@ def merge_placeholders(
     A placeholder sits before the message recorded at its index. A compaction
     belongs to the first message after it, which may be a placeholder (a reply
     that showed nothing). A summary is the message that stands for the latest
-    boundary before it, however many messages came between.
+    boundary before it that no earlier summary took, however many messages came
+    between.
     """
     for at in sorted(summaries):
         boundary = max(
-            (i for i, (index, _, _) in enumerate(compactions) if index <= at),
+            (
+                i
+                for i, (index, info, _) in enumerate(compactions)
+                if index <= at and not info.get("is_summary")
+            ),
             key=lambda i: (compactions[i][0], i),
             default=None,
         )

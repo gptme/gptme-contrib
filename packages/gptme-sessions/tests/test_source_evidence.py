@@ -827,3 +827,20 @@ def test_cc_later_block_with_a_smaller_reasoning_count_keeps_the_larger(tmp_path
     used = [m.usage for m in read_transcript(path).messages if m.usage]
     assert [u["reasoning_tokens"] for u in used] == [7]
     assert extract_usage_cc(rows)["reasoning_tokens"] == 7
+
+
+def test_cc_summary_without_a_boundary_leaves_the_earlier_one_alone(tmp_path):
+    rows = [
+        BOUNDARY,
+        _cc_user("Summary: a", isCompactSummary=True),
+        _cc_user("go"),
+        _cc_user("Summary: b", isCompactSummary=True),
+    ]
+    path = tmp_path / "s.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    transcript = read_transcript(path)
+    first, second = (m.compaction for m in transcript.messages if m.compaction)
+    assert (first["tokens_before"], first["is_summary"]) == (900, True)
+    assert second == {"is_summary": True}
+    exported = [s.compaction.tokens_before for s in _v2(transcript).steps if s.compaction]
+    assert exported == [900, None]
