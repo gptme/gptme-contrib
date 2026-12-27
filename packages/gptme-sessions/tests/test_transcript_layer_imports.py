@@ -43,6 +43,7 @@ TRANSCRIPT_LAYER = {
     "trajectory",
     "trajectory_identity",
     "transcript",
+    "transcript_metadata",
     "transcript_source",
 }
 

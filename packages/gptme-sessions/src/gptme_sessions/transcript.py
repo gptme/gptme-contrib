@@ -18,11 +18,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from .agy import agy_model, agy_session_id
+from .agy import agy_session_id
 from .cc_usage import token_counter
 from .codex_legacy import project_legacy_record, record_datetime
 from .codex_results import decode_codex_result
-from .cursor import cursor_file_id
+from .cursor import cursor_session_id, cursor_title, normalize_cursor
 from .discovery import (
     extract_project,
     extract_session_name,
@@ -30,6 +30,7 @@ from .discovery import (
 from .gptme_fences import CLOSE, OPEN, fence_roles
 from .pi import active_pi_records, extract_usage_pi, pi_content_text
 from .trajectory import _parse_timestamp
+from .transcript_metadata import extract_model as _extract_model
 from .transcript_source import (
     claude_injected,
     codex_source,
@@ -171,8 +172,7 @@ class SessionTranscript:
         ISO 8601 timestamp of the last message.
     file_modified_at : str | None
         ISO 8601 modification time of the trajectory file, set only when the
-        format records no message timestamps (captured Grok stream-json, some
-        Cursor files). It is
+        format records no message timestamps (Grok stream-json or Cursor). It is
         a recency proxy for indexing, not a measured session start: copying or
         touching the file moves it. ``started_at``/``last_activity`` stay
         ``None`` in that case.
@@ -1780,67 +1780,6 @@ def normalize_letta(
 # ---------------------------------------------------------------------------
 
 
-def _extract_model(fmt: str, msgs: list[dict], path: Path) -> str | None:
-    """Extract a model string for the detected harness when possible."""
-    if fmt == "claude_code":
-        from .discovery import _SENTINEL_MODELS
-
-        for record in msgs:
-            msg = record.get("message")
-            if record.get("type") == "assistant" and isinstance(msg, dict):
-                model = msg.get("model")
-                if isinstance(model, str) and model and model not in _SENTINEL_MODELS:
-                    return model
-        return None
-
-    if fmt == "gptme":
-        session_dir = path.parent if path.suffix == ".jsonl" else path
-        from .discovery import parse_gptme_config
-
-        return parse_gptme_config(session_dir).get("model") or None
-
-    if fmt == "codex":
-        for record in msgs:
-            if record.get("type") not in ("session_meta", "turn_context"):
-                continue
-            payload = record.get("payload") or {}
-            model = payload.get("model")
-            if model:
-                return str(model)
-        return None
-
-    if fmt == "copilot":
-        for record in msgs:
-            if record.get("type") != "session.start":
-                continue
-            data = record.get("data") or {}
-            model = data.get("selectedModel")
-            if model:
-                return str(model)
-        return None
-
-    if fmt == "agy":
-        return agy_model(msgs)
-
-    if fmt == "grok":
-        for record in reversed(msgs):
-            if record.get("type") != "end":
-                continue
-            model_usage = record.get("modelUsage") or {}
-            model_name = next(iter(model_usage), None)
-            if model_name:
-                return str(model_name)
-        return None
-
-    return None
-
-
-def _cursor_title(rows: list[dict]) -> dict[str, Any]:
-    """Return the title when every message in the file shares one."""
-    titles = {row["title"] for row in rows}
-    return {"title": titles.pop()} if len(titles) == 1 else {}
-
-
 def read_transcript(
     path: Path,
     *,
@@ -1900,15 +1839,7 @@ def read_transcript(
 
         norm_msgs = normalize_agy(msgs)
     elif fmt == "cursor":
-        norm_msgs = [
-            NormalizedMessage(
-                role=row["role"],
-                content=row["content"],
-                timestamp=row["timestamp"],
-                tool_result=row["content"] if row["role"] == "tool_result" else None,
-            )
-            for row in msgs
-        ]
+        norm_msgs = normalize_cursor(msgs)
     else:
         norm_msgs = _normalize_gptme(msgs, include_reasoning=include_reasoning)
 
@@ -1969,9 +1900,7 @@ def read_transcript(
     elif fmt == "agy":
         session_id = agy_session_id(msgs, path)
     elif fmt == "cursor":
-        # A file can hold several conversations; only a lone one names the session.
-        ids = {row["conversation_id"] for row in msgs}
-        session_id = ids.pop() if len(ids) == 1 else cursor_file_id(path)
+        session_id = cursor_session_id(msgs, path)
     elif path.suffix == ".jsonl" and fmt == "gptme":
         session_id = path.parent.name
     else:
@@ -2001,7 +1930,7 @@ def read_transcript(
         session_end=parse_session_end_block(msgs) if fmt == "gptme" else None,
         incomplete_trailing_row=source.incomplete_trailing_row,
         **(cc_session_metadata(msgs) if fmt == "claude_code" else {}),
-        **(_cursor_title(msgs) if fmt == "cursor" else {}),
+        **(cursor_title(msgs) if fmt == "cursor" else {}),
     )
 
 

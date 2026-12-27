@@ -15,6 +15,10 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .transcript import NormalizedMessage
 
 _ROLES = {
     "user": "user",
@@ -71,6 +75,33 @@ def cursor_rows(document: dict, path: Path) -> list[dict]:
                 role = "user" if bubble.get("type") == "user" else "assistant"
                 rows.append(_row(role, content, bubble, conversation_id, name))
     return [row for row in rows if row["content"]]
+
+
+def normalize_cursor(rows: list[dict]) -> list[NormalizedMessage]:
+    """Normalize the shared Cursor source rows into transcript messages."""
+    from .transcript import NormalizedMessage
+
+    return [
+        NormalizedMessage(
+            role=row["role"],
+            content=row["content"],
+            timestamp=row["timestamp"],
+            tool_result=row["content"] if row["role"] == "tool_result" else None,
+        )
+        for row in rows
+    ]
+
+
+def cursor_title(rows: list[dict]) -> dict[str, Any]:
+    """Return the title when every message in the file shares one."""
+    titles = {row["title"] for row in rows}
+    return {"title": titles.pop()} if len(titles) == 1 else {}
+
+
+def cursor_session_id(rows: list[dict], path: Path) -> str:
+    """A file can hold several conversations; only a lone one names the session."""
+    ids = {row["conversation_id"] for row in rows}
+    return ids.pop() if len(ids) == 1 else cursor_file_id(path)
 
 
 def cursor_file_id(path: Path) -> str:
