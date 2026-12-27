@@ -828,6 +828,11 @@ snippets enter the report; temporary indexes stay in a private temporary directo
 Parser errors print their exception class only, since detailed errors may quote
 private records. A source change during the run fails the comparison.
 
+Snapshots are read from bytes, so an `antigravity-cli` run does not restore fields
+the compact log truncated from `transcript_full.jsonl`; native and ATIF both see the
+truncated text. Each search is capped at 100 sessions, so a session ranked past the cap
+on one side can appear as a native-only miss.
+
 Timing fields have different interface costs and are not a controlled benchmark.
 Schema validation does not establish accounting, lineage or search fidelity.
 Run the comparison again after changing a reader or the installed ATIF version;
