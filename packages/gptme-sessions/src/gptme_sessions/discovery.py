@@ -858,8 +858,8 @@ def _one_copy_per_session(dated_sessions: list[tuple[date, Path]]) -> list[tuple
 
     Codex can leave ``X.jsonl`` and ``X.jsonl.zst`` side by side while it
     rewrites a rollout. Both would share one session id, so discovery would
-    report the same session twice. Prefer the newer file; on a tie prefer the
-    plain one, which is the form Codex appends to.
+    report the same session twice. Prefer the plain file while both exist:
+    the compressed copy may still be in progress even if its mtime is newer.
     """
     chosen: dict[tuple[date, str], tuple[date, Path]] = {}
     for dir_date, path in dated_sessions:
@@ -871,13 +871,6 @@ def _one_copy_per_session(dated_sessions: list[tuple[date, Path]]) -> list[tuple
 
 
 def _prefer_session_copy(candidate: Path, current: Path) -> bool:
-    try:
-        candidate_mtime = candidate.stat().st_mtime
-        current_mtime = current.stat().st_mtime
-    except OSError:
-        return not is_compressed(candidate)
-    if candidate_mtime != current_mtime:
-        return candidate_mtime > current_mtime
     return is_compressed(current) and not is_compressed(candidate)
 
 

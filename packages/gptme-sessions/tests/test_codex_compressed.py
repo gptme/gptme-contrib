@@ -118,9 +118,9 @@ def test_one_copy_per_session_when_both_forms_exist(tmp_path: Path) -> None:
     os.utime(compressed, (1_700_000_100, 1_700_000_100))
 
     result = discover_codex_sessions(date(2026, 3, 5), date(2026, 3, 5), codex_dir=tmp_path)
-    assert result == [compressed]
+    assert result == [plain]
 
-    # On a tie the plain rollout wins: it is the form Codex appends to.
+    # The plain rollout still wins when mtimes are equal.
     os.utime(compressed, (1_700_000_000, 1_700_000_000))
     result = discover_codex_sessions(date(2026, 3, 5), date(2026, 3, 5), codex_dir=tmp_path)
     assert result == [plain]
@@ -164,6 +164,46 @@ def test_compressed_transcript_from_supplied_bytes(
     assert restored.harness == expected.harness == "codex"
     assert restored.session_id == expected.session_id
     assert restored.messages == expected.messages
+
+
+def test_discovery_ignores_newer_incomplete_compressed_copy(
+    tmp_path: Path, decompressor_backend: str
+) -> None:
+    """Compaction must not hide a complete rollout behind a newer partial frame."""
+    day = tmp_path / "2026" / "03" / "05"
+    day.mkdir(parents=True)
+    plain = day / "rollout-2026-03-05T10-00-00-example.jsonl"
+    plain.write_text(_codex_rollout_text())
+    compressed = plain.with_suffix(".jsonl.zst")
+    frame = zstd.ZstdCompressor().compress(plain.read_bytes())
+    compressed.write_bytes(frame[: len(frame) // 2])
+    os.utime(plain, (1_700_000_000, 1_700_000_000))
+    os.utime(compressed, (1_700_000_100, 1_700_000_100))
+
+    paths = discover_codex_sessions(date(2026, 3, 5), date(2026, 3, 5), codex_dir=tmp_path)
+    assert paths == [plain]
+    assert read_transcript(paths[0]).messages == read_transcript(plain).messages
+
+
+def test_multiframe_transcript_is_complete(tmp_path: Path, decompressor_backend: str) -> None:
+    """Every message survives concatenated frames via disk and supplied source bytes."""
+    from gptme_sessions.compressed import open_session_text
+
+    raw = _codex_rollout_text().encode()
+    plain = tmp_path / "rollout-2026-03-05T10-00-00-example.jsonl"
+    plain.write_bytes(raw)
+    compressed = plain.with_suffix(".jsonl.zst")
+    compressor = zstd.ZstdCompressor()
+    frames = b"".join(compressor.compress(line) for line in raw.splitlines(keepends=True))
+    compressed.write_bytes(frames)
+    expected = read_transcript(plain)
+    actual = read_transcript(compressed)
+    assert actual.messages == expected.messages
+    assert actual.session_id == expected.session_id
+    with open_session_text(compressed) as source:
+        assert source.read() == raw.decode()
+    compressed.unlink()
+    assert read_transcript(compressed, data=frames, mtime_ns=1).messages == expected.messages
 
 
 @pytest.mark.parametrize("compressed", [False, True])
