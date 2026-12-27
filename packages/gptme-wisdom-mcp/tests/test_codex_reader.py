@@ -206,6 +206,31 @@ def test_legacy_metadata_preamble_does_not_hide_typed_messages(tmp_path: Path):
     assert doc.date == datetime(2025, 1, 2, 10, 0, 0)
 
 
+def test_legacy_preamble_before_timestamped_messages_starts_the_session(tmp_path: Path):
+    path = write(
+        tmp_path / "legacy.jsonl",
+        [
+            {"id": "legacy", "timestamp": "2025-01-02T23:59:00Z"},
+            {
+                "type": "message",
+                "role": "user",
+                "content": "Legacy question",
+                "timestamp": "2025-01-03T00:01:00Z",
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": "Legacy answer",
+                "timestamp": "2025-01-03T00:03:00Z",
+            },
+        ],
+    )
+    doc = parse_codex_session(path)
+    assert doc is not None
+    assert doc.date == datetime(2025, 1, 2, 23, 59)
+    assert doc.metadata["duration_minutes"] == 4.0
+
+
 def test_numeric_metadata_timestamp_does_not_crash_codex_conversion(tmp_path: Path):
     rows = modern_rows()
     rows[0]["timestamp"] = 1798286400

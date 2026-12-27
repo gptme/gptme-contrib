@@ -428,7 +428,11 @@ def parse_codex_session(path: Path) -> SessionDocument | None:
 
     first_ts = _parse_ts(transcript.started_at) if transcript.started_at else None
     last_ts = _parse_ts(transcript.last_activity) if transcript.last_activity else None
-    first_ts = first_ts or _legacy_preamble_ts(path)
+    preamble_ts = _legacy_preamble_ts(path)
+    if preamble_ts and (first_ts is None or preamble_ts < first_ts):
+        first_ts = preamble_ts
+    if first_ts and last_ts is None:
+        last_ts = first_ts
     date = first_ts or _ts_from_path(path) or datetime.now()
     full_text = "\n\n".join(messages)
     metadata: dict = {"message_count": len(messages)}
