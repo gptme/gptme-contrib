@@ -1,10 +1,11 @@
-"""Prose that merely mentions a key or token must not fail-close outbound (#2202).
+"""Recognizable prose values avoid false outbound blocks (#2202).
 
 The unquoted secret_assignment branch accepts any non-space run after
 ``key:``/``token =``/``KEY=``. Status reports routinely say things like
 ``drained key: the probe ...``. Those values are still masked (HIGH) so exports
 never leak a tail, but they no longer reach the CRITICAL gate that
-``guard_outbound`` blocks on.
+``guard_outbound`` blocks on. Tight assignments with punctuation-only values
+remain ambiguous with actual credentials and must still block.
 """
 
 import pytest
@@ -205,7 +206,8 @@ def test_credential_with_trailing_punctuation_still_blocks(
     result = redact(text, literals=[])
     assert result.blocked
     assert any(f.severity == Severity.CRITICAL for f in result.findings)
-    assert text.split("=", 1)[1].strip() not in result.redacted
+    name = text.split("=", 1)[0]
+    assert result.redacted == name + "=[REDACTED:secret_assignment]" + suffix
 
     # Exercise the actual publication CLI too: blocked input emits no artifact.
     source = tmp_path / "input.txt"
