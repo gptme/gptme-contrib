@@ -336,12 +336,21 @@ def test_reparse_does_not_take_the_model_of_a_new_session_in_the_directory(env: 
 
 
 @pytest.mark.parametrize("directory", ["gone", "reused"])
-def test_reparse_keeps_the_recorded_kind_and_the_host(
-    env: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: str
+@pytest.mark.parametrize(
+    ("chat", "label"),
+    [('run_kind = "eval"\n', ("eval", "recorded")), ("", ("unknown", "inferred"))],
+)
+def test_reparse_keeps_the_kind_and_the_host(
+    env: dict,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    directory: str,
+    chat: str,
+    label: tuple[str, str],
 ) -> None:
     index, victim = env["index"], env["paths"][0]
     config = victim.parent / "config.toml"
-    config.write_text('[chat]\nrun_kind = "eval"\n')
+    config.write_text(f"[chat]\n{chat}")
     settings = tmp_path / "sessions.toml"
     settings.write_text(f'[[roots]]\nharness = "gptme"\npath = "{env["logs"]}"\nhost = "laptop"\n')
     monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(settings))
@@ -357,9 +366,7 @@ def test_reparse_keeps_the_recorded_kind_and_the_host(
     stats = build_index(index, rebuild=True, paths=[], archives=[env["bundles"]])
 
     assert stats.reparsed == 1
-    assert _rows(index, "SELECT kind, kind_source, host FROM sessions") == [
-        ("eval", "recorded", "laptop")
-    ]
+    assert _rows(index, "SELECT kind, kind_source, host FROM sessions") == [(*label, "laptop")]
 
 
 def test_reparse_accepts_a_parser_that_writes_timestamps_differently(
