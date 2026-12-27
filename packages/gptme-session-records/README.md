@@ -123,7 +123,8 @@ that every overlapping session fully spans are charged, so usage in the gap
 between sequential sessions (which may be other work on the account) is left
 uncharged rather than billed to the next run. Whole-percent counters are coarse,
 and missing/reset/conflicting windows or unknown prices leave the estimate
-unknown. No subscription price is assumed by default.
+unknown. So does a selected Codex session without comparison data: when it ran
+isn't known, so it may own part of any increment. No subscription price is assumed by default.
 
 `tools` contains top-level `tool_calls`, separate static Codex
 `nested_tool_calls`, `subagent_spawns`, `compactions`, and `image_views`.

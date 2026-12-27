@@ -348,6 +348,8 @@ def _subscription_costs(rows: list[dict], monthly_usd: float) -> dict[str, float
     """
     codex = [r for r in rows if r["harness"] == "codex"]
     allocations: dict[str, float | None] = {r["session_id"]: None for r in codex}
+    if any(r["_start"] is None or r["_end"] is None for r in codex):
+        return allocations  # when it ran is unknown, so its share could be in any increment
     samples: dict[float, list[dict]] = defaultdict(list)
     for row in codex:
         for sample in row["_quota"]:
@@ -360,14 +362,7 @@ def _subscription_costs(rows: list[dict], monthly_usd: float) -> dict[str, float
         pct, reset = next(iter(signatures)) if len(signatures) == 1 else (None, None)
         if previous is not None:
             start, old_pct, old_reset = previous
-            active = [
-                r
-                for r in codex
-                if r["_start"] is not None
-                and r["_end"] is not None
-                and r["_start"] < timestamp
-                and r["_end"] > start
-            ]
+            active = [r for r in codex if r["_start"] < timestamp and r["_end"] > start]
             if any(r["_start"] > start or r["_end"] < timestamp for r in active):
                 # Usage between samples that no selected session fully spans came
                 # partly from outside the store; charge nobody instead of a neighbour.

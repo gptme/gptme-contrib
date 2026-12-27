@@ -169,6 +169,14 @@ def test_shared_quota_is_allocated_once_and_short_windows_are_ignored():
     )
 
 
+def test_quota_is_unknown_when_a_codex_session_has_no_metrics():
+    # It may have run at any time, so part of each increment could be its own.
+    b = record("b")
+    b.comparison_metrics = None
+    rows = compare_records([record("a"), b], prices=PRICES, monthly_usd=200)
+    assert [r["subscription_equivalent_usd"] for r in rows] == [None, None]
+
+
 def test_quota_reset_is_unknown_instead_of_charged_as_usage():
     rows = codex_rows()
     rows[-1]["payload"]["rate_limits"]["primary"]["resets_at"] = 10000
@@ -563,7 +571,8 @@ def test_rollup_harness_filter_follows_the_root(tmp_path):
     assert members("--roll-up", "--harness", "claude-code") == []
 
 
-def test_rollup_window_follows_the_lead_of_an_embedded_team(tmp_path):
+@pytest.mark.parametrize("args", [["--roll-up"], []], ids=["rollup", "flat"])
+def test_window_follows_the_lead_of_an_embedded_team(tmp_path, args):
     from datetime import datetime, timedelta, timezone
 
     def days_ago(days):
@@ -579,9 +588,7 @@ def test_rollup_window_follows_the_lead_of_an_embedded_team(tmp_path):
     store = SessionStore(sessions_dir=tmp_path)
     store.append(lead)
     store.append(mate)
-    result = CliRunner().invoke(
-        cli, ["--sessions-dir", str(tmp_path), "compare", "--json", "--roll-up"]
-    )
+    result = CliRunner().invoke(cli, ["--sessions-dir", str(tmp_path), "compare", "--json", *args])
     assert result.exit_code == 0, result.output
     # The team belongs to its 20-day-old lead: no partial row for the teammate.
     assert json.loads(result.output)["sessions"] == []

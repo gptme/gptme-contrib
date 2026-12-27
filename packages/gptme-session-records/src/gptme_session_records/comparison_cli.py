@@ -64,29 +64,28 @@ def compare(
             when = _parse_record_datetime(r.timestamp) or datetime.min.replace(tzinfo=timezone.utc)
             return (cutoff is None or when >= cutoff) and (not harness or r.harness == harness)
 
-        if roll_up:
-            # Filter by each run's root: a child that starts after the cutoff (or runs
-            # on another harness) must not be promoted to a root row with partial totals.
-            by_id = {r.session_id: r for r in records}
-            # A Claude team lead owns its teammates by transcript path, not parent id.
-            lead_of = team_leads(records)
+        # Filter by each run's root: a child that starts after the cutoff (or runs
+        # on another harness) must not be promoted to a root row with partial totals.
+        by_id = {r.session_id: r for r in records}
+        # A Claude team lead owns its teammates by transcript path, not parent id.
+        lead_of = team_leads(records)
 
-            def parent_of(r: SessionRecord) -> SessionRecord | None:
-                if r.parent_session_id in by_id:
-                    return by_id[r.parent_session_id]
-                path = str(Path(r.trajectory_path).resolve()) if r.trajectory_path else ""
-                return lead_of.get(path)
+        def parent_of(r: SessionRecord) -> SessionRecord | None:
+            # Without --roll-up a child has its own row, but a teammate is still
+            # part of its lead's.
+            if roll_up and r.parent_session_id in by_id:
+                return by_id[r.parent_session_id]
+            path = str(Path(r.trajectory_path).resolve()) if r.trajectory_path else ""
+            return lead_of.get(path)
 
-            def root_of(r: SessionRecord) -> SessionRecord:
-                seen = {r.session_id}
-                while (up := parent_of(r)) is not None and up.session_id not in seen:
-                    r = up
-                    seen.add(r.session_id)
-                return r
+        def root_of(r: SessionRecord) -> SessionRecord:
+            seen = {r.session_id}
+            while (up := parent_of(r)) is not None and up.session_id not in seen:
+                r = up
+                seen.add(r.session_id)
+            return r
 
-            records = [r for r in records if selected(root_of(r))]
-        else:
-            records = [r for r in records if selected(r)]
+        records = [r for r in records if selected(root_of(r))]
         rows = compare_records(
             records, roll_up=roll_up, prices=prices, monthly_usd=subscription_monthly_usd
         )
