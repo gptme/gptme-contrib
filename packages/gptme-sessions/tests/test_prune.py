@@ -296,3 +296,17 @@ def test_cli_search_and_read_work_after_prune(env: Env, monkeypatch: pytest.Monk
     assert json.loads(run("prune", "--local-bundle", manifest, "--apply", "--json"))["files"] == 2
 
     assert (run("search", "zebra", "--json"), run("read", citation, "--around", "1")) == before
+
+
+def test_planning_many_sessions_is_not_quadratic() -> None:
+    # Comparing every session with every inode took minutes for 75,000 sessions.
+    # At this size that is over 10 s, and one pass over the sessions about 0.1 s.
+    units = [
+        prune._Unit(f"/s/{i}", {f"/s/{i}": os.stat_result((0o100600, i, 1, 1, 0, 0, 1, 0, 0, 0))})
+        for i in range(20_000)
+    ]
+    known: prune.Known = {u.path: (1, 1, None) for u in units}
+    began = time.process_time()
+    plan = prune._plan(units, known, known, "listed", [], prune.PruneResult())
+    assert len(plan.units) == len(units)
+    assert time.process_time() - began < 5
