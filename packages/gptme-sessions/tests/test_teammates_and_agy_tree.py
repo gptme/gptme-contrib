@@ -442,7 +442,7 @@ def test_claude_teammates_cross_cwd_and_nested_subagent(tmp_path: Path) -> None:
             comparison_metrics=result["comparison_metrics"],
         )
         for path in (lead_path, tm_a_path, tm_b_path)
-        for result in [extract_from_path(path)]
+        for result in [extract_from_path(path, comparison=True)]
     ]
     rows = compare_records(records, roll_up=True)
     assert [row["session_id"] for row in rows] == [lead_path.stem]

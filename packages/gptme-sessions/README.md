@@ -177,7 +177,7 @@ gptme-sessions query --run-type autonomous --outcome productive --json
 gptme-sessions export --format csv --category code --model opus -o sessions.csv
 gptme-sessions runs --since 14d     # duration distribution, NOOP rates, trends
 gptme-sessions cost --days 7 --by-model
-gptme-sessions compare --since 7d --roll-up --json
+gptme-sessions compare --since 7d --roll-up --json  # after sync --comparison
 gptme-sessions search "rate limit" --days 30
 ```
 

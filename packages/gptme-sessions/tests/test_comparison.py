@@ -263,7 +263,7 @@ def test_sync_links_and_comparison_report_end_to_end(tmp_path):
         f"codex={logs}",
         "--since",
         "all",
-        "--signals",
+        "--comparison",
     ]
     first = runner.invoke(cli, args)
     assert first.exit_code == 0, first.output
@@ -295,6 +295,49 @@ def test_sync_links_and_comparison_report_end_to_end(tmp_path):
     assert row["subagent_count"] == 1
     assert runner.invoke(cli, args).exit_code == 0
     assert len(SessionStore(sessions_dir=store).load_all()) == 2
+
+    # The root goes on: another run must not keep its first numbers.
+    path = day / "rollout-2026-12-01T00-00-00-root.jsonl"
+    total = {"input_tokens": 300, "output_tokens": 30, "total_tokens": 330}
+    with path.open("a") as f:
+        f.write(json.dumps(event(5, total)) + "\n")
+    assert runner.invoke(cli, args).exit_code == 0
+    records = SessionStore(sessions_dir=store).load_all()
+    root = next(r for r in records if r.trajectory_path.endswith("root.jsonl"))
+    assert root.comparison_metrics["usage"]["input_tokens"] == 300
+
+
+def test_plain_sync_leaves_the_comparison_data_out(tmp_path):
+    """It would nearly triple a ledger that every sync rewrites."""
+    day = tmp_path / "logs" / "2026" / "12" / "01"
+    day.mkdir(parents=True)
+    path = day / "rollout-2026-12-01T00-00-00-root.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in codex_rows()))
+    args = ["--sessions-dir", str(tmp_path), "sync", "--harness", "codex"]
+    args += ["--root", f"codex={tmp_path / 'logs'}", "--since", "all"]
+    assert CliRunner().invoke(cli, [*args, "--signals"]).exit_code == 0
+    (stored,) = SessionStore(sessions_dir=tmp_path).load_all()
+    assert stored.input_tokens == 200
+    assert stored.comparison_metrics is None
+    refused = CliRunner().invoke(cli, [*args, "--no-signals", "--comparison"])
+    assert refused.exit_code == 2
+
+
+def test_compare_links_a_parent_that_was_moved_to_an_archive(tmp_path):
+    paths = {}
+    for native, parent in (("root", None), ("child", "root")):
+        paths[native] = tmp_path / f"rollout-2026-12-01T00-00-00-{native}.jsonl"
+        rows = codex_rows(native, parent)
+        paths[native].write_text("".join(json.dumps(row) + "\n" for row in rows))
+    store = SessionStore(sessions_dir=tmp_path / "store")
+    store.append(record("root", trajectory_path=str(paths["root"])))
+    store.path.rename(store.path.with_name(f"{store.path.stem}-archive-2026-12.jsonl"))
+    store.append(record("child", trajectory_path=str(paths["child"])))
+    args = ["--sessions-dir", str(tmp_path / "store"), "compare", "--since", "all"]
+    result = CliRunner().invoke(cli, [*args, "--roll-up", "--json"])
+    assert result.exit_code == 0, result.output
+    (row,) = json.loads(result.output)["sessions"]
+    assert (row["session_id"], row["input_tokens"]) == ("root", 400)
 
 
 def test_missing_usage_is_unknown_even_with_tool_metrics():
@@ -352,7 +395,7 @@ def test_embedded_cc_child_usage_never_replaces_parent(tmp_path):
         },
     ]
     (child_dir / "agent-c.jsonl").write_text("\n".join(json.dumps(r) for r in child_rows) + "\n")
-    result = extract_from_path(parent)
+    result = extract_from_path(parent, comparison=True)
     r = SessionRecord(
         harness="claude-code", model="custom", comparison_metrics=result["comparison_metrics"]
     )
@@ -568,7 +611,7 @@ def test_response_inherited_by_an_embedded_claude_child_is_counted_once(tmp_path
     r = SessionRecord(
         harness="claude-code",
         model="custom",
-        comparison_metrics=extract_from_path(parent)["comparison_metrics"],
+        comparison_metrics=extract_from_path(parent, comparison=True)["comparison_metrics"],
     )
     row = compare_records([r])[0]
     assert row["input_tokens"] == 2

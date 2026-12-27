@@ -2363,6 +2363,14 @@ def _wants_signals(with_signals: bool | None, path: Path) -> bool:
         "files written in the last 10 minutes. --signals includes those, --no-signals only indexes."
     ),
 )
+@click.option(
+    "--comparison",
+    is_flag=True,
+    help=(
+        "Also store what 'compare' needs, reading every scanned session again. It adds "
+        "several KB per session, so use a store of its own. Implies --signals."
+    ),
+)
 @click.option("--dry-run", is_flag=True, help="Show what would be imported without writing")
 @click.option(
     "--project",
@@ -2394,6 +2402,7 @@ def sync(
     harness: str | None,
     since: str,
     with_signals: bool | None,
+    comparison: bool,
     dry_run: bool,
     projects: tuple[str, ...],
     fix_timestamps: bool,
@@ -2419,6 +2428,11 @@ def sync(
     native sessions are historical artifacts; retain or back up the source
     tree so the stored ``trajectory_path`` remains readable.
     """
+    if comparison:
+        if with_signals is False:
+            raise click.UsageError("--comparison needs signals; drop --no-signals")
+        with_signals = True
+    extract_options = {"comparison": True} if comparison else {}
     roots = _parse_roots(root_specs)
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
 
@@ -2624,11 +2638,8 @@ def sync(
                 existing.outcome == "unknown"
                 or usage_backfill_needed
                 or wake_backfill_needed
-                or (
-                    existing.harness in {"gptme", "claude-code", "codex"}
-                    and existing.comparison_metrics is None
-                    and (bool(with_signals) or source_revision != existing.trajectory_revision)
-                )
+                # A resumed session or a teammate's new lines would leave them stale.
+                or (comparison and existing.harness in {"gptme", "claude-code", "codex"})
                 or resumable_source_changed
             )
             if with_signals is None and not extract and extraction_due:
@@ -2636,7 +2647,7 @@ def sync(
             if extract and extraction_due:
                 if not dry_run:
                     try:
-                        result = extract_from_path(traj_path)
+                        result = extract_from_path(traj_path, **extract_options)
                         if existing.harness in {"pi", "agy"}:
                             needs_update |= _refresh_resumable_extract_result(existing, result)
                             # Persist the revision captured before extraction.
@@ -2727,7 +2738,7 @@ def sync(
         if extract and traj_path.is_file() and not dry_run:
             try:
                 source_revision = _trajectory_revision(traj_path)
-                result = extract_from_path(traj_path)
+                result = extract_from_path(traj_path, **extract_options)
                 _apply_extract_result_to_kwargs(record_kwargs, result)
                 if source_revision is not None:
                     record_kwargs["trajectory_revision"] = source_revision

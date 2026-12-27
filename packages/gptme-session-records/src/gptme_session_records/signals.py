@@ -3952,7 +3952,7 @@ def _without_inherited_responses(transcripts: list[list[dict]]) -> list[list[dic
     return result
 
 
-def extract_from_path(jsonl_path: Path) -> dict:
+def extract_from_path(jsonl_path: Path, *, comparison: bool = False) -> dict:
     """Parse trajectory and return signals + grade in one call.
 
     Auto-detects format: gptme, Claude Code, Codex, Copilot, Grok Build, or Pi.
@@ -4109,10 +4109,10 @@ def extract_from_path(jsonl_path: Path) -> dict:
                 # with retained children): no byte metrics means ``parent_usage``
                 # is ``{}`` and the child's model/served identity would leak.
                 usage.pop(key, None)
-    from .comparison import extract_comparison_metrics
+    comparison_result: dict = {}
+    if comparison and fmt in {"gptme", "claude_code", "codex"}:
+        from .comparison import extract_comparison_metrics
 
-    comparison_metrics = None
-    if fmt in {"gptme", "claude_code", "codex"}:
         comparison_harness = {"claude_code": "claude-code"}.get(fmt, fmt)
         comparison_msgs = [parent_msgs, *(child for _, child in comparison_children)]
         if fmt == "claude_code":
@@ -4125,11 +4125,12 @@ def extract_from_path(jsonl_path: Path) -> dict:
             }
             for child_msgs, (child_path, _) in zip(comparison_msgs[1:], comparison_children)
         ]
+        comparison_result["comparison_metrics"] = comparison_metrics
     inferred_category = infer_category(signals)
     grade = grade_signals(signals, category=inferred_category)
     result: dict = {
         **signals,
-        "comparison_metrics": comparison_metrics,
+        **comparison_result,
         "format": fmt,
         "productive": is_productive(signals),
         "grade": round(grade, 4),

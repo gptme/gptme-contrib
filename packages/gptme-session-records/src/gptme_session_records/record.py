@@ -674,7 +674,7 @@ class SessionRecord:
     )
 
     # Own-transcript usage, per-request pricing inputs, tool counts and quota
-    # observations for cross-harness comparison. None means not extracted yet.
+    # observations for cross-harness comparison. Only ``sync --comparison`` stores them.
     comparison_metrics: dict[str, Any] | None = None
 
     def __setattr__(self, name: str, value: Any) -> None:

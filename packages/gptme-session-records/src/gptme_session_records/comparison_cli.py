@@ -44,10 +44,10 @@ def compare(
 ) -> None:
     """Compare session usage, tools and three distinct cost measures.
 
-    Run sync --signals first to backfill existing records. Unknown coverage is
+    Run sync --comparison first, ideally into a store of its own. Unknown coverage is
     null, never zero. Nested code-mode tool counts are static call sites.
     """
-    from .comparison import compare_records, team_leads, validate_prices
+    from .comparison import compare_records, link_codex_parents, team_leads, validate_prices
     from .cli import _parse_since, _parse_record_datetime
 
     try:
@@ -55,6 +55,8 @@ def compare(
         records = list(
             SessionStore(sessions_dir=ctx.obj["sessions_dir"]).iter_all(include_archives=True)
         )
+        # sync links only active records; a parent or child may be in an archive.
+        link_codex_parents(records)
         days = _parse_since(since)
         cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days is not None else None
 
@@ -91,7 +93,7 @@ def compare(
     except (ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     notes = [
-        "Unknown metrics/costs are null; sync --signals backfills old records.",
+        "Unknown metrics/costs are null; sync --comparison fills them in.",
         "Nested tool counts are static call sites, not executed runtime counts.",
         "Default pricing uses gptme-usage; --pricing supplies exact model rates and long-context tiers.",
     ]

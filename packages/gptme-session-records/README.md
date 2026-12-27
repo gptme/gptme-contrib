@@ -57,7 +57,7 @@ failure; package build, import and dependency-declaration errors still fail.
 Use an isolated store for a benchmark so its population is explicit:
 
 ```bash
-gptme-sessions --sessions-dir ./comparison-store sync --signals --since all \
+gptme-sessions --sessions-dir ./comparison-store sync --comparison --since all \
   --root codex=./codex-logs --root claude-code=./cc-logs --root gptme=./gptme-logs
 gptme-sessions --sessions-dir ./comparison-store compare --since all --roll-up --json
 ```
@@ -67,7 +67,8 @@ gptme-sessions --sessions-dir ./comparison-store compare --since all --roll-up -
 ID. A `forked_from_id` fallback requires subagent evidence; manual forks
 remain independent runs. The comparison excludes replayed history before Codex's explicit
 `subagent_history_start_ordinal` boundary, handling continued or reset token
-counters. This also backfills parent links on existing records. `compare --roll-up`
+counters. Links are also added to records that `sync` imported earlier; `compare`
+adds those that involve archived records for its report. `compare --roll-up`
 reports one row per recorded root, summing each descendant once. Embedded
 Claude Code/gptme children are extracted separately before combining their
 usage; a child's cumulative stream summary cannot replace its parent. A Claude
@@ -83,8 +84,11 @@ Each row separates `billed_usd` (gptme's logged per-message cost),
 `reported_usd` (also includes nominal Claude Code stream result totals),
 `list_price_usd`, `subscription_equivalent_usd`, and operator-annotated
 `extra_cost_usd`. Unknown coverage stays `null`, including a roll-up with an
-unpriced member. Existing records need `sync --signals` to populate
-`comparison_metrics`; the report never rewrites the ledger or source logs.
+unpriced member. Only `sync --comparison` stores the
+`comparison_metrics` this needs. They grow with the number of requests (about
+11 KB for a typical Claude Code session), which is why a plain `sync` leaves them
+out. Run it again after a session went on: it reads every scanned session anew.
+`compare` itself never rewrites the ledger or source logs.
 
 List-price estimates use `gptme-usage` when installed. Supply exact model rates
 with `--pricing rates.json` for models absent from its table, non-Anthropic
