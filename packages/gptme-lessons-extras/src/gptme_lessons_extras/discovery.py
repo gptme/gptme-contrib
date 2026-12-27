@@ -11,6 +11,7 @@ Created: 2025-10-29 (Session 370)
 
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -32,6 +33,30 @@ try:
 except ImportError:
     SKLEARN_AVAILABLE = False
     logger.debug("scikit-learn not available, using simpler similarity metrics")
+
+
+def _parse_finite_float(raw: object, default: float) -> float:
+    """Convert a raw metric value to a finite float, or return default."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) else default
+
+
+def _parse_non_negative_int(raw: object, default: int = 0) -> int:
+    """Convert a raw metric value to a non-negative int, or return default."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return default
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(0, value)
 
 
 @dataclass
@@ -180,6 +205,8 @@ class LessonDiscovery:
         try:
             with open(metrics_file, encoding="utf-8") as f:
                 data = json.load(f)
+                if not isinstance(data, dict):
+                    return {}
                 metrics = data.get("metrics")
                 if metrics is None:
                     metrics = data.get("lessons", {})
@@ -250,11 +277,11 @@ class LessonDiscovery:
 
         Returns normalized score 0.0-1.0.
         """
-        if lesson_id not in metrics:
+        lesson_metrics = metrics.get(lesson_id)
+        if not isinstance(lesson_metrics, dict):
             return 0.5  # Neutral score if no data
 
-        lesson_metrics = metrics[lesson_id]
-        success_rate = float(lesson_metrics.get("success_rate", 0.5))
+        success_rate = _parse_finite_float(lesson_metrics.get("success_rate"), 0.5)
 
         # Normalize to 0.0-1.0 (success_rate is already 0-1)
         return success_rate
@@ -264,11 +291,13 @@ class LessonDiscovery:
 
         Returns normalized score 0.0-1.0.
         """
-        if lesson_id not in metrics:
+        lesson_metrics = metrics.get(lesson_id)
+        if not isinstance(lesson_metrics, dict):
             return 0.0
 
-        lesson_metrics = metrics[lesson_id]
-        adoption_count = int(lesson_metrics.get("adoption_count", 0))
+        adoption_count = _parse_non_negative_int(
+            lesson_metrics.get("adoption_count"), 0
+        )
 
         # Normalize: 0 adoptions=0.0, 5+ adoptions=1.0
         return min(adoption_count / 5.0, 1.0)
