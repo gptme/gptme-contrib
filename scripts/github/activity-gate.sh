@@ -213,11 +213,30 @@ portable_hash() {
 # Echoes one flat JSON array of comments (oldest first). `flatten` accepts both
 # gh's concatenated per-page arrays and an already-slurped array of pages.
 # Returns non-zero when the API call or parse fails.
+#
+# One run asks about the same thread from several checks (Greptile score, AI
+# verdict, maintainer handoff), so a run reads each thread once: 39 of 163 reads
+# in a measured run were repeats. The memo lives in the run's own temp dir and
+# goes with it; a failed read is not kept.
 fetch_issue_comments_json() {
-    local repo=$1 number=$2 raw
+    local repo=$1 number=$2 raw memo=""
+    if [ -n "${PARALLEL_TMPDIR:-}" ]; then
+        # Dot-prefixed: the result collector globs $PARALLEL_TMPDIR/*.
+        memo="$PARALLEL_TMPDIR/.comments-${repo//\//-}-${number}"
+        if [ -s "$memo" ]; then
+            cat "$memo"
+            return 0
+        fi
+    fi
     raw=$(gh api "repos/${repo}/issues/${number}/comments?per_page=100" --paginate 2>/dev/null) \
         || return 1
-    printf '%s' "$raw" | jq -cs 'flatten' 2>/dev/null
+    raw=$(printf '%s' "$raw" | jq -cs 'flatten' 2>/dev/null) || return 1
+    if [ -n "$memo" ]; then
+        # BASHPID, not $$: parallel repo subshells share $$.
+        { printf '%s\n' "$raw" > "$memo.$BASHPID" && mv "$memo.$BASHPID" "$memo"; } 2>/dev/null \
+            || rm -f "$memo.$BASHPID" 2>/dev/null || true
+    fi
+    printf '%s\n' "$raw"
 }
 
 # Echoes one flat JSON array of submitted PR reviews. A single page

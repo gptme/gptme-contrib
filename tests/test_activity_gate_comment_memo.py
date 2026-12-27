@@ -1,0 +1,85 @@
+"""One activity-gate run reads each comment thread from GitHub once."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from pathlib import Path
+
+GATE = Path(__file__).resolve().parents[1] / "scripts" / "github" / "activity-gate.sh"
+
+
+def _run(tmp_path: Path, body: str, *, memo_dir: bool = True) -> tuple[list[str], int]:
+    """Run ``body`` with the real helper and a fake gh; return output and reads."""
+    source = GATE.read_text()
+    match = re.search(
+        r"^fetch_issue_comments_json\(\) \{\n.*?^\}\n", source, re.S | re.M
+    )
+    assert match
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    calls = tmp_path / "calls"
+    calls.touch()
+    script = f"""set -euo pipefail
+{f'PARALLEL_TMPDIR="{run_dir}"' if memo_dir else ""}
+gh() {{
+    echo x >> "{calls}"
+    [ ! -e "{tmp_path}/down" ] || return 1
+    printf '[{{"id":1,"body":"%s"}}]\\n[{{"id":2}}]\\n' "$2"
+}}
+{match.group(0)}
+{body}
+"""
+    out = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=20
+    )
+    return out.stdout.splitlines(), len(calls.read_text().splitlines())
+
+
+def test_repeat_read_in_one_run_is_answered_locally(tmp_path):
+    # Subshells, as the checks call it.
+    lines, reads = _run(
+        tmp_path,
+        'for _ in 1 2 3; do x=$(fetch_issue_comments_json o/r 7); echo "$x"; done',
+    )
+    assert reads == 1
+    assert len(lines) == 3 and len(set(lines)) == 1
+    assert '"id":2' in lines[0]  # both pages, flattened
+
+
+def test_threads_do_not_share_an_answer(tmp_path):
+    lines, reads = _run(
+        tmp_path,
+        "fetch_issue_comments_json o/r 7; fetch_issue_comments_json o/r 8;"
+        "fetch_issue_comments_json o/q 7",
+    )
+    assert reads == 3
+    assert len(set(lines)) == 3
+
+
+def test_failed_read_is_retried(tmp_path):
+    lines, reads = _run(
+        tmp_path,
+        f"touch {tmp_path}/down; fetch_issue_comments_json o/r 7 || echo failed;"
+        f"rm {tmp_path}/down; fetch_issue_comments_json o/r 7",
+    )
+    assert reads == 2
+    assert lines[0] == "failed" and '"id":1' in lines[1]
+
+
+def test_memo_is_invisible_to_the_result_collector(tmp_path):
+    lines, _ = _run(
+        tmp_path,
+        "fetch_issue_comments_json o/r 7 >/dev/null; shopt -s nullglob;"
+        'for f in "$PARALLEL_TMPDIR"/*; do echo "$f"; done',
+    )
+    assert lines == []
+
+
+def test_without_a_run_dir_every_read_goes_to_github(tmp_path):
+    _, reads = _run(
+        tmp_path,
+        "fetch_issue_comments_json o/r 7; fetch_issue_comments_json o/r 7",
+        memo_dir=False,
+    )
+    assert reads == 2
