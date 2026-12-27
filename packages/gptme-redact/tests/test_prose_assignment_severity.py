@@ -166,7 +166,16 @@ def test_punctuation_after_a_bare_name_does_not_block(text):
 
 @pytest.mark.parametrize(
     "text",
-    ["password=,x", "password=,;.", "password=!!", "TOKEN=x", 'password=","'],
+    [
+        "password=,x",
+        "password=,;.",
+        "password=!!",
+        "TOKEN=x",
+        'password=","',
+        # The match ends at the quote; the rest of the value is right behind it.
+        'DB_PASSWORD=)"]Zq8xK2mPv7Lw4RtY',
+        "DB_PASSWORD=,'}Zq8xK2mPv7Lw4RtY",
+    ],
 )
 def test_other_short_tight_values_still_block(text):
     assert redact(text, literals=[]).blocked

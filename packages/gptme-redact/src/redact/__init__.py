@@ -1126,16 +1126,17 @@ _MIN_SECRET_LEN = 8  # don't redact trivially-short env values (e.g. "true", "1"
 #
 # Shapes that are never a credential, whatever the separator: a whole markup
 # tag (not a tag prefix or wrapped content), a value that is WHOLLY a money
-# amount (so a crypt hash like ``$1$salt$...`` stays CRITICAL), a documentation
-# placeholder (KEY=VALUE), or one or two closing punctuation marks (``behind
-# key=, @ or <``: the name is mentioned, no value follows). Inline-code-wrapped values are unwrapped first
+# amount (so a crypt hash like ``$1$salt$...`` stays CRITICAL), or a documentation
+# placeholder (KEY=VALUE). Inline-code-wrapped values are unwrapped first
 # (_INLINE_CODE_WRAPPER_RE below).
 _NON_CREDENTIAL_VALUE_RE = re.compile(
     r"<[/!]?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?>\Z"  # whole HTML/markup tag
     r"|[-+]?[$\u20ac\u00a3]\d[\d,]*(?:\.\d+)?\Z"  # money amount
     r"|(?i:value|x{3,}|\.{3,}|\*{3,}|\u2026)\Z"  # placeholder
-    r"|[`.,;:)\]}]{1,2}\Z"  # only the punctuation after a bare ``key=`` in prose
 )
+# One or two closing marks and then a space or the end: prose that only names the
+# key (``behind key=, @ or <``). More text right after them can be the secret.
+_BARE_NAME_VALUE_RE = re.compile(r"[`.,;:)\]}]{1,2}(?!\S)")
 
 
 # A value wholly wrapped in ONE inline-code span, as rendered status prose
@@ -1320,6 +1321,9 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
         return min(severity, Severity.HIGH)
     if "sep" not in groups or "quote" not in groups:
         return severity
+    bare = _BARE_NAME_VALUE_RE.match(match.string, match.start("value"))
+    if bare and bare.end() == match.end("value"):
+        return min(severity, Severity.HIGH)
     prose_separator = match.group("sep").lstrip("'\"") != "="
     if _NON_CREDENTIAL_VALUE_RE.match(value) or (
         prose_separator
