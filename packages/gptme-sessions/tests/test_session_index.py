@@ -269,8 +269,13 @@ def test_older_index_keeps_answering_during_and_until_the_rebuild(
     with pytest.raises(IndexMissing, match=rf"built by version {session_index.INDEX_VERSION - 1}"):
         open_reader()
     assert session_index.stale_index_note() is not None
-    assert search_index("websocket").results
-    assert read_turns("2026-03-01-alpha")[1] == 3
+    # A library caller must ask for an older index: its turn numbers change at the rebuild.
+    with pytest.raises(IndexMissing, match="built by version"):
+        search_index("websocket")
+    with pytest.raises(IndexMissing, match="built by version"):
+        read_turns("2026-03-01-alpha")
+    assert search_index("websocket", allow_older=True).results
+    assert read_turns("2026-03-01-alpha", allow_older=True)[1] == 3
     assert run_sql("SELECT count(*) FROM sessions")[1] == [(3,)]
     assert any(t["table"] == "sessions" for t in session_index.describe())
 
@@ -280,7 +285,7 @@ def test_older_index_keeps_answering_during_and_until_the_rebuild(
         # The build is under way: the old index is still the one readers get.
         assert (path.parent / (path.name + ".new")).exists()
         assert run_sql("SELECT count(*) FROM sessions")[1] == [(3,)]
-        seen.append(search_index("websocket").results)
+        seen.append(search_index("websocket", allow_older=True).results)
 
     assert build_index(paths=corpus, progress=during).indexed == 3
     assert seen and all(seen)
@@ -361,7 +366,9 @@ def test_older_index_is_refused_for_calls_scoped_to_sources(corpus: list[Path]) 
         search_index("websocket", sources=sources)
     with pytest.raises(IndexMissing):
         read_turns("2026-03-01-alpha", sources=sources)
-    assert search_index("websocket").results
+    with pytest.raises(IndexMissing):
+        search_index("websocket", sources=sources, allow_older=True)
+    assert search_index("websocket", allow_older=True).results
 
 
 def _digest_older() -> str:

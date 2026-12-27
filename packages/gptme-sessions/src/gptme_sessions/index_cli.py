@@ -216,7 +216,13 @@ def read_command(
     _note_stale()
     try:
         session_id, total, turns = session_index.read_turns(
-            ref, around=around, window=window, max_chars=max_chars, offset=offset, find=find
+            ref,
+            around=around,
+            window=window,
+            max_chars=max_chars,
+            offset=offset,
+            find=find,
+            allow_older=True,
         )
     except SessionIndexError as exc:
         raise click.ClickException(_safe(str(exc)))

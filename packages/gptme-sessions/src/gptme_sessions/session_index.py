@@ -1318,6 +1318,7 @@ def search_index(
     exclude_roles: tuple[str, ...] = (),
     kinds: Sequence[str] | None = None,
     subagents: bool = True,
+    allow_older: bool = False,
 ) -> IndexSearch:
     """Ranked full-text search, best sessions first.
 
@@ -1332,9 +1333,13 @@ def search_index(
     ``kinds`` defaults to every kind of run but evals, and ``subagents=False``
     leaves subagents out; ``coverage`` says what that took in. A search over
     ``sources`` covers all of them unless ``kinds`` is given.
+
+    ``allow_older`` serves an index from an older readable version too (never
+    with ``sources``). Its turn numbers change at the rebuild, so a caller that
+    sets it should say so (see :func:`stale_index_note`); the default refuses.
     """
     terms = query_terms(query)
-    with closing(open_reader(path, allow_older=sources is None)) as conn:
+    with closing(open_reader(path, allow_older=allow_older and sources is None)) as conn:
         # Ranking and follow-up lookups must see the same rows while a writer
         # replaces sessions (SQLite may reuse their integer keys).
         conn.execute("BEGIN")
@@ -1472,6 +1477,7 @@ def read_turns(
     path: Path | None = None,
     sources: SourceScope | None = None,
     exclude_roles: tuple[str, ...] = (),
+    allow_older: bool = False,
 ) -> tuple[str, int, list[Turn]]:
     """Verbatim turns around ``seq``: (session_id, session turn count, turns).
 
@@ -1483,11 +1489,13 @@ def read_turns(
     fetching, and stale receipts fail instead of silently changing coordinates.
     ``exclude_roles`` omits roles without renumbering seq; an excluded center
     turn is refused. Unscoped CLI reads retain their cached-snapshot behavior.
+    ``allow_older`` serves an older readable index (never with ``sources``); the
+    turn numbers then change at the rebuild, as for :func:`search_index`.
     """
     session_ref, cited = parse_citation(ref)
     if sources is not None and Path(ref) in sources:
         session_ref, cited = ref, None
-    with closing(open_reader(path, allow_older=sources is None)) as conn:
+    with closing(open_reader(path, allow_older=allow_older and sources is None)) as conn:
         conn.execute("BEGIN")
         if sources is not None:
             # Scoped callers must cite the exact source, never an id/prefix that

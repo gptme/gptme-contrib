@@ -676,6 +676,7 @@ def search(
                 file_path=file_path,
                 kinds=chosen_kinds(kinds),
                 subagents=subagents,
+                allow_older=True,
             )
         except IndexMissing as exc:
             if needs_index:
