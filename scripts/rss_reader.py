@@ -380,14 +380,74 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
         )
         sys.exit(1)
 
-    with open(path, encoding="utf-8") as f:
-        config: dict[str, Any] = yaml.safe_load(f)
-        return config
+    try:
+        with open(path, encoding="utf-8") as f:
+            config = yaml.safe_load(f)
+    except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
+        console.print(
+            f"[red]Error: Failed to load config file {escape(str(config_path))}: {escape(str(e))}[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+
+    if not isinstance(config, dict):
+        console.print(
+            f"[red]Error: Invalid config file {escape(str(config_path))}: expected a YAML mapping[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+
+    return config
+
+
+def _get_domains(config: dict[str, Any]) -> dict[str, Any]:
+    """Return validated domains mapping from config."""
+    domains = config.get("domains")
+    if domains is None:
+        return {}
+    if not isinstance(domains, dict):
+        console.print(
+            "[red]Error: Invalid 'domains' section in config: expected a mapping[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+    return domains
+
+
+def _get_domain_sources(domain_name: str, domain_config: Any) -> list[dict[str, Any]]:
+    """Return validated list of source entries for a domain."""
+    if domain_config is None:
+        return []
+    if not isinstance(domain_config, dict):
+        console.print(
+            f"[red]Error: Invalid config for domain '{escape(str(domain_name))}': expected a mapping[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+    sources = domain_config.get("sources")
+    if sources is None:
+        return []
+    if not isinstance(sources, list):
+        console.print(
+            f"[red]Error: Invalid 'sources' for domain '{escape(str(domain_name))}': expected a list[/red]",
+            emoji=False,
+        )
+        sys.exit(1)
+    validated: list[dict[str, Any]] = []
+    for source in sources:
+        if not isinstance(source, dict) or "name" not in source or "url" not in source:
+            console.print(
+                f"[red]Error: Invalid source entry in domain '{escape(str(domain_name))}': expected mapping with 'name' and 'url'[/red]",
+                emoji=False,
+            )
+            sys.exit(1)
+        validated.append(source)
+    return validated
 
 
 def get_feeds_for_domain(config: dict[str, Any], domain: str) -> dict[str, str]:
     """Extract feed URLs for a specific domain."""
-    domains = config.get("domains", {})
+    domains = _get_domains(config)
     if domain not in domains:
         console.print(
             f"[red]Error: Domain '{escape(domain)}' not found in config[/red]",
@@ -402,7 +462,7 @@ def get_feeds_for_domain(config: dict[str, Any], domain: str) -> dict[str, str]:
 
     # Convert sources list to feeds dict
     feeds = {}
-    for source in domains[domain].get("sources", []):
+    for source in _get_domain_sources(domain, domains[domain]):
         feeds[source["name"]] = source["url"]
     return feeds
 
@@ -410,8 +470,8 @@ def get_feeds_for_domain(config: dict[str, Any], domain: str) -> dict[str, str]:
 def get_all_feeds(config: dict[str, Any]) -> dict[str, str]:
     """Get all feeds across all domains."""
     all_feeds = {}
-    for domain_config in config.get("domains", {}).values():
-        for source in domain_config.get("sources", []):
+    for domain_name, domain_config in _get_domains(config).items():
+        for source in _get_domain_sources(domain_name, domain_config):
             all_feeds[source["name"]] = source["url"]
     return all_feeds
 
@@ -424,8 +484,8 @@ def get_all_tags(config: dict[str, Any]) -> dict[str, list[str]]:
     """
     tag_map: dict[str, list[str]] = {}
 
-    for _domain_name, domain_config in config.get("domains", {}).items():
-        for source in domain_config.get("sources", []):
+    for domain_name, domain_config in _get_domains(config).items():
+        for source in _get_domain_sources(domain_name, domain_config):
             source_name = source["name"]
             keywords = source.get("keywords", [])
 
@@ -455,8 +515,8 @@ def get_feeds_by_tags(
     feeds: dict[str, str] = {}
     normalized_tags = [t.lower() for t in tags]
 
-    for _domain_name, domain_config in config.get("domains", {}).items():
-        for source in domain_config.get("sources", []):
+    for domain_name, domain_config in _get_domains(config).items():
+        for source in _get_domain_sources(domain_name, domain_config):
             source_name = source["name"]
             source_url = source["url"]
             source_keywords = [k.lower() for k in source.get("keywords", [])]
