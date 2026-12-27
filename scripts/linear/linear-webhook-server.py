@@ -226,10 +226,9 @@ def store_notification(payload: dict) -> Path:
     filepath = NOTIFICATIONS_DIR / filename
 
     # Extract key identifiers for logging
-    session_id = payload.get("agentSession", {}).get("id", "no-session")
-    issue_id = (
-        payload.get("agentSession", {}).get("issue", {}).get("identifier", "no-issue")
-    )
+    agent_session = payload.get("agentSession") or {}
+    session_id = agent_session.get("id", "no-session")
+    issue_id = (agent_session.get("issue") or {}).get("identifier", "no-issue")
 
     notification = {
         "timestamp": timestamp,
@@ -289,12 +288,10 @@ def emit_activity(
         )
         result = response.json()
 
-        if result.get("data", {}).get("agentActivityCreate", {}).get("success"):
-            activity_id = (
-                result.get("data", {})
-                .get("agentActivityCreate", {})
-                .get("agentActivity", {})
-                .get("id", "unknown")
+        activity_create = (result.get("data") or {}).get("agentActivityCreate") or {}
+        if activity_create.get("success"):
+            activity_id = (activity_create.get("agentActivity") or {}).get(
+                "id", "unknown"
             )
             log.info(
                 f"SESSION_ACTIVITY_SENT | session={session_id} type={activity_type} activity_id={activity_id}"
@@ -470,7 +467,7 @@ def build_gptme_prompt(session_data: dict) -> str:
     """Build the prompt for gptme."""
     session_id = session_data["session_id"]
     action = session_data["action"]
-    issue = session_data.get("issue", {})
+    issue = session_data.get("issue") or {}
     prompt_context = session_data.get("prompt_context", "")
     linear_activity_path = LINEAR_ACTIVITY_CLI
     branch_name = f"linear-session-{session_id}"
@@ -612,11 +609,11 @@ def spawn_gptme(worktree_path: Path, prompt: str, session_id: str) -> int:
 
 def process_agent_session_event(payload: dict, filepath: Path):
     """Process an AgentSessionEvent webhook."""
-    agent_session = payload.get("agentSession", {})
+    agent_session = payload.get("agentSession") or {}
     session_id = agent_session.get("id")
     action = payload.get("action")
     prompt_context = payload.get("promptContext", "")
-    issue = agent_session.get("issue", {})
+    issue = agent_session.get("issue") or {}
     issue_identifier = issue.get("identifier", "unknown")
     issue_title = issue.get("title", "Unknown")
 
@@ -789,10 +786,9 @@ def webhook():
 
     event_type = payload.get("type", "unknown")
     action = payload.get("action", "unknown")
-    session_id = payload.get("agentSession", {}).get("id", "no-session")
-    issue_id = (
-        payload.get("agentSession", {}).get("issue", {}).get("identifier", "no-issue")
-    )
+    agent_session = payload.get("agentSession") or {}
+    session_id = agent_session.get("id", "no-session")
+    issue_id = (agent_session.get("issue") or {}).get("identifier", "no-issue")
 
     log.info(
         f"WEBHOOK_RECEIVED | type={event_type} action={action} session={session_id} issue={issue_id}"
