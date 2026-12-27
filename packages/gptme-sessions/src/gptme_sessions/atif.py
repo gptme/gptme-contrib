@@ -599,7 +599,12 @@ def session_transcript_to_atif_v2(
                     update_implicit=implicit_target is None or not implicit_target["actions"],
                 )
             elif pending is None:
-                pending = _new_pending(msg.timestamp)
+                # Also reached after a model-change flush: keep a tool step that
+                # still owns ID-less results.
+                pending = _new_pending(
+                    msg.timestamp,
+                    update_implicit=implicit_target is None or not implicit_target["actions"],
+                )
             elif msg.timestamp and "start_time" not in pending:
                 pending["start_time"] = msg.timestamp
 

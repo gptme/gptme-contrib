@@ -435,6 +435,68 @@ def test_gptme_cost_without_counters_is_kept(tmp_path):
     assert _v2(transcript).trajectory.final_metrics.total_cost_usd == 0.25
 
 
+@pytest.mark.parametrize("cost", ["n/a", True])
+def test_gptme_cost_that_is_not_a_number_is_ignored(tmp_path, cost):
+    rows = [
+        {"role": "user", "content": "go", "timestamp": TS},
+        {
+            "role": "assistant",
+            "content": "ok",
+            "timestamp": TS,
+            "metadata": {"model": "openai/x", "cost": cost},
+        },
+    ]
+    transcript = _read(tmp_path, "conversation.jsonl", rows)
+    assert not transcript.messages[1].usage
+    assert session_transcript_to_atif(transcript)["steps"][1]["model_name"] == "openai/x"
+    final = _v2(transcript).trajectory.final_metrics
+    assert final is None or not final.total_cost_usd
+
+
+def test_compaction_stays_before_the_reply_that_followed_it(tmp_path):
+    # A reply that only reasoned (hidden) comes after the boundary in the file:
+    # its placeholder, not an earlier message, is the first thing after it.
+    rows = [_cc_user("go"), BOUNDARY, _cc_reply("m1", {"type": "thinking", "thinking": "hm"})]
+    path = tmp_path / "s.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    messages = read_transcript(path).messages
+    assert [(m.usage_only, m.compaction is not None) for m in messages] == [
+        (False, False),
+        (True, True),
+    ]
+    rows = [_cc_user("go"), _cc_reply("m0", {"type": "thinking", "thinking": "a"}), BOUNDARY]
+    rows += [_cc_user("more")]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    messages = read_transcript(path).messages
+    assert [(m.content, m.usage_only, m.compaction is not None) for m in messages] == [
+        ("go", False, False),
+        ("", True, False),
+        ("more", False, True),
+    ]
+
+
+def test_a_model_change_keeps_idless_results_on_the_tool_step():
+    from gptme_sessions.transcript import NormalizedMessage as M
+
+    messages = [
+        M(role="user", content="go", timestamp=TS),
+        M(
+            role="assistant",
+            content="",
+            timestamp=TS,
+            tool_name="shell",
+            tool_input={"command": "ls"},
+            model="a",
+        ),
+        M(role="assistant", content="one", timestamp=TS, model="a"),
+        M(role="assistant", content="two", timestamp=TS, model="b"),
+        M(role="tool_result", content="out", timestamp=TS),
+    ]
+    steps = _v2(SessionTranscript(1, "s", "agy", "x", messages=messages)).steps
+    tool_step = next(s for s in steps if s.actions)
+    assert tool_step.actions[0].output
+
+
 def test_thinking_tokens_wait_for_the_block_that_reports_them():
     from gptme_session_records.signals import _cc_reasoning_telemetry
 

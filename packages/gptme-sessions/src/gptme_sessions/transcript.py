@@ -610,9 +610,14 @@ def _normalize_gptme(
         metadata = metadata if isinstance(metadata, dict) else {}
         usage = metadata.get("usage") or None
         # gptme records the cost next to the counters, not among them.
-        if metadata.get("cost") is not None and (usage is None or isinstance(usage, dict)):
-            if not (isinstance(usage, dict) and "cost" in usage):
-                usage = {**(usage or {}), "cost": metadata["cost"]}
+        reported_cost = metadata.get("cost")
+        if (
+            isinstance(reported_cost, (int, float))
+            and not isinstance(reported_cost, bool)
+            and (usage is None or isinstance(usage, dict))
+            and not (isinstance(usage, dict) and "cost" in usage)
+        ):
+            usage = {**(usage or {}), "cost": reported_cost}
         model_starts.append((len(normalized), metadata.get("model")))
         call_id: str | None = msg.get("call_id") or None  # set on system msgs (native fmt)
 
@@ -779,6 +784,9 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     model_starts: list[tuple[int, object]] = []
     model_by_msg_id: dict[str, object] = {}
     compactions: dict[int, dict[str, Any]] = {}
+    # Replies already waiting for a placeholder when each compaction was read; a
+    # placeholder for one of them comes before the compaction, any other after it.
+    compaction_waiting: dict[int, frozenset[str]] = {}
     usage_target_by_msg_id: dict[str, NormalizedMessage] = {}
     pending_usage_by_msg_id: dict[
         str, tuple[int, dict[str, int], str | None, str | None, bool]
@@ -918,10 +926,12 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 tokens_before=token_counter(meta.get("preTokens")),
                 tokens_after=token_counter(meta.get("postTokens")),
             )
+            compaction_waiting[len(normalized)] = frozenset(pending_usage_by_msg_id)
 
         elif rec_type == "user":
             if record.get("isCompactSummary") is True:
                 compactions.setdefault(len(normalized), {})["is_summary"] = True
+                compaction_waiting.setdefault(len(normalized), frozenset(pending_usage_by_msg_id))
             approval = cc_approval(record)
             content_list = record.get("message", {}).get("content", [])
             origin = _cc_origin(record)
@@ -984,16 +994,15 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
 
     # Before the inserts below, which move the recorded indexes.
     annotate_models(normalized, model_starts)
-    annotate_compactions(normalized, compactions)
 
-    for _, (
-        msg_id,
-        (insert_idx, pending_usage, pending_ts, pending_cwd, is_reasoning),
-    ) in sorted(
-        enumerate(pending_usage_by_msg_id.items()),
-        key=lambda item: (item[1][1][0], item[0]),
-        reverse=True,
-    ):
+    placeholders: dict[int, list[tuple[str, NormalizedMessage]]] = {}
+    for msg_id, (
+        insert_idx,
+        pending_usage,
+        pending_ts,
+        pending_cwd,
+        is_reasoning,
+    ) in pending_usage_by_msg_id.items():
         placeholder = NormalizedMessage(
             role="assistant",
             content="",
@@ -1004,9 +1013,28 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
             usage_only=True,
         )
         annotate_models([placeholder], [(0, model_by_msg_id.get(msg_id))])
-        normalized.insert(insert_idx, placeholder)
+        placeholders.setdefault(insert_idx, []).append((msg_id, placeholder))
 
-    return normalized
+    # Merge in file order: a placeholder sits before the message recorded at its
+    # index, and a compaction belongs to the first message after it, which may be
+    # a placeholder (a reply that showed nothing) rather than a normalized one.
+    merged: list[NormalizedMessage] = []
+    for index in range(len(normalized) + 1):
+        queued = placeholders.get(index, [])
+        info = compactions.get(index)
+        waiting = compaction_waiting.get(index, frozenset())
+        anchor: NormalizedMessage | None = None
+        for msg_id, placeholder in queued:
+            if info is not None and anchor is None and msg_id not in waiting:
+                anchor = placeholder
+            merged.append(placeholder)
+        if index < len(normalized):
+            if info is not None and anchor is None:
+                anchor = normalized[index]
+            merged.append(normalized[index])
+        if info is not None and anchor is not None:
+            anchor.compaction = info
+    return merged
 
 
 def _codex_output_text(output: object) -> tuple[str, bool]:
