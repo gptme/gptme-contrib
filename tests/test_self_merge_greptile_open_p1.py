@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import patch
 
 from tests.test_self_merge_ai_review_gate import (  # noqa: F401
     _comment,
@@ -109,3 +110,28 @@ def test_greptile_threads_of_an_older_cycle_stay_out_of_the_cycle_count() -> Non
     status = smc.fetch_greptile_status("o/r", 1, review_data=(reviews, threads))
     assert status["total"] == 0
     assert status["unresolved"] == 0
+
+
+def test_open_p1_thread_counts_when_greptile_review_is_out_of_the_review_window() -> (
+    None
+):
+    """`reviews(last:50)` can miss Greptile's review while its P1 thread is open.
+
+    With no Greptile review in the window, the summary comment is all that is
+    left; the P1 must still be counted from the threads (the same failure as
+    gptme-agent-template#206).
+    """
+    other_reviews = [
+        {"author": {"login": "someone"}, "submittedAt": "2026-12-27T11:30:46Z"}
+    ] * 50
+    threads = [_greptile_thread(P1_BODY, "2026-12-27T11:30:45Z", outdated=True)]
+    with patch.object(smc, "run_gh_checked", return_value="5066122316\n"):
+        status = smc.fetch_greptile_status(
+            "o/r", 1, review_data=(other_reviews, threads)
+        )
+    assert status == {
+        "has_review": True,
+        "unresolved": 0,
+        "total": 0,
+        "unresolved_blocking": 1,
+    }

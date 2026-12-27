@@ -292,3 +292,26 @@ def test_evidence_does_not_change_existing_decisions(evaluate, monkeypatch, scor
     observed.pop("greptile_evidence")
     legacy.pop("greptile_evidence")
     assert observed == legacy
+
+
+def test_operator_refresh_applies_the_open_p1_hold(evaluate, monkeypatch):
+    """A P0/P1 thread that arrives between the first read and the approval refresh."""
+    reads = Mock(
+        side_effect=[
+            {"has_review": True, "unresolved": 0, "unresolved_blocking": 0},
+            {"has_review": True, "unresolved": 0, "unresolved_blocking": 1},
+        ]
+    )
+    monkeypatch.setattr(smc, "fetch_greptile_status", reads)
+    monkeypatch.setattr(smc, "_fetch_greptile_summary_signal", lambda *a: PACKET)
+    monkeypatch.setattr(
+        smc, "fetch_ai_review_status", lambda *a, **kw: {"accepted": False}
+    )
+    monkeypatch.setattr(smc, "pointer_only_gitlink_ai_review_waiver", lambda **kw: None)
+    monkeypatch.setattr(
+        smc, "operator_approval_ai_review_waiver", lambda **kw: "operator approved"
+    )
+    result = evaluate()
+    assert reads.call_count == 2
+    assert not result.eligible
+    assert result.reasons.count(smc._GREPTILE_P1_REASON) == 1

@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     from gptme_review.click_surface import adds_click_surface
     from gptme_review.config_keys import adds_config_key
     from gptme_review.consensus_gate import consensus_shortfall  # noqa: F401
+    from gptme_review.greptile_blocking import count_open_blocking_threads
     from gptme_review.internal_modules import new_modules_are_internal
     from gptme_review.policy import (  # noqa: F401
         blocking_shortfall,
@@ -193,6 +194,9 @@ else:
     adds_click_surface = _load_review_module("click_surface").adds_click_surface
     adds_config_key = _load_review_module("config_keys").adds_config_key
     consensus_shortfall = _load_review_module("consensus_gate").consensus_shortfall
+    count_open_blocking_threads = _load_review_module(
+        "greptile_blocking"
+    ).count_open_blocking_threads
     new_modules_are_internal = _load_review_module(
         "internal_modules"
     ).new_modules_are_internal
@@ -975,15 +979,7 @@ def _fetch_greptile_review_data(
 # each making an independent GraphQL round-trip when evaluate_pr already tried
 # and got None back (e.g. transient GitHub API failure).
 _UNSET: object = object()
-
-
-# Greptile's severity badge, e.g. `badges/p1.svg`, or its alt text `alt="P1"` (so a
-# new image address does not switch the rule off). Only P0/P1 hold a merge.
-_GREPTILE_BLOCKING_BADGE_RE = re.compile(
-    r"badges/p[01]\.svg|alt=[\"']P[01][\"']", re.IGNORECASE
-)
-# Inline comments of one review are created before the review's `submittedAt`.
-_GREPTILE_SKEW = timedelta(minutes=2)
+_GREPTILE_P1_REASON = "unresolved Greptile P0/P1 thread(s) — answer and resolve"
 
 
 def fetch_greptile_status(
@@ -1007,6 +1003,8 @@ def fetch_greptile_status(
         return {"has_review": False, "unresolved": 0, "total": 0}
 
     reviews, threads = review_data
+    # Counted from the threads alone: Greptile's review may be out of the window.
+    unresolved_blocking = count_open_blocking_threads(threads)
 
     greptile_reviews = [
         r
@@ -1038,8 +1036,12 @@ def fetch_greptile_status(
                 "total": 0,
                 "unknown": True,
             }
-        has_summary = bool(comments_raw.strip())
-        return {"has_review": has_summary, "unresolved": 0, "total": 0}
+        return {
+            "has_review": bool(comments_raw.strip()),
+            "unresolved": 0,
+            "total": 0,
+            "unresolved_blocking": unresolved_blocking,
+        }
 
     def _parse_ts(ts: str) -> datetime:
         """Parse ISO 8601 timestamp to timezone-aware datetime (handles Z and +00:00)."""
@@ -1052,7 +1054,6 @@ def fetch_greptile_status(
 
     total = 0
     unresolved = 0
-    unresolved_blocking = 0
     for thread in threads:
         comments = thread.get("comments", {}).get("nodes", [])
         if not comments:
@@ -1060,16 +1061,10 @@ def fetch_greptile_status(
         author = (comments[0].get("author") or {}).get("login", "")
         if "greptile" not in author.lower():
             continue
-        # An open P0/P1 holds the merge whichever cycle or head it was posted
-        # on. An outdated thread (its lines changed, also by an unrelated edit
-        # or a rebase) still counts until someone resolves it.
-        if not thread.get("isResolved", False) and _GREPTILE_BLOCKING_BADGE_RE.search(
-            comments[0].get("body") or ""
-        ):
-            unresolved_blocking += 1
         created_at = comments[0].get("createdAt", "")
         # Inline comments precede the review's `submittedAt` by about a second.
-        if created_at and _parse_ts(created_at) + _GREPTILE_SKEW < latest_review_time:
+        skew = timedelta(minutes=2)
+        if created_at and _parse_ts(created_at) + skew < latest_review_time:
             continue
         total += 1
         if not thread.get("isResolved", False):
@@ -4938,9 +4933,7 @@ def evaluate_pr(
     if greptile.get("unresolved_blocking") and not (
         greptile_is_fresh and greptile_unresolved
     ):
-        result.reasons.append(
-            "unresolved Greptile P0/P1 thread(s) — answer and resolve"
-        )
+        result.reasons.append(_GREPTILE_P1_REASON)
 
     # --- AI review (required: own reviewer + consensus gate are the signal) ---
     # `fetch_ai_review_status` covers abstention (score: null → not accepted)
@@ -5004,6 +4997,11 @@ def evaluate_pr(
                     refreshed_greptile_unresolved = int(
                         refreshed_greptile.get("unresolved") or 0
                     )
+                    if (
+                        refreshed_greptile.get("unresolved_blocking")
+                        and _GREPTILE_P1_REASON not in result.reasons
+                    ):
+                        result.reasons.append(_GREPTILE_P1_REASON)
                     # A summary can arrive without inline threads. Always
                     # refresh its score as well as the thread snapshot.
                     signal = _fetch_greptile_summary_signal(repo, number)
