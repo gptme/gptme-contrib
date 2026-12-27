@@ -203,3 +203,16 @@ def test_a_value_that_returns_after_another_is_written_again(tmp_path: Path) -> 
     rows = history.load()
     assert [e.value for e in rows] == [0.4, 0.9, 0.4]
     assert current(rows)[("j", "alignment")].value == 0.4
+
+
+def test_regrade_without_transcript_is_not_attributed_to_the_extractor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _seed(tmp_path, 1)
+    (tmp_path / "traj-0.jsonl").unlink()
+    _regrade_with(monkeypatch, tmp_path, "ext-v1", [True])
+
+    rows = [e for e in store.grade_history().load() if e.dimension == "outcome"]
+    assert {e.producer_version for e in rows} == {"unknown"}
+    assert [e.value for e in sorted(rows, key=lambda e: e.at)] == ["noop", "unknown"]
+    assert {r.session_id: r.outcome for r in store.load_all()}["s0"] == "unknown"

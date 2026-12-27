@@ -44,6 +44,7 @@ from gptme_sessions.reader_cli import (
     transcript,  # noqa: F401
 )
 from .grade_history import (
+    UNKNOWN_VERSION,
     current as _current_grades,
     diff_versions,
     extractor_version,
@@ -2940,11 +2941,13 @@ def regrade(
                     f"outcome={rec.outcome}  (would reset to unknown)"
                 )
             else:
+                # No transcript, so no extractor ran: the reset is kept in the
+                # history (it matches the record) but not under a grader version.
                 rec.record_grade(
                     "outcome",
                     "unknown",
                     producer_kind="extractor",
-                    producer_version=extractor_version(),
+                    producer_version=UNKNOWN_VERSION,
                     prior=rec.outcome,
                 )
                 rec.outcome = "unknown"
