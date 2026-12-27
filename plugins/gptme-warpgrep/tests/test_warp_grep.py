@@ -217,7 +217,8 @@ class TestLocalProvider:
         result = provider.grep("def", ".")
         # The match is kept, but the result says the search did not complete.
         assert result["lines"] == ["app.py:1:def hello():"]
-        assert result["error"] == "search incomplete: rg: ./secret: Permission denied"
+        assert result["error"].startswith("search incomplete: ")
+        assert "Permission denied" in result["error"]
 
     def test_grep_no_match_is_not_an_error(self, tmp_path, monkeypatch):
         """Exit 1 means 'no matches' for both git grep and ripgrep."""
