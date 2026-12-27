@@ -681,7 +681,7 @@ def fetch_feed_safe(
     try:
         if not validate_url(url):
             console.print(
-                f"[yellow]Warning: Invalid URL for {escape(source_name)}: {escape(url)}[/yellow]",
+                f"[yellow]Warning: Invalid URL for {escape(str(source_name))}: {escape(url)}[/yellow]",
                 emoji=False,
             )
             return source_name, None
@@ -689,7 +689,7 @@ def fetch_feed_safe(
         feed = feedparser.parse(url)
         if feed.bozo:
             console.print(
-                f"[yellow]Warning: {escape(describe_feed_failure(feed))} ({escape(source_name)})[/yellow]",
+                f"[yellow]Warning: {escape(describe_feed_failure(feed))} ({escape(str(source_name))})[/yellow]",
                 emoji=False,
             )
             return source_name, None
@@ -701,7 +701,7 @@ def fetch_feed_safe(
         return source_name, feed
     except Exception as e:
         console.print(
-            f"[yellow]Warning: Error fetching {escape(source_name)}: {escape(str(e))}[/yellow]",
+            f"[yellow]Warning: Error fetching {escape(str(source_name))}: {escape(str(e))}[/yellow]",
             emoji=False,
         )
         return source_name, None
@@ -1382,7 +1382,7 @@ def main(
                 issues = len(result.errors) + len(result.warnings)
 
                 table.add_row(
-                    escape(source_name),
+                    escape(str(source_name)),
                     status,
                     entries,
                     age,
@@ -1396,7 +1396,9 @@ def main(
             if validate_verbose:
                 console.print("\n[bold]Detailed Results:[/bold]\n")
                 for source_name, result in results:
-                    console.print(f"\n[bold]{escape(source_name)}[/bold]", emoji=False)
+                    console.print(
+                        f"\n[bold]{escape(str(source_name))}[/bold]", emoji=False
+                    )
                     formatted = format_validation_result(result, verbose=True)
                     console.print(formatted, emoji=False)
                     console.print("")
@@ -1479,7 +1481,10 @@ def main(
                     ],
                 }
             console.print(
-                json_lib.dumps(output_data, indent=2), markup=False, emoji=False
+                json_lib.dumps(output_data, indent=2),
+                markup=False,
+                emoji=False,
+                soft_wrap=True,  # wrapping would put raw newlines inside JSON strings
             )
         else:
             # Text output with grouping
@@ -1607,7 +1612,7 @@ def main(
             },
             indent=2,
         )
-        console.print(output, markup=False, emoji=False)
+        console.print(output, markup=False, emoji=False, soft_wrap=True)
     else:
         # Text output
         from typing import cast

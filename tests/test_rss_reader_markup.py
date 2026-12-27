@@ -185,3 +185,36 @@ def test_search_summary_with_closing_tag_does_not_crash() -> None:
     out = buf.getvalue()
     assert r"matching '\[/usr\]'" in out
     assert "hello [/usr] world" in out
+
+
+def test_single_feed_json_output_is_valid_on_a_narrow_terminal() -> None:
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, color_system=None, width=40)
+    long_title = "a long entry title " * 10
+    feed = _make_feed(
+        title="Feed", entries=[{"title": long_title, "link": "https://example.com/1"}]
+    )
+    with (
+        patch.object(rss_reader, "console", console),
+        patch.object(rss_reader, "fetch_feed", return_value=feed),
+    ):
+        result = CliRunner().invoke(
+            rss_reader.main, ["https://example.com/rss", "--no-cache", "--json"]
+        )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(buf.getvalue())["entries"][0]["title"] == long_title
+
+
+def test_fetch_feed_safe_accepts_a_numeric_feed_name() -> None:
+    # `name: 2600` in the YAML config is loaded as an int.
+    console, buf = _capture_console()
+    bad_feed = feedparser.FeedParserDict(bozo=True, bozo_exception=ValueError("bad"))
+    with (
+        patch.object(rss_reader, "console", console),
+        patch.object(rss_reader.feedparser, "parse", return_value=bad_feed),
+    ):
+        _, feed = rss_reader.fetch_feed_safe(2600, "https://example.com/rss")
+
+    assert feed is None
+    assert "(2600)" in buf.getvalue()
