@@ -207,7 +207,9 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
     changed = False
 
     if record.outcome == "unknown" and "outcome" not in record.annotated_fields:
-        record.outcome = "productive" if result.get("productive") else "noop"
+        outcome = "productive" if result.get("productive") else "noop"
+        record.record_outcome(outcome)
+        record.outcome = outcome
         changed = True
     changed |= _assign_extracted_if_missing(
         record, "duration_seconds", int(result.get("session_duration_s") or 0)
@@ -273,6 +275,7 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         and record.outcome in ("unknown", "noop")
     ):
         if record.outcome != "productive":
+            record.record_outcome("productive")
             record.outcome = "productive"
             changed = True
 
