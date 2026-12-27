@@ -168,3 +168,86 @@ def test_terminal_only_steps_and_missing_identity_are_kept(tmp_path: Path) -> No
     assert results[1].is_error
     assert results[2].tool_call_id is None
     assert messages[-1].content == "done"
+
+
+def test_identityless_text_deltas_coalesce_without_repeating_the_result(tmp_path: Path) -> None:
+    records = [
+        {"type": "session_meta", "harness": "agy"},
+        {
+            "type": "stream_event",
+            "recorded_at": "2026-12-27T10:00:01Z",
+            "event": {
+                "step_update": {
+                    "step_type": "agent_response",
+                    "state": "ACTIVE",
+                    "text_delta": "Tests ",
+                }
+            },
+        },
+        {
+            "type": "stream_event",
+            "recorded_at": "2026-12-27T10:00:02Z",
+            "event": {
+                "step_update": {
+                    "step_type": "agent_response",
+                    "state": "ACTIVE",
+                    "text_delta": "failed.",
+                }
+            },
+        },
+        {"type": "result", "response": "Tests failed."},
+    ]
+    path = tmp_path / "wrapper.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    messages = read_transcript(path).messages
+    assert [(m.role, m.content) for m in messages] == [("assistant", "Tests failed.")]
+    assert messages[0].timestamp == "2026-12-27T10:00:01Z"
+
+
+def test_overlapping_tool_steps_keep_invocations_in_issue_order(tmp_path: Path) -> None:
+    records = [
+        {"type": "session_meta", "harness": "agy"},
+        _stream(
+            1,
+            "ACTIVE",
+            "2026-12-27T10:00:01Z",
+            step_type="tool",
+            tool_name="first",
+            tool_info={"parameters": {"x": 1}},
+        ),
+        _stream(
+            2, "ACTIVE", "2026-12-27T10:00:02Z", step_type="agent_response", text_delta="In flight."
+        ),
+        _stream(3, "ACTIVE", "2026-12-27T10:00:03Z", step_type="tool", tool_name="second"),
+        _stream(
+            3,
+            "DONE",
+            "2026-12-27T10:00:04Z",
+            step_type="tool",
+            tool_name="second",
+            tool_info={"output": "two"},
+        ),
+        _stream(
+            1,
+            "DONE",
+            "2026-12-27T10:00:05Z",
+            step_type="tool",
+            tool_name="first",
+            tool_info={"output": "one"},
+        ),
+        _stream(4, "ACTIVE", "2026-12-27T10:00:06Z", step_type="tool", tool_name="unfinished"),
+    ]
+    path = tmp_path / "wrapper.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    messages = read_transcript(path).messages
+    assert [(m.role, m.tool_name, m.content) for m in messages] == [
+        ("assistant", "first", ""),
+        ("assistant", None, "In flight."),
+        ("assistant", "second", ""),
+        ("tool_result", None, "two"),
+        ("tool_result", None, "one"),
+    ]
+    assert [m.timestamp for m in messages] == sorted(m.timestamp for m in messages)
+    assert messages[0].tool_input == {"x": 1}
+    assert messages[0].tool_call_id == messages[-1].tool_call_id
+    assert messages[2].tool_call_id == messages[3].tool_call_id
