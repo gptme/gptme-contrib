@@ -21,6 +21,7 @@ from pathlib import Path
 from . import session_index
 from .agy import full_companion_path
 from .archive import SealedMember, iter_verified, verify_members
+from .compressed import COMPRESSED_SUFFIX
 
 logger = logging.getLogger(__name__)
 
@@ -311,6 +312,27 @@ def archive_gone(
         [(UNVERIFIED + now, p) for p in kept.unverified],
     )
     return kept
+
+
+def compressed_since(conn: sqlite3.Connection) -> list[str]:
+    """Archived sessions that are on disk again as a compressed file.
+
+    Codex replaces ``X.jsonl`` by ``X.jsonl.zst``. When ``X.jsonl`` was sealed, its
+    row would stay beside the new one, and the session id would name two sessions.
+    Only a compressed file that was read without error counts: until then the
+    archived rows may be the last readable copy.
+    """
+    return [
+        path
+        for (path,) in conn.execute(
+            "SELECT old.path FROM sessions old"
+            " JOIN sessions new ON new.path = old.path || ? AND new.session_id = old.session_id"
+            " JOIN files ON files.path = new.path"
+            " WHERE old.archived_at IS NOT NULL AND new.archived_at IS NULL"
+            " AND files.error IS NULL",
+            (COMPRESSED_SUFFIX,),
+        )
+    ]
 
 
 def reparse(

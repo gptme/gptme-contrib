@@ -1037,6 +1037,11 @@ def build_index(
                     pending = 0
             if progress:
                 progress(i + 1, len(found))
+        for replaced in archived_rows.compressed_since(conn):
+            _delete_session(conn, replaced)
+            conn.execute("DELETE FROM files WHERE path = ?", (replaced,))
+            stats.removed += 1
+            stats.archived -= replaced in kept.newly
         lineage.label_sessions(conn)
         if records is not None:
             _join_records(conn, records)
