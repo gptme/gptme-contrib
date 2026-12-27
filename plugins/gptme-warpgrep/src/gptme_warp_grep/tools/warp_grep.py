@@ -320,6 +320,11 @@ def format_analyse_tree(entries: list[dict]) -> str:
     lines = []
     for entry in entries:
         indent = "  " * entry.get("depth", 0)
+        if entry["type"] == "error":
+            error_msg = entry.get("error")
+            suffix = f": {error_msg}" if error_msg else ""
+            lines.append(f"{indent}- [E] {entry['name']}{suffix}")
+            continue
         marker = "[D]" if entry["type"] == "dir" else "[F]"
         lines.append(f"{indent}- {marker} {entry['name']}")
     return "\n".join(lines)
@@ -418,7 +423,7 @@ class LocalProvider:
             return {"lines": [], "error": f"Not a file: {path}"}
 
         try:
-            with open(file_path) as f:
+            with open(file_path, encoding="utf-8") as f:
                 all_lines = f.readlines()
 
             # Apply line range (1-based, inclusive)
@@ -466,7 +471,20 @@ class LocalProvider:
             return [{"name": path, "path": path, "type": "error", "depth": 0}]
 
         entries: list[dict] = []
-        pattern_re = re.compile(pattern) if pattern else None
+        pattern_re: re.Pattern | None = None
+        if pattern:
+            try:
+                pattern_re = re.compile(pattern)
+            except re.error as e:
+                return [
+                    {
+                        "name": path,
+                        "path": path,
+                        "type": "error",
+                        "depth": 0,
+                        "error": f"Invalid regex pattern: {e}",
+                    }
+                ]
 
         # For git repos, use git ls-files to only show tracked files
         if self._is_git_repo:
@@ -620,7 +638,7 @@ class LocalProvider:
                 continue
 
             try:
-                with open(file_path) as f:
+                with open(file_path, encoding="utf-8") as f:
                     all_lines = f.readlines()
 
                 # Collect all requested ranges

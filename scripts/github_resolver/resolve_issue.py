@@ -344,7 +344,7 @@ def build_agent_env(
 
 
 def _write_executable(path: Path, content: str) -> None:
-    path.write_text(content)
+    path.write_text(content, encoding="utf-8")
     path.chmod(0o755)
 
 
@@ -689,7 +689,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     issue = fetch_issue(args.repo, args.issue)
-    template = args.prompt_file.read_text()
+    template = args.prompt_file.read_text(encoding="utf-8")
     prompt = render_prompt(template, repo=args.repo, issue=issue)
     baseline_state = capture_repo_state(args.workdir)
     auth_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")

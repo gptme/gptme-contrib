@@ -120,7 +120,7 @@ SESSION_DEDUP_TTL = 60 * 60  # 1 hour
 session_locks: dict[str, threading.Lock] = {}
 
 # Track active issues to handle elicitation responses
-# Maps issue_identifier -> (session_id, worktree_path)
+# Maps issue identifier (or session ID, without an issue) -> (session_id, worktree_path)
 active_issues: dict[str, tuple[str, Path]] = {}
 active_issues_lock = threading.Lock()
 
@@ -195,7 +195,7 @@ def get_access_token() -> str | None:
 
     if TOKENS_FILE.exists():
         try:
-            tokens = json.loads(TOKENS_FILE.read_text())
+            tokens = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
             # Support both camelCase and snake_case keys
             access_token = tokens.get("accessToken") or tokens.get("access_token")
             return str(access_token) if access_token else None
@@ -226,10 +226,9 @@ def store_notification(payload: dict) -> Path:
     filepath = NOTIFICATIONS_DIR / filename
 
     # Extract key identifiers for logging
-    session_id = payload.get("agentSession", {}).get("id", "no-session")
-    issue_id = (
-        payload.get("agentSession", {}).get("issue", {}).get("identifier", "no-issue")
-    )
+    agent_session = payload.get("agentSession") or {}
+    session_id = agent_session.get("id", "no-session")
+    issue_id = (agent_session.get("issue") or {}).get("identifier", "no-issue")
 
     notification = {
         "timestamp": timestamp,
@@ -237,7 +236,7 @@ def store_notification(payload: dict) -> Path:
         "processed": False,
     }
 
-    filepath.write_text(json.dumps(notification, indent=2))
+    filepath.write_text(json.dumps(notification, indent=2), encoding="utf-8")
     log.info(
         f"WEBHOOK_STORED | type={event_type} action={action} session={session_id} issue={issue_id} file={filename}"
     )
@@ -289,12 +288,10 @@ def emit_activity(
         )
         result = response.json()
 
-        if result.get("data", {}).get("agentActivityCreate", {}).get("success"):
-            activity_id = (
-                result.get("data", {})
-                .get("agentActivityCreate", {})
-                .get("agentActivity", {})
-                .get("id", "unknown")
+        activity_create = (result.get("data") or {}).get("agentActivityCreate") or {}
+        if activity_create.get("success"):
+            activity_id = (activity_create.get("agentActivity") or {}).get(
+                "id", "unknown"
             )
             log.info(
                 f"SESSION_ACTIVITY_SENT | session={session_id} type={activity_type} activity_id={activity_id}"
@@ -470,7 +467,7 @@ def build_gptme_prompt(session_data: dict) -> str:
     """Build the prompt for gptme."""
     session_id = session_data["session_id"]
     action = session_data["action"]
-    issue = session_data.get("issue", {})
+    issue = session_data.get("issue") or {}
     prompt_context = session_data.get("prompt_context", "")
     linear_activity_path = LINEAR_ACTIVITY_CLI
     branch_name = f"linear-session-{session_id}"
@@ -568,7 +565,7 @@ def spawn_gptme(worktree_path: Path, prompt: str, session_id: str) -> int:
     )
 
     try:
-        with open(log_file, "w") as f:
+        with open(log_file, "w", encoding="utf-8") as f:
             f.write(f"=== Linear Session: {session_id} ===\n")
             f.write(f"Started: {datetime.now(timezone.utc).isoformat()}\n")
             f.write(f"Worktree: {worktree_path}\n")
@@ -596,7 +593,7 @@ def spawn_gptme(worktree_path: Path, prompt: str, session_id: str) -> int:
         log.error(
             f"SESSION_GPTME_TIMEOUT | session={session_id} timeout={GPTME_TIMEOUT}s log_file={log_file}"
         )
-        with open(log_file, "a") as f:
+        with open(log_file, "a", encoding="utf-8") as f:
             f.write(f"\n{'=' * 50}\n")
             f.write(f"TIMEOUT after {GPTME_TIMEOUT} seconds\n")
         return 1
@@ -604,7 +601,7 @@ def spawn_gptme(worktree_path: Path, prompt: str, session_id: str) -> int:
         log.error(
             f"SESSION_GPTME_ERROR | session={session_id} error={e} log_file={log_file}"
         )
-        with open(log_file, "a") as f:
+        with open(log_file, "a", encoding="utf-8") as f:
             f.write(f"\n{'=' * 50}\n")
             f.write(f"ERROR: {e}\n")
         return 1
@@ -612,17 +609,21 @@ def spawn_gptme(worktree_path: Path, prompt: str, session_id: str) -> int:
 
 def process_agent_session_event(payload: dict, filepath: Path):
     """Process an AgentSessionEvent webhook."""
-    agent_session = payload.get("agentSession", {})
+    agent_session = payload.get("agentSession") or {}
     session_id = agent_session.get("id")
     action = payload.get("action")
     prompt_context = payload.get("promptContext", "")
-    issue = agent_session.get("issue", {})
+    issue = agent_session.get("issue") or {}
     issue_identifier = issue.get("identifier", "unknown")
     issue_title = issue.get("title", "Unknown")
 
     if not session_id:
         log.error("SESSION_NO_ID | payload missing session ID")
         return
+
+    # A session without an issue is tracked under its own ID: under a shared
+    # "unknown" key, the next such session would clean up its live worktree.
+    issue_key = issue.get("identifier") or f"session:{session_id}"
 
     log.info(
         f'SESSION_RECEIVED | session={session_id} action={action} issue={issue_identifier} title="{issue_title}"'
@@ -636,11 +637,11 @@ def process_agent_session_event(payload: dict, filepath: Path):
         )
         # Mark notification as failed for later retry
         try:
-            notification = json.loads(filepath.read_text())
+            notification = json.loads(filepath.read_text(encoding="utf-8"))
             notification["processed"] = False
             notification["error"] = "token_expired"
             notification["error_time"] = datetime.now(timezone.utc).isoformat()
-            filepath.write_text(json.dumps(notification, indent=2))
+            filepath.write_text(json.dumps(notification, indent=2), encoding="utf-8")
         except Exception as e:
             log.error(
                 f"SESSION_NOTIFICATION_UPDATE_FAILED | session={session_id} error={e}"
@@ -684,8 +685,8 @@ def process_agent_session_event(payload: dict, filepath: Path):
         try:
             # Check if there's an existing worktree for this issue (e.g., from elicitation)
             with active_issues_lock:
-                if issue_identifier in active_issues:
-                    old_session_id, old_worktree_path = active_issues[issue_identifier]
+                if issue_key in active_issues:
+                    old_session_id, old_worktree_path = active_issues[issue_key]
                     if old_worktree_path.exists():
                         log.info(
                             f"SESSION_EXISTING_WORKTREE | session={session_id} issue={issue_identifier} old_session={old_session_id}"
@@ -694,14 +695,14 @@ def process_agent_session_event(payload: dict, filepath: Path):
                         cleanup_worktree(old_session_id, old_worktree_path)
 
                     # Remove from tracking
-                    del active_issues[issue_identifier]
+                    del active_issues[issue_key]
 
             # Create worktree
             worktree_path = create_worktree(session_id)
 
             # Track this session for the issue
             with active_issues_lock:
-                active_issues[issue_identifier] = (session_id, worktree_path)
+                active_issues[issue_key] = (session_id, worktree_path)
 
             # Build prompt
             session_data = {
@@ -759,10 +760,10 @@ def process_agent_session_event(payload: dict, filepath: Path):
         finally:
             # Clean up issue tracking
             with active_issues_lock:
-                if issue_identifier in active_issues:
-                    tracked_session, _ = active_issues[issue_identifier]
+                if issue_key in active_issues:
+                    tracked_session, _ = active_issues[issue_key]
                     if tracked_session == session_id:
-                        del active_issues[issue_identifier]
+                        del active_issues[issue_key]
 
             if worktree_path:
                 cleanup_worktree(session_id, worktree_path)
@@ -789,10 +790,9 @@ def webhook():
 
     event_type = payload.get("type", "unknown")
     action = payload.get("action", "unknown")
-    session_id = payload.get("agentSession", {}).get("id", "no-session")
-    issue_id = (
-        payload.get("agentSession", {}).get("issue", {}).get("identifier", "no-issue")
-    )
+    agent_session = payload.get("agentSession") or {}
+    session_id = agent_session.get("id", "no-session")
+    issue_id = (agent_session.get("issue") or {}).get("identifier", "no-issue")
 
     log.info(
         f"WEBHOOK_RECEIVED | type={event_type} action={action} session={session_id} issue={issue_id}"
@@ -987,7 +987,7 @@ def oauth_callback():
             "tokenType": data.get("token_type", "Bearer"),
         }
 
-        TOKENS_FILE.write_text(json.dumps(tokens, indent=2))
+        TOKENS_FILE.write_text(json.dumps(tokens, indent=2), encoding="utf-8")
         linear_oauth_state.clear_pending_oauth_state()
         print(f"✓ OAuth tokens saved to {TOKENS_FILE}", file=sys.stderr)
 

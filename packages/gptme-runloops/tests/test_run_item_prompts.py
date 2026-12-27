@@ -68,7 +68,6 @@ BOB_IDENTITY = dict(
     agent_name="Bob",
     operator_name="Erik",
     twitter_handle="TimeToBuildBob",
-    forum_handle="bob",
     peer_agents="Gordon / Alice / Sven",
     agent_msg_policy_note=(
         "**Gordon IBKR equity/risk/graduation messages**: these are Erik-gated.\n"
@@ -86,7 +85,6 @@ ALICE_IDENTITY = dict(
     agent_name="Alice",
     operator_name="Erik",
     twitter_handle="AliceBuilds",
-    forum_handle="alice",
     peer_agents="Gordon / Sven",
     agent_msg_policy_note="",
 )
@@ -106,7 +104,6 @@ SIMPLE_ARMS = [
     "ci_failure",
     "assigned_issue",
     "twitter_mention",
-    "forum_mention",
     "agent_msg_reply",
     "notification",
     "merge_conflict",
@@ -264,7 +261,6 @@ def test_no_bob_remains_with_alice_values() -> None:
     assert "/srv/agents/alice/workspace" in rendered
     assert "You are Alice," in rendered
     assert "@AliceBuilds" in rendered
-    assert "@alice" in rendered
 
 
 def test_agent_msg_policy_note_absent_when_empty() -> None:
@@ -293,15 +289,12 @@ def test_agent_msg_claimer_is_supervisor_shaped() -> None:
     )
 
 
-def test_twitter_forum_handles_fall_back() -> None:
+def test_twitter_handle_falls_back() -> None:
     params = ItemPromptParams(
         repo="o/r", number=1, workspace="/w", author="SomeAuthor", agent_name="Zed"
     )
     tw = render_item_investigate(ItemPromptKind.TWITTER_MENTION, params)
     assert "@SomeAuthor" in tw
-    fm = render_item_investigate(ItemPromptKind.FORUM_MENTION, params)
-    assert "@zed" in fm
-    assert "--agent zed" in fm
 
 
 # --- Pre-held claim block (new content, step-7/8 reservation) ---

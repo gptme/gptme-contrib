@@ -49,12 +49,27 @@ _CLI_UNQUOTED = rf"(?:{_CONTINUATION}|\\[^\r\n]|[^\s'\"`;|&<>()\\])"
 _JQ_BODY = (
     r"(?:(?!\\\")(?:\\\\(?:\\\\|\\\"|[^\r\n\\\"])|\\(?![\\\"])[^\r\n]|[^\\\r\n\"]))"
 )
+# An empty JSON-escaped argument (``\"\"``) that is the whole word is no value, as
+# plain ``""`` is not. Without this the unquoted arm took the escaped quotes
+# themselves for a secret (gptme/gptme-contrib#3901). The word ends at a shell
+# delimiter, or at a raw ``"`` (the end of the JSON string) with nothing after it
+# but JSON closers and whitespace up to the end of the text. A raw ``"`` followed
+# by anything else may open a shell quote continuing the word (``\"\""Secret9"``),
+# so the exemption does not apply and the flag is still flagged: with nothing
+# after the quote no secret can be hidden, and every other spelling of it that
+# looks like JSON structure is too ambiguous to tell from shell text, so it is
+# not exempted (a JSON string with more text after it keeps the false positive).
+# An escape such as ``\n`` does not end the word either: in plain shell text it
+# is part of the word, so ``\"\"Secret9`` stays masked.
+_EMPTY_JQ = r"\\\"\\\"(?=[\s;|&<>()]|\Z|\"[\s,}\]]*\Z)"
 _CLI_VALUE = (
     r"(?P<quote>['\"]|(?P<jq>\\\"))?"
     r"(?P<value>(?(quote)(?(jq)" + _JQ_BODY + r"++"
     r"|(?:(?!(?P=quote))(?:\\[^\r\n]|[^\\\r\n]))+)"
     r"|(?:(?:\$\{\{[^{}\r\n]*\}\}|" + _SUBST + r"|`[^`\r\n]*`)" + _CLI_UNQUOTED + r"*"
-    r"|(?!\$\()(?:"
+    r"|(?!\$\()(?!"
+    + _EMPTY_JQ
+    + r")(?:"
     + _CONTINUATION
     + r"|\\[^\r\n]|[^\s'\"`;|&<>()\\\-])"
     + _CLI_UNQUOTED

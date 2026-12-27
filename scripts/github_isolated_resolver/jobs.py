@@ -101,7 +101,7 @@ def export_tree(checkout: Path, base_sha: str, dest: Path, home: Path) -> None:
             git(bare, "init", "-q", "--bare", "--template=", ".")
             (bare / "info").mkdir(exist_ok=True)
             (bare / "info" / "attributes").write_text(
-                "* -export-subst -export-ignore\n"
+                "* -export-subst -export-ignore\n", encoding="utf-8"
             )
             archive = git(
                 bare,
@@ -163,14 +163,14 @@ def generate(
             server.shutdown()
             server.server_close()
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "patch.diff").write_text(res.patch)
+    (out_dir / "patch.diff").write_text(res.patch, encoding="utf-8")
     status = {
         "status": res.status,
         "exit_code": res.exit_code,
         "base_sha": base_sha,
         "requests_used": budget - policy.budget,
     }
-    (out_dir / "status.json").write_text(json.dumps(status))
+    (out_dir / "status.json").write_text(json.dumps(status), encoding="utf-8")
     return res
 
 
@@ -267,7 +267,9 @@ def _cli_generate(args: argparse.Namespace) -> int:
     )
     agent = list(args.agent)
     if args.issue_prompt:
-        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        event = json.loads(
+            Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8")
+        )
         agent.append(issue_prompt(event))
     res = generate(
         Path(args.checkout),
@@ -285,7 +287,9 @@ def _cli_publish(args: argparse.Namespace) -> int:
     token = os.environ.pop("GITHUB_TOKEN", "")
     if not token:
         raise JobError("GITHUB_TOKEN is required")
-    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    event = json.loads(
+        Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8")
+    )
     with tempfile.TemporaryDirectory(prefix="isolated-resolver-pub-home-") as home:
         result, trigger = publish_job(
             Path(args.checkout),

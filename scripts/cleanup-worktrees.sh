@@ -12,7 +12,7 @@
 # --untracked-files=normal overrides status.showUntrackedFiles=no, which
 # otherwise hides untracked files. Ignored files (e.g. `.env`) are not
 # checked. Uncommitted or untracked files, a status that cannot be read,
-# and (for standalone clones) stashes, or commits on any local branch or tag that
+# and (for standalone clones) linked worktrees, stashes, or commits on any local branch or tag that
 # are reachable from neither the PR head (`headRefOid`) nor a remote-tracking
 # ref, are kept.
 #
@@ -39,6 +39,28 @@ fi
 
 # Auto-detect GitHub username for fork PR lookup
 GH_USERNAME="${GH_USERNAME:-$(gh api user --jq '.login' 2>/dev/null || echo "")}"
+
+# Print the worktrees linked to the clone in $1 that are still in use: those
+# whose directory exists, and locked ones, whose directory may only be away for
+# now (`git worktree lock` is for removable drives and network mounts).
+linked_worktrees() {
+    local list line path="" count=0
+    list=$(git -C "$1" worktree list --porcelain 2>/dev/null) || return 1
+    while IFS= read -r line; do
+        case "$line" in
+            "worktree "*)
+                path="${line#worktree }"
+                count=$((count + 1))
+                # The first entry is the clone itself.
+                if [[ $count -eq 1 ]]; then path=""; fi
+                if [[ -n "$path" && -d "$path" ]]; then echo "$path"; path=""; fi
+                ;;
+            locked | "locked "*)
+                if [[ -n "$path" ]]; then echo "$path"; fi
+                ;;
+        esac
+    done <<< "$list"
+}
 
 SAFE_TO_DELETE=()
 KEEP=()
@@ -123,7 +145,15 @@ for dir in "$WORKTREE_DIR"/*/; do
             # Standalone clone: rm -rf destroys its entire object store, so
             # also keep if there are stashes, or commits on any branch or tag
             # that neither the PR head nor a remote has.
-            if ! stashes=$(git -C "$dir" stash list 2>/dev/null); then
+            # Worktrees linked to this clone keep their history in its .git and
+            # stop working without it.
+            if ! linked=$(linked_worktrees "$dir"); then
+                KEEP+=("$name")
+                echo "  KEEP:   $name (PR #$pr_number $pr_state, cannot list linked worktrees)"
+            elif [[ -n "$linked" ]]; then
+                KEEP+=("$name")
+                echo "  KEEP:   $name (PR #$pr_number $pr_state, used by worktree(s): ${linked//$'\n'/, })"
+            elif ! stashes=$(git -C "$dir" stash list 2>/dev/null); then
                 KEEP+=("$name")
                 echo "  KEEP:   $name (PR #$pr_number $pr_state, cannot read stashes)"
             elif [[ -n "$stashes" ]]; then

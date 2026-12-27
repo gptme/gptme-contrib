@@ -10,7 +10,7 @@ OAUTH_STATE_FILE = Path(__file__).parent / ".oauth-state"
 
 def save_pending_oauth_state(state: str) -> None:
     """Persist the pending OAuth state for the next callback."""
-    OAUTH_STATE_FILE.write_text(state)
+    OAUTH_STATE_FILE.write_text(state, encoding="utf-8")
 
 
 def load_pending_oauth_state() -> str | None:
@@ -18,7 +18,7 @@ def load_pending_oauth_state() -> str | None:
     if not OAUTH_STATE_FILE.exists():
         return None
 
-    value = OAUTH_STATE_FILE.read_text().strip()
+    value = OAUTH_STATE_FILE.read_text(encoding="utf-8").strip()
     return value or None
 
 

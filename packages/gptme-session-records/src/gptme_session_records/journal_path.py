@@ -46,7 +46,7 @@ def try_create(path: Path) -> bool:
     """Create an empty journal exclusively. Return whether this call created it."""
     try:
         # 'x' mode is O_CREAT | O_EXCL — atomic on POSIX filesystems.
-        path.open("x").close()
+        path.open("x", encoding="utf-8").close()
         return True
     except FileExistsError:
         return False
@@ -87,7 +87,7 @@ def reserve_candidate(path: Path, owner_path: Path, run_id: str) -> bool:
     retry; a crash after publication leaves a complete, reusable reservation.
     """
     owner_path.parent.mkdir(parents=True, exist_ok=True)
-    with owner_path.with_suffix(".lock").open("a") as lock_file:
+    with owner_path.with_suffix(".lock").open("a", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         if owner_path.exists():
             if read_owner_run_id(owner_path, path) != run_id:
@@ -175,7 +175,7 @@ def allocate_journal_path(
     owner_root.mkdir(parents=True, exist_ok=True)
     # Serialize the cross-date lookup and allocation, including calls on opposite
     # sides of UTC midnight. An explicit date deliberately scopes the reservation.
-    with (owner_root / ".allocation.lock").open("a") as allocation_lock:
+    with (owner_root / ".allocation.lock").open("a", encoding="utf-8") as allocation_lock:
         fcntl.flock(allocation_lock.fileno(), fcntl.LOCK_EX)
         previous_dirs = (
             sorted(owner_root.glob("????-??-??")) if date is None else [owner_root / date_str]

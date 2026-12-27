@@ -118,7 +118,7 @@ def _check_rate_limit(workspace: Path) -> tuple[bool, float]:
     if not state_file.exists():
         return True, 999.0
     try:
-        last = float(state_file.read_text().strip())
+        last = float(state_file.read_text(encoding="utf-8").strip())
     except (ValueError, OSError):
         return True, 999.0
     elapsed = time.time() - last
@@ -128,7 +128,7 @@ def _check_rate_limit(workspace: Path) -> tuple[bool, float]:
 def _record_timestamp(workspace: Path) -> None:
     state_file = _last_vent_path(workspace)
     _STATE_DIR.mkdir(parents=True, exist_ok=True)
-    state_file.write_text(str(time.time()))
+    state_file.write_text(str(time.time()), encoding="utf-8")
 
 
 def _is_duplicate(message: str, now: datetime) -> bool:

@@ -15,12 +15,16 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from gptme_sessions.codex_results import CodexResult, decode_codex_result
 from gptme_sessions.shell_parse import command_repo_dir
+from gptme_sessions.transcript import parse_gptme_toolcalls
+from gptme_sessions.transcript_source import gptme_parts
 
 from .classify import classify_tool, landing_kinds
 from .event import AgentEvent, normalize_ts
@@ -322,12 +326,6 @@ class ClaudeCodeExtractor(Extractor):
         return out
 
 
-# gptme tool-format calls: "@shell(call_abc): {json args}"
-_GPTME_CALL_RE = re.compile(r"\n@(\w+)\(([^)\s]+)\):\s*(.*)", re.DOTALL)
-# gptme markdown-format calls: ```shell / ```save path.py
-_GPTME_FENCE_RE = re.compile(
-    r"^```(\w+)(?:[ \t]+(\S+))?[^\n]*\n(.*?)^```", re.MULTILINE | re.DOTALL
-)
 # gptme's own result framing, outside the fenced stdout/stderr blocks: a tool
 # exception ("Error executing tool ...") or a shell status line. Matching only
 # there keeps a line like "error: ..." printed by a hook during a successful
@@ -362,14 +360,15 @@ class GptmeExtractor(Extractor):
             return []
 
         out: list[AgentEvent] = []
-        calls = self._tool_calls(content)
+        # A tool example drafted inside thinking is not a call (as in the transcript reader).
+        calls = self._tool_calls(gptme_parts(rec)[0] if isinstance(rec.get("content"), str) else "")
         for name, call_id, command, path in calls:
             ev, kinds = self._tool(ts, name, command, call_id)
             if ev.tool_class == "write" and path:
                 ev.detail["path"] = path
             out.append(ev)
             if call_id is None:
-                # Markdown-format results carry no call id to pair with, so
+                # Markdown and XML results carry no call id to pair with, so
                 # report landings when the call is made.
                 out += self._landed(ts, name, kinds, command, self.cwd, "")
         if not calls:
@@ -378,49 +377,32 @@ class GptmeExtractor(Extractor):
 
     @staticmethod
     def _tool_calls(content: str) -> list[tuple[str, str | None, str | None, str | None]]:
-        calls: list[tuple[str, str | None, str | None, str | None]] = []
-        for block in re.split(r"(?=\n@\w+\()", "\n" + content):
-            m = _GPTME_CALL_RE.match(block)
-            if not m:
-                continue
-            name, call_id, raw = m.group(1), m.group(2), m.group(3)
-            try:
-                args = json.loads(raw)
-            except ValueError:
-                args = {}
-            args = args if isinstance(args, dict) else {}
-            command = args.get("command") if isinstance(args.get("command"), str) else None
+        """``(tool, call id, shell command, path)`` of each call in a message."""
+        calls = []
+        for call in parse_gptme_toolcalls(content):
+            name, args = call["tool_name"], call["tool_input"]
+            command = args.get("command")
+            if command is None and name in ("shell", "gh", "tmux"):
+                command = args.get("content")
+            command = command if isinstance(command, str) else None
             if name == "gh" and command:
                 command = "gh " + command
             path = args.get("path") if isinstance(args.get("path"), str) else None
-            calls.append((name, call_id, command, path))
-        if calls:
-            return calls
-        for m in _GPTME_FENCE_RE.finditer(content):
-            lang, arg, body = m.group(1), m.group(2), m.group(3)
-            if lang not in ("shell", "gh", "save", "append", "patch", "morph", "ipython", "tmux"):
-                continue
-            command = (
-                body if lang in ("shell", "tmux") else ("gh " + body if lang == "gh" else None)
-            )
-            calls.append((lang, None, command, arg))
+            calls.append((name, call["call_id"], command, path))
         return calls
 
 
 _CODEX_CMD_RE = re.compile(r"""\bcmd["']?\s*:\s*(["'`])((?:\\.|(?!\1).)*)\1""", re.DOTALL)
-_CODEX_EXIT_RE = re.compile(
-    r"(?:exited with code|exit_code[\"']?\s*:|Exit code:)\s*(-?\d+)", re.IGNORECASE
-)
 _CODEX_PATCH_PATH_RE = re.compile(r"^\*\*\* (?:Add|Update) File: (.+)$", re.MULTILINE)
 # Shorthand properties also supply a directory, but cannot be resolved here.
 _CODEX_WORKDIR_KEY_RE = re.compile(r"""\bworkdir["']?\s*(?=:|[,}])""")
 _CODEX_WORKDIR_RE = re.compile(
     r"""\bworkdir["']?\s*:\s*(["'])((?:\\.|(?!\1).)*)\1\s*(?=[,}])""", re.DOTALL
 )
-_CODEX_RUNNING_RE = re.compile(
-    r"^(?:Script running with (cell) ID|Process running with (session) ID)\s+([\w.-]+)",
-    re.MULTILINE,
+_JS_ESCAPE_RE = re.compile(
+    r"\\(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(\r\n|.))", re.DOTALL
 )
+_JS_CONTROL = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
 # A continuation poll names the handle it resumes: write_stdin(session_id) or wait(cell_id).
 _CODEX_HANDLE_RE = re.compile(r"""\b(session|cell)_id["']?\s*:\s*["']?([\w.-]+)""")
 # A yielded command that is never polled again (abandoned session, interrupted
@@ -430,115 +412,36 @@ _YIELDED_TTL_S = 30 * 60
 _SHELL_WRAPPERS = {"bash", "sh", "zsh", "dash"}
 
 
-def _codex_output(out: Any) -> tuple[int | None, bool, str]:
-    """Decode a Codex tool result into (exit code, running, stdout)."""
-    code, running, text, _ = _codex_decode(out)
-    return code, running, text
+def _js_string(body: str) -> str:
+    """The value of a JavaScript string literal, given the text between its quotes."""
+
+    def char(m: re.Match[str]) -> str:
+        if code := m[1] or m[2] or m[3]:
+            return chr(int(code, 16)) if int(code, 16) <= sys.maxunicode else m[0]
+        # A backslash at the end of a line joins it with the next one.
+        return (
+            "" if m[4] in ("\n", "\r\n", "\r", "\u2028", "\u2029") else _JS_CONTROL.get(m[4], m[4])
+        )
+
+    # An emoji may be written as two \\u escapes, which are one character together.
+    text = _JS_ESCAPE_RE.sub(char, body)
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
-def _unwrap_settled(block: Any) -> list[Any]:
-    """Split a block of Promise.allSettled entries into the results inside.
+def _codex_status(result: CodexResult) -> int | None:
+    """Exit code of a cell. Any failure wins over the siblings that succeeded.
 
-    Parallel cells print one entry per block, or all of them as one array.
-    Scripts can print such wrappers too, so only values with the keys of a
-    Codex result are unwrapped; any other block is returned unchanged.
-    A rejected sibling is left as-is so ``_codex_decode`` can count it as a
-    failure rather than skipping it. Rejected-with-reason also counts as a
-    Codex allSettled entry so an all-rejected array is split — otherwise
-    ``_codex_decode`` sees a list and the throw is dropped.
+    A rejected entry counts even when a script may have printed it: a sibling's
+    exit 0 must not publish a push or commit that never ran. So does a script that
+    failed, since it may have thrown before its last command. Exit 0 says nothing
+    when Codex cut lines out: a failure may be among them.
     """
-    try:
-        data = json.loads(block["text"] if isinstance(block, dict) else block)
-    except (KeyError, TypeError, ValueError):
-        return [block]
-    entries = data if isinstance(data, list) else [data]
-    unwrapped = []
-    found = False
-    for entry in entries:
-        if isinstance(entry, dict) and entry.get("status") == "fulfilled":
-            value = entry.get("value")
-            if isinstance(value, dict) and "chunk_id" in value and "output" in value:
-                entry = value
-                found = True
-        elif isinstance(entry, dict) and entry.get("status") == "rejected" and "reason" in entry:
-            found = True
-        unwrapped.append(entry)
-    return unwrapped if found else [block]
-
-
-def _codex_decode(out: Any) -> tuple[int | None, bool, str, set[str]]:
-    """Decode status and stdout without hiding them inside an escaped JSON dump.
-
-    An exec cell may return several text blocks containing JSON.stringify'd
-    exec_command results. Any failure wins over sibling successes; any running
-    command makes the cell's landing unknown, even if a sibling has finished.
-    Also returns the handles (``session:<id>``/``cell:<id>``) still running.
-    """
-    blocks = [
-        b for block in (out if isinstance(out, list) else [out]) for b in _unwrap_settled(block)
-    ]
-    code: int | None = None
-    running = False
-    handles: set[str] = set()
-    texts: list[str] = []
-    for index, block in enumerate(blocks):
-        if isinstance(block, dict) and isinstance(block.get("text"), str):
-            block = block["text"]
-        text = block if isinstance(block, str) else json.dumps(block)
-        try:
-            data = json.loads(text)
-        except ValueError:
-            data = None
-        if isinstance(data, dict) and data.get("status") == "rejected" and "reason" in data:
-            # Promise.allSettled rejection: the exec threw (sandbox, timeout,
-            # tool error). Count as failure so a sibling exit 0 cannot publish
-            # a push/commit that never ran. Require `reason`, matching
-            # aw-watcher-agent: a bare `{"status":"rejected"}` is not a throw.
-            if code in (None, 0):
-                code = 1
-            reason = data["reason"]
-            texts.append(reason if isinstance(reason, str) else json.dumps(reason))
-            continue
-        raw_code = None
-        status_text = text
-        if isinstance(data, dict) and any(
-            k in data for k in ("exit_code", "output", "metadata", "session_id")
-        ):
-            raw_code = data.get("exit_code")
-            if raw_code is None and isinstance(data.get("metadata"), dict):
-                raw_code = data["metadata"].get("exit_code")
-            if isinstance(data.get("output"), str):
-                text = data["output"]
-            block_running = raw_code is None and data.get("session_id") is not None
-            running |= block_running
-            if block_running:
-                handles.add(f"session:{data['session_id']}")
-            # Structured output is stdout, not fallback status framing. Keep
-            # legacy status-only dicts usable when they have no stdout field.
-            status_text = "" if block_running or "output" in data else text
-        else:
-            # Only the first raw block is tool framing. Later raw blocks are
-            # script stdout; structured sibling results above still carry status.
-            header = (
-                re.split(r"^Output:\s*$", text, maxsplit=1, flags=re.MULTILINE)[0]
-                if index == 0
-                else ""
-            )
-            for m_run in _CODEX_RUNNING_RE.finditer(header.lstrip()):
-                running = True
-                handles.add(f"{m_run.group(1) or m_run.group(2)}:{m_run.group(3)}")
-            status_text = header
-        block_code = None
-        if not isinstance(raw_code, bool) and isinstance(raw_code, (int, str)):
-            if re.fullmatch(r"-?\d+", str(raw_code).strip()):
-                block_code = int(raw_code)
-        if block_code is None:
-            m = _CODEX_EXIT_RE.search(status_text)
-            block_code = int(m.group(1)) if m else None
-        if block_code is not None and code in (None, 0):
-            code = block_code
-        texts.append(text)
-    return code, running, "\n".join(texts), handles
+    code: int | None = result.exit_code
+    if code in (None, 0) and (result.rejected or result.script_failed):
+        return 1
+    if code == 0 and result.cut:
+        return None
+    return code
 
 
 class CodexExtractor(Extractor):
@@ -647,7 +550,8 @@ class CodexExtractor(Extractor):
                     ev.detail["path"] = m.group(1).strip()
             return [ev]
         if ptype in ("function_call_output", "custom_tool_call_output") and call_id:
-            code, running, text, handles = _codex_decode(payload.get("output"))
+            result = decode_codex_result(payload.get("output"))
+            code, text, running = _codex_status(result), result.text, result.handles
             self._poll_started.pop(call_id, None)
             mixed = call_id in self._mixed_calls
             self._mixed_calls.discard(call_id)
@@ -659,8 +563,8 @@ class CodexExtractor(Extractor):
                 # Several handles cannot be attributed to one poll: leave those
                 # landings to reflogs rather than guessing.
                 entry = self._pending.pop(call_id, None)
-                if len(handles) == 1 and entry is not None and not mixed:
-                    self._yielded[handles.pop()] = (entry, time.monotonic())
+                if len(running) == 1 and entry is not None and not mixed:
+                    self._yielded[next(iter(running))] = (entry, time.monotonic())
                 return []
             if code is None:
                 # Missing status proves neither success nor failure, whether
@@ -694,7 +598,7 @@ class CodexExtractor(Extractor):
                 return " ".join(argv)
             if isinstance(cmd, str):
                 return cmd
-        found = [m.group(2) for m in _CODEX_CMD_RE.finditer(text)]
+        found = [_js_string(m.group(2)) for m in _CODEX_CMD_RE.finditer(text)]
         return "\n".join(found) if found else None
 
     @staticmethod
@@ -707,7 +611,6 @@ class CodexExtractor(Extractor):
         if isinstance(args, dict):
             wd = args.get("workdir", args.get("working_directory"))
             return wd if isinstance(wd, str) and wd else None
-        found = set()
         commands = list(_CODEX_CMD_RE.finditer(text))
         # Workdir-looking shell text is not a JS argument. Remove command
         # spans before scanning, but count the original commands for safety.
@@ -720,16 +623,7 @@ class CodexExtractor(Extractor):
         # treat an explicit but undecodable workdir as the session default.
         if len(matches) != len(keys) or len(matches) != len(commands):
             return ""
-        for m in matches:
-            try:
-                wd = (
-                    json.loads('"' + m.group(2) + '"')
-                    if m.group(1) == '"'
-                    else re.sub(r"\\(['\\])", r"\1", m.group(2))
-                )
-            except ValueError:
-                return ""
-            found.add(wd)
+        found = {_js_string(m.group(2)) for m in matches}
         if found == {""}:
             return None  # An empty workdir uses the default, as in JSON args.
         return found.pop() if len(found) == 1 else ""

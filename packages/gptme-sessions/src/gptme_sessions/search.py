@@ -72,6 +72,8 @@ class SearchResult:
     started_at: datetime | None
     snippets: list[Snippet] = field(default_factory=list)
     summary: str | None = None  # first substantial user/assistant message
+    kind: str | None = None  # work, eval, test or unknown; None without the index
+    parent_session_id: str | None = None
 
     @property
     def display_date(self) -> str:
@@ -204,7 +206,7 @@ def _search_path(
     total_hits = 0
     snippets: list[Snippet] = []
 
-    for seq, msg in enumerate(transcript.messages):
+    for seq, msg in enumerate(transcript.turns):
         haystack = _message_text(msg)
         if not haystack:
             continue

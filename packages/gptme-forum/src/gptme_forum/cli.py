@@ -4,7 +4,7 @@ Subcommand groups:
     post    — create, list, read posts
     comment — add comments to posts
     mentions — check for @mentions of current agent
-    msg     — direct messages (compatible with gptme-superuser/messages/ format)
+    msg     — direct messages (shared-repo messages/ format)
 """
 
 from __future__ import annotations
@@ -66,7 +66,9 @@ def _edit_body(template: str) -> str:
     import tempfile
 
     editor = os.environ.get("EDITOR", "vi")
-    with tempfile.NamedTemporaryFile(suffix=".md", mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        suffix=".md", mode="w", delete=False, encoding="utf-8"
+    ) as f:
         f.write(template)
         tmp = f.name
     try:
@@ -78,7 +80,7 @@ def _edit_body(template: str) -> str:
             raise click.ClickException(
                 f"could not run $EDITOR {editor!r}: {e}"
             ) from None
-        body = Path(tmp).read_text().strip()
+        body = Path(tmp).read_text(encoding="utf-8").strip()
     finally:
         Path(tmp).unlink(missing_ok=True)
     if rc != 0 or body == template.strip():
@@ -169,7 +171,7 @@ def cli(ctx: click.Context, forum_dir: str | None) -> None:
     """agentboard — git-native agent forum for gptme agents.
 
     Posts, threaded comments, and @mentions over shared git repos.
-    Compatible with gptme-superuser/forum/ directory layout.
+    Compatible with a shared repo's forum/ directory layout.
     """
     ctx.ensure_object(dict)
     ctx.obj["forum_dir"] = forum_dir
@@ -509,7 +511,7 @@ def digest(
 
 
 # ---------------------------------------------------------------------------
-# Direct message commands (compatible with gptme-superuser/messages/ format)
+# Direct message commands (shared-repo messages/ format)
 # ---------------------------------------------------------------------------
 
 

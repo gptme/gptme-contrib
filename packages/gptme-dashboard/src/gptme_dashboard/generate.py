@@ -424,7 +424,7 @@ def parse_frontmatter(
     The closing fence is a line that is exactly ``---``; a ``---`` inside a
     frontmatter value must not end the block.
     """
-    text = path.read_text(errors="replace")
+    text = path.read_text(encoding="utf-8", errors="replace")
     try:
         fm_text, body = split_frontmatter(text)
     except ValueError:
@@ -733,7 +733,7 @@ def scan_journals(workspace: Path, limit: int = 30) -> list[dict]:
             if len(entries) >= limit:
                 break
             try:
-                body = md_file.read_text(errors="replace")
+                body = md_file.read_text(errors="replace", encoding="utf-8")
             except OSError:
                 body = ""
             preview = text_excerpt(body, limit=120, first_paragraph=True)
@@ -766,7 +766,7 @@ def scan_journals(workspace: Path, limit: int = 30) -> list[dict]:
             except ValueError:
                 continue
             try:
-                body = md_file.read_text(errors="replace")
+                body = md_file.read_text(errors="replace", encoding="utf-8")
             except OSError:
                 body = ""
             preview = text_excerpt(body, limit=120, first_paragraph=True)
@@ -944,7 +944,7 @@ def scan_tasks(workspace: Path, *, task_stores_from_env: bool = False) -> list[d
                     continue  # Skip files without YAML frontmatter
                 # Title lives in the markdown body, not in TaskInfo.
                 # Read the file once to avoid a second parse_frontmatter call.
-                content = t.path.read_text(errors="replace")
+                content = t.path.read_text(errors="replace", encoding="utf-8")
                 try:
                     body = split_frontmatter(content)[1]
                 except ValueError:
@@ -1053,7 +1053,7 @@ def scan_summaries(workspace: Path, limit: int = 20, period_type: str = "") -> l
             continue
         for md_file in type_dir.glob("*.md"):
             try:
-                text = md_file.read_text(errors="replace")
+                text = md_file.read_text(errors="replace", encoding="utf-8")
             except OSError:
                 text = ""
             preview = ""
@@ -1276,7 +1276,7 @@ def scan_packages(workspace: Path, source: str = "") -> list[dict]:
         description = ""
         version = ""
         if pyproject.exists():
-            text = pyproject.read_text()
+            text = pyproject.read_text(encoding="utf-8")
             in_project_section = False
             for line in text.splitlines():
                 stripped = line.strip()
@@ -1295,7 +1295,7 @@ def scan_packages(workspace: Path, source: str = "") -> list[dict]:
                         break
 
         readme = d / "README.md"
-        body = readme.read_text(errors="replace") if readme.exists() else ""
+        body = readme.read_text(errors="replace", encoding="utf-8") if readme.exists() else ""
 
         rel_path = str(d.relative_to(workspace))
         page_url = package_page_path(rel_path)
@@ -1417,7 +1417,7 @@ def scan_community_plugins(workspace: Path) -> list[dict]:
     if json_path is None:
         return []
     try:
-        data = json.loads(json_path.read_text())
+        data = json.loads(json_path.read_text(encoding="utf-8"))
         entries = list(data.get("entries", []))
         for entry in entries:
             if not isinstance(entry, dict) or "url" not in entry:
@@ -1509,7 +1509,7 @@ def scan_core_file_excerpts(workspace: Path, files: list) -> dict[str, str]:
                 continue
             if path.stat().st_size > 1_000_000:
                 continue
-            text = path.read_text(errors="replace")
+            text = path.read_text(errors="replace", encoding="utf-8")
         except OSError:
             continue
         excerpt = text_excerpt(text, markdown=path.suffix.lower() in (".md", ".markdown", ""))
@@ -2361,7 +2361,7 @@ def _generate(
     )
 
     output.mkdir(parents=True, exist_ok=True)
-    (output / "index.html").write_text(index_html)
+    (output / "index.html").write_text(index_html, encoding="utf-8")
     write_assets(output, stylesheets)
     for rel in extra_files:
         dest = output / rel
@@ -2399,7 +2399,7 @@ def _generate(
         )
         page_path = output / item["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
-        page_path.write_text(item_html)
+        page_path.write_text(item_html, encoding="utf-8")
 
     # Dependency IDs are not necessarily generated pages: archived tasks are
     # omitted by the scanner. Prefer emitted pages, then existing source files.
@@ -2433,7 +2433,7 @@ def _generate(
         )
         page_path = output / task["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
-        page_path.write_text(task_html)
+        page_path.write_text(task_html, encoding="utf-8")
 
     # Generate the full task listing at tasks/index.html.
     # The dashboard index links here ("Browse all N tasks") because its own listing
@@ -2477,7 +2477,7 @@ def _generate(
         )
         tasks_index_path = output / "tasks" / "index.html"
         tasks_index_path.parent.mkdir(parents=True, exist_ok=True)
-        tasks_index_path.write_text(tasks_index_html)
+        tasks_index_path.write_text(tasks_index_html, encoding="utf-8")
 
     # Generate per-journal detail pages
     journal_template = env.get_template("journal.html")
@@ -2500,7 +2500,7 @@ def _generate(
         )
         page_path = output / journal["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
-        page_path.write_text(journal_html)
+        page_path.write_text(journal_html, encoding="utf-8")
 
     # Generate per-plugin detail pages (only for plugins with a README)
     plugin_template = env.get_template("plugin.html")
@@ -2523,7 +2523,7 @@ def _generate(
         )
         page_path = output / plugin["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
-        page_path.write_text(plugin_html)
+        page_path.write_text(plugin_html, encoding="utf-8")
 
     # Generate per-package detail pages (only for packages with a README)
     package_template = env.get_template("package.html")
@@ -2546,7 +2546,7 @@ def _generate(
         )
         page_path = output / pkg["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
-        page_path.write_text(pkg_html)
+        page_path.write_text(pkg_html, encoding="utf-8")
 
     # Generate per-summary detail pages
     summary_template = env.get_template("summary.html")
@@ -2568,19 +2568,19 @@ def _generate(
         )
         page_path = output / summary["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
-        page_path.write_text(summary_html)
+        page_path.write_text(summary_html, encoding="utf-8")
 
     # Generate sitemap.xml and Atom feed when a base URL is available.
     # effective_base_url is already resolved above (handles base_url="-" suppression
     # and auto-derivation from gh_repo_url), so reuse it here directly.
     if effective_base_url:
         sitemap_xml = generate_sitemap(data, effective_base_url)
-        (output / "sitemap.xml").write_text(sitemap_xml)
+        (output / "sitemap.xml").write_text(sitemap_xml, encoding="utf-8")
         print(
             f"Generated sitemap at {output / 'sitemap.xml'} ({effective_base_url})", file=sys.stderr
         )
         feed_xml = generate_atom_feed(data, effective_base_url, data["workspace_name"])
-        (output / "feed.xml").write_text(feed_xml)
+        (output / "feed.xml").write_text(feed_xml, encoding="utf-8")
         print(
             f"Generated Atom feed at {output / 'feed.xml'} ({effective_base_url})", file=sys.stderr
         )
@@ -2701,7 +2701,7 @@ def generate_json(
 
     if output is not None:
         output.mkdir(parents=True, exist_ok=True)
-        (output / "data.json").write_text(json_str)
+        (output / "data.json").write_text(json_str, encoding="utf-8")
         print(f"Generated data dump at {output / 'data.json'}", file=sys.stderr)
 
     return json_str

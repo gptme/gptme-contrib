@@ -7,6 +7,8 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -700,6 +702,70 @@ def test_a_damaged_bundle_does_not_make_every_run_reread_the_good_ones(
     assert _citations(index, "v2 find the yak")
 
 
+def test_carrying_sessions_does_not_hold_all_their_text_in_memory(tmp_path: Path) -> None:
+    """Archived sessions add up to many GB of text; the copy must not collect it first."""
+    logs, carry, new = tmp_path / "logs", tmp_path / "old.db", tmp_path / "index.db"
+    paths = [_gptme(logs, f"s{i}", f"zebra{i} " * 120_000) for i in range(20)]
+    build_index(carry, paths=paths)
+    build_index(new, paths=[])
+    for path in paths:
+        path.unlink()
+    script = """
+import sqlite3, sys
+from pathlib import Path
+from gptme_sessions import archived_rows
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("PRAGMA temp_store=MEMORY")  # as the index writer sets it
+# Read back: a SQLite without this pragma ignores it, and the test would prove nothing.
+assert conn.execute("PRAGMA hard_heap_limit=12000000").fetchone() == (12000000,)
+print(archived_rows.carry_over(conn, Path(sys.argv[2])))
+"""
+    # The heap limit is per process and cannot be raised again.
+    run = subprocess.run(
+        [sys.executable, "-c", script, str(new), str(carry)], capture_output=True, text=True
+    )
+    assert (run.returncode, run.stdout) == (0, "20\n"), run.stderr
+    assert _rows(new, "SELECT count(*) FROM turns_fts WHERE turns_fts MATCH 'zebra7'") == [(1,)]
+
+
+@pytest.mark.parametrize("killed_after", [0, 1])
+def test_a_killed_reread_is_continued_by_the_next_run(
+    env: dict, monkeypatch: pytest.MonkeyPatch, killed_after: int
+) -> None:
+    """Only the pending mark in the unfinished build can say what is left."""
+    index = env["index"]
+    more = _gptme(env["logs"], "gamma", "find the yak")
+    archive.seal([more], env["bundles"], older_than_days=7)
+    build_index(index, paths=[*env["paths"], more], archives=[env["bundles"]])
+    for path in (*env["paths"], more):
+        path.unlink()
+    build_index(index, paths=[], archives=[env["bundles"]])
+    render, read_bundle = session_index.render_turn, archived_rows.iter_verified
+    monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
+    monkeypatch.setattr(session_index, "render_turn", lambda msg: "v2 " + render(msg))
+    opened: list[Path] = []
+
+    def killed(bundle: Path, expected: dict[str, str]):
+        if len(opened) == killed_after:
+            raise KeyboardInterrupt
+        opened.append(bundle)
+        return read_bundle(bundle, expected)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archived_rows, "iter_verified", killed)
+        with pytest.raises(KeyboardInterrupt):
+            build_index(index, paths=[], archives=[env["bundles"]])
+    stage = index.with_name(index.name + session_index.STAGE_SUFFIX)
+    first = len(_citations(stage, "v2 find"))
+    assert bool(first) == bool(killed_after)  # a finished bundle is kept
+
+    stats = build_index(index, paths=[], archives=[env["bundles"]])
+
+    assert (stats.reparsed, stats.removed) == (3 - first, 0)
+    assert len(_citations(index, "v2 find")) == 3
+    assert build_index(index, paths=[], archives=[env["bundles"]]).reparsed == 0
+
+
 def test_version_bump_keeps_carried_rows_when_the_bundle_is_damaged(
     env: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -805,6 +871,29 @@ def test_upgrade_from_an_index_without_archived_at(env: dict, sealed: bool) -> N
 
     assert _citations(index, "zebra") == (before if sealed else [])
     assert _citations(index, "gnu")
+
+
+def test_copying_archived_sessions_leaves_no_wal_behind(
+    env: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The copy is one transaction, so its WAL is as large as all archived text (13 GB once)."""
+    index = env["index"]
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    env["paths"][0].unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    carry_over = archived_rows.carry_over
+    sizes: list[int] = []
+
+    def measured(conn: sqlite3.Connection, carry: Path) -> int:
+        carried = carry_over(conn, carry)
+        sizes.append(index.with_name(index.name + ".new-wal").stat().st_size)
+        return carried
+
+    monkeypatch.setattr(archived_rows, "carry_over", measured)
+    build_index(index, rebuild=True, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert sizes == [0]
+    assert _citations(index, "zebra")
 
 
 def test_interrupted_rebuild_is_not_continued_after_a_sealed_transcript_is_deleted(

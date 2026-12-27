@@ -220,7 +220,7 @@ def _emit_context(
             if str(uuid.UUID(run_id)) != run_id:
                 return
             enrollment = json.loads(
-                (Path(enrollment_dir) / f"{run_id}.json").read_text()
+                (Path(enrollment_dir) / f"{run_id}.json").read_text(encoding="utf-8")
             )
             if (
                 enrollment.get("runtime") != "claude-code"
@@ -262,6 +262,17 @@ try:
     _SHELL_MATCH_AVAILABLE = True
 except ImportError:
     _SHELL_MATCH_AVAILABLE = False
+
+try:  # Optional sibling: without it every match renders in full (the default).
+    import lesson_pointer as _lp
+except ImportError:
+    _lp = None  # type: ignore[assignment]
+
+
+def pointer_mode() -> bool:
+    """True when ``CONTEXT_RENDER_MODE=pointer`` and the helper is installed."""
+    return _lp is not None and _lp.pointer_mode()
+
 
 try:
     if not _SHELL_MATCH_AVAILABLE:
@@ -701,7 +712,7 @@ def load_ts_means(lesson_paths: list[str]) -> dict[str, float]:
     if not state_file.exists():
         return {}
     try:
-        data = json.loads(state_file.read_text())
+        data = json.loads(state_file.read_text(encoding="utf-8"))
         arms = data.get("arms", {})
         means: dict[str, float] = {}
         for path in lesson_paths:
@@ -1182,7 +1193,7 @@ def load_session_state(session_id: str, *, strict: bool = False) -> dict:
     try:
         sf = _state_file(session_id)
         if sf.exists():
-            data = json.loads(sf.read_text())
+            data = json.loads(sf.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 return data
     except TimeoutError:
@@ -1201,7 +1212,7 @@ def save_session_state(session_id: str, state: dict, *, strict: bool = False) ->
     try:
         sf = _state_file(session_id)
         tmp = sf.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state))
+        tmp.write_text(json.dumps(state), encoding="utf-8")
         tmp.replace(sf)  # atomic on POSIX; avoids partial reads under concurrent hooks
     except Exception:
         if strict:
@@ -1229,7 +1240,11 @@ def _session_state_lock(session_id: str):
     handle = None
     if fcntl is not None:
         try:
-            handle = open(_state_file(session_id).with_suffix(".state.lock"), "a")
+            handle = open(
+                _state_file(session_id).with_suffix(".state.lock"),
+                "a",
+                encoding="utf-8",
+            )
             deadline = time.monotonic() + SESSION_STATE_LOCK_WAIT_SECONDS
             while True:
                 try:
@@ -1308,7 +1323,9 @@ def _window_workspace(workspace: Path) -> Path:
         gitdir = Path(first[len("gitdir:") :].strip())
         if not gitdir.is_absolute():
             gitdir = root / gitdir
-        common = (gitdir / (gitdir / "commondir").read_text().strip()).resolve()
+        common = (
+            gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()
+        ).resolve()
         if common.name != ".git":
             return original
         return common.parent / start.relative_to(root)
@@ -1420,7 +1437,7 @@ def _int_positions(raw: object) -> dict[str, int]:
 
 def _load_prompt_window(path: Path) -> dict:
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except TimeoutError:
         raise
     except (OSError, ValueError):
@@ -1444,7 +1461,7 @@ def _save_prompt_window(path: Path, state: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state))
+        tmp.write_text(json.dumps(state), encoding="utf-8")
         tmp.replace(path)
     except TimeoutError:
         raise
@@ -1497,7 +1514,7 @@ def _prune_prompt_lock_sidecars(path: Path, keep: Collection[str]) -> None:
             continue
         handle = None
         try:
-            handle = sidecar.open("a")
+            handle = sidecar.open("a", encoding="utf-8")
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             sidecar.unlink()
         except OSError:
@@ -1567,7 +1584,7 @@ def check_prompt_repeat(
         # locked, pruning's non-blocking flock cannot unlink it during matching.
         prompt_path = path.with_suffix(f".{digest}.lock")
         while True:
-            prompt_lock = prompt_path.open("a")
+            prompt_lock = prompt_path.open("a", encoding="utf-8")
             fcntl.flock(prompt_lock, fcntl.LOCK_EX)
             held = os.fstat(prompt_lock.fileno())
             try:
@@ -1581,7 +1598,7 @@ def check_prompt_repeat(
                 break
             prompt_lock.close()
             prompt_lock = None
-        state_lock = path.with_suffix(".lock").open("a")
+        state_lock = path.with_suffix(".lock").open("a", encoding="utf-8")
         fcntl.flock(state_lock, fcntl.LOCK_EX)
         state = _advance_prompt_window(path, size)
         novel = [
@@ -1649,9 +1666,9 @@ def check_prompt_repeat(
 
 
 # A pointer render puts its ``*Source:`` line right after the "(skill pointer)"
-# heading; transcripts store that newline raw or JSON-escaped.
+# or "(lesson pointer)" heading; transcripts store that newline raw or JSON-escaped.
 _TRANSCRIPT_SOURCE_RE = re.compile(
-    r"(?P<pointer>\(skill pointer\)(?:\\n|\n))?\*Source: (?P<path>[^*]+)\*"
+    r"(?P<pointer>\((?:skill|lesson) pointer\)(?:\\n|\n))?\*Source: (?P<path>[^*]+)\*"
 )
 
 
@@ -1669,6 +1686,9 @@ def get_already_injected(
     delivering the full body.
     """
     injected: set[str] = set()
+    # In pointer mode every event renders pointers, so a repeat pointer is
+    # suppressed on prompt events too.
+    include_pointers = include_pointers or pointer_mode()
 
     # From state file
     state = load_session_state(session_id)
@@ -1818,9 +1838,23 @@ def _is_skill_path(path: str) -> bool:
     return Path(path).name.lower() == "skill.md"
 
 
+def _renders_as_lesson_pointer(m: dict) -> bool:
+    """True if a non-skill lesson renders as Rule + path in pointer mode."""
+    return (
+        pointer_mode()
+        and not _is_skill_path(m["path"])
+        and not m.get("is_memory")
+        and _lp.extract_rule(m.get("body", "")) is not None
+    )
+
+
 def _renders_as_pointer(m: dict, event_type: str) -> bool:
-    """True if this match is emitted as a skill pointer rather than its body."""
-    return event_type == "PreToolUse" and _is_skill_path(m["path"])
+    """True if this match is emitted as a pointer rather than its body."""
+    if pointer_mode() and m.get("is_memory"):
+        return False
+    if _is_skill_path(m["path"]):
+        return event_type == "PreToolUse" or pointer_mode()
+    return _renders_as_lesson_pointer(m)
 
 
 def _render_lesson(m: dict, event_type: str) -> list[str]:
@@ -1830,7 +1864,13 @@ def _render_lesson(m: dict, event_type: str) -> list[str]:
     (name + description + path) instead of the full body — a ~3,000-token bet
     on a low-confidence trigger. Lessons (small by design, 30-50 lines) and all
     UserPromptSubmit matches keep full-body injection.
+
+    With ``CONTEXT_RENDER_MODE=pointer`` skills point on both events, and a
+    lesson renders as its verbatim ``## Rule`` plus its source path. A lesson
+    without an extractable Rule, and every memory, keep the full body.
     """
+    if _renders_as_lesson_pointer(m):
+        return _lp.render_lesson_pointer(m, _lp.extract_rule(m["body"]) or "")
     if _renders_as_pointer(m, event_type):
         desc = m.get("description", "").strip()
         lines = [f"### {m['title']} (skill pointer)"]
@@ -1988,7 +2028,8 @@ def claim_inflight_lessons(
             and stamp - t < max(2 * HOOK_BUDGET_SECONDS, 16)
         }
         taken = set(state.get("injected", [])) | set(live)
-        taken |= set(state.get("pointed", [])) if event_type == "PreToolUse" else set()
+        if event_type == "PreToolUse" or pointer_mode():
+            taken |= set(state.get("pointed", []))
         owners = state.setdefault("inflight_owners", {})
         kept.extend(m for m in matches if release or m["path"] not in taken)
         for m in kept:
@@ -2273,7 +2314,7 @@ def _check_enrollment_admission(enrollment_dir: str, run_id: str) -> bool:
         enrollment_path = directory / f"{run_id}.json"
         if not enrollment_path.exists():
             return False
-        enrollment = json.loads(enrollment_path.read_text())
+        enrollment = json.loads(enrollment_path.read_text(encoding="utf-8"))
         if (
             enrollment.get("experiment") != _SELECTOR_EXPERIMENT
             or enrollment.get("run_id") != run_id
@@ -2283,7 +2324,7 @@ def _check_enrollment_admission(enrollment_dir: str, run_id: str) -> bool:
         live_path = directory / f"{run_id}{_SELECTOR_LIVE_SUFFIX}"
         if not live_path.exists():
             return False
-        live_auth = json.loads(live_path.read_text())
+        live_auth = json.loads(live_path.read_text(encoding="utf-8"))
         return (
             live_auth.get("experiment") == _SELECTOR_EXPERIMENT
             and live_auth.get("run_id") == run_id
@@ -2534,8 +2575,17 @@ def main():
             )
 
     elif event_type == "PreToolUse":
-        # Throttle: skip if we matched recently
         state = load_session_state(session_id)
+        # Before the throttle: a body read is evidence regardless of matching.
+        if _lp is not None:
+            _lp.record_fetches(
+                _get_lesson_receipts_file(session_id),
+                session_id,
+                state.get("pointed") or [],
+                hook_input,
+                RECEIPT_VERSION,
+            )
+        # Throttle: skip if we matched recently
         elapsed = time.time() - state.get("last_pretool", 0)
         if elapsed < PRETOOL_COOLDOWN_SECONDS:
             emit_empty(event_type, session_id, "cooldown")

@@ -542,7 +542,7 @@ class LSPServer:
         """Ensure a file is open in the language server. Returns URI."""
         uri = file.as_uri()
         try:
-            content = file.read_text()
+            content = file.read_text(encoding="utf-8")
         except Exception as e:
             logger.error(f"Cannot read file {file}: {e}")
             raise
@@ -857,7 +857,7 @@ class LSPServer:
         # Read file to get line count if end_line not specified
         if end_line is None:
             try:
-                with open(file) as f:
+                with open(file, encoding="utf-8") as f:
                     end_line = sum(1 for _ in f)
             except Exception:
                 end_line = 1000  # Default to large range

@@ -23,7 +23,7 @@ def test_cleanup_during_a_heartbeat_keeps_the_agent(
 
     def truncate_clean_write(path: Path, data: str, *args, **kwargs) -> int:
         path.touch()
-        with path.open("w"):
+        with path.open("w", encoding="utf-8"):
             pass
         cleaned.extend(agents.cleanup_stale_agents(workspace=tmp_path))
         return original(path, data, *args, **kwargs)
@@ -65,7 +65,7 @@ def test_failed_write_keeps_the_previous_status(
     agents.register_agent("a1", workspace=tmp_path)
 
     def disk_full(path: Path, *_args, **_kwargs) -> int:
-        with path.open("w") as f:
+        with path.open("w", encoding="utf-8") as f:
             f.write("{")
         raise OSError("disk full")
 

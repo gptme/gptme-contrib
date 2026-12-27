@@ -15,7 +15,7 @@ def create_test_conversation(conv_dir: Path, messages: list[dict]) -> None:
     """Create a test conversation directory with messages."""
     conv_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = conv_dir / "conversation.jsonl"
-    with open(jsonl_path, "w") as f:
+    with open(jsonl_path, "w", encoding="utf-8") as f:
         for msg in messages:
             f.write(json.dumps(msg) + "\n")
 

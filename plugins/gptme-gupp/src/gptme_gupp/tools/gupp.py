@@ -83,7 +83,7 @@ def hook_start(
     }
 
     hook_file = _hook_path(task_id)
-    hook_file.write_text(json.dumps(hook, indent=2))
+    hook_file.write_text(json.dumps(hook, indent=2), encoding="utf-8")
     logger.info(f"Created hook: {task_id}")
 
     return (
@@ -120,7 +120,7 @@ def hook_update(
     if not hook_file.exists():
         return f"❌ Hook not found: {task_id}"
 
-    hook = json.loads(hook_file.read_text())
+    hook = json.loads(hook_file.read_text(encoding="utf-8"))
     hook["updated_at"] = _now()
 
     if current_step is not None:
@@ -133,7 +133,7 @@ def hook_update(
         existing = hook.get("partial_results", [])
         hook["partial_results"] = existing + partial_results
 
-    hook_file.write_text(json.dumps(hook, indent=2))
+    hook_file.write_text(json.dumps(hook, indent=2), encoding="utf-8")
     logger.info(f"Updated hook: {task_id}")
 
     return f"✅ Hook updated: {task_id}"
@@ -181,7 +181,7 @@ def hook_list() -> list[dict[str, Any]]:
 
     for hook_file in hooks_dir.glob("*.json"):
         try:
-            hook = json.loads(hook_file.read_text())
+            hook = json.loads(hook_file.read_text(encoding="utf-8"))
             hooks.append(hook)
         except (json.JSONDecodeError, OSError) as e:
             logger.warning(f"Error reading hook file {hook_file}: {e}")
@@ -279,7 +279,7 @@ def hook_abandon(task_id: str, reason: str) -> str:
     if not hook_file.exists():
         return f"❌ Hook not found: {task_id}"
 
-    hook = json.loads(hook_file.read_text())
+    hook = json.loads(hook_file.read_text(encoding="utf-8"))
     hook["abandoned_at"] = _now()
     hook["abandon_reason"] = reason
 
@@ -289,7 +289,7 @@ def hook_abandon(task_id: str, reason: str) -> str:
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     safe_id = task_id.replace("/", "-").replace("\\", "-")
     archive_path = archive_dir / f"{safe_id}-{timestamp}.json"
-    archive_path.write_text(json.dumps(hook, indent=2))
+    archive_path.write_text(json.dumps(hook, indent=2), encoding="utf-8")
 
     hook_file.unlink()
     logger.info(f"Abandoned hook: {task_id} - {reason}")

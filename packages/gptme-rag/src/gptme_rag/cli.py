@@ -625,7 +625,7 @@ def search(
         # In non-json mode, keep stderr visible so callers can diagnose
         # partial failures (missing model, fallback used, etc.).
         try:
-            with open(os.devnull, "w") as devnull:
+            with open(os.devnull, "w", encoding="utf-8") as devnull:
                 stderr_ctx = (
                     contextlib.redirect_stderr(devnull) if output_json else contextlib.nullcontext()
                 )
@@ -752,7 +752,7 @@ def search(
 
             try:
                 # Read fresh content directly from filesystem
-                content = Path(source).read_text()
+                content = Path(source).read_text(encoding="utf-8")
 
                 # Verify that chunk content exists in current file
                 if doc.content not in content:

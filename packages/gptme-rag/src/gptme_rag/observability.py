@@ -87,13 +87,19 @@ def detect_harness() -> str:
             break
         comm: str | None = None
         try:
-            comm = (Path("/proc") / str(pid) / "comm").read_text().strip()
+            comm = (
+                (Path("/proc") / str(pid) / "comm")
+                .read_text(encoding="utf-8", errors="replace")
+                .strip()
+            )
         except OSError:
             pass
         if comm is not None and comm in HARNESS_COMMS:
             return HARNESS_COMMS[comm]
         try:
-            status = (Path("/proc") / str(pid) / "status").read_text()
+            status = (Path("/proc") / str(pid) / "status").read_text(
+                encoding="utf-8", errors="replace"
+            )
         except OSError:
             break
         ppid = 0

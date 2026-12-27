@@ -205,7 +205,10 @@ def test_resumed_leg_keeps_each_legs_tool_calls_logs_and_session(tmp_path) -> No
         assert recent.session == second["session"]
         assert recent.call_group_id == second["call_group_id"]
         assert len(recent.archive_record_paths) == 2
-        linked = [json.loads(Path(p).read_text()) for p in recent.archive_record_paths]
+        linked = [
+            json.loads(Path(p).read_text(encoding="utf-8"))
+            for p in recent.archive_record_paths
+        ]
         assert [r["tool_calls"] for r in linked] == [
             first["tool_calls"],
             second["tool_calls"],

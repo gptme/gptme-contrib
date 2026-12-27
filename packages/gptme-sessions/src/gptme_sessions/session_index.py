@@ -1,8 +1,12 @@
 """SQLite/FTS5 index over normalized session transcripts.
 
-The index is a cache. The trajectories stay the source of truth, every row is
-derived from :func:`~gptme_sessions.transcript.read_transcript`, and deleting
-the file loses nothing that ``gptme-sessions index`` cannot rebuild.
+The index is a cache. The trajectories stay the source of truth and every row
+is derived from :func:`~gptme_sessions.transcript.read_transcript`. Not every
+row can be rebuilt, though. ``gptme-sessions index`` reads only transcripts on
+disk, so once ``prune`` has removed a transcript its rows live only here:
+deleting the file loses them, even when a bundle still holds the bytes, and
+after ``prune --receipt`` there may be no local copy at all. ``--rebuild`` and
+a version change carry those rows across (see :mod:`.archived_rows`).
 
 A turn is cited as ``<session_id>:<seq>``, where ``seq`` is the turn's position
 in the normalized transcript. Trajectories are append-only in normal use, so a
@@ -32,10 +36,11 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import archived_rows, index_stage
+from . import archived_rows, index_stage, lineage
 from .agy import native_full_companion
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
+from .config import ConfigError, config_path, load_config
 from .discovery import (
     discover_cc_sessions,
     discover_codex_sessions,
@@ -82,12 +87,15 @@ class IndexRecord(Protocol):
 # 9: file mtime of timestamp-free Grok captures moved from started_at to recency_at.
 # 10: record refs_error separately on files; rebuild recovers transcripts previously dropped on ref-extraction errors.
 # 11: render nested tool-input strings verbatim instead of JSON-escaping them.
-INDEX_VERSION = 12
+# 13: rows number SessionTranscript.turns, so a reply that showed nothing is not a turn.
+# 14: parent, kind of run and host on sessions; Claude Code subagents and gptme evals are indexed.
+# 15: messages that reached Claude Code mid-turn are turns.
+INDEX_VERSION = 15
 # Oldest version the read commands (search, read, sql, schema, refs) still serve
-# while a rebuild is due or running. 12 added ``sessions.archived_at``, which only
-# the writer uses; an index from 11 answers every reader query the same way.
+# while a rebuild is due or running. They select the columns that 14 added; 15
+# changed only which messages are turns.
 # Raise this when a bump changes a column or table the readers select from.
-MIN_READABLE_VERSION = 11
+MIN_READABLE_VERSION = 14
 STAGE_SUFFIX = ".new"  # a rebuild is built here and swapped in when complete
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
@@ -122,11 +130,20 @@ CREATE TABLE sessions (
     deliverables TEXT,
     -- Set when the transcript left the disk but a verified sealed bundle holds
     -- it: the rows stay, so search and read keep working.
-    archived_at TEXT
+    archived_at TEXT,
+    -- Who started it, for a subagent or a fork; reason is 'subagent' or 'fork'.
+    parent_session_id TEXT,
+    parent_reason TEXT,
+    -- work, eval, test or unknown; kind_source says how that is known.
+    kind TEXT NOT NULL DEFAULT 'unknown',
+    kind_source TEXT NOT NULL DEFAULT 'inferred',
+    -- NULL when the transcript is not in one of this host's own log directories.
+    host TEXT
 );
 CREATE INDEX sessions_by_id ON sessions(session_id);
 CREATE INDEX sessions_by_record ON sessions(record_id);
 CREATE INDEX sessions_by_recency ON sessions(recency_at);
+CREATE INDEX sessions_by_parent ON sessions(parent_session_id);
 CREATE TABLE files (
     path TEXT PRIMARY KEY,
     size INTEGER NOT NULL,
@@ -414,7 +431,7 @@ def _open_writer_counting(
 
     Also returns how many sessions with no transcript were carried into a fresh index.
     A rebuild or version change discards the old index first; :func:`build_index`
-    builds those beside it instead (:func:`_open_build_writer`).
+    builds those beside it instead (:func:`.index_stage.open_build_writer`).
     """
     version = None
     _sweep_stale_probes(path)
@@ -453,56 +470,6 @@ def _connect_writer(path: Path, fresh: bool, carry: Path) -> tuple[sqlite3.Conne
     except sqlite3.DatabaseError as exc:
         conn.close()
         raise SessionIndexError(f"could not initialize the session index at {path}: {exc}") from exc
-
-
-def _open_build_writer(
-    path: Path, rebuild: bool, sealing: bool = False, empty_dirs: Sequence[Path] = ()
-) -> tuple[sqlite3.Connection, int, Callable[[], None]]:
-    """Open the index for a build; caller holds the writer lock.
-
-    Returns the connection, the number of carried archived sessions and a
-    ``publish`` callable to run once the build is complete.
-
-    A rebuild or version change is built in a file beside the index and swapped
-    in by ``publish``, so the old index keeps answering search, read and sql for
-    the whole build. That costs the disk space of two indexes meanwhile. A run
-    that stopped part-way leaves the file; the next run continues it, unless the
-    old index has archived sessions the unfinished one lacks. ``rebuild`` always
-    starts over.
-    """
-    stage = path.with_name(path.name + STAGE_SUFFIX)
-    carry = stage.with_name(stage.name + archived_rows.CARRY_SUFFIX)
-    if not path.exists():
-        index_stage.recover(stage, path)
-    if not path.exists():
-        return (*_open_writer_counting(path, rebuild, sealing, empty_dirs), lambda: None)
-    _sweep_stale_probes(path)
-    _sweep_stale_probes(stage)
-    version = _existing_version(path)
-    resume = False
-    if stage.exists():
-        resume = not rebuild and index_stage.can_continue(stage, path)
-        if not resume:
-            index_stage.discard(stage)
-            _remove_db(carry)
-            rebuild = True  # the build that was asked for never finished: start over
-    if not (rebuild or version != INDEX_VERSION or resume):
-        return (*_open_writer_counting(path, rebuild, sealing, empty_dirs), lambda: None)
-    # An index parked by an older release and never restored duplicates this one.
-    archived_rows.drop_stale_carry(path, path.with_name(path.name + archived_rows.CARRY_SUFFIX))
-    if not resume:
-        _remove_db(carry)
-        archived_rows.park(path, carry, sealing=sealing, empty_dirs=empty_dirs, keep=True)
-    conn, carried = _connect_writer(stage, not resume, carry)
-    if not resume:
-        if carried:  # in one commit with the mark that makes the stage resumable
-            archived_rows.mark_reparse_pending(conn)
-        index_stage.mark_ready(conn)
-
-    def publish() -> None:
-        index_stage.publish(conn, stage, path)
-
-    return conn, carried, publish
 
 
 def open_reader(path: Path | None = None, *, allow_older: bool = False) -> sqlite3.Connection:
@@ -588,6 +555,7 @@ def render_turn(msg: NormalizedMessage) -> str:
 _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
     "gptme": lambda start, end: discover_gptme_sessions(start, end),
     "claude-code": lambda start, end: discover_cc_sessions(start, end),
+    "claude-code-subagents": lambda start, end: lineage.discover_cc_subagents(start),
     "codex": lambda start, end: discover_codex_sessions(start, end),
     "copilot": lambda start, end: discover_copilot_sessions(start, end),
     "pi": lambda start, end: discover_pi_sessions(start, end),
@@ -685,13 +653,18 @@ _ROOT_DISCOVERER_KEYS = {"copilot-cli": "copilot"}
 
 
 def discover_paths(
-    days: int | None = None, roots: Mapping[str, Sequence[Path]] | None = None
+    days: int | None = None,
+    roots: Mapping[str, Sequence[Path]] | None = None,
+    *,
+    include_evals: bool = False,
 ) -> list[Path]:
     """Trajectory files of every discoverable session, sorted and deduplicated.
 
     *roots* (from ``--root HARNESS=PATH``) replace that harness's default and
     env-configured roots, as in ``discover``/``sync``; other harnesses keep
     their defaults. Custom gptme roots also replace ``GPTME_EXTRA_LOGS_DIRS``.
+    *include_evals* adds gptme's eval runs, which discovery otherwise leaves out.
+    Claude Code subagents are listed as sessions of their own.
     """
     end = date.max if days is None else date.today() + timedelta(days=1)
     start = date.min if days is None else date.today() - timedelta(days=days)
@@ -699,11 +672,20 @@ def discover_paths(
     replaced = {_ROOT_DISCOVERER_KEYS.get(h, h) for h in roots}
     if "gptme" in replaced:
         replaced.add("gptme-extra")
+    if "claude-code" in replaced:
+        replaced.add("claude-code-subagents")
     found: set[Path] = set()
     sources = [
         discover(start, end) for key, discover in _DISCOVERERS.items() if key not in replaced
     ]
-    sources += [discover_harness_sessions(h, start, end, list(r)) for h, r in roots.items()]
+    sources += [
+        discover_harness_sessions(h, start, end, list(r), include_evals=include_evals)
+        for h, r in roots.items()
+    ]
+    if "claude-code" in roots:
+        sources.append(lineage.discover_cc_subagents(start, roots["claude-code"]))
+    if include_evals and "gptme" not in replaced:
+        sources.append(discover_harness_sessions("gptme", start, end, include_evals=True))
     for paths in sources:
         for path in paths:
             jsonl = path / "conversation.jsonl" if path.is_dir() else path
@@ -735,6 +717,31 @@ _JOIN_FIELDS = (
     "cost_usd",
     "deliverables",
 )
+
+
+def _check_configured_roots(gone: Sequence[str] | None = None) -> None:
+    """Refuse to go on while a configured root is away: its sessions would look deleted.
+
+    With *gone*, the indexed files that left the disk, only roots that held one
+    of them count. A caller with its own *paths* depends on no other root.
+    """
+    try:
+        missing = load_config().missing
+    except ConfigError as exc:
+        if gone is not None:
+            return
+        raise SessionIndexError(str(exc)) from exc
+    if gone is not None:
+        missing = [
+            root
+            for root in missing
+            if any(p.startswith(os.path.join(os.path.realpath(root), "")) for p in gone)
+        ]
+    if missing:
+        raise SessionIndexError(
+            f"configured directory missing or empty: {', '.join(map(str, missing))}. "
+            f"No session was dropped. Mount it, or remove it from {config_path()}"
+        )
 
 
 def _delete_session(conn: sqlite3.Connection, path: str) -> None:
@@ -810,7 +817,7 @@ def _index_file(
             if data is None
             else read_transcript(path, data=data, mtime_ns=data_mtime_ns)
         )
-        rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.messages)]
+        rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.turns)]
     except Exception as exc:  # noqa: BLE001 — one bad trajectory must not stop the build
         error = f"{type(exc).__name__}: {exc}"[:200]
         logger.debug("cannot index %s: %s", path, exc)
@@ -841,8 +848,9 @@ def _index_file(
         _delete_session(conn, str(path))
         cur = conn.execute(
             "INSERT INTO sessions (session_id, harness, session_name, project, model,"
-            " started_at, last_activity, recency_at, path, turn_count)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            " started_at, last_activity, recency_at, path, turn_count,"
+            " parent_session_id, parent_reason)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 citable_session_id(transcript, path),
                 transcript.harness,
@@ -854,6 +862,8 @@ def _index_file(
                 transcript.started_at or transcript.file_modified_at,
                 str(path),
                 len(rendered),
+                transcript.parent_session_id,
+                transcript.parent_reason,
             ),
         )
         if joined:
@@ -976,8 +986,10 @@ def build_index(
     ``archives`` lists directories of sealed bundles (``seal --out``). A session
     whose transcript is gone but whose exact bytes sit in a verified bundle is
     marked ``archived_at`` and keeps its rows, across rebuilds too. If the
-    bundle cannot be verified the rows stay, unmarked. A session that was never
-    sealed is dropped as before.
+    bundle cannot be verified the rows stay, marked ``unverified:<timestamp>``,
+    so later builds keep them even without ``archives`` and the first build that
+    can read the bundle verifies them. A session that was never sealed is
+    dropped as before.
     """
     began = time.monotonic()
     # Use the same target for validation, locking, deletion and creation.
@@ -995,19 +1007,27 @@ def build_index(
         except ArchiveError as exc:
             raise SessionIndexError(str(exc)) from exc
         unmounted = empty_dirs(archives or ())
-        conn, carried, publish = _open_build_writer(
+        found = (
+            discover_paths(days, roots, include_evals=True)
+            if paths is None
+            else sorted({p.resolve() for p in paths})
+        )
+        stats.discovered = len(found)
+        if paths is None:
+            # After discovery, so that a disk that disappeared during it is noticed,
+            # and before opening the index, because a rebuild replaces the old one.
+            _check_configured_roots()
+        conn, carried, publish = index_stage.open_build_writer(
             path, rebuild, sealing=bool(archives), empty_dirs=unmounted
         )
         stack.callback(conn.close)
-        found = (
-            discover_paths(days, roots) if paths is None else sorted({p.resolve() for p in paths})
-        )
-        stats.discovered = len(found)
         known = {
             row[0]: (row[1], row[2], row[3])
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
         gone = [p for p in known if not os.path.lexists(p)]
+        if gone:
+            _check_configured_roots(gone)
         kept = archived_rows.archive_gone(conn, gone, known, sealed, empty_dirs=unmounted)
         for known_path in gone:
             if known_path in kept:
@@ -1024,13 +1044,9 @@ def build_index(
         if carried:
             only = None  # a new carry: every archived row needs the re-read
         if sealed and (carried or pending_reparse):
-            stats.reparsed, unreadable = archived_rows.reparse(conn, known, sealed, only)
-            if unreadable:
-                # A bundle that does not verify right now must not lose the
-                # pending re-read: keep it for the build that can read it, for
-                # its own sessions only, or every run would re-read all bundles.
-                archived_rows.mark_reparse_pending(conn, unreadable)
-                conn.commit()
+            # A bundle that does not verify right now keeps its own sessions
+            # pending, for the build that can read it; the others are done.
+            stats.reparsed = archived_rows.reparse(conn, known, sealed, only)
         elif carried or pending_reparse:
             archived_rows.mark_reparse_pending(conn, only)
             conn.commit()
@@ -1067,6 +1083,7 @@ def build_index(
                     pending = 0
             if progress:
                 progress(i + 1, len(found))
+        lineage.label_sessions(conn)
         if records is not None:
             _join_records(conn, records)
         conn.execute(
@@ -1086,7 +1103,8 @@ def content_digest(conn: sqlite3.Connection) -> str:
     for query in (
         "SELECT session_id, harness, session_name, project, model, started_at, last_activity,"
         " recency_at, path, turn_count, record_id, category, outcome, duration_seconds, token_count,"
-        " cost_usd, deliverables FROM sessions ORDER BY path",
+        " cost_usd, deliverables, parent_session_id, parent_reason, kind, kind_source, host"
+        " FROM sessions ORDER BY path",
         "SELECT s.path, t.seq, t.ts, t.role, t.tool_name, t.is_error, t.text FROM turn_rows t"
         " JOIN sessions s ON s.key = t.session_key ORDER BY s.path, t.seq",
         "SELECT s.path, r.seq, r.repo, r.number, r.branch, r.head_repo, r.kind, r.action, r.ok, r.ts"
@@ -1130,6 +1148,7 @@ class IndexSearch:
     partial: bool = False  # no turn matched every term; ranked by any-term match
     updated_at: str | None = None
     source_fingerprints: dict[str, tuple[int, int]] = field(default_factory=dict)
+    coverage: lineage.Coverage | None = None  # None for a search scoped to given sources
 
 
 # The caller owns authorization (logs root, harness, symlinks, test exclusions).
@@ -1185,6 +1204,10 @@ def _scope_fingerprint(conn: sqlite3.Connection, source: str) -> tuple[int, int]
     return expected
 
 
+def _since(days: int | None) -> str | None:
+    return None if days is None else (date.today() - timedelta(days=days)).isoformat()
+
+
 def _ranked_turns(
     conn: sqlite3.Connection,
     match: str,
@@ -1195,6 +1218,7 @@ def _ranked_turns(
     max_results: int,
     scoped: bool = False,
     exclude_roles: tuple[str, ...] = (),
+    runs: tuple[str, list[Any]] | None = None,
 ) -> list[tuple[Any, ...]]:
     """The best turns of the best sessions, ranked by each session's best turn.
 
@@ -1212,6 +1236,9 @@ def _ranked_turns(
     if exclude_roles:
         where.append("t.role NOT IN (SELECT value FROM json_each(?))")
         params.append(json.dumps(exclude_roles))
+    if runs:
+        where.append(runs[0])
+        params.extend(runs[1])
     if harness:
         where.append("s.harness = ?")
         params.append(harness)
@@ -1220,7 +1247,7 @@ def _ranked_turns(
         params.append(role)
     if days is not None:
         where.append("s.recency_at >= ?")
-        params.append((date.today() - timedelta(days=days)).isoformat())
+        params.append(_since(days))
     touched = ""
     if file_path:
         touched = (
@@ -1244,7 +1271,8 @@ def _ranked_turns(
             SELECT key FROM r WHERE n = 1{touched} ORDER BY best, path LIMIT ?
         )
         SELECT s.key, s.session_id, s.harness, s.path, s.started_at, r.seq, r.role, r.id, r.hits,
-               (SELECT count(*) FROM sessions o WHERE o.session_id = s.session_id)
+               (SELECT count(*) FROM sessions o WHERE o.session_id = s.session_id),
+               s.kind, s.parent_session_id
         FROM top JOIN r ON r.key = top.key JOIN sessions s ON s.key = top.key
         WHERE r.n <= ? ORDER BY r.best, r.path, r.n
     """  # noqa: S608 — fixed fragments, bound values
@@ -1286,6 +1314,8 @@ def search_index(
     file_path: str | None = None,
     sources: SourceScope | None = None,
     exclude_roles: tuple[str, ...] = (),
+    kinds: Sequence[str] | None = None,
+    subagents: bool = True,
 ) -> IndexSearch:
     """Ranked full-text search, best sessions first.
 
@@ -1296,6 +1326,10 @@ def search_index(
     always cite exact source paths and include their snapshot fingerprints.
     The caller owns root/harness authorization; metadata checks are best-effort
     mutation detection, not an atomic snapshot of source files and SQLite.
+
+    ``kinds`` defaults to every kind of run but evals, and ``subagents=False``
+    leaves subagents out; ``coverage`` says what that took in. A search over
+    ``sources`` covers all of them unless ``kinds`` is given.
     """
     terms = query_terms(query)
     with closing(open_reader(path, allow_older=True)) as conn:
@@ -1305,6 +1339,12 @@ def search_index(
         out = IndexSearch(updated_at=updated_at(conn))
         if sources is not None:
             _prepare_scope(conn, sources)
+            runs = lineage.run_filter(lineage.KINDS if kinds is None else kinds, subagents)
+        else:
+            runs = lineage.run_filter(kinds, subagents)
+            out.coverage = lineage.coverage(
+                conn, kinds, subagents, harness=harness, since=_since(days)
+            )
         if not terms:
             return out
         match = " ".join(terms)
@@ -1318,6 +1358,7 @@ def search_index(
             max_results,
             sources is not None,
             exclude_roles,
+            runs,
         )
         if not rows and len(terms) > 1:
             match = " OR ".join(terms)
@@ -1331,10 +1372,11 @@ def search_index(
                 max_results,
                 sources is not None,
                 exclude_roles,
+                runs,
             )
             out.partial = bool(rows)
         grouped: dict[int, SearchResult] = {}
-        for key, session_id, h, p, started_at, seq, turn_role, turn_id, hits, same_id in rows:
+        for key, session_id, h, p, started_at, seq, turn_role, turn_id, hits, same_id, *run in rows:
             result = grouped.get(key)
             if result is None:
                 started = None
@@ -1350,6 +1392,8 @@ def search_index(
                     hit_count=hits,
                     started_at=started,
                     summary=_summary(conn, key, exclude_roles),
+                    kind=run[0],
+                    parent_session_id=run[1],
                 )
             # Copies of a session share its id; only the path tells them apart.
             cited = session_id if sources is None and same_id == 1 else p
@@ -1674,6 +1718,8 @@ class RefSessionHit:
     resume: str | None
     project: str | None = None
     path: str | None = None
+    kind: str | None = None
+    parent_session_id: str | None = None
 
 
 @dataclass
@@ -1720,6 +1766,8 @@ def refs_for(
     min_action: str | None = None,
     head_branch: str | None = None,
     head_repo: str | None = None,
+    kinds: Sequence[str] | None = None,
+    subagents: bool = True,
 ) -> RefsForResult:
     """Find all indexed sessions that touched *ref* (``owner/repo#N`` or GitHub URL).
 
@@ -1727,6 +1775,7 @@ def refs_for(
     branch rows to the PR using any branch recorded on ``created``/``checked_out``
     rows for that ref (or *head_branch* and *head_repo* supplied by ``--gh``).
     Fork pushes match the head repository, never arbitrary same-named branches.
+    ``kinds`` and ``subagents`` choose the runs, as in :func:`search_index`.
     """
     parsed = parse_ref(ref)
     if parsed is None:
@@ -1764,10 +1813,14 @@ def refs_for(
         if since:
             where = f"({where}) AND julianday(COALESCE(r.ts, s.recency_at)) >= julianday(?)"
             params.append(since)
+        runs, run_params = lineage.run_filter(kinds, subagents)
+        where = f"({where}) AND {runs}"
+        params.extend(run_params)
 
         rows = conn.execute(
             "SELECT s.key, s.session_id, s.harness, s.session_name, s.project, s.path,"
-            " s.outcome, s.cost_usd, r.action, r.seq, r.ts"
+            " s.outcome, s.cost_usd, r.action, r.seq, r.ts, s.kind, s.parent_session_id,"
+            " s.parent_reason"
             " FROM session_refs r JOIN sessions s ON s.key = r.session_key"
             f" WHERE {where}"  # noqa: S608
             " ORDER BY s.key, r.seq",
@@ -1786,6 +1839,9 @@ def refs_for(
         hits: list[RefSessionHit] = []
         for skey, srows in grouped.items():
             _, sid, harness, sname, project, spath, outcome, cost_usd = srows[0][:8]
+            kind, parent, reason = srows[0][11:]
+            # Claude Code resumes sessions, not their subagents.
+            to_resume = parent if harness == "claude-code" and reason == "subagent" else sid
             counts: dict[str, int] = {}
             strongest = "referenced"
             best_rank = -1
@@ -1816,9 +1872,11 @@ def refs_for(
                     last_ts=max(timestamps) if timestamps else None,
                     outcome=outcome,
                     cost_usd=cost_usd,
-                    resume=resume_hint(harness, sid, project, sname),
+                    resume=resume_hint(harness, to_resume, project, sname),
                     project=project,
                     path=spath,
+                    kind=kind,
+                    parent_session_id=parent,
                 )
             )
 

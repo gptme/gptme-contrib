@@ -653,7 +653,7 @@ REMOTE_URL=$(git remote get-url origin 2>/dev/null || echo "")
 
 # Check if repo is in allowed patterns (matches against REMOTE_URL like pre-commit)
 is_allowed=false
-for pattern in "${ALLOWED_PATTERNS[@]}"; do
+for pattern in ${ALLOWED_PATTERNS[@]+"${ALLOWED_PATTERNS[@]}"}; do
     if [ -n "$pattern" ] && [[ "$REMOTE_URL" == *"$pattern"* ]]; then
         is_allowed=true
         break
@@ -971,6 +971,27 @@ if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
             exit 1
         fi
     done
+fi
+
+# --- The machine's own guard ---
+# `git config --global pre-push.localGuard /path/to/command` names a command that
+# gets the same arguments and ref lines as this hook. A non-zero exit refuses the
+# push. Only the global setting counts, so a repository cannot make a push run
+# anything. The path must be absolute, not resolved in the pushing repository.
+# A missing or invalid command is reported and does not block pushes.
+_LOCAL_GUARD="$(git config --global --type=path pre-push.localGuard 2>/dev/null || true)"
+if [ -n "$_LOCAL_GUARD" ] && [ -n "${STDIN_LINES[0]:-}" ]; then
+    if [[ "$_LOCAL_GUARD" != /* ]]; then
+        echo "WARNING: pre-push.localGuard must be an absolute path: $_LOCAL_GUARD" >&2
+    elif [ -x "$_LOCAL_GUARD" ] && [ ! -d "$_LOCAL_GUARD" ]; then
+        # Only the guard's status decides; an accepting guard need not read stdin.
+        "$_LOCAL_GUARD" "$@" < <(printf '%s\n' "${STDIN_LINES[@]}") || {
+            echo "PUSH BLOCKED: refused by $_LOCAL_GUARD" >&2
+            exit 1
+        }
+    else
+        echo "WARNING: pre-push.localGuard is not an executable file: $_LOCAL_GUARD" >&2
+    fi
 fi
 
 # --- Refuse a queued PR, else disarm auto-merge, before a gptme/gptme PR

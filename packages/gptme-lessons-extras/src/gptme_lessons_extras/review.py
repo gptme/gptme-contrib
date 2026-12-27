@@ -52,7 +52,7 @@ def list_network_lessons(network_dir: Path, agent: str) -> list[dict[str, Any]]:
             for lesson_file in category_dir.rglob("*.md"):
                 try:
                     # Parse lesson to extract metadata
-                    with open(lesson_file) as f:
+                    with open(lesson_file, encoding="utf-8") as f:
                         content = f.read()
 
                     # Simple frontmatter extraction
@@ -95,7 +95,7 @@ def show_lesson_preview(lesson_file: Path, lines: int = 20) -> str:
         Preview string
     """
     try:
-        with open(lesson_file) as f:
+        with open(lesson_file, encoding="utf-8") as f:
             content_lines = f.readlines()
 
         # Skip frontmatter

@@ -74,8 +74,10 @@ def seal_command(
 ) -> None:
     """Pack finished transcripts into xz bundles with a sha256 manifest.
 
-    Transcripts already listed in a manifest under --out are skipped. Nothing
-    is deleted: the raw files stay where they are.
+    Files the harness keeps with a session are sealed too: subagent transcripts,
+    tool output, gptme's config and branches. So are gptme's eval runs, which the
+    other commands leave out. Files already listed in a manifest
+    under --out are skipped. Nothing is deleted: the raw files stay where they are.
     """
     try:
         roots = parse_root_specs(root_specs)
@@ -83,7 +85,7 @@ def seal_command(
         raise click.BadParameter(str(exc), param_hint="--root") from exc
     try:
         result = archive.seal(
-            session_index.discover_paths(None, roots),
+            session_index.discover_paths(None, roots, include_evals=True),
             out_dir,
             older_than_days=older_than_days,
             max_bundle_bytes=max_bundle_mb << 20,
@@ -106,6 +108,13 @@ def seal_command(
         f"{result.too_recent} too recent, {result.changed} changed while reading, "
         f"{result.unreadable} unreadable"
     )
+    files = result.session_files
+    if any(dataclasses.astuple(files)):
+        click.echo(
+            f"{verb} {files.sealed} files kept with them ({files.sealed_bytes / 2**20:.1f} MiB); "
+            f"{files.already_sealed} already sealed, {files.too_recent} too recent, "
+            f"{files.changed} changed while reading, {files.unreadable} unreadable"
+        )
     for bundle in result.bundles:
         click.echo(f"  {bundle}")
 
@@ -180,5 +189,7 @@ def prune_command(
         f"{result.freed_bytes / 2**20:.1f} MiB on disk; {result.already_gone} already gone, "
         f"{len(result.kept)} kept"
     )
+    if result.evals:
+        click.echo(f"  kept {result.evals} eval runs: the index leaves them out")
     for path, why in sorted(result.kept.items()):
         click.echo(f"  kept {path}: {why}")

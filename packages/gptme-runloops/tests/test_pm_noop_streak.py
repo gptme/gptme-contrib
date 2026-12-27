@@ -118,7 +118,8 @@ def test_should_skip_false_after_backoff_expires(state_file: Path) -> None:
     past = datetime.now(timezone.utc) - timedelta(minutes=5)
     state_file.parent.mkdir(parents=True, exist_ok=True)
     state_file.write_text(
-        json.dumps({"streak_count": 3, "backoff_until": past.isoformat()})
+        json.dumps({"streak_count": 3, "backoff_until": past.isoformat()}),
+        encoding="utf-8",
     )
     d = NoopStreakDetector(state_path=state_file, backoff_n=2, backoff_minutes=30)
     skip, reason = d.should_skip()
@@ -167,7 +168,8 @@ def test_noop_after_expired_backoff_resets_streak(state_file: Path) -> None:
     state_file.parent.mkdir(parents=True, exist_ok=True)
     # Write state as if a prior streak of 2 triggered a now-expired backoff
     state_file.write_text(
-        json.dumps({"streak_count": 2, "backoff_until": past.isoformat()})
+        json.dumps({"streak_count": 2, "backoff_until": past.isoformat()}),
+        encoding="utf-8",
     )
     d = NoopStreakDetector(state_path=state_file, backoff_n=2, backoff_minutes=30)
     # should_skip says False (expired)
@@ -210,7 +212,7 @@ def test_record_noop_in_read_only_dir_does_not_crash(
 def test_state_file_is_valid_json(state_file: Path) -> None:
     d = NoopStreakDetector(state_path=state_file, backoff_n=2, backoff_minutes=5)
     d.record_noop()
-    raw = state_file.read_text()
+    raw = state_file.read_text(encoding="utf-8")
     parsed = json.loads(raw)
     assert isinstance(parsed, dict)
 
@@ -269,3 +271,9 @@ def test_cli_status_outputs_json(tmp_path: Path) -> None:
     assert "backoff_n" in parsed
     assert parsed["backoff_n"] == DEFAULT_BACKOFF_N
     assert parsed["backoff_minutes"] == DEFAULT_BACKOFF_MINUTES
+
+
+def test_state_file_with_invalid_utf8_is_empty_state(state_file: Path) -> None:
+    state_file.write_bytes(b'{"streak_count": 2\xff')
+    d = NoopStreakDetector(state_path=state_file, backoff_n=2, backoff_minutes=30)
+    assert d._load() == {}

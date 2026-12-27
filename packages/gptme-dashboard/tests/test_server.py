@@ -67,7 +67,7 @@ def workspace(tmp_path: Path) -> Path:
             "deliverables": ["commit:abc123"],
         },
     ]
-    with open(sessions_dir / "session-records.jsonl", "w") as f:
+    with open(sessions_dir / "session-records.jsonl", "w", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r) + "\n")
 

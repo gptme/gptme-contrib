@@ -16,7 +16,7 @@ from gptme_sessions.transcript import read_transcript
 
 
 def _write(path: Path, day: date) -> Path:
-    path.write_text('{"type":"text","text":"hi"}\n')
+    path.write_text('{"type":"text","text":"hi"}\n', encoding="utf-8")
     ts = datetime(day.year, day.month, day.day, 12, 0).timestamp()
     os.utime(path, (ts, ts))
     return path
@@ -49,6 +49,7 @@ def test_explicit_dir_overrides_env(tmp_path, monkeypatch):
 def test_index_discovery_includes_grok(tmp_path, monkeypatch):
     path = _write(tmp_path / "s.jsonl", date.today())
     monkeypatch.setenv("GROK_TRAJECTORY_DIR", str(tmp_path))
+    monkeypatch.setenv("GPTME_LOGS_DIR", str(tmp_path / "no-gptme-logs"))
     for name in list(session_index._DISCOVERERS):
         if name != "grok":
             monkeypatch.setitem(session_index._DISCOVERERS, name, lambda start, end: [])
@@ -75,6 +76,7 @@ def test_discovered_grok_is_searchable_with_recency_filters(tmp_path, monkeypatc
     modified = (datetime.now(timezone.utc) - timedelta(hours=1)).replace(microsecond=0)
     os.utime(path, (modified.timestamp(), modified.timestamp()))
     monkeypatch.setenv("GROK_TRAJECTORY_DIR", str(tmp_path))
+    monkeypatch.setenv("GPTME_LOGS_DIR", str(tmp_path / "no-gptme-logs"))
     for name in list(session_index._DISCOVERERS):
         if name != "grok":
             monkeypatch.setitem(session_index._DISCOVERERS, name, lambda start, end: [])
@@ -129,6 +131,7 @@ def test_old_grok_cache_is_refreshed_without_capture_changes(tmp_path, monkeypat
         conn.commit()
     fingerprint = path.stat()
     monkeypatch.setenv("GROK_TRAJECTORY_DIR", str(tmp_path))
+    monkeypatch.setenv("GPTME_LOGS_DIR", str(tmp_path / "no-gptme-logs"))
     for name in list(session_index._DISCOVERERS):
         if name != "grok":
             monkeypatch.setitem(session_index._DISCOVERERS, name, lambda start, end: [])

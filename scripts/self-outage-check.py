@@ -453,7 +453,7 @@ def load_records(records_file: Path, window_hours: float, now: datetime) -> list
         return []
     cutoff = now - timedelta(hours=window_hours)
     records = []
-    with records_file.open() as f:
+    with records_file.open(encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -477,7 +477,7 @@ def last_productive_ts(records_file: Path, now: datetime) -> datetime | None:
     if not records_file.exists():
         return None
     latest = None
-    with records_file.open() as f:
+    with records_file.open(encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -918,7 +918,8 @@ def escalate(cfg: Config, status: dict, dry_run: bool, now: datetime) -> None:
                 f"(reason: {status.get('dominant_reason') or 'unknown'}), "
                 f"0 productive in {status['window_hours']:.0f}h; "
                 f"{status['hours_since_last_productive']}h since last productive.\n"
-                f"{_remediation(cfg, status)}\n"
+                f"{_remediation(cfg, status)}\n",
+                encoding="utf-8",
             )
         _supplementary_notify_pending = False
         if cfg.repo:

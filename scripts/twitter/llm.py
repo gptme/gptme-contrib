@@ -300,7 +300,7 @@ def load_config() -> Dict[Any, Any]:
     config_path = Path(__file__).parent / "config" / "config.yml"
     if not config_path.exists():
         raise FileNotFoundError(f"Config file not found: {config_path}")
-    with config_path.open() as f:
+    with config_path.open(encoding="utf-8") as f:
         return cast(Dict[Any, Any], yaml.safe_load(f))
 
 

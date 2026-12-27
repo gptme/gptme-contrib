@@ -64,7 +64,9 @@ def markers() -> set[str]:
 
 def has_marker(path: Path, accepted: set[str]) -> bool:
     try:
-        lines = path.read_text(errors="replace").splitlines()[:CHECK_LINES]
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[
+            :CHECK_LINES
+        ]
     except OSError:
         return False  # fail closed: unreadable file treated as missing marker
     for line in lines:

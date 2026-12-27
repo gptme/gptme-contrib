@@ -360,10 +360,10 @@ def _run_sync_loop(
     start_time = time.time()
 
     # Read spec
-    spec = spec_path.read_text()
+    spec = spec_path.read_text(encoding="utf-8")
 
     # Read and parse plan
-    plan_content = plan_path.read_text()
+    plan_content = plan_path.read_text(encoding="utf-8")
     plan = Plan.from_markdown(plan_content)
 
     total_steps = len(plan.steps)
@@ -394,7 +394,7 @@ def _run_sync_loop(
 
         # Re-read plan to check if step was marked complete
         # (the agent should update the plan file)
-        plan_content = plan_path.read_text()
+        plan_content = plan_path.read_text(encoding="utf-8")
         plan = Plan.from_markdown(plan_content)
 
         if not success:
@@ -509,7 +509,7 @@ echo "Ralph Loop finished"
 
     # Write the script to a temp file
     script_path = work_dir / f".ralph_loop_{session_id}.sh"
-    script_path.write_text(script)
+    script_path.write_text(script, encoding="utf-8")
     os.chmod(script_path, 0o755)
 
     try:
@@ -624,7 +624,7 @@ Task: {task_description}
 - Add more detailed sub-steps if needed
 """
 
-    output_path.write_text(plan_template)
+    output_path.write_text(plan_template, encoding="utf-8")
     return f"Plan created at: {output_path}\n\nEdit the plan to add specific steps, then run the loop."
 
 
@@ -678,7 +678,7 @@ def create_spec(
 - Reference this file during implementation
 """
 
-    output_path.write_text(spec_template)
+    output_path.write_text(spec_template, encoding="utf-8")
     return f"Spec created at: {output_path}"
 
 
@@ -891,7 +891,7 @@ Use the save tool to write the plan. Do not just output it - save it to the file
 
         # Check if the file was created
         if output_file.exists():
-            content = output_file.read_text().strip()
+            content = output_file.read_text(encoding="utf-8").strip()
             # Validate it looks like a plan (has checkboxes)
             if "- [ ]" in content or "- [x]" in content:
                 logger.info(f"Plan saved directly to {output_file}")

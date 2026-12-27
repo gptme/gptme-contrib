@@ -11,8 +11,18 @@ import json
 import pytest
 
 from gptme_agent_events import CodexExtractor
-from gptme_agent_events.extractors import _codex_decode
+from gptme_agent_events.extractors import _codex_status
 from gptme_agent_events.publish import Publisher, RepoVisibility
+from gptme_sessions.codex_results import decode_codex_result
+
+
+def _codex_decode(out):
+    result = decode_codex_result(out)
+    return _codex_status(result), bool(result.handles), result.text, result.handles
+
+
+def _codex_output(out):
+    return _codex_decode(out)[:3]
 
 
 def record(payload, rtype="response_item"):
@@ -317,8 +327,6 @@ def test_follower_reflog_fallback_cannot_publish_failed_commit(tmp_path, code):
 
 @pytest.mark.parametrize("structured", [False, True])
 def test_output_parser_preserves_text_and_detects_multiline_running(structured):
-    from gptme_agent_events.extractors import _codex_output
-
     text = (
         "Chunk ID: abc\nWall time: 1 seconds\nProcess running with session ID 7\nOutput:\nhooks\n"
     )
@@ -363,8 +371,6 @@ def test_known_failure_is_reported_even_with_running_sibling(ex, reverse):
 
 @pytest.mark.parametrize("sibling_failure", [False, True])
 def test_structured_running_stdout_cannot_invent_failure(ex, sibling_failure):
-    from gptme_agent_events.extractors import _codex_output
-
     text = "Process exited with code 1\n"
     blocks = [json.dumps({"session_id": 7, "output": text})]
     if sibling_failure:
@@ -386,15 +392,11 @@ def test_structured_running_stdout_cannot_invent_failure(ex, sibling_failure):
     ],
 )
 def test_direct_status_fallback_never_reads_stdout(header, expected_code, running):
-    from gptme_agent_events.extractors import _codex_output
-
     text = "Chunk ID: abc\n" + header + "Output:\nProcess exited with code 1\n"
     assert _codex_output(text) == (expected_code, running, text)
 
 
 def test_legacy_unframed_exit_status_still_parses():
-    from gptme_agent_events.extractors import _codex_output
-
     text = "Process exited with code 1\n"
     assert _codex_output(text) == (1, False, text)
 
@@ -587,3 +589,64 @@ def test_rejected_allsettled_only_emits_error(ex):
     ]
     assert kinds(ex.feed(result(blocks=blocks))) == ["error"]
     assert not ex.has_open_calls
+
+
+@pytest.mark.parametrize(("total", "expected"), [(1, ["commit"]), (2, [])])
+def test_truncated_cell_lands_only_when_no_result_was_cut_out(ex, total, expected):
+    """Codex drops whole lines from a long cell; one of them may be the failure."""
+    ex.feed(call())
+    ok = json.dumps({"chunk_id": "a", "exit_code": 0, "output": "[main abc1234] x\n"})
+    text = (
+        "Warning: truncated output (original token count: 10906)\n"
+        f"Total output lines: {total}\n\n{ok}"
+    )
+    header = "Script completed\nWall time 0.1 seconds\nOutput:\n"
+    assert kinds(ex.feed(result(blocks=[header, text]))) == expected
+
+
+def test_a_script_that_threw_after_a_command_is_a_failure():
+    done = json.dumps({"chunk_id": "a", "exit_code": 0, "output": "[main abc1234] x"})
+    header = "Script failed\nWall time 1.0 seconds\nOutput:\n"
+    out = [{"type": "input_text", "text": t} for t in (header, done)]
+    assert _codex_status(decode_codex_result(out)) == 1
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("suffix", ["", "\n", "\n\n"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_later_multiline_results_cannot_announce_a_failed_commit(ex, wrapped, suffix, legacy):
+    ex.feed(call(cmd="git commit -m x; git push"))
+    success = {"chunk_id": "a", "exit_code": 0, "output": "[main abc1234] x"}
+    failure = {"chunk_id": "b", "exit_code": 2, "output": "push failed"}
+    entries = [success, failure]
+    if legacy:
+        for entry in entries:
+            del entry["chunk_id"]
+    if wrapped:
+        entries = [{"status": "fulfilled", "value": entry} for entry in entries]
+    out = result(
+        blocks=[
+            "Script completed\nWall time 1.0 seconds\nOutput:\n",
+            json.dumps(success),
+            "\n".join(map(json.dumps, entries)) + suffix,
+        ]
+    )
+    assert kinds(ex.feed(out)) == ["error"]
+
+
+@pytest.mark.parametrize("reason", [{}, "sandbox denied git push"])
+def test_a_multiline_rejected_sibling_cannot_announce_a_push(ex, reason):
+    ex.feed(call(cmd="git commit -m x; git push"))
+    success = {"chunk_id": "a", "exit_code": 0, "output": "[main abc1234] x"}
+    entries = [
+        {"status": "fulfilled", "value": success},
+        {"status": "rejected", "reason": reason},
+    ]
+    out = result(
+        blocks=[
+            "Script completed\nWall time 1.0 seconds\nOutput:\n",
+            json.dumps(success),
+            "\n".join(map(json.dumps, entries)),
+        ]
+    )
+    assert kinds(ex.feed(out)) == ["error"]

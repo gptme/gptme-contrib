@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING
 
 from gptme_sessions.cc_usage import CCUsage
 
+from .gptme_tool_calls import message_calls, result_call_index
+
 if TYPE_CHECKING:
     pass  # avoid circular import; subagent_record_files imported lazily
 
@@ -30,16 +32,6 @@ _EXIT_CODE_RE = re.compile(r"(?:Exit code|exit code):\s*(\d+)")
 # codex exec_command annotates the subprocess exit in its plaintext output as
 # "Process exited with code N".
 _CODEX_EXIT_CODE_RE = re.compile(r"Process exited with code (\d+)")
-
-# gptme tool-use marker at the start of a line. The call id is whatever the
-# provider issued (`call_UUID`, `call-UUID-N`, `chatcmpl-tool-HEX`,
-# `toolu_...`, `functions.shell:0`), so accept the same id characters as gptme's
-# own `toolcall_re` and, like it, require the JSON args that tell a dispatch
-# apart from prose.
-_GPTME_TOOL_RE = re.compile(
-    r"^@(\w+)\(([\w\-:.]+)\):\s*(\{.*\})\s*$",
-    re.MULTILINE,
-)
 
 # System messages that are NOT tool results — skipped during result pairing.
 _GPTME_NOISE_PREFIXES = (
@@ -560,12 +552,12 @@ def extract_spans_from_gptme_jsonl(
 ) -> list[ToolSpan]:
     """Extract ToolSpan objects from a gptme conversation.jsonl trajectory.
 
-    gptme tool invocations appear in assistant messages as
-    ``@tool_name(call_id): {json_args}``; the id format depends on the provider.
-    Results arrive as the next
-    non-pinned system message that isn't a lesson injection, system warning,
-    or shellcheck note. Pairing is by sequential FIFO order (gptme doesn't
-    echo the call-ID in the result).
+    Calls are read by ``gptme_tool_calls.message_calls``. Their results are
+    system messages before the next assistant message, which name their call by
+    ``call_id`` or by its position (``metadata["tool_call"]``); the first one
+    ends the span. In older logs whose results do not name such a call, the
+    next one goes to the oldest open call. Pinned messages, lesson injections, system warnings
+    and shellcheck notes are never results.
 
     Args:
         path: Path to the gptme ``conversation.jsonl`` file.
@@ -586,58 +578,96 @@ def extract_spans_from_gptme_jsonl(
     except OSError:
         return []
 
-    # Pending tool dispatches awaiting their result.
-    # Each entry: (tool_name, call_id, dispatch_ts, dispatch_ts_str,
-    #              input_size, turn_index, attributed_usage)
-    pending: list[tuple[str, str, datetime | None, str, int, int, _TurnUsage | None]] = []
-    spans: list[ToolSpan] = []
-    turn_index = 0
-
+    records: list[dict] = []
     for line in text.split("\n"):
-        line = line.strip()
-        if not line:
+        if not line.strip():
             continue
         try:
             record = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(record, dict):
-            continue
+        if isinstance(record, dict) and isinstance(record.get("content", ""), str):
+            records.append(record)
+    # From which turn on results carry each link. gptme added them at different
+    # times (``call_id`` for native calls first, then the stamp for others), and
+    # a log can be resumed after an upgrade.
+    ids_from = stamps_from = len(records)
+    turn_start = 0
+    for index, record in enumerate(records):
+        if record.get("role") == "assistant":
+            turn_start = index
+        elif record.get("role") == "system":
+            if record.get("call_id"):
+                ids_from = min(ids_from, turn_start)
+            if result_call_index(record) is not None:
+                stamps_from = min(stamps_from, turn_start)
 
+    # Dispatches of the current turn awaiting their result.
+    # Each entry: (tool_name, call_id, dispatch_ts, dispatch_ts_str,
+    #              input_size, turn_index, attributed_usage)
+    pending: list[tuple[str, str, datetime | None, str, int, int, _TurnUsage | None]] = []
+    stamped_ids: list[str] = []
+    native_ids: set[str] = set()
+    spans: list[ToolSpan] = []
+    turn_index = 0
+
+    for index, record in enumerate(records):
         role = record.get("role")
         content = record.get("content", "")
-        if not isinstance(content, str):
-            continue
         ts_str = record.get("timestamp", "")
         ts = _parse_ts(ts_str)
 
         if role == "assistant":
-            matches = list(_GPTME_TOOL_RE.finditer(content))
-            if not matches:
+            pending = []
+            calls, stamped_ids = message_calls(record, f"msg{index}")
+            native_ids = {call.call_id for call in calls if call.has_own_id}
+            if not calls:
                 continue
             turn_usage = _gptme_turn_usage(record)
-            for idx, m in enumerate(matches):
-                tool_name = m.group(1)
-                call_id = m.group(2)
-                args_str = m.group(3) or ""
-                try:
-                    args = json.loads(args_str) if args_str else {}
-                except json.JSONDecodeError:
-                    args = args_str  # fall back to raw string length
-                isize = _input_size(args)
-                usage_share = turn_usage.split(len(matches), idx) if turn_usage else None
-                pending.append((tool_name, call_id, ts, ts_str, isize, turn_index, usage_share))
+            # gptme runs fenced calls before native ones; results that name no
+            # call (old logs) arrive in that order.
+            for idx in sorted(range(len(calls)), key=lambda i: calls[i].has_own_id):
+                call = calls[idx]
+                usage_share = turn_usage.split(len(calls), idx) if turn_usage else None
+                pending.append(
+                    (
+                        call.tool,
+                        call.call_id,
+                        ts,
+                        ts_str,
+                        _input_size(call.args),
+                        turn_index,
+                        usage_share,
+                    )
+                )
             turn_index += 1
 
-        elif role == "system":
-            if record.get("pinned"):
+        elif role == "system" and pending:
+            # Notes can carry the id of the call they came with.
+            if record.get("pinned") or _gptme_is_noise(content):
                 continue
-            if _gptme_is_noise(content):
-                continue
-            if not pending:
+            result_id = record.get("call_id")
+            stamp = result_call_index(record)
+            if not result_id and stamp is not None and stamp < len(stamped_ids):
+                result_id = stamped_ids[stamp]
+            if result_id or stamp is not None:
+                position = next((i for i, d in enumerate(pending) if d[1] == result_id), None)
+            else:
+                # Only a call whose result gptme did not link yet can own it.
+                position = next(
+                    (
+                        i
+                        for i, d in enumerate(pending)
+                        if index < stamps_from and not (index >= ids_from and d[1] in native_ids)
+                    ),
+                    None,
+                )
+            if position is None:
                 continue
 
-            tool_name, _call_id, dispatch_ts, dispatch_ts_str, isize, tidx, usage = pending.pop(0)
+            tool_name, _call_id, dispatch_ts, dispatch_ts_str, isize, tidx, usage = pending.pop(
+                position
+            )
             osize = len(content)
 
             dur_ms = -1

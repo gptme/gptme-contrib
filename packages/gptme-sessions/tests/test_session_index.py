@@ -35,7 +35,7 @@ from gptme_sessions.session_index import (
 
 def _write(path: Path, records: list[dict]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
     return path
 
 
@@ -250,7 +250,7 @@ def test_corrupt_and_outdated_indexes_are_rebuilt(
 def _downgrade(path: Path, version: int) -> None:
     """Make the index at *path* look like one built by an older release.
 
-    Readers never select ``archived_at``, the only thing version 12 added.
+    Version 15 changed which messages are turns, not a table or a column.
     """
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("UPDATE meta SET value = ? WHERE key = 'version'", (str(version),))
@@ -1028,7 +1028,7 @@ def test_sql_stops_runaway_queries(corpus: list[Path]) -> None:
 
 @pytest.fixture
 def run(corpus: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(session_index, "discover_paths", lambda days=None, roots=None: corpus)
+    monkeypatch.setattr(session_index, "discover_paths", lambda days=None, roots=None, **_: corpus)
 
     def invoke(*args: str):
         return CliRunner().invoke(cli, ["--sessions-dir", str(tmp_path / "store"), *args])

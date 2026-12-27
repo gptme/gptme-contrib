@@ -82,3 +82,54 @@ def test_failed_reads_are_not_cached(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert session_tree._codex_rollout_linkage_detail(child)[:2] == ("child", "a")
     missing = tmp_path / "rollout-missing.jsonl"
     assert session_tree._codex_rollout_linkage_detail(missing) == (None, None, 1, {})
+
+
+@pytest.mark.parametrize("source", [None, "cli", "exec", "vscode"])
+def test_manual_forks_are_not_spawned_children(tmp_path: Path, source: str | None) -> None:
+    parent = _rollout(tmp_path, "01", "root")
+    fork = _rollout(tmp_path, "02", "manual")
+    payload = {"id": "manual", "forked_from_id": "root"}
+    if source is not None:
+        payload["source"] = source
+    fork.write_text(
+        json.dumps({"type": "session_meta", "payload": payload}) + "\n", encoding="utf-8"
+    )
+
+    assert session_tree._codex_rollout_linkage_detail(fork)[1] is None
+    assert session_tree._codex_subagent_tree_entries(parent) == []
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        {"source": "subagent"},
+        {"source": {"subagent": {"thread_spawn": {}}}},
+        {"agent_path": "/root/explorer"},
+        {"subagent_history_start_ordinal": 0},
+    ],
+)
+def test_subagent_forks_keep_legacy_parent_fallback(tmp_path: Path, evidence: dict) -> None:
+    parent = _rollout(tmp_path, "01", "root")
+    child = _rollout(tmp_path, "02", "child")
+    payload = {"id": "child", "forked_from_id": "root", **evidence}
+    child.write_text(
+        json.dumps({"type": "session_meta", "payload": payload}) + "\n", encoding="utf-8"
+    )
+
+    assert session_tree._codex_rollout_linkage_detail(child)[1] == "root"
+    assert [entry[1] for entry in session_tree._codex_subagent_tree_entries(parent)] == ["child"]
+
+
+def test_manual_source_does_not_inherit_subagent_role_markers(tmp_path: Path) -> None:
+    fork = _rollout(tmp_path, "01", "manual")
+    payload = {
+        "id": "manual",
+        "forked_from_id": "root",
+        "source": "cli",
+        "agent_path": "/root/old-child",
+        "subagent_history_start_ordinal": 0,
+    }
+    fork.write_text(
+        json.dumps({"type": "session_meta", "payload": payload}) + "\n", encoding="utf-8"
+    )
+    assert session_tree._codex_rollout_linkage_detail(fork)[1] is None

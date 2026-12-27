@@ -66,7 +66,7 @@ def guard_outbound(
     }
     try:
         ledger.parent.mkdir(parents=True, exist_ok=True)
-        with ledger.open("a") as f:
+        with ledger.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
     except OSError as exc:
         logger.error("Could not record outbound security block: %s", exc)

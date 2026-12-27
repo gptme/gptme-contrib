@@ -28,7 +28,7 @@ def repo(tmp_path, monkeypatch):
 
 def write(path: str, lines: int, *, tracked: bool = True) -> str:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text("x\n" * lines)
+    Path(path).write_text("x\n" * lines, encoding="utf-8")
     if tracked:
         subprocess.run(["git", "add", path], check=True)
     return path
@@ -36,12 +36,12 @@ def write(path: str, lines: int, *, tracked: bool = True) -> str:
 
 def baseline(files: dict[str, int], **extra) -> dict:
     data = {"threshold": THRESHOLD, "exclude": [], "files": files, **extra}
-    Path(ratchet.DEFAULT_BASELINE).write_text(json.dumps(data))
+    Path(ratchet.DEFAULT_BASELINE).write_text(json.dumps(data), encoding="utf-8")
     return data
 
 
 def read_baseline() -> dict:
-    data: dict = json.loads(Path(ratchet.DEFAULT_BASELINE).read_text())
+    data: dict = json.loads(Path(ratchet.DEFAULT_BASELINE).read_text(encoding="utf-8"))
     return data
 
 
@@ -247,7 +247,7 @@ def test_init_records_tracked_oversized_files(repo):
 
 
 def test_malformed_baseline_fails(repo, capsys):
-    Path(ratchet.DEFAULT_BASELINE).write_text('{"files": []}')
+    Path(ratchet.DEFAULT_BASELINE).write_text('{"files": []}', encoding="utf-8")
     assert ratchet.main([write("big.py", 1)]) == 1
     assert "expected an object" in capsys.readouterr().err
 
@@ -270,7 +270,7 @@ MALFORMED = [
 @pytest.mark.parametrize(("bad", "message"), MALFORMED)
 def test_mistyped_baseline_fails_closed(repo, capsys, growth, bad, message):
     data = {"threshold": THRESHOLD, "exclude": [], "files": {}, **bad}
-    Path(ratchet.DEFAULT_BASELINE).write_text(json.dumps(data))
+    Path(ratchet.DEFAULT_BASELINE).write_text(json.dumps(data), encoding="utf-8")
     # Small enough to pass, so only the baseline itself can fail the run.
     assert ratchet.main([f"--growth={growth}", write("small.py", 1)]) == 1
     assert message in capsys.readouterr().err
@@ -288,7 +288,7 @@ def test_mistyped_staged_baseline_fails_closed(repo, capsys, bad, message):
     # The staged copy is what the commit records; fixing only the working copy
     # must not let it through.
     data = {"threshold": THRESHOLD, "exclude": [], "files": {}, **bad}
-    Path(ratchet.DEFAULT_BASELINE).write_text(json.dumps(data))
+    Path(ratchet.DEFAULT_BASELINE).write_text(json.dumps(data), encoding="utf-8")
     subprocess.run(["git", "add", ratchet.DEFAULT_BASELINE], check=True)
     baseline({"big.py": 15})
     assert ratchet.main([write("big.py", 15)]) == 1
@@ -300,7 +300,7 @@ def test_mistyped_staged_baseline_fails_closed(repo, capsys, bad, message):
 
 
 def test_baseline_fields_are_optional(repo):
-    Path(ratchet.DEFAULT_BASELINE).write_text("{}")
+    Path(ratchet.DEFAULT_BASELINE).write_text("{}", encoding="utf-8")
     subprocess.run(["git", "add", ratchet.DEFAULT_BASELINE], check=True)
     assert ratchet.main([write("big.py", ratchet.DEFAULT_THRESHOLD - 1)]) == 0
     assert ratchet.main([write("big.py", ratchet.DEFAULT_THRESHOLD)]) == 1
@@ -345,7 +345,9 @@ def test_dot_slash_budget_growth_is_measured_from_the_base(repo, capsys):
 
 
 def test_line_count_matches_codesize_rule(repo):
-    Path("a.py").write_text("one\ntwo")  # no trailing newline still counts
+    Path("a.py").write_text(
+        "one\ntwo", encoding="utf-8"
+    )  # no trailing newline still counts
     Path("b.py").write_bytes(b"\x00binary\n")
     assert ratchet.count_lines(Path("a.py")) == 2
     assert ratchet.count_lines(Path("b.py")) == 0

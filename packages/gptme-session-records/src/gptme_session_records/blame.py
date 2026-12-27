@@ -373,7 +373,7 @@ def load_windows(records_path: Path) -> list[SessionWindow]:
     for src in consolidated_records_sources(records_path):
         if not src.exists():
             continue
-        with src.open() as f:
+        with src.open(encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:

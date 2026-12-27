@@ -62,11 +62,11 @@ def index(tmp_path: Path, paths: list[Path]) -> Path:
 
 
 def test_only_listed_files_go_and_rows_survive_a_rebuild(
-    tmp_path: Path, paths: list[Path], index: Path
+    tmp_path: Path, paths: list[Path], index: Path, allocated_bytes
 ) -> None:
     before = _turns(index)
     receipt = _receipt(tmp_path, paths[0])
-    blocks = paths[0].stat().st_blocks * 512
+    (blocks,) = allocated_bytes([paths[0]])
 
     dry = prune_by_receipt(receipt, index=index)
     assert (dry.sessions, dry.files, dry.freed_bytes) == (1, 1, blocks)
@@ -563,7 +563,7 @@ def test_a_transcript_written_while_others_are_removed_stays(
     def resume_the_other(path: str | Path, *a: object, **kw: object) -> None:
         if not removed and Path(path) in paths:
             other = next(p for p in paths if p != Path(path))
-            with open(other, "a") as f:
+            with open(other, "a", encoding="utf-8") as f:
                 f.write('{"role": "user", "content": "one more thing"}\n')
         removed.append(str(path))
         real_unlink(path, *a, **kw)  # type: ignore[arg-type]

@@ -203,7 +203,7 @@ def test_charts_module_imports_only_stdlib() -> None:
     import sys
     from pathlib import Path
 
-    tree = ast.parse(Path(c.__file__).read_text())
+    tree = ast.parse(Path(c.__file__).read_text(encoding="utf-8"))
     modules = {
         (n.module or "").split(".")[0]
         for n in ast.walk(tree)

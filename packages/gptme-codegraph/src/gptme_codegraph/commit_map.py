@@ -227,8 +227,8 @@ def _read_cache(cache_key: str) -> dict[str, object] | None:
     if not cache_path.exists():
         return None
     try:
-        entry = json.loads(cache_path.read_text())
-    except (json.JSONDecodeError, OSError):
+        entry = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # ValueError: bad JSON or bad UTF-8
         return None
 
     # Check cache TTL
@@ -255,7 +255,7 @@ def _write_cache(cache_key: str, map_data: dict[str, object]) -> None:
     tmp_path = cache_path.with_suffix(cache_path.suffix + ".tmp")
 
     entry = {**map_data, "_cached_at": time.time()}
-    with open(tmp_path, "w") as f:
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(entry, f, indent=2, sort_keys=True, default=str)
     os.replace(tmp_path, cache_path)
 
@@ -364,9 +364,9 @@ def _load_existing_map(path: Path) -> dict[str, object] | None:
     if not path.exists():
         return None
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)  # type: ignore[no-any-return]
-    except (json.JSONDecodeError, OSError):
+    except (OSError, ValueError):  # ValueError: bad JSON or bad UTF-8
         return None
 
 
@@ -419,7 +419,7 @@ def save_map(directory: Path, output_path: Path, map_data: dict[str, object]) ->
     """Write the map to disk with atomic semantics (write tmp, then rename)."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
-    with open(tmp_path, "w") as f:
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(map_data, f, indent=2, sort_keys=True, default=str)
     os.replace(tmp_path, output_path)
 

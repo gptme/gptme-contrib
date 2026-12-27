@@ -30,7 +30,7 @@ def validate_lesson(lesson_path: Path) -> tuple[bool, list[str]]:
     if not lesson_path.exists():
         return False, [f"File not found: {lesson_path}"]
 
-    content = lesson_path.read_text()
+    content = lesson_path.read_text(encoding="utf-8")
 
     # Check for YAML frontmatter
     if not content.startswith("---\n"):
@@ -207,7 +207,7 @@ def create_lesson_pr(
         return False
 
     # Parse lesson to extract title and category
-    content = lesson_file.read_text()
+    content = lesson_file.read_text(encoding="utf-8")
     title_match = re.search(r"^# (.+)$", content, re.MULTILINE)
     if not title_match:
         print("❌ Could not extract lesson title")
@@ -459,7 +459,7 @@ def main(
     judge_scores = None
     if scores:
         try:
-            with open(scores) as f:
+            with open(scores, encoding="utf-8") as f:
                 judge_scores = json.load(f)
         except json.JSONDecodeError as e:
             print(f"❌ Error parsing scores file: {e}")

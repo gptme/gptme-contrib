@@ -212,7 +212,7 @@ def execute_gptme(
     log_file = GLOBAL_LOG_DIR / f"{run_type}-{timestamp}.log"
     # Create temporary prompt file
     prompt_file = workspace / f".gptme-prompt-{os.getpid()}.txt"
-    prompt_file.write_text(prompt)
+    prompt_file.write_text(prompt, encoding="utf-8")
 
     # Isolate gptme session logs to a private tmpdir so trajectory discovery is
     # reliable. When gptme runs with --workspace pointing to a dir that has an
@@ -272,7 +272,7 @@ def execute_gptme(
         cmd_with_tee = f"{shlex.join(cmd)} 2>&1 | tee -a {shlex.quote(str(log_file))}"
 
         # Write header to log file first
-        with log_file.open("w") as f:
+        with log_file.open("w", encoding="utf-8") as f:
             f.write(f"=== {run_type} run at {timestamp} ===\n")
             f.write(f"Working directory: {workspace}\n")
             f.write(f"Command: {' '.join(cmd)}\n")
@@ -304,14 +304,14 @@ def execute_gptme(
             exit_code = proc.wait(timeout=timeout)
 
             # Append exit code
-            with log_file.open("a") as f:
+            with log_file.open("a", encoding="utf-8") as f:
                 f.write("\n=== Execution completed ===\n")
                 f.write(f"Exit code: {exit_code}\n")
 
         except subprocess.TimeoutExpired:
             _kill_process_group(proc)
             # Log timeout to file (append to preserve tee output)
-            with log_file.open("a") as f:
+            with log_file.open("a", encoding="utf-8") as f:
                 f.write("\n=== Execution timed out ===\n")
                 f.write(f"Status: TIMED OUT after {timeout}s\n")
 
@@ -329,7 +329,7 @@ def execute_gptme(
         if trajs:
             selected_traj = trajs[0]
             if len(trajs) > 1:
-                with log_file.open("a") as f:
+                with log_file.open("a", encoding="utf-8") as f:
                     f.write("\n=== Multiple conversation.jsonl files found ===\n")
                     f.write(f"Using: {selected_traj}\n")
                     f.write("All candidates:\n")

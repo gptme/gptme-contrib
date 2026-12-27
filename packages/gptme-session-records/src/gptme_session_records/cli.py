@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import time
 from datetime import date, datetime, timedelta, timezone
 from fnmatch import fnmatch
 from pathlib import Path
@@ -51,6 +52,7 @@ from .post_session import (
 )
 from .replay import (
     ToolResultsMode,
+    match_session_id,
     render_replay,
     resolve_replay_target,
     resolve_session_record_prefix,
@@ -72,6 +74,7 @@ from .accepted_yield import (
     format_accepted_yield,
     read_outcome_files,
 )
+from .comparison_cli import compare
 from .store import (
     SessionStore,
     compute_run_analytics,
@@ -215,6 +218,10 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
         ):
             record.subagent_summary = _subagent_summary
             changed = True
+    metrics = result.get("comparison_metrics")
+    if isinstance(metrics, dict) and record.comparison_metrics != metrics:
+        record.comparison_metrics = metrics
+        changed = True
     _wake_summary = result.get("wake_summary")
     if isinstance(_wake_summary, dict) and record.wake_summary != _wake_summary:
         record.wake_summary = _wake_summary
@@ -229,7 +236,7 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
 
 
 def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bool:
-    """Monotonically refresh source-derived fields on a resumed Pi/agy session.
+    """Monotonically refresh source-derived fields on a resumed session.
 
     A file whose latest assistant turn stopped normally can be resumed later.
     Preserve caller/manual annotations, while promoting trajectory outcomes,
@@ -242,7 +249,8 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
     # extractor has no cost key, that zero has no source evidence and must not
     # become permanent when we stamp the new extraction schema version.
     if (
-        record.cost_usd == 0.0
+        record.harness in {"pi", "agy"}
+        and record.cost_usd == 0.0
         and "cost_usd" not in record.annotated_fields
         and (not isinstance(usage, dict) or "cost" not in usage)
     ):
@@ -280,6 +288,10 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         return changed
 
     latest_fields = {"model", "provider", "stop_reason", "reasoning_effort"}
+    # post_session() stores these as its caller gave them, without annotating them.
+    caller_labels = (
+        set() if record.harness in {"pi", "agy"} else {"model", "provider", "reasoning_effort"}
+    )
     for usage_key, record_key in _USAGE_FIELD_MAP.items():
         if record_key in record.annotated_fields:
             continue
@@ -288,6 +300,8 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
             continue
         current = getattr(record, record_key)
         if record_key in latest_fields:
+            if record_key in caller_labels and current:
+                continue
             if current != value:
                 setattr(record, record_key, value)
                 changed = True
@@ -351,6 +365,8 @@ def _apply_extract_result_to_kwargs(record_kwargs: dict, result: dict) -> None:
     _subagent_summary = result.get("subagent_summary")
     if isinstance(_subagent_summary, dict):
         record_kwargs["subagent_summary"] = _subagent_summary
+    if isinstance(result.get("comparison_metrics"), dict):
+        record_kwargs["comparison_metrics"] = result["comparison_metrics"]
     if isinstance(result.get("wake_summary"), dict):
         record_kwargs["wake_summary"] = result["wake_summary"]
 
@@ -1766,27 +1782,38 @@ def annotate(
             raise click.ClickException("No session records found in store.")
 
         # Resolve by prefix — short IDs like "a1b2" are common; IDs are lowercase hex
-        matches = [r for r in records if r.session_id.startswith(session_id)]
+        matches = match_session_id(records, session_id)
+        if not any(r.session_id == session_id for r in matches) and any(
+            r.session_id == session_id for r in store.load_all(include_archives=True)
+        ):
+            raise click.ClickException(
+                f"Session {session_id!r} is in a rotated archive and cannot be annotated."
+            )
         if not matches:
             raise click.ClickException(
                 f"No session found with ID prefix {session_id!r}. "
                 "Run 'gptme-sessions query' to list available session IDs."
             )
-        if len(matches) > 1:
-            ids = ", ".join(r.session_id for r in matches)
+        unique_ids = list(dict.fromkeys(r.session_id for r in matches))
+        if len(unique_ids) > 1:
             raise click.ClickException(
-                f"Ambiguous prefix {session_id!r} matches {len(matches)} sessions: {ids}"
+                f"Ambiguous prefix {session_id!r} matches {len(unique_ids)} sessions: "
+                + ", ".join(unique_ids)
             )
 
-        record = matches[0]
+        # A session can have several rows in the active store. All get the correction,
+        # or `query` and `stats` would still count the old value. Rotated archives
+        # are not rewritten by `annotate`. What merges, merges per row.
+        record = matches[-1]
 
-        def set_annotated(field: str, value: object) -> None:
+        def set_annotated(field: str, value: object, rows: list[SessionRecord] = matches) -> None:
             """Apply an explicit override and retain its operator provenance."""
             if field not in ANNOTATABLE_FIELDS:
                 raise ValueError(f"unsupported annotation field: {field}")
-            setattr(record, field, value)
-            if field not in record.annotated_fields:
-                record.annotated_fields.append(field)
+            for row in rows:
+                setattr(row, field, value)
+                if field not in row.annotated_fields:
+                    row.annotated_fields.append(field)
 
         # Apply only the fields that were explicitly provided
         if model is not None:
@@ -1830,19 +1857,17 @@ def annotate(
                 )
             # Merge into the extracted summary so a partial correction does
             # not silently drop the other extracted counters.
-            merged_summary: dict[str, Any] = dict(record.subagent_summary or {})
-            merged_summary.update(parsed_summary)
-            set_annotated("subagent_summary", merged_summary)
+            for row in matches:
+                merged_summary = {**(row.subagent_summary or {}), **parsed_summary}
+                set_annotated("subagent_summary", merged_summary, [row])
         if parsed_extra_costs:
-            merged_extra: dict[str, float] = dict(record.extra_costs or {})
-            merged_extra.update(parsed_extra_costs)
-            set_annotated("extra_costs", merged_extra)
+            for row in matches:
+                merged_extra = {**(row.extra_costs or {}), **parsed_extra_costs}
+                set_annotated("extra_costs", merged_extra, [row])
         if add_deliverable:
-            existing = list(record.deliverables or [])
-            for d in add_deliverable:
-                if d not in existing:
-                    existing.append(d)
-            record.deliverables = existing
+            for row in matches:
+                existing = list(row.deliverables or [])
+                row.deliverables = list(dict.fromkeys([*existing, *add_deliverable]))
 
         store.rewrite(records)
 
@@ -2318,6 +2343,16 @@ def replay(
 # -- sync --------------------------------------------------------------------
 
 
+def _wants_signals(with_signals: bool | None, path: Path) -> bool:
+    """Whether ``sync`` should extract; the default leaves running sessions alone."""
+    if with_signals is not None:
+        return with_signals
+    try:
+        return time.time() - path.stat().st_mtime >= 600
+    except OSError:
+        return True
+
+
 @cli.command()
 @click.option(
     "--harness",
@@ -2327,10 +2362,21 @@ def replay(
 )
 @click.option("--since", default="14d", help="How far back to scan (e.g. 7d, 30d). Default: 14d")
 @click.option(
-    "--signals",
+    "--signals/--no-signals",
     "with_signals",
+    default=None,
+    help=(
+        "Extract signals (duration, tokens, model, outcome); on by default, except for "
+        "files written in the last 10 minutes. --signals includes those, --no-signals only indexes."
+    ),
+)
+@click.option(
+    "--comparison",
     is_flag=True,
-    help="Extract productivity signals from each trajectory (slower but richer)",
+    help=(
+        "Also store what 'compare' needs, reading every scanned session again. It adds "
+        "several KB per session, so use a store of its own. Implies --signals."
+    ),
 )
 @click.option("--dry-run", is_flag=True, help="Show what would be imported without writing")
 @click.option(
@@ -2362,7 +2408,8 @@ def sync(
     ctx: click.Context,
     harness: str | None,
     since: str,
-    with_signals: bool,
+    with_signals: bool | None,
+    comparison: bool,
     dry_run: bool,
     projects: tuple[str, ...],
     fix_timestamps: bool,
@@ -2375,18 +2422,24 @@ def sync(
     :class:`~gptme_sessions.record.SessionRecord` for each one not already in
     the store.
 
-    Use ``--signals`` to extract productivity signals (outcome, duration,
-    deliverables) from each trajectory.  This is slower but produces richer
-    records suitable for ``stats`` and ``runs`` analytics.
+    Signals (outcome, duration, tokens, deliverables) are extracted by default,
+    except from files written in the last 10 minutes, whose partial numbers a
+    record would keep.  ``--signals`` extracts those too; ``--no-signals`` skips
+    extraction (records keep placeholder values).
 
     Re-running ``sync`` is safe: sessions already in the store (matched by
-    trajectory path) are skipped.  With ``--signals``, existing records that
-    have ``outcome=unknown`` (no signals yet) will be updated in-place.
+    trajectory path) are skipped, and existing records that have
+    ``outcome=unknown`` (no signals yet) are updated in-place.
 
     Source trajectories are never copied, moved, rewritten, or deleted. Pi
     native sessions are historical artifacts; retain or back up the source
     tree so the stored ``trajectory_path`` remains readable.
     """
+    if comparison:
+        if with_signals is False:
+            raise click.UsageError("--comparison needs signals; drop --no-signals")
+        with_signals = True
+    extract_options = {"comparison": True} if comparison else {}
     roots = _parse_roots(root_specs)
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
 
@@ -2492,6 +2545,7 @@ def sync(
     skipped = 0
     duplicates = 0
     signal_failures = 0
+    still_writing = 0
 
     # Warn when a large number of new sessions would be imported.
     # This catches accidental wide-window syncs (e.g. --since 90d) that inflate stats.
@@ -2547,53 +2601,65 @@ def sync(
                 existing.project = entry["project"]
                 needs_update = True
 
+            source_revision = _trajectory_revision(traj_path) if traj_path.is_file() else None
+            # Some fields stay None after extraction (Claude Code never reports a
+            # context window or byte sizes), so the default only looks for them
+            # again once the file has changed since the last extraction.
             usage_backfill_needed = any(
                 getattr(existing, field) is None
                 for field in _usage_backfill_fields(existing.harness)
-            )
+            ) and (bool(with_signals) or existing.trajectory_revision != source_revision)
             # Pre-wake_summary CC records have a known outcome and full usage, so
             # no other trigger would ever re-extract them.
             wake_backfill_needed = (
                 existing.harness == "claude-code" and existing.wake_summary is None
             )
-            source_revision = _trajectory_revision(traj_path) if traj_path.is_file() else None
             # Cheap backfill for non-resumable harnesses: stamp revision once
-            # the source file is still readable. Pi and agy keep
+            # the source file is still readable, unless usage is still missing:
+            # the stamp would tell later syncs it was extracted. Pi and agy keep
             # revision as an extract-success marker so a failed extract can
             # retry instead of looking "up to date".
             if (
                 existing.harness not in {"pi", "agy"}
                 and source_revision is not None
                 and existing.trajectory_revision is None
+                and not usage_backfill_needed
                 and "trajectory_revision" not in existing.annotated_fields
             ):
                 existing.trajectory_revision = source_revision
                 needs_update = True
-            resumable_source_changed = (
-                existing.harness in {"pi", "agy"}
-                and source_revision is not None
-                and (
-                    source_revision != existing.trajectory_revision
-                    or (
-                        existing.harness == "pi"
-                        and existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
+            resumable_source_changed = source_revision is not None and (
+                (
+                    existing.harness in {"pi", "agy"}
+                    and (
+                        source_revision != existing.trajectory_revision
+                        or (
+                            existing.harness == "pi"
+                            and existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
+                        )
                     )
+                )
+                or (
+                    existing.trajectory_revision is not None
+                    and source_revision != existing.trajectory_revision
                 )
             )
 
-            if (
-                with_signals
-                and traj_path.is_file()
-                and (
-                    existing.outcome == "unknown"
-                    or usage_backfill_needed
-                    or wake_backfill_needed
-                    or resumable_source_changed
-                )
-            ):
+            extract = _wants_signals(with_signals, traj_path)
+            extraction_due = traj_path.is_file() and (
+                existing.outcome == "unknown"
+                or usage_backfill_needed
+                or wake_backfill_needed
+                # A resumed session or a teammate's new lines would leave them stale.
+                or (comparison and existing.harness in {"gptme", "claude-code", "codex"})
+                or resumable_source_changed
+            )
+            if with_signals is None and not extract and extraction_due:
+                still_writing += 1
+            if extract and extraction_due:
                 if not dry_run:
                     try:
-                        result = extract_from_path(traj_path)
+                        result = extract_from_path(traj_path, **extract_options)
                         if existing.harness in {"pi", "agy"}:
                             needs_update |= _refresh_resumable_extract_result(existing, result)
                             # Persist the revision captured before extraction.
@@ -2610,7 +2676,13 @@ def sync(
                                 existing.trajectory_extract_version = PI_EXTRACTION_SCHEMA_VERSION
                                 needs_update = True
                         else:
-                            needs_update |= _apply_extract_result_to_record(existing, result)
+                            if resumable_source_changed:
+                                needs_update |= _refresh_resumable_extract_result(existing, result)
+                            else:
+                                needs_update |= _apply_extract_result_to_record(existing, result)
+                            if "trajectory_revision" not in existing.annotated_fields:
+                                needs_update |= existing.trajectory_revision != source_revision
+                                existing.trajectory_revision = source_revision
                     except Exception as exc:
                         signal_failures += 1
                         signal_extraction_failed = True
@@ -2621,8 +2693,9 @@ def sync(
                 else:
                     needs_update = True  # mark for dry-run reporting
             elif (
-                with_signals
+                extract
                 and not traj_path.is_file()
+                and not traj_path.is_dir()
                 and (existing.outcome == "unknown" or usage_backfill_needed)
             ):
                 click.echo(
@@ -2675,10 +2748,13 @@ def sync(
         if entry.get("project"):
             record_kwargs["project"] = entry["project"]
 
-        if with_signals and traj_path.is_file() and not dry_run:
+        extract = _wants_signals(with_signals, traj_path)
+        if with_signals is None and not extract and traj_path.is_file():
+            still_writing += 1
+        if extract and traj_path.is_file() and not dry_run:
             try:
                 source_revision = _trajectory_revision(traj_path)
-                result = extract_from_path(traj_path)
+                result = extract_from_path(traj_path, **extract_options)
                 _apply_extract_result_to_kwargs(record_kwargs, result)
                 if source_revision is not None:
                     record_kwargs["trajectory_revision"] = source_revision
@@ -2698,6 +2774,15 @@ def sync(
             imported += 1
 
     if not dry_run:
+        if comparison:
+            from .comparison import link_codex_parents
+
+            linked_ids = link_codex_parents(existing_records + new_records)
+            updated_paths.update(
+                r.trajectory_path
+                for r in existing_records
+                if r.session_id in linked_ids and r.trajectory_path
+            )
         if updated_paths:
             # Rewrite the store to persist in-place mutations on existing_records.
             # Extraction happens outside the lock; three-way merge a final
@@ -2732,6 +2817,8 @@ def sync(
             suffix = "" if signal_failures == 1 else "s"
             parts.append(f"{signal_failures} signal extraction failure{suffix}.")
         click.echo(", ".join(parts))
+    if still_writing:
+        click.echo(f"{still_writing} session(s) written in the last 10 minutes: sync again later.")
 
 
 # Process-level outcomes that trajectory extraction cannot reconstruct.
@@ -2795,6 +2882,9 @@ def regrade(
 
     Process-level outcomes (``failed``, ``violated_policy``) are never
     overwritten — the extractor cannot reconstruct them from a trajectory.
+    A stored ``trajectory_grade`` is not changed either, despite the name.
+    Records whose transcript is missing (including after pruning) are skipped
+    without changing their outcome or other stored fields.
 
     After running this command, the store is updated in place.  Bandit
     posteriors are caller-side; recompute them separately from the corrected
@@ -2834,19 +2924,11 @@ def regrade(
     for rec in candidates:
         traj = Path(rec.trajectory_path) if rec.trajectory_path else None
         if traj is None or not traj.is_file():
-            if rec.outcome in _PROCESS_OUTCOMES or "outcome" in rec.annotated_fields:
-                unchanged += 1
-                continue
             no_trajectory += 1
             if dry_run:
                 click.echo(
-                    f"  no-trajectory: {rec.session_id}  "
-                    f"outcome={rec.outcome}  (would reset to unknown)"
+                    f"  not regraded: transcript missing: {rec.session_id}  outcome={rec.outcome}"
                 )
-            else:
-                rec.outcome = "unknown"
-                mutated.append(rec)
-            regraded += 1
             continue
 
         try:
@@ -2905,7 +2987,7 @@ def regrade(
     verb = "Would regrade" if dry_run else "Regraded"
     parts.append(f"{verb} {regraded} record(s)")
     if no_trajectory:
-        parts.append(f"{no_trajectory} missing trajectory (reset to unknown)")
+        parts.append(f"{no_trajectory} not regraded: transcript missing")
     if unchanged:
         parts.append(f"{unchanged} already correct")
     if errors:
@@ -2963,7 +3045,7 @@ def _load_commit_trailers(path: Path | None) -> dict[str, list[str]] | None:
     if path is None:
         return None
     try:
-        raw = json.loads(path.read_text())
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         raise click.BadParameter(
             f"cannot read JSON from {path}: {e}", param_hint="--commit-trailers"
@@ -3926,7 +4008,13 @@ def stamp_attempt_kind(ctx: click.Context, session_id: str, attempt_kind: str) -
     # store may hold duplicate rows for the same session_id (e.g. if
     # post_session() ran twice), and stamp_attempt_kind is designed to stamp
     # all of them; resolve_session_record_prefix would falsely raise on those.
-    matches = [r for r in records if r.session_id.startswith(session_id)]
+    matches = match_session_id(records, session_id)
+    if not any(r.session_id == session_id for r in matches) and any(
+        r.session_id == session_id for r in store.load_all(include_archives=True)
+    ):
+        raise click.ClickException(
+            f"Session {session_id!r} is in a rotated archive and cannot be stamped."
+        )
     unique_ids = list(dict.fromkeys(r.session_id for r in matches))
     if not unique_ids:
         raise click.ClickException(
@@ -4008,6 +4096,8 @@ def rotate(ctx: click.Context, keep_days: int, dry_run: bool, as_json: bool) -> 
         for month, count in sorted(by_month.items()):
             click.echo(f"  {month}: {count}")
 
+
+cli.add_command(compare)
 
 if __name__ == "__main__":
     sys.exit(main())

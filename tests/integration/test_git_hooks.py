@@ -219,6 +219,31 @@ class TestMasterMainProtection:
         assert result.returncode == 1
         assert "blocked" in result.stdout.lower() or "error" in result.stdout.lower()
 
+    def test_empty_allowlist_still_blocks_master(self, hook_env):
+        """A fresh install has an empty list; the hook must reach its own verdict."""
+        (hook_env / ".git" / "allowed-repos.conf").write_text("ALLOWED_PATTERNS=()\n")
+        result = run_pre_push_hook(
+            hook_env,
+            remote_url="https://github.com/random/repo",
+            ref_info="refs/heads/feature abc123 refs/heads/master def456",
+        )
+        assert result.returncode == 1
+        assert "unbound variable" not in result.stderr
+        assert "blocked" in result.stdout.lower() or "error" in result.stdout.lower()
+
+    @pytest.mark.parametrize("hook", ["pre-commit", "pre-push"])
+    def test_allowlist_loop_accepts_an_empty_list_on_bash_3(self, hook):
+        """macOS ships bash 3.2, where a bare "${A[@]}" on an empty array is an
+        unbound variable under `set -u`. Newer bash accepts it, so running the
+        hook here cannot catch a return to the bare form."""
+        loops = [
+            line
+            for line in (HOOKS_DIR / hook).read_text().splitlines()
+            if line.lstrip().startswith("for ") and "ALLOWED_PATTERNS[@]" in line
+        ]
+        assert loops
+        assert all("${ALLOWED_PATTERNS[@]+" in line for line in loops)
+
     def test_conf_with_exit_cannot_disable_master_protection(self, hook_env):
         """A conf containing `exit 0` must not turn the pre-push guard off."""
         (hook_env / ".git" / "allowed-repos.conf").write_text(

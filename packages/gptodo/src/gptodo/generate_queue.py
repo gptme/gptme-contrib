@@ -396,7 +396,7 @@ class QueueGenerator:
             if len(parts) >= 3 and parts[2].startswith("session"):
                 session_num = parts[2].replace("session", "")
                 # Read first line after title for summary
-                content = latest.read_text()
+                content = latest.read_text(encoding="utf-8")
                 lines = [
                     line
                     for line in content.split("\n")
@@ -609,7 +609,7 @@ class QueueGenerator:
 
         # Write to file
         self.state_dir.mkdir(exist_ok=True)
-        self.work_queue_file.write_text(work_queue_content)
+        self.work_queue_file.write_text(work_queue_content, encoding="utf-8")
 
         print(f"✓ Work queue generated: {self.work_queue_file}")
         print(f"  Current run: {current_run}")

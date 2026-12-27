@@ -113,6 +113,59 @@ def test_codex_custom_exec(code, expected, codex_pr_creation):
         assert prs[0]["value"] == URL
 
 
+_CREATE = '"gh pr create --repo example/project"'
+
+
+@pytest.mark.parametrize(
+    "call,expected",
+    [
+        # Non-literal arguments other than cmd do not change which command ran.
+        (f"{{cmd: {_CREATE}, workdir: dir}}", 1),
+        (f"{{cmd: {_CREATE}, workdir: cfg.repo, yield_time_ms: wait * 2}}", 1),
+        (f'{{workdir: dir, "cmd": {_CREATE}, max_output_tokens: limit(1, 2)}}', 1),
+        (f"{{cmd: {_CREATE}, workdir,}}", 1),
+        (f"{{cmd: command, workdir: dir, cmd: {_CREATE}}}", 0),
+        (f'{{cmd: "ls", workdir: dir, cmd: {_CREATE}}}', 1),
+        # A non-literal cmd, or a cmd hidden in a nested value, earns nothing.
+        ("{cmd: command, workdir: dir}", 0),
+        ("{cmd: `gh pr create --repo example/project`, workdir: dir}", 0),
+        (f"{{env: [dir, cmd, {_CREATE}], cmd: command}}", 0),
+        (f"{{env: `, cmd: {_CREATE}, `, workdir: dir}}", 0),
+        # A later cmd, a spread or a computed key can replace the literal one.
+        (f"{{cmd: {_CREATE}, workdir: dir, cmd: command}}", 0),
+        (f'{{cmd: {_CREATE}, workdir: dir, cmd: "ls"}}', 0),
+        (f"{{cmd: {_CREATE}, ...opts}}", 0),
+        (f"{{cmd: {_CREATE}, [key]: command}}", 0),
+        (f"{{cmd: {_CREATE}, workdir: dir, cmd}}", 0),
+        # A commented-out cmd did not run.
+        (f'{{cmd: "gh pr view 42", workdir: dir // , cmd: {_CREATE}\n}}', 0),
+        (f'{{cmd: "gh pr view 42", workdir: dir /* , cmd: {_CREATE} */}}', 0),
+        (f'{{cmd: {_CREATE}, w: /"/, cmd: "ls", z: /"/}}', 0),
+        (f'{{cmd: "ls", w: `"${{`, cmd: {_CREATE}, x: `}}"`}}', 0),
+        (f'{{cmd: {_CREATE}, workdir: "https://example.com", yield_time_ms: wait}}', 1),
+        ("{cmd: 'gh pr create --repo example/project', workdir: dir}", 0),
+    ],
+)
+def test_codex_custom_exec_non_literal_arguments(call, expected, codex_pr_creation):
+    codex_pr_creation[0]["payload"] = {
+        "type": "custom_tool_call",
+        "name": "exec",
+        "call_id": "create",
+        "input": f'const dir = "/repo";\nconst r = await tools.exec_command({call});\ntext(r);',
+    }
+    codex_pr_creation[1]["payload"].update(
+        type="custom_tool_call_output",
+        output=[
+            {
+                "type": "input_text",
+                "text": "Script completed\nWall time 0.1 seconds\nOutput:\n"
+                + json.dumps({"output": URL, "exit_code": 0}),
+            }
+        ],
+    )
+    assert len(_prs(extract_signals_codex(codex_pr_creation))) == expected
+
+
 @pytest.mark.parametrize(
     "output",
     [

@@ -38,7 +38,6 @@ on Linux and macOS. It copes with the ways harnesses write their logs:
 from __future__ import annotations
 
 import fnmatch as _fnmatch
-import json
 import os
 import re
 import stat as _stat
@@ -47,6 +46,8 @@ from collections.abc import Callable, Iterator, MutableMapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from gptme_sessions.trajectory import parse_trajectory
 
 from .event import AgentEvent
 from .extractors import EXTRACTORS, Extractor
@@ -722,11 +723,12 @@ class Follower:
                 if b'"session_meta"' not in line and b'"turn_context"' not in line:
                     continue
                 try:
-                    rec = json.loads(line)
+                    records = parse_trajectory(path, data=line)
                 except ValueError:
                     continue
-                if isinstance(rec, dict) and rec.get("type") in ("session_meta", "turn_context"):
-                    ex.feed(rec)
+                for rec in records:
+                    if rec.get("type") in ("session_meta", "turn_context"):
+                        ex.feed(rec)
 
     def _read(self, f: _File) -> list[AgentEvent]:
         try:
@@ -757,10 +759,10 @@ class Follower:
             if not line.strip():
                 continue
             try:
-                rec = json.loads(line)
+                records = parse_trajectory(f.path, data=line)
             except ValueError:
                 continue
-            if isinstance(rec, dict):
+            for rec in records:
                 events += ex.feed(rec)
 
         if f.skip_until:

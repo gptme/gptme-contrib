@@ -284,7 +284,9 @@ class ProjectMonitoringRun(BaseRunLoop):
 
                 with locked_state_file(state_file):
                     last_check = (
-                        state_file.read_text().strip() if state_file.exists() else ""
+                        state_file.read_text(encoding="utf-8").strip()
+                        if state_file.exists()
+                        else ""
                     )
                     if updated_at <= last_check:
                         continue
@@ -378,7 +380,9 @@ class ProjectMonitoringRun(BaseRunLoop):
                 if state_file.exists():
                     prev_failures = [
                         int(line.strip())
-                        for line in state_file.read_text().strip().split("\n")
+                        for line in state_file.read_text(encoding="utf-8")
+                        .strip()
+                        .split("\n")
                         if line.strip()
                     ]
 
@@ -865,13 +869,13 @@ class ProjectMonitoringRun(BaseRunLoop):
 
             # Exclusive lock serializes concurrent sessions on this PR's state.
             # flock is released automatically when the file handle is closed.
-            with open(lock_file, "w") as lf:
+            with open(lock_file, "w", encoding="utf-8") as lf:
                 if _fcntl is not None:
                     _fcntl.flock(lf, _fcntl.LOCK_EX)
 
                 # Check previous comment state
                 if state_file.exists():
-                    state_data = state_file.read_text().strip().split()
+                    state_data = state_file.read_text(encoding="utf-8").strip().split()
                     if len(state_data) >= 3:
                         prev_type, prev_time, pr_updated = (
                             state_data[0],
@@ -888,7 +892,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                                 )
                                 # Update state to avoid repeated checks
                                 state_file.write_text(
-                                    f"{comment_type} {datetime.now().isoformat()} {current_updated}"
+                                    f"{comment_type} {datetime.now().isoformat()} {current_updated}",
+                                    encoding="utf-8",
                                 )
                                 return False
 
@@ -896,7 +901,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                                 f"PR {repo}#{pr_number} updated since last comment"
                             )
                             state_file.write_text(
-                                f"{comment_type} {datetime.now().isoformat()} {current_updated}"
+                                f"{comment_type} {datetime.now().isoformat()} {current_updated}",
+                                encoding="utf-8",
                             )
                             return True
 
@@ -906,7 +912,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                                 f"Comment type changed for {repo}#{pr_number}: {prev_type} -> {comment_type}"
                             )
                             state_file.write_text(
-                                f"{comment_type} {datetime.now().isoformat()} {current_updated}"
+                                f"{comment_type} {datetime.now().isoformat()} {current_updated}",
+                                encoding="utf-8",
                             )
                             return True
 
@@ -918,7 +925,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                                 f"Comment stale for {repo}#{pr_number} (age: {age})"
                             )
                             state_file.write_text(
-                                f"{comment_type} {datetime.now().isoformat()} {current_updated}"
+                                f"{comment_type} {datetime.now().isoformat()} {current_updated}",
+                                encoding="utf-8",
                             )
                             return True
 
@@ -931,7 +939,8 @@ class ProjectMonitoringRun(BaseRunLoop):
                 # No previous comment: post it (Rule 0)
                 self.logger.info(f"First comment for {repo}#{pr_number}")
                 state_file.write_text(
-                    f"{comment_type} {datetime.now().isoformat()} {current_updated}"
+                    f"{comment_type} {datetime.now().isoformat()} {current_updated}",
+                    encoding="utf-8",
                 )
                 return True
 
@@ -1217,7 +1226,9 @@ class ProjectMonitoringRun(BaseRunLoop):
                 if state_file.exists():
                     prev_issues = [
                         int(line.strip())
-                        for line in state_file.read_text().strip().split("\n")
+                        for line in state_file.read_text(encoding="utf-8")
+                        .strip()
+                        .split("\n")
                         if line.strip()
                     ]
 
@@ -1296,7 +1307,7 @@ class ProjectMonitoringRun(BaseRunLoop):
                 # watermark: re-emit it exactly once, then record one.
                 prev_notifications: dict[str, str | None] = {}
                 if state_file.exists():
-                    for raw in state_file.read_text().splitlines():
+                    for raw in state_file.read_text(encoding="utf-8").splitlines():
                         if not raw.strip():
                             continue
                         if "\t" in raw:
@@ -1403,10 +1414,12 @@ class ProjectMonitoringRun(BaseRunLoop):
             failed_notifications = []
             for f in notifications_dir.glob("*.json"):
                 try:
-                    data = json.loads(f.read_text())
+                    data = json.loads(f.read_text(encoding="utf-8"))
+                    if not isinstance(data, dict):
+                        continue
                     if not data.get("processed", True) and data.get("error"):
                         failed_notifications.append((f, data))
-                except (OSError, json.JSONDecodeError):
+                except (OSError, ValueError):  # JSON and UTF-8 decode errors
                     continue
 
             if not failed_notifications:

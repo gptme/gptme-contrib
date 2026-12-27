@@ -24,7 +24,7 @@ Run the command.
 
 def _write_lesson(path: Path, title: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(LESSON_TEMPLATE.format(title=title))
+    path.write_text(LESSON_TEMPLATE.format(title=title), encoding="utf-8")
 
 
 def test_load_metrics_supports_current_network_format(tmp_path: Path) -> None:

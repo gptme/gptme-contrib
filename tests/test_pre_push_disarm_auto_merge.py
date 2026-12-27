@@ -216,7 +216,9 @@ REDRAFT = "pr ready 42 --undo --repo gptme/gptme"
 
 def _redraft_env(tmp_path: Path, **fake: str) -> dict[str, str]:
     env = {**_fake_gh(tmp_path), "ARMED_BY": "", "OWN_READY": "true", **fake}
-    Path(env["GIT_CONFIG_GLOBAL"]).write_text("[pre-push]\n\tredraftOwnPr = true\n")
+    Path(env["GIT_CONFIG_GLOBAL"]).write_text(
+        "[pre-push]\n\tredraftOwnPr = true\n", encoding="utf-8"
+    )
     return env
 
 

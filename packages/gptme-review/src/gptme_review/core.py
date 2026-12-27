@@ -168,7 +168,7 @@ def subscription_model_available(model: str, quota_dir: Path | None = None) -> b
     for name in route["legacy_markers"]:
         marker = state_dir / str(name)
         try:
-            until = datetime.fromisoformat(marker.read_text().strip())
+            until = datetime.fromisoformat(marker.read_text(encoding="utf-8").strip())
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
@@ -4793,7 +4793,7 @@ def build_agent_context(repo: str, diff: str, checkout: Path | None) -> str:
                 full = (checkout / path).resolve()
                 if not full.is_relative_to(checkout.resolve()) or not full.is_file():
                     continue
-                text = full.read_text(errors="replace")
+                text = full.read_text(errors="replace", encoding="utf-8")
             except (OSError, RuntimeError):
                 continue
             heading = f"### Current contents of `{path}`\n\n```\n"

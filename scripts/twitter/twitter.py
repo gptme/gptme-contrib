@@ -169,7 +169,7 @@ def daily_read_limit() -> int:
 def _read_day_state() -> tuple[int, set[str]]:
     """Today's billable units and the resource keys already charged today."""
     try:
-        doc = json.loads(_read_counter_path().read_text())
+        doc = json.loads(_read_counter_path().read_text(encoding="utf-8"))
         seen = doc.get("seen")
         return int(doc.get("reads", 0)), set(seen) if isinstance(seen, list) else set()
     except (OSError, ValueError, AttributeError, TypeError):
@@ -183,7 +183,7 @@ def daily_reads_used() -> int:
 def _read_day_breakdown() -> dict[str, int]:
     """Today's charged units per "<lane> <route>" (empty for old counters)."""
     try:
-        by = json.loads(_read_counter_path().read_text()).get("by")
+        by = json.loads(_read_counter_path().read_text(encoding="utf-8")).get("by")
         return {str(k): int(v) for k, v in by.items()} if isinstance(by, dict) else {}
     except (OSError, ValueError, AttributeError, TypeError):
         return {}
@@ -261,7 +261,7 @@ def install_read_meter() -> None:
         budget = _READ_BUDGET.get()
         account = budget[1] if budget is not None else current_account()
         lock_path = directory / f".{account or 'default'}.lock"
-        with open(lock_path, "a+") as lock:
+        with open(lock_path, "a+", encoding="utf-8") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             used = daily_reads_used()
             limit = daily_read_limit()
@@ -296,7 +296,8 @@ def install_read_meter() -> None:
                     by[attr] = by.get(attr, 0) + n
                 pending = path.with_suffix(".json.tmp")
                 pending.write_text(
-                    json.dumps({"reads": used + n, "seen": sorted(seen), "by": by})
+                    json.dumps({"reads": used + n, "seen": sorted(seen), "by": by}),
+                    encoding="utf-8",
                 )
                 os.replace(pending, path)
             return response
@@ -458,7 +459,7 @@ def _wait_for_callback_file(path: Path, timeout: int) -> tuple[str | None, str |
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            raw = path.read_text().strip()
+            raw = path.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             raw = ""
         if raw:
@@ -1198,7 +1199,7 @@ def _post_dedup_gate(key: str, force: bool):
     """
     POST_DEDUP_DIR.mkdir(parents=True, exist_ok=True)
     marker = POST_DEDUP_DIR / f"{key}.posted"
-    with open(POST_DEDUP_DIR / f"{key}.lock", "w") as lock:
+    with open(POST_DEDUP_DIR / f"{key}.lock", "w", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             recent = (

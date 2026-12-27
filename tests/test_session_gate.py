@@ -97,6 +97,40 @@ def test_max_interval_triggers(tmp_path: Path) -> None:
     assert state["last_reasons"] == ["max-interval"]
 
 
+def test_daily_timer_a_moment_early_still_runs(tmp_path: Path) -> None:
+    """A daily timer drifts by seconds; the day must not be skipped for that."""
+    write_state(
+        tmp_path,
+        last_allowed_at=(
+            datetime.now(UTC) - timedelta(hours=24) + timedelta(seconds=30)
+        ).isoformat(),
+    )
+
+    assert run_gate(tmp_path, "--max-interval-hours", "24") == session_gate.RUN
+    state = json.loads((tmp_path / "state" / "session-gate.json").read_text())
+    assert state["last_reasons"] == ["max-interval"]
+
+
+def test_half_an_hour_before_the_interval_still_skips(tmp_path: Path) -> None:
+    write_state(
+        tmp_path,
+        last_allowed_at=(
+            datetime.now(UTC) - timedelta(hours=23, minutes=30)
+        ).isoformat(),
+    )
+
+    assert run_gate(tmp_path, "--max-interval-hours", "24") == session_gate.SKIP
+
+
+def test_five_minute_timer_does_not_run_a_tick_early(tmp_path: Path) -> None:
+    write_state(
+        tmp_path,
+        last_allowed_at=(datetime.now(UTC) - timedelta(minutes=55)).isoformat(),
+    )
+
+    assert run_gate(tmp_path, "--max-interval-hours", "1") == session_gate.SKIP
+
+
 def test_absolute_inbox_path_does_not_crash(tmp_path: Path) -> None:
     # Regression: path.relative_to(workspace) raises ValueError for absolute paths
     # outside the workspace — must fall back to str(path) instead.

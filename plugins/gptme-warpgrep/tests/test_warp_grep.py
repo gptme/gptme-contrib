@@ -1,11 +1,14 @@
 """Tests for warp-grep plugin."""
 
+from unittest.mock import patch
+
 from gptme_warp_grep.tools.warp_grep import (
     LocalProvider,
     format_analyse_tree,
     format_tool_result,
     format_turn_message,
     parse_tool_calls,
+    warp_grep_search,
 )
 
 
@@ -114,6 +117,19 @@ class TestFormatFunctions:
         assert "  - [F] main.py" in result
         assert "  - [D] utils" in result
 
+    def test_format_analyse_tree_error(self):
+        entries = [
+            {
+                "name": ".",
+                "path": ".",
+                "type": "error",
+                "depth": 0,
+                "error": "Invalid regex pattern: unterminated character set at position 0",
+            }
+        ]
+        result = format_analyse_tree(entries)
+        assert "Invalid regex pattern" in result
+
 
 class TestLocalProvider:
     """Tests for LocalProvider."""
@@ -167,6 +183,37 @@ class TestLocalProvider:
         assert "src" in names
         assert "tests" in names
         assert "README.md" in names
+
+    def test_analyse_invalid_regex_pattern(self, tmp_path):
+        (tmp_path / "main.py").write_text("# main")
+        provider = LocalProvider(tmp_path)
+        entries = provider.analyse(".", pattern="[unclosed")
+        assert len(entries) == 1
+        assert entries[0]["type"] == "error"
+        assert "invalid regex" in entries[0]["error"].lower()
+
+    def test_search_loop_handles_invalid_analyse_regex(self, tmp_path):
+        (tmp_path / "app.py").write_text("def hello():\n    return 1\n")
+        responses = [
+            '<tool_call>analyse . "[unclosed"</tool_call>',
+            "<tool_call>finish app.py:1-2</tool_call>",
+        ]
+        seen_messages: list[list[dict]] = []
+
+        def fake_call_morph_api(messages, api_key):
+            seen_messages.append(list(messages))
+            return responses.pop(0)
+
+        with patch(
+            "gptme_warp_grep.tools.warp_grep._call_morph_api",
+            side_effect=fake_call_morph_api,
+        ):
+            results = warp_grep_search("find hello", repo_root=tmp_path, api_key="test")
+
+        assert len(results) == 1
+        assert results[0].path == "app.py"
+        assert len(seen_messages) == 2
+        assert "invalid regex" in seen_messages[1][-1]["content"].lower()
 
 
 class TestSecurityPathTraversal:

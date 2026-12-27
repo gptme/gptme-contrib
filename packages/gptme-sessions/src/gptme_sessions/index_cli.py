@@ -14,9 +14,10 @@ from typing import Any
 
 import click
 
-from . import session_index
+from . import lineage, session_index
 from .discovery import ROOT_ENV_HELP, parse_root_specs
 from .github_refs import ACTION_RANK, parse_ref
+from .config import load_config
 from .search import strip_controls as _safe
 from .session_index import SessionIndexError
 
@@ -53,6 +54,27 @@ def records_missing(exc: ModuleNotFoundError) -> bool:
     )
 
 
+def run_options(command: Any) -> Any:
+    """``--kind`` and ``--no-subagents``, for commands that report on sessions."""
+    command = click.option(
+        "--subagents/--no-subagents",
+        default=True,
+        show_default=True,
+        help="Include sessions that another session started",
+    )(command)
+    return click.option(
+        "--kind",
+        "kinds",
+        multiple=True,
+        type=click.Choice([*lineage.KINDS, "all"]),
+        help="Only this kind of run; repeatable (default: all but eval)",
+    )(command)
+
+
+def chosen_kinds(kinds: tuple[str, ...]) -> tuple[str, ...] | None:
+    return lineage.KINDS if "all" in kinds else kinds or None
+
+
 @click.command("index")
 @click.option("--rebuild", is_flag=True, help="Discard the index and build it from scratch")
 @click.option("--days", type=click.IntRange(min=0), default=None, help="Only the last N days")
@@ -71,7 +93,8 @@ def records_missing(exc: ModuleNotFoundError) -> bool:
     multiple=True,
     type=click.Path(exists=True, file_okay=False, path_type=Path),
     help="Directory of sealed bundles (from 'seal --out'); repeatable. A transcript that "
-    "left the disk but sits verified in a bundle stays searchable instead of being dropped",
+    "left the disk but sits verified in a bundle stays searchable instead of being dropped. "
+    "Added to 'archives' in the config file",
 )
 @click.pass_context
 def index_command(
@@ -92,6 +115,8 @@ def index_command(
         roots = parse_root_specs(root_specs)
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--root") from exc
+    config = load_config()
+    archives = tuple(dict.fromkeys([*archives, *config.archives]))
     records: Any = None
     try:
         from .store import SessionStore
@@ -314,6 +339,9 @@ def schema_command(as_json: bool) -> None:
             click.echo("  e.g. " + _safe(json.dumps(shown, ensure_ascii=False)))
         click.echo()
     click.echo("turns_fts.rowid = turns.id; a citation is <session_id>:<seq>.")
+    click.echo(
+        "sessions also holds evals (kind) and subagents (parent_reason); filter them in counts."
+    )
     click.echo("For an id prefix use GLOB 'abc*' (indexed), not LIKE 'abc%'.")
 
 
@@ -390,6 +418,7 @@ def _gh_head_branch(repo: str, number: int) -> tuple[str, str] | None:
 @click.option(
     "--gh", "use_gh", is_flag=True, help="Query gh for the PR head branch to match pushed rows"
 )
+@run_options
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
 def refs_command(
     ref: str | None,
@@ -397,11 +426,18 @@ def refs_command(
     since: str | None,
     min_action: str | None,
     use_gh: bool,
+    kinds: tuple[str, ...],
+    subagents: bool,
     as_json: bool,
 ) -> None:
-    """Reverse lookup: which sessions touched a GitHub PR/issue, or what one session touched."""
+    """Reverse lookup: which sessions touched a GitHub PR/issue, or what one session touched.
+
+    Eval runs are left out unless --kind asks for them.
+    """
     if bool(ref) == bool(session_id):
         raise click.UsageError("Provide either REF (e.g. owner/repo#123) or --session ID.")
+    if session_id is not None and (kinds or not subagents):
+        raise click.UsageError("--kind and --no-subagents choose sessions for a REF")
 
     min_act = min_action.lower() if min_action else None
     since_iso = _parse_since(since)
@@ -442,7 +478,12 @@ def refs_command(
     head_branch: str | None = None
     try:
         res = session_index.refs_for(
-            ref, since=since_iso, min_action=min_act, head_branch=head_branch
+            ref,
+            since=since_iso,
+            min_action=min_act,
+            head_branch=head_branch,
+            kinds=chosen_kinds(kinds),
+            subagents=subagents,
         )
         if use_gh:
             head = _gh_head_branch(parsed.repo, parsed.number)
@@ -454,6 +495,8 @@ def refs_command(
                     min_action=min_act,
                     head_branch=head_branch,
                     head_repo=head_repo,
+                    kinds=chosen_kinds(kinds),
+                    subagents=subagents,
                 )
     except SessionIndexError as exc:
         raise click.ClickException(_safe(str(exc)))
@@ -493,6 +536,10 @@ def refs_command(
                 parts.append(f"outcome={s.outcome}")
             if s.cost_usd is not None:
                 parts.append(f"${s.cost_usd:.3f}")
+            if s.kind in ("eval", "test"):
+                parts.append(s.kind)
+            if s.parent_session_id:
+                parts.append(f"parent={s.parent_session_id}")
             click.echo(_safe("  ".join(parts)))
             if s.resume:
                 click.echo(_safe(f"  resume: {s.resume}"))

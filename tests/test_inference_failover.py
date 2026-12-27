@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from fleet_vitals import inference_status_from_path  # noqa: E402
-from inference_failover import LOGIN_EXPIRED, prework_auth_failure  # noqa: E402
+from inference_failover import LOGIN_EXPIRED, main, prework_auth_failure  # noqa: E402
 
 INIT = json.dumps({"type": "system", "subtype": "init"})
 ERROR = {"type": "result", "is_error": True, "error": "authentication_failed"}
@@ -35,6 +35,18 @@ def test_expired_before_json() -> None:
     assert not prework_auth_failure([], LOGIN_EXPIRED, 124)
     assert not prework_auth_failure([], LOGIN_EXPIRED, 0)
     assert not prework_auth_failure([], "usage limit", 1)
+
+
+def test_output_cut_inside_a_character_still_fails_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stream, stderr = tmp_path / "stream", tmp_path / "stderr"
+    refused = json.dumps(dict(ERROR, result=LOGIN_EXPIRED + " X"))
+    stream.write_bytes(refused.encode().replace(b" X", b" \xe2\x80"))
+    stderr.write_bytes(b"\xe2\x80")
+    args = ["--stream", str(stream), "--stderr", str(stderr), "--exit-code", "1"]
+    monkeypatch.setattr(sys, "argv", ["inference_failover.py", *args])
+    assert main() == 0
 
 
 def test_result_repeats_the_refusal_without_a_code() -> None:

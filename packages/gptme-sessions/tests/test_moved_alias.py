@@ -21,7 +21,8 @@ def _records_dir() -> Path:
 
 def test_moved_set_matches_the_records_package() -> None:
     on_disk = {p.stem for p in _records_dir().glob("*.py")} - {"__init__"}
-    assert on_disk == set(_moved.MOVED)
+    # New records-only modules never had a gptme_sessions import path.
+    assert on_disk == set(_moved.MOVED) | {"codex_prs"}
     left_behind = {p.stem for p in Path(gptme_sessions.__file__).parent.glob("*.py")}
     assert not left_behind & _moved.MOVED
 
@@ -69,7 +70,7 @@ def test_sibling_fallback_requires_the_checkout_layout(tmp_path: Path, monkeypat
     """
     module = tmp_path / "deps" / "vendor" / "gptme_sessions" / "_moved.py"
     module.parent.mkdir(parents=True)
-    module.write_text(Path(_moved.__file__).read_text())
+    module.write_text(Path(_moved.__file__).read_text(encoding="utf-8"), encoding="utf-8")
 
     # The trap: parents[3] is tmp_path, and it holds a plausible records tree.
     trap = tmp_path / "gptme-session-records" / "src" / "gptme_session_records"

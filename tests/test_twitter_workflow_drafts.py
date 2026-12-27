@@ -230,7 +230,7 @@ def _write_markdown_draft(
     if in_reply_to is not None:
         frontmatter.append(f'in_reply_to: "{in_reply_to}"')
     frontmatter.extend(["---", "", body])
-    path.write_text("\n".join(frontmatter) + "\n")
+    path.write_text("\n".join(frontmatter) + "\n", encoding="utf-8")
 
 
 def test_tweet_draft_loads_markdown_frontmatter_body_as_text(

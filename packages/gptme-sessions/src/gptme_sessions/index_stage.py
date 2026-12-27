@@ -1,12 +1,13 @@
 """The file a rebuild is written to, beside the index it will replace.
 
-See ``session_index._open_build_writer``, which decides when to use one.
+See :func:`open_build_writer`, which decides when to use one.
 """
 
 from __future__ import annotations
 
 import os
 import sqlite3
+from collections.abc import Callable, Sequence
 from contextlib import closing, suppress
 from pathlib import Path
 
@@ -131,3 +132,54 @@ def publish(conn: sqlite3.Connection, stage: Path, path: Path) -> None:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
+
+
+def open_build_writer(
+    path: Path, rebuild: bool, sealing: bool = False, empty_dirs: Sequence[Path] = ()
+) -> tuple[sqlite3.Connection, int, Callable[[], None]]:
+    """Open the index for a build; caller holds the writer lock.
+
+    Returns the connection, the number of carried archived sessions and a
+    ``publish`` callable to run once the build is complete.
+
+    A rebuild or version change is built in a file beside the index and swapped
+    in by ``publish``, so the old index keeps answering search, read and sql for
+    the whole build. That costs the disk space of two indexes meanwhile. A run
+    that stopped part-way leaves the file; the next run continues it, unless the
+    old index has archived sessions the unfinished one lacks. ``rebuild`` always
+    starts over.
+    """
+    stage = path.with_name(path.name + session_index.STAGE_SUFFIX)
+    carry = stage.with_name(stage.name + archived_rows.CARRY_SUFFIX)
+    if not path.exists():
+        recover(stage, path)
+    if not path.exists():
+        return (
+            *session_index._open_writer_counting(path, rebuild, sealing, empty_dirs),
+            lambda: None,
+        )
+    session_index._sweep_stale_probes(path)
+    session_index._sweep_stale_probes(stage)
+    version = session_index._existing_version(path)
+    resume = False
+    if stage.exists():
+        resume = not rebuild and can_continue(stage, path)
+        if not resume:
+            discard(stage)
+            session_index._remove_db(carry)
+            rebuild = True  # the build that was asked for never finished: start over
+    if not (rebuild or version != session_index.INDEX_VERSION or resume):
+        return (
+            *session_index._open_writer_counting(path, rebuild, sealing, empty_dirs),
+            lambda: None,
+        )
+    # An index parked by an older release and never restored duplicates this one.
+    archived_rows.drop_stale_carry(path, path.with_name(path.name + archived_rows.CARRY_SUFFIX))
+    if not resume:
+        session_index._remove_db(carry)
+        archived_rows.park(path, carry, sealing=sealing, empty_dirs=empty_dirs, keep=True)
+    conn, carried = session_index._connect_writer(stage, not resume, carry)
+    if not resume:
+        mark_ready(conn)
+
+    return conn, carried, lambda: publish(conn, stage, path)

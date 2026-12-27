@@ -9,7 +9,7 @@ from gptme_review import core
 
 def _write_config(path: Path, env: dict[str, str]) -> Path:
     body = "[env]\n" + "".join(f'{k} = "{v}"\n' for k, v in env.items())
-    path.write_text(body)
+    path.write_text(body, encoding="utf-8")
     return path
 
 

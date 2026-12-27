@@ -60,7 +60,7 @@ class RunLoopLock:
             pid = os.getpid()
             # Try to get script name from process
             try:
-                with open(f"/proc/{pid}/cmdline") as f:
+                with open(f"/proc/{pid}/cmdline", encoding="utf-8") as f:
                     cmdline = f.read().split("\0")
                     script_name = Path(cmdline[0]).name if cmdline else "python"
             except Exception:
@@ -71,7 +71,7 @@ class RunLoopLock:
             log_entry = f"{timestamp}|{action}|{pid}|{self.lock_name}|{script_name}|{description}\n"
 
             # Append to history file
-            with open(self.HISTORY_FILE, "a") as f:
+            with open(self.HISTORY_FILE, "a", encoding="utf-8") as f:
                 f.write(log_entry)
         except Exception as e:
             # Don't fail lock operation if history logging fails

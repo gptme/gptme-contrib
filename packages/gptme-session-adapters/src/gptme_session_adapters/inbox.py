@@ -216,7 +216,7 @@ def _read_record(path: Path) -> tuple[dict | None, bool]:
     """A JSON-object file written by someone else: (record, exists). An
     existing but unreadable or non-object file is (None, True)."""
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None, False
     except (OSError, ValueError):
@@ -256,9 +256,11 @@ def drain(harness: str, session_id: str, *, via: str) -> list[dict]:
     for f in sorted(box.glob("*.json")):
         now = time.time()
         try:
-            text = f.read_text()
+            text = f.read_text(encoding="utf-8")
         except OSError:
             continue  # not a readable file (a directory, permissions): skip it
+        except UnicodeDecodeError:
+            text = ""  # not UTF-8: "unreadable", so it is rejected after the grace
         problem = _message_problem(text)
         if problem == "unreadable" and now - _mtime(f) < UNREADABLE_GRACE_S:
             continue  # may be mid-write by a non-atomic writer: retry later
@@ -300,8 +302,8 @@ def pending(harness: str, session_id: str) -> list[dict]:
     out = []
     for f in sorted(box.glob("*.json")) if box.is_dir() else []:
         try:
-            text = f.read_text()
-        except OSError:
+            text = f.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
             continue
         if _message_problem(text) is None:
             out.append(json.loads(text))

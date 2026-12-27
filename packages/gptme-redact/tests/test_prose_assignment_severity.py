@@ -1,4 +1,4 @@
-"""Prose that merely mentions a key or token must not fail-close outbound (#2202).
+"""Recognizable prose values avoid false outbound blocks (#2202).
 
 The unquoted secret_assignment branch accepts any non-space run after
 ``key:``/``token =``/``KEY=``. Status reports routinely say things like
@@ -9,6 +9,7 @@ never leak a tail, but they no longer reach the CRITICAL gate that
 
 import pytest
 from redact import Severity, redact
+from redact.cli import main
 
 PROSE = [
     "Closed 3 positions at 0.06/token = -$12.34 total",
@@ -146,3 +147,78 @@ def test_short_value_overlapping_literal_stays_critical():
     # A Layer-1 literal is CRITICAL regardless of the assignment downgrade.
     result = redact("token: abc12", literals=["abc12"])
     assert result.blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # A gptme PR title that blocked a weekly digest from being published.
+        "refuse a secret file named behind key=, @ or <",
+        "drop `token=`, keep the rest",
+        "the flag (password=) is gone",
+        "it reads api_key=.",
+    ],
+)
+def test_punctuation_after_a_bare_name_does_not_block(text):
+    result = redact(text, literals=[])
+    assert not result.blocked
+    assert {f.severity for f in result.findings} == {Severity.HIGH}
+
+
+@pytest.mark.parametrize("text", ["token=,.", "password=;"])
+def test_punctuation_only_value_is_masked_but_does_not_block(text):
+    # Even a value that is nothing but one or two closing marks is found and
+    # masked in the output; it only stops failing the whole post.
+    result = redact(text, literals=[])
+    assert not result.blocked
+    assert {f.severity for f in result.findings} == {Severity.HIGH}
+    assert result.redacted == text.split("=", 1)[0] + "=[REDACTED:secret_assignment]"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "password=,x",
+        "password=,;.",
+        "password=!!",
+        "TOKEN=x",
+        'password=","',
+        "key=,,,",
+        "key=,,'",
+        # The match ends at the quote; the rest of the value is right behind it.
+        'DB_PASSWORD=)"]Zq8xK2mPv7Lw4RtY',
+        "DB_PASSWORD=,'}Zq8xK2mPv7Lw4RtY",
+    ],
+)
+def test_other_short_tight_values_still_block(text):
+    assert redact(text, literals=[]).blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Exact trailing-punctuation examples from the review of this change.
+        "api_key=q8Zp2Rt9x,",
+        "password=Sup3rS3cret)",
+        "password=Abc123.",
+        "password=Abc123)",
+    ],
+)
+@pytest.mark.parametrize("suffix", ["", " ", "\n"])
+def test_credential_with_trailing_punctuation_still_blocks(
+    text, suffix, tmp_path, capsys
+):
+    text += suffix
+    result = redact(text, literals=[])
+    assert result.blocked
+    assert any(f.severity == Severity.CRITICAL for f in result.findings)
+    name = text.split("=", 1)[0]
+    assert result.redacted == name + "=[REDACTED:secret_assignment]" + suffix
+
+    # Exercise the actual publication CLI too: blocked input emits no artifact.
+    source = tmp_path / "input.txt"
+    source.write_text(text)
+    assert main([str(source), "--no-env-secrets"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "artifact blocked" in captured.err

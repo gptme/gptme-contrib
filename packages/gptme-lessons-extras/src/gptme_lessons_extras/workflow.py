@@ -119,7 +119,7 @@ def validate_lesson(lesson_path: Path) -> tuple[bool, list[str]]:
     if not lesson_path.exists():
         return False, [f"File not found: {lesson_path}"]
 
-    content = lesson_path.read_text()
+    content = lesson_path.read_text(encoding="utf-8")
 
     # Check for YAML frontmatter
     if not content.startswith("---\n"):
@@ -186,7 +186,7 @@ def create_from_failure_log(log_file: Path) -> str | None:
         return None
 
     # Read last 100 lines of log
-    with open(log_file) as f:
+    with open(log_file, encoding="utf-8") as f:
         lines = f.readlines()
         relevant_lines = lines[-100:]
 
@@ -232,7 +232,7 @@ def main():
         """Create new lesson from template."""
         lesson = create_lesson_from_template(title, category)
         if output:
-            Path(output).write_text(lesson)
+            Path(output).write_text(lesson, encoding="utf-8")
             print(f"Created lesson template: {output}")
         else:
             print(lesson)
@@ -250,7 +250,7 @@ def main():
         lesson = create_from_failure_log(Path(log_file))
         if lesson:
             if output:
-                Path(output).write_text(lesson)
+                Path(output).write_text(lesson, encoding="utf-8")
                 print(f"Created lesson from failure log: {output}")
             else:
                 print(lesson)

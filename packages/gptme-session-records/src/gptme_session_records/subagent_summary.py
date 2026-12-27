@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable
 
+from .gptme_tool_calls import message_calls
+
 # ---------------------------------------------------------------------------
 # read-only vs acting classifier (ported from the 2026-09-10 analysis)
 # ---------------------------------------------------------------------------
@@ -39,7 +41,7 @@ _STRONG_RE = re.compile(
   | gh\s+(pr\s+(create|merge|close|edit|comment|review|ready|checkout)
           | issue\s+(create|close|edit|comment|reopen|transfer)
           | release\s+create
-          | api\b(?![^|;\n]*-X\s*GET)(?=[^|;\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--method\s*(?:POST|PUT|PATCH|DELETE)|\s-[fF]\s|--input\b)))
+          | api\b(?!\s+graphql\b)(?![^|;\n]*-X\s*GET)(?=[^|;\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--method\s*(?:POST|PUT|PATCH|DELETE)|\s-[fF]\s|--input\b)))
   | gptodo\s+(edit|add|set|new|create|archive|generate-queue)
   | (?:\S*/)?coordination\s+work-(claim|complete) | (?:\S*/)?claim-github-issue\.py | (?:\S*/)?vent\.py
   | (?:\S*/)?schedule-recheck\.sh | (?:\S*/)?[\w-]*remember\.py | gptme-util\s+memory\s+(save|supersede)
@@ -51,6 +53,9 @@ _STRONG_RE = re.compile(
   | agent-msg\s+send | gptmail\s+\S*\s*send
 )"""
 )
+_GH_GRAPHQL_RE = re.compile(_SEG + r"gh\s+api\s+graphql\b")
+_GH_GRAPHQL_ANY_RE = re.compile(r"\bgh\s+api\s+graphql\b")
+_GRAPHQL_READ_RE = re.compile(r"(?:\s|\#[^\n]*\n)*(?:query\b|\{|fragment\b)")
 # Ignore assignment stubs such as ``os.makedirs=lambda *a, **k: None``
 # (production false positive, 2026-12-03). Keep references: map/partial can
 # invoke these functions without a call immediately after their names.
@@ -67,6 +72,14 @@ _FILEOPS_RE = re.compile(
 _DEVNULL_CAT_RE = re.compile(r"\bcat\s*>>?\s*/dev/null(?![\w./-])")
 _DOWNLOAD_RE = re.compile(r"\bcurl\s[^|;]*\s(?:-o|--output)\s+(\S+)|\bwget\s[^|;]*\s-O\s+(\S+)")
 _QUOTED_RE = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"")
+# A quoted ``query=`` value, a GraphQL document given in the command itself
+# (group 1 or 2), is matched first so its closing quote cannot open the next match.
+_QUOTED_OR_QUERY_RE = re.compile(
+    r"""\bquery=(?:'([^']*)'|"((?:[^"\\]|\\.)*)")|'[^'\n]*'|"[^"\n]*\""""
+)
+# Inside double quotes the shell still expands ``$VAR``, ``$(...)`` and ``` ` ```,
+# so the document that is sent is not the one visible in the command.
+_SHELL_EXPANSION_RE = re.compile(r"(?<!\\)(?:\\\\)*(?:\$|`)")
 # User-agnostic home dir — contrib must not hardcode an agent username.
 _HOME_DIR = r"(?:~|/home/[^/]+)"
 _CD_SCRATCH_RE = re.compile(
@@ -382,6 +395,56 @@ def _fileop_operands(unq: str) -> list[str] | None:
     return operands
 
 
+def _graphql_only_reads(cmd: str) -> bool:
+    """Whether every ``gh api graphql`` call in ``cmd`` shows a query and no mutation.
+
+    A document from a file, stdin or a variable cannot be seen here, so such a
+    call still counts as a write — and so does a double-quoted document holding a
+    ``$`` or a backtick, which the shell expands. Each call is judged on its own segment of the
+    command: a ``query=`` that belongs to another command (``echo query='{a}'``)
+    is not the document of the call next to it.
+    """
+    if re.search(r"\bmutation\b", cmd):
+        return False
+    documents: list[str] = []
+    expanded: set[int] = set()
+
+    def hide(m: re.Match[str]) -> str:
+        if m.group(1) is None and m.group(2) is None:
+            # A quoted string elsewhere: its contents are not commands. A whole
+            # quoted ``'query=…'`` argument stays visible as a second document.
+            return "query=''" if m.group(0)[1:].startswith("query=") else "''"
+        document = m.group(1) if m.group(1) is not None else m.group(2)
+        if m.group(2) is not None and _SHELL_EXPANSION_RE.search(document):
+            # Double quotes do not stop ``$`` or ``` ` ```: the sent document may
+            # hold a mutation this scan cannot see.
+            expanded.add(len(documents))
+        documents.append(document)
+        return f"query=<doc{len(documents) - 1}>"
+
+    # Blank every quoted string except a ``query=`` value, so a document that
+    # only sits inside quoted text (``echo "gh api graphql -f query='{a}'"``)
+    # cannot stand in for the document of a real call. Values are swapped for a
+    # placeholder so the document's own ``;`` or newline cannot split a segment.
+    visible = _QUOTED_OR_QUERY_RE.sub(hide, _strip_heredoc_bodies(cmd))
+    segments = re.split(r"[;&|\n()`]", visible.replace("\\\n", " "))
+    calls = [seg for seg in segments if _GH_GRAPHQL_ANY_RE.search(seg)]
+    if not calls:
+        return False
+    for seg in calls:
+        if re.search(r"\s--input\b", seg):
+            return False  # the request body comes from there, not from ``query=``
+        seg_docs = re.findall(r"\bquery=<doc(\d+)>", seg)
+        # Any other ``query=`` (a file, a variable) may be the document that is sent.
+        if len(re.findall(r"\bquery=", seg)) != 1 or len(seg_docs) != 1:
+            return False
+        if int(seg_docs[0]) in expanded:
+            return False
+        if not _GRAPHQL_READ_RE.match(documents[int(seg_docs[0])]):
+            return False
+    return True
+
+
 def cmd_mutation(cmd: str, cwd_scratch: bool = False) -> tuple[str | None, str | None]:
     """Return ``(label, evidence)`` — label in ``{'acting','scratch',None}``.
 
@@ -394,6 +457,9 @@ def cmd_mutation(cmd: str, cwd_scratch: bool = False) -> tuple[str | None, str |
     unq = _DEVNULL_CAT_RE.sub("cat", _QUOTED_RE.sub("''", shell))
     m = _STRONG_RE.search(unq)
     if m:
+        return "acting", unq[max(0, m.start() - 20) : m.end() + 40]
+    m = _GH_GRAPHQL_RE.search(unq)
+    if m and not _graphql_only_reads(cmd):
         return "acting", unq[max(0, m.start() - 20) : m.end() + 40]
     targets = list(_REDIRECT_RE.findall(unq))
     targets += list(_QUOTED_TARGET_RE.findall(shell))
@@ -833,42 +899,31 @@ _GPTME_WRITE_LANGS = {
 # gptme tools whose ``path`` argument names a file they only read.
 _GPTME_READ_TOOLS = {"read", "chats", "vision"}
 
-_TOOL_CALL_HEADER_RE = re.compile(r"^@(\w+)\([^)]+\):", re.M)
+
+_IPYTHON_SHELL_MAGIC_RE = re.compile(
+    r"^\s*%%(?:(?:bash|sh|system)\b|script\b.*[\s/](?:ba|da|k|z)?sh\b)"
+)
+_IPYTHON_SHELL_LINE_RE = re.compile(r"^\s*(?:[A-Za-z_]\w*\s*=\s*)?(?:!!?|%(?:sx?|system)\s+)(.+)$")
+_IPYTHON_WRITE_MAGIC_RE = re.compile(r"^\s*%%(?:writefile|file)\s+((?:-a\b|--append\b)\s+)?(\S+)")
 
 
-def _iter_tool_call_args(content: str) -> Iterable[tuple[str, str]]:
-    """Extract (tool_name, args_json) from string-form tool calls.
+def _ipython_shell_lines(code: str) -> list[str]:
+    """Shell commands an ipython cell runs: ``!cmd``, ``%system`` and ``%%bash`` bodies.
 
-    Handles both single-line ``@tool(id): {json}`` and multi-line JSON
-    arguments (pretty-printed params), by scanning to the balanced closing
-    brace of the JSON object rather than stopping at end of line.
+    The cell is passed on as a Python heredoc, whose body is stripped before the
+    shell patterns run, so these lines must be handed over on their own.
     """
-    for match in _TOOL_CALL_HEADER_RE.finditer(content):
-        rest = content[match.end() :]
-        stripped = rest.lstrip()
-        if not stripped.startswith("{"):
-            continue
-        depth = 0
-        in_str = False
-        escaped = False
-        for i, ch in enumerate(stripped):
-            if in_str:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_str = False
-                continue
-            if ch == '"':
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    yield match.group(1), stripped[: i + 1]
-                    break
+    lines = code.splitlines()
+    if lines and _IPYTHON_SHELL_MAGIC_RE.match(lines[0]):
+        return ["\n".join(lines[1:])]
+    return [m.group(1) for line in lines if (m := _IPYTHON_SHELL_LINE_RE.match(line))]
+
+
+def _ipython_write_targets(code: str) -> list[str]:
+    """Paths a ``%%writefile``/``%%file`` cell writes; its body is file content."""
+    lines = code.splitlines()
+    m = _IPYTHON_WRITE_MAGIC_RE.match(lines[0]) if lines else None
+    return [m.group(2).strip("'\"")] if m else []
 
 
 def _scan_gptme(records: list[dict[str, Any]]) -> TranscriptScan:
@@ -891,18 +946,24 @@ def _scan_gptme(records: list[dict[str, Any]]) -> TranscriptScan:
             scan.first_prompt = _text_of(content)[:400]
         if isinstance(content, str):
             if role == "assistant":
-                blocks = [
-                    {"type": "code", "lang": match[0].split()[0], "content": match[1]}
-                    for match in re.findall(r"^```([^\n]+)\n(.*?)^```", content, re.M | re.S)
-                ]
-                for name, args_text in _iter_tool_call_args(content):
-                    try:
-                        args = json.loads(args_text)
-                    except ValueError:
-                        continue
-                    if isinstance(args, dict):
-                        blocks.append({"type": "tool_use", "name": name, "input": args})
-                content = blocks
+                for call in message_calls(record, "msg")[0]:
+                    scan.tools[call.tool] = scan.tools.get(call.tool, 0) + 1
+                    path = call.args.get("path") or call.args.get("file_path")
+                    code = call.args.get("code")
+                    if call.command:
+                        scan.bash_cmds.append(call.command)
+                    elif call.tool == "ipython" and code:
+                        if _IPYTHON_WRITE_MAGIC_RE.match(str(code)):
+                            # This cell saves its body as data; neither Python nor
+                            # shell-looking lines in that body are executed.
+                            scan.write_paths.extend(_ipython_write_targets(str(code)))
+                        else:
+                            # Written as the shell command it equals, so cmd_mutation looks
+                            # for Python writes and does not read ``x > self.y`` as a redirect.
+                            scan.bash_cmds.append(f"python3 - <<'IPYTHON'\n{code}\nIPYTHON")
+                            scan.bash_cmds.extend(_ipython_shell_lines(str(code)))
+                    if path and call.tool not in _GPTME_READ_TOOLS:
+                        scan.write_paths.append(str(path))
             elif role == "system":
                 scan.result_bytes += len(content)
         if not isinstance(content, list):

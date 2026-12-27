@@ -302,7 +302,7 @@ def test_run_process_group_kills_descendants_on_timeout(
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:
-            with open(f"/proc/{child}/stat") as fh:
+            with open(f"/proc/{child}/stat", encoding="utf-8") as fh:
                 if fh.read().split()[2] == "Z":
                     break
         except (FileNotFoundError, ProcessLookupError):
@@ -312,7 +312,7 @@ def test_run_process_group_kills_descendants_on_timeout(
     else:
         pytest.fail("grandchild survived the group kill")
     if stat_read_error is not None:
-        stat_file.assert_called_once_with(f"/proc/{child}/stat")
+        stat_file.assert_called_once_with(f"/proc/{child}/stat", encoding="utf-8")
         stat_file.return_value.read.assert_called_once_with()
 
 

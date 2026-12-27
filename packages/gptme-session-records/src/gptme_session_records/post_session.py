@@ -275,7 +275,7 @@ def load_grading_weights() -> dict[str, float]:
     path = _GRADING_WEIGHTS_PATH
     if path.exists():
         try:
-            data: dict[str, float] = json.loads(path.read_text())
+            data: dict[str, float] = json.loads(path.read_text(encoding="utf-8"))
             return data
         except Exception as e:
             logger.warning("Failed to load grading weights from %s: %s", path, e)
@@ -285,7 +285,7 @@ def load_grading_weights() -> dict[str, float]:
         alt = Path(agent_path) / "state" / "grading-weights.json"
         if alt.exists():
             try:
-                alt_data: dict[str, float] = json.loads(alt.read_text())
+                alt_data: dict[str, float] = json.loads(alt.read_text(encoding="utf-8"))
                 return alt_data
             except Exception as e:
                 logger.warning("Failed to load grading weights from %s: %s", alt, e)

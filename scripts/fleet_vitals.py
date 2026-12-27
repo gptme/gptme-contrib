@@ -365,7 +365,7 @@ def inference_status_from_path(
     p = Path(path)
     if not p.exists():
         return inference_status_from_records([], now, window_hours)
-    with p.open() as f:
+    with p.open(encoding="utf-8") as f:
         records = parse_jsonl_lines(f)
     return inference_status_from_records(
         records, now, window_hours, primary_only=primary_only

@@ -272,3 +272,36 @@ def test_cc_2_1_353_annotated_reset_keeps_pacing() -> None:
     assert data["seven_day"]["resets"] == "Dec 22, 4pm (UTC)"
     assert "resets_in_seconds" in data["seven_day"]
     assert data["_pacing"]["pace_gap_used_minus_target"] is not None
+
+
+def _load_parser_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("check_claude_usage_parser", PARSER)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_parse_reset_time_with_explicit_year() -> None:
+    """Near New Year Claude Code prints the year: 'Jan 2, 2027, 4pm (UTC)'."""
+    parse = _load_parser_module().parse_reset_time
+    assert parse("Jan 2, 2027, 4pm (UTC)") == datetime(
+        2027, 1, 2, 16, 0, tzinfo=timezone.utc
+    )
+    assert parse("Jan 2, 2027, 7:59am (UTC)") == datetime(
+        2027, 1, 2, 7, 59, tzinfo=timezone.utc
+    )
+    # An explicit year is taken as it stands, even when it is in the past.
+    assert parse("Jan 2, 2020, 4pm (UTC)") == datetime(
+        2020, 1, 2, 16, 0, tzinfo=timezone.utc
+    )
+
+
+def test_parse_reset_time_without_year_is_never_in_the_past() -> None:
+    parse = _load_parser_module().parse_reset_time
+    now = datetime.now(timezone.utc)
+    for s in ("Jan 2, 4pm (UTC)", "Dec 28, 4pm (UTC)"):
+        got = parse(s)
+        assert got is not None and got >= now - timedelta(minutes=1)

@@ -673,7 +673,7 @@ def test_pull_quotes_remote_workspace_with_spaces(
 
     def _record_scp(cmd, **kwargs):
         scp_calls.append(cmd)
-        Path(cmd[-1]).write_text(_PULLED_MSG.format(body="message"))
+        Path(cmd[-1]).write_text(_PULLED_MSG.format(body="message"), encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(agent_cli.subprocess, "run", _record_scp)
@@ -733,7 +733,7 @@ def test_failed_scp_removes_partial_destination(
     )
 
     def _partial_scp(cmd, **kwargs):
-        Path(cmd[-1]).write_text("partial")
+        Path(cmd[-1]).write_text("partial", encoding="utf-8")
         raise subprocess.CalledProcessError(1, cmd)
 
     monkeypatch.setattr(agent_cli.subprocess, "run", _partial_scp)
@@ -759,7 +759,7 @@ def test_pull_concurrent_publish_deduplicates_atomically(
     )
 
     def _concurrent_scp(cmd, **kwargs):
-        Path(cmd[-1]).write_text(_PULLED_MSG.format(body="this pull"))
+        Path(cmd[-1]).write_text(_PULLED_MSG.format(body="this pull"), encoding="utf-8")
         destination.write_text("concurrent winner")
         return subprocess.CompletedProcess(cmd, 0)
 

@@ -172,18 +172,23 @@ needs_procfs = pytest.mark.skipif(
 
 
 def _stall_script(path: Path) -> Path:
-    path.write_text('#!/bin/sh\necho $$ >> "$0.pids"\nexec sleep 30\n')
+    path.write_text(
+        '#!/bin/sh\necho $$ >> "$0.pids"\nexec sleep 30\n', encoding="utf-8"
+    )
     path.chmod(0o755)
     return path
 
 
 def _assert_all_dead(script: Path, expected: int) -> None:
-    pids = Path(f"{script}.pids").read_text().split()
+    pids = Path(f"{script}.pids").read_text(encoding="utf-8").split()
     assert len(pids) == expected
     for pid in pids:
         stat = Path(f"/proc/{pid}/stat")
         # Gone, or a zombie waiting for init to reap it.
-        assert not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+        assert (
+            not stat.exists()
+            or stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] == "Z"
+        )
 
 
 def test_real_fast_forward_still_lands(clone_behind: Path) -> None:
