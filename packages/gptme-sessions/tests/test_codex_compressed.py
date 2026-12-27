@@ -17,8 +17,10 @@ from pathlib import Path
 
 import pytest
 import zstandard as zstd
+from click.testing import CliRunner
 
 from gptme_sessions import archive, archived_rows, session_index
+from gptme_sessions.cli import cli
 from gptme_sessions.discovery import (
     discover_codex_sessions,
     extract_project,
@@ -26,6 +28,8 @@ from gptme_sessions.discovery import (
 )
 from gptme_sessions.record import SessionRecord
 from gptme_sessions.session_index import build_index, open_reader
+from gptme_sessions.store import SessionStore
+from gptme_sessions.trajectory import parse_trajectory
 from gptme_sessions.transcript import read_transcript
 
 # --- compressed Codex rollouts (.jsonl.zst) ---
@@ -539,3 +543,53 @@ def test_a_record_that_names_the_plain_rollout_joins_the_compressed_one(tmp_path
     assert _sql(index, "SELECT record_id, outcome FROM sessions") == [
         (record.session_id, "productive")
     ]
+
+
+def test_a_record_that_names_the_compressed_rollout_wins(tmp_path: Path) -> None:
+    index, _, compressed = _sealed_then_compressed(tmp_path)
+    exact = SessionRecord(trajectory_path=str(compressed), outcome="productive")
+    plain = SessionRecord(trajectory_path=str(compressed.with_suffix("")), outcome="noop")
+
+    for records in ([exact, plain], [plain, exact]):
+        build_index(index, paths=[compressed], records=records)
+        assert _sql(index, "SELECT record_id FROM sessions") == [(exact.session_id,)]
+
+
+def test_sync_keeps_one_record_when_codex_compresses_a_rollout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, ledger = tmp_path / "codex", tmp_path / "ledger"
+    plain = (
+        home / "2026/03/05/rollout-2026-03-05T10-00-00-01a078c0-2ff3-7080-a370-221c9c968dae.jsonl"
+    )
+    plain.parent.mkdir(parents=True)
+    plain.write_text(_codex_rollout_text())
+    monkeypatch.setenv("CODEX_SESSIONS_DIR", str(home))
+    command = ["--sessions-dir", str(ledger), "sync", "--harness", "codex", "--since", "all"]
+    command.append("--signals")
+
+    def sync() -> SessionRecord:
+        result = CliRunner().invoke(cli, command)
+        assert result.exit_code == 0, result.output
+        assert "extraction failed" not in result.output
+        (record,) = SessionStore(sessions_dir=ledger).load_all()
+        return record
+
+    first = sync()
+    compressed = plain.with_name(plain.name + ".zst")
+    _write_zst(compressed, plain.read_text())
+    plain.unlink()
+    second = sync()
+
+    assert second.session_id == first.session_id
+    assert second.trajectory_path == str(compressed.resolve())
+    assert (second.outcome, second.duration_seconds) == (first.outcome, first.duration_seconds)
+    assert sync().to_dict() == second.to_dict()
+
+
+def test_compressed_rollout_parses_like_the_plain_one(tmp_path: Path) -> None:
+    """Signal extraction reads through ``parse_trajectory``."""
+    plain, compressed = tmp_path / "rollout-a.jsonl", tmp_path / "rollout-a.jsonl.zst"
+    plain.write_text(_codex_rollout_text())
+    _write_zst(compressed, plain.read_text())
+    assert parse_trajectory(compressed) == parse_trajectory(plain) != []

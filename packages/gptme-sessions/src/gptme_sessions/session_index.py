@@ -883,6 +883,7 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
     key_by_path = {p: k for p, k in conn.execute("SELECT path, key FROM sessions")}
     wanted: dict[int, tuple[Any, ...]] = {}
     resolved: dict[str, str] = {}
+    exact: set[int] = set()
     seen = False
     for rec in records:
         if not rec.trajectory_path:
@@ -892,8 +893,12 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
         if raw not in resolved:
             resolved[raw] = raw if raw in key_by_path else os.path.realpath(raw)
         key = key_by_path.get(resolved[raw])
-        if key is None:  # recorded before Codex compressed the rollout
+        if key is not None:
+            exact.add(key)
+        else:  # recorded before Codex compressed the rollout
             key = key_by_path.get(resolved[raw] + COMPRESSED_SUFFIX)
+            if key in exact:
+                continue
         if key is not None:
             wanted[key] = (
                 rec.session_id,
