@@ -11,6 +11,7 @@ from gptme_agent_events import ClaudeCodeExtractor, CodexExtractor, GptmeExtract
 from gptme_agent_events.event import normalize_ts
 from gptme_agent_events.extractors import (
     _github_slug,
+    _js_string,
     github_slug,
     gptme_result_failed,
     landing_detail,
@@ -270,6 +271,39 @@ class TestCodex:
         )
         assert kinds(out) == ["error"]
 
+    @pytest.mark.parametrize(
+        ("literal", "expected"),
+        [
+            (r'"set -e\ngit add a\ngit commit -m x\ngit push"', ["commit", "push"]),
+            (r"'cd x\ngit commit -m \"it\'s\" && git push'", ["commit", "push"]),
+            ("`cd x\ngit push`", ["push"]),
+            (r'"git \\\n  push"', ["push"]),
+            (r'"echo \"a\ngit push\""', []),
+            (r'"cat > f <<\'EOF\'\ngit commit -m x\nEOF"', []),
+        ],
+    )
+    def test_exec_js_command_of_several_lines(self, literal, expected):
+        """The command is the value of the string, not its JavaScript source."""
+        ex = CodexExtractor("r")
+        call = {"type": "custom_tool_call", "name": "exec", "call_id": "c"}
+        src = f"text(await tools.exec_command({{cmd: {literal}}}))"
+        ex.feed(codex("response_item", {**call, "input": src}))
+        result = {"type": "custom_tool_call_output", "call_id": "c"}
+        output = [{"type": "input_text", "text": "Process exited with code 0"}]
+        out = ex.feed(codex("response_item", {**result, "output": output}))
+        assert kinds(out) == expected
+
+    @pytest.mark.parametrize(
+        ("body", "value"),
+        [
+            (r"a\tb\\n\$x\`", "a\tb\\n$x`"),
+            (r"\x41\u00e5\u{1F600}\ud83d\ude00", "Aå😀😀"),
+            ("one \\\ntwo", "one two"),
+        ],
+    )
+    def test_js_string(self, body, value):
+        assert _js_string(body) == value
+
     def test_apply_patch_path_and_turn_end(self):
         ex = CodexExtractor("r")
         patch = "*** Begin Patch\n*** Update File: src/app.py\n@@\n-a\n+b\n*** End Patch"
@@ -350,8 +384,7 @@ class TestLandingDetail:
             ),
             ("   1a2b3c4..9f8e7d6 main -> origin/main", None),
             (
-                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n"
-                " * [new branch] feat -> feat",
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n * [new branch] feat -> feat",
                 None,
             ),
             (
@@ -370,11 +403,11 @@ class TestLandingDetail:
                 None,
             ),
             (
-                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n" " - [deleted] old-branch",
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n - [deleted] old-branch",
                 None,
             ),
             (
-                "To /remote.git\n - [deleted] old-branch\n" "   1a2b3c4..abcdef123 main -> main",
+                "To /remote.git\n - [deleted] old-branch\n   1a2b3c4..abcdef123 main -> main",
                 None,
             ),
             # `git push --all` updates several refs: no single identity is asserted.

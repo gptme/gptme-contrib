@@ -15,6 +15,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from functools import lru_cache
 from typing import Any
@@ -398,6 +399,10 @@ _CODEX_WORKDIR_KEY_RE = re.compile(r"""\bworkdir["']?\s*(?=:|[,}])""")
 _CODEX_WORKDIR_RE = re.compile(
     r"""\bworkdir["']?\s*:\s*(["'])((?:\\.|(?!\1).)*)\1\s*(?=[,}])""", re.DOTALL
 )
+_JS_ESCAPE_RE = re.compile(
+    r"\\(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(\r\n|.))", re.DOTALL
+)
+_JS_CONTROL = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
 # A continuation poll names the handle it resumes: write_stdin(session_id) or wait(cell_id).
 _CODEX_HANDLE_RE = re.compile(r"""\b(session|cell)_id["']?\s*:\s*["']?([\w.-]+)""")
 # A yielded command that is never polled again (abandoned session, interrupted
@@ -405,6 +410,20 @@ _CODEX_HANDLE_RE = re.compile(r"""\b(session|cell)_id["']?\s*:\s*["']?([\w.-]+)"
 # follower can evict the extractor instead of retaining it indefinitely.
 _YIELDED_TTL_S = 30 * 60
 _SHELL_WRAPPERS = {"bash", "sh", "zsh", "dash"}
+
+
+def _js_string(body: str) -> str:
+    """The value of a JavaScript string literal, given the text between its quotes."""
+
+    def char(m: re.Match[str]) -> str:
+        if code := m[1] or m[2] or m[3]:
+            return chr(int(code, 16)) if int(code, 16) <= sys.maxunicode else m[0]
+        # A backslash at the end of a line joins it with the next one.
+        return "" if m[4] in ("\n", "\r\n") else _JS_CONTROL.get(m[4], m[4])
+
+    # An emoji may be written as two \\u escapes, which are one character together.
+    text = _JS_ESCAPE_RE.sub(char, body)
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 def _codex_status(result: CodexResult) -> int | None:
@@ -577,7 +596,7 @@ class CodexExtractor(Extractor):
                 return " ".join(argv)
             if isinstance(cmd, str):
                 return cmd
-        found = [m.group(2) for m in _CODEX_CMD_RE.finditer(text)]
+        found = [_js_string(m.group(2)) for m in _CODEX_CMD_RE.finditer(text)]
         return "\n".join(found) if found else None
 
     @staticmethod
@@ -590,7 +609,6 @@ class CodexExtractor(Extractor):
         if isinstance(args, dict):
             wd = args.get("workdir", args.get("working_directory"))
             return wd if isinstance(wd, str) and wd else None
-        found = set()
         commands = list(_CODEX_CMD_RE.finditer(text))
         # Workdir-looking shell text is not a JS argument. Remove command
         # spans before scanning, but count the original commands for safety.
@@ -603,16 +621,7 @@ class CodexExtractor(Extractor):
         # treat an explicit but undecodable workdir as the session default.
         if len(matches) != len(keys) or len(matches) != len(commands):
             return ""
-        for m in matches:
-            try:
-                wd = (
-                    json.loads('"' + m.group(2) + '"')
-                    if m.group(1) == '"'
-                    else re.sub(r"\\(['\\])", r"\1", m.group(2))
-                )
-            except ValueError:
-                return ""
-            found.add(wd)
+        found = {_js_string(m.group(2)) for m in matches}
         if found == {""}:
             return None  # An empty workdir uses the default, as in JSON args.
         return found.pop() if len(found) == 1 else ""
