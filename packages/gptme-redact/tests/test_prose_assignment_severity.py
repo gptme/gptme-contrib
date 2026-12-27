@@ -152,17 +152,18 @@ def test_short_value_overlapping_literal_stays_critical():
 @pytest.mark.parametrize(
     "text",
     [
-        # A gptme PR title that blocked a weekly digest from being published.
+        # Prose is ambiguous with real punctuation-only credentials. Preserve
+        # blocking until a context-aware design can distinguish the two.
         "refuse a secret file named behind key=, @ or <",
         "drop `token=`, keep the rest",
         "the flag (password=) is gone",
         "it reads api_key=.",
     ],
 )
-def test_punctuation_after_a_bare_name_does_not_block(text):
+def test_punctuation_after_a_bare_name_remains_ambiguous(text):
     result = redact(text, literals=[])
-    assert not result.blocked
-    assert {f.severity for f in result.findings} == {Severity.HIGH}
+    assert result.blocked
+    assert any(f.severity == Severity.CRITICAL for f in result.findings)
 
 
 @pytest.mark.parametrize(
@@ -187,7 +188,9 @@ def test_other_short_tight_values_still_block(text):
 @pytest.mark.parametrize(
     "text",
     [
-        # Exact trailing-punctuation examples from the review of this change.
+        # Exact punctuation-only and trailing-punctuation review examples.
+        "token=,.",
+        "password=;",
         "api_key=q8Zp2Rt9x,",
         "password=Sup3rS3cret)",
         "password=Abc123.",

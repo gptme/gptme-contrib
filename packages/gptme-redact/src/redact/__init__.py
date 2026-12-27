@@ -1134,9 +1134,6 @@ _NON_CREDENTIAL_VALUE_RE = re.compile(
     r"|[-+]?[$\u20ac\u00a3]\d[\d,]*(?:\.\d+)?\Z"  # money amount
     r"|(?i:value|x{3,}|\.{3,}|\*{3,}|\u2026)\Z"  # placeholder
 )
-# One or two closing marks and then a space or the end: prose that only names the
-# key (``behind key=, @ or <``). More text right after them can be the secret.
-_BARE_NAME_VALUE_RE = re.compile(r"[`.,;:)\]}]{1,2}(?!\S)")
 
 
 # A value wholly wrapped in ONE inline-code span, as rendered status prose
@@ -1321,9 +1318,6 @@ def _assignment_severity(match: re.Match[str], severity: Severity) -> Severity:
         return min(severity, Severity.HIGH)
     if "sep" not in groups or "quote" not in groups:
         return severity
-    bare = _BARE_NAME_VALUE_RE.match(match.string, match.start("value"))
-    if bare and bare.end() == match.end("value"):
-        return min(severity, Severity.HIGH)
     prose_separator = match.group("sep").lstrip("'\"") != "="
     if _NON_CREDENTIAL_VALUE_RE.match(value) or (
         prose_separator
