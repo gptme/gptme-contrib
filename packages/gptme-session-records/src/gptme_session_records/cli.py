@@ -74,6 +74,7 @@ from .accepted_yield import (
     format_accepted_yield,
     read_outcome_files,
 )
+from .comparison_cli import compare
 from .store import (
     SessionStore,
     compute_run_analytics,
@@ -217,6 +218,10 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
         ):
             record.subagent_summary = _subagent_summary
             changed = True
+    metrics = result.get("comparison_metrics")
+    if isinstance(metrics, dict) and record.comparison_metrics != metrics:
+        record.comparison_metrics = metrics
+        changed = True
     _wake_summary = result.get("wake_summary")
     if isinstance(_wake_summary, dict) and record.wake_summary != _wake_summary:
         record.wake_summary = _wake_summary
@@ -360,6 +365,8 @@ def _apply_extract_result_to_kwargs(record_kwargs: dict, result: dict) -> None:
     _subagent_summary = result.get("subagent_summary")
     if isinstance(_subagent_summary, dict):
         record_kwargs["subagent_summary"] = _subagent_summary
+    if isinstance(result.get("comparison_metrics"), dict):
+        record_kwargs["comparison_metrics"] = result["comparison_metrics"]
     if isinstance(result.get("wake_summary"), dict):
         record_kwargs["wake_summary"] = result["wake_summary"]
 
@@ -2363,6 +2370,14 @@ def _wants_signals(with_signals: bool | None, path: Path) -> bool:
         "files written in the last 10 minutes. --signals includes those, --no-signals only indexes."
     ),
 )
+@click.option(
+    "--comparison",
+    is_flag=True,
+    help=(
+        "Also store what 'compare' needs, reading every scanned session again. It adds "
+        "several KB per session, so use a store of its own. Implies --signals."
+    ),
+)
 @click.option("--dry-run", is_flag=True, help="Show what would be imported without writing")
 @click.option(
     "--project",
@@ -2394,6 +2409,7 @@ def sync(
     harness: str | None,
     since: str,
     with_signals: bool | None,
+    comparison: bool,
     dry_run: bool,
     projects: tuple[str, ...],
     fix_timestamps: bool,
@@ -2419,6 +2435,11 @@ def sync(
     native sessions are historical artifacts; retain or back up the source
     tree so the stored ``trajectory_path`` remains readable.
     """
+    if comparison:
+        if with_signals is False:
+            raise click.UsageError("--comparison needs signals; drop --no-signals")
+        with_signals = True
+    extract_options = {"comparison": True} if comparison else {}
     roots = _parse_roots(root_specs)
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
 
@@ -2629,6 +2650,8 @@ def sync(
                 existing.outcome == "unknown"
                 or usage_backfill_needed
                 or wake_backfill_needed
+                # A resumed session or a teammate's new lines would leave them stale.
+                or (comparison and existing.harness in {"gptme", "claude-code", "codex"})
                 or resumable_source_changed
             )
             if with_signals is None and not extract and extraction_due:
@@ -2636,7 +2659,7 @@ def sync(
             if extract and extraction_due:
                 if not dry_run:
                     try:
-                        result = extract_from_path(traj_path)
+                        result = extract_from_path(traj_path, **extract_options)
                         if existing.harness in {"pi", "agy"}:
                             needs_update |= _refresh_resumable_extract_result(existing, result)
                             # Persist the revision captured before extraction.
@@ -2731,7 +2754,7 @@ def sync(
         if extract and traj_path.is_file() and not dry_run:
             try:
                 source_revision = _trajectory_revision(traj_path)
-                result = extract_from_path(traj_path)
+                result = extract_from_path(traj_path, **extract_options)
                 _apply_extract_result_to_kwargs(record_kwargs, result)
                 if source_revision is not None:
                     record_kwargs["trajectory_revision"] = source_revision
@@ -2751,6 +2774,15 @@ def sync(
             imported += 1
 
     if not dry_run:
+        if comparison:
+            from .comparison import link_codex_parents
+
+            linked_ids = link_codex_parents(existing_records + new_records)
+            updated_paths.update(
+                r.trajectory_path
+                for r in existing_records
+                if r.session_id in linked_ids and r.trajectory_path
+            )
         if updated_paths:
             # Rewrite the store to persist in-place mutations on existing_records.
             # Extraction happens outside the lock; three-way merge a final
@@ -4069,6 +4101,8 @@ def rotate(ctx: click.Context, keep_days: int, dry_run: bool, as_json: bool) -> 
         for month, count in sorted(by_month.items()):
             click.echo(f"  {month}: {count}")
 
+
+cli.add_command(compare)
 
 if __name__ == "__main__":
     sys.exit(main())

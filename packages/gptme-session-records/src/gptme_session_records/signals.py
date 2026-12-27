@@ -3888,7 +3888,30 @@ def extract_usage_grok(msgs: list[dict]) -> dict:
     return result
 
 
-def extract_from_path(jsonl_path: Path) -> dict:
+def _without_inherited_responses(transcripts: list[list[dict]]) -> list[list[dict]]:
+    """Drop Claude responses that an earlier transcript in the list already has.
+
+    A forked child starts with its parent's last response, under the same
+    message id. Counted in both, its usage and tool calls would be doubled.
+    """
+    seen: set[str] = set()
+    result = []
+    for rows in transcripts:
+        kept, ids = [], set()
+        for row in rows:
+            message = row.get("message") if row.get("type") == "assistant" else None
+            message_id = message.get("id") if isinstance(message, dict) else None
+            if isinstance(message_id, str) and message_id:
+                if message_id in seen:
+                    continue
+                ids.add(message_id)
+            kept.append(row)
+        seen |= ids
+        result.append(kept)
+    return result
+
+
+def extract_from_path(jsonl_path: Path, *, comparison: bool = False) -> dict:
     """Parse trajectory and return signals + grade in one call.
 
     Auto-detects format: gptme, Claude Code, Codex, Copilot, Grok Build, or Pi.
@@ -3910,6 +3933,7 @@ def extract_from_path(jsonl_path: Path) -> dict:
     msgs = parse_trajectory(jsonl_path)
     parent_msgs = list(msgs)
     subagent_msgs: list[list[dict]] = []
+    comparison_children: list[tuple[str, list[dict]]] = []
     child_specs: list = []
     # Include subagent records so their tool calls and file writes count toward
     # the parent session (trajectory attribution, item 1). Keep each transcript
@@ -3932,7 +3956,9 @@ def extract_from_path(jsonl_path: Path) -> dict:
                 continue
             # Separately discovered sessions (CC teammates, agy child brains)
             # feed subagent_summary only, matching the Codex rollout contract so
-            # fleet totals do not double-count their tokens or deliverables.
+            # fleet totals do not double-count their tokens or deliverables. A
+            # comparison takes them too: it drops the separately imported record.
+            comparison_children.append((str(sub_file.resolve()), child_msgs))
             if not meta.get("standalone_session"):
                 subagent_msgs.append(child_msgs)
                 msgs.extend(child_msgs)
@@ -4042,10 +4068,34 @@ def extract_from_path(jsonl_path: Path) -> dict:
                 # with retained children): no byte metrics means ``parent_usage``
                 # is ``{}`` and the child's model/served identity would leak.
                 usage.pop(key, None)
+    comparison_result: dict = {}
+    if comparison and fmt in {"gptme", "claude_code", "codex"}:
+        from .comparison import extract_comparison_metrics
+
+        try:
+            comparison_harness = {"claude_code": "claude-code"}.get(fmt, fmt)
+            comparison_msgs = [parent_msgs, *(child for _, child in comparison_children)]
+            if fmt == "claude_code":
+                comparison_msgs = _without_inherited_responses(comparison_msgs)
+            comparison_metrics = extract_comparison_metrics(comparison_msgs[0], comparison_harness)
+            comparison_metrics["embedded_children"] = [
+                {
+                    **extract_comparison_metrics(child_msgs, comparison_harness),
+                    "trajectory_path": child_path,
+                }
+                for child_msgs, (child_path, _) in zip(comparison_msgs[1:], comparison_children)
+            ]
+            comparison_result["comparison_metrics"] = comparison_metrics
+        except Exception as exc:
+            # An optional report must not cost the record its ordinary signals.
+            logging.getLogger(__name__).warning(
+                "comparison metrics failed for %s: %s", jsonl_path, exc
+            )
     inferred_category = infer_category(signals)
     grade = grade_signals(signals, category=inferred_category)
     result: dict = {
         **signals,
+        **comparison_result,
         "format": fmt,
         "productive": is_productive(signals),
         "grade": round(grade, 4),

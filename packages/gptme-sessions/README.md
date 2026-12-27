@@ -199,6 +199,7 @@ gptme-sessions query --run-type autonomous --outcome productive --json
 gptme-sessions export --format csv --category code --model opus -o sessions.csv
 gptme-sessions runs --since 14d     # duration distribution, NOOP rates, trends
 gptme-sessions cost --days 7 --by-model
+gptme-sessions compare --since 7d --roll-up --json  # after sync --comparison
 gptme-sessions search "rate limit" --days 30
 ```
 
@@ -519,7 +520,7 @@ resolve against `--journal-root` (default: the record's project dir).
 | Group | Commands |
 |-------|----------|
 | Record | `post-session`, `sync`, `annotate`, `append` (deprecated), `stamp-attempt-kind` |
-| Inspect | `stats` (also the default with no subcommand), `query`, `show`, `export`, `runs`, `yield`, `cost`, `cost-attribution` |
+| Inspect | `stats` (also the default with no subcommand), `query`, `show`, `export`, `runs`, `yield`, `cost`, `cost-attribution`, `compare` |
 | Search | `index`, `search`, `read`, `sql`, `schema` |
 | Trajectories | `reasoning`, `prompts`, `discover`, `signals PATH` (productivity signals, grade, `--usage`), `transcript PATH` (normalised transcript), `replay TARGET` (terminal replay) |
 | Classify & grade | `classify`, `classify-stats`, `auto-tag`, `judge`, `regrade`, `repair-grades` |
