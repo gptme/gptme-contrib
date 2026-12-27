@@ -3013,9 +3013,14 @@ def regrade(
         rewritten = {id(rec) for rec in mutated}
         unchanged_recs = [rec for rec in candidates if id(rec) not in rewritten]
         with store.lock():
-            store.grade_history().append(
-                [event for rec in unchanged_recs for event in rec._grade_events]
-            )
+            # The records are stored already: a history failure is reported,
+            # like in rewrite(), and does not fail the command.
+            try:
+                store.grade_history().append(
+                    [event for rec in unchanged_recs for event in rec._grade_events]
+                )
+            except OSError as exc:
+                click.echo(f"warning: grade history not written: {exc}", err=True)
         for rec in candidates:
             rec._grade_events.clear()
 
@@ -4237,7 +4242,6 @@ def grades_diff(
         click.echo(f"  {transition}: {n}")
 
 
-cli.add_command(grades_group)
 cli.add_command(compare)
 
 if __name__ == "__main__":

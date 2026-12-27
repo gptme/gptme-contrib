@@ -284,11 +284,26 @@ def test_regrade_keeps_no_history_for_a_record_rewrite_dropped(tmp_path: Path, m
     # rewrite() drops a record that rotate() archived meanwhile and flushes
     # nothing for it; regrade must not append that record's queued grade.
     store = _seed(tmp_path, 1)
-    monkeypatch.setattr(SessionStore, "rewrite", lambda self, records: self.path)
+    # what rewrite() does for a record that rotate() moved to an archive
+    monkeypatch.setattr(SessionStore, "_without_archived", lambda self, records: [])
     monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _extract(True))
     rc, out = _invoke(["regrade", "--harness", "codex", "--outcome", "all"], tmp_path)
     assert rc == 0, out
     assert not store.grade_history().load()
+
+
+def test_regrade_survives_a_history_write_failure(tmp_path: Path, monkeypatch) -> None:
+    from gptme_sessions.grade_history import GradeHistory as GH
+
+    _seed(tmp_path, 1)
+
+    def _boom(self, events):  # noqa: ARG001
+        raise OSError("disk full")
+
+    monkeypatch.setattr(GH, "append", _boom)
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _extract(False))
+    rc, out = _invoke(["regrade", "--harness", "codex", "--outcome", "all"], tmp_path)
+    assert rc == 0, out
 
 
 def test_append_survives_a_history_write_failure(tmp_path: Path, monkeypatch) -> None:
