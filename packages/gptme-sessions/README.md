@@ -96,9 +96,10 @@ rate penalties in `grade_signals` can increase, while recovered commits and PRs
 can increase delivery credit. Consumers comparing grades or fitting rewards must
 use one extractor version across the comparison window, or keep the deployment
 of this change as a boundary. The date above describes the semantics change;
-the actual boundary is when the consumer installs the commit. Back up the store
-and use `regrade --harness codex --outcome all --since ...` to refresh a historical
-window consistently; this does not happen automatically.
+the actual boundary is when the consumer installs the commit. `regrade` cannot
+refresh a historical window for this: it updates the outcome, fills in missing
+deliverables and duration, and leaves a stored `trajectory_grade` as it is. To compare across the
+boundary, grade the transcripts of the whole window again with one version.
 
 ## Native gptme child sessions
 

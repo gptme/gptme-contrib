@@ -2882,6 +2882,7 @@ def regrade(
 
     Process-level outcomes (``failed``, ``violated_policy``) are never
     overwritten — the extractor cannot reconstruct them from a trajectory.
+    A stored ``trajectory_grade`` is not changed either, despite the name.
 
     After running this command, the store is updated in place.  Bandit
     posteriors are caller-side; recompute them separately from the corrected
