@@ -146,3 +146,108 @@ def test_hook_id_sanitization(hooks_dir):
 
     # Should create file with sanitized name
     assert (hooks_dir / "task-with-slashes.json").exists()
+
+
+def test_hook_list_skips_non_dict_json(hooks_dir):
+    """A corrupt non-dict JSON hook file must not crash hook_list or hook_status."""
+    from gptme_gupp.tools import hook_list, hook_start, hook_status
+
+    hook_start("valid-task", "Valid context", "Valid action")
+    (hooks_dir / "corrupt-list.json").write_text("[]", encoding="utf-8")
+    (hooks_dir / "corrupt-null.json").write_text("null", encoding="utf-8")
+
+    hooks = hook_list()
+    assert [h["task_id"] for h in hooks] == ["valid-task"]
+
+    status = hook_status()
+    assert "valid-task" in status
+
+
+def test_hook_list_handles_null_and_non_string_sort_fields(hooks_dir):
+    """Hooks with null/non-string updated_at or unhashable priority must not crash sorting."""
+    from gptme_gupp.tools import hook_list, hook_start
+
+    hook_start("valid-task", "Context", "Action", priority="high")
+    (hooks_dir / "bad-fields.json").write_text(
+        json.dumps(
+            {
+                "task_id": "bad-fields",
+                "updated_at": None,
+                "priority": ["high"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (hooks_dir / "int-updated.json").write_text(
+        json.dumps(
+            {
+                "task_id": "int-updated",
+                "updated_at": 12345,
+                "priority": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    hooks = hook_list()
+    assert len(hooks) == 3
+    assert hooks[0]["task_id"] == "valid-task"
+
+
+def test_hook_status_handles_non_string_context_summary(hooks_dir):
+    """A non-string context_summary must not crash hook_status when slicing."""
+    from gptme_gupp.tools import hook_status
+
+    (hooks_dir / "non-str-ctx.json").write_text(
+        json.dumps(
+            {
+                "task_id": "non-str-ctx",
+                "context_summary": 12345,
+                "next_action": "Continue",
+                "priority": "medium",
+                "updated_at": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    status = hook_status()
+    assert "non-str-ctx" in status
+    assert "12345" in status
+
+
+@pytest.mark.parametrize("payload", ["{bad json", "[]", "null"])
+def test_hook_update_handles_corrupt_and_non_dict_json(hooks_dir, payload):
+    """hook_update returns an error instead of crashing on corrupt/non-dict JSON."""
+    from gptme_gupp.tools import hook_update
+
+    (hooks_dir / "broken.json").write_text(payload, encoding="utf-8")
+
+    result = hook_update("broken", current_step="Step 2")
+    assert "❌" in result
+
+
+def test_hook_update_handles_non_list_partial_results(hooks_dir):
+    """hook_update handles null or non-list existing partial_results without TypeError."""
+    from gptme_gupp.tools import hook_update
+
+    (hooks_dir / "bad-partials.json").write_text(
+        json.dumps({"task_id": "bad-partials", "partial_results": None}),
+        encoding="utf-8",
+    )
+
+    result = hook_update("bad-partials", partial_results=["item-1"])
+    assert "✅ Hook updated: bad-partials" in result
+    saved = json.loads((hooks_dir / "bad-partials.json").read_text(encoding="utf-8"))
+    assert saved["partial_results"] == ["item-1"]
+
+
+@pytest.mark.parametrize("payload", ["{bad json", "[]", "null"])
+def test_hook_abandon_handles_corrupt_and_non_dict_json(hooks_dir, payload):
+    """hook_abandon returns an error instead of crashing on corrupt/non-dict JSON."""
+    from gptme_gupp.tools import hook_abandon
+
+    (hooks_dir / "broken.json").write_text(payload, encoding="utf-8")
+
+    result = hook_abandon("broken", "No longer needed")
+    assert "❌" in result

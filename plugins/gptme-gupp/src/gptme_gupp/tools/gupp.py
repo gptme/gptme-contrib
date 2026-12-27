@@ -46,6 +46,21 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _load_hook(hook_file: Path) -> dict[str, Any] | None:
+    """Load a hook JSON file and validate that it is a JSON object."""
+    try:
+        data = json.loads(hook_file.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as e:
+        logger.warning(f"Error reading hook file {hook_file}: {e}")
+        return None
+    if not isinstance(data, dict):
+        logger.warning(
+            f"Invalid hook file {hook_file}: expected JSON object, got {type(data).__name__}"
+        )
+        return None
+    return data
+
+
 def hook_start(
     task_id: str,
     context_summary: str,
@@ -120,7 +135,10 @@ def hook_update(
     if not hook_file.exists():
         return f"❌ Hook not found: {task_id}"
 
-    hook = json.loads(hook_file.read_text(encoding="utf-8"))
+    hook = _load_hook(hook_file)
+    if hook is None:
+        return f"❌ Invalid hook file: {task_id}"
+
     hook["updated_at"] = _now()
 
     if current_step is not None:
@@ -130,7 +148,9 @@ def hook_update(
     if next_action is not None:
         hook["next_action"] = next_action
     if partial_results is not None:
-        existing = hook.get("partial_results", [])
+        existing = hook.get("partial_results")
+        if not isinstance(existing, list):
+            existing = []
         hook["partial_results"] = existing + partial_results
 
     hook_file.write_text(json.dumps(hook, indent=2), encoding="utf-8")
@@ -180,19 +200,28 @@ def hook_list() -> list[dict[str, Any]]:
     hooks = []
 
     for hook_file in hooks_dir.glob("*.json"):
-        try:
-            hook = json.loads(hook_file.read_text(encoding="utf-8"))
+        hook = _load_hook(hook_file)
+        if hook is not None:
             hooks.append(hook)
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning(f"Error reading hook file {hook_file}: {e}")
 
     # Sort by priority (high first) then by updated_at (recent first)
     # Use two-step stable sort: first by time descending, then by priority
     priority_order = {"high": 0, "medium": 1, "low": 2}
     # First sort by updated_at descending (recent first)
-    hooks.sort(key=lambda h: h.get("updated_at", ""), reverse=True)
+    hooks.sort(
+        key=lambda h: (
+            h.get("updated_at") if isinstance(h.get("updated_at"), str) else ""
+        ),
+        reverse=True,
+    )
     # Then stable sort by priority (high first) - preserves time order within groups
-    hooks.sort(key=lambda h: priority_order.get(h.get("priority", "medium"), 1))
+    hooks.sort(
+        key=lambda h: (
+            priority_order.get(h.get("priority"), 1)
+            if isinstance(h.get("priority"), str)
+            else 1
+        )
+    )
 
     return hooks
 
@@ -245,7 +274,7 @@ def hook_status(stale_threshold_hours: int = 24) -> str:
         lines.append(f"- **Priority**: {priority}")
         lines.append(f"- **Next Action**: {next_action}")
         if context:
-            lines.append(f"- **Context**: {context[:200]}...")
+            lines.append(f"- **Context**: {str(context)[:200]}...")
         lines.append(f"- **Updated**: {updated_str}")
 
         if is_stale:
@@ -279,7 +308,10 @@ def hook_abandon(task_id: str, reason: str) -> str:
     if not hook_file.exists():
         return f"❌ Hook not found: {task_id}"
 
-    hook = json.loads(hook_file.read_text(encoding="utf-8"))
+    hook = _load_hook(hook_file)
+    if hook is None:
+        return f"❌ Invalid hook file: {task_id}"
+
     hook["abandoned_at"] = _now()
     hook["abandon_reason"] = reason
 
