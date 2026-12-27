@@ -150,7 +150,14 @@ def hook_update(
     if partial_results is not None:
         existing = hook.get("partial_results")
         if not isinstance(existing, list):
-            existing = []
+            if existing is None:
+                existing = []
+            else:
+                logger.warning(
+                    f"Hook {task_id} has non-list partial_results "
+                    f"({type(existing).__name__}); wrapping existing value in a list"
+                )
+                existing = [existing]
         hook["partial_results"] = existing + partial_results
 
     hook_file.write_text(json.dumps(hook, indent=2), encoding="utf-8")

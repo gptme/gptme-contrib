@@ -1,6 +1,7 @@
 """Tests for GUPP (work persistence) plugin."""
 
 import json
+import logging
 
 import pytest
 
@@ -228,19 +229,69 @@ def test_hook_update_handles_corrupt_and_non_dict_json(hooks_dir, payload):
     assert "❌" in result
 
 
-def test_hook_update_handles_non_list_partial_results(hooks_dir):
-    """hook_update handles null or non-list existing partial_results without TypeError."""
+@pytest.mark.parametrize(
+    "hook_data",
+    [
+        {"task_id": "bad-partials", "partial_results": None},
+        {"task_id": "bad-partials"},
+    ],
+)
+def test_hook_update_handles_non_list_partial_results(hooks_dir, caplog, hook_data):
+    """hook_update handles null or missing partial_results without TypeError or warning."""
     from gptme_gupp.tools import hook_update
 
     (hooks_dir / "bad-partials.json").write_text(
-        json.dumps({"task_id": "bad-partials", "partial_results": None}),
+        json.dumps(hook_data),
         encoding="utf-8",
     )
 
-    result = hook_update("bad-partials", partial_results=["item-1"])
+    with caplog.at_level(logging.WARNING, logger="gptme_gupp.tools.gupp"):
+        result = hook_update("bad-partials", partial_results=["item-1"])
+
     assert "✅ Hook updated: bad-partials" in result
     saved = json.loads((hooks_dir / "bad-partials.json").read_text(encoding="utf-8"))
     assert saved["partial_results"] == ["item-1"]
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [{"tests": "passing"}, "step 1 done", 0, False, "", {}],
+)
+def test_hook_update_preserves_non_list_partial_results(hooks_dir, caplog, existing):
+    """hook_update wraps non-null non-list partial_results instead of dropping data."""
+    from gptme_gupp.tools import hook_update
+
+    (hooks_dir / "non-list-partials.json").write_text(
+        json.dumps({"task_id": "non-list-partials", "partial_results": existing}),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="gptme_gupp.tools.gupp"):
+        result = hook_update("non-list-partials", partial_results=["item-1"])
+
+    assert "✅ Hook updated: non-list-partials" in result
+    saved = json.loads(
+        (hooks_dir / "non-list-partials.json").read_text(encoding="utf-8")
+    )
+    assert saved["partial_results"] == [existing, "item-1"]
+    assert any("partial_results" in record.message for record in caplog.records)
+
+
+def test_hook_update_appends_to_list_partial_results(hooks_dir, caplog):
+    """hook_update appends to existing list partial_results without warning."""
+    from gptme_gupp.tools import hook_start, hook_update
+
+    hook_start("list-partials", "Context", "Action")
+    hook_update("list-partials", partial_results=["item-0"])
+
+    with caplog.at_level(logging.WARNING, logger="gptme_gupp.tools.gupp"):
+        result = hook_update("list-partials", partial_results=["item-1"])
+
+    assert "✅ Hook updated: list-partials" in result
+    saved = json.loads((hooks_dir / "list-partials.json").read_text(encoding="utf-8"))
+    assert saved["partial_results"] == ["item-0", "item-1"]
+    assert not caplog.records
 
 
 @pytest.mark.parametrize("payload", ["{bad json", "[]", "null"])
