@@ -56,6 +56,19 @@ def test_split_tool_calls():
     assert text == "Saving.\nAn example:\n```text\nhi\n```"
 
 
+def test_code_samples_next_to_a_call_stay_in_the_reply():
+    sample = "Like this:\n```python\nx = 1\n```"
+    assert split_tool_calls(f"{sample}\n```shell\npytest\n```") == (
+        sample,
+        ["shell: pytest"],
+    )
+
+
+def test_tool_languages_match_gptme_sessions():
+    transcript = pytest.importorskip("gptme_sessions.transcript")
+    assert agent_chat.TOOL_LANGS == transcript._KNOWN_TOOL_LANGS
+
+
 def test_build_prompt_attaches_what_gptme_can_read(tmp_path: Path):
     prompt = build_prompt("/exit", [tmp_path / "a.png", tmp_path / "b.ogg"])
     assert prompt.startswith("Message: /exit\n")  # not run as a gptme command
@@ -119,12 +132,14 @@ def test_reply_says_what_runs_and_hides_the_call(tmp_path, monkeypatch):
     [
         ("Bye.\\n```complete\\n```", ["Bye."]),
         # Announced too early: it never ran, so the chat gets the code as well
-        ("Try:\\n```bash\\nls\\n```", ["Try:", "⚙️ bash: ls", "```bash\nls\n```"]),
+        ("Try:\\n```shell\\nls\\n```", ["Try:", "⚙️ shell: ls", "```shell\nls\n```"]),
         # Text on both sides of the call is said once, only the call is left
         (
-            "Run:\\n```bash\\nls\\n```\\nThen I check.",
-            ["Run:\nThen I check.", "⚙️ bash: ls", "```bash\nls\n```"],
+            "Run:\\n```shell\\nls\\n```\\nThen I check.",
+            ["Run:\nThen I check.", "⚙️ shell: ls", "```shell\nls\n```"],
         ),
+        # A code sample is part of the answer, and nothing is running
+        ("Try:\\n```bash\\nls\\n```", ["Try:\n```bash\nls\n```"]),
     ],
 )
 def test_nothing_is_said_twice_when_gptme_ends_slowly(
