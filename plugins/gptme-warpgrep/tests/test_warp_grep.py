@@ -162,6 +162,23 @@ class TestLocalProvider:
         assert "error" in result
         assert "invalid regexp" in result["error"]
 
+    def test_grep_caps_a_long_error(self, tmp_path, monkeypatch):
+        """One 'Permission denied' line per unreadable entry must not flood the prompt."""
+        (tmp_path / "app.py").write_text("x")
+        provider = LocalProvider(tmp_path)
+        stderr = "\n".join(f"rg: ./d{i}: Permission denied" for i in range(50))
+
+        def fake_run(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=[], returncode=2, stdout="", stderr=stderr
+            )
+
+        monkeypatch.setattr("gptme_warp_grep.tools.warp_grep.subprocess.run", fake_run)
+        result = provider.grep("zzz", ".")
+        assert "error" in result
+        assert len(result["error"].splitlines()) == 21
+        assert "... (30 more lines)" in result["error"]
+
     def test_grep_keeps_matches_when_rg_reports_a_walk_error(
         self, tmp_path, monkeypatch
     ):

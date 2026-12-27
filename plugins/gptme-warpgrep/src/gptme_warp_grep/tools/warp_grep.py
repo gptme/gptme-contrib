@@ -408,6 +408,14 @@ class LocalProvider:
                 detail = (
                     result.stderr.strip() or f"search failed (exit {result.returncode})"
                 )
+                # Cap it like the stdout path: one "Permission denied" line per
+                # unreadable entry can be thousands of lines long.
+                detail_lines = detail.splitlines()
+                if len(detail_lines) > 20:
+                    detail = "\n".join(
+                        detail_lines[:20]
+                        + [f"... ({len(detail_lines) - 20} more lines)"]
+                    )
                 return {"lines": [], "error": detail}
 
             lines = result.stdout.strip().split("\n") if result.stdout.strip() else []
