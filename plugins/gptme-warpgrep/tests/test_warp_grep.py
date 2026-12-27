@@ -210,7 +210,9 @@ class TestLocalProvider:
 
         monkeypatch.setattr("gptme_warp_grep.tools.warp_grep.subprocess.run", fake_run)
         result = provider.grep("def", ".")
-        assert result == {"lines": ["app.py:1:def hello():"]}
+        # The match is kept, but the result says the search did not complete.
+        assert result["lines"] == ["app.py:1:def hello():"]
+        assert result["error"] == "search incomplete: rg: ./secret: Permission denied"
 
     def test_grep_no_match_is_not_an_error(self, tmp_path, monkeypatch):
         """Exit 1 means 'no matches' for both git grep and ripgrep."""

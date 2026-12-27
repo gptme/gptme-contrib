@@ -315,6 +315,16 @@ def format_turn_message(turn: int, max_turns: int = MAX_TURNS) -> str:
     return f"\n\n[Turn {turn}/{max_turns}] You have {remaining} turns remaining."
 
 
+def _cap_error(detail: str, max_lines: int = 20) -> str:
+    """Cap an error blob: one 'Permission denied' line per entry can be thousands."""
+    lines = detail.splitlines()
+    if len(lines) > max_lines:
+        return "\n".join(
+            lines[:max_lines] + [f"... ({len(lines) - max_lines} more lines)"]
+        )
+    return detail
+
+
 def format_analyse_tree(entries: list[dict]) -> str:
     """Format directory listing entries as a tree."""
     lines = []
@@ -403,26 +413,20 @@ class LocalProvider:
             # invalid pattern); ripgrep exits 1 for "no matches" and 2 for an
             # error. A child killed by a signal reports a negative code (-9, -11).
             # Returning [] for an error reads as "the string is absent".
-            # ripgrep can also exit 2 after printing matches (an unreadable file
-            # or subdirectory): keep those matches rather than dropping them.
-            if result.returncode not in (0, 1) and not result.stdout.strip():
-                detail = (
-                    result.stderr.strip() or f"search failed (exit {result.returncode})"
-                )
-                # Cap it like the stdout path: one "Permission denied" line per
-                # unreadable entry can be thousands of lines long.
-                detail_lines = detail.splitlines()
-                if len(detail_lines) > 20:
-                    detail = "\n".join(
-                        detail_lines[:20]
-                        + [f"... ({len(detail_lines) - 20} more lines)"]
-                    )
-                return {"lines": [], "error": detail}
-
             lines = result.stdout.strip().split("\n") if result.stdout.strip() else []
             # Limit output to prevent token explosion
             if len(lines) > 100:
                 lines = lines[:100] + [f"... ({len(lines) - 100} more matches)"]
+
+            if result.returncode not in (0, 1):
+                detail = _cap_error(
+                    result.stderr.strip() or f"search failed (exit {result.returncode})"
+                )
+                if not lines:
+                    return {"lines": [], "error": detail}
+                # Keep the matches, but say the search did not complete: an
+                # unreadable path or a killed child means some hits are missing.
+                return {"lines": lines, "error": f"search incomplete: {detail}"}
             return {"lines": lines}
         except subprocess.TimeoutExpired:
             return {"lines": [], "error": "Search timed out"}
@@ -772,7 +776,10 @@ def warp_grep_search(
         for call in tool_calls:
             if call.name == "grep":
                 r = provider.grep(call.arguments["pattern"], call.arguments["path"])
-                output = r.get("error") or "\n".join(r["lines"]) or "no matches"
+                if r.get("error") and r.get("lines"):
+                    output = "\n".join(r["lines"]) + "\n\n" + r["error"]
+                else:
+                    output = r.get("error") or "\n".join(r["lines"]) or "no matches"
             elif call.name == "read":
                 r = provider.read(
                     call.arguments["path"],
