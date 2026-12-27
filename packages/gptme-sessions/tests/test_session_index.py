@@ -829,7 +829,7 @@ def test_sql_stops_runaway_queries(corpus: list[Path]) -> None:
 
 @pytest.fixture
 def run(corpus: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(session_index, "discover_paths", lambda days=None, roots=None: corpus)
+    monkeypatch.setattr(session_index, "discover_paths", lambda days=None, roots=None, **_: corpus)
 
     def invoke(*args: str):
         return CliRunner().invoke(cli, ["--sessions-dir", str(tmp_path / "store"), *args])
