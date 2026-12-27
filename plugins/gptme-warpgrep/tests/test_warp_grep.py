@@ -161,6 +161,9 @@ class TestLocalProvider:
         result = provider.grep("[unclosed", ".")
         assert "error" in result
         assert "invalid regexp" in result["error"]
+        # It must not claim the search ran and found nothing.
+        assert result["error"].startswith("search failed, results unknown: ")
+        assert "no matches" not in result["error"]
 
     def test_grep_reports_a_signal_killed_search(self, tmp_path, monkeypatch):
         """A child killed by a signal reports a negative code, not 0 or 1."""
@@ -176,7 +179,7 @@ class TestLocalProvider:
         result = provider.grep("zzz", ".")
         assert result["lines"] == []
         assert "search failed (exit -9)" in result["error"]
-        assert "search incomplete" in result["error"]
+        assert result["error"].startswith("search failed, results unknown: ")
 
     def test_grep_caps_a_long_error(self, tmp_path, monkeypatch):
         """One 'Permission denied' line per unreadable entry must not flood the prompt."""

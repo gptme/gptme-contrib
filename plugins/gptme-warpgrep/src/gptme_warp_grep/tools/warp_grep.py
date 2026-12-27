@@ -423,9 +423,12 @@ class LocalProvider:
                     result.stderr.strip() or f"search failed (exit {result.returncode})"
                 )
                 if not lines:
+                    # No hits and a failed search: a bad pattern, a killed child
+                    # or an unreadable tree. None of those is "the string is
+                    # absent", so say the result is unknown and don't guess why.
                     return {
                         "lines": [],
-                        "error": f"search incomplete, no matches in readable files: {detail}",
+                        "error": f"search failed, results unknown: {detail}",
                     }
                 # Keep the matches, but say the search did not complete: an
                 # unreadable path or a killed child means some hits are missing.
