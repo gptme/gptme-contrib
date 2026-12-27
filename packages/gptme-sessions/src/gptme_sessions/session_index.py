@@ -1042,6 +1042,7 @@ def build_index(
             conn.execute("DELETE FROM files WHERE path = ?", (replaced,))
             stats.removed += 1
             stats.archived -= replaced in kept.newly
+            stats.unverified -= replaced in kept.unverified
         lineage.label_sessions(conn)
         if records is not None:
             _join_records(conn, records)

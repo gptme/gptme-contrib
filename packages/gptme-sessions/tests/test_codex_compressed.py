@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 import zstandard as zstd
 
-from gptme_sessions import archive
+from gptme_sessions import archive, archived_rows
 from gptme_sessions.discovery import (
     discover_codex_sessions,
     extract_project,
@@ -461,4 +461,35 @@ def test_archived_rollout_stays_while_its_compressed_copy_is_unreadable(tmp_path
     compressed.write_bytes(good)
     build_index(index, paths=[compressed], archives=[bundles])
     assert _indexed(index) == [(".zst", False)]
+    assert _citations(index) == before
+
+
+def test_replaced_rollout_with_a_damaged_bundle_is_counted_once(tmp_path: Path) -> None:
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    (bundle,) = bundles.glob("*.tar.xz")
+    bundle.chmod(0o600)
+    bundle.write_bytes(b"damaged")
+
+    stats = build_index(index, paths=[compressed], archives=[bundles])
+
+    assert _indexed(index) == [(".zst", False)]
+    assert (stats.archived, stats.unverified, stats.removed) == (0, 0, 1)
+
+
+def test_two_archived_forms_of_one_rollout_become_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An index from before the fix can hold both, with neither file on disk."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    before = _citations(index)
+    with monkeypatch.context() as unfixed:
+        unfixed.setattr(archived_rows, "compressed_since", lambda conn: [])
+        build_index(index, paths=[compressed], archives=[bundles])
+        archive.seal([compressed], bundles, older_than_days=0)
+        compressed.unlink()
+        build_index(index, paths=[], archives=[bundles])
+    assert _indexed(index) == [(".jsonl", True), (".zst", True)]
+
+    build_index(index, paths=[], archives=[bundles])
+    assert _indexed(index) == [(".zst", True)]
     assert _citations(index) == before

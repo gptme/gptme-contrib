@@ -315,12 +315,12 @@ def archive_gone(
 
 
 def compressed_since(conn: sqlite3.Connection) -> list[str]:
-    """Archived sessions that are on disk again as a compressed file.
+    """Archived sessions that are also indexed as a compressed file.
 
     Codex replaces ``X.jsonl`` by ``X.jsonl.zst``. When ``X.jsonl`` was sealed, its
     row would stay beside the new one, and the session id would name two sessions.
-    Only a compressed file that was read without error counts: until then the
-    archived rows may be the last readable copy.
+    Only a compressed file that was read without error counts, on disk or in a
+    verified bundle: otherwise the archived rows may be the last readable copy.
     """
     return [
         path
@@ -328,9 +328,9 @@ def compressed_since(conn: sqlite3.Connection) -> list[str]:
             "SELECT old.path FROM sessions old"
             " JOIN sessions new ON new.path = old.path || ? AND new.session_id = old.session_id"
             " JOIN files ON files.path = new.path"
-            " WHERE old.archived_at IS NOT NULL AND new.archived_at IS NULL"
-            " AND files.error IS NULL",
-            (COMPRESSED_SUFFIX,),
+            " WHERE old.archived_at IS NOT NULL AND files.error IS NULL"
+            " AND (new.archived_at IS NULL OR new.archived_at NOT LIKE ?)",
+            (COMPRESSED_SUFFIX, UNVERIFIED + "%"),
         )
     ]
 
