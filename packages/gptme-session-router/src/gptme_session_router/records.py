@@ -98,7 +98,7 @@ def save(rec: dict) -> dict:
 
 def created_at_timestamp(rec: dict) -> float:
     val = rec.get("created_at", 0)
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
+    if isinstance(val, int | float) and not isinstance(val, bool):
         try:
             fval = float(val)
         except OverflowError:
