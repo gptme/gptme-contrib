@@ -226,13 +226,13 @@ _guard_protected_history "${2:-}" || exit 1
 # is checked, so copying a branch to a mirror keeps working. No network access.
 # Bypass: ALLOW_NEW_ORIGIN_BRANCH=1 git push ...
 _guard_wrong_remote() {
-    local dest line lsha rref rsha branch ref remote url
+    local dest line lref lsha rref rsha branch ref remote url
     [ "${ALLOW_NEW_ORIGIN_BRANCH:-}" = 1 ] && return 0
     url="$(git remote get-url --push origin 2>/dev/null)" || return 0
     dest="$(_canonical_remote_url "${1:-$url}")"
     [ "$dest" = "$(_canonical_remote_url "$url")" ] || return 0
     for line in "${STDIN_LINES[@]}"; do
-        read -r _ lsha rref rsha <<< "$line"
+        read -r lref lsha rref rsha <<< "$line"
         # Only a branch being created: an all-zero old side, not a deletion.
         [[ "$rref" == refs/heads/* && "$rsha" =~ ^0+$ && ! "$lsha" =~ ^0+$ ]] || continue
         branch="${rref#refs/heads/}"
@@ -247,7 +247,7 @@ _guard_wrong_remote() {
             {
                 echo "🚫 ERROR: '$branch' would be a new branch on origin, but it was pushed to '$remote' before."
                 echo "If it belongs to a pull request from that fork, push it there:"
-                echo "  git push $remote HEAD:$rref"
+                echo "  git push $remote $lref:$rref"
                 echo "To create it on origin on purpose: ALLOW_NEW_ORIGIN_BRANCH=1 git push ..."
             } >&2
             return 1

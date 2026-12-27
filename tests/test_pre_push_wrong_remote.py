@@ -69,6 +69,13 @@ def test_fork_branch_is_not_created_on_origin(repo: Path, remote: str) -> None:
     assert _branches(repo, "origin") == ""
 
 
+def test_suggested_command_pushes_the_same_ref(repo: Path) -> None:
+    _git(repo, "push", "fork", "fix/topic")
+    _git(repo, "checkout", "-q", "main")
+    result = _git(repo, "push", "origin", "fix/topic", check=False)
+    assert "git push fork refs/heads/fix/topic:refs/heads/fix/topic" in result.stderr
+
+
 def test_bypass(repo: Path) -> None:
     _git(repo, "push", "fork", "HEAD")
     _git(repo, "push", "origin", "HEAD", ALLOW_NEW_ORIGIN_BRANCH="1")
