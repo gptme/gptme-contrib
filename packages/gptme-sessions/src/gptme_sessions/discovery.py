@@ -564,11 +564,11 @@ def resolve_cc_session_model(
 def parse_gptme_config(session_dir: Path) -> dict:
     """Parse a gptme session's ``config.toml`` for metadata.
 
-    Returns a dict with keys: ``model``, ``workspace``, ``interactive``.
+    Returns a dict with keys: ``model``, ``workspace``, ``interactive``, ``run_kind``.
     All keys are always present (empty string / True as defaults).
     """
     config_path = session_dir / "config.toml"
-    result = {"model": "", "workspace": "", "interactive": True}
+    result = {"model": "", "workspace": "", "interactive": True, "run_kind": ""}
     if not config_path.exists():
         return result
     try:
@@ -585,6 +585,7 @@ def parse_gptme_config(session_dir: Path) -> dict:
         result["model"] = chat.get("model", "") or config.get("model", "")
         result["workspace"] = chat.get("workspace", "") or config.get("workspace", "")
         result["interactive"] = chat.get("interactive", config.get("interactive", True))
+        result["run_kind"] = chat.get("run_kind", "")
     except Exception as e:
         logger.debug("Failed to parse %s: %s", config_path, e)
     return result

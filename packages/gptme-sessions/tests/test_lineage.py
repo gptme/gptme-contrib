@@ -208,6 +208,32 @@ def test_a_subagent_of_an_eval_is_an_eval(home: Path) -> None:
     assert {kind for _, kind, _ in updated} == {"work"}
 
 
+def test_the_kind_gptme_recorded_wins_over_the_guess(home: Path) -> None:
+    logs = home / "gptme"
+    for name, kind in {"docker-run": "eval", "gptme-evals-x": "work", "odd": "nope"}.items():
+        path = _gptme(logs, name, "x", "/home/me/repo")
+        config = f'[chat]\nworkspace = "/home/me/repo"\nrun_kind = "{kind}"\n'
+        (path.parent / "config.toml").write_text(config)
+    child = _gptme(logs, "child", "sub", "/home/me/repo")
+    meta = {"parent_logdir": str(logs / "docker-run")}
+    (child.parent / "subagent-meta.json").write_text(json.dumps(meta))
+    session_index.build_index()
+    expected = {
+        ("docker-run", "eval", "recorded"),
+        ("gptme-evals-x", "work", "recorded"),
+        ("odd", "work", "inferred"),
+        ("child", "eval", "inferred"),
+    }
+    assert _rows("session_id, kind, kind_source") == expected
+    # An archived session keeps it after its directory is gone.
+    conn = sqlite3.connect(session_index.default_index_path())
+    conn.execute("UPDATE sessions SET archived_at = '2026-01-01T00:00:00+00:00'")
+    (logs / "docker-run" / "config.toml").unlink()
+    lineage.label_sessions(conn)
+    assert set(conn.execute("SELECT session_id, kind, kind_source FROM sessions")) == expected
+    conn.close()
+
+
 def test_host_is_known_only_for_own_directories(
     home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
