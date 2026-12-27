@@ -290,6 +290,20 @@ def test_older_index_keeps_answering_during_and_until_the_rebuild(
         assert session_index._stored_version(conn) == session_index.INDEX_VERSION
 
 
+def test_older_index_is_refused_for_calls_scoped_to_sources(corpus: list[Path]) -> None:
+    """Their callers match ``seq`` against the current reader, and a version can renumber turns."""
+    build_index(paths=corpus)
+    sources = {p.resolve(): session_index.source_fingerprint(p.resolve()) for p in corpus}
+    assert search_index("websocket", sources=sources).results
+    _downgrade(default_index_path(), session_index.INDEX_VERSION - 1)
+
+    with pytest.raises(IndexMissing):
+        search_index("websocket", sources=sources)
+    with pytest.raises(IndexMissing):
+        read_turns("2026-03-01-alpha", sources=sources)
+    assert search_index("websocket").results
+
+
 def _digest_older() -> str:
     with closing(open_reader(allow_older=True)) as conn:
         return content_digest(conn)

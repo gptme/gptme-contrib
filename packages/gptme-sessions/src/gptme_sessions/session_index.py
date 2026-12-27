@@ -92,8 +92,9 @@ class IndexRecord(Protocol):
 # 15: messages that reached Claude Code mid-turn are turns.
 INDEX_VERSION = 15
 # Oldest version the read commands (search, read, sql, schema, refs) still serve
-# while a rebuild is due or running. They select the columns that 14 added; 15
-# changed only which messages are turns.
+# while a rebuild is due or running. They select the columns that 14 added. 15
+# renumbered turns, so a call scoped to ``sources``, whose caller compares ``seq``
+# with the current transcript reader, still needs the current version.
 # Raise this when a bump changes a column or table the readers select from.
 MIN_READABLE_VERSION = 14
 STAGE_SUFFIX = ".new"  # a rebuild is built here and swapped in when complete
@@ -509,7 +510,7 @@ def stale_index_note(path: Path | None = None) -> str | None:
         return None
     return (
         f"note: the session index is from version {version}, this is {INDEX_VERSION}; "
-        "answering from it until 'gptme-sessions index' has rebuilt it"
+        "answering from it until 'gptme-sessions index' has rebuilt it; turn numbers may change then"
     )
 
 
@@ -1332,7 +1333,7 @@ def search_index(
     ``sources`` covers all of them unless ``kinds`` is given.
     """
     terms = query_terms(query)
-    with closing(open_reader(path, allow_older=True)) as conn:
+    with closing(open_reader(path, allow_older=sources is None)) as conn:
         # Ranking and follow-up lookups must see the same rows while a writer
         # replaces sessions (SQLite may reuse their integer keys).
         conn.execute("BEGIN")
@@ -1485,7 +1486,7 @@ def read_turns(
     session_ref, cited = parse_citation(ref)
     if sources is not None and Path(ref) in sources:
         session_ref, cited = ref, None
-    with closing(open_reader(path, allow_older=True)) as conn:
+    with closing(open_reader(path, allow_older=sources is None)) as conn:
         conn.execute("BEGIN")
         if sources is not None:
             # Scoped callers must cite the exact source, never an id/prefix that
