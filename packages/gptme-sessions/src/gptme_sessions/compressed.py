@@ -74,7 +74,7 @@ def decompress(data: bytes) -> bytes:
         return _decompress_with_cli(data)
     try:
         with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data)) as reader:
-            return reader.read()
+            return bytes(reader.read())
     except zstandard.ZstdError as exc:
         raise DecompressorUnavailable(f"zstd failed to decompress session data: {exc}") from exc
 
