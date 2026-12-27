@@ -559,3 +559,11 @@ def test_thinking_tokens_wait_for_the_block_that_reports_them():
 
     _, thinking = _cc_reasoning_telemetry([block({}), block({"thinking_tokens": 7})])
     assert thinking == 7
+    _, thinking = _cc_reasoning_telemetry(
+        [
+            block({"thinking_tokens": 0}),
+            block({"thinking_tokens": 7}),
+            block({"thinking_tokens": 7}),
+        ]
+    )
+    assert thinking == 7

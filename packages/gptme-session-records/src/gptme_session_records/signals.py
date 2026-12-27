@@ -694,6 +694,7 @@ def _cc_reasoning_telemetry(msgs: list[dict]) -> tuple[str | None, int | None]:
     thinking_total = 0
     thinking_seen = False
     prior_key = None
+    counted = 0
     for record in msgs:
         if record.get("type") != "assistant":
             continue
@@ -716,9 +717,10 @@ def _cc_reasoning_telemetry(msgs: list[dict]) -> tuple[str | None, int | None]:
             continue
         repeated = key is not None and key == prior_key
         prior_key = key
-        if not repeated:
-            thinking_total += thinking
-            thinking_seen = True
+        # A later block of the same reply may report more than an earlier zero.
+        thinking_total += max(thinking - counted, 0) if repeated else thinking
+        counted = max(counted, thinking) if repeated else thinking
+        thinking_seen = True
     return _dominant_value(efforts), (thinking_total if thinking_seen else None)
 
 
