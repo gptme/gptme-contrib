@@ -377,10 +377,11 @@ It also indexes Claude Code subagents and gptme eval runs, which `discover` and 
   When copies share a session id, indexed search, `read` and SQL use `<transcript_path>:<seq>`.
 - **Which sessions count**: `sessions` has `parent_session_id` and `parent_reason` (`subagent` or
   `fork`), `kind` (`work`, `eval`, `test` or `unknown`) and `host`. Every subagent is a session of its
-  own. The kind is inferred, so `kind_source` is `inferred`: a `gptme-evals-` name means `eval`, a pytest
+  own. If gptme saved the kind when the conversation started (`GPTME_RUN_KIND`), `kind_source` is
+  `recorded`. Otherwise it is `inferred`: a `gptme-evals-` name means `eval`, a pytest
   temp directory as workspace means `test`, and a name that only starts with `test` stays `unknown`. A
   subagent of an eval or test counts as one too. `host` is this machine for transcripts in its own log
-  directories, and empty for copies elsewhere.
+  directories, the `host` of the [configured root](#extra-roots-configtoml) for copies, and otherwise empty.
   `search` and `refs` leave evals out; `--kind eval`, `--kind all` and `--no-subagents` change that, and
   `search` prints how many sessions that covered, within `--harness` and `--days`. SQL sees every row, so filter it yourself:
   `SELECT kind, host, parent_session_id, count(*) FROM sessions GROUP BY 1, 2, 3`.
@@ -818,6 +819,7 @@ archives = ["~/agent-archive/sealed/laptop"]
 [[roots]]
 harness = "claude-code"   # gptme, claude-code, codex, copilot-cli, pi or agy
 path = "~/agent-archive/raw/laptop/.claude/projects"
+host = "laptop"           # optional: the machine these came from, for `sessions.host`
 
 [[roots]]
 harness = "codex"

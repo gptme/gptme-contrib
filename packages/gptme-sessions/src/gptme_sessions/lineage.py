@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import discovery
+from .config import configured_hosts
 
 KINDS = ("work", "eval", "test", "unknown")
 # What a search or report covers unless told otherwise. Evals run the same tasks
@@ -68,6 +69,17 @@ def infer_kind(harness: str, session_id: str, project: str | None) -> str:
     return "work"
 
 
+def recorded_kind(harness: str, path: str) -> str | None:
+    """The kind of run gptme saved when the conversation started, if it did.
+
+    See ``GPTME_RUN_KIND`` in gptme; other harnesses record nothing.
+    """
+    if harness != "gptme":
+        return None
+    kind = discovery.parse_gptme_config(Path(path).parent)["run_kind"]
+    return kind if kind in KINDS and kind != "unknown" else None
+
+
 def host_name() -> str:
     """This machine's name without its domain, which changes with the network."""
     return platform.node().partition(".")[0]
@@ -100,26 +112,34 @@ def label_sessions(conn: sqlite3.Connection) -> None:
     """
     rows = conn.execute(
         "SELECT key, session_id, harness, project, path, archived_at,"
-        " parent_session_id, parent_reason, kind, host FROM sessions ORDER BY path"
+        " parent_session_id, parent_reason, kind, kind_source, host FROM sessions ORDER BY path"
     ).fetchall()
     # A Codex child names its parent's thread id, which ends the parent's session id.
     threads = {sid[-36:]: sid for _, sid, harness, *_ in rows if harness == "codex"}
     own: dict[tuple[str, str], tuple[str, str | None]] = {}  # session -> kind, who started it
     parents: dict[int, str | None] = {}
-    for key, sid, harness, project, _, _, parent, reason, _, _ in rows:
+    recorded: dict[int, str | None] = {}
+    for key, sid, harness, project, path, archived, parent, reason, kind, source, _ in rows:
         if harness == "codex" and parent:
             parent = threads.get(parent[-36:], parent[-36:])
         parents[key] = parent
-        starter = parent if reason == "subagent" else None
-        own.setdefault((harness, sid), (infer_kind(harness, sid, project), starter))
+        recorded[key] = recorded_kind(harness, path)
+        if archived and recorded[key] is None and source == "recorded":
+            recorded[key] = kind  # its directory may be gone
+        # A recorded kind is final, also for the subagents below.
+        starter = parent if reason == "subagent" and not recorded[key] else None
+        own_kind = recorded[key] or infer_kind(harness, sid, project)
+        own.setdefault((harness, sid), (own_kind, starter))
 
-    roots = tuple(f"{root}{os.sep}" for root in own_roots())
-    here = host_name()
+    hosts = configured_hosts() | dict.fromkeys(own_roots(), host_name())
+    # Longest first: a root can lie inside another.
+    roots = sorted(((f"{root}{os.sep}", name) for root, name in hosts.items()), reverse=True)
     updates = []
-    for key, sid, harness, project, path, archived, parent, reason, kind, host in rows:
-        new_kind = infer_kind(harness, sid, project)
+    for key, sid, harness, project, path, archived, parent, reason, kind, source, host in rows:
+        new_kind = recorded[key] or infer_kind(harness, sid, project)
+        new_source = "recorded" if recorded[key] else "inferred"
         # A subagent of an eval or a test is one too, at any depth.
-        starter = parents[key] if reason == "subagent" else None
+        starter = parents[key] if reason == "subagent" and not recorded[key] else None
         seen = {sid}
         while new_kind not in ("eval", "test") and starter and starter not in seen:
             seen.add(starter)
@@ -130,11 +150,14 @@ def label_sessions(conn: sqlite3.Connection) -> None:
         # where it lived: a row re-read or carried from an older index has no host stored.
         # A path outside the roots keeps an archived row's stored host (its log directory
         # may have been taken out of the configuration since).
-        new_host = here if path.startswith(roots) else host if archived else None
-        if (parents[key], new_kind, new_host) != (parent, kind, host):
-            updates.append((parents[key], new_kind, new_host, key))
+        named = next((name for root, name in roots if path.startswith(root)), None)
+        new_host = named or (host if archived else None)
+        if (parents[key], new_kind, new_source, new_host) != (parent, kind, source, host):
+            updates.append((parents[key], new_kind, new_source, new_host, key))
     conn.executemany(
-        "UPDATE sessions SET parent_session_id = ?, kind = ?, host = ? WHERE key = ?", updates
+        "UPDATE sessions SET parent_session_id = ?, kind = ?, kind_source = ?, host = ?"
+        " WHERE key = ?",
+        updates,
     )
 
 

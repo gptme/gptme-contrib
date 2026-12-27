@@ -33,6 +33,8 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class Config:
     roots: dict[str, list[Path]] = field(default_factory=dict)
+    # The machine that the sessions in a root came from, where the file says so.
+    hosts: dict[Path, str] = field(default_factory=dict)
     archives: list[Path] = field(default_factory=list)
     # Configured directories that are not available now, such as an unmounted disk.
     missing: list[Path] = field(default_factory=list)
@@ -75,8 +77,10 @@ def _parse(data: dict[str, Any], path: Path) -> Config:
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         raise ConfigError(f"{path}: roots must be written as [[roots]] tables")
     for entry in entries:
-        if entry.keys() != {"harness", "path"}:
-            raise ConfigError(f"{path}: each [[roots]] needs exactly 'harness' and 'path'")
+        if entry.keys() - {"host"} != {"harness", "path"}:
+            raise ConfigError(
+                f"{path}: each [[roots]] needs 'harness' and 'path', and can have 'host'"
+            )
         harness = entry["harness"]
         if harness not in ROOT_HARNESSES:
             raise ConfigError(
@@ -87,6 +91,10 @@ def _parse(data: dict[str, Any], path: Path) -> Config:
         if child and _is_dir(directory / child):
             # Watching the parent would not notice that the child is gone.
             raise ConfigError(f"{path}: use {directory / child} instead of {directory}")
+        if (host := entry.get("host")) is not None:
+            if not isinstance(host, str) or not host.strip():
+                raise ConfigError(f"{path}: host must be a name, got {host!r}")
+            config.hosts[directory] = host.strip()
         if _has_entries(directory):
             config.roots.setdefault(harness, []).append(directory)
         else:
@@ -125,15 +133,25 @@ def _directory(value: object, path: Path) -> Path:
     return directory
 
 
-def configured_roots(harness: str) -> list[Path]:
-    """Extra roots for *harness* that are available now.
+def _load_or_warn() -> Config:
+    """The configuration, or an empty one if the file has a mistake.
 
     Discovery is also used as a library, where a mistake in this file must not
     break a lookup: it is logged, and the defaults still apply. ``index`` calls
     :func:`load_config` itself and stops.
     """
     try:
-        return load_config().roots.get(harness, [])
+        return load_config()
     except ConfigError as exc:
         logger.warning("Ignoring the gptme-sessions config file: %s", exc)
-        return []
+        return Config()
+
+
+def configured_roots(harness: str) -> list[Path]:
+    """Extra roots for *harness* that are available now."""
+    return _load_or_warn().roots.get(harness, [])
+
+
+def configured_hosts() -> dict[Path, str]:
+    """The host named for a root, by its resolved path."""
+    return {root.resolve(): host for root, host in _load_or_warn().hosts.items()}

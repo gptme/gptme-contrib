@@ -208,6 +208,38 @@ def test_a_subagent_of_an_eval_is_an_eval(home: Path) -> None:
     assert {kind for _, kind, _ in updated} == {"work"}
 
 
+def test_the_kind_gptme_recorded_wins_over_the_guess(home: Path) -> None:
+    logs = home / "gptme"
+    for name, kind in {"docker-run": "eval", "gptme-evals-x": "work", "odd": "nope"}.items():
+        path = _gptme(logs, name, "x", "/home/me/repo")
+        config = f'[chat]\nworkspace = "/home/me/repo"\nrun_kind = "{kind}"\n'
+        (path.parent / "config.toml").write_text(config)
+    # "sub" says work although an eval started it, and that holds for its own subagent.
+    for name, parent in (("child", "docker-run"), ("sub", "docker-run"), ("below", "sub")):
+        path = _gptme(logs, name, "sub", "/home/me/repo")
+        meta = {"parent_logdir": str(logs / parent)}
+        (path.parent / "subagent-meta.json").write_text(json.dumps(meta))
+    with (logs / "sub" / "config.toml").open("a") as f:
+        f.write('run_kind = "work"\n')
+    session_index.build_index()
+    expected = {
+        ("docker-run", "eval", "recorded"),
+        ("gptme-evals-x", "work", "recorded"),
+        ("odd", "work", "inferred"),
+        ("child", "eval", "inferred"),
+        ("sub", "work", "recorded"),
+        ("below", "work", "inferred"),
+    }
+    assert _rows("session_id, kind, kind_source") == expected
+    # An archived session keeps it after its directory is gone.
+    conn = sqlite3.connect(session_index.default_index_path())
+    conn.execute("UPDATE sessions SET archived_at = '2026-01-01T00:00:00+00:00'")
+    (logs / "docker-run" / "config.toml").unlink()
+    lineage.label_sessions(conn)
+    assert set(conn.execute("SELECT session_id, kind, kind_source FROM sessions")) == expected
+    conn.close()
+
+
 def test_host_is_known_only_for_own_directories(
     home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -217,6 +249,29 @@ def test_host_is_known_only_for_own_directories(
     monkeypatch.setenv("GPTME_CC_EXTRA_PROJECTS_DIRS", str(copies))
     session_index.build_index()
     assert _rows("session_id, host") == {(PARENT, "here"), ("agent-far", None)}
+
+
+def test_a_configured_root_can_name_its_host(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _claude(home / "claude" / "projects")
+    entries = ""
+    for name, host in (("laptop", 'host = "laptop"\n'), ("somewhere", "")):
+        _agent(tmp_path / name, name, "x")
+        entries += f'[[roots]]\nharness = "claude-code"\npath = "{tmp_path / name}"\n{host}'
+    config = tmp_path / "sessions.toml"
+    config.write_text(entries)
+    monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(config))
+    session_index.build_index()
+    assert _rows("session_id, host") == {
+        (PARENT, "here"),
+        ("agent-laptop", "laptop"),
+        ("agent-somewhere", None),
+    }
+    # Naming it later is enough; the transcripts need not change.
+    config.write_text(entries + 'host = "nas"\n')
+    assert session_index.build_index().indexed == 0
+    assert ("agent-somewhere", "nas") in _rows("session_id, host")
 
 
 def test_archived_row_without_a_host_gets_it_from_its_path(home: Path) -> None:
