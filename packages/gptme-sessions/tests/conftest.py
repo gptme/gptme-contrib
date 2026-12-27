@@ -175,3 +175,37 @@ def recursive_json(monkeypatch: pytest.MonkeyPatch) -> str:
 
     monkeypatch.setattr(json, "loads", loads)
     return payload
+
+
+@pytest.fixture
+def allocated_bytes(monkeypatch: pytest.MonkeyPatch):
+    """Give selected real files deterministic ``st_blocks`` values.
+
+    File contents and filesystem operations stay real; only ``lstat`` results
+    for the selected inodes report fixed allocated-byte counts.
+    """
+    real_lstat = os.lstat
+    allocations: dict[tuple[int, int], int] = {}
+
+    def assign(paths):
+        expected: list[int] = []
+        for path in paths:
+            st = real_lstat(path)
+            inode = (st.st_dev, st.st_ino)
+            if inode not in allocations:
+                allocations[inode] = (len(allocations) + 1) * 1024
+            expected.append(allocations[inode])
+
+        def deterministic_lstat(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            allocation = allocations.get((st.st_dev, st.st_ino))
+            if allocation is None:
+                return st
+            attrs = {name: getattr(st, name) for name in dir(st) if name.startswith("st_")}
+            attrs["st_blocks"] = allocation // 512
+            return os.stat_result(tuple(st), attrs)
+
+        monkeypatch.setattr(os, "lstat", deterministic_lstat)
+        return expected
+
+    return assign

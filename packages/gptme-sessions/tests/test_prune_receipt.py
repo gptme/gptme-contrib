@@ -62,11 +62,11 @@ def index(tmp_path: Path, paths: list[Path]) -> Path:
 
 
 def test_only_listed_files_go_and_rows_survive_a_rebuild(
-    tmp_path: Path, paths: list[Path], index: Path
+    tmp_path: Path, paths: list[Path], index: Path, allocated_bytes
 ) -> None:
     before = _turns(index)
     receipt = _receipt(tmp_path, paths[0])
-    blocks = paths[0].stat().st_blocks * 512
+    (blocks,) = allocated_bytes([paths[0]])
 
     dry = prune_by_receipt(receipt, index=index)
     assert (dry.sessions, dry.files, dry.freed_bytes) == (1, 1, blocks)
