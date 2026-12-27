@@ -210,6 +210,22 @@ def test_invalid_compressed_text_is_reported(tmp_path: Path, decompressor_backen
 
     path = tmp_path / "rollout.jsonl.zst"
     path.write_bytes(b"not a zstd frame")
-    with pytest.raises((RuntimeError, zstd.ZstdError)):
+    with pytest.raises(RuntimeError):
         with open_session_text(path) as source:
             source.read()
+
+
+@pytest.mark.parametrize("bad_checksum", [False, True])
+def test_unreadable_compressed_metadata_is_skipped(
+    tmp_path: Path, decompressor_backend: str, bad_checksum: bool
+) -> None:
+    from gptme_sessions.discovery import session_datetime_from_path
+
+    path = tmp_path / "rollout.jsonl.zst"
+    if bad_checksum:
+        frame = zstd.ZstdCompressor(write_checksum=True).compress(_codex_rollout_text().encode())
+        path.write_bytes(frame[:-1] + bytes([frame[-1] ^ 1]))
+    else:
+        path.write_bytes(b"not a zstd frame")
+    assert session_datetime_from_path("codex", path) is None
+    assert extract_project("codex", path) is None

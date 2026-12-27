@@ -30,7 +30,7 @@ CODEX_ROLLOUT_PATTERNS = ("*.jsonl", "*.jsonl.zst")
 
 
 class DecompressorUnavailable(RuntimeError):
-    """Raised when a compressed session cannot be read for lack of a decompressor."""
+    """Raised when no decompressor is available or decompression fails."""
 
 
 def is_compressed(path: Path) -> bool:
@@ -72,8 +72,11 @@ def decompress(data: bytes) -> bytes:
         import zstandard
     except ImportError:
         return _decompress_with_cli(data)
-    with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data)) as reader:
-        return reader.read()
+    try:
+        with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data)) as reader:
+            return reader.read()
+    except zstandard.ZstdError as exc:
+        raise DecompressorUnavailable(f"zstd failed to decompress session data: {exc}") from exc
 
 
 def decompressor_available() -> bool:
@@ -134,9 +137,12 @@ def _open_compressed(path: Path) -> Iterator[IO[bytes]]:
                         f"zstd failed to decompress session data: {errors.read().decode('utf-8', 'replace').strip()}"
                     )
         return
-    with path.open("rb") as source:
-        with zstandard.ZstdDecompressor().stream_reader(source) as reader:
-            yield reader
+    try:
+        with path.open("rb") as source:
+            with zstandard.ZstdDecompressor().stream_reader(source) as reader:
+                yield reader
+    except zstandard.ZstdError as exc:
+        raise DecompressorUnavailable(f"zstd failed to decompress session data: {exc}") from exc
 
 
 @contextmanager
