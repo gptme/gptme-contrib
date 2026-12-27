@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import discovery
+from .config import configured_hosts
 
 KINDS = ("work", "eval", "test", "unknown")
 # What a search or report covers unless told otherwise. Evals run the same tasks
@@ -122,15 +123,17 @@ def label_sessions(conn: sqlite3.Connection) -> None:
         if harness == "codex" and parent:
             parent = threads.get(parent[-36:], parent[-36:])
         parents[key] = parent
-        starter = parent if reason == "subagent" else None
         recorded[key] = recorded_kind(harness, path)
         if archived and recorded[key] is None and source == "recorded":
             recorded[key] = kind  # its directory may be gone
+        # A recorded kind is final, also for the subagents below.
+        starter = parent if reason == "subagent" and not recorded[key] else None
         own_kind = recorded[key] or infer_kind(harness, sid, project)
         own.setdefault((harness, sid), (own_kind, starter))
 
-    roots = tuple(f"{root}{os.sep}" for root in own_roots())
-    here = host_name()
+    hosts = configured_hosts() | dict.fromkeys(own_roots(), host_name())
+    # Longest first: a root can lie inside another.
+    roots = sorted(((f"{root}{os.sep}", name) for root, name in hosts.items()), reverse=True)
     updates = []
     for key, sid, harness, project, path, archived, parent, reason, kind, source, host in rows:
         new_kind = recorded[key] or infer_kind(harness, sid, project)
@@ -147,7 +150,8 @@ def label_sessions(conn: sqlite3.Connection) -> None:
         # where it lived: a row re-read or carried from an older index has no host stored.
         # A path outside the roots keeps an archived row's stored host (its log directory
         # may have been taken out of the configuration since).
-        new_host = here if path.startswith(roots) else host if archived else None
+        named = next((name for root, name in roots if path.startswith(root)), None)
+        new_host = named or (host if archived else None)
         if (parents[key], new_kind, new_source, new_host) != (parent, kind, source, host):
             updates.append((parents[key], new_kind, new_source, new_host, key))
     conn.executemany(
