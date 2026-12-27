@@ -9,6 +9,7 @@ never leak a tail, but they no longer reach the CRITICAL gate that
 
 import pytest
 from redact import Severity, redact
+from redact.cli import main
 
 PROSE = [
     "Closed 3 positions at 0.06/token = -$12.34 total",
@@ -172,6 +173,8 @@ def test_punctuation_after_a_bare_name_does_not_block(text):
         "password=!!",
         "TOKEN=x",
         'password=","',
+        "key=,,,",
+        "key=,,'",
         # The match ends at the quote; the rest of the value is right behind it.
         'DB_PASSWORD=)"]Zq8xK2mPv7Lw4RtY',
         "DB_PASSWORD=,'}Zq8xK2mPv7Lw4RtY",
@@ -179,3 +182,32 @@ def test_punctuation_after_a_bare_name_does_not_block(text):
 )
 def test_other_short_tight_values_still_block(text):
     assert redact(text, literals=[]).blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Exact trailing-punctuation examples from the review of this change.
+        "api_key=q8Zp2Rt9x,",
+        "password=Sup3rS3cret)",
+        "password=Abc123.",
+        "password=Abc123)",
+    ],
+)
+@pytest.mark.parametrize("suffix", ["", " ", "\n"])
+def test_credential_with_trailing_punctuation_still_blocks(
+    text, suffix, tmp_path, capsys
+):
+    text += suffix
+    result = redact(text, literals=[])
+    assert result.blocked
+    assert any(f.severity == Severity.CRITICAL for f in result.findings)
+    assert text.split("=", 1)[1].strip() not in result.redacted
+
+    # Exercise the actual publication CLI too: blocked input emits no artifact.
+    source = tmp_path / "input.txt"
+    source.write_text(text)
+    assert main([str(source), "--no-env-secrets"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "artifact blocked" in captured.err
