@@ -105,7 +105,13 @@ def read_session_head(path: Path, limit: int) -> bytes:
         with path.open("rb") as fh:
             return fh.read(limit)
     with _open_compressed(path) as reader:
-        return reader.read(limit)
+        head = bytearray()
+        while len(head) < limit:
+            chunk = reader.read(limit - len(head))
+            if not chunk:
+                break
+            head.extend(chunk)
+        return bytes(head)
 
 
 @contextmanager

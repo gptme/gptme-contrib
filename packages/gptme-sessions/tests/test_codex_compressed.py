@@ -205,6 +205,21 @@ def test_streamed_reads(tmp_path: Path, decompressor_backend: str) -> None:
         assert source.read() == text
 
 
+def test_project_header_spanning_frames(tmp_path: Path, decompressor_backend: str) -> None:
+    from gptme_sessions.compressed import read_session_head
+
+    header = {"type": "session_meta", "payload": {"cwd": "/tmp/project", "padding": "x" * 300000}}
+    raw = (json.dumps(header) + "\n").encode()
+    plain = tmp_path / "rollout.jsonl"
+    plain.write_bytes(raw)
+    compressed = tmp_path / "rollout.jsonl.zst"
+    compressor = zstd.ZstdCompressor()
+    compressed.write_bytes(compressor.compress(raw[:100]) + compressor.compress(raw[100:]))
+    for path in (plain, compressed):
+        assert extract_project("codex", path) == "/tmp/project"
+        assert read_session_head(path, 1024 * 1024) == raw
+
+
 def test_invalid_compressed_text_is_reported(tmp_path: Path, decompressor_backend: str) -> None:
     from gptme_sessions.compressed import open_session_text
 
