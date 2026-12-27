@@ -1776,6 +1776,8 @@ def scan_kpi_data(workspace: Path, days: int = 30) -> dict:
     Returns a dict with:
     - ``quality_score_7d`` (float | None): rolling 7-day avg LLM-judge score
     - ``quality_score_30d`` (float | None): rolling 30-day avg LLM-judge score
+    - ``quality_note`` (str | None): set when the 30-day average takes in more than
+      one grader (judge alignment and extractor productivity, or two versions of one)
     - ``strategic_fraction_30d`` (float | None): % strategic/research sessions
     - ``goal_completion_rate`` (float | None): fraction of weekly goals done
     - ``lesson_positive_fraction`` (float | None): fraction of lessons with
@@ -1788,6 +1790,7 @@ def scan_kpi_data(workspace: Path, days: int = 30) -> dict:
     kpi: dict = {
         "quality_score_7d": None,
         "quality_score_30d": None,
+        "quality_note": None,
         "strategic_fraction_30d": None,
         "goal_completion_rate": None,
         "lesson_positive_fraction": None,
@@ -1836,8 +1839,16 @@ def scan_kpi_data(workspace: Path, days: int = 30) -> dict:
                     return float(grade)
                 return None
 
+            def _grade_key(r: SessionRecord) -> tuple[str, str]:
+                # The dimension _grade() read: judge alignment, else extractor productivity.
+                return (
+                    r.session_id,
+                    "alignment" if r.llm_judge_score is not None else "productivity",
+                )
+
             scores_7d = []
             scores_30d = []
+            graded_30d: list[tuple[str, str]] = []
             strategic_count_30d = 0
             total_count_30d = 0
 
@@ -1850,6 +1861,7 @@ def scan_kpi_data(workspace: Path, days: int = 30) -> dict:
                     total_count_30d += 1
                     if g is not None:
                         scores_30d.append(g)
+                        graded_30d.append(_grade_key(rec))
                     # Strategic = research, planning, strategy categories
                     cat = (rec.category or "").lower()
                     if any(k in cat for k in ("research", "strategy", "planning", "triage")):
@@ -1862,6 +1874,15 @@ def scan_kpi_data(workspace: Path, days: int = 30) -> dict:
                 kpi["quality_score_7d"] = round(sum(scores_7d) / len(scores_7d), 3)
             if scores_30d:
                 kpi["quality_score_30d"] = round(sum(scores_30d) / len(scores_30d), 3)
+            if graded_30d:
+                from gptme_session_records.grade_history import (
+                    GradeHistory,
+                    averaged_grades_note,
+                    with_unknown,
+                )
+
+                events = with_unknown(GradeHistory(records_path.parent).load(), records)
+                kpi["quality_note"] = averaged_grades_note(events, graded_30d)
             if total_count_30d > 0:
                 kpi["strategic_fraction_30d"] = round(strategic_count_30d / total_count_30d, 3)
 
