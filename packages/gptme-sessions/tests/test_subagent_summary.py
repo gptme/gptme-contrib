@@ -119,6 +119,45 @@ def test_cmd_mutation_strong_verbs_are_acting() -> None:
     assert label == "acting"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'gh api graphql -f query=\'{repository(owner:"o",name:"r"){id}}\' --jq .data',
+        "gh api graphql -F n=5 -f query='query($n:Int!){viewer{id}}'",
+        'gh api graphql -f query="query { viewer { login } }"',
+        "gh api graphql -f query='\n  # who am I\n  {viewer{login}}'",
+        "gh api graphql -f query='{a}'; gh api graphql -f query='{b}'",
+    ],
+)
+def test_cmd_mutation_graphql_query_is_a_read(command: str) -> None:
+    assert cmd_mutation(command) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh api graphql -f query='mutation{addStar(input:{starrableId:\"T\"}){clientMutationId}}'",
+        "gh api graphql -f query='query A{a} mutation B{b}'",
+        # One call shows its query, the other hides it.
+        "gh api graphql -f query='{a}'; gh api graphql -f query=\"$Q\"",
+        # The document is not in the command: it may be a mutation.
+        "gh api graphql -F query=@q.graphql",
+        "gh api graphql --input body.json",
+        "gh api graphql -f query=$Q",
+        # A document that only appears inside quoted text is not the call's.
+        "echo \"e.g. gh api graphql -f query='{a}'\"; gh api graphql -F query=@m.graphql",
+        # A query does not hide a write next to it.
+        "gh api graphql -f query='{a}' && git add x.py",
+        # A ``query=`` of another command is not the call's document.
+        "echo query='{viewer{login}}'; gh api graphql -f query=$Q",
+        "printf %s query='{a}' | gh api graphql -F query=@m.graphql",
+        "echo query='{viewer{login}}' $(gh api graphql -F query=@m.graphql)",
+    ],
+)
+def test_cmd_mutation_graphql_write_or_unseen_document_is_acting(command: str) -> None:
+    assert cmd_mutation(command)[0] == "acting"
+
+
 def test_cmd_mutation_quoted_verbs_are_not_acting() -> None:
     label, _ = cmd_mutation("grep 'git-safe-commit' scripts/foo.py")
     assert label is None
@@ -1036,6 +1075,56 @@ def test_scan_gptme_read_tool_path_is_not_a_write() -> None:
     scan = _scan_gptme(records)
     assert scan.tools == {"read": 1, "save": 1}
     assert scan.write_paths == ["/home/alice/repo/out.md"]
+
+
+def test_scan_gptme_reads_calls_from_message_text() -> None:
+    from gptme_sessions.subagent_summary import _scan_gptme
+
+    text = (
+        "```save /home/alice/repo/out.md\nfirst line\n```\n"
+        "```shell\ngit push\n```\n"
+        "For example:\n```bash\nrm -rf /srv/x\n```\n"
+        '```text\n@save(c1): {"path": "/etc/x"}\n```\n'
+    )
+    scan = _scan_gptme(
+        [{"role": "assistant", "content": text, "timestamp": "2026-03-01T10:00:01Z"}]
+    )
+    assert scan.tools == {"save": 1, "shell": 1}
+    assert scan.write_paths == ["/home/alice/repo/out.md"]
+    assert scan.bash_cmds == ["git push"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "```ipython\nopen('/home/alice/repo/x.py', 'w').write('y')\n```\n",
+        "```ipython\n%%bash\ngit push origin fix\n```\n",
+        "```ipython\n%%bash -e\ngit push origin fix\n```\n",
+        "```ipython\n%%script bash --bg\ngit push origin fix\n```\n",
+        "```ipython\nx = 1\n!git push origin fix\n```\n",
+        '@ipython(c1): {"code": "%%sh\\nrm -rf /home/alice/repo/build"}',
+        """@ipython(c1): {"code": "open('/home/alice/repo/x.py', 'w').write('y')"}""",
+        "```gh pr create --title x --body y\n```\n",
+        '@gh(c1): {"command": "pr merge 5"}',
+    ],
+)
+def test_gptme_child_that_writes_from_python_or_gh_is_acting(call: str) -> None:
+    from gptme_sessions.subagent_summary import _scan_gptme, classify_agent
+
+    scan = _scan_gptme(
+        [{"role": "assistant", "content": call, "timestamp": "2026-03-01T10:00:01Z"}]
+    )
+    assert classify_agent(scan.tools, scan.bash_cmds, scan.write_paths)[0] == "acting"
+
+
+def test_gptme_child_that_only_compares_in_python_is_readonly() -> None:
+    from gptme_sessions.subagent_summary import _scan_gptme, classify_agent
+
+    call = "```ipython\nif len(rows) > self.limit:\n    print(rows)\n```\n"
+    scan = _scan_gptme(
+        [{"role": "assistant", "content": call, "timestamp": "2026-03-01T10:00:01Z"}]
+    )
+    assert classify_agent(scan.tools, scan.bash_cmds, scan.write_paths)[0] == "readonly"
 
 
 def test_summarize_subagents_gptme_child_not_readonly() -> None:

@@ -7,10 +7,16 @@ reported ``tool_calls: {}`` and its work was not credited (gptme/gptme-contrib#2
 
 import json
 
-from gptme_sessions.gptme_tool_calls import has_tool_format_call, markdown_format_calls
+from gptme_sessions.gptme_tool_calls import message_calls
 from gptme_sessions.signals import extract_from_path, extract_signals
 
 FENCE = "```"
+
+
+def _calls(content: str) -> list[tuple[str, dict]]:
+    return [
+        (c.tool, c.args) for c in message_calls({"role": "assistant", "content": content}, "m")[0]
+    ]
 
 
 def _markdown_convo() -> list[dict]:
@@ -75,7 +81,9 @@ def test_non_tool_and_nested_fences_are_not_calls():
     assert extract_signals(msgs)["tool_calls"] == {"save": 1}
 
 
-def test_prose_fences_in_a_tool_format_conversation_are_not_calls():
+def test_fence_in_a_tool_format_conversation_is_a_call():
+    # gptme's tool format still runs fenced blocks. Code samples it does not
+    # run (```bash, ```python) are not calls.
     msgs = [
         {
             "role": "assistant",
@@ -85,11 +93,11 @@ def test_prose_fences_in_a_tool_format_conversation_are_not_calls():
         {"role": "system", "call_id": "c1", "content": "a.txt", "timestamp": "2026-12-03T10:00:01"},
         {
             "role": "assistant",
-            "content": f"Done. To rerun:\n{FENCE}shell\nls\n{FENCE}\n",
+            "content": f"{FENCE}shell\npwd\n{FENCE}\nTo rerun:\n{FENCE}bash\nls\n{FENCE}\n",
             "timestamp": "2026-12-03T10:00:02",
         },
     ]
-    assert extract_signals(msgs)["tool_calls"] == {"shell": 1}
+    assert extract_signals(msgs)["tool_calls"] == {"shell": 2}
 
 
 def test_tool_call_text_inside_a_saved_file_is_not_a_call():
@@ -229,21 +237,16 @@ def test_bare_nested_example_inside_a_saved_file_is_not_a_call():
 def test_bare_nested_block_keeps_the_saved_body():
     doc = f"Run:\n{FENCE}\nmake test\n{FENCE}\nDone.\n"
     content = f"{FENCE}save README.md\n{doc}{FENCE}\n"
-    assert markdown_format_calls(content, "m") == [
-        ("save", "m-0", json.dumps({"path": "README.md"}))
-    ]
-    assert not has_tool_format_call(
-        f'{FENCE}text\n{doc.replace("make test", "@shell(c1): {}")}{FENCE}\n'
-    )
+    assert _calls(content) == [("save", {"path": "README.md", "content": doc.rstrip("\n")})]
+    assert _calls(f'{FENCE}text\n{doc.replace("make test", "@shell(c1): {}")}{FENCE}\n') == []
 
 
 def test_call_right_after_a_closed_save_block_is_a_call():
     # A bare fence followed by content is still a closer when no nested
     # closer follows it.
     content = f'{FENCE}save notes.md\nhello\n{FENCE}\n@shell(c1): {{"command": "ls"}}'
-    assert has_tool_format_call(content)
     msgs = [{"role": "assistant", "content": content, "timestamp": "2026-12-03T10:00:00"}]
-    assert extract_signals(msgs)["tool_calls"] == {"shell": 1}
+    assert extract_signals(msgs)["tool_calls"] == {"save": 1, "shell": 1}
 
 
 def test_call_after_a_save_block_then_a_tagged_block_is_a_call():
@@ -251,29 +254,115 @@ def test_call_after_a_save_block_then_a_tagged_block_is_a_call():
         f"{FENCE}save notes.md\nhello\n{FENCE}\n"
         f'@shell(c1): {{"command": "ls"}}\n{FENCE}text\nout\n{FENCE}\nmore\n'
     )
-    assert has_tool_format_call(content)
+    assert [tool for tool, _ in _calls(content)] == ["save", "shell"]
 
 
 def test_bare_fence_always_closes_a_shell_block():
     # Shell has no fence syntax: content after the closer is not nested.
     content = f"{FENCE}shell\nls\n{FENCE}\nNow the output:\n{FENCE}\nfoo\n{FENCE}\nok\n"
-    assert markdown_format_calls(content, "m") == [("shell", "m-0", json.dumps({"command": "ls"}))]
+    assert _calls(content) == [("shell", {"command": "ls"})]
 
 
 def test_shorter_bare_fence_does_not_close_the_block():
     # No lookahead-confirmed nesting: only the length check keeps the short
     # fence inside the save and the following tool-format call outside it.
     content = f"````save README.md\n{FENCE}\n````\n@shell(c1): {{}}\n"
-    assert markdown_format_calls(content, "m") == [
-        ("save", "m-0", json.dumps({"path": "README.md"}))
+    assert _calls(content) == [
+        ("save", {"path": "README.md", "content": FENCE}),
+        ("shell", {}),
     ]
-    assert has_tool_format_call(content)
 
 
 def test_longer_bare_fence_closes_the_block():
     content = f"{FENCE}save a.md\nx\n````\n{FENCE}shell\nls\n{FENCE}"
-    assert markdown_format_calls(content, "m") == [
-        ("save", "m-0", json.dumps({"path": "a.md"})),
-        ("shell", "m-1", json.dumps({"command": "ls"})),
+    assert _calls(content) == [
+        ("save", {"path": "a.md", "content": "x"}),
+        ("shell", {"command": "ls"}),
     ]
-    assert has_tool_format_call(f"{FENCE}save a.md\nx\n````\n@shell(c1): {{}}\n")
+
+
+def test_native_call_with_pretty_printed_json_and_fence_text_in_a_string():
+    content = '@save(c1): {\n  "path": "a.md",\n  "content": "```shell\\nls\\n```"\n}\n'
+    assert _calls(content) == [("save", {"path": "a.md", "content": "```shell\nls\n```"})]
+
+
+def test_xml_calls_count_and_pair():
+    content = (
+        "<tool-use><shell>git push</shell></tool-use>\n"
+        "<tool-use><shell>gh pr create --repo example/project --title fix --body fix</shell>"
+        "</tool-use>"
+    )
+    signals = extract_signals(_pr_turn(content, [(0, "pushed"), (1, PR_RESULT)]))
+    assert signals["tool_calls"] == {"shell": 2}
+    assert signals["prs_submitted"] == ["PR #42"]
+
+
+def test_fenced_results_are_stamped_before_native_ones():
+    # gptme runs the fence first (tool_call 0) although it is written second.
+    content = (
+        '@shell(c1): {"command": "gh pr view 7"}\n'
+        f"{FENCE}shell\ngh pr create --repo example/project --title fix --body fix\n{FENCE}\n"
+    )
+    assert extract_signals(_pr_turn(content, [(0, PR_RESULT)]))["prs_submitted"] == ["PR #42"]
+    assert extract_signals(_pr_turn(content, [(1, PR_RESULT)]))["prs_submitted"] == []
+
+
+def test_xml_beside_a_fence_is_not_paired():
+    # gptme runs only one of the two kinds, so positions are unknown.
+    content = (
+        f"{FENCE}shell\ngh pr create --repo example/project --title fix --body fix\n{FENCE}\n"
+        "<tool-use><shell>gh pr view 42</shell></tool-use>"
+    )
+    assert extract_signals(_pr_turn(content, [(0, PR_RESULT)]))["prs_submitted"] == []
+
+
+def test_gh_command_on_the_fence_line_is_read():
+    content = f"{FENCE}gh pr create --repo example/project --title fix --body fix\n{FENCE}\n"
+    assert extract_signals(_pr_turn(content, [(0, PR_RESULT)]))["prs_submitted"] == ["PR #42"]
+
+
+def test_shell_tags_gptme_no_longer_runs_count_only_in_old_logs():
+    content = f"{FENCE}bash\nls\n{FENCE}\n"
+    old = {"role": "assistant", "content": content, "timestamp": "2024-09-01T10:00:00"}
+    new = {**old, "timestamp": "2026-12-03T10:00:00"}
+    assert extract_signals([old])["tool_calls"] == {"shell": 1}
+    assert extract_signals([new])["tool_calls"] == {}
+
+
+def test_native_call_with_repairable_json_counts_and_a_cut_off_one_does_not():
+    # gptme repairs balanced but malformed arguments and runs the call; a call
+    # cut off inside its arguments never ran.
+    assert _calls('@complete(c1): {"unused": }') == [("complete", {"raw": '{"unused": }'})]
+    assert _calls('@shell(c1): {"command": "a\nb"}') == [("shell", {"command": "a\nb"})]
+    assert _calls('@shell(c1): {"command": "unfinished') == []
+    # A file tool's path is still read from it; other text that looks like one is not.
+    assert _calls('@save(c1): {"path": "a.md", "x": }')[0][1]["path"] == "a.md"
+    assert "path" not in _calls('@shell(c1): {"command": "jq", "path": "a.md", "x": }')[0][1]
+
+
+def test_closer_joined_to_the_next_opener_ends_one_call_and_starts_another():
+    # gptme splits "``````shell" and runs both blocks.
+    content = f"{FENCE}save a.md\nx\n{FENCE}{FENCE}shell\nls\n{FENCE}{FENCE}bash\nsample\n{FENCE}"
+    assert _calls(content) == [
+        ("save", {"path": "a.md", "content": "x"}),
+        ("shell", {"command": "ls"}),
+    ]
+    pr = f"{FENCE}shell\nls\n{FENCE}{FENCE}shell\ngh pr create --title a --body b\n{FENCE}"
+    signals = extract_signals(_pr_turn(pr, [(0, "a.txt"), (1, PR_RESULT)]))
+    assert signals["prs_submitted"] == ["PR #42"]
+
+
+def test_nested_or_wide_tagged_fences_are_not_joined():
+    wide = f"{FENCE}{FENCE}save a.md\n{FENCE}shell\nls\n{FENCE}\n{FENCE}{FENCE}\n"
+    assert _calls(wide) == [
+        ("save", {"path": "a.md", "content": f"{FENCE}shell\nls\n{FENCE}"}),
+    ]
+
+
+def test_xml_shown_inside_a_fence_is_not_a_call():
+    tool_use = "<tool-use><shell>gh pr create --title a --body b</shell></tool-use>"
+    invoke = '<function_calls><invoke name="shell"><command>ls</command></invoke></function_calls>'
+    content = f"{FENCE}text\n{tool_use}\n{invoke}\n{FENCE}\n"
+    assert _calls(content) == []
+    signals = extract_signals(_pr_turn(content, [(0, PR_RESULT)]))
+    assert (signals["tool_calls"], signals["prs_submitted"]) == ({}, [])

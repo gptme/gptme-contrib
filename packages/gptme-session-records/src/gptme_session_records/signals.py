@@ -34,12 +34,7 @@ from .codex_prs import CodexPRTracker
 from gptme_sessions.cc_usage import CCUsage, token_counter as _as_int
 from .deliverables import build_deliverable_detail, project_deliverable_details
 from gptme_sessions.github_posts import github_post_urls, is_single_creating_post
-from .gptme_tool_calls import (
-    has_tool_format_call,
-    markdown_format_calls,
-    result_call_index,
-    tool_format_calls,
-)
+from .gptme_tool_calls import message_calls, result_call_index
 from gptme_sessions.agy import (
     extract_signals_agy,
     extract_usage_agy,
@@ -772,12 +767,6 @@ def _codex_reasoning_effort(msgs: list[dict]) -> str | None:
     return _dominant_value(efforts)
 
 
-def _extract_path_from_args(args_str: str) -> str | None:
-    """Extract the 'path' field from a tool call's JSON args string."""
-    m = re.search(r'"path"\s*:\s*"([^"]+)"', args_str)
-    return m.group(1) if m else None
-
-
 def _resolve_merge_shas(pr_merges: list[str], pr_context: dict[int, str]) -> list[str]:
     """For each 'PR #N' in pr_merges, look up merge commit SHA via gh CLI.
 
@@ -867,9 +856,7 @@ def extract_signals(msgs: list[dict]) -> dict:
 
     Returns a dict with counts and extracted deliverables — no LLM needed.
 
-    Tool call formats in gptme trajectories:
-      @tool_name(call_id): {"arg": "value", ...}   (tool format)
-      ```tool_name [arg] ... ```                   (markdown format)
+    Tool calls are read by ``gptme_tool_calls.message_calls``.
     Tool results are system messages with timestamps.
     """
     tool_calls: dict[str, int] = {}
@@ -895,18 +882,8 @@ def extract_signals(msgs: list[dict]) -> dict:
     # Track recent (tool, path) pairs for retry detection
     recent_sigs: list[str] = []
     reasoning_efforts: list[str] = []
-    # A conversation with no @tool(...) call used the markdown tool format.
-    # Deciding per conversation keeps prose examples in tool-format sessions
-    # from counting as calls.
-    markdown_format = not any(
-        msg.get("role") == "assistant"
-        and isinstance(msg.get("content"), str)
-        and has_tool_format_call(msg["content"])
-        for msg in msgs
-    )
-    # Markdown results have no call_id; pair stamps only when the whole turn's
-    # block sequence is understood, including calls with no observed result.
-    md_turn_ids: list[str] = []
+    # Ids of the last turn's calls by the position gptme stamps on their results.
+    stamped_ids: list[str] = []
 
     for msg_index, msg in enumerate(msgs):
         role = msg.get("role", "")
@@ -926,42 +903,23 @@ def extract_signals(msgs: list[dict]) -> dict:
                 timestamps.append(ts)
 
         if role == "assistant":
-            # gptme writes either @tool_name(call_id): JSON_ARGS calls (tool
-            # format) or fenced tool blocks (markdown format).
-            if markdown_format:
-                calls = markdown_format_calls(content, f"md{msg_index}")
-                md_turn_ids = [
-                    c[1]
-                    for c in markdown_format_calls(
-                        content, f"md{msg_index}", require_alignment=True
-                    )
-                ]
-            else:
-                calls = tool_format_calls(content)
+            calls, stamped_ids = message_calls(msg, f"msg{msg_index}")
             step_has_tool = False
-            for tool, _call_id, args_str in calls:
+            for call in calls:
+                tool, _call_id = call.tool, call.call_id
                 if tool in ("shell", "gh"):
-                    try:
-                        args = json.loads(args_str)
-                    except (ValueError, TypeError):
-                        args = {}
-                    if isinstance(args, dict):
-                        command = args.get("command", "")
-                        if isinstance(command, str):
-                            if tool == "gh":
-                                command = "gh " + command
-                            if _has_pr_create_command(command):
-                                pr_create_calls[_call_id] = tool
-                            if _github_side_write(command):
-                                gh_interactions += 1
-                            if tool == "shell" and _COMMIT_CMD_RE.search(command):
-                                commit_cmd_calls[_call_id] = command
+                    if _has_pr_create_command(call.command):
+                        pr_create_calls[_call_id] = tool
+                    if _github_side_write(call.command):
+                        gh_interactions += 1
+                    if tool == "shell" and _COMMIT_CMD_RE.search(call.command):
+                        commit_cmd_calls[_call_id] = call.command
                 tool_calls[tool] = tool_calls.get(tool, 0) + 1
                 step_has_tool = True
 
                 if tool in ("save", "write", "patch", "edit"):
-                    path = _extract_path_from_args(args_str)
-                    if path:
+                    path = call.args.get("path")
+                    if isinstance(path, str) and path:
                         if not _is_journal_path(path):
                             file_writes.append(path)
                             _record_deliverable_detail(
@@ -989,10 +947,10 @@ def extract_signals(msgs: list[dict]) -> dict:
         elif role == "system" and (ts_str or msg.get("call_id")):
             content_stripped = content.strip()
             _call_id = msg.get("call_id", "")
-            if not _call_id and markdown_format:
+            if not _call_id:
                 _stamp = result_call_index(msg)
-                if _stamp is not None and _stamp < len(md_turn_ids):
-                    _call_id = md_turn_ids[_stamp]
+                if _stamp is not None and _stamp < len(stamped_ids):
+                    _call_id = stamped_ids[_stamp]
             pr_tool = pr_create_calls.get(_call_id)
             if pr_tool and not re.search(r"(?:Return code:|exit code[: ]+)\s*-?[1-9]\d*", content):
                 # Ignore the echoed command (which may contain a URL in --body).
