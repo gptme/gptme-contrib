@@ -240,6 +240,7 @@ _guard_wrong_remote() {
         while IFS= read -r ref; do
             remote="${ref#refs/remotes/}"
             remote="${remote%"/$branch"}"
+            [ "$remote" != "$1" ] || continue # origin itself, seen from its second push URL
             url="$(git remote get-url --push "$remote" 2>/dev/null)" || continue
             [ "$(_canonical_remote_url "$url")" != "$dest" ] || continue
             # A fetched ref proves nothing (forks carry copies of upstream

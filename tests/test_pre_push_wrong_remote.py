@@ -83,6 +83,16 @@ def test_every_push_url_of_origin_is_checked(repo: Path, tmp_path: Path) -> None
     assert _branches(repo, str(second)) == ""
 
 
+def test_push_url_added_to_origin_later(repo: Path, tmp_path: Path) -> None:
+    second = tmp_path / "second.git"
+    _git(tmp_path, "init", "-q", "--bare", str(second))
+    _git(repo, "push", "origin", "HEAD")
+    for url in (tmp_path / "origin.git", second):
+        _git(repo, "remote", "set-url", "--add", "--push", "origin", str(url))
+    _git(repo, "push", "origin", "HEAD")
+    assert "fix/topic" in _branches(repo, str(second))
+
+
 def test_suggested_command_pushes_the_same_ref(repo: Path) -> None:
     _git(repo, "push", "fork", "fix/topic")
     _git(repo, "checkout", "-q", "main")
