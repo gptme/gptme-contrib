@@ -284,3 +284,38 @@ def test_exec_directive_comment_does_not_disable_poll_pairing():
     messages = create() + cell("poll", source, result(PR_URL), result(OTHER_URL))
     signals = extract_signals_codex(messages)
     assert signals["prs_submitted"] == ["PR #42"]
+
+
+@pytest.mark.parametrize("chunk_id", [False, True])
+@pytest.mark.parametrize("wrapper_code", [0, 7])
+def test_explicit_script_status_preserves_decoded_pr_and_commit_text(chunk_id, wrapper_code):
+    source = 'text(await tools.exec_command({cmd: "git commit -m fix && gh pr create"}));'
+    messages = cell("create", source)
+    output = {
+        "exit_code": 0,
+        "output": "[fix/example abcdef1234] fix: decoded subject\n" + PR_URL + "\n",
+    }
+    if chunk_id:
+        output["chunk_id"] = "a1"
+    messages[-1]["payload"]["output"] = (
+        f"Script completed\nWall time 0.1 seconds\nProcess exited with code {wrapper_code}\n"
+        "Output:\n" + json.dumps(output)
+    )
+    signals = extract_signals_codex(messages)
+    assert signals["git_commits"] == ["fix: decoded subject (abcdef1234)"]
+    assert signals["error_count"] == (wrapper_code != 0)
+    assert signals["prs_submitted"] == (["PR #42"] if wrapper_code == 0 else [])
+
+
+@pytest.mark.parametrize("wrapper_code,nested_code", [(0, 1), (7, 0)])
+def test_explicit_script_status_wins_without_leaving_escaped_output(wrapper_code, nested_code):
+    from gptme_sessions.trajectory import _codex_output_metadata
+
+    output = (
+        f"Script completed\nWall time 0.1 seconds\nProcess exited with code {wrapper_code}\n"
+        "Output:\n" + json.dumps({"exit_code": nested_code, "output": "first\nsecond\n"})
+    )
+    text, code = _codex_output_metadata(output)
+    assert code == wrapper_code
+    assert "first\nsecond\n" in text
+    assert '"output"' not in text

@@ -289,6 +289,18 @@ def _framed(text: str, *, allow_legacy_shell_result: bool = True) -> Iterator[Co
         yield CodexPart(text)
         return
     code = _exit_code(framing)
+    if end and code is not None and not handles and _SCRIPT_RE.match(text):
+        # Older script wrappers serialize result text below their own status.
+        # Decode that text without letting printed JSON override the wrapper's
+        # exit code or invent running handles. It remains one wrapper result.
+        body = text[end.end() :].removeprefix("\n")
+        parts = tuple(_below_header(body))
+        yield CodexPart(
+            text[: end.end()] + "\n" + "\n".join(p.text for p in parts),
+            exit_code=code,
+            cut=any(p.cut for p in parts),
+        )
+        return
     if end and code is None and not handles and _SCRIPT_RE.match(text):
         # Older rollouts put the results in the same block as the header.
         yield CodexPart(text[: end.end()])
