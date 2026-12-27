@@ -105,6 +105,84 @@ class TestMetricsDB:
         assert lessons[0].helpful_count == 12
         assert lessons[0].source_insight_ids == ["insight-001", "insight-002"]
 
+    def test_get_lessons_handles_corrupt_and_null_source_insight_ids(self, temp_db):
+        """Test that corrupt, NULL, or non-list source_insight_ids do not abort get_lessons."""
+        import sqlite3
+
+        now = datetime.now()
+        valid = LessonImpact(
+            lesson_id="lesson-valid",
+            created_timestamp=now,
+            source_insight_ids=["insight-001"],
+            total_uses=5,
+            helpful_count=4,
+            harmful_count=0,
+            last_used=now,
+        )
+        temp_db.record_lesson_impact(valid)
+
+        with sqlite3.connect(temp_db.db_path) as conn:
+            conn.executemany(
+                """
+                INSERT INTO lesson_impact
+                (lesson_id, created_timestamp, source_insight_ids, total_uses, helpful_count, harmful_count, last_used)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        "lesson-corrupt",
+                        (now - timedelta(minutes=1)).isoformat(),
+                        '["insight-1"',
+                        1,
+                        1,
+                        0,
+                        None,
+                    ),
+                    (
+                        "lesson-null",
+                        (now - timedelta(minutes=2)).isoformat(),
+                        None,
+                        2,
+                        1,
+                        0,
+                        None,
+                    ),
+                    (
+                        "lesson-non-list",
+                        (now - timedelta(minutes=3)).isoformat(),
+                        '{"id": "insight-1"}',
+                        3,
+                        2,
+                        0,
+                        None,
+                    ),
+                    (
+                        "lesson-mixed",
+                        (now - timedelta(minutes=4)).isoformat(),
+                        '["insight-1", null, 42, "insight-2"]',
+                        4,
+                        3,
+                        0,
+                        None,
+                    ),
+                ],
+            )
+
+        lessons = {lesson.lesson_id: lesson for lesson in temp_db.get_lessons(limit=10)}
+
+        assert set(lessons) == {
+            "lesson-valid",
+            "lesson-corrupt",
+            "lesson-null",
+            "lesson-non-list",
+            "lesson-mixed",
+        }
+        assert lessons["lesson-valid"].source_insight_ids == ["insight-001"]
+        assert lessons["lesson-corrupt"].source_insight_ids == []
+        assert lessons["lesson-null"].source_insight_ids == []
+        assert lessons["lesson-non-list"].source_insight_ids == []
+        assert lessons["lesson-mixed"].source_insight_ids == ["insight-1", "insight-2"]
+
     def test_get_records_with_since_filter(self, temp_db):
         """Test filtering records by timestamp."""
         now = datetime.now()

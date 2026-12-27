@@ -795,6 +795,7 @@ def discover_codex_sessions(
     start: date,
     end: date,
     codex_dir: Path | None = None,
+    extra_dirs: Sequence[Path] = (),
 ) -> list[Path]:
     """Find Codex CLI session JSONL files within a date range.
 
@@ -804,14 +805,30 @@ def discover_codex_sessions(
     Returns sorted list of session JSONL file paths.
     """
     roots = (
-        [codex_dir]
+        [codex_dir, *extra_dirs]
         if codex_dir is not None
         else [
             _get_codex_sessions_dir(),
             *configured_roots("codex"),
+            *extra_dirs,
         ]
     )
     found = [item for root in _unique(roots) for item in _dated_codex_sessions(start, end, root)]
+    # Dedup across all roots first: a compressed copy in an archive root with a
+    # plain sibling in the live root is still discovered through the plain file,
+    # so it must not count as a lost session.
+    found = _one_copy_per_session(found)
+    if not decompressor_available():
+        # Codex compresses older rollouts; without a decompressor they cannot
+        # be read, so say how many are missing instead of dropping them quietly.
+        skipped = sum(1 for _, path in found if is_compressed(path))
+        if skipped:
+            logger.warning(
+                "Skipped %d compressed Codex rollout(s): no zstd decompressor "
+                "(install the 'zstandard' package or the 'zstd' CLI)",
+                skipped,
+            )
+            found = [(d, p) for d, p in found if not is_compressed(p)]
     return [path for _, path in sorted(found)]
 
 
@@ -840,39 +857,28 @@ def _dated_codex_sessions(start: date, end: date, codex_dir: Path) -> list[tuple
                             dated_sessions.append((dir_date, jsonl_file))
     except PermissionError:
         logger.warning("Permission denied reading: %s", codex_dir)
-    if not decompressor_available():
-        # Codex compresses older rollouts; without a decompressor they cannot
-        # be read, so say how many are missing instead of dropping them quietly.
-        skipped = sum(1 for _, path in dated_sessions if is_compressed(path))
-        if skipped:
-            logger.warning(
-                "Skipped %d compressed Codex rollout(s): no zstd decompressor "
-                "(install the 'zstandard' package or the 'zstd' CLI)",
-                skipped,
-            )
-            dated_sessions = [(d, p) for d, p in dated_sessions if not is_compressed(p)]
-    return _one_copy_per_session(dated_sessions)
+    return dated_sessions
 
 
 def _one_copy_per_session(dated_sessions: list[tuple[date, Path]]) -> list[tuple[date, Path]]:
-    """Keep one file per Codex session when both a plain and a compressed copy exist.
+    """Drop a compressed Codex rollout when a plain copy of the same session exists.
 
     Codex can leave ``X.jsonl`` and ``X.jsonl.zst`` side by side while it
     rewrites a rollout. Both would share one session id, so discovery would
     report the same session twice. Prefer the plain file while both exist:
     the compressed copy may still be in progress even if its mtime is newer.
+    Plain copies in different roots are all kept.
     """
-    chosen: dict[tuple[date, str], tuple[date, Path]] = {}
-    for dir_date, path in dated_sessions:
-        key = (dir_date, session_stem(path))
-        current = chosen.get(key)
-        if current is None or _prefer_session_copy(path, current[1]):
-            chosen[key] = (dir_date, path)
-    return list(chosen.values())
-
-
-def _prefer_session_copy(candidate: Path, current: Path) -> bool:
-    return is_compressed(current) and not is_compressed(candidate)
+    plain = {
+        (dir_date, session_stem(path))
+        for dir_date, path in dated_sessions
+        if not is_compressed(path)
+    }
+    return [
+        (dir_date, path)
+        for dir_date, path in dated_sessions
+        if not (is_compressed(path) and (dir_date, session_stem(path)) in plain)
+    ]
 
 
 def _safe_iterdir(path: Path) -> list[Path]:
@@ -1662,7 +1668,12 @@ def discover_harness_sessions(
             found = discover(start, end)
         else:
             dirs = [_nested_root(r, child) if child else r for r in roots]
-            found = [p for d in dirs for p in discover(start, end, **{dir_kwarg: d})]
+            if harness == "codex":
+                # One call for all roots, so a compressed copy in one root is
+                # matched with its plain sibling in another.
+                found = discover(start, end, codex_dir=dirs[0], extra_dirs=dirs[1:]) if dirs else []
+            else:
+                found = [p for d in dirs for p in discover(start, end, **{dir_kwarg: d})]
     else:
         raise ValueError(f"unknown harness {harness!r}")
     seen: set[str] = set()

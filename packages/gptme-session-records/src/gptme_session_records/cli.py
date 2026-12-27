@@ -43,6 +43,16 @@ from gptme_sessions.reader_cli import (
     search,  # noqa: F401
     transcript,  # noqa: F401
 )
+from .grade_history import (
+    PROCESS_OUTCOMES,
+    current as _current_grades,
+    diff_versions,
+    extractor_version,
+    mixed_versions_note,
+    select_version,
+    version_counts,
+    with_unknown,
+)
 from .post_session import (
     VALID_AB_GROUPS,
     VALID_CONTEXT_TIERS,
@@ -2821,10 +2831,7 @@ def sync(
         click.echo(f"{still_writing} session(s) written in the last 10 minutes: sync again later.")
 
 
-# Process-level outcomes that trajectory extraction cannot reconstruct.
-# post_session() sets these from exit_code / policy checks, which outrank
-# the extractor's binary productive/noop mapping.
-_PROCESS_OUTCOMES = frozenset({"failed", "violated_policy"})
+_PROCESS_OUTCOMES = PROCESS_OUTCOMES
 
 
 def _regrade_outcome(
@@ -2950,6 +2957,16 @@ def regrade(
         )
         record_changed = False
 
+        extractor_decided = (
+            "outcome" not in rec.annotated_fields and rec.outcome not in _PROCESS_OUTCOMES
+        )
+        if not dry_run and extractor_decided:
+            # Kept even when the value did not change: a version that agrees
+            # with the old one is what a version comparison needs to see.
+            # Operator-annotated and process outcomes are not the extractor's
+            # verdict, so they are not recorded under its version.
+            rec.record_outcome(new_outcome)
+
         if rec.outcome != new_outcome:
             if dry_run:
                 click.echo(
@@ -2982,6 +2999,30 @@ def regrade(
         with store.lock():
             _merge_concurrent_record_updates(mutated, store.load_all(), original_records)
             store.rewrite(mutated)
+
+    if not dry_run:
+        # rewrite() flushed the grades of the records it stored, after they
+        # were accepted. Unchanged records are not rewritten, so their grades
+        # go to the history here.
+        # Under the store lock, like the flush inside rewrite(): the history
+        # append reads before it writes, so two overlapping writers could
+        # both emit the same row.
+        # A record that was rewritten is not flushed here: rewrite() flushed
+        # it, or dropped it (rotate() archived it meanwhile) and its grade was
+        # never stored.
+        rewritten = {id(rec) for rec in mutated}
+        unchanged_recs = [rec for rec in candidates if id(rec) not in rewritten]
+        with store.lock():
+            # The records are stored already: a history failure is reported,
+            # like in rewrite(), and does not fail the command.
+            try:
+                store.grade_history().append(
+                    [event for rec in unchanged_recs for event in rec._grade_events]
+                )
+            except OSError as exc:
+                click.echo(f"warning: grade history not written: {exc}", err=True)
+        for rec in candidates:
+            rec._grade_events.clear()
 
     parts = []
     verb = "Would regrade" if dry_run else "Regraded"
@@ -4095,6 +4136,110 @@ def rotate(ctx: click.Context, keep_days: int, dry_run: bool, as_json: bool) -> 
             click.echo(f"skipped {result['skipped_duplicate']} already-archived record(s)")
         for month, count in sorted(by_month.items()):
             click.echo(f"  {month}: {count}")
+
+
+@cli.group("grades")
+def grades_group() -> None:
+    """Read the grade history: every grade and outcome, with its grader version.
+
+    ``regrade`` and the judge append to ``grade-history.jsonl`` next to the
+    records and never erase a row. The newest row per session and dimension is
+    the current one: the newest value a grader computed. An outcome an operator
+    set with ``annotate`` is not a grader's verdict and is not a row, so the
+    record can hold a different value than the current row. Grades from before
+    the history are shown with version ``unknown``.
+    """
+
+
+def _grade_events(ctx: click.Context):
+    store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+    return with_unknown(store.grade_history().load(), store.load_all(include_archives=True))
+
+
+@grades_group.command("show")
+@click.argument("session_id", required=False)
+@click.option("--dimension", default=None, help="outcome, productivity or alignment")
+@click.option("--version", default=None, help="Only rows produced by this grader version")
+@click.option("--current", "only_current", is_flag=True, help="Only the current row per session")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def grades_show(
+    ctx: click.Context,
+    session_id: str | None,
+    dimension: str | None,
+    version: str | None,
+    only_current: bool,
+    as_json: bool,
+) -> None:
+    """List history rows, for one session (SESSION_ID prefix) or for all."""
+    events = _grade_events(ctx)
+    if session_id:
+        events = [e for e in events if e.session_id.startswith(session_id)]
+    if dimension:
+        events = [e for e in events if e.dimension == dimension]
+    if only_current:
+        events = list(_current_grades(events).values())
+    if version:
+        events = select_version(events, version)
+    events.sort(key=lambda e: (e.session_id, e.dimension, e.at))
+    if as_json:
+        click.echo(json.dumps([e.to_row() for e in events], indent=2))
+        return
+    for e in events:
+        model = f"  model={e.model}" if e.model else ""
+        click.echo(
+            f"{e.session_id}  {e.dimension:<12} {e.value}  "
+            f"{e.producer_kind}@{e.producer_version}{model}  {e.at}"
+        )
+    for dim in sorted({e.dimension for e in events}):
+        note = mixed_versions_note(events, dim)
+        if note:
+            click.echo(f"note: current rows {note}", err=True)
+
+
+@grades_group.command("versions")
+@click.pass_context
+def grades_versions(ctx: click.Context) -> None:
+    """Count current grades per dimension and grader version."""
+    events = _grade_events(ctx)
+    for (dimension, version), n in sorted(version_counts(events).items()):
+        click.echo(f"{dimension:<12} {version:<28} {n}")
+    click.echo(f"extractor version now: {extractor_version()}")
+
+
+@grades_group.command("diff")
+@click.option("--from", "from_version", required=True, help="Older grader version")
+@click.option("--to", "to_version", required=True, help="Newer grader version")
+@click.option(
+    "--dimension",
+    default="outcome",
+    show_default=True,
+    help="outcome, productivity or alignment",
+)
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def grades_diff(
+    ctx: click.Context,
+    from_version: str,
+    to_version: str,
+    dimension: str,
+    as_json: bool,
+) -> None:
+    """How many sessions changed between two grader versions, and by how much."""
+    result = diff_versions(_grade_events(ctx), dimension, from_version, to_version)
+    if as_json:
+        click.echo(json.dumps(result.__dict__, indent=2))
+        return
+    click.echo(
+        f"{dimension}: {result.changed} of {result.compared} sessions graded by both "
+        f"changed ({from_version} -> {to_version})"
+    )
+    if result.mean_delta is not None:
+        click.echo(
+            f"mean delta {result.mean_delta:+.3f}, mean absolute delta {result.mean_abs_delta:.3f}"
+        )
+    for transition, n in sorted(result.transitions.items(), key=lambda kv: -kv[1]):
+        click.echo(f"  {transition}: {n}")
 
 
 cli.add_command(compare)
