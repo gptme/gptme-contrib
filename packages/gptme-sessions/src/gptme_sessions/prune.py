@@ -354,8 +354,8 @@ def _plan(
         blocked = {
             u.path: stay[inode]
             for u in units
-            for inode, paths in names.items()
-            if inode in stay and any(p in paths for p in u.files)
+            for st in u.files.values()
+            if (inode := _inode(st)) in stay
         }
         if not blocked:
             break
