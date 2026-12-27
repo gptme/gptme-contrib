@@ -74,6 +74,7 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
     model = usage.get("model")
     previous_cc = None
     counter_keys: set[str] = set()
+    cost_complete = True
     for row in msgs:
         payload = row.get("payload") or {}
         if harness == "codex":
@@ -147,6 +148,7 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
         elif row.get("role") == "assistant":
             sample = extract_usage_gptme([row])
             if sample and sample.get("total_tokens"):
+                cost_complete = cost_complete and "cost" in sample
                 turns.append({**sample, "context_tokens": sample.get("context_peak_tokens")})
     # Child rollouts can carry inherited cumulative usage or reset it.
     # Add only increments after their explicit native history boundary. A child
@@ -164,7 +166,7 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
         for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
     ):
         turns = []
-    reported = _number(usage.get("cost"))
+    reported = _number(usage.get("cost")) if cost_complete else None
     if harness == "claude-code":
         cc_costs = [_number(r.get("total_cost_usd")) for r in msgs if r.get("type") == "result"]
         if cc_costs and all(c is not None for c in cc_costs):
@@ -263,7 +265,7 @@ def _list_price(metrics: dict, harness: str, prices: dict) -> float | None:
                 token_count=sample.get("total_tokens"),
             )
         else:
-            if not any(k in sample for k in _TOKEN_KEYS):
+            if "input_tokens" not in sample or "output_tokens" not in sample:
                 return None
             if "long_context" in rates:
                 context = sample.get("context_tokens")
@@ -366,6 +368,26 @@ def _sum_tools(parts: list[dict | None]) -> dict[str, Any] | None:
     for key in ("subagent_spawns", "compactions", "image_views"):
         tools[key] = sum((p or {}).get(key, 0) for p in parts)
     return tools
+
+
+def _known_descendants(root: str, members: list[dict], by_id: dict[str, SessionRecord]) -> int:
+    """Count descendants in the group plus those that only a member's summary knows of."""
+    children: dict[str | None, list[str]] = defaultdict(list)
+    for row in members:
+        children[row["parent_session_id"]].append(row["session_id"])
+    embedded = {row["session_id"]: row["_embedded_count"] for row in members}
+    visited = {root}
+
+    def below(session_id: str) -> int:
+        count: int = embedded[session_id]
+        for child in children[session_id]:
+            if child not in visited:
+                visited.add(child)
+                count += 1 + below(child)
+        known = (by_id[session_id].subagent_summary or {}).get("subagents_total", 0)
+        return max(count, int(known or 0))
+
+    return below(root)
 
 
 def compare_records(
@@ -482,27 +504,9 @@ def compare_records(
         observed_children = (len(members) - 1 if roll_up else 0) + sum(
             r["_embedded_count"] for r in members
         )
-        # Any member can know of descendants that are not in the store.
         missing_children = 0
         if roll_up:
-            observed_below: Counter = Counter()
-            for member in members:
-                below = member["_embedded_count"]
-                ancestor: str | None = member["session_id"]
-                walked: set[str] = set()
-                while ancestor in by_id and ancestor not in walked:
-                    observed_below[ancestor] += below
-                    if not walked:
-                        below += 1  # the member itself counts for its ancestors
-                    walked.add(ancestor)
-                    ancestor = by_id[ancestor].parent_session_id
-            missing_children = max(
-                0,
-                *(
-                    (by_id[sid].subagent_summary or {}).get("subagents_total", 0) - count
-                    for sid, count in observed_below.items()
-                ),
-            )
+            missing_children = _known_descendants(root, members, by_id) - observed_children
         result.append(
             {
                 "session_id": root,

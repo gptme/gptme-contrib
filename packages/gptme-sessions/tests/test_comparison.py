@@ -570,7 +570,36 @@ def test_missing_descendant_known_only_to_a_child_makes_root_totals_unknown():
     row = compare_records([root, child], roll_up=True, prices=PRICES)[0]
     assert row["missing_subagent_count"] == 1
     assert row["input_tokens"] is None
+    sibling = record("sibling", parent_session_id="root", subagent_summary={"subagents_total": 1})
+    row = compare_records([root, child, sibling], roll_up=True, prices=PRICES)[0]
+    assert row["missing_subagent_count"] == 2
     grandchild = record("grandchild", parent_session_id="child")
     row = compare_records([root, child, grandchild], roll_up=True, prices=PRICES)[0]
     assert row["missing_subagent_count"] == 0
     assert row["input_tokens"] == 600
+
+
+def test_codex_total_without_input_and_output_counts_has_no_price():
+    rows = [
+        {"type": "turn_context", "payload": {"model": "custom"}},
+        event(1, {"total_tokens": 110}),
+    ]
+    row = compare_records([record(rows=rows)], prices=PRICES)[0]
+    assert row["total_tokens"] == 110
+    assert row["list_price_usd"] is None
+
+
+def test_gptme_cost_missing_on_one_message_is_not_a_complete_total():
+    def message(**metadata):
+        usage = {"input_tokens": 10, "output_tokens": 1}
+        return {"role": "assistant", "content": "x", "metadata": {"usage": usage, **metadata}}
+
+    def costs(*messages):
+        r = record()
+        r.harness = "gptme"
+        r.comparison_metrics = extract_comparison_metrics(list(messages), "gptme")
+        row = compare_records([r])[0]
+        return row["reported_usd"], row["billed_usd"]
+
+    assert costs(message(cost=0.1), message(cost=0.2)) == pytest.approx((0.3, 0.3))
+    assert costs(message(cost=0.1), message()) == (None, None)
