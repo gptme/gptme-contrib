@@ -128,17 +128,14 @@ def test_v2_explicit_and_unlinked_tool_results():
     assert atif.validate_document(doc) == []
 
     steps = doc.trajectories[0].steps
-    assert len(steps) == 2
-    agent_step = steps[1]
-    assert agent_step.actions is not None
-    assert len(agent_step.actions) == 2
-
-    a1, a2 = agent_step.actions
+    # The second call follows a result, so it is a later model turn.
+    assert [s.source for s in steps] == ["user", "agent", "agent"]
+    (a1,), (a2,) = steps[1].actions, steps[2].actions
     assert a1.action_id == "call-1"
     assert a1.output is not None and a1.output[0].text == "a.txt\nb.txt"
     assert not a1.errored
 
-    assert a2.action_id == "norm-2-2"
+    assert a2.action_id == "norm-3-1"
     assert a2.output is not None and a2.output[0].text == "exit 1"
     assert a2.errored is True
     assert a2.error is not None and a2.error.message == "exit 1"
@@ -524,12 +521,39 @@ def test_gptme_adapter_pairs_idless_results_in_call_order(interleaved):
     output = io.BytesIO()
     GptmeAdapter().import_stream(io.BytesIO(raw), output)
     doc = atif.loads(output.getvalue())
-    actions = doc.trajectories[0].steps[0].actions
-    assert actions is not None and len(actions) == 2
+    steps = doc.trajectories[0].steps
+    assert len(steps) == (2 if interleaved else 1)
+    actions = [action for step in steps for action in step.actions]
     for action, result in zip(actions, results, strict=True):
         assert action.output is not None
         assert [p.text for p in action.output] == [result["content"]]
         assert action.end_time.replace("+00:00", "Z") == result["timestamp"]
+
+
+@pytest.mark.parametrize("same_reply", [False, True])
+def test_v2_call_after_a_result_is_a_new_step_unless_it_is_the_same_reply(same_reply):
+    messages = []
+    for call_id, tokens in [("a", 10), ("b", 20)]:
+        carried = same_reply and call_id == "b"
+        messages += [
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Read",
+                tool_call_id=call_id,
+                usage=None if carried else {"input_tokens": tokens},
+                usage_carried=carried,
+            ),
+            NormalizedMessage(role="tool_result", content=call_id, tool_call_id=call_id),
+        ]
+    doc = session_transcript_to_atif_v2(_make_transcript(messages))
+    assert atif.validate_document(doc) == []
+    steps = doc.trajectories[0].steps
+    assert [[a.action_id for a in s.actions] for s in steps] == (
+        [["a", "b"]] if same_reply else [["a"], ["b"]]
+    )
+    assert [s.metrics.input_tokens for s in steps] == ([10] if same_reply else [10, 20])
+    assert [a.output[0].text for s in steps for a in s.actions] == ["a", "b"]
 
 
 @pytest.mark.parametrize("separate_steps", [False, True])

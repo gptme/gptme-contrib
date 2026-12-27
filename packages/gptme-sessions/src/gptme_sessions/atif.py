@@ -12,7 +12,10 @@ implementation of the same grouping and linking rules.
 
 - Tool call grouping: consecutive tool-call NormalizedMessages from the same
   assistant turn are merged onto one ATIF step. Text + tools from the same turn
-  are merged when the text comes immediately before the tool calls.
+  are merged when the text comes immediately before the tool calls. A call that
+  follows a tool result starts a new step: the model sees a result only in its
+  next turn. Fragments of one source record (``usage_carried``) stay together,
+  because a harness can log a result before the rest of the turn.
 - Call ID linking: tool_call_id is authoritative; duplicate call IDs raise
   ValueError rather than guessing which invocation owns a result. Unlinked
   results attach to the latest tool-owning step, or the latest text step if
@@ -148,6 +151,8 @@ def session_transcript_to_atif(
     implicit_target: dict[str, Any] | None = None
     # Accumulator for the current agent turn (text + tool calls).
     pending: dict[str, Any] | None = None
+    # A tool result came in after the pending step was opened.
+    pending_has_result = False
 
     def _flush_pending() -> None:
         nonlocal pending
@@ -159,7 +164,8 @@ def session_transcript_to_atif(
     def _new_pending(
         content: str, timestamp: str | None, *, update_implicit: bool = True
     ) -> dict[str, Any]:
-        nonlocal implicit_target
+        nonlocal implicit_target, pending_has_result
+        pending_has_result = False
         step = _new_agent_step(len(steps) + 1, content, timestamp)
         if update_implicit:
             implicit_target = step
@@ -178,6 +184,7 @@ def session_transcript_to_atif(
 
         # ---- Tool result -----------------------------------------------
         if role == "tool_result":
+            pending_has_result = True
             call_id = msg.tool_call_id
             # Explicit call-ID → look up the registered step.
             # No call-ID → use the implicit target (cleared by prior explicit result).
@@ -204,6 +211,8 @@ def session_transcript_to_atif(
 
         # ---- Tool-call assistant message --------------------------------
         if role == "assistant" and msg.tool_name:
+            if pending_has_result and not msg.usage_carried:
+                _flush_pending()
             if pending is None:
                 # Start a new agent turn. Native tool-call formats emit the
                 # assistant text and the call in one message, so seed the step
@@ -453,6 +462,8 @@ def session_transcript_to_atif_v2(
     implicit_target: dict[str, Any] | None = None
     # Pending agent step accumulator.
     pending: dict[str, Any] | None = None
+    # A tool result came in after the pending step was opened.
+    pending_has_result = False
 
     def _flush_pending() -> None:
         nonlocal pending
@@ -475,7 +486,8 @@ def session_transcript_to_atif_v2(
         return step
 
     def _new_pending(timestamp: str | None, *, update_implicit: bool = True) -> dict[str, Any]:
-        nonlocal implicit_target
+        nonlocal implicit_target, pending_has_result
+        pending_has_result = False
         step = _new_step("agent", timestamp)
         if update_implicit:
             implicit_target = step
@@ -535,6 +547,7 @@ def session_transcript_to_atif_v2(
 
         # ---- Tool result -----------------------------------------------
         if role == "tool_result":
+            pending_has_result = True
             call_id = msg.tool_call_id
             result_text = msg.tool_result if msg.tool_result is not None else msg.content
             if call_id:
@@ -575,6 +588,8 @@ def session_transcript_to_atif_v2(
 
         # ---- Tool-call assistant message --------------------------------
         if role == "assistant" and msg.tool_name:
+            if pending_has_result and not msg.usage_carried:
+                _flush_pending()
             if pending is None:
                 pending = _new_pending(msg.timestamp)
             if msg.content:
