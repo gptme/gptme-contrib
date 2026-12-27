@@ -37,10 +37,14 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
 
     Native planner tool calls and ``GENERIC`` results carry no call IDs, so
     ``tool_call_id`` stays ``None`` instead of a guessed pairing. A wrapper
-    summary only carries the prompt and final response.
+    summary only carries the prompt and final response; newer wrappers also
+    record text deltas and tool steps, paired by their recorded step identity.
     """
     messages: list[NormalizedMessage] = []
     if msgs and is_agy_wrapper_meta(msgs[0]):
+        completed: set[tuple[str | None, int]] = set()
+        active: dict[tuple[str | None, int], tuple[str | None, dict, NormalizedMessage]] = {}
+        text_steps: dict[tuple[str | None, int] | None, NormalizedMessage] = {}
         for record in msgs[1:]:
             ts = record.get("recorded_at") if isinstance(record.get("recorded_at"), str) else None
             if record.get("type") == "user":
@@ -49,7 +53,26 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
                     messages.append(NormalizedMessage(role="user", content=content, timestamp=ts))
             elif record.get("type") == "result":
                 response = record.get("response")
-                if isinstance(response, str) and response:
+                # Skip reservations of tool steps that have not completed: they
+                # are the only assistant messages without content or a tool name.
+                last = next(
+                    (
+                        m
+                        for m in reversed(messages)
+                        if m.role != "assistant" or m.content or m.tool_name
+                    ),
+                    None,
+                )
+                if (
+                    isinstance(response, str)
+                    and response
+                    and not (
+                        last
+                        and last.role == "assistant"
+                        and not last.tool_name
+                        and last.content == response
+                    )
+                ):
                     messages.append(
                         NormalizedMessage(role="assistant", content=response, timestamp=ts)
                     )
@@ -58,7 +81,85 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
                     messages.append(
                         NormalizedMessage(role="system", content=error, is_error=True, timestamp=ts)
                     )
-        return messages
+            elif record.get("type") == "stream_event":
+                event = record.get("event")
+                update = event.get("step_update") if isinstance(event, dict) else None
+                if not isinstance(update, dict):
+                    continue
+                index = update.get("step_index")
+                conversation = update.get("conversation_id")
+                key = (
+                    (conversation if isinstance(conversation, str) else None, index)
+                    if isinstance(index, int) and not isinstance(index, bool)
+                    else None
+                )
+                if update.get("step_type") == "agent_response":
+                    delta = update.get("text_delta")
+                    if isinstance(delta, str) and delta:
+                        if key in text_steps and (
+                            key is not None or (messages and messages[-1] is text_steps[key])
+                        ):
+                            text_steps[key].content += delta
+                        else:
+                            message = NormalizedMessage(
+                                role="assistant", content=delta, timestamp=ts
+                            )
+                            messages.append(message)
+                            text_steps[key] = message
+                    if update.get("state") in ("DONE", "ERROR"):
+                        text_steps.pop(None, None)
+                    continue
+                if update.get("step_type") != "tool":
+                    continue
+                text_steps.pop(None, None)
+                state = update.get("state")
+                if state == "ACTIVE":
+                    if key is not None and key not in active and key not in completed:
+                        # Reserve the invocation's position; discard it if no
+                        # terminal update ever supplies a completed tool step.
+                        pending_call = NormalizedMessage(role="assistant", content="", timestamp=ts)
+                        messages.append(pending_call)
+                        active[key] = (ts, update, pending_call)
+                    continue
+                if state not in ("DONE", "ERROR") or (key is not None and key in completed):
+                    continue
+                started_at, started, call = (
+                    active.get(key, (ts, {}, None)) if key is not None else (ts, {}, None)
+                )
+                before = started.get("tool_info")
+                after = update.get("tool_info")
+                info = {
+                    **(before if isinstance(before, dict) else {}),
+                    **(after if isinstance(after, dict) else {}),
+                }
+                name = update.get("tool_name") or info.get("name") or started.get("tool_name")
+                if not isinstance(name, str) or not name:
+                    continue
+                if key is not None:
+                    completed.add(key)
+                call_id = f"{key[0] or 'agy'}:{key[1]}" if key is not None else None
+                params = info.get("parameters")
+                output = info.get("output")
+                output = output if isinstance(output, str) else ""
+                if call is None:
+                    call = NormalizedMessage(role="assistant", content="", timestamp=ts)
+                    messages.append(call)
+                call.tool_name = name
+                call.tool_input = params if isinstance(params, dict) else None
+                call.tool_call_id = call_id
+                call.timestamp = started_at or ts
+                messages.append(
+                    NormalizedMessage(
+                        role="tool_result",
+                        content=output,
+                        tool_result=output,
+                        tool_call_id=call_id,
+                        is_error=state == "ERROR",
+                        timestamp=ts,
+                    )
+                )
+        unfinished = {id(call) for key, (_, _, call) in active.items() if key not in completed}
+        return [message for message in messages if id(message) not in unfinished]
 
     for record in msgs:
         rec_type = record.get("type")

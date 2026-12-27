@@ -140,7 +140,7 @@ class GradeHistory:
         lines: list[str] = []
         for event in pending:
             seen = existing[(event.session_id, event.dimension)]
-            if not seen and event.prior is not None:
+            if not seen and event.prior is not None and event.prior != UNKNOWN_VERSION:
                 before = GradeEvent(
                     session_id=event.session_id,
                     dimension=event.dimension,

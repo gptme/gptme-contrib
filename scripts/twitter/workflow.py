@@ -2051,7 +2051,7 @@ def post(
             continue
 
         # Skip if scheduled for later
-        if draft.scheduled_time and draft.scheduled_time > datetime.now():
+        if draft.scheduled_time and _naive_local(draft.scheduled_time) > datetime.now():
             continue
 
         console.print("\n[bold]Posting tweet:[/bold]")
@@ -3306,7 +3306,10 @@ def auto(
                     continue
 
                 # Skip if scheduled for later
-                if draft.scheduled_time and draft.scheduled_time > datetime.now():
+                if (
+                    draft.scheduled_time
+                    and _naive_local(draft.scheduled_time) > datetime.now()
+                ):
                     console.print(
                         f"[blue]Skipping scheduled draft (due {draft.scheduled_time}): {path.name}"
                     )

@@ -22,6 +22,8 @@ _SURFACE_KEYWORDS = (
     "cls",
     "add_help_option",
 )
+# A call that runs longer is unreadable. Each line of it costs another parse.
+_MAX_CALL_LINES = 60
 _DEF_RE = re.compile(r"\s*(?:async\s+)?def\s+(\w+)")
 
 
@@ -41,6 +43,7 @@ def _parse(lines: list[str]) -> tuple[_Decorator, int]:
     source = lines[0][lines[0].index("@click.") + 1 :]
     call: ast.expr | None = None
     end = 1
+    unreadable = _Decorator("", frozenset(), "")
     while True:
         try:
             call = ast.parse(source, mode="eval").body
@@ -48,6 +51,8 @@ def _parse(lines: list[str]) -> tuple[_Decorator, int]:
         except (SyntaxError, ValueError):
             if end == len(lines):
                 break
+            if end == _MAX_CALL_LINES:
+                return unreadable, len(lines)
             source += "\n" + lines[end]
             end += 1
     if call is None:
@@ -58,7 +63,9 @@ def _parse(lines: list[str]) -> tuple[_Decorator, int]:
             pass
     if isinstance(call, ast.Attribute):
         call = ast.Call(call, [], [])  # a bare `@click.command`
-    unreadable = _Decorator("", frozenset(), "")
+    found = next((m for m in map(_DEF_RE.match, lines[end:]) if m), None)
+    function = found[1] if found else ""
+    unreadable = _Decorator("", frozenset(), "", function)
     if not (
         isinstance(call, ast.Call)
         and isinstance(call.func, ast.Attribute)
@@ -80,8 +87,6 @@ def _parse(lines: list[str]) -> tuple[_Decorator, int]:
     }
     if None in keywords or len(names) != len(args):
         return unreadable, end
-    found = next((m for m in map(_DEF_RE.match, lines[end:]) if m), None)
-    function = found[1] if found else ""
     if kind == "command" and not args:
         # Click takes the name from the function.
         names = {f"def {function}"} if found else set()
@@ -119,9 +124,10 @@ def _renames_a_command(
         now, before = new[start][0], old[start][0]
         if now.kind == "command" and now.names != before.names:
             return True
-        # Its command sits above the hunk and may be nameless.
+        # An option, or a decorator that can't be read: the command may be
+        # nameless, and above the hunk.
         if (
-            now.kind == "option"
+            now.kind != "command"
             and now.function != before.function
             and now.function not in command_functions
         ):

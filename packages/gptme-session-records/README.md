@@ -52,6 +52,16 @@ The wheel-install tests build packages and resolve third-party dependencies.
 They skip when uv explicitly disables the network or reports a transport
 failure; package build, import and dependency-declaration errors still fail.
 
+## Regrade after pruning
+
+`gptme-sessions regrade` re-extracts signals from available transcripts. If a
+record has no transcript path or its file is gone, including after an intentional
+prune, it reports `not regraded: transcript missing` and preserves the entire
+record. These skips are counted separately from regraded and already-correct
+records, including with `--outcome all`; `--dry-run` also lists the affected
+sessions individually. Regrade does not currently look for the transcript in a
+sealed bundle.
+
 ## Compare harness runs
 
 Use an isolated store for a benchmark so its population is explicit:

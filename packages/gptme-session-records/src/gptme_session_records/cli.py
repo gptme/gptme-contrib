@@ -44,7 +44,6 @@ from gptme_sessions.reader_cli import (
     transcript,  # noqa: F401
 )
 from .grade_history import (
-    UNKNOWN_VERSION,
     current as _current_grades,
     diff_versions,
     extractor_version,
@@ -2892,6 +2891,9 @@ def regrade(
 
     Process-level outcomes (``failed``, ``violated_policy``) are never
     overwritten — the extractor cannot reconstruct them from a trajectory.
+    A stored ``trajectory_grade`` is not changed either, despite the name.
+    Records whose transcript is missing (including after pruning) are skipped
+    without changing their outcome or other stored fields.
 
     After running this command, the store is updated in place.  Bandit
     posteriors are caller-side; recompute them separately from the corrected
@@ -2931,28 +2933,11 @@ def regrade(
     for rec in candidates:
         traj = Path(rec.trajectory_path) if rec.trajectory_path else None
         if traj is None or not traj.is_file():
-            if rec.outcome in _PROCESS_OUTCOMES or "outcome" in rec.annotated_fields:
-                unchanged += 1
-                continue
             no_trajectory += 1
             if dry_run:
                 click.echo(
-                    f"  no-trajectory: {rec.session_id}  "
-                    f"outcome={rec.outcome}  (would reset to unknown)"
+                    f"  not regraded: transcript missing: {rec.session_id}  outcome={rec.outcome}"
                 )
-            else:
-                # No transcript, so no extractor ran: the reset is kept in the
-                # history (it matches the record) but not under a grader version.
-                rec.record_grade(
-                    "outcome",
-                    "unknown",
-                    producer_kind="extractor",
-                    producer_version=UNKNOWN_VERSION,
-                    prior=rec.outcome,
-                )
-                rec.outcome = "unknown"
-                mutated.append(rec)
-            regraded += 1
             continue
 
         try:
@@ -3008,14 +2993,6 @@ def regrade(
             if record_changed:
                 mutated.append(rec)
 
-    if not dry_run:
-        # Unchanged records are not rewritten, so their grades go to the
-        # history here; the store flush then finds nothing left to write.
-        queued = [event for rec in candidates for event in rec._grade_events]
-        store.grade_history().append(queued)
-        for rec in candidates:
-            rec._grade_events.clear()
-
     if not dry_run and mutated:
         # Extraction happens outside the lock; three-way merge a final
         # locked re-read so no concurrent record mutation is lost.
@@ -3025,11 +3002,19 @@ def regrade(
             _merge_concurrent_record_updates(mutated, store.load_all(), original_records)
             store.rewrite(mutated)
 
+    if not dry_run:
+        # rewrite() flushed the grades of the records it stored, after they
+        # were accepted. Unchanged records are not rewritten, so their grades
+        # go to the history here.
+        store.grade_history().append([event for rec in candidates for event in rec._grade_events])
+        for rec in candidates:
+            rec._grade_events.clear()
+
     parts = []
     verb = "Would regrade" if dry_run else "Regraded"
     parts.append(f"{verb} {regraded} record(s)")
     if no_trajectory:
-        parts.append(f"{no_trajectory} missing trajectory (reset to unknown)")
+        parts.append(f"{no_trajectory} not regraded: transcript missing")
     if unchanged:
         parts.append(f"{unchanged} already correct")
     if errors:
@@ -4152,7 +4137,7 @@ def grades_group() -> None:
 
 def _grade_events(ctx: click.Context):
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
-    return with_unknown(store.grade_history().load(), store.load_all())
+    return with_unknown(store.grade_history().load(), store.load_all(include_archives=True))
 
 
 @grades_group.command("show")

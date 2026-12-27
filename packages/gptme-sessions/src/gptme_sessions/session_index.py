@@ -1,8 +1,12 @@
 """SQLite/FTS5 index over normalized session transcripts.
 
-The index is a cache. The trajectories stay the source of truth, every row is
-derived from :func:`~gptme_sessions.transcript.read_transcript`, and deleting
-the file loses nothing that ``gptme-sessions index`` cannot rebuild.
+The index is a cache. The trajectories stay the source of truth and every row
+is derived from :func:`~gptme_sessions.transcript.read_transcript`. Not every
+row can be rebuilt, though. ``gptme-sessions index`` reads only transcripts on
+disk, so once ``prune`` has removed a transcript its rows live only here:
+deleting the file loses them, even when a bundle still holds the bytes, and
+after ``prune --receipt`` there may be no local copy at all. ``--rebuild`` and
+a version change carry those rows across (see :mod:`.archived_rows`).
 
 A turn is cited as ``<session_id>:<seq>``, where ``seq`` is the turn's position
 in the normalized transcript. Trajectories are append-only in normal use, so a
@@ -36,6 +40,7 @@ from . import archived_rows
 from .agy import native_full_companion
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
+from .config import ConfigError, config_path, load_config
 from .discovery import (
     discover_cc_sessions,
     discover_codex_sessions,
@@ -590,13 +595,17 @@ _ROOT_DISCOVERER_KEYS = {"copilot-cli": "copilot"}
 
 
 def discover_paths(
-    days: int | None = None, roots: Mapping[str, Sequence[Path]] | None = None
+    days: int | None = None,
+    roots: Mapping[str, Sequence[Path]] | None = None,
+    *,
+    include_evals: bool = False,
 ) -> list[Path]:
     """Trajectory files of every discoverable session, sorted and deduplicated.
 
     *roots* (from ``--root HARNESS=PATH``) replace that harness's default and
     env-configured roots, as in ``discover``/``sync``; other harnesses keep
     their defaults. Custom gptme roots also replace ``GPTME_EXTRA_LOGS_DIRS``.
+    *include_evals* adds gptme's eval runs, which discovery otherwise leaves out.
     """
     end = date.max if days is None else date.today() + timedelta(days=1)
     start = date.min if days is None else date.today() - timedelta(days=days)
@@ -608,7 +617,12 @@ def discover_paths(
     sources = [
         discover(start, end) for key, discover in _DISCOVERERS.items() if key not in replaced
     ]
-    sources += [discover_harness_sessions(h, start, end, list(r)) for h, r in roots.items()]
+    sources += [
+        discover_harness_sessions(h, start, end, list(r), include_evals=include_evals)
+        for h, r in roots.items()
+    ]
+    if include_evals and "gptme" not in replaced:
+        sources.append(discover_harness_sessions("gptme", start, end, include_evals=True))
     for paths in sources:
         for path in paths:
             jsonl = path / "conversation.jsonl" if path.is_dir() else path
@@ -640,6 +654,31 @@ _JOIN_FIELDS = (
     "cost_usd",
     "deliverables",
 )
+
+
+def _check_configured_roots(gone: Sequence[str] | None = None) -> None:
+    """Refuse to go on while a configured root is away: its sessions would look deleted.
+
+    With *gone*, the indexed files that left the disk, only roots that held one
+    of them count. A caller with its own *paths* depends on no other root.
+    """
+    try:
+        missing = load_config().missing
+    except ConfigError as exc:
+        if gone is not None:
+            return
+        raise SessionIndexError(str(exc)) from exc
+    if gone is not None:
+        missing = [
+            root
+            for root in missing
+            if any(p.startswith(os.path.join(os.path.realpath(root), "")) for p in gone)
+        ]
+    if missing:
+        raise SessionIndexError(
+            f"configured directory missing or empty: {', '.join(map(str, missing))}. "
+            f"No session was dropped. Mount it, or remove it from {config_path()}"
+        )
 
 
 def _delete_session(conn: sqlite3.Connection, path: str) -> None:
@@ -881,8 +920,10 @@ def build_index(
     ``archives`` lists directories of sealed bundles (``seal --out``). A session
     whose transcript is gone but whose exact bytes sit in a verified bundle is
     marked ``archived_at`` and keeps its rows, across rebuilds too. If the
-    bundle cannot be verified the rows stay, unmarked. A session that was never
-    sealed is dropped as before.
+    bundle cannot be verified the rows stay, marked ``unverified:<timestamp>``,
+    so later builds keep them even without ``archives`` and the first build that
+    can read the bundle verifies them. A session that was never sealed is
+    dropped as before.
     """
     began = time.monotonic()
     # Use the same target for validation, locking, deletion and creation.
@@ -900,19 +941,25 @@ def build_index(
         except ArchiveError as exc:
             raise SessionIndexError(str(exc)) from exc
         unmounted = empty_dirs(archives or ())
-        conn, carried = _open_writer_counting(
-            path, rebuild, sealing=bool(archives), empty_dirs=unmounted
-        )
-        stack.callback(conn.close)
         found = (
             discover_paths(days, roots) if paths is None else sorted({p.resolve() for p in paths})
         )
         stats.discovered = len(found)
+        if paths is None:
+            # After discovery, so that a disk that disappeared during it is noticed,
+            # and before opening the index, because a rebuild discards the old one.
+            _check_configured_roots()
+        conn, carried = _open_writer_counting(
+            path, rebuild, sealing=bool(archives), empty_dirs=unmounted
+        )
+        stack.callback(conn.close)
         known = {
             row[0]: (row[1], row[2], row[3])
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
         gone = [p for p in known if not os.path.lexists(p)]
+        if gone:
+            _check_configured_roots(gone)
         kept = archived_rows.archive_gone(conn, gone, known, sealed, empty_dirs=unmounted)
         for known_path in gone:
             if known_path in kept:

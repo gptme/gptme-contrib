@@ -17,6 +17,7 @@ import click
 from . import session_index
 from .discovery import ROOT_ENV_HELP, parse_root_specs
 from .github_refs import ACTION_RANK, parse_ref
+from .config import load_config
 from .search import strip_controls as _safe
 from .session_index import SessionIndexError
 
@@ -71,7 +72,8 @@ def records_missing(exc: ModuleNotFoundError) -> bool:
     multiple=True,
     type=click.Path(exists=True, file_okay=False, path_type=Path),
     help="Directory of sealed bundles (from 'seal --out'); repeatable. A transcript that "
-    "left the disk but sits verified in a bundle stays searchable instead of being dropped",
+    "left the disk but sits verified in a bundle stays searchable instead of being dropped. "
+    "Added to 'archives' in the config file",
 )
 @click.pass_context
 def index_command(
@@ -92,6 +94,8 @@ def index_command(
         roots = parse_root_specs(root_specs)
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--root") from exc
+    config = load_config()
+    archives = tuple(dict.fromkeys([*archives, *config.archives]))
     records: Any = None
     try:
         from .store import SessionStore

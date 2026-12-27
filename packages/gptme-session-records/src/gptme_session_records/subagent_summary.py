@@ -77,6 +77,9 @@ _QUOTED_RE = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"")
 _QUOTED_OR_QUERY_RE = re.compile(
     r"""\bquery=(?:'([^']*)'|"((?:[^"\\]|\\.)*)")|'[^'\n]*'|"[^"\n]*\""""
 )
+# Inside double quotes the shell still expands ``$VAR``, ``$(...)`` and ``` ` ```,
+# so the document that is sent is not the one visible in the command.
+_SHELL_EXPANSION_RE = re.compile(r"(?<!\\)(?:\\\\)*(?:\$|`)")
 # User-agnostic home dir — contrib must not hardcode an agent username.
 _HOME_DIR = r"(?:~|/home/[^/]+)"
 _CD_SCRATCH_RE = re.compile(
@@ -396,20 +399,27 @@ def _graphql_only_reads(cmd: str) -> bool:
     """Whether every ``gh api graphql`` call in ``cmd`` shows a query and no mutation.
 
     A document from a file, stdin or a variable cannot be seen here, so such a
-    call still counts as a write. Each call is judged on its own segment of the
+    call still counts as a write — and so does a double-quoted document holding a
+    ``$`` or a backtick, which the shell expands. Each call is judged on its own segment of the
     command: a ``query=`` that belongs to another command (``echo query='{a}'``)
     is not the document of the call next to it.
     """
     if re.search(r"\bmutation\b", cmd):
         return False
     documents: list[str] = []
+    expanded: set[int] = set()
 
     def hide(m: re.Match[str]) -> str:
         if m.group(1) is None and m.group(2) is None:
             # A quoted string elsewhere: its contents are not commands. A whole
             # quoted ``'query=…'`` argument stays visible as a second document.
             return "query=''" if m.group(0)[1:].startswith("query=") else "''"
-        documents.append(m.group(1) if m.group(1) is not None else m.group(2))
+        document = m.group(1) if m.group(1) is not None else m.group(2)
+        if m.group(2) is not None and _SHELL_EXPANSION_RE.search(document):
+            # Double quotes do not stop ``$`` or ``` ` ```: the sent document may
+            # hold a mutation this scan cannot see.
+            expanded.add(len(documents))
+        documents.append(document)
         return f"query=<doc{len(documents) - 1}>"
 
     # Blank every quoted string except a ``query=`` value, so a document that
@@ -427,6 +437,8 @@ def _graphql_only_reads(cmd: str) -> bool:
         seg_docs = re.findall(r"\bquery=<doc(\d+)>", seg)
         # Any other ``query=`` (a file, a variable) may be the document that is sent.
         if len(re.findall(r"\bquery=", seg)) != 1 or len(seg_docs) != 1:
+            return False
+        if int(seg_docs[0]) in expanded:
             return False
         if not _GRAPHQL_READ_RE.match(documents[int(seg_docs[0])]):
             return False
@@ -891,7 +903,8 @@ _GPTME_READ_TOOLS = {"read", "chats", "vision"}
 _IPYTHON_SHELL_MAGIC_RE = re.compile(
     r"^\s*%%(?:(?:bash|sh|system)\b|script\b.*[\s/](?:ba|da|k|z)?sh\b)"
 )
-_IPYTHON_SHELL_LINE_RE = re.compile(r"^\s*(?:!!?|%(?:sx?|system)\s+)(.+)$")
+_IPYTHON_SHELL_LINE_RE = re.compile(r"^\s*(?:[A-Za-z_]\w*\s*=\s*)?(?:!!?|%(?:sx?|system)\s+)(.+)$")
+_IPYTHON_WRITE_MAGIC_RE = re.compile(r"^\s*%%(?:writefile|file)\s+((?:-a\b|--append\b)\s+)?(\S+)")
 
 
 def _ipython_shell_lines(code: str) -> list[str]:
@@ -904,6 +917,13 @@ def _ipython_shell_lines(code: str) -> list[str]:
     if lines and _IPYTHON_SHELL_MAGIC_RE.match(lines[0]):
         return ["\n".join(lines[1:])]
     return [m.group(1) for line in lines if (m := _IPYTHON_SHELL_LINE_RE.match(line))]
+
+
+def _ipython_write_targets(code: str) -> list[str]:
+    """Paths a ``%%writefile``/``%%file`` cell writes; its body is file content."""
+    lines = code.splitlines()
+    m = _IPYTHON_WRITE_MAGIC_RE.match(lines[0]) if lines else None
+    return [m.group(2).strip("'\"")] if m else []
 
 
 def _scan_gptme(records: list[dict[str, Any]]) -> TranscriptScan:
@@ -933,10 +953,15 @@ def _scan_gptme(records: list[dict[str, Any]]) -> TranscriptScan:
                     if call.command:
                         scan.bash_cmds.append(call.command)
                     elif call.tool == "ipython" and code:
-                        # Written as the shell command it equals, so cmd_mutation looks
-                        # for Python writes and does not read ``x > self.y`` as a redirect.
-                        scan.bash_cmds.append(f"python3 - <<'IPYTHON'\n{code}\nIPYTHON")
-                        scan.bash_cmds.extend(_ipython_shell_lines(str(code)))
+                        if _IPYTHON_WRITE_MAGIC_RE.match(str(code)):
+                            # This cell saves its body as data; neither Python nor
+                            # shell-looking lines in that body are executed.
+                            scan.write_paths.extend(_ipython_write_targets(str(code)))
+                        else:
+                            # Written as the shell command it equals, so cmd_mutation looks
+                            # for Python writes and does not read ``x > self.y`` as a redirect.
+                            scan.bash_cmds.append(f"python3 - <<'IPYTHON'\n{code}\nIPYTHON")
+                            scan.bash_cmds.extend(_ipython_shell_lines(str(code)))
                     if path and call.tool not in _GPTME_READ_TOOLS:
                         scan.write_paths.append(str(path))
             elif role == "system":

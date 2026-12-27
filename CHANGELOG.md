@@ -43,10 +43,18 @@ or footers between entries or after the last one.
 
 ## Entries
 
+## 2026-12-27 - gptme-sessions reads extra log roots from a config file
+
+- **Action:** optional
+- **Do:** if you pass the same `--root` or `--archive` to `gptme-sessions` every time, or set
+  `GPTME_CC_EXTRA_PROJECTS_DIRS` or `GPTME_EXTRA_LOGS_DIRS`, you can list those directories in
+  `~/.config/gptme-sessions/config.toml` instead. See "Extra roots" in `packages/gptme-sessions/README.md`.
+  The variables keep working.
+
 ## 2026-12-26 - Codex signals use the shared result decoder
 
 - **Action:** recommended
-- **Do:** Treat installation of this change as a Codex grade/reward boundary. Signals now count failures in all command results, recover PR creation completed by polls inside `exec`, and decode commit output consistently. A later successful command no longer hides an earlier failed command, so historical heuristic grades may decrease even without a behavior change. Before comparing across the boundary, back up the session store and refresh the full comparison window with `gptme-sessions regrade --harness codex --outcome all --since ...`, or keep the regimes separate. See `packages/gptme-sessions/README.md` (Codex signal semantics).
+- **Do:** Treat installation of this change as a Codex grade/reward boundary. Signals now count failures in all command results, recover PR creation completed by polls inside `exec`, and decode commit output consistently. A later successful command no longer hides an earlier failed command, so historical heuristic grades may decrease even without a behavior change. Keep the regimes separate when you compare grades. `gptme-sessions regrade` does not help here: it updates the outcome and fills in missing deliverables and duration, but keeps a stored grade. See `packages/gptme-sessions/README.md` (Codex signal semantics).
 
 ## 2026-12-20 - session ledger moved to gptme-session-records
 

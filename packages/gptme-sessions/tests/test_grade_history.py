@@ -182,7 +182,6 @@ def test_regrade_does_not_record_operator_or_process_outcomes(tmp_path: Path, mo
     by_id["s1"].outcome = "productive"
     by_id["s1"].annotated_fields = ["outcome"]  # operator decision
     store.rewrite(recs)
-    store.grade_history().path.unlink(missing_ok=True)
 
     _regrade_with(monkeypatch, tmp_path, "ext-v1", [True, False, False])
 
@@ -205,14 +204,44 @@ def test_a_value_that_returns_after_another_is_written_again(tmp_path: Path) -> 
     assert current(rows)[("j", "alignment")].value == 0.4
 
 
-def test_regrade_without_transcript_is_not_attributed_to_the_extractor(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_regrade_without_transcript_records_nothing(tmp_path: Path, monkeypatch) -> None:
     store = _seed(tmp_path, 1)
     (tmp_path / "traj-0.jsonl").unlink()
     _regrade_with(monkeypatch, tmp_path, "ext-v1", [True])
 
-    rows = [e for e in store.grade_history().load() if e.dimension == "outcome"]
-    assert {e.producer_version for e in rows} == {"unknown"}
-    assert [e.value for e in sorted(rows, key=lambda e: e.at)] == ["noop", "unknown"]
-    assert {r.session_id: r.outcome for r in store.load_all()}["s0"] == "unknown"
+    assert not [e for e in store.grade_history().load() if e.dimension == "outcome"]
+    assert {r.session_id: r.outcome for r in store.load_all()}["s0"] == "noop"
+
+
+def test_an_unknown_prior_is_not_written_as_a_row(tmp_path: Path) -> None:
+    history = GradeHistory(tmp_path)
+    history.append([GradeEvent("a", "outcome", "productive", "extractor", "v1", prior="unknown")])
+    assert [(e.value, e.producer_version) for e in history.load()] == [("productive", "v1")]
+
+
+def test_grades_versions_counts_archived_records(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    store = SessionStore(sessions_dir=tmp_path)
+    old = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
+    store.append(SessionRecord(session_id="old", harness="codex", outcome="noop", timestamp=old))
+    store.append(SessionRecord(session_id="new", harness="codex", outcome="noop"))
+    store.rotate(keep_days=30)
+    assert {r.session_id for r in store.load_all()} == {"new"}
+
+    code, out = _invoke(["grades", "versions"], tmp_path)
+    assert code == 0
+    assert "outcome" in out and "2" in out
+
+
+def test_regrade_keeps_no_history_for_a_rewrite_that_failed(tmp_path: Path, monkeypatch) -> None:
+    store = _seed(tmp_path, 1)
+
+    def _boom(self, records):  # noqa: ARG001
+        raise OSError("disk full")
+
+    monkeypatch.setattr(SessionStore, "rewrite", _boom)
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _extract(True))
+    rc, _ = _invoke(["regrade", "--harness", "codex", "--outcome", "all"], tmp_path)
+    assert rc != 0
+    assert not store.grade_history().load()

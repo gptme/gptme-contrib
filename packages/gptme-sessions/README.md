@@ -96,9 +96,10 @@ rate penalties in `grade_signals` can increase, while recovered commits and PRs
 can increase delivery credit. Consumers comparing grades or fitting rewards must
 use one extractor version across the comparison window, or keep the deployment
 of this change as a boundary. The date above describes the semantics change;
-the actual boundary is when the consumer installs the commit. Back up the store
-and use `regrade --harness codex --outcome all --since ...` to refresh a historical
-window consistently; this does not happen automatically.
+the actual boundary is when the consumer installs the commit. `regrade` cannot
+refresh a historical window for this: it updates the outcome, fills in missing
+deliverables and duration, and leaves a stored `trajectory_grade` as it is. To compare across the
+boundary, grade the transcripts of the whole window again with one version.
 
 ## Native gptme child sessions
 
@@ -361,8 +362,9 @@ gptme-sessions sql "SELECT harness, count(*) FROM sessions GROUP BY 1"
 
 `index` puts every discovered transcript (gptme, Claude Code, Codex, Copilot, Pi, agy) into a SQLite
 FTS5 database, one row per turn. It is a cache of the transcripts on disk: delete it, or pass
-`--rebuild`, at any time. The exception is a session whose transcript has been pruned: once its bundle
-is gone too, its rows in the index are the last local copy, so a rebuild cannot bring them back.
+`--rebuild`, at any time, until you `prune`. `index` reads only transcripts on disk, so a pruned
+session's rows live only in the index. `--rebuild` carries them across, but deleting the file loses
+them, even when a bundle still holds the bytes. After `prune --receipt` there may be no local copy at all.
 Subagent transcripts that discovery does not list are not indexed.
 
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
@@ -393,6 +395,14 @@ gptme-sessions seal --out ~/archive/sessions --older-than 14
 `<bundle>.manifest.json` listing every member's original path, size, sha256, mtime and inode.
 Transcripts already listed in a manifest under `--out` are skipped, and a file that changes while it
 is read is left out. Sealing deletes nothing: the raw transcripts stay where they are.
+
+Bundles hold the native files, not a converted copy. They include what the harness keeps with a
+session: Claude Code's `<session-id>/` directory (subagent and workflow transcripts, large tool
+results), and for gptme the rest of the session directory except `workspace`. The manifest lists
+these under `session_files`, apart from the transcripts in `members`. `index --archive` and `prune`
+act on `members` only, so pruning leaves the raw side files in place. gptme's eval runs
+(`gptme-evals-*`), which the other commands leave out, are sealed too. Bundles sealed before this
+lack both; the next `seal` adds them. `--json` counts side files apart, under `session_files`.
 
 ### Archived sessions
 
@@ -432,7 +442,7 @@ gptme-sessions prune --local-bundle ~/archive/sessions/sessions-X.tar.xz --apply
 manifest sha256; one mismatch removes nothing. A raw transcript is then removed only if it still is
 the sealed file (size, mtime, inode and sha256) and the index holds that same version, so run
 `index` first. Its session is marked archived and stays searchable. The bundle becomes the only copy
-of the bytes on this host.
+of the bytes on this host. Eval runs stay on disk, because the index leaves them out.
 
 All hard links go together. When a transcript has a link outside the bundle, name its directory with
 `--link-dir`; if a link is still not found, the transcript stays. The reported bytes are the
@@ -735,21 +745,27 @@ recorded. A field that is absent was not recorded; it is never filled with a zer
 The package has two sides. Only the first is a dependency of gptme core and the session
 adapters:
 
-- **Transcript layer (read-only).** Finds harness session files and reads them:
-  `discovery`, `trajectory` (`parse_trajectory`, `detect_format`, and `read_trajectory_tail`
+- **Transcript layer (no session-records).** Finds harness session files and reads them:
+  `config`, `discovery`, `trajectory` (`parse_trajectory`, `detect_format`, and `read_trajectory_tail`
   for the last records of a file), `transcript`
   (`read_transcript`), `transcript_source`, `session_tree`, `search`, `session_index`,
   `github_refs`, `shell_parse`, `codex_results`, the per-harness readers
   `agy`/`agy_transcript`/`pi`/`pi_transcript`, `source_evidence`, and the `atif`/`letta` exporters. It never writes a
   session-record, and it imports nothing from the other side. `session_index` keeps a
-  derived SQLite cache of transcripts that `gptme-sessions index` can rebuild.
+  SQLite index of transcripts that `gptme-sessions index` can rebuild from disk, except the
+  rows of pruned sessions, which only the index holds. `archive` and `archived_rows`
+  (sealed bundles, and the rows kept for sessions that left the disk) belong here too.
+  The layer does write files: `seal` writes bundles and their manifests, and `prune` deletes
+  raw transcripts and bundles once a verified bundle or a receipt holds a copy. Both are
+  reader CLI commands.
 - **Records, analytics and run-loop ops (write).** The session-record ledger (`record`,
   `store`), grading and analysis (`signals`, `judge`, `classification`, `harm_detect`, `spans`,
   `cost`, `attribution`, `blame`) and agent run-loop helpers (`post_session`, `journal_path`,
   `dispatch_cause`, `thompson_sampling`, `lesson_events`). Every command that writes lives
-  here: `post-session`, `sync`, `annotate`, `append`, `regrade`, `repair-grades`,
-  `rotate`, `dedup`, `stamp-attempt-kind`, `auto-tag`, `judge --update-store` and
-  `classify --update-store`. Commands that only write an output file (`export --output`,
+  here except the transcript layer's `index`, `seal` and `prune`, which only touch the index,
+  bundles and transcripts. The ledger writers are `post-session`, `sync`, `annotate`,
+  `append`, `regrade`, `repair-grades`, `rotate`, `dedup`, `stamp-attempt-kind`, `auto-tag`,
+  `judge --update-store` and `classify --update-store`. Commands that only write an output file (`export --output`,
   `cost-attribution --output-jsonl/--output-markdown`) are reports, not ledger writers.
 
 `tests/test_transcript_layer_imports.py` enforces the boundary. `import gptme_sessions`
@@ -778,6 +794,33 @@ modules are named `gptme_session_records.<name>`.
 | Pi (native v3) | `~/.pi/agent/sessions` | `PI_CODING_AGENT_SESSION_DIR`, else `sessionDir` in Pi's `settings.json`, else `$PI_CODING_AGENT_DIR/sessions` |
 | Antigravity CLI (`agy`, native) | `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `AGY_BRAIN_DIR` |
 
+### Extra roots (`config.toml`)
+
+To cover sessions outside the default locations, such as folders copied from another host, list them
+in `~/.config/gptme-sessions/config.toml` (`XDG_CONFIG_HOME` applies; `GPTME_SESSIONS_CONFIG` names
+another file):
+
+```toml
+# Directories of sealed bundles, as with `index --archive`.
+archives = ["~/agent-archive/sealed/laptop"]
+
+# Scanned in addition to this host's default location. Each path is the directory that holds the
+# sessions, not a parent of it. No globs.
+[[roots]]
+harness = "claude-code"   # gptme, claude-code, codex, copilot-cli, pi or agy
+path = "~/agent-archive/raw/laptop/.claude/projects"
+
+[[roots]]
+harness = "codex"
+path = "~/agent-archive/raw/laptop/.codex/sessions"
+```
+
+`discover`, `sync`, `search`, `index` and `seal` all use these roots. `--root` replaces them, like
+the defaults, for its harness. `index` refuses to run while a listed root is missing or empty, whatever
+`--root` says: the sessions in it would look deleted and be dropped from the index. It also stops on
+a mistake in the file, such as an unknown key or harness; the other commands log a warning and use
+the defaults.
+
 Grok Build trajectories are parsed by the signal/transcript extractors but are not auto-discovered.
 
 `read_transcript` also reads Cursor's conversation JSON files, and `discover_cursor_sessions` finds
@@ -793,8 +836,12 @@ For agy, the session id is the brain directory's full UUID. Fields the compact l
 `truncated_fields` are restored from the matching step in `transcript_full.jsonl`, and the index
 re-reads a session when only that companion changes. Native results carry no call IDs, so tool
 results are not paired with calls and git commits are not inferred. agy records no price, so
-cost stays unknown. A runner-wrapper log (`session_meta` with `harness: "agy"`) is read as a
-prompt/response summary when passed explicitly; it is not auto-discovered.
+cost stays unknown. A runner-wrapper log (`session_meta` with `harness: "agy"`) retains
+recorded `stream_event` text and completed tool calls/results when passed explicitly;
+older summary-only wrappers retain the prompt and response. Wrapper tool pairs use the
+recorded conversation/step identity, with the first active timestamp for the call
+(completion time if absent) and completion timestamp for its result. Wrappers are not
+auto-discovered.
 
 ## Records and storage
 
