@@ -1,8 +1,10 @@
 """Tests for warp-grep plugin."""
 
+import shutil
 import subprocess
 from unittest.mock import patch
 
+import pytest
 from gptme_warp_grep.tools.warp_grep import (
     LocalProvider,
     format_analyse_tree,
@@ -234,6 +236,10 @@ class TestLocalProvider:
         result = provider.grep("zzz", ".")
         assert result == {"lines": []}
 
+    @pytest.mark.skipif(
+        not (shutil.which("rg") and shutil.which("git")),
+        reason="runs the real rg and git grep binaries",
+    )
     def test_grep_pattern_starting_with_a_dash_is_a_pattern(self, tmp_path):
         """'-> Result' is a regex, not an option (git grep exit 129, rg exit 2)."""
         (tmp_path / "app.py").write_text("def f() -> Result:\n    pass\n")
