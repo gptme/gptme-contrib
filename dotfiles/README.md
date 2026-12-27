@@ -36,6 +36,9 @@ The dotfiles install global git hooks that apply to ALL repositories:
   for a full scan, or deliberately set `ALLOW_MASS_DELETE=1` after inspecting
   the history. A first push without usable other-remote history can require
   this explicit choice; the hook never silently skips an over-limit scan.
+- **Wrong-remote guard**: Refuses to create a branch on `origin` that this
+  checkout already pushed to a different repository, usually the fork a pull
+  request comes from. `ALLOW_NEW_ORIGIN_BRANCH=1` creates it anyway
 - **Master push protection**: Blocks direct pushes to master/main in external repos
 - **Worktree tracking**: Validates upstream tracking before push
 - Prevents pushing to wrong branches
