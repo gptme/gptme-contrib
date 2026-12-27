@@ -688,12 +688,15 @@ def _cc_reasoning_telemetry(msgs: list[dict]) -> tuple[str | None, int | None]:
 
     ``reasoning_effort`` is the dominant top-level ``effort`` across assistant
     records (ties → first seen).  ``thinking_tokens`` sums
-    ``message.usage.output_tokens_details.thinking_tokens`` and is ``None``
-    when no assistant record carried the detail block.
+    ``message.usage.output_tokens_details.thinking_tokens`` once per reply: a
+    reply is written as one record per content block, each repeating its usage.
+    It is ``None`` when no assistant record carried the detail block.
     """
     efforts: list[str] = []
     thinking_total = 0
     thinking_seen = False
+    prior_key = None
+    counted = 0
     for record in msgs:
         if record.get("type") != "assistant":
             continue
@@ -705,14 +708,24 @@ def _cc_reasoning_telemetry(msgs: list[dict]) -> tuple[str | None, int | None]:
             continue
         usage = message.get("usage")
         if not isinstance(usage, dict):
+            if message.get("id") != (prior_key[0] if prior_key else None):
+                prior_key, counted = None, 0
             continue
         details = usage.get("output_tokens_details")
-        if not isinstance(details, dict):
+        thinking = _as_int(details.get("thinking_tokens")) if isinstance(details, dict) else None
+        key = CCUsage.parse(usage).key(message.get("id"))
+        if thinking is None:
+            # Nothing counted, but it still ends an earlier reply and must not
+            # hide a later block of its own.
+            if key is None or key != prior_key:
+                prior_key, counted = key, 0
             continue
-        thinking = _as_int(details.get("thinking_tokens"))
-        if thinking is not None:
-            thinking_total += thinking
-            thinking_seen = True
+        repeated = key is not None and key == prior_key
+        prior_key = key
+        # A later block of the same reply may report more than an earlier zero.
+        thinking_total += max(thinking - counted, 0) if repeated else thinking
+        counted = max(counted, thinking) if repeated else thinking
+        thinking_seen = True
     return _dominant_value(efforts), (thinking_total if thinking_seen else None)
 
 

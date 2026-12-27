@@ -204,7 +204,7 @@ def _search_path(
     total_hits = 0
     snippets: list[Snippet] = []
 
-    for seq, msg in enumerate(transcript.messages):
+    for seq, msg in enumerate(transcript.turns):
         haystack = _message_text(msg)
         if not haystack:
             continue

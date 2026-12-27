@@ -700,6 +700,36 @@ gptme-sessions yield --since 14d --outcomes outcomes.jsonl [--outcomes more.json
   `sessions_per_accepted`, which divides *all* of the source's sessions and so is a
   cost ceiling.
 
+## What a transcript keeps from its source
+
+`read_transcript` messages and the ATIF exports built from them carry what the harness
+recorded. A field that is absent was not recorded; it is never filled with a zero or a guess.
+
+| Harness | Usage per reply | Model per reply | Compaction | Approval | Parent session |
+|---|---|---|---|---|---|
+| Claude Code | yes, with reasoning tokens | yes | trigger, tokens before/after | yes | subagent |
+| Codex | yes, with reasoning tokens | yes | summary text, if readable | not read | subagent, fork |
+| Antigravity | yes | yes | not read | not read | not read |
+| Pi | yes, with cost | yes | tokens before | not read | not read |
+| gptme | yes, with cost | yes | not read | not read | subagent |
+| Grok | yes | no | not read | not read | not read |
+| Copilot | no | no | not read | not read | not read |
+
+- These are fields on existing messages. The one exception is a reply that showed nothing (hidden
+  reasoning, an empty content list): it becomes an empty message with `usage_only` set, which
+  holds its usage. `SESSION#turn` numbers skip those (`SessionTranscript.turns`), so citations do
+  not move. Empty messages the reader always emitted, such as a cut-off gptme reasoning turn,
+  stay turns.
+- A Codex parent is the parent's thread ID, which is the end of its rollout file name. A Codex
+  trajectory is exported under the whole file name stem, so match the parent by that suffix.
+- `input_tokens` on a message excludes cached tokens; ATIF counts them in. Codex usage is
+  per reply; the cumulative session total stays with the ledger's own extractors.
+- A compaction is attached to the message after it; several in a row share that message, and ATIF
+  gets a step for each. One that ends the transcript has no such
+  message and is not represented.
+- ATIF v2 actions also get a `canonical` type, derived from the tool name and arguments by the
+  `atif` package. The recorded name and arguments are kept beside it.
+
 ## Package layers
 
 The package has two sides. Only the first is a dependency of gptme core and the session
@@ -710,7 +740,7 @@ adapters:
   for the last records of a file), `transcript`
   (`read_transcript`), `transcript_source`, `session_tree`, `search`, `session_index`,
   `github_refs`, `shell_parse`, `codex_results`, the per-harness readers
-  `agy`/`agy_transcript`/`pi`, and the `atif`/`letta` exporters. It never writes a
+  `agy`/`agy_transcript`/`pi`/`pi_transcript`, `source_evidence`, and the `atif`/`letta` exporters. It never writes a
   session-record, and it imports nothing from the other side. `session_index` keeps a
   derived SQLite cache of transcripts that `gptme-sessions index` can rebuild.
 - **Records, analytics and run-loop ops (write).** The session-record ledger (`record`,
