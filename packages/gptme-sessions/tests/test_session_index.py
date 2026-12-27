@@ -485,15 +485,54 @@ def test_old_index_is_whole_without_its_wal_when_the_swap_fails(
     def killed(src: Path, dst: Path) -> None:
         raise KeyboardInterrupt
 
+    # A writer that died: its rows are only in the WAL, and nobody has the index open.
+    wal = path.with_name(path.name + "-wal")
     with closing(sqlite3.connect(path)) as writer:
         writer.execute("INSERT INTO meta VALUES ('later', '1')")
         writer.commit()
-        assert path.with_name(path.name + "-wal").stat().st_size
-        with monkeypatch.context() as patch:
-            patch.setattr(index_stage.os, "replace", killed)
-            with pytest.raises(KeyboardInterrupt):
-                build_index(paths=corpus, rebuild=True)
-        assert run_sql("SELECT value FROM meta WHERE key = 'later'")[1] == [("1",)]
+        main_bytes, wal_bytes = path.read_bytes(), wal.read_bytes()
+    assert wal_bytes
+    path.write_bytes(main_bytes)
+    wal.write_bytes(wal_bytes)
+    with monkeypatch.context() as patch:
+        patch.setattr(index_stage.os, "replace", killed)
+        with pytest.raises(KeyboardInterrupt):
+            build_index(paths=corpus, rebuild=True)
+    assert not wal.exists()
+    assert run_sql("SELECT value FROM meta WHERE key = 'later'")[1] == [("1",)]
+
+
+def test_finished_rebuild_waits_for_an_idle_reader(corpus: list[Path]) -> None:
+    """A reader that outlived the swap would share the WAL files of the new index."""
+    build_index(paths=corpus)
+    path = default_index_path()
+    old = path.stat().st_ino
+    with closing(session_index.open_reader()) as reader:
+        with pytest.raises(SessionIndexError, match="is being read"):
+            build_index(paths=corpus, rebuild=True)
+        assert path.stat().st_ino == old
+        assert reader.execute("SELECT count(*) FROM sessions").fetchone() == (3,)
+    assert build_index(paths=corpus).unchanged == 3
+    assert path.stat().st_ino != old
+
+
+def test_reader_that_opens_just_before_the_swap_leaves_nothing_beside_the_new_index(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_index(paths=corpus)
+    path = default_index_path()
+    readers: list[sqlite3.Connection] = []
+    real = index_stage.os.replace
+
+    def replace(src: Path, dst: Path) -> None:
+        readers.append(session_index.open_reader())
+        real(src, dst)
+
+    monkeypatch.setattr(index_stage.os, "replace", replace)
+    build_index(paths=corpus, rebuild=True)
+    with closing(readers[0]) as reader:
+        assert not [p for p in path.parent.iterdir() if p.name.endswith(("-wal", "-shm"))]
+        assert reader.execute("SELECT count(*) FROM sessions").fetchone() == (3,)
 
 
 @pytest.mark.parametrize("index_exists", [True, False])

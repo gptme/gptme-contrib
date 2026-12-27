@@ -107,11 +107,16 @@ def discard(stage: Path) -> None:
     session_index._remove_db(stage)
 
 
-def _fold_wal(path: Path) -> bool:
-    """Copy the WAL of the index at *path* into its main file. False if a reader is in the way."""
+def _leave_wal_mode(path: Path) -> bool:
+    """Fold the WAL of the index at *path* into its main file and drop WAL mode.
+
+    SQLite refuses while anyone has the index open, even an idle reader. After it, a
+    reader that opens the old file makes no ``-wal`` or ``-shm`` beside it, which the
+    new index would then share. False if a reader is in the way.
+    """
     try:
         with closing(sqlite3.connect(path)) as conn:
-            return not conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+            return bool(conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete")
     except sqlite3.OperationalError:
         return False
     except sqlite3.DatabaseError:
@@ -121,8 +126,8 @@ def _fold_wal(path: Path) -> bool:
 def publish(conn: sqlite3.Connection, stage: Path, path: Path) -> None:
     """Replace the index at *path* by the finished build at *stage*."""
     if path.exists():
-        # The WAL is unlinked below, and until the swap the main file must be whole without it.
-        if not _fold_wal(path):
+        # Until the swap the main file must be whole without its WAL.
+        if not _leave_wal_mode(path):
             conn.close()
             raise session_index.SessionIndexError(
                 f"{path} is being read, so the rebuilt index was not swapped in; "
@@ -136,7 +141,7 @@ def publish(conn: sqlite3.Connection, stage: Path, path: Path) -> None:
             f"the rebuilt index {stage} still has uncheckpointed data; run 'gptme-sessions index' "
             "again to finish"
         )
-    # A WAL left beside the old index would be applied to the new file.
+    # A WAL left beside a broken old index would be applied to the new file.
     for suffix in ("-wal", "-shm"):
         stage.with_name(stage.name + suffix).unlink(missing_ok=True)
         path.with_name(path.name + suffix).unlink(missing_ok=True)

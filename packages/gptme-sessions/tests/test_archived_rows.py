@@ -183,17 +183,19 @@ def test_one_unmounted_archive_among_several_drops_nothing(env: dict, tmp_path: 
     assert _citations(index, "zebra")
 
 
-def test_rebuild_without_archived_sessions_ignores_a_reader(env: dict) -> None:
-    """Nothing here was archived, so a reader holding the WAL has nothing to protect."""
+def test_rebuild_without_archived_sessions_is_swapped_in_after_the_reader(env: dict) -> None:
+    """Nothing here was archived, so a reader only delays the swap to the next run."""
     index = env["index"]
     build_index(index, paths=env["paths"])
     env["paths"][0].unlink()
     with closing(sqlite3.connect(index)) as reader:
         reader.execute("BEGIN")
         reader.execute("SELECT count(*) FROM sessions").fetchone()
-        stats = build_index(index, rebuild=True, paths=env["paths"][1:])
+        with pytest.raises(SessionIndexError, match="is being read"):
+            build_index(index, rebuild=True, paths=env["paths"][1:])
         reader.rollback()
-    assert stats.removed == 0  # rebuilt from the files on disk
+    stats = build_index(index, paths=env["paths"][1:])
+    assert (stats.indexed, stats.removed) == (0, 0)  # the finished build, from the files on disk
     assert not _citations(index, "zebra")
 
 
