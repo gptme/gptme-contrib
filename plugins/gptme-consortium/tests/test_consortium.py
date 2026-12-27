@@ -240,6 +240,11 @@ class TestSynthesizeConsensus:
             "{}",
             '"nan"',
             '"inf"',
+            "1" + "0" * 400,
+            "-0.1",
+            "-1",
+            "1.1",
+            "85",
         ],
     )
     def test_synthesis_invalid_confidence_falls_back_to_default(self, raw_confidence):

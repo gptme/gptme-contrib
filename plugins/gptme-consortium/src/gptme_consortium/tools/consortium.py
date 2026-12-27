@@ -253,9 +253,9 @@ def _parse_confidence(raw: Any, default: float = 0.5) -> float:
         return default
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
-    return value if math.isfinite(value) else default
+    return value if math.isfinite(value) and 0.0 <= value <= 1.0 else default
 
 
 def _synthesize_consensus(
