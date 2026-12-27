@@ -1,6 +1,7 @@
 """Opt-in Codex indexing consumes the shared transcript and discovery contracts."""
 
 import json
+import time
 from collections.abc import Iterable
 
 import pytest
@@ -229,6 +230,32 @@ def test_legacy_preamble_before_timestamped_messages_starts_the_session(tmp_path
     assert doc is not None
     assert doc.date == datetime(2025, 1, 2, 23, 59)
     assert doc.metadata["duration_minutes"] == 4.0
+
+
+def test_numeric_legacy_preamble_is_read_as_utc_on_any_host(tmp_path: Path, monkeypatch):
+    # 1735812000 is 2025-01-02T10:00:00Z. Read as local time it would date the
+    # session (and its duration) differently on every host timezone.
+    path = write(
+        tmp_path / "legacy.jsonl",
+        [
+            {"id": "legacy", "timestamp": 1735812000},
+            {
+                "type": "message",
+                "role": "user",
+                "content": "Legacy question",
+                "timestamp": "2025-01-02T10:01:00Z",
+            },
+        ],
+    )
+    for tz in ("America/New_York", "Asia/Tokyo"):
+        monkeypatch.setenv("TZ", tz)
+        time.tzset()
+        doc = parse_codex_session(path)
+        assert doc is not None
+        assert doc.date == datetime(2025, 1, 2, 10, 0, 0), tz
+        assert doc.metadata["duration_minutes"] == 1.0, tz
+    monkeypatch.undo()
+    time.tzset()
 
 
 def test_numeric_metadata_timestamp_does_not_crash_codex_conversion(tmp_path: Path):

@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -470,7 +470,8 @@ def _parse_ts(ts_str: object) -> datetime:
     if isinstance(ts_str, (int, float)):
         if ts_str > 1e12:
             ts_str = ts_str / 1000
-        return datetime.fromtimestamp(ts_str)
+        # Naive UTC, like the string branch below, so the host timezone never matters.
+        return datetime.fromtimestamp(ts_str, tz=timezone.utc).replace(tzinfo=None)
     if not isinstance(ts_str, str):
         raise ValueError(f"Unsupported timestamp type: {type(ts_str).__name__}")
     # Handle Z suffix
