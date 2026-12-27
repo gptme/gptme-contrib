@@ -420,9 +420,10 @@ def test_interrupted_rebuild_restores_parked_index(env: dict) -> None:
 
 
 @pytest.mark.parametrize("rebuild", [False, True])
+@pytest.mark.parametrize("upgraded", [False, True])
 @pytest.mark.parametrize("copied", [False, True])
 def test_index_deleted_during_a_rebuild_keeps_the_archived_rows(
-    env: dict, copied: bool, rebuild: bool
+    env: dict, monkeypatch: pytest.MonkeyPatch, copied: bool, upgraded: bool, rebuild: bool
 ) -> None:
     """The unfinished build, or the old index kept beside it, then holds the only copy."""
     index = env["index"]
@@ -443,6 +444,8 @@ def test_index_deleted_during_a_rebuild_keeps_the_archived_rows(
         assert archived_rows.park(index, carry, keep=True)
         stage.touch()
     index.unlink()
+    if upgraded:
+        monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
 
     build_index(index, rebuild=rebuild, paths=env["paths"][1:])
 

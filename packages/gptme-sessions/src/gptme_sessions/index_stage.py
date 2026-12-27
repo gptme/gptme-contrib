@@ -19,13 +19,14 @@ def recover(stage: Path, path: Path) -> None:
 
     Either file may hold the only copy of an archived session. The stage's carry
     is deleted once its archived rows are safely in the stage, so while it exists
-    it is the copy to keep: the whole old index. Without it the stage has them.
+    it is the copy to keep: the whole old index. Without it the stage has them,
+    also when another version built it: the next build upgrades it like any index.
     """
     carry = stage.with_name(stage.name + archived_rows.CARRY_SUFFIX)
     if carry.exists():
         discard(stage)
         carry.rename(path)
-    elif stage.exists() and is_current(stage):
+    elif stage.exists() and _build_version(stage) is not None:
         publish(sqlite3.connect(stage), stage, path)
     else:
         discard(stage)
@@ -68,15 +69,17 @@ def can_continue(stage: Path, path: Path, *, sealing: bool) -> bool:
         return False
 
 
-def is_current(stage: Path) -> bool:
+def _build_version(stage: Path) -> int | None:
+    """The index version *stage* is built for, or None if it is not a session index."""
     try:
         version, tables = session_index._probe_index(stage)
     except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
-        return False
-    return (
-        version == session_index.INDEX_VERSION
-        and {"meta", "sessions", "files", "turn_rows"} <= tables
-    )
+        return None
+    return version if {"meta", "sessions", "files", "turn_rows"} <= tables else None
+
+
+def is_current(stage: Path) -> bool:
+    return _build_version(stage) == session_index.INDEX_VERSION
 
 
 def discard(stage: Path) -> None:
