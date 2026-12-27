@@ -385,7 +385,7 @@ def _find_json_end(s: str, start: int) -> int | None:
     return None
 
 
-def _parse_gptme_toolcalls(content: str) -> list[dict[str, Any]]:
+def parse_gptme_toolcalls(content: str) -> list[dict[str, Any]]:
     """Parse tool calls from a gptme assistant message.
 
     Handles three formats:
@@ -602,7 +602,7 @@ def _normalize_gptme(
                 )
             if marked and not content:
                 continue
-        tool_calls = _parse_gptme_toolcalls(content)
+        tool_calls = parse_gptme_toolcalls(content)
         if not tool_calls:
             normalized.append(
                 NormalizedMessage(role="assistant", content=content, timestamp=ts, usage=usage)

@@ -156,6 +156,37 @@ class TestGptme:
         # No call id to pair with, so the commit is reported with the call.
         assert kinds(events) == [("tool", "shell"), "commit", ("tool", "write")]
 
+    def test_xml_format(self):
+        ex = GptmeExtractor("c")
+        content = "<tool-use>\n<shell>\ngit commit -m x\n</shell>\n</tool-use>"
+        assert kinds(ex.feed(gptme_msg("assistant", content))) == [("tool", "shell"), "commit"]
+
+    def test_markdown_tools_beyond_shell_and_save_do_not_end_the_turn(self):
+        events = GptmeExtractor("c").feed(gptme_msg("assistant", "```read\na.py\n```"))
+        assert kinds(events) == [("tool", "read")]
+
+    def test_mcp_tool_names_are_calls(self):
+        content = '@files.read_file(call_1): {"path": "a.py"}'
+        events = GptmeExtractor("c").feed(gptme_msg("assistant", content))
+        assert kinds(events) == [("tool", "other")]
+
+    @pytest.mark.parametrize("tag", ["bash", "sh", "python"])
+    def test_code_samples_gptme_does_not_run_are_not_calls(self, tag):
+        sample = gptme_msg("assistant", f"Now run:\n```{tag}\ngit commit -m x\n```")
+        assert kinds(GptmeExtractor("c").feed(sample)) == ["turn_end"]
+
+    def test_shell_fence_runs_even_after_a_native_call(self):
+        ex = GptmeExtractor("c")
+        ex.feed(gptme_msg("assistant", '@shell(call_1): {"command": "ls"}'))
+        fence = gptme_msg("assistant", "```shell\ngit commit -m x\n```")
+        assert kinds(ex.feed(fence)) == [("tool", "shell"), "commit"]
+
+    def test_quoted_native_syntax_is_not_a_call(self):
+        content = 'It looks like:\n```\n@shell(call_1): {"command": "git push"}\n```'
+        ex = GptmeExtractor("c")
+        assert kinds(ex.feed(gptme_msg("assistant", content))) == ["turn_end"]
+        assert not ex.has_open_calls
+
     def test_reply_without_tools_ends_turn(self):
         assert kinds(GptmeExtractor("c").feed(gptme_msg("assistant", "All done."))) == ["turn_end"]
 
