@@ -1,10 +1,12 @@
 """Cross-harness comparisons keep own usage separate from descendant totals."""
 
 import json
+import time
 
 import pytest
 from click.testing import CliRunner
 
+from gptme_session_records import comparison
 from gptme_session_records.comparison import (
     compare_records,
     extract_comparison_metrics,
@@ -16,10 +18,10 @@ from gptme_session_records.store import SessionStore
 from gptme_sessions.reader_cli import cli
 
 
-def event(second, total, pct=None, *, window=10080, reset=9999):
+def event(second, total, pct=None, *, window=10080, reset=9999, last=None):
     payload = {
         "type": "token_count",
-        "info": {"total_token_usage": total, "last_token_usage": total},
+        "info": {"total_token_usage": total, "last_token_usage": last or total},
     }
     if pct is not None:
         payload["rate_limits"] = {
@@ -55,6 +57,12 @@ def codex_rows(native="root", parent=None):
                 "total_tokens": 220,
             },
             12,
+            last={
+                "input_tokens": 100,
+                "cached_input_tokens": 80,
+                "output_tokens": 10,
+                "total_tokens": 110,
+            },
         ),
     ]
 
@@ -300,14 +308,15 @@ def test_sync_links_and_comparison_report_end_to_end(tmp_path):
     path = day / "rollout-2026-12-01T00-00-00-root.jsonl"
     total = {"input_tokens": 300, "output_tokens": 30, "total_tokens": 330}
     with path.open("a") as f:
-        f.write(json.dumps(event(5, total)) + "\n")
+        last = {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}
+        f.write(json.dumps(event(5, total, last=last)) + "\n")
     assert runner.invoke(cli, args).exit_code == 0
     records = SessionStore(sessions_dir=store).load_all()
     root = next(r for r in records if r.trajectory_path.endswith("root.jsonl"))
     assert root.comparison_metrics["usage"]["input_tokens"] == 300
 
 
-def test_plain_sync_leaves_the_comparison_data_out(tmp_path):
+def test_plain_sync_leaves_the_comparison_data_out(tmp_path, monkeypatch):
     """It would nearly triple a ledger that every sync rewrites."""
     day = tmp_path / "logs" / "2026" / "12" / "01"
     day.mkdir(parents=True)
@@ -315,10 +324,13 @@ def test_plain_sync_leaves_the_comparison_data_out(tmp_path):
     path.write_text("".join(json.dumps(row) + "\n" for row in codex_rows()))
     args = ["--sessions-dir", str(tmp_path), "sync", "--harness", "codex"]
     args += ["--root", f"codex={tmp_path / 'logs'}", "--since", "all"]
+    linked: list = []
+    monkeypatch.setattr(comparison, "link_codex_parents", lambda rows: linked.append(rows) or set())
     assert CliRunner().invoke(cli, [*args, "--signals"]).exit_code == 0
     (stored,) = SessionStore(sessions_dir=tmp_path).load_all()
     assert stored.input_tokens == 200
     assert stored.comparison_metrics is None
+    assert not linked, "a plain sync leaves parent links alone"
     refused = CliRunner().invoke(cli, [*args, "--no-signals", "--comparison"])
     assert refused.exit_code == 2
 
@@ -732,6 +744,35 @@ def test_codex_parent_with_two_ledger_rows_is_not_ambiguous(tmp_path):
     ]
     assert link_codex_parents(rows) == {"c"}
     assert rows[2].parent_session_id == "r"
+
+
+def test_codex_child_that_starts_again_above_the_inherited_total():
+    rows = codex_rows("child", "root")
+    rows[0]["payload"]["subagent_history_start_ordinal"] = 3
+    # More than the inherited 100, but the first count of the child's own.
+    info = rows[-1]["payload"]["info"]
+    info["total_token_usage"] = info["last_token_usage"] = {
+        "input_tokens": 150,
+        "output_tokens": 20,
+        "total_tokens": 170,
+    }
+    for ordinal, row in enumerate(rows):
+        row["ordinal"] = ordinal
+    assert extract_comparison_metrics(rows, "codex")["usage"]["input_tokens"] == 150
+
+
+def test_time_without_an_offset_is_local_time(monkeypatch):
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    time.tzset()
+    try:
+        naive, utc = (
+            extract_comparison_metrics([{"role": "user", "timestamp": stamp}], "gptme")["start"]
+            for stamp in ("2026-12-01T09:00:00", "2026-12-01T00:00:00Z")
+        )
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert naive == utc
 
 
 def test_codex_child_without_its_own_context_keeps_the_inherited_model():

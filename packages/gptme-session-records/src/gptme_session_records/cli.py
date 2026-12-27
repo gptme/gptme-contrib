@@ -2758,14 +2758,15 @@ def sync(
             imported += 1
 
     if not dry_run:
-        from .comparison import link_codex_parents
+        if comparison:
+            from .comparison import link_codex_parents
 
-        linked_ids = link_codex_parents(existing_records + new_records)
-        updated_paths.update(
-            r.trajectory_path
-            for r in existing_records
-            if r.session_id in linked_ids and r.trajectory_path
-        )
+            linked_ids = link_codex_parents(existing_records + new_records)
+            updated_paths.update(
+                r.trajectory_path
+                for r in existing_records
+                if r.session_id in linked_ids and r.trajectory_path
+            )
         if updated_paths:
             # Rewrite the store to persist in-place mutations on existing_records.
             # Extraction happens outside the lock; three-way merge a final

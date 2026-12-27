@@ -62,12 +62,12 @@ gptme-sessions --sessions-dir ./comparison-store sync --comparison --since all \
 gptme-sessions --sessions-dir ./comparison-store compare --since all --roll-up --json
 ```
 
-`sync` joins Codex `parent_thread_id`, `forked_from_id`, and nested
+`sync --comparison` joins Codex `parent_thread_id`, `forked_from_id`, and nested
 `source.subagent.thread_spawn.parent_thread_id` metadata to the parent's ledger
 ID. A `forked_from_id` fallback requires subagent evidence; manual forks
 remain independent runs. The comparison excludes replayed history before Codex's explicit
 `subagent_history_start_ordinal` boundary, handling continued or reset token
-counters. Links are also added to records that `sync` imported earlier; `compare`
+counters. Links are also added to records imported earlier; `compare`
 adds those that involve archived records for its report. `compare --roll-up`
 reports one row per recorded root, summing each descendant once. Embedded
 Claude Code/gptme children are extracted separately before combining their

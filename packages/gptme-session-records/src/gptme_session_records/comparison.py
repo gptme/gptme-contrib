@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +47,7 @@ def _dict(value: object) -> dict[str, Any]:
 def _timestamp(value: object) -> float | None:
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+        return parsed.timestamp()  # gptme writes local time without an offset
     except (ValueError, OverflowError, OSError):
         return None
 
@@ -108,8 +108,10 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
                 counters = {k: current[k] for k in _TOKEN_KEYS if k in current}
                 counter_keys.update(counters)
                 delta = {k: v - previous.get(k, 0) for k, v in counters.items()}
-                if any(v < 0 for v in delta.values()):
-                    # A cumulative reset is not evidence of negative spending.
+                restarted = counters != previous and total == info.get("last_token_usage")
+                if restarted or any(v < 0 for v in delta.values()):
+                    # A cumulative reset is not evidence of negative spending. The
+                    # total is that of the last request only when a count starts.
                     delta = counters
                 if any(delta.values()):
                     turns.append(
