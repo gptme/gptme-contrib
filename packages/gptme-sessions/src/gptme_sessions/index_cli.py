@@ -164,7 +164,11 @@ def index_command(
 
 
 def _note_stale() -> None:
-    """Tell the user an older index answered, until a rebuild replaces it."""
+    """Tell the user an older index answers, until a rebuild replaces it.
+
+    Call it before the query: a rebuild swapped in between then costs a needless
+    note, not a missing one.
+    """
     note = session_index.stale_index_note()
     if note:
         click.echo(note, err=True)
@@ -209,13 +213,13 @@ def read_command(
     REF is a citation (<session_id>:<seq>) as printed by 'search', or a session
     id, id prefix, session-record id or transcript path.
     """
+    _note_stale()
     try:
         session_id, total, turns = session_index.read_turns(
             ref, around=around, window=window, max_chars=max_chars, offset=offset, find=find
         )
     except SessionIndexError as exc:
         raise click.ClickException(_safe(str(exc)))
-    _note_stale()
     # Trim from the edges inwards so the centered turn survives the output cap.
     _, cited = session_index.parse_citation(ref)
     center = around if around is not None else (cited or 0)
@@ -285,12 +289,11 @@ def sql_command(query: str, limit: int, max_chars: int, as_json: bool) -> None:
         FROM turns_fts f JOIN turns t ON t.id = f.rowid
         WHERE turns_fts MATCH '"merge queue"' ORDER BY f.rank LIMIT 10
     """
+    _note_stale()
     try:
         columns, rows, truncated = session_index.run_sql(query, limit=limit, max_chars=max_chars)
     except SessionIndexError as exc:
-        _note_stale()  # the query may name a column that only the newer version has
         raise click.ClickException(str(exc))
-    _note_stale()
     printed: list[list[Any]] = []
     used = 0
     for row in rows:
@@ -317,11 +320,11 @@ def sql_command(query: str, limit: int, max_chars: int, as_json: bool) -> None:
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
 def schema_command(as_json: bool) -> None:
     """Show the index tables, columns, row counts and sample rows."""
+    _note_stale()
     try:
         tables = session_index.describe()
     except SessionIndexError as exc:
         raise click.ClickException(str(exc))
-    _note_stale()
     for table in tables:
         for sample in table.get("samples", ()):
             for name, value in sample.items():
@@ -441,13 +444,13 @@ def refs_command(
 
     min_act = min_action.lower() if min_action else None
     since_iso = _parse_since(since)
+    _note_stale()
 
     if session_id is not None:
         try:
             hits = session_index.refs_of(session_id, min_action=min_act, since=since_iso)
         except SessionIndexError as exc:
             raise click.ClickException(_safe(str(exc)))
-        _note_stale()
         if as_json:
             click.echo(json.dumps([dataclasses.asdict(h) for h in hits], indent=2))
             return
@@ -500,7 +503,6 @@ def refs_command(
                 )
     except SessionIndexError as exc:
         raise click.ClickException(_safe(str(exc)))
-    _note_stale()
 
     if as_json:
         click.echo(

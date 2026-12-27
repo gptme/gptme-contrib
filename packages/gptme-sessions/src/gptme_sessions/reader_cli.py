@@ -665,6 +665,7 @@ def search(
     results = None
     needs_index = "--role" if role else "--kind" if kinds else "" if subagents else "--no-subagents"
     if not (scan or case_sensitive):
+        note = stale_index_note()  # before the search: a rebuild may be swapped in
         try:
             found = search_index(
                 query,
@@ -682,7 +683,6 @@ def search(
             click.echo(f"{exc} (scanning instead)", err=True)
         else:
             results = found.results
-            note = stale_index_note()
             if note:
                 click.echo(note, err=True)
             click.echo(

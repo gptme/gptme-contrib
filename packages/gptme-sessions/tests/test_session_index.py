@@ -10,6 +10,7 @@ import stat
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
@@ -288,6 +289,46 @@ def test_older_index_keeps_answering_during_and_until_the_rebuild(
     assert _digest() == before
     with closing(open_reader()) as conn:
         assert session_index._stored_version(conn) == session_index.INDEX_VERSION
+
+
+def test_interrupted_rebuild_is_continued_after_an_unsealed_transcript_is_deleted(
+    corpus: list[Path],
+) -> None:
+    """Harnesses clean up old transcripts all the time; that must not restart a long rebuild."""
+    build_index(paths=corpus)
+
+    def stop(done: int, total: int) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        build_index(paths=corpus, rebuild=True, progress=stop)
+    stage = default_index_path().with_name(default_index_path().name + session_index.STAGE_SUFFIX)
+    inode = stage.stat().st_ino
+    corpus[-1].unlink()
+
+    build_index(paths=corpus[:-1])
+
+    assert default_index_path().stat().st_ino == inode
+    assert run_sql("SELECT count(*) FROM sessions")[1] == [(len(corpus) - 1,)]
+
+
+def test_note_about_an_older_index_survives_a_swap_during_the_query(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_index(paths=corpus)
+    _downgrade(default_index_path(), session_index.INDEX_VERSION - 1)
+    real = session_index.read_turns
+
+    def swapped(*args: Any, **kwargs: Any) -> Any:
+        answer = real(*args, **kwargs)
+        build_index(paths=corpus)
+        return answer
+
+    monkeypatch.setattr(session_index, "read_turns", swapped)
+    result = CliRunner().invoke(cli, ["read", "2026-03-01-alpha"])
+
+    assert result.exit_code == 0, result.output
+    assert "the session index is from version" in result.stderr
 
 
 @pytest.mark.parametrize("start", ["version bump", "interrupted rebuild"])

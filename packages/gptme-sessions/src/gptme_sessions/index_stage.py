@@ -39,12 +39,14 @@ def mark_ready(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def can_continue(stage: Path, path: Path) -> bool:
+def can_continue(stage: Path, path: Path, *, sealing: bool) -> bool:
     """Whether finishing *stage* gives everything a build started now from *path* would.
 
     Transcripts on disk are compared one by one anyway. What the build cannot read
     again is a session whose transcript is gone, or the mark of an archived one:
-    the stage must have those as the index has them. Comparing the files instead
+    the stage must have those as the index has them. A gone session that is not
+    marked counts only when this run reads sealed manifests (``sealing``): any
+    other build drops it, so it must not make each run start over. Comparing the files instead
     would drop a finished build whenever SQLite tidies up the index's WAL.
     """
     if not is_current(stage):
@@ -57,7 +59,9 @@ def can_continue(stage: Path, path: Path) -> bool:
             mark = "archived_at IS NOT NULL" if "archived_at" in columns else "0"
             staged = dict(new.execute("SELECT path, archived_at IS NOT NULL FROM sessions"))
             return all(
-                os.path.lexists(p) or (p in staged and (not marked or staged[p]))
+                os.path.lexists(p)
+                or not (marked or sealing)
+                or (p in staged and (not marked or staged[p]))
                 for p, marked in old.execute(f"SELECT path, {mark} FROM sessions")  # noqa: S608
             )
     except sqlite3.DatabaseError:
@@ -170,7 +174,7 @@ def open_build_writer(
     asked = rebuild
     resume = False
     if stage.exists():
-        resume = not rebuild and can_continue(stage, path)
+        resume = not rebuild and can_continue(stage, path, sealing=sealing)
         if not resume:
             discard(stage)
             session_index._remove_db(carry)
