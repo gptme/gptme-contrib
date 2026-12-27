@@ -276,15 +276,23 @@ def test_older_index_keeps_answering_during_and_until_the_rebuild(
         read_turns("2026-03-01-alpha")
     assert search_index("websocket", allow_older=True).results
     assert read_turns("2026-03-01-alpha", allow_older=True)[1] == 3
-    assert run_sql("SELECT count(*) FROM sessions")[1] == [(3,)]
-    assert any(t["table"] == "sessions" for t in session_index.describe())
+    for refused in (
+        lambda: run_sql("SELECT count(*) FROM sessions"),
+        lambda: session_index.describe(),
+        lambda: session_index.refs_for("gptme/gptme#1"),
+        lambda: session_index.refs_of("2026-03-01-alpha"),
+    ):
+        with pytest.raises(IndexMissing, match="built by version"):
+            refused()
+    assert run_sql("SELECT count(*) FROM sessions", allow_older=True)[1] == [(3,)]
+    assert any(t["table"] == "sessions" for t in session_index.describe(allow_older=True))
 
     seen: list[object] = []
 
     def during(done: int, total: int) -> None:
         # The build is under way: the old index is still the one readers get.
         assert (path.parent / (path.name + ".new")).exists()
-        assert run_sql("SELECT count(*) FROM sessions")[1] == [(3,)]
+        assert run_sql("SELECT count(*) FROM sessions", allow_older=True)[1] == [(3,)]
         seen.append(search_index("websocket", allow_older=True).results)
 
     assert build_index(paths=corpus, progress=during).indexed == 3
@@ -411,7 +419,7 @@ def test_interrupted_rebuild_leaves_the_old_index_and_is_continued(
         build_index(paths=corpus, progress=crash)
     assert stage.exists()
     assert path.read_bytes() == old_bytes
-    assert run_sql("SELECT count(*) FROM sessions")[1] == [(3,)]
+    assert run_sql("SELECT count(*) FROM sessions", allow_older=True)[1] == [(3,)]
 
     # Only what the first run had not committed is read again.
     assert 0 < build_index(paths=corpus).indexed < 3

@@ -297,7 +297,9 @@ def sql_command(query: str, limit: int, max_chars: int, as_json: bool) -> None:
     """
     _note_stale()
     try:
-        columns, rows, truncated = session_index.run_sql(query, limit=limit, max_chars=max_chars)
+        columns, rows, truncated = session_index.run_sql(
+            query, limit=limit, max_chars=max_chars, allow_older=True
+        )
     except SessionIndexError as exc:
         raise click.ClickException(str(exc))
     printed: list[list[Any]] = []
@@ -328,7 +330,7 @@ def schema_command(as_json: bool) -> None:
     """Show the index tables, columns, row counts and sample rows."""
     _note_stale()
     try:
-        tables = session_index.describe()
+        tables = session_index.describe(allow_older=True)
     except SessionIndexError as exc:
         raise click.ClickException(str(exc))
     for table in tables:
@@ -454,7 +456,9 @@ def refs_command(
 
     if session_id is not None:
         try:
-            hits = session_index.refs_of(session_id, min_action=min_act, since=since_iso)
+            hits = session_index.refs_of(
+                session_id, min_action=min_act, since=since_iso, allow_older=True
+            )
         except SessionIndexError as exc:
             raise click.ClickException(_safe(str(exc)))
         if as_json:
@@ -493,6 +497,7 @@ def refs_command(
             head_branch=head_branch,
             kinds=chosen_kinds(kinds),
             subagents=subagents,
+            allow_older=True,
         )
         if use_gh:
             head = _gh_head_branch(parsed.repo, parsed.number)
@@ -506,6 +511,7 @@ def refs_command(
                     head_repo=head_repo,
                     kinds=chosen_kinds(kinds),
                     subagents=subagents,
+                    allow_older=True,
                 )
     except SessionIndexError as exc:
         raise click.ClickException(_safe(str(exc)))

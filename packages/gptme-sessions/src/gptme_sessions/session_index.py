@@ -1631,13 +1631,15 @@ def run_sql(
     limit: int = 100,
     max_chars: int | None = None,
     timeout: float = SQL_TIMEOUT_SECONDS,
+    allow_older: bool = False,
 ) -> tuple[list[str], list[tuple[Any, ...]], bool]:
     """Run one read-only statement: (columns, rows, truncated).
 
     ``max_chars`` shortens long values as rows arrive, so a wide result is
-    never held in memory whole.
+    never held in memory whole. ``allow_older`` serves an older readable index,
+    whose ``turns.citation`` numbers change at the rebuild.
     """
-    with closing(open_reader(path, allow_older=True)) as conn:
+    with closing(open_reader(path, allow_older=allow_older)) as conn:
         conn.execute("PRAGMA query_only=ON")
         if hasattr(conn, "setlimit"):  # Python 3.11+
             conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, SQL_MAX_VALUE_BYTES)
@@ -1666,10 +1668,12 @@ def run_sql(
         return columns, rows, truncated
 
 
-def describe(path: Path | None = None, samples: int = 2) -> list[dict[str, Any]]:
+def describe(
+    path: Path | None = None, samples: int = 2, *, allow_older: bool = False
+) -> list[dict[str, Any]]:
     """Tables, columns, row counts and sample rows, for writing queries."""
     out: list[dict[str, Any]] = []
-    with closing(open_reader(path, allow_older=True)) as conn:
+    with closing(open_reader(path, allow_older=allow_older)) as conn:
         for name in PUBLIC_TABLES:
             columns = [
                 {"name": row[1], "type": row[2] or ""}
@@ -1778,6 +1782,7 @@ def refs_for(
     head_repo: str | None = None,
     kinds: Sequence[str] | None = None,
     subagents: bool = True,
+    allow_older: bool = False,
 ) -> RefsForResult:
     """Find all indexed sessions that touched *ref* (``owner/repo#N`` or GitHub URL).
 
@@ -1785,7 +1790,8 @@ def refs_for(
     branch rows to the PR using any branch recorded on ``created``/``checked_out``
     rows for that ref (or *head_branch* and *head_repo* supplied by ``--gh``).
     Fork pushes match the head repository, never arbitrary same-named branches.
-    ``kinds`` and ``subagents`` choose the runs, as in :func:`search_index`.
+    ``kinds`` and ``subagents`` choose the runs, as in :func:`search_index`, and
+    so does ``allow_older``: its citations are renumbered at the rebuild.
     """
     parsed = parse_ref(ref)
     if parsed is None:
@@ -1799,7 +1805,7 @@ def refs_for(
             raise SessionIndexError(f"unknown action {min_action!r} (valid: {valid})")
         min_rank = ACTION_RANK[min_action]
 
-    with closing(open_reader(path, allow_older=True)) as conn:
+    with closing(open_reader(path, allow_older=allow_older)) as conn:
         # Only explicit head provenance may associate a push with this PR.
         # Checkout output names a local branch, not its remote repository.
         branch_repos: set[tuple[str, str]] = set()
@@ -1911,8 +1917,13 @@ def refs_of(
     path: Path | None = None,
     min_action: str | None = None,
     since: str | None = None,
+    allow_older: bool = False,
 ) -> list[SessionRefHit]:
-    """Return every GitHub ref touched by *session* (session_id or path)."""
+    """Return every GitHub ref touched by *session* (session_id or path).
+
+    ``allow_older`` serves an older readable index; its citations are renumbered
+    at the rebuild, as for :func:`search_index`.
+    """
     min_rank = 0
     if min_action is not None:
         if min_action not in ACTION_RANK:
@@ -1920,7 +1931,7 @@ def refs_of(
             raise SessionIndexError(f"unknown action {min_action!r} (valid: {valid})")
         min_rank = ACTION_RANK[min_action]
 
-    with closing(open_reader(path, allow_older=True)) as conn:
+    with closing(open_reader(path, allow_older=allow_older)) as conn:
         skey, sid, _ = _resolve_session(conn, session)
         spath = conn.execute("SELECT path FROM sessions WHERE key = ?", (skey,)).fetchone()[0]
         prefix = _session_citation_prefix(conn, skey, sid, spath)
