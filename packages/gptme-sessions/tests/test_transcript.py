@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 
 from gptme_sessions.transcript import (
+    parse_gptme_toolcalls,
     NormalizedMessage,
     TRANSCRIPT_SCHEMA_VERSION,
     _normalize_cc,
@@ -448,6 +450,38 @@ class TestNormalizeGptme:
         assert "printf" in (tool_msgs[0].tool_input or {}).get("content", "")
         results = [m for m in norm if m.role == "tool_result"]
         assert len(results) == 1
+
+    @pytest.mark.parametrize(
+        ("call", "expected"),
+        [
+            (
+                '<patch args="src/a b.py">\nold &lt; new\n</patch>',
+                ("patch", {"path": "src/a b.py", "content": "old < new"}),
+            ),
+            (
+                "<save path='x &amp; y.md'>text</save>",
+                ("save", {"path": "x & y.md", "content": "text"}),
+            ),
+            (
+                '<read args="a.py 1-20"></read>',
+                ("read", {"args": ["a.py", "1-20"], "content": ""}),
+            ),
+            (
+                "<shell>make &amp;&amp; echo ok</shell>",
+                ("shell", {"content": "make && echo ok"}),
+            ),
+        ],
+    )
+    def test_xml_call_arguments(self, call, expected):
+        """gptme reads attributes as arguments and decodes entities."""
+        invoke = re.sub(r"^<(\w+)(.*)</\w+>$", r'<invoke name="\1"\2</invoke>', call, flags=re.S)
+        for content in (
+            f"<tool-use>\n{call}\n</tool-use>",
+            f"<function_calls>\n{invoke}\n</function_calls>",
+        ):
+            [parsed] = parse_gptme_toolcalls(content)
+            assert (parsed["tool_name"], parsed["tool_input"]) == expected
+            assert content[parsed["start"] : parsed["end"]] == content
 
     def test_function_calls_multiple_invokes(self):
         """Each invoke keeps its own arguments, without leaking wrapper prose."""
