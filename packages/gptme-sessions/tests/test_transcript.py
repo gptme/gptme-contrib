@@ -546,6 +546,15 @@ class TestNormalizeGptme:
         assert (call["tool_name"], call["tool_input"]) == ("shell", {"content": "ls"})
         assert content[: call["start"]] == before
 
+    def test_mentioned_function_calls_tag_does_not_hide_the_calls(self):
+        prose = "Use a `<function_calls>` block.\n"
+        tool_use = "<tool-use><shell>ls</shell></tool-use>"
+        invoke = '<function_calls>Now: <invoke name="read">a</invoke></function_calls>'
+        content = f"{prose}{tool_use}\n{prose}{invoke}"
+        calls = parse_gptme_toolcalls(content)
+        assert [c["tool_name"] for c in calls] == ["shell", "read"]
+        assert [content[c["start"] : c["end"]] for c in calls] == [tool_use, invoke]
+
     def test_function_calls_multiple_invokes(self):
         """Each invoke keeps its own arguments, without leaking wrapper prose."""
         norm = _normalize_gptme(

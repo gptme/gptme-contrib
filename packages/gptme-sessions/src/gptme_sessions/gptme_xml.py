@@ -20,7 +20,9 @@ _ATTR_VALUE = re.compile(r"""=\s*(?:"([^"]*)"|'([^']*)')""")
 # a CDATA section are text.
 _BLOCK = re.compile(
     r"<!--.*?-->|<!\[CDATA\[.*?\]\]>|(?P<tool_use><tool-use>)"
-    r"|<function_calls>(?P<invokes>.*?)</function_calls>",
+    # Another opening tag before the first <invoke>: prose only mentions this one.
+    r"|<function_calls>(?P<invokes>(?:(?!<invoke\s|<function_calls>|<tool-use>).)*<invoke\s.*?)"
+    r"</function_calls>",
     re.DOTALL,
 )
 # A CDATA section may hold a closing tag, so it is skipped as a whole.
