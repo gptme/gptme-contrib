@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from .agy import agy_model, agy_session_id
 from .cc_usage import token_counter
+from .codex_legacy import project_legacy_record, record_datetime
 from .codex_results import decode_codex_result
 from .discovery import (
     extract_project,
@@ -979,44 +980,9 @@ def _normalize_codex(
     last_total_usage: dict | None = None
 
     for record in msgs:
+        record = project_legacy_record(record)
         rec_type = record.get("type", "")
-        # Legacy Codex logs used the same message/tool fields without the
-        # response_item envelope. Project them into the current normalizer.
-        if rec_type == "message" and "role" in record and "content" in record:
-            record = {**record, "payload": record}
-            rec_type = "response_item"
-        elif rec_type == "tool_call":
-            record = {
-                **record,
-                "payload": {
-                    "type": "function_call",
-                    "name": record.get("name", "unknown"),
-                    "arguments": record.get("input", {}),
-                    "call_id": record.get("call_id") or record.get("id"),
-                },
-            }
-            rec_type = "response_item"
-        elif rec_type == "tool_result":
-            record = {
-                **record,
-                "payload": {
-                    "type": "function_call_output",
-                    "output": record.get("output", ""),
-                    "call_id": record.get("call_id") or record.get("id"),
-                },
-            }
-            rec_type = "response_item"
-
-        raw_ts = record.get("timestamp", "")
-        if isinstance(raw_ts, (int, float)):
-            # The legacy flat format accepted epoch seconds or milliseconds.
-            try:
-                seconds = raw_ts / 1000 if raw_ts > 1e12 else raw_ts
-                ts = _ts_str(datetime.fromtimestamp(seconds, timezone.utc))
-            except (ValueError, OverflowError, OSError):
-                ts = None
-        else:
-            ts = _ts_str(_parse_timestamp(raw_ts)) if isinstance(raw_ts, str) else None
+        ts = _ts_str(record_datetime(record.get("timestamp", "")))
 
         if rec_type in ("session_meta", "turn_context"):
             payload = record.get("payload") or {}
