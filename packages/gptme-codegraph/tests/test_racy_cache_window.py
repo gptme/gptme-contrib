@@ -21,7 +21,7 @@ NEW = "def new_name():\n    return 1\n"
 
 def _edit_in_place_same_tick(path: Path) -> None:
     before = path.stat().st_mtime_ns
-    with open(path, "r+") as fh:
+    with open(path, "r+", encoding="utf-8") as fh:
         fh.seek(0)
         fh.write(NEW)
     os.utime(path, ns=(before, before))
@@ -186,7 +186,7 @@ class TestSqliteIndexRacyWindow:
         cache.save(core.build_index(project))
         src = project / "a.py"
         before = src.stat().st_mtime
-        with open(src, "a") as fh:
+        with open(src, "a", encoding="utf-8") as fh:
             fh.write("\ndef extra():\n    return 2\n")
         os.utime(src, (before, before))
         assert not cache.is_fresh()

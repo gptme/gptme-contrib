@@ -1361,7 +1361,7 @@ def test_post_session_nonzero_tool_calls_still_drops_caller_deliverables(tmp_pat
     }
     concurrent_sha = "deadbeef" + "01234567" * 4
     with patch.object(_post_session_mod, "extract_from_path", return_value=fake_signals):
-        with caplog.at_level(logging.WARNING, logger="gptme_sessions.post_session"):
+        with caplog.at_level(logging.WARNING, logger="gptme_session_records.post_session"):
             result = post_session(
                 store=store,
                 harness="codex",
@@ -1401,7 +1401,7 @@ def test_post_session_trajectory_empty_deliverables_keeps_caller_when_productive
     }
     caller_sha = "abc1234567890abcdef1234567890abcdef1234"
     with patch.object(_post_session_mod, "extract_from_path", return_value=fake_signals):
-        with caplog.at_level(logging.WARNING, logger="gptme_sessions.post_session"):
+        with caplog.at_level(logging.WARNING, logger="gptme_session_records.post_session"):
             result = post_session(
                 store=store,
                 harness="gptme",

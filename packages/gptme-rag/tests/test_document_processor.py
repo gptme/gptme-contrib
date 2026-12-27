@@ -120,7 +120,7 @@ def test_large_file_streaming():
     with tempfile.TemporaryDirectory() as temp_dir:
         # Create a large test file
         file_path = Path(temp_dir) / "large.txt"
-        with open(file_path, "w") as f:
+        with open(file_path, "w", encoding="utf-8") as f:
             for i in range(1000):
                 f.write(f"This is line {i} of the test document.\n")
 

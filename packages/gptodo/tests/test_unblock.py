@@ -16,7 +16,7 @@ def create_task_file(tasks_dir: Path, name: str, metadata: dict, content: str = 
     """Create a task file for testing."""
     task_path = tasks_dir / f"{name}.md"
     post = frontmatter.Post(content=content, **metadata)
-    with open(task_path, "w") as f:
+    with open(task_path, "w", encoding="utf-8") as f:
         f.write(frontmatter.dumps(post))
     return task_path
 

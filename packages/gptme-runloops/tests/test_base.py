@@ -310,6 +310,10 @@ def test_backoff_corrupted_state_file():
         run = TestRunLoop(workspace, "test")
         # Write corrupted JSON
         run._backoff_state_file.write_text("not valid json{{")
+        assert run._load_backoff_state() == {}
+        run._backoff_state_file.write_bytes(b'{"hash1": 1\xff')
+        assert run._load_backoff_state() == {}
+        run._backoff_state_file.write_bytes(b"[]")
 
         # Should not raise, should return empty state
         state = run._load_backoff_state()

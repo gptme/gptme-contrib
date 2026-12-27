@@ -89,6 +89,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from gptme_sessions.trajectory import parse_trajectory_tail, read_trajectory_tail
+
 from gptme_runloops.merge_lifecycle import (
     ConvergenceVerdict,
     InstructionKind,
@@ -404,7 +406,6 @@ class RunItemConfig:
     agent_name: str = "Agent"
     operator_name: str = "the operator"
     twitter_handle: str = ""
-    forum_handle: str = ""
     peer_agents: str = "other agents"
     agent_msg_policy_note: str = ""
 
@@ -547,7 +548,6 @@ class RunItemConfig:
             agent_name=self.agent_name,
             operator_name=self.operator_name,
             twitter_handle=self.twitter_handle,
-            forum_handle=self.forum_handle,
             peer_agents=self.peer_agents,
             agent_msg_policy_note=self.agent_msg_policy_note,
             poll_budget_sec=self.poll_budget_sec,
@@ -2347,31 +2347,6 @@ BACKEND_MODEL_UNAVAIL_MARKERS: tuple[str, ...] = (
 )
 
 
-def _parse_jsonl_records(text: str) -> list[dict] | None:
-    """Return the JSON objects in a JSONL ``text`` tail, or ``None`` if it is not JSONL.
-
-    A gptme trajectory is one JSON object per line. Callers read only the last
-    few KiB, so the first line is usually a fragment cut mid-record; that
-    leading fragment is tolerated (and dropped). Any later unparseable line
-    means the text is a free-form log, not a trajectory.
-    """
-    lines = [line for line in text.split("\n") if line.strip()]
-    if not lines:
-        return None
-    records: list[dict] = []
-    for index, line in enumerate(lines):
-        try:
-            record = json.loads(line)
-        except ValueError:
-            if index == 0:
-                continue
-            return None
-        if not isinstance(record, dict):
-            return None
-        records.append(record)
-    return records or None
-
-
 def _terminal_error_evidence(records: list[dict]) -> str:
     """Text from the trajectory records that are gptme's own terminal-error events.
 
@@ -2425,7 +2400,7 @@ def _classify_backend_error_text(text: str, backend: str) -> str | None:
     is valid as a JSONL field fragment.
     """
     if backend.replace("-", "_") == "gptme":
-        records = _parse_jsonl_records(text)
+        records = parse_trajectory_tail(text)
         if records is not None:
             text = _terminal_error_evidence(records)
             if not text:
@@ -2505,29 +2480,12 @@ def _inspect_gptme_failure(
     if traj_path is None or not traj_path.is_file():
         return None
     try:
-        with traj_path.open("rb") as fh:
-            fh.seek(0, 2)
-            start = max(0, fh.tell() - 4096)
-            fh.seek(start)
-            chunks = [fh.read()]
-            # Expand back to a record boundary: provider error bodies can be
-            # longer than 4 KiB, but their structured metadata must survive.
-            while start:
-                previous = max(0, start - 4096)
-                fh.seek(previous)
-                prefix = fh.read(start - previous)
-                if b"\n" in prefix:
-                    chunks.append(prefix.rsplit(b"\n", 1)[-1])
-                    break
-                chunks.append(prefix)
-                start = previous
-            tail = b"".join(reversed(chunks)).decode("utf-8", errors="replace")
+        records = read_trajectory_tail(traj_path)
     except OSError:
         return None
     # This input is known to be a trajectory, even when the entire tail is
     # one incomplete record. Never let an unparseable tool-output fragment
     # fall back to the free-form provider-error scan.
-    records = _parse_jsonl_records(tail)
     evidence = _terminal_error_evidence(records or [])
     result = _classify_backend_error_markers(evidence, "gptme") if evidence else None
     if result:

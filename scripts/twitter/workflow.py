@@ -227,7 +227,7 @@ def save_to_cache(
         "thread_context_backfilled": context_backfilled,
     }
 
-    with open(cache_path, "w") as f:
+    with open(cache_path, "w", encoding="utf-8") as f:
         json.dump(cache_data, f, indent=2)
 
     console.print(f"[blue]Cached results for tweet {tweet_id}")
@@ -238,7 +238,7 @@ def load_from_cache(tweet_id: str) -> Tuple[dict | None, dict | None]:
     cache_path = get_cache_path(tweet_id)
     if not cache_path.exists():
         return None, None
-    with open(cache_path) as f:
+    with open(cache_path, encoding="utf-8") as f:
         cache_data = json.load(f)
     return cache_data.get("evaluation"), cache_data.get("response")
 
@@ -248,7 +248,7 @@ def load_cached_thread_context(tweet_id: str) -> list[dict] | None:
     cache_path = get_cache_path(tweet_id)
     if not cache_path.exists():
         return None
-    with open(cache_path) as f:
+    with open(cache_path, encoding="utf-8") as f:
         thread_context = json.load(f).get("thread_context")
     return thread_context if isinstance(thread_context, list) else None
 
@@ -258,7 +258,11 @@ def cached_context_was_backfilled(tweet_id: str) -> bool:
     cache_path = get_cache_path(tweet_id)
     if not cache_path.exists():
         return False
-    return bool(json.loads(cache_path.read_text()).get("thread_context_backfilled"))
+    return bool(
+        json.loads(cache_path.read_text(encoding="utf-8")).get(
+            "thread_context_backfilled"
+        )
+    )
 
 
 def _list_draft_files(directory: Path) -> List[Path]:
@@ -468,7 +472,7 @@ class TweetDraft:
         if path.suffix == ".md":
             data = self.to_dict()
             body = data.pop("text", "").strip()
-            with path.open("w") as f:
+            with path.open("w", encoding="utf-8") as f:
                 f.write("---\n")
                 yaml.safe_dump(data, f, sort_keys=False)
                 f.write("---\n")
@@ -478,13 +482,13 @@ class TweetDraft:
                     f.write("\n")
             return
 
-        with path.open("w") as f:
+        with path.open("w", encoding="utf-8") as f:
             yaml.safe_dump(self.to_dict(), f, sort_keys=False)
 
     @classmethod
     def load(cls, path: Path) -> "TweetDraft":
         """Load draft from file"""
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         frontmatter = (
             _parse_markdown_frontmatter(text) if path.suffix == ".md" else None
         )

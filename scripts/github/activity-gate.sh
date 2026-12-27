@@ -616,6 +616,13 @@ _fetch_pr_noncomment_actor_raw() {
         2>/dev/null
 }
 
+# Anyone can paste a review marker into a comment, so only the reviewer's own
+# comments carry state. Lowercase, for the jq comparisons.
+ai_review_login() {
+    printf '%s' "${AI_REVIEW_REVIEWER_LOGIN:-${BOT_USERNAME:-${AUTHOR:-}}}" \
+        | tr '[:upper:]' '[:lower:]'
+}
+
 # Check whether the last activity on a PR was from someone worth responding to.
 # Returns 0 (true) if actionable, 1 if it should be skipped.
 # Skips only two cases:
@@ -642,11 +649,14 @@ has_actionable_update() {
     # pushed since the review) does not count: the push is fresh activity
     # and the review sweep re-reviews the new head.
     local standing_findings
-    standing_findings=$(echo "$pr_data" | jq -r '
+    standing_findings=$(echo "$pr_data" | jq -r --arg me "$(ai_review_login)" '
+        def by_reviewer($me; $who):
+            ($who // "" | ascii_downcase) as $w
+            | $w == $me or $w == ($me | sub("\\[bot\\]$"; ""));
         (.headRefOid // "") as $head
-        | [ .comments[]? | (.body // "")
+        | [ .comments[]? | select(by_reviewer($me; .author.login)) | (.body // "")
             | select(any(split("\n")[]; startswith("<!-- bob-ai-review {")))
-            | (try (capture("<!-- bob-ai-review (?<j>\\{.*?\\}) -->"; "s").j
+            | (try (capture("<!-- bob-ai-review (?<j>\\{.*?\\}) -->"; "gs").j
                     | fromjson) catch empty) ]
         | last
         | if . == null then "no"
@@ -1416,7 +1426,9 @@ ai_review_verdict() {
     local repo=$1 pr_number=$2 head_sha=$3
     local marker
     marker=$(fetch_issue_comments_json "$repo" "$pr_number" \
-        | jq -r '[.[] | .body // "" | capture("<!-- bob-ai-review (?<j>\\{[^>]*\\}) -->").j] | last // empty' \
+        | jq -r --arg me "$(ai_review_login)" '[.[]
+            | select((.user.login // "" | ascii_downcase) == $me)
+            | .body // "" | capture("<!-- bob-ai-review (?<j>\\{.*?\\}) -->"; "gs").j] | last // empty' \
         2>/dev/null || true)
     [ -z "$marker" ] && { echo "none"; return 0; }
 

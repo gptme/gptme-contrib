@@ -250,7 +250,7 @@ def _git_spy(tmp_path: Path) -> tuple[str, Path]:
 
 
 def _git_subcommands(log: Path) -> set[str]:
-    return set(log.read_text().split()) if log.exists() else set()
+    return set(log.read_text(encoding="utf-8").split()) if log.exists() else set()
 
 
 def _local_state(clone: Path) -> tuple[str, str, str]:

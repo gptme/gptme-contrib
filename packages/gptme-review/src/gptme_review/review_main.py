@@ -10,7 +10,6 @@ same scope as the writer's.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import subprocess
 import sys
@@ -19,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import cast
 
-from gptme_review import lifecycle
+from gptme_review import lifecycle, marker_store
 from gptme_review.shard import Shard
 from gptme_review.suppressions import merge_suppressions
 from gptme_review.sweep_outcome import (
@@ -296,6 +295,32 @@ def review_main(
             )
             return int(_io.EXIT_DEFERRED)
         return _review_locked(args, ap)
+
+
+def _wait_until_readable(args: argparse.Namespace) -> None:
+    """Wait out a refused comment read, so a finished review is not dropped.
+
+    The usual cause is the REST quota breaker, which reopens with its window.
+    Runs before the head check: a push during the wait must still refuse the
+    verdict. When the waits or the run's deadline are used up, publication
+    itself reports the refusal.
+    """
+    for delay in (30.0, 60.0, 120.0, 240.0):
+        try:
+            _io.find_marker_comment(args.repo, args.number, cleanup=False)
+            return
+        except _io.ReviewError as exc:
+            refusal = exc
+        try:
+            delay = args.deadline.cap(delay, "publication")
+        except _io.ReviewDeadlineExceeded:
+            return
+        print(
+            f"warning: {refusal}; keeping the finished review, "
+            f"retrying in {delay:.0f}s",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
 
 
 def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
@@ -1503,9 +1528,10 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
                 # only ``default_io`` supplies; a custom host namespace
                 # would otherwise raise AttributeError mid-publish.
                 f"<!-- {_io.MARKER_NAMESPACE}-fp "
-                f"{json.dumps(_io.suppression_entry(f))} -->\n"
+                f"{marker_store.state_json(_io.suppression_entry(f))} -->\n"
                 f"{_io.SEVERITY_ICON.get(sev, '•')} **{sev}** — "
-                f"{f['body']}{consensus}"
+                f"{marker_store.defuse_markers(f['body'], _io.MARKER_NAMESPACE)}"
+                f"{consensus}"
             )
             if "line" not in target:
                 # A finding GitHub will not accept a line anchor for still
@@ -1703,6 +1729,9 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
             # A file-level thread carries no ``line`` (see thread_attachment);
             # indexing it unconditionally aborts the preview with KeyError.
             print(f"  {c['path']}:{c.get('line', 'file-level')} — {c['body'][:100]}")
+
+    if not args.dry_run:
+        _wait_until_readable(args)
 
     # The review above can run for tens of minutes (agent engine). Re-check the
     # PR's head right before publishing: if a fixup landed while we were

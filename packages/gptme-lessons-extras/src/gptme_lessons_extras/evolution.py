@@ -217,7 +217,7 @@ class EvolutionTracker:
         if not path.exists():
             return None
 
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
         return LessonHistory.from_dict(data)
 
@@ -261,7 +261,7 @@ class EvolutionTracker:
         if not path.exists():
             return []
 
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
         return [RefinementSuggestion.from_dict(r) for r in data]
 
@@ -405,7 +405,7 @@ def main():
 
     if command == "init":
         lesson_id, agent_id, content_file = sys.argv[2:5]
-        with open(content_file) as f:
+        with open(content_file, encoding="utf-8") as f:
             content = f.read()
         try:
             history = tracker.initialize_lesson(lesson_id, agent_id, content)
@@ -419,7 +419,7 @@ def main():
 
     elif command == "track":
         lesson_id, agent_id, changes, content_file = sys.argv[2:6]
-        with open(content_file) as f:
+        with open(content_file, encoding="utf-8") as f:
             content = f.read()
         version = tracker.track_change(lesson_id, agent_id, changes, content)
         print(f"Tracked change to {lesson_id}")

@@ -247,7 +247,7 @@ def _codex_side_effect(thread_id: str, text: str, returncode: int = 0):
     def fake_run(cmd, **kwargs):
         out = Path(cmd[cmd.index("-o") + 1])
         if text:
-            out.write_text(text + "\n")
+            out.write_text(text + "\n", encoding="utf-8")
         events = [
             {"type": "thread.started", "thread_id": thread_id},
             {"type": "turn.completed", "usage": {}},

@@ -905,7 +905,7 @@ def test_safe_commit_rechecks_dirty_worktree_after_waiting_for_lock(git_repo: Pa
     # Hold the lock in-process via fcntl.flock so there is no subprocess-startup
     # race (bash -lc login shells can take >200ms on CI to reach the flock call).
     lockfile_path = git_repo / ".git" / "commit.lock"
-    lock_fd = open(lockfile_path, "w")
+    lock_fd = open(lockfile_path, "w", encoding="utf-8")
     fcntl.flock(lock_fd, fcntl.LOCK_EX)
     try:
         commit_proc = subprocess.Popen(

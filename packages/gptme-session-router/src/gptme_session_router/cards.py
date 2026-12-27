@@ -170,7 +170,9 @@ def digest(path: str, budget: int = DIGEST_BUDGET) -> str:
 
 def load_card(session_id: str) -> dict | None:
     try:
-        data: dict = json.loads((cards_dir() / f"{session_id}.json").read_text())
+        data: dict = json.loads(
+            (cards_dir() / f"{session_id}.json").read_text(encoding="utf-8")
+        )
         return data
     except (OSError, ValueError):
         return None

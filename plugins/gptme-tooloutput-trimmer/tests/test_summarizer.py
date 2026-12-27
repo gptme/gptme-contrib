@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ if _plugin_src not in sys.path:
 
 import pytest  # noqa: E402
 from tooloutput_trimmer.hooks.summarizer import (  # noqa: E402
+    SUMMARIZED_STUB,
     _build_summarization_context,
     _call_summarizer,
     _find_evictable_tool_output_indices,
@@ -610,3 +612,43 @@ def test_apply_summarization_cache_misses_when_tail_changes() -> None:
 
     # LLM should have been called twice: once for content_a, once for content_b
     assert len(calls) == 2, f"expected 2 LLM calls, got {len(calls)}"
+
+
+def test_apply_summarization_keeps_a_result_for_every_tool_call() -> None:
+    """A dropped result would leave its call unanswered, and gptme would tell the
+    model that a command which ran "may have been skipped or interrupted"."""
+    messages = [
+        _msg("user", "u0"),
+        _msg("assistant", "a0"),
+        _msg("system", _big_shell_output("old1"), call_id="call_1"),
+        _msg("system", _big_shell_output("old2"), call_id="call_2"),
+        _msg("system", _big_shell_output("old3"), call_id="call_3"),
+        _msg("assistant", "a1"),
+        _msg("user", "u1"),
+        _msg("assistant", "a2"),
+    ]
+
+    with (
+        patch(
+            "tooloutput_trimmer.hooks.summarizer._call_summarizer",
+            return_value="- Three commands ran",
+        ),
+        patch(
+            "tooloutput_trimmer.hooks.summarizer.get_config",
+            return_value=_make_config(summarize_enabled=True),
+        ),
+    ):
+        rewritten, did_summarize = apply_summarization(
+            messages, trimmer_config=_default_trimmer_config()
+        )
+
+    assert did_summarize
+    results = [m for m in rewritten if m.call_id]
+    assert [m.call_id for m in results] == ["call_1", "call_2", "call_3"]
+    assert results[0].content.startswith(SUMMARIZATION_MARKER)
+    assert [m.content for m in results[1:]] == [SUMMARIZED_STUB] * 2
+    # The stubs don't read as tool output, so a second pass leaves them alone even
+    # when the size limit is below their length.
+    tiny_limit = replace(_default_trimmer_config(), max_output_chars=1)
+    assert _find_evictable_tool_output_indices(messages, tiny_limit) == [2, 3, 4]
+    assert not _find_evictable_tool_output_indices(rewritten, tiny_limit)

@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 def _read_system_prompt(path: Path | None) -> str | None:
     """Return system prompt text when available."""
     if path and path.exists():
-        return path.read_text()
+        return path.read_text(encoding="utf-8")
     return None
 
 
@@ -260,7 +260,10 @@ class ClaudeCodeExecutor(Executor):
         cmd = ["claude", "-p", prompt, "--dangerously-skip-permissions"]
 
         if system_prompt_file and system_prompt_file.exists():
-            cmd += ["--append-system-prompt", system_prompt_file.read_text()]
+            cmd += [
+                "--append-system-prompt",
+                system_prompt_file.read_text(encoding="utf-8"),
+            ]
 
         if model:
             cmd += ["--model", model]

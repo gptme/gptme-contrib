@@ -13,6 +13,8 @@ write goes back to where it was read. Every other marker is a comment.
 
 from __future__ import annotations
 
+import json
+import re
 import subprocess
 from collections.abc import Callable, Mapping
 
@@ -23,8 +25,58 @@ REVIEW_STORE = "review"
 #: emptied. This text carries no marker, so the reader no longer sees it.
 RETIRED_REVIEW_BODY = "_Superseded duplicate of the AI review summary._"
 
+#: ``self-merge-check.py`` reads this namespace whatever the host is called.
+GATE_NAMESPACE = "bob-ai-review"
+
 Run = Callable[..., subprocess.CompletedProcess]
 GhJson = Callable[[list[str]], object]
+
+
+# A marker body mixes text we did not write (model prose, file paths, titles)
+# with the state the reviewer records. These three keep the two apart.
+def defuse_markers(text: str, namespace: str) -> str:
+    """Stop *text* from reading as a reviewer marker.
+
+    A zero-width space breaks the match for every reader, also inside a code
+    span, and the text still displays as written. Other HTML comments are left
+    alone, so quoted code can still be copied.
+    """
+    names = "|".join(map(re.escape, (namespace, GATE_NAMESPACE)))
+    return re.sub(rf"<!(?=--\s*(?:{names}))", "<!\u200b", text)
+
+
+def state_json(state: Mapping[str, object]) -> str:
+    """Marker JSON in which no string can open or close an HTML comment."""
+    text = json.dumps(dict(state))
+    return text.replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+def last_state_marker(
+    body: str, namespace: str
+) -> tuple[str, dict[str, object] | None] | None:
+    """The state marker the publisher appended, which is the last one in *body*.
+
+    Returns ``(kind, state)`` with ``kind`` ``""`` or ``"-publishing"``,
+    ``None`` when there is no marker, and ``state=None`` when the last one
+    cannot be read. JSON is consumed as a whole, so marker text inside a
+    string of a real marker is not taken for a marker of its own.
+    """
+    opening = re.compile(rf"<!-- {re.escape(namespace)}(-publishing)? (?=\{{)")
+    decoder = json.JSONDecoder()
+    found: tuple[str, dict[str, object] | None] | None = None
+    position = 0
+    while match := opening.search(body, position):
+        state: dict[str, object] | None = None
+        position = match.end()
+        try:
+            value, end = decoder.raw_decode(body, match.end())
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if isinstance(value, dict) and body.startswith(" -->", end):
+                state, position = value, end
+        found = (match.group(1) or "", state)
+    return found
 
 
 # PR comments are missing, rather than unreadable right now, only when issues are

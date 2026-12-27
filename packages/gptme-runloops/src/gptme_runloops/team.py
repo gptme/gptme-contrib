@@ -120,7 +120,7 @@ class TeamRun(BaseRunLoop):
         # Check for custom template
         template_file = self.workspace / "scripts/runs/team/team-prompt.txt"
         if template_file.exists():
-            return template_file.read_text()
+            return template_file.read_text(encoding="utf-8")
 
         # Use built-in template
         return TEAM_PROMPT_TEMPLATE.format(

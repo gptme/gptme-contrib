@@ -189,7 +189,7 @@ if [ "$BRANCH" = "master" ] || [ "$BRANCH" = "main" ]; then
     is_allowed=false
 
     # Check 1: Explicit allowlist patterns
-    for pattern in "${ALLOWED_PATTERNS[@]}"; do
+    for pattern in ${ALLOWED_PATTERNS[@]+"${ALLOWED_PATTERNS[@]}"}; do
         if [ -n "$pattern" ] && [[ "$REMOTE_URL" == *"$pattern"* ]]; then
             is_allowed=true
             break

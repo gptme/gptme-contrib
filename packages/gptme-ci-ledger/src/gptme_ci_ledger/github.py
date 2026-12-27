@@ -1,0 +1,268 @@
+"""The few GitHub API reads the ledger needs, through the ``gh`` command."""
+
+from __future__ import annotations
+
+import fnmatch
+import io
+import json
+import re
+import subprocess
+import xml.etree.ElementTree as ET
+import zipfile
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+#: GitHub returns at most this many runs for one ``created`` range.
+MAX_RESULTS = 1000
+#: A pull request's artifact is written by its code, so don't unpack just anything.
+MAX_JUNIT_BYTES = 50_000_000
+
+_RUN_FIELDS = (
+    "{id, path, event, head_branch, head_sha, status, conclusion, run_attempt, "
+    "created_at, updated_at, tree: .head_commit.tree_id, "
+    "head_repo: .head_repository.full_name}"
+)
+_PRS = """
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 50, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number isDraft createdAt updatedAt mergedAt headRefName
+        headRepository { nameWithOwner }
+        timelineItems(last: 60, itemTypes: [READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
+          nodes {
+            __typename
+            ... on ReadyForReviewEvent { createdAt }
+            ... on ConvertToDraftEvent { createdAt }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+class ApiError(RuntimeError):
+    pass
+
+
+class QuotaError(ApiError):
+    """The account's calls for this hour are used up."""
+
+
+def iso(when: datetime) -> str:
+    return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_time(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _gh(*args: str) -> bytes:
+    try:
+        result = subprocess.run(["gh", "api", *args], capture_output=True, timeout=90)
+    except subprocess.TimeoutExpired as exc:
+        raise ApiError(f"gh api {args[0]}: timed out") from exc
+    if result.returncode:
+        error = result.stderr.decode("utf-8", "replace").strip()[:300]
+        # Newer versions of gh refuse a coloured log without this flag, older ones
+        # don't know it.
+        flag = "--allow-escape-sequences"
+        if flag in error and flag not in args:
+            return _gh(*args, flag)
+        if "rate limit" in error.lower():
+            raise QuotaError(f"gh api {args[0]}: {error}")
+        raise ApiError(f"gh api {args[0]}: {error}")
+    return result.stdout
+
+
+def default_branch(repo: str) -> str:
+    """The repository's default branch, not necessarily named master."""
+    return _gh(f"repos/{repo}", "--jq", ".default_branch").decode().strip()
+
+
+def calls_left() -> int:
+    """REST calls left this hour. Asking is free."""
+    return int(_gh("rate_limit", "--jq", ".resources.core.remaining"))
+
+
+def runs(repo: str, start: datetime, end: datetime) -> Iterator[dict[str, Any]]:
+    """Every workflow run created in the range, halving it where GitHub cuts off."""
+    base = f"repos/{repo}/actions/runs?created={iso(start)}..{iso(end)}&per_page=100"
+    page = 1
+    while True:
+        data = json.loads(
+            _gh(
+                f"{base}&page={page}",
+                "--jq",
+                "{total: .total_count, runs: [.workflow_runs[] | " + _RUN_FIELDS + "]}",
+            )
+        )
+        # Below a minute there is nothing left to halve.
+        if data["total"] >= MAX_RESULTS and end - start > timedelta(minutes=1):
+            middle = start + (end - start) / 2
+            yield from runs(repo, start, middle)
+            yield from runs(repo, middle, end)
+            return
+        yield from data["runs"]
+        if len(data["runs"]) < 100:
+            return
+        page += 1
+
+
+def run(repo: str, run_id: int) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(
+        _gh(f"repos/{repo}/actions/runs/{run_id}", "--jq", _RUN_FIELDS)
+    )
+    return data
+
+
+def jobs(repo: str, run_id: int) -> list[dict[str, Any]]:
+    """The jobs of every attempt of a run."""
+    found: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        batch = json.loads(
+            _gh(
+                f"repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=100&page={page}",
+                "--jq",
+                "[.jobs[] | {id, name, conclusion, started_at, completed_at, "
+                "runner_name, run_attempt}]",
+            )
+        )
+        found += batch
+        if len(batch) < 100:
+            return found
+        page += 1
+
+
+def pull_requests(repo: str, since: datetime) -> Iterator[dict[str, Any]]:
+    """Pull requests touched since then, with the times they were drafts."""
+    owner, name = repo.split("/")
+    after: list[str] = []
+    while True:
+        data = json.loads(
+            _gh(
+                "graphql",
+                "-f",
+                f"query={_PRS}",
+                "-f",
+                f"owner={owner}",
+                "-f",
+                f"name={name}",
+                *after,
+            )
+        )["data"]["repository"]["pullRequests"]
+        for node in data["nodes"]:
+            if parse_time(node["updatedAt"]) < since:
+                return
+            yield node
+        if not data["pageInfo"]["hasNextPage"]:
+            return
+        after = ["-f", f"after={data['pageInfo']['endCursor']}"]
+
+
+def budget(repo: str) -> float | None:
+    """``runner_minutes_per_merged_pr`` from the repository's own budget file."""
+    try:
+        raw = _gh(
+            f"repos/{repo}/contents/.github/ci-budget.json",
+            "-H",
+            "Accept: application/vnd.github.raw+json",
+        )
+    except ApiError as exc:
+        if "404" in str(exc):
+            return None
+        raise
+    try:
+        return float(json.loads(raw)["runner_minutes_per_merged_pr"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ApiError(f"{repo}: .github/ci-budget.json is not valid: {exc!r}") from exc
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_FAILED = (
+    # pytest summary, vitest, playwright
+    re.compile(r"(?:^|\s)FAILED (\S+?\.py::[^\s\[]+(?:\[.*?\](?= - |$))?)"),
+    re.compile(r"\sFAIL\s+(?:\|[^|]*\| )?(\S+\.(?:test|spec)\.[jt]sx?(?: > .+)?)$"),
+    re.compile(r"\s\d+\) (\[[^\]]+\] › \S+?\.[jt]sx?):\d+:\d+( › .+?)\s*─*$"),
+)
+
+
+def failed_tests(log: str) -> set[str]:
+    """The names of the tests a job log reports as failed."""
+    found = set()
+    for line in log.splitlines():
+        line = _ANSI.sub("", line).rstrip()
+        for pattern in _FAILED:
+            if match := pattern.search(line):
+                found.add("".join(match.groups()).strip()[:200])
+                break
+    return found
+
+
+def job_failures(repo: str, job_id: int) -> set[str]:
+    log = _gh(f"repos/{repo}/actions/jobs/{job_id}/logs")
+    return failed_tests(log.decode("utf-8", "replace"))
+
+
+def junit_times(xml: bytes) -> dict[str, float]:
+    """Seconds per test, keyed ``module::Class::test`` with a dotted module."""
+    times: dict[str, float] = {}
+    for case in ET.fromstring(xml).iter("testcase"):
+        # A skipped test did not run: it is no evidence that it passed.
+        if case.find("skipped") is not None:
+            continue
+        parts = case.get("classname", "").split(".")
+        # The module is the last part that names a test file; classes follow it.
+        cut = max(
+            (
+                i
+                for i, part in enumerate(parts)
+                if part.startswith("test_") or part.endswith("_test")
+            ),
+            default=len(parts) - 1,
+        )
+        name = "::".join(
+            [".".join(parts[: cut + 1]), *parts[cut + 1 :], case.get("name", "")]
+        )
+        times[name] = times.get(name, 0.0) + float(case.get("time") or 0)
+    return times
+
+
+def run_test_times(
+    repo: str, run_id: int, patterns: tuple[str, ...]
+) -> dict[str, float]:
+    """Seconds per test from the run's junit artifacts; empty when they are gone."""
+    listed: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        batch = json.loads(
+            _gh(
+                f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100&page={page}",
+                "--jq",
+                "[.artifacts[] | {id, name, expired}]",
+            )
+        )
+        listed += batch
+        if len(batch) < 100:
+            break
+        page += 1
+    times: dict[str, float] = {}
+    for artifact in listed:
+        if artifact["expired"] or not any(
+            fnmatch.fnmatch(artifact["name"], pattern) for pattern in patterns
+        ):
+            continue
+        blob = _gh(f"repos/{repo}/actions/artifacts/{artifact['id']}/zip")
+        with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+            for entry in archive.infolist():
+                name = entry.filename
+                # The artifact name was matched already; any report may be inside.
+                if name.endswith(".xml") and entry.file_size <= MAX_JUNIT_BYTES:
+                    for test, seconds in junit_times(archive.read(entry)).items():
+                        times[test] = times.get(test, 0.0) + seconds
+    return times

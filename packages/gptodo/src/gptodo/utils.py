@@ -2380,7 +2380,10 @@ def resolve_tasks(task_ids: List[str], tasks: List[TaskInfo], tasks_dir: Path) -
             task = next((t for t in tasks if t.name == task_id), None)
 
         if not task:
-            raise ValueError(f"Task not found: {task_id}")
+            from gptodo.hints import not_found_detail  # hints imports this module
+
+            detail = not_found_detail(task_id, tasks_dir)
+            raise ValueError(f"Task not found: {task_id}{detail}")
         matched_tasks.append(task)
 
     return matched_tasks
@@ -2622,7 +2625,7 @@ def load_cache(cache_path: Path) -> Dict[str, Any]:
     """Load existing cache or return empty dict."""
     if cache_path.exists():
         try:
-            with open(cache_path) as f:
+            with open(cache_path, encoding="utf-8") as f:
                 data = json.load(f)
                 return dict(data) if isinstance(data, dict) else {}
         except (OSError, json.JSONDecodeError):
@@ -2655,7 +2658,7 @@ def update_cache(
     lock_path = cache_path.with_name(f".{cache_path.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with open(lock_path, "a+") as lock_file:
+        with open(lock_path, "a+", encoding="utf-8") as lock_file:
             if _HAVE_FLOCK:
                 _fcntl.flock(lock_file, _fcntl.LOCK_EX)
             merged = load_cache(cache_path)
@@ -2679,7 +2682,7 @@ def save_cache(cache_path: Path, cache: Dict[str, Any]) -> None:
     lock_path = cache_path.with_name(f".{cache_path.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with open(lock_path, "a+") as lock_file:
+        with open(lock_path, "a+", encoding="utf-8") as lock_file:
             if _HAVE_FLOCK:
                 _fcntl.flock(lock_file, _fcntl.LOCK_EX)
             _write_cache_atomic(cache_path, cache)

@@ -272,6 +272,41 @@ class TestHMACStaleOnReclaim:
         ), "stale HMAC should be cleared on secretless reclaim"
         assert reclaimed.verified is False
 
+    @pytest.mark.parametrize(("first", "second"), [(240, 60), (60, 240)])
+    def test_renewal_keeps_the_later_expiry(
+        self, work: WorkClaimManager, first: int, second: int
+    ) -> None:
+        a = work.claim("agent-1", "task-a", ttl_minutes=first)
+        b = work.claim("agent-1", "task-a", ttl_minutes=second)
+        assert a and b and a.expires_at and b.expires_at
+        assert b.epoch == a.epoch
+        if first > second:
+            assert b.expires_at == a.expires_at
+        else:
+            assert b.expires_at > a.expires_at
+
+    def test_renewal_repairs_a_claim_without_expiry(
+        self, work: WorkClaimManager
+    ) -> None:
+        assert work.claim("agent-1", "task-a")
+        work.db.conn.execute("UPDATE work SET expires_at = NULL")
+        work.db.conn.commit()
+        renewed = work.claim("agent-1", "task-a", ttl_minutes=60)
+        assert renewed is not None
+        assert renewed.expires_at is not None
+        assert work.complete("agent-1", "task-a")
+
+    def test_shorter_renewal_with_secret_still_verifies(
+        self, work: WorkClaimManager
+    ) -> None:
+        secret = b"k"
+        assert work.claim("agent-1", "task-a", ttl_minutes=240, secret=secret)
+        assert work.claim("agent-1", "task-a", ttl_minutes=60, secret=secret)
+        row = work.db.conn.execute("SELECT * FROM work").fetchone()
+        assert row["hmac"] == work.compute_hmac(
+            "agent-1", "task-a", row["epoch"], row["expires_at"], secret
+        )
+
     def test_reclaim_with_secret_refreshes_hmac(self, work: WorkClaimManager) -> None:
         """Reclaiming with a secret computes a fresh HMAC over the new claim fields."""
         secret = b"mysecret"
@@ -650,7 +685,9 @@ def test_cli_work_claim_broken_stdout_keeps_the_descriptor(
     db = str(tmp_path / "coord.db")
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
-    stdout = open(write_fd, "w")  # owns write_fd, like an ordinary stream
+    stdout = open(
+        write_fd, "w", encoding="utf-8"
+    )  # owns write_fd, like an ordinary stream
     try:
         monkeypatch.setattr(sys, "stdout", stdout)
         assert main(["--db", db, "work-claim", "alice", "task"]) == 0
@@ -668,7 +705,7 @@ def test_cli_work_claim_error_with_unwritable_stderr_exits_2(
     """An unwritable stderr must not turn a claim error into an uncaught exit 1."""
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
-    broken_stderr = open(write_fd, "w", buffering=1)
+    broken_stderr = open(write_fd, "w", buffering=1, encoding="utf-8")
     try:
         monkeypatch.setattr(sys, "stderr", broken_stderr)
         assert (
@@ -679,7 +716,7 @@ def test_cli_work_claim_error_with_unwritable_stderr_exits_2(
         with contextlib.suppress(BrokenPipeError):
             broken_stderr.close()
 
-    closed_stderr = open(os.devnull, "w")
+    closed_stderr = open(os.devnull, "w", encoding="utf-8")
     closed_stderr.close()
     monkeypatch.setattr(sys, "stderr", closed_stderr)
     assert main(["--db", str(tmp_path), "work-claim", "alice", "task"]) == EXIT_ERROR
@@ -715,7 +752,7 @@ def test_cli_work_claim_denied_with_unwritable_stderr_exits_1(
 
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
-    broken_stderr = open(write_fd, "w", buffering=1)
+    broken_stderr = open(write_fd, "w", buffering=1, encoding="utf-8")
     try:
         monkeypatch.setattr(sys, "stderr", broken_stderr)
         assert main(["--db", db, "work-claim", "bob", "task"]) == 1
@@ -724,7 +761,7 @@ def test_cli_work_claim_denied_with_unwritable_stderr_exits_1(
         with contextlib.suppress(BrokenPipeError):
             broken_stderr.close()
 
-    closed_stderr = open(os.devnull, "w")
+    closed_stderr = open(os.devnull, "w", encoding="utf-8")
     closed_stderr.close()
     monkeypatch.setattr(sys, "stderr", closed_stderr)
     assert main(["--db", db, "work-claim", "bob", "task"]) == 1
@@ -752,3 +789,53 @@ def test_cli_work_claim_denied_closed_stderr_pipe_exits_1(tmp_path: Path) -> Non
         os.close(write_fd)
 
     assert (proc.returncode, proc.stdout) == (1, b"")
+
+
+@pytest.mark.parametrize("command", ["work-complete", "work-abandon"])
+def test_finishing_a_claim_exits_2_when_the_database_fails(
+    command: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Exit 1 means "you hold no active claim"; a broken database says nothing about that."""
+    db = tmp_path / "coord.db"
+    db.write_text("not a database" * 100)
+    assert main(["--db", str(db), command, "agent-a", "task-1"]) == EXIT_ERROR
+    err = capsys.readouterr().err
+    assert f"ERROR — {command} task-1 failed: DatabaseError" in err
+
+
+@pytest.mark.parametrize(
+    ("command", "status"),
+    [("work-complete", "completed"), ("work-abandon", "abandoned")],
+)
+def test_finishing_a_claim_succeeds_even_if_closing_the_database_fails(
+    command: str, status: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = str(tmp_path / "coord.db")
+    assert main(["--db", db, "work-claim", "agent-a", "task-1"]) == 0
+    with monkeypatch.context() as patch:
+
+        def fail_on_exit(self: CoordinationDB, *args: object) -> None:
+            raise OSError("disk I/O error")
+
+        patch.setattr(CoordinationDB, "__exit__", fail_on_exit)
+        assert main(["--db", db, command, "agent-a", "task-1"]) == 0
+    with CoordinationDB(db) as reopened:
+        claim = WorkClaimManager(reopened).get("task-1")
+    assert claim is not None and claim.status == status
+    # Nothing left to finish: still the plain "no active claim" exit.
+    assert main(["--db", db, command, "agent-a", "task-1"]) == 1
+
+
+@pytest.mark.parametrize("command", ["work-complete", "work-abandon"])
+def test_finishing_a_claim_with_a_closed_stdout_is_success(
+    command: str, tmp_path: Path
+) -> None:
+    db = str(tmp_path / "coord.db")
+    assert main(["--db", db, "work-claim", "agent-a", "task-1"]) == 0
+    code = "import sys; from gptme_coordination.cli import main; sys.stdout.close(); sys.exit(main())"
+    proc = subprocess.run(
+        [sys.executable, "-c", code, "--db", db, command, "agent-a", "task-1"],
+        capture_output=True,
+        timeout=60,
+    )
+    assert (proc.returncode, proc.stderr) == (0, b"")

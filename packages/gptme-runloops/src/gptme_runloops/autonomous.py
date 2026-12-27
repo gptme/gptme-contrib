@@ -25,7 +25,7 @@ def is_capable_backend(backend: str, model: str = "") -> bool:
 def self_review_hours_since_last(state_path: Path) -> float:
     """Return hours since the last self-review, or 999.0 if the state is absent/corrupt."""
     try:
-        with open(state_path) as f:
+        with open(state_path, encoding="utf-8") as f:
             ts = json.load(f).get("timestamp", "")
         dt = datetime.fromisoformat(ts)
         now = datetime.now(timezone.utc)
@@ -238,7 +238,7 @@ class AutonomousRun(BaseRunLoop):
 
         if template_file.exists():
             # Use existing template
-            return template_file.read_text()
+            return template_file.read_text(encoding="utf-8")
 
         # Get agent name from workspace config
         agent_name = get_agent_name(self.workspace)

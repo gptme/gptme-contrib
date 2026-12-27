@@ -57,7 +57,7 @@ or `backfill`); `weekly` with no dailies saved exits with an error.
 ## Install
 
 The package depends on other gptme-contrib workspace packages
-(`gptme-sessions`), so install it from a gptme-contrib checkout:
+(`gptme-sessions`, `gptme-session-records`), so install it from a gptme-contrib checkout:
 
 ```bash
 git clone https://github.com/gptme/gptme-contrib

@@ -337,6 +337,11 @@ def validate_schema(file: Path, *, collect_warnings: list[str] | None = None) ->
         text = file.read_text(encoding="utf-8-sig")
     except OSError as exc:
         return [f"Cannot read file: {exc}"]
+    except UnicodeDecodeError as exc:
+        line = exc.object.count(b"\n", 0, exc.start) + 1
+        return [
+            f"Not UTF-8 text (byte 0x{exc.object[exc.start]:02x} in line {line}); save it as UTF-8"
+        ]
 
     errors: list[str] = []
 

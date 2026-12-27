@@ -55,7 +55,7 @@ def _default_before_sleep(
 
         try:
             Path(log_path).parent.mkdir(parents=True, exist_ok=True)
-            with Path(log_path).open("a") as f:
+            with Path(log_path).open("a", encoding="utf-8") as f:
                 f.write(msg + "\n")
         except OSError:
             pass

@@ -50,7 +50,7 @@ class MarkdownCodeblockValidator:
     def validate_file(self, filepath: Path) -> bool:
         """Validate a single markdown file."""
         try:
-            content = filepath.read_text()
+            content = filepath.read_text(encoding="utf-8")
         except Exception as e:
             if self.verbose:
                 print(f"Error reading {filepath}: {e}")

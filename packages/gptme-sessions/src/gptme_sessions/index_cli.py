@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import click
@@ -64,6 +65,14 @@ def records_missing(exc: ModuleNotFoundError) -> bool:
     help="Index PATH (globs ok) instead of HARNESS's default log root; repeatable. "
     "Default roots follow env vars: " + ROOT_ENV_HELP,
 )
+@click.option(
+    "--archive",
+    "archives",
+    multiple=True,
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help="Directory of sealed bundles (from 'seal --out'); repeatable. A transcript that "
+    "left the disk but sits verified in a bundle stays searchable instead of being dropped",
+)
 @click.pass_context
 def index_command(
     ctx: click.Context,
@@ -71,11 +80,13 @@ def index_command(
     days: int | None,
     as_json: bool,
     root_specs: tuple[str, ...],
+    archives: tuple[Path, ...],
 ) -> None:
     """Build or update the full-text index over session transcripts.
 
-    Only new and changed transcripts are read. The index is a cache: it can be
-    deleted at any time and rebuilt from the transcripts.
+    Only new and changed transcripts are read. The index is a cache of the
+    transcripts on disk, except for archived sessions (see --archive): their
+    transcripts are gone, so a rebuild carries their rows across as they are.
     """
     try:
         roots = parse_root_specs(root_specs)
@@ -104,6 +115,7 @@ def index_command(
             days=days,
             roots=roots,
             records=records,
+            archives=archives,
             progress=progress,
         )
     except SessionIndexError as exc:
@@ -113,8 +125,16 @@ def index_command(
         return
     click.echo(
         f"{stats.discovered} sessions: {stats.indexed} indexed, {stats.unchanged} unchanged, "
-        f"{stats.failed} unreadable, {stats.removed} removed ({stats.seconds:.1f}s)"
+        f"{stats.failed} unreadable, {stats.removed} removed, "
+        f"{stats.archived} newly archived, {stats.reparsed} re-read from bundles "
+        f"({stats.seconds:.1f}s)"
     )
+    if stats.unverified:
+        click.echo(
+            f"{stats.unverified} sessions left the disk but their bundle could not be verified; "
+            "rows kept, checked again on the next run",
+            err=True,
+        )
     click.echo(f"Index: {session_index.default_index_path()}")
 
 

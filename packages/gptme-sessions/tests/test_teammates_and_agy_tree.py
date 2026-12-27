@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from gptme_session_records.comparison import compare_records
+from gptme_session_records.record import SessionRecord
 from gptme_sessions.signals import extract_from_path
 from gptme_sessions.subagent_summary import summarize_session_tree
 from gptme_sessions.transcript import (
@@ -429,6 +431,24 @@ def test_claude_teammates_cross_cwd_and_nested_subagent(tmp_path: Path) -> None:
     # Each teammate owns its own tokens (including its nested inline subagent).
     assert extract_from_path(tm_a_path)["usage"]["total_tokens"] == 240 + 40
     assert extract_from_path(tm_b_path)["usage"]["total_tokens"] == 360
+
+    # In a comparison the lead's run contains its teammates, each counted once.
+    records = [
+        SessionRecord(
+            session_id=path.stem,
+            harness="claude-code",
+            trajectory_path=str(path),
+            subagent_summary=result["subagent_summary"],
+            comparison_metrics=result["comparison_metrics"],
+        )
+        for path in (lead_path, tm_a_path, tm_b_path)
+        for result in [extract_from_path(path, comparison=True)]
+    ]
+    rows = compare_records(records, roll_up=True)
+    assert [row["session_id"] for row in rows] == [lead_path.stem]
+    assert rows[0]["subagent_count"] == 3
+    assert rows[0]["missing_subagent_count"] == 0
+    assert rows[0]["total_tokens"] == extracted["usage"]["total_tokens"] + 640
 
 
 def test_claude_teammates_resolved_after_config_cleanup_via_tool_use_result(

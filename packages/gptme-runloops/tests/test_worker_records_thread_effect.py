@@ -7,13 +7,16 @@ needs no reply, so the pre-fix ``derive_effect_signal`` could only read it as
 ``none``.
 """
 
+import json
 import subprocess
 
 from gptme_runloops.worker_records import (
     apply_pr_state_diff,
+    capture_pr_snapshot_json,
     derive_effect_signal,
     fetch_pr_snapshot,
     fetch_unresolved_thread_count,
+    parse_pr_snapshot,
 )
 
 HEAD = "a" * 40
@@ -220,3 +223,43 @@ def test_fetch_stops_on_pagination_failure():
         )
         is None
     )
+
+
+def _merge_signal(before: dict, after: dict) -> str:
+    """The effect signal between two live snapshots of an otherwise still PR."""
+
+    def snapshot(fields: dict) -> dict[str, str]:
+        pull = {
+            **fields,
+            "reviewThreads": {
+                "nodes": [],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            },
+        }
+        body = json.dumps({"data": {"repository": {"pullRequest": pull}}})
+        raw = capture_pr_snapshot_json(
+            "gptme/gptme", 7189, cwd=".", runner=_runner(body)
+        )
+        return parse_pr_snapshot(raw)
+
+    payload = apply_pr_state_diff({}, snapshot(before), snapshot(after))
+    return derive_effect_signal(payload)
+
+
+IDLE = {"isInMergeQueue": False, "autoMergeRequest": None}
+QUEUED = {"isInMergeQueue": True, "autoMergeRequest": None}
+AUTO = {"isInMergeQueue": False, "autoMergeRequest": {"enabledAt": "2026-12-25"}}
+
+
+def test_queuing_or_arming_a_merge_is_an_observed_effect():
+    """gptme/gptme#7189 was queued by its dispatch and recorded as no effect."""
+    assert _merge_signal(IDLE, QUEUED) == "observed"
+    assert _merge_signal(IDLE, AUTO) == "observed"
+
+
+def test_unchanged_dropped_or_unknown_queue_state_is_none():
+    assert _merge_signal(IDLE, IDLE) == "none"
+    assert _merge_signal(QUEUED, QUEUED) == "none"
+    assert _merge_signal(AUTO, QUEUED) == "none"
+    assert _merge_signal(QUEUED, IDLE) == "none"
+    assert _merge_signal({}, QUEUED) == "none"

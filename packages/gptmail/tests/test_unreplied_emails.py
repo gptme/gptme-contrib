@@ -47,7 +47,8 @@ def _write_email(
                 "",
                 "Body",
             ]
-        )
+        ),
+        encoding="utf-8",
     )
 
 
@@ -77,7 +78,7 @@ def _write_email_with_raw_date(
             "Body",
         ]
     )
-    path.write_text("\n".join(lines))
+    path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def _write_maildir_email(
@@ -115,7 +116,7 @@ def _write_maildir_email(
             body,
         ]
     )
-    path.write_text("\n".join(lines))
+    path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def test_get_unreplied_emails_sorts_oldest_first(
@@ -222,6 +223,7 @@ def test_get_unreplied_emails_returns_typed_records(agent: AgentEmail) -> None:
             sender="friend@example.com",
             date=expected_date,
             folder="archive",
+            path=archive / "typed-record.md",
         )
     ]
 
@@ -325,6 +327,7 @@ def test_process_unreplied_emails_exposes_optional_metadata(agent: AgentEmail) -
                 sender="friend@example.com",
                 date=expected_date,
                 folder="archive",
+                path=archive / "metadata-callback.md",
             ),
         )
     ]

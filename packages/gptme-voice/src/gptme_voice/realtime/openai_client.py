@@ -184,7 +184,7 @@ def _load_project_instructions(
             p = ws_path / name
             if p.is_file():
                 try:
-                    content = p.read_text()
+                    content = p.read_text(encoding="utf-8")
                     parts.append(f"# {p.name}\n{content}")
                     loaded.add(name)
                 except Exception as e:
@@ -197,7 +197,7 @@ def _load_project_instructions(
         for p in sorted(ws_path.glob(file_pattern)):
             if p.is_file():
                 try:
-                    content = p.read_text()
+                    content = p.read_text(encoding="utf-8")
                     parts.append(f"# {p.name}\n{content}")
                     loaded.add(file_pattern)
                 except Exception as e:

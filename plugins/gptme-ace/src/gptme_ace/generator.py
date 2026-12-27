@@ -284,7 +284,7 @@ class TrajectoryParser:
 
     def __init__(self, log_path: Path):
         self.log_path = log_path
-        self.content = log_path.read_text()
+        self.content = log_path.read_text(encoding="utf-8")
         self.session_id = self._extract_session_id()
 
     def _extract_session_id(self) -> str:
@@ -619,7 +619,7 @@ def analyze(
             for insight in insights
         ]
 
-        output_file.write_text(json.dumps(insights_data, indent=2))
+        output_file.write_text(json.dumps(insights_data, indent=2), encoding="utf-8")
         click.echo(f"\nInsights saved to: {output_file}")
 
 

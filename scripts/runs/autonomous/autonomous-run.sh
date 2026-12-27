@@ -205,7 +205,9 @@ EOF
 
 # Run gptme with the autonomous prompt (with timeout)
 log "Starting gptme session..."
-timeout "$SCRIPT_TIMEOUT" gptme --non-interactive "$PROMPT_FILE" 2>&1 || EXIT_CODE=$?
+# The @ makes gptme put the file's text into the message. Without it, gptme 0.36
+# and later send only the file's name.
+timeout "$SCRIPT_TIMEOUT" gptme --non-interactive "@$PROMPT_FILE" 2>&1 || EXIT_CODE=$?
 EXIT_CODE=${EXIT_CODE:-0}
 
 # Check exit status

@@ -20,6 +20,17 @@ from typing import Literal, overload
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "github" / "greptile-helper.sh"
 
+
+def host_env() -> dict[str, str]:
+    """The host environment without the helper's own settings, which an agent's shell may export."""
+    ours = ("GREPTILE_", "MAX_RE_TRIGGERS", "MAX_TOTAL_TRIGGERS")
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(ours) and not k.endswith("_GRACE_SECONDS")
+    }
+
+
 # Fake gh stub: returns raw API data, applies --jq via real jq binary.
 FAKE_GH = r'''#!/usr/bin/env python3
 """Fake gh CLI that returns raw GitHub API responses and applies --jq via jq."""
@@ -319,7 +330,7 @@ def _run_helper(
             (tmp_path / f"greptile-trigger-ts-{_pr_hash(repo, pr_number)}.txt").mkdir()
 
         gh_log = tmp_path / "gh-log.json"
-        env = os.environ.copy()
+        env = host_env()
         env["GH_FIXTURE"] = str(fixture_path)
         env["GH_LOG"] = str(gh_log)
         env["GITHUB_AUTHOR"] = "test-user"
@@ -1851,7 +1862,11 @@ def _sha_mismatch_fixture() -> dict:
 def _calls(path: Path) -> list[list[str]]:
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line]
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line
+    ]
 
 
 def _rest_commit_calls(calls: list[list[str]]) -> list[list[str]]:
@@ -2359,7 +2374,7 @@ def _minimize_fixture() -> dict[str, object]:
 
 def _minimized_ids(calls_path: Path) -> list[str]:
     ids = []
-    for line in calls_path.read_text().splitlines():
+    for line in calls_path.read_text(encoding="utf-8").splitlines():
         argv = json.loads(line)
         if argv[:2] == ["api", "graphql"] and any("minimizeComment" in a for a in argv):
             ids += [a.split("=", 1)[1] for a in argv if a.startswith("id=")]

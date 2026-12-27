@@ -28,7 +28,8 @@ PAST = "2020-01-01T00:00:00+00:00"
 def _write(path: Path, waiting_for: str) -> Path:
     path.write_text(
         "---\nstate: waiting\ncreated: 2026-11-01T00:00:00+00:00\n"
-        f"waiting_since: '2026-11-02T00:00:00+00:00'\nwaiting_for:\n{waiting_for}---\n# t\n"
+        f"waiting_since: '2026-11-02T00:00:00+00:00'\nwaiting_for:\n{waiting_for}---\n# t\n",
+        encoding="utf-8",
     )
     return path
 

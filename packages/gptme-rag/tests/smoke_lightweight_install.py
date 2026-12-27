@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory() as directory:
     root = Path(__file__).resolve().parents[3]
     hook = workspace / "match-lessons.py"
     hook.write_bytes((root / "scripts/claude-code-hooks/match-lessons.py").read_bytes())
-    for helper in ("shell_match_text.py", "transcript_window.py"):
+    for helper in ("shell_match_text.py", "transcript_window.py", "lesson_pointer.py"):
         (workspace / helper).write_bytes((root / "scripts/claude-code-hooks" / helper).read_bytes())
     env = os.environ.copy()
     for name in ("PYTHONPATH", "VIRTUAL_ENV", "HOLDOUT_LESSONS", "GPTME_CURRENT_REPO"):

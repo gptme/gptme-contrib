@@ -337,7 +337,7 @@ def _inbox_publish_lock(inbox: Path) -> Iterator[None]:
     The lock file keeps its historical reply-fence name so receivers running
     an older gptmail still exclude each other during an upgrade.
     """
-    with open(inbox / (REPLY_FENCES_FILE + ".lock"), "a") as lock:
+    with open(inbox / (REPLY_FENCES_FILE + ".lock"), "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 

@@ -60,7 +60,9 @@ async def main():
             "BatchMode=yes",
             "--",
             args.ssh,
-            shlex.join(["bash", "-c", script.read_text(), "run.sh", *flags]),
+            shlex.join(
+                ["bash", "-c", script.read_text(encoding="utf-8"), "run.sh", *flags]
+            ),
         ]
     else:
         cmd = [str(script), *flags]

@@ -282,11 +282,11 @@ def _locked_state(state_file: Path) -> Iterator[dict[str, Any]]:
     state_file = Path(os.path.realpath(state_file))
     state_file.parent.mkdir(parents=True, exist_ok=True)
     lock_path = state_file.with_name(state_file.name + ".lock")
-    with open(lock_path, "w") as lock_file:
+    with open(lock_path, "w", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
         try:
             try:
-                raw = state_file.read_text(errors="replace")
+                raw = state_file.read_text(errors="replace", encoding="utf-8")
             except OSError:
                 raw = ""
             try:

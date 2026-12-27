@@ -145,6 +145,12 @@ def get_summarizer_config() -> SummarizerConfig:
     )
 
 
+# Must not start with a tool-output prefix, or a later pass would evict it again.
+SUMMARIZED_STUB = (
+    "[Tool ran; its output is part of the summary of previous tool outputs]"
+)
+
+
 def _find_evictable_tool_output_indices(
     messages: list[Message],
     trimmer_config: TrimmerConfig,
@@ -309,15 +315,18 @@ def apply_summarization(
     summary_content = f"{SUMMARIZATION_MARKER}\n{summary}"
     summary_msg = messages[recent_evicted[0]].replace(content=summary_content)
 
-    # Rebuild message list: replace the first evicted position with summary,
-    # remove the rest
+    # Rebuild message list: replace the first evicted position with summary and
+    # remove the rest. A result that answers a native tool call stays as a stub:
+    # its call is still in the log, and without a result gptme tells the model
+    # that the call was skipped or interrupted.
     evicted_set = set(recent_evicted)
     rewritten: list[Message] = []
     for idx, msg in enumerate(messages):
         if idx == recent_evicted[0]:
             rewritten.append(summary_msg)
         elif idx in evicted_set:
-            continue  # skip other evicted positions
+            if msg.call_id:
+                rewritten.append(msg.replace(content=SUMMARIZED_STUB))
         else:
             rewritten.append(msg)
 

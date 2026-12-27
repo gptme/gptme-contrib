@@ -33,6 +33,11 @@ class TestGetAgentName:
         (tmp_path / "gptme.toml").write_text("this is: not valid [[TOML\n")
         assert get_agent_name(tmp_path) == "Agent"
 
+    def test_falls_back_on_non_utf8_toml(self, tmp_path):
+        """Returns 'Agent' when gptme.toml was saved as Latin-1."""
+        (tmp_path / "gptme.toml").write_bytes(b'[agent]\nname = "Bj\xf6rn"\n')
+        assert get_agent_name(tmp_path) == "Agent"
+
     def test_ignores_non_string_name(self, tmp_path):
         """Returns 'Agent' when [agent].name is not a string (e.g. integer)."""
         (tmp_path / "gptme.toml").write_text("[agent]\nname = 42\n")

@@ -1,6 +1,6 @@
 [project]
 name = "gptme-sessions"
-version = "0.2.0"
+version = "0.3.0"
 description = "Session tracking and analytics for gptme agents"
 authors = [
     {name = "gptme contributors", email = "gptme@superuserlabs.org"}
@@ -32,6 +32,9 @@ Repository = "https://github.com/gptme/gptme-contrib"
 Issues = "https://github.com/gptme/gptme-contrib/issues"
 
 [project.optional-dependencies]
+atif = [
+    "atif[adapters,pydantic]>=2.0.0; python_version >= '3.12'",
+]
 cost = [
     "gptme-usage>=0.1.0",
 ]
@@ -58,6 +61,9 @@ test = [
 
 [project.scripts]
 gptme-sessions = "gptme_sessions.reader_cli:main"
+
+[project.entry-points."atif.adapters"]
+gptme = "gptme_sessions.atif_adapter:GptmeAdapter"
 
 [build-system]
 requires = ["hatchling"]

@@ -16,7 +16,7 @@ from gptme_dashboard.generate import (
 
 def _write(p: Path, text: str) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(textwrap.dedent(text))
+    p.write_text(textwrap.dedent(text), encoding="utf-8")
 
 
 # --- F1: null/non-string skill name crashes the whole generate --------------
@@ -83,7 +83,7 @@ def null_model_client(tmp_path: Path):
             "duration_seconds": 60,
         },
     ]
-    with open(sessions_dir / "session-records.jsonl", "w") as f:
+    with open(sessions_dir / "session-records.jsonl", "w", encoding="utf-8") as f:
         f.writelines(json.dumps(r) + "\n" for r in records)
     app = create_app(tmp_path, site_dir=tmp_path / "site")
     app.config["TESTING"] = True

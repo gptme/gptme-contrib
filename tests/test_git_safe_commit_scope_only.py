@@ -102,7 +102,7 @@ def committed(repo: Path) -> list[str]:
 
 def runner_calls(env: dict[str, str]) -> list[str]:
     log = Path(env["RUNNER_LOG"])
-    return log.read_text().splitlines() if log.exists() else []
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
 
 
 def assert_sibling_untouched(repo: Path) -> None:
@@ -134,7 +134,9 @@ def test_checks_see_only_the_scope(repo, env):
     result = safe_commit(repo, env, "--scope-only", "mine.txt", "-m", "x")
     assert result.returncode == 0, result.stderr
     assert runner_calls(env) == ["run --files mine.txt"]
-    assert Path(env["RUNNER_LOG"] + ".staged").read_text().split() == ["mine.txt"]
+    assert Path(env["RUNNER_LOG"] + ".staged").read_text(encoding="utf-8").split() == [
+        "mine.txt"
+    ]
     # Neither we nor git ran the stashing shim.
     assert not (repo / ".git" / "generated-hook-ran").exists()
 

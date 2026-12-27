@@ -664,6 +664,26 @@ def test_undecodable_file_waits_then_is_rejected(inbox_state):
     assert json.loads(rejected.read_text())["reason"] == "unreadable"
 
 
+def test_non_utf8_file_does_not_block_the_queue(inbox_state):
+    import os as _os
+
+    box = inbox_state / "inbox" / "codex" / "th-1"
+    box.mkdir(parents=True)
+    latin1 = box / "0000-latin1.json"
+    latin1.write_bytes(b'{"version": 1, "id": "m-l", "message": "caf\xe9"}')
+    inbox.enqueue("codex", "th-1", "after the latin-1 one", sender="s")
+    # pending() skips it and still lists the message after it.
+    assert [m["message"] for m in inbox.pending("codex", "th-1")] == [
+        "after the latin-1 one"
+    ]
+    # drain() delivers the message after it, and rejects it once it is old.
+    old = latin1.stat().st_mtime - inbox.UNREADABLE_GRACE_S - 1
+    _os.utime(latin1, (old, old))
+    assert "after the latin-1 one" in json.loads(_hook("Stop"))["reason"]
+    (rejected,) = (box / "rejected").glob("*.json")
+    assert json.loads(rejected.read_text())["reason"] == "unreadable"
+
+
 @pytest.mark.parametrize(
     "content", ['{"version": 1, "allowed_senders": ["erik"', "[]", "null"]
 )

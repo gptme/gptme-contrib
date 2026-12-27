@@ -73,7 +73,7 @@ class RetrievalTracker:
         if self.storage_path.exists():
             # Only load if file has content
             if self.storage_path.stat().st_size > 0:
-                with open(self.storage_path) as f:
+                with open(self.storage_path, encoding="utf-8") as f:
                     self._data = json.load(f)
             # else: keep default empty structure
 
@@ -175,7 +175,7 @@ class RetrievalTracker:
 
     def _save(self) -> None:
         """Persist tracking data to storage."""
-        with open(self.storage_path, "w") as f:
+        with open(self.storage_path, "w", encoding="utf-8") as f:
             json.dump(self._data, f, indent=2)
 
 

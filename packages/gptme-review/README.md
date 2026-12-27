@@ -25,6 +25,7 @@ uv run python -c "import gptme_review"
 | `lifecycle` | Append-only, best-effort review lifecycle ledger; `python -m gptme_review.lifecycle` prints a read-only per-run JSON summary |
 | `sweep` | Sweep candidate selection, marker policy and bounded dispatch; see below |
 | `sweep_outcome` | Classifies one sweep attempt: quota exhaustion vs. broken reviewer, superseded head, deferred review, failure counts |
+| `claude_host` | Opt-in (`AI_REVIEW_CLAUDE_MODEL`): peer reviews on the agent's own Claude Code login instead of OpenRouter |
 | `sweep_run` | One end-to-end peer sweep: select, review each PR with `python -m gptme_review.review`, classify; see below |
 | `sweep_fallback` | Retries selected primary-engine failures on a fallback engine, skipping heads already reviewed and diffs too large to retry |
 | `shard` | Shard planning for diffs larger than one review prompt; see below |
@@ -281,8 +282,15 @@ unexplained.
 
 `--failure-state` enables per-head backoff and quarantine.
 
-REVIEW-key budget preflight, outage and subscription routing, fallback engines,
-alerts and self-merge stay host policy.
+An agent with a Claude Code login needs no OpenRouter credits: with
+`AI_REVIEW_CLAUDE_MODEL=claude-opus-5-6` in the environment, every review runs
+its passes as one-shot `claude -p` calls on that login. The passes are samples of
+one model, so `--min-agreement` works as before. Setting it is the consent to
+send the swept repositories, private ones included, to that login. It replaces
+OpenRouter rather than backing it up: a refused login is a failed review.
+
+REVIEW-key budget preflight, outage and multi-model subscription routing,
+fallback engines, alerts and self-merge stay host policy.
 
 ## Large-diff shard planning
 

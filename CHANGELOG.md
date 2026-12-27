@@ -43,6 +43,16 @@ or footers between entries or after the last one.
 
 ## Entries
 
+## 2026-12-26 - Codex signals use the shared result decoder
+
+- **Action:** recommended
+- **Do:** Treat installation of this change as a Codex grade/reward boundary. Signals now count failures in all command results, recover PR creation completed by polls inside `exec`, and decode commit output consistently. A later successful command no longer hides an earlier failed command, so historical heuristic grades may decrease even without a behavior change. Before comparing across the boundary, back up the session store and refresh the full comparison window with `gptme-sessions regrade --harness codex --outcome all --since ...`, or keep the regimes separate. See `packages/gptme-sessions/README.md` (Codex signal semantics).
+
+## 2026-12-20 - session ledger moved to gptme-session-records
+
+- **Action:** required
+- **Do:** If your workspace links single contrib packages (`packages/X -> ../gptme-contrib/packages/X`) and one of them is `gptme-runloops`, `gptme-dashboard`, `gptme-activity-summary` or `gptme-daily-briefing`, add `packages/gptme-session-records -> ../gptme-contrib/packages/gptme-session-records` in the same commit as the pin bump, then run `uv lock` and `uv sync`. Without the link every `uv run` in the workspace fails to resolve; linking it before the bump fails too, because the target does not exist yet. `gptme_sessions.<module>` imports keep working. Logger names do change: the moved modules log as `gptme_session_records.<module>`, so move any level, handler or filter you set on `gptme_sessions.*` for them. If you install `gptme-sessions` on its own and use its record commands (`stats`, `sync`, `judge`, ...), install `gptme-session-records` as well.
+
 ## 2026-12-20 - gptodo gate sweep --ungated-interval
 
 - **Action:** optional

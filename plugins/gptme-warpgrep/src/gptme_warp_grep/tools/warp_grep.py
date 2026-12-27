@@ -418,7 +418,7 @@ class LocalProvider:
             return {"lines": [], "error": f"Not a file: {path}"}
 
         try:
-            with open(file_path) as f:
+            with open(file_path, encoding="utf-8") as f:
                 all_lines = f.readlines()
 
             # Apply line range (1-based, inclusive)
@@ -620,7 +620,7 @@ class LocalProvider:
                 continue
 
             try:
-                with open(file_path) as f:
+                with open(file_path, encoding="utf-8") as f:
                     all_lines = f.readlines()
 
                 # Collect all requested ranges

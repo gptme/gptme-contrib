@@ -42,7 +42,7 @@ def _reset_frontmatter_cache_globals():
 
 def _write_msg(path: Path, frontmatter: str, body: str = "hello\n") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"---\n{frontmatter.strip()}\n---\n\n{body}")
+    path.write_text(f"---\n{frontmatter.strip()}\n---\n\n{body}", encoding="utf-8")
     return path
 
 

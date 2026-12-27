@@ -57,7 +57,7 @@ def find_duplicates(sent_dir: Path) -> List[Tuple[Path, Path, str]]:
 
     for email_file in sent_dir.glob("*.md"):
         try:
-            content = email_file.read_text()
+            content = email_file.read_text(encoding="utf-8")
             headers = parse_headers(content)
 
             # Group by In-Reply-To

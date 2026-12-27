@@ -158,7 +158,7 @@ class CommentLoopDetector:
         state: dict[str, list[dict[str, object]]] = {"comments": []}
         if state_file.exists():
             try:
-                state = json.loads(state_file.read_text())
+                state = json.loads(state_file.read_text(encoding="utf-8"))
             except Exception:
                 pass
 
@@ -194,7 +194,7 @@ class CommentLoopDetector:
 
         # Save state
         try:
-            state_file.write_text(json.dumps(state, indent=2))
+            state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
         except Exception:
             pass
 

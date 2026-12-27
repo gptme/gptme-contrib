@@ -3,6 +3,7 @@
 from unittest.mock import patch
 
 import pytest
+from gptme_consortium.tools import consortium
 from gptme_consortium.tools.consortium import (
     ConsortiumResult,
     _synthesize_consensus,
@@ -304,3 +305,25 @@ class TestConsortiumIntegration:
             >= 2
         )
         assert len(result.synthesis_reasoning) > 100  # Substantive reasoning
+
+
+def test_missing_api_key_is_not_retried_and_makes_no_consensus():
+    """A key that is not set fails at once, and errors are never synthesized."""
+
+    def no_key(model, prompt):
+        raise Exception(f"Failed to query {model}") from KeyError("no key")
+
+    with (
+        patch.object(consortium, "_query_single_model", side_effect=no_key) as query,
+        patch.object(consortium, "_synthesize_consensus") as synthesize,
+    ):
+        result = consortium.query_consortium(
+            "q", models=["a/one", "b/two"], arbiter="a/one", query_delay=0
+        )
+
+    assert query.call_count == 2
+    synthesize.assert_not_called()
+    assert result.consensus.startswith("No model answered")
+    assert "Failed to query b/two" in result.consensus
+    assert result.confidence == 0.0
+    assert result.agreement_score == 0.0

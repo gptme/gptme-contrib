@@ -25,10 +25,12 @@ from importlib.util import find_spec
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
+from . import _moved  # noqa: F401  (old paths of the moved record modules)
 from .discovery import (
     decode_cc_project_path,
     discover_cc_sessions,
     discover_codex_sessions,
+    discover_cursor_sessions,
     discover_copilot_sessions,
     discover_gptme_sessions,
     discover_agy_sessions,
@@ -291,6 +293,7 @@ __all__ = [
     "discover_cc_sessions",
     "find_cc_session_file",
     "discover_codex_sessions",
+    "discover_cursor_sessions",
     "discover_copilot_sessions",
     "discover_agy_sessions",
     "discover_gptme_extra_sessions",

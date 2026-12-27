@@ -376,7 +376,7 @@ def meta_of(path: Path) -> dict | None:
                         pass
 
     try:
-        content = path.read_text()
+        content = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):  # one bad file must not abort a scan
         return None
     meta = split_frontmatter(content)[0]
@@ -408,7 +408,7 @@ def local_delivery_time(path: Path) -> float:
     cannot backdate arrival. Metadata-only updates preserve this filesystem
     timestamp rather than trusting a field in the message itself.
     """
-    with path.open() as source:
+    with path.open(encoding="utf-8") as source:
         return os.fstat(source.fileno()).st_mtime
 
 
@@ -473,12 +473,12 @@ def stamp_frontmatter_flags(content: str, flags: dict[str, bool]) -> str | None:
 
 def write_inbox_metadata(path: Path, content: str) -> None:
     """Publish read/replied stamps without losing the original arrival time."""
-    with path.open() as source:
+    with path.open(encoding="utf-8") as source:
         original = os.fstat(source.fileno())
     arrival = original.st_mtime
     fd, name = tempfile.mkstemp(prefix=".metadata-", dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as output:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
             output.write(content)
             os.fchmod(output.fileno(), stat.S_IMODE(original.st_mode))
         os.utime(name, (arrival, arrival))
@@ -570,12 +570,12 @@ def stamp_inbox_flags(path: Path, flags: dict[str, bool]) -> str:
     Raises ``OSError`` when the flags cannot be written, ``TimeoutError`` if the
     lock stays taken.
     """
-    content = path.read_text()
+    content = path.read_text(encoding="utf-8")
     if stamp_frontmatter_flags(content, flags) in (None, content):
         return content  # nothing to write, so a read-only inbox stays readable
     try:
         with FileLock(_stamp_lock_file(path.parent), timeout=STAMP_LOCK_TIMEOUT):
-            content = path.read_text()
+            content = path.read_text(encoding="utf-8")
             stamped = stamp_frontmatter_flags(content, flags)
             if stamped is None or stamped == content:
                 return content
@@ -811,7 +811,7 @@ class AgentTransport:
 
     def _stamp_delivery_failed(self, local_path: Path) -> None:
         """Mark an outbox file ``delivered: false`` so reply-tracking skips it."""
-        content = local_path.read_text()
+        content = local_path.read_text(encoding="utf-8")
         if not content.startswith("---"):
             return
         parts = _FM_DELIM.split(content, maxsplit=2)
@@ -820,7 +820,7 @@ class AgentTransport:
         fm = parts[1]
         if not re.search(r"^delivered:", fm, flags=re.MULTILINE):
             fm = fm.rstrip("\n") + "\ndelivered: false\n"
-        local_path.write_text("---".join([parts[0], fm, parts[2]]))
+        local_path.write_text("---".join([parts[0], fm, parts[2]]), encoding="utf-8")
 
     def list_inbox(self, folder: str = "inbox") -> list[tuple[str, str, datetime]]:
         """List ``(message_id, subject, timestamp)`` for messages in a folder."""
@@ -864,7 +864,7 @@ class AgentTransport:
             content = stamp_inbox_flags(path, {"read": True})
         except OSError as exc:
             # The flag is bookkeeping: a lock another user owns must not hide the mail.
-            content = path.read_text()
+            content = path.read_text(encoding="utf-8")
             logger.warning("%s not marked read: %s", path.name, exc)
         if not include_thread:
             return content
@@ -890,7 +890,7 @@ class AgentTransport:
 
     def _lookup_content(self, message_id: str) -> str | None:
         path = self._lookup_path(message_id)
-        return path.read_text() if path is not None else None
+        return path.read_text(encoding="utf-8") if path is not None else None
 
     def _thread_chain(self, message_id: str) -> list[str]:
         """Ancestor message bodies (oldest first), following in_reply_to links."""

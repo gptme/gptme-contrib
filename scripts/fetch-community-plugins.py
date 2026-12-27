@@ -238,7 +238,7 @@ def main() -> int:
         return 0
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json_str + "\n")
+    args.output.write_text(json_str + "\n", encoding="utf-8")
     print(f"Written {len(entries)} entries to {args.output}", file=sys.stderr)
     return 0
 

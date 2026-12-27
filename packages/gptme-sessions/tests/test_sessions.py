@@ -350,7 +350,7 @@ def test_store_rewrite_preserves_malformed_lines(tmp_path: Path):
     store.append(rec)
 
     # Inject a malformed line directly
-    with open(store.path, "a") as f:
+    with open(store.path, "a", encoding="utf-8") as f:
         f.write("NOT VALID JSON\n")
 
     records = store.load_all()  # malformed line is skipped
@@ -1604,7 +1604,7 @@ def test_extract_from_path_cc(tmp_path: Path):
 
     trajectory_file = tmp_path / "session.jsonl"
     msgs = _make_cc_msgs(commits=1, writes=2)
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -1620,7 +1620,7 @@ def test_extract_from_path_gptme(tmp_path: Path):
 
     trajectory_file = tmp_path / "conversation.jsonl"
     msgs = _make_gptme_msgs(commits=1)
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -3006,7 +3006,7 @@ def test_extract_from_path_gptme_includes_usage(tmp_path: Path):
             },
         },
     ]
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -3573,7 +3573,7 @@ def test_post_session_warns_on_duplicate_journal_path(tmp_path: Path, caplog):
     journal_path = "/home/bob/bob/journal/2026-03-25/autonomous-session-abcd.md"
     store.append(SessionRecord(harness="gptme", session_id="first", journal_path=journal_path))
 
-    with caplog.at_level(logging.WARNING, logger="gptme_sessions.post_session"):
+    with caplog.at_level(logging.WARNING, logger="gptme_session_records.post_session"):
         result = post_session(
             store=store,
             harness="gptme",
@@ -5243,7 +5243,7 @@ def test_extract_from_path_codex(tmp_path: Path):
             },
         },
     ]
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -5332,7 +5332,7 @@ def test_extract_from_path_codex_wait_patch_combined(tmp_path: Path):
             },
         },
     ]
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -5370,7 +5370,7 @@ def test_extract_from_path_copilot(tmp_path: Path):
             "timestamp": "2026-03-03T12:00:10Z",
         },
     ]
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -5582,7 +5582,7 @@ def test_extract_from_path_copilot_with_model(tmp_path: Path):
             "timestamp": "2026-03-04T10:51:10Z",
         },
     ]
-    with open(trajectory_file, "w") as f:
+    with open(trajectory_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -5858,7 +5858,7 @@ def _make_codex_session(path: Path, model: str = "gpt-5.3-codex") -> None:
             "payload": {"model": model, "task": "do stuff"},
         },
     ]
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         for m in msgs:
             f.write(json.dumps(m) + "\n")
 
@@ -6057,7 +6057,7 @@ def test_cli_discover_gptme_sessions_with_signals(tmp_path: Path, capsys, monkey
     session_dir.mkdir()
     conversation_file = session_dir / "conversation.jsonl"
     msgs = _make_gptme_msgs(commits=1)
-    with open(conversation_file, "w") as f:
+    with open(conversation_file, "w", encoding="utf-8") as f:
         for msg in msgs:
             f.write(json.dumps(msg) + "\n")
 
@@ -6519,23 +6519,11 @@ def test_sync_deduplicates_on_rerun(tmp_path: Path, capsys, monkeypatch):
 
     # First sync
     monkeypatch.setattr(
-        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
+        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync", "--no-signals"]
     )
     main()
 
-    # Second sync — the first sync's record has no trajectory_revision yet
-    # (no --signals was passed), so this run backfills it once. That backfill
-    # counts as an update, not a no-op skip.
-    monkeypatch.setattr(
-        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
-    )
-    rc = main()
-    assert rc == 0
-    captured = capsys.readouterr()
-    assert "updated 1" in captured.out
-
-    # Third sync — trajectory_revision is now stamped and the file is
-    # unchanged, so this run should skip the already-imported session.
+    # Second sync — the file is still fresh, so nothing is extracted.
     monkeypatch.setattr(
         sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
     )
@@ -7339,7 +7327,7 @@ def test_sync_signals_backfills_existing_records(tmp_path: Path, capsys, monkeyp
 
     # First sync — import without signals (outcome stays "unknown")
     monkeypatch.setattr(
-        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
+        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync", "--no-signals"]
     )
     main()
 
@@ -7520,7 +7508,7 @@ def test_sync_signals_does_not_overwrite_existing_deliverables(tmp_path: Path, c
 
     # First sync — import without signals (outcome stays "unknown")
     monkeypatch.setattr(
-        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
+        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync", "--no-signals"]
     )
     main()
 
@@ -7574,7 +7562,7 @@ def test_sync_dry_run_signals_skips_extraction(tmp_path: Path, capsys, monkeypat
 
     # First sync — import without signals
     monkeypatch.setattr(
-        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
+        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync", "--no-signals"]
     )
     main()
 
@@ -7812,7 +7800,7 @@ def test_sync_signals_warns_when_trajectory_missing(tmp_path: Path, capsys, monk
 
     # First sync — import without signals (outcome stays "unknown")
     monkeypatch.setattr(
-        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
+        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync", "--no-signals"]
     )
     main()
 
@@ -8165,6 +8153,61 @@ def test_show_ambiguous_prefix_exits_nonzero(tmp_path: Path, capsys, monkeypatch
     assert rc != 0
     captured = capsys.readouterr()
     assert "Ambiguous prefix" in captured.err
+
+
+@pytest.mark.parametrize(
+    "command",
+    [["show"], ["annotate", "--category", "code"], ["stamp-attempt-kind", "infra_retry"]],
+)
+def test_exact_id_wins_over_longer_ids(tmp_path: Path, command: list[str]):
+    """A full short ID is not ambiguous because a longer ID starts with it."""
+    from click.testing import CliRunner
+
+    from gptme_sessions import SessionRecord, SessionStore
+    from gptme_sessions.cli import cli
+
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(SessionRecord(session_id="abcd1234", harness="codex"))
+    store.append(SessionRecord(session_id="abcd", harness="gptme"))
+
+    name, *options = command
+    result = CliRunner().invoke(cli, ["--sessions-dir", str(tmp_path), name, "abcd", *options])
+    assert result.exit_code == 0, result.output
+    assert "abcd1234" not in result.output
+
+
+def test_show_takes_the_newest_of_two_rows_for_one_session(tmp_path: Path):
+    from click.testing import CliRunner
+
+    from gptme_sessions import SessionRecord, SessionStore
+    from gptme_sessions.cli import cli
+
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(SessionRecord(session_id="abcd", outcome="unknown"))
+    store.append(SessionRecord(session_id="abcd", outcome="productive"))
+
+    result = CliRunner().invoke(cli, ["--sessions-dir", str(tmp_path), "show", "abcd", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["outcome"] == "productive"
+
+
+def test_annotate_changes_every_row_of_a_session(tmp_path: Path):
+    from click.testing import CliRunner
+
+    from gptme_sessions import SessionRecord, SessionStore
+    from gptme_sessions.cli import cli
+
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(SessionRecord(session_id="abcd", outcome="unknown", deliverables=["a"]))
+    store.append(SessionRecord(session_id="abcd", outcome="productive"))
+
+    args = ["--sessions-dir", str(tmp_path), "annotate", "abcd", "--category", "code"]
+    args += ["--add-deliverable", "b"]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    rows = [(r.outcome, r.category) for r in store.load_all()]
+    assert rows == [("unknown", "code"), ("productive", "code")]
+    assert [r.deliverables for r in store.load_all()] == [["a", "b"], ["b"]]
 
 
 def test_show_json_output(tmp_path: Path, capsys, monkeypatch):

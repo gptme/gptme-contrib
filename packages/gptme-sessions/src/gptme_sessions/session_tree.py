@@ -690,10 +690,26 @@ def _read_codex_rollout_linkage(
             source = payload.get("source")
             subagent = source.get("subagent") if isinstance(source, dict) else None
             spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+            # A user-initiated fork is independent work, not a spawned child.
+            # Older subagent rollouts may carry only forked_from_id as lineage.
+            boundary = payload.get("subagent_history_start_ordinal")
+            legacy_subagent = source is None and (
+                isinstance(payload.get("agent_path"), str)
+                and bool(payload["agent_path"])
+                or isinstance(boundary, int)
+                and not isinstance(boundary, bool)
+                and boundary >= 0
+            )
+            is_subagent = (
+                source == "subagent"
+                or isinstance(source, dict)
+                and "subagent" in source
+                or legacy_subagent
+            )
             raw_parent = (
-                spawn.get("parent_thread_id")
-                if isinstance(spawn, dict)
-                else payload.get("parent_thread_id")
+                (spawn.get("parent_thread_id") if isinstance(spawn, dict) else None)
+                or payload.get("parent_thread_id")
+                or (payload.get("forked_from_id") if is_subagent else None)
             )
             parent = raw_parent if isinstance(raw_parent, str) and raw_parent else None
             try:

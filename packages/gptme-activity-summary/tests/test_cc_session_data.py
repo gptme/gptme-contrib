@@ -17,7 +17,7 @@ def _make_session_jsonl(
     project_dir = tmp_path / project
     project_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = project_dir / f"{session_id}.jsonl"
-    with open(jsonl_path, "w") as f:
+    with open(jsonl_path, "w", encoding="utf-8") as f:
         for msg in messages:
             f.write(json.dumps(msg) + "\n")
     return jsonl_path

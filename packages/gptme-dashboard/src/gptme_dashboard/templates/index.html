@@ -112,7 +112,7 @@
       <h3 class="dashboard-nav-group-title">Content</h3>
       <div class="dashboard-nav-links">
         {% if extra_pages %}<a href="#pages"><span>Pages</span><span class="nav-count">{{ extra_pages | length }}</span></a>{% endif %}
-        {% if tasks %}<a href="#tasks"><span>Tasks</span><span class="nav-count">{{ stats.total_tasks }}</span></a>{% endif %}
+        {% if tasks or skipped_tasks %}<a href="#tasks"><span>Tasks</span><span class="nav-count">{{ stats.total_tasks }}</span></a>{% endif %}
         {% if sessions %}<a href="#sessions"><span>Sessions</span><span class="nav-count">{{ stats.total_sessions }}</span></a>{% endif %}
         {% if journals %}<a href="#journals"><span>Journal</span><span class="nav-count">{{ journals | length }}</span></a>{% endif %}
         {% if summaries %}<a href="#summaries"><span>Summaries</span><span class="nav-count">{{ summaries | length }}</span></a>{% endif %}
@@ -280,11 +280,20 @@
 </section>
 {% endif %}
 
+{% set skipped_note %}{% if skipped_tasks %}<p class="filter-note">Not shown: {% for f in skipped_tasks[:5] %}<code>{{ f.name }}</code> ({{ f.reason }}){{ ", " if not loop.last }}{% endfor %}{% if skipped_tasks | length > 5 %} and {{ skipped_tasks | length - 5 }} more{% endif %}</p>{% endif %}{% endset %}
+{% if skipped_tasks and not tasks %}
+<section id="tasks">
+  <h2>Tasks <span class="count-badge">(0{% if stats.tasks_filtered %} of {{ stats.total_tasks_all }}{% endif %})</span></h2>
+  {% if stats.tasks_filtered %}<p class="filter-note">Showing active tasks only (done/cancelled excluded). <a href="tasks/">Browse all {{ stats.total_tasks_all }} tasks →</a></p>{% endif %}
+  {{ skipped_note }}
+</section>
+{% endif %}
 {% if tasks %}
 <!-- Tasks -->
 <section id="tasks">
   <h2>Tasks <span class="count-badge">({{ stats.total_tasks }}{% if stats.tasks_filtered %} of {{ stats.total_tasks_all }}{% endif %})</span></h2>
   {% if stats.tasks_filtered %}<p class="filter-note">Showing active tasks only (done/cancelled excluded). <a href="tasks/">Browse all {{ stats.total_tasks_all }} tasks →</a></p>{% endif %}
+  {{ skipped_note }}
   {% if stats.task_states %}
   <div class="filter-row" id="task-state-filters">
     <button class="filter-btn active" data-state="all">All <span class="chip-count">{{ stats.total_tasks }}</span></button>
@@ -508,6 +517,10 @@
 <div class="two-col">
   <section id="packages">
     <h2>Packages <span class="count-badge">({{ stats.total_packages }})</span></h2>
+    {% set packages_shared = packages and not packages | selectattr("source", "undefined") | list %}
+    {% if packages_shared %}
+    <details class="shared-list"><summary>All from {{ packages | map(attribute="source") | unique | join(", ") }}</summary>
+    {% endif %}
     <table>
       <thead><tr><th>Name</th><th>Version</th><th>Description</th>{% if gh_repo_url %}<th></th>{% endif %}</tr></thead>
       <tbody>
@@ -521,10 +534,15 @@
       {% endfor %}
       </tbody>
     </table>
+    {% if packages_shared %}</details>{% endif %}
   </section>
 
   <section id="plugins">
     <h2>Plugins <span class="count-badge">({{ stats.total_plugins }})</span></h2>
+    {% set plugins_shared = plugins and not plugins | selectattr("source", "undefined") | list %}
+    {% if plugins_shared %}
+    <details class="shared-list"><summary>All from {{ plugins | map(attribute="source") | unique | join(", ") }}</summary>
+    {% endif %}
     <table>
       <thead><tr><th>Name</th><th>Description</th><th>Status</th>{% if gh_repo_url %}<th></th>{% endif %}</tr></thead>
       <tbody>
@@ -538,6 +556,7 @@
       {% endfor %}
       </tbody>
     </table>
+    {% if plugins_shared %}</details>{% endif %}
   </section>
 </div>
 

@@ -130,6 +130,14 @@ def test_load_existing_map_handles_corrupt_json(tmp_path):
     assert commit_map._load_existing_map(bad) is None
 
 
+def test_invalid_utf8_reads_as_missing(tmp_path):
+    """One damaged file must trigger a rebuild, not stop every later run."""
+    (tmp_path / "key.json").write_bytes(b'{"version": "\xff"}')
+    assert commit_map._load_existing_map(tmp_path / "key.json") is None
+    with patch.object(commit_map, "_CACHE_DIR", tmp_path):
+        assert commit_map._read_cache("key") is None
+
+
 def test_cmd_check_missing_map_is_stale(tmp_path):
     args = argparse.Namespace(
         directory=str(tmp_path),

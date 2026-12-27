@@ -36,6 +36,7 @@ from .call_record import (
 )
 from .planned_calls import DeferOnce
 from .session_operator import NAMES, SessionOperator
+from .subagent_model import fast_model
 from .subagent_progress import (
     MAX_PROGRESS_LINES,
     append_progress,
@@ -489,9 +490,8 @@ class GptmeToolBridge:
             "GPTME_VOICE_BODY_CALL_TIMEOUT_S", default=12.0, minimum=0.1
         )
         legacy_env_model = os.environ.get("GPTME_VOICE_SUBAGENT_MODEL")
-        env_model_fast = os.environ.get("GPTME_VOICE_SUBAGENT_MODEL_FAST")
         env_model_smart = os.environ.get("GPTME_VOICE_SUBAGENT_MODEL_SMART")
-        self.model_fast = env_model_fast or legacy_env_model or self.MODEL_FAST
+        self.model_fast = fast_model(self, legacy_env_model)
         self.model_smart = env_model_smart or legacy_env_model or self.MODEL_SMART
         self.transcript_tail_turns = self._parse_env_int(
             "GPTME_VOICE_SUBAGENT_TRANSCRIPT_TAIL_TURNS",
@@ -1247,7 +1247,7 @@ class GptmeToolBridge:
 
             # Read the response file only after the wrapper has exited.
             if response_file.exists():
-                output = response_file.read_text().strip()
+                output = response_file.read_text(encoding="utf-8").strip()
                 if output:
                     logger.info(
                         f"Subagent response ({len(output)} chars): {output[:200]}..."

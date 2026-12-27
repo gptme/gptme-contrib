@@ -165,10 +165,10 @@ test-changed-packages:  ## Run tests only for packages/plugins changed since BAS
 		if [ -n "$$failed" ]; then exit 1; fi; \
 	fi
 
-typecheck-packages:  ## Run mypy for all packages
-	@echo "Running typecheck for all packages..."
+typecheck-packages:  ## Run mypy for all packages (or PACKAGES="pkg1 pkg2")
+	@echo "Running typecheck for $(if $(strip $(PACKAGES)),$(PACKAGES),all) packages..."
 	@failed=; \
-	for pkg in $(PACKAGE_DIRS); do \
+	for pkg in $(if $(strip $(PACKAGES)),$(addprefix packages/,$(PACKAGES)),$(PACKAGE_DIRS)); do \
 		if [ -f "$$pkg/Makefile" ]; then \
 			echo "\n=== Typechecking $$(basename $$pkg) ==="; \
 			$(MAKE) -C "$$pkg" typecheck || failed=1; \

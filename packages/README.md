@@ -16,6 +16,7 @@ Python packages for gptme agents.
 | **gptme-block-registry** | Shared state-dir block-file contract and registry for gptme agent arm dispatch (credential-survival sublayer) | `uv pip install -e packages/gptme-block-registry` |
 | **gptme-body-protocol** | Versioned, transport-neutral wire models for gptme body nodes | `uv pip install -e packages/gptme-body-protocol` |
 | **gptme-browser-semantic** | Semantic browser primitives (observe/act/extract) for gptme computer-use — Path A: ARIA-snapshot scoring over gptme | `uv pip install -e packages/gptme-browser-semantic` |
+| **gptme-ci-ledger** | What CI costs per merged pull request, per repository and stage, with budgets and regression guards | `uv pip install -e packages/gptme-ci-ledger` |
 | **gptme-codegraph** | Structural code retrieval for gptme via tree-sitter (callers, callees, blast radius) | `uv pip install -e packages/gptme-codegraph` |
 | **gptme-coordination** | Generic inter-agent coordination via SQLite: work claims, message bus | `uv pip install -e packages/gptme-coordination` |
 | **gptme-daily-briefing** | Generic daily-briefing bundle schema and collectors for gptme agents | `uv pip install -e packages/gptme-daily-briefing` |
@@ -30,6 +31,7 @@ Python packages for gptme agents.
 | **gptme-session-adapters** | Harness adapters that let gptme list, read and message running Claude Code and Codex sessions (chats peers/read/send, the chats tool, the server steer route) | `uv pip install -e packages/gptme-session-adapters` |
 | **gptme-session-router** | Send a request from one place (CLI, Raycast) to the running agent session it belongs to, and get notified when that session answers | `uv pip install -e packages/gptme-session-router` |
 | **gptme-sessions** | Session tracking and analytics for gptme agents | `uv pip install -e packages/gptme-sessions` |
+| **gptme-session-records** | Session record ledger, analytics and grading (split from gptme-sessions) | `uv pip install -e packages/gptme-session-records` |
 | **gptme-subscription** | Generic subscription observation, pressure scoring, and capacity-aware routing for agent credential slots | `uv pip install -e packages/gptme-subscription` |
 | **gptme-usage** | Cross-backend usage, cost, and quota surface for gptme agents (model registry, cost math, quota checks) | `uv pip install -e packages/gptme-usage` |
 | **gptme-vision-node** | Vision pipeline for the BobBrain presence node — frame capture, person/motion detection, LLM look tool, and place recognition | `uv pip install -e packages/gptme-vision-node` |

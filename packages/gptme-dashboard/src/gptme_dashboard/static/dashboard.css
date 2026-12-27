@@ -461,7 +461,7 @@ details > summary { cursor: pointer; }
 .core-files td:first-child { white-space: nowrap; }
 .readme-excerpt { margin: var(--sp-2) 0; color: var(--text); max-width: 80ch; }
 .readme-full { margin-top: var(--sp-2); }
-.readme-full > summary { font-size: var(--fs-sm); color: var(--accent); }
+.readme-full > summary, .shared-list > summary { font-size: var(--fs-sm); color: var(--accent); }
 .readme-full .content { margin-top: var(--sp-3); padding: var(--sp-4); background: var(--surface); border: 1px solid var(--border-soft); border-radius: var(--radius); }
 
 /* ---------------------------------------------------------------- markdown content */

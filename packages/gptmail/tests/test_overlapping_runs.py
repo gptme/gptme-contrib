@@ -73,7 +73,7 @@ def test_watcher_single_mail_rechecks_under_the_lock(
     handled: list[str] = []
     monkeypatch.setattr(AgentEmail, "get_unreplied_emails", list_then_finish)
     monkeypatch.setattr(watcher, "WORKSPACE_DIR", agent.workspace)
-    monkeypatch.setattr(watcher, "process_single_email", lambda mid, *_: handled.append(mid))
+    monkeypatch.setattr(watcher, "process_single_email", lambda mid, *_, **__: handled.append(mid))
 
     assert watcher.process_unreplied_emails(limit=1) is (not finished_elsewhere)
     assert handled == ([] if finished_elsewhere else [A])

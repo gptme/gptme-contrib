@@ -24,10 +24,18 @@ PKG = Path(__file__).resolve().parents[1] / "src" / "gptme_sessions"
 TRANSCRIPT_LAYER = {
     "agy",
     "agy_transcript",
+    "pi_transcript",
+    "source_evidence",
+    "archive",
+    "archived_rows",
     "atif",
     "cc_usage",
+    "codex_legacy",
+    "codex_results",
+    "cursor",
     "discovery",
     "github_refs",
+    "gptme_fences",
     "letta",
     "pi",
     "search",
@@ -37,6 +45,7 @@ TRANSCRIPT_LAYER = {
     "trajectory",
     "trajectory_identity",
     "transcript",
+    "transcript_metadata",
     "transcript_source",
 }
 

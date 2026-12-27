@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 
 from .agy import is_agy_wrapper_meta
+from .cc_usage import token_counter
+from .source_evidence import attach_usage
 from .transcript import NormalizedMessage
 
 # Anchored to the start so a turn that merely mentions the tags is not mistaken
@@ -69,6 +71,7 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
             if content:
                 messages.append(NormalizedMessage(role="system", content=content, timestamp=ts))
         elif rec_type == "PLANNER_RESPONSE":
+            first = len(messages)
             thinking = record.get("thinking")
             if isinstance(thinking, str) and thinking:
                 messages.append(
@@ -91,6 +94,27 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
                         timestamp=ts,
                     )
                 )
+            # agy keeps the counters on the step itself; input excludes cached tokens.
+            usage = {
+                key: count
+                for key in ("input_tokens", "output_tokens", "cache_read_tokens")
+                if (count := token_counter(record.get(key))) is not None and count >= 0
+            }
+            if usage and len(messages) == first:
+                messages.append(
+                    NormalizedMessage(
+                        role="assistant",
+                        content="",
+                        is_reasoning=True,
+                        timestamp=ts,
+                        usage_only=True,
+                    )
+                )
+            attach_usage(messages[first:], usage or None)
+            model = record.get("model")
+            if isinstance(model, str) and model:
+                for message in messages[first:]:
+                    message.model = model
         elif rec_type == "GENERIC":
             error = record.get("error")
             is_error = record.get("status") == "ERROR"

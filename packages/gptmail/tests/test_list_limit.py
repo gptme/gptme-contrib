@@ -5,6 +5,7 @@ A 16k-message inbox made bare ``gptmail list`` print ~527k tokens
 in their usual order and say how many they hid.
 """
 
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -178,3 +179,49 @@ def test_agent_list_under_limit_has_no_footer(workspace: Path) -> None:
     assert result.exit_code == 0, result.output
     assert all(n in result.output for n in names)
     assert "older" not in result.output
+
+
+def test_agent_list_limit_ranks_by_arrival_not_sender_timestamp(workspace: Path) -> None:
+    """A peer stamping its mail in the future cannot push newer mail out of view."""
+    inbox = workspace / "messages" / "inbox"
+    for i in range(20):
+        path = inbox / f"20261224-m{i:02d}.md"
+        path.write_text(
+            f"---\nfrom: mallory\nto: alice\ntimestamp: '2099-01-01T00:00:{i:02d}Z'\n"
+            f"subject: filler {i}\nread: false\n---\n\nhi\n"
+        )
+        os.utime(path, (1_000 + i, 1_000 + i))
+    real = inbox / "20261224-erik.md"
+    real.write_text(
+        "---\nfrom: erik\nto: alice\ntimestamp: '2026-12-24T01:00:00Z'\n"
+        "subject: real mail just arrived\nread: false\n---\n\nhi\n"
+    )
+    os.utime(real, (2_000, 2_000))
+    result = CliRunner().invoke(agent, ["list"])
+    assert result.exit_code == 0, result.output
+    assert "real mail just arrived" in result.stdout
+    assert "filler 0" not in result.stdout
+    assert "... and 1 older (pass --limit 0 for all)" in result.stderr
+
+
+def test_agent_list_survives_an_mtime_past_year_9999(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unrepresentable mtime ranks that one file oldest; the listing still runs."""
+    # The SQLite frontmatter cache cannot store such an mtime either; keep it out.
+    monkeypatch.setenv("GPTMAIL_FRONTMATTER_CACHE", "0")
+    _seed(workspace, 0)
+    odd = _seed(workspace, 1)
+    # Patched, not written: ext4 silently cuts an mtime at the year 2446.
+    real_stat = Path.stat
+
+    def stat(self: Path, **kwargs: bool) -> os.stat_result:
+        result = real_stat(self, **kwargs)
+        if self.name != odd:
+            return result
+        return os.stat_result((*result[:8], 10**13, result[9]))
+
+    monkeypatch.setattr(Path, "stat", stat)
+    result = CliRunner().invoke(agent, ["list", "--limit", "1"])
+    assert result.exit_code == 0, result.output
+    assert odd not in result.stdout

@@ -195,7 +195,7 @@ def get_access_token() -> str | None:
 
     if TOKENS_FILE.exists():
         try:
-            tokens = json.loads(TOKENS_FILE.read_text())
+            tokens = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
             # Support both camelCase and snake_case keys
             access_token = tokens.get("accessToken") or tokens.get("access_token")
             return str(access_token) if access_token else None
@@ -237,7 +237,7 @@ def store_notification(payload: dict) -> Path:
         "processed": False,
     }
 
-    filepath.write_text(json.dumps(notification, indent=2))
+    filepath.write_text(json.dumps(notification, indent=2), encoding="utf-8")
     log.info(
         f"WEBHOOK_STORED | type={event_type} action={action} session={session_id} issue={issue_id} file={filename}"
     )
@@ -568,7 +568,7 @@ def spawn_gptme(worktree_path: Path, prompt: str, session_id: str) -> int:
     )
 
     try:
-        with open(log_file, "w") as f:
+        with open(log_file, "w", encoding="utf-8") as f:
             f.write(f"=== Linear Session: {session_id} ===\n")
             f.write(f"Started: {datetime.now(timezone.utc).isoformat()}\n")
             f.write(f"Worktree: {worktree_path}\n")
@@ -596,7 +596,7 @@ def spawn_gptme(worktree_path: Path, prompt: str, session_id: str) -> int:
         log.error(
             f"SESSION_GPTME_TIMEOUT | session={session_id} timeout={GPTME_TIMEOUT}s log_file={log_file}"
         )
-        with open(log_file, "a") as f:
+        with open(log_file, "a", encoding="utf-8") as f:
             f.write(f"\n{'=' * 50}\n")
             f.write(f"TIMEOUT after {GPTME_TIMEOUT} seconds\n")
         return 1
@@ -604,7 +604,7 @@ def spawn_gptme(worktree_path: Path, prompt: str, session_id: str) -> int:
         log.error(
             f"SESSION_GPTME_ERROR | session={session_id} error={e} log_file={log_file}"
         )
-        with open(log_file, "a") as f:
+        with open(log_file, "a", encoding="utf-8") as f:
             f.write(f"\n{'=' * 50}\n")
             f.write(f"ERROR: {e}\n")
         return 1
@@ -636,11 +636,11 @@ def process_agent_session_event(payload: dict, filepath: Path):
         )
         # Mark notification as failed for later retry
         try:
-            notification = json.loads(filepath.read_text())
+            notification = json.loads(filepath.read_text(encoding="utf-8"))
             notification["processed"] = False
             notification["error"] = "token_expired"
             notification["error_time"] = datetime.now(timezone.utc).isoformat()
-            filepath.write_text(json.dumps(notification, indent=2))
+            filepath.write_text(json.dumps(notification, indent=2), encoding="utf-8")
         except Exception as e:
             log.error(
                 f"SESSION_NOTIFICATION_UPDATE_FAILED | session={session_id} error={e}"
@@ -987,7 +987,7 @@ def oauth_callback():
             "tokenType": data.get("token_type", "Bearer"),
         }
 
-        TOKENS_FILE.write_text(json.dumps(tokens, indent=2))
+        TOKENS_FILE.write_text(json.dumps(tokens, indent=2), encoding="utf-8")
         linear_oauth_state.clear_pending_oauth_state()
         print(f"✓ OAuth tokens saved to {TOKENS_FILE}", file=sys.stderr)
 

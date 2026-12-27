@@ -266,7 +266,7 @@ def test_lint_and_sweep_accept_explicit_task_ref_with_no_file(tmp_path: Path, mo
     assert waiting["result"] == "waiting"
     linted = runner.invoke(cli, ["lint", "--strict", "tasks/waiting.md"])
     assert linted.exit_code == 0, linted.output
-    assert "waiting-stock warning" not in linted.output
+    assert "about waiting tasks" not in linted.output
 
 
 def test_lint_scans_the_task_tree_once_per_run(tmp_path: Path, monkeypatch) -> None:
@@ -374,7 +374,7 @@ def test_lint_strict_flags_prose_only_waiting_task(tmp_path: Path, monkeypatch) 
     monkeypatch.chdir(tmp_path)
     result = CliRunner().invoke(cli, ["lint", "--strict", "tasks/waiting.md"])
     assert result.exit_code == 1, result.output
-    assert "waiting-stock warning" in result.output
+    assert "about waiting tasks" in result.output
     assert "checkable wait condition" in result.output
 
 

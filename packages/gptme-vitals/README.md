@@ -7,6 +7,18 @@ Tracking issue: [gptme/gptme-contrib#2060](https://github.com/gptme/gptme-contri
 `gptme-dashboard` stays what it is in practice: the generator for the
 gptme-contrib catalog on GitHub Pages.
 
+## Install
+
+From a gptme-contrib checkout:
+
+```bash
+uv pip install -e packages/gptme-vitals
+# or
+pip install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-vitals"
+```
+
+This installs the `gptme-vitals` CLI (see [`gptme-vitals build`](#gptme-vitals-build-page)).
+
 ## Status
 
 The skeleton is shipped: typed page envelopes, route registry, shared light/dark
@@ -548,7 +560,8 @@ doubled), not `shlex`'s.
 
 ## The portal
 
-`render_portal(registry, envelopes, title=…)` is the one renderer: every card is
+`render_portal(registry, envelopes, title=…)` (import it from
+`gptme_vitals.portal`; the package root does not re-export it) is the one renderer: every card is
 the page's `status` badge, `headline` and up to four `lines`, so no page needs a
 bespoke preview function. Only `PUBLIC` routes get a card, and only those three
 fields are read, so `detail` and `core` cannot reach the page even if a caller
@@ -562,7 +575,3 @@ build still shows every page). Pass `--title` to name it. `head_html` and
 `toolbar_html` take the theme fragments (`theme.render_head_assets()` /
 `render_theme_toggle()`); the CLI passes both, so a built portal carries the
 shared tokens and the theme toggle.
-
-## Next in slice 1
-
-Switch Bob's own repo onto the package.

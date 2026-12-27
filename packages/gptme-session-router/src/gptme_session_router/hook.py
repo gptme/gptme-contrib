@@ -55,7 +55,7 @@ def turn_end(stdin_text: str) -> int:
         # Atomic: a temp name the drainer's glob never matches, then rename, so
         # a worker never reads a half-written Stop.
         write_json_atomic(f, payload)
-        log = open(config.state_dir() / "worker.log", "a")
+        log = open(config.state_dir() / "worker.log", "a", encoding="utf-8")
         subprocess.Popen(
             [sys.executable, "-m", "gptme_session_router", "worker", str(f)],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
@@ -197,7 +197,7 @@ def _drain_spools(sid: str) -> dict | None:
     newest = None
     for f in sorted(spool.glob(f"*.{_safe(sid)}.*.json")):
         try:
-            payload = json.loads(f.read_text())
+            payload = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             # Writers are atomic, but never delete what might still be in
             # flight: a young unreadable spool is left for the next drain.
@@ -236,7 +236,7 @@ def worker(spool_file: str) -> int:
 
     path = Path(spool_file)
     try:
-        payload = json.loads(path.read_text())
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         path.unlink(missing_ok=True)
         return 0

@@ -56,8 +56,12 @@ Gptme and Codex signal extraction emits `pull_request` deliverables for PR URLs
 returned by a matching `gh pr create` tool call, with `gh_pr_create` action evidence.
 This covers gptme's `shell` and native `gh` tools and Codex's `exec_command` and
 JS-wrapped `exec` calls. Codex shell-session polling via `write_stdin` retains the
-creation association, including a structured running-session result from custom
-`exec`. Non-empty stdin invalidates that association. Custom `exec` results require
+creation association, including polls inside later `exec` cells. Sequential
+`text(await tools.NAME({...}));` calls pair with their individual printed results,
+so a neighboring command cannot contribute its PR URL. Multiple-command scripts
+using variables, loops or reordered prints are not paired by guesswork. A structured
+running-session result from custom `exec` retains the association too. Non-empty
+stdin invalidates that association. Custom `exec` results require
 a parsed zero exit code before credit; `Script completed` alone confirms the JS
 wrapper finished, not that its shell command succeeded. Duplicate result URLs are
 counted once per session. A shell creation must stand alone or follow only a silent
@@ -77,6 +81,24 @@ gptme-sessions regrade --harness codex --outcome all --since 7d
 `regrade` also refreshes other extractor-owned fields and outcomes, while preserving
 manual annotations and process-level failures. Back up the store before a broad
 historical refresh.
+
+## Codex signal semantics (2026-12-26)
+
+Signals now use the same `codex_results` decoder as transcripts and live events.
+A failed script, a command that could not run, or any nonzero command exit counts
+as one failed tool result, including arrays and `Promise.allSettled` results.
+A later successful command no longer hides an earlier failure. Truncated results
+cannot establish successful PR creation. Decoded command text also fixes commit
+subjects containing escaped JSON and avoids crediting rebase rewrites as new work.
+
+This changes Codex heuristic grades even for unchanged trajectories: the error
+rate penalties in `grade_signals` can increase, while recovered commits and PRs
+can increase delivery credit. Consumers comparing grades or fitting rewards must
+use one extractor version across the comparison window, or keep the deployment
+of this change as a boundary. The date above describes the semantics change;
+the actual boundary is when the consumer installs the commit. Back up the store
+and use `regrade --harness codex --outcome all --since ...` to refresh a historical
+window consistently; this does not happen automatically.
 
 ## Native gptme child sessions
 
@@ -154,7 +176,7 @@ gptme-sessions post-session --harness claude-code --model <model> \
 
 # Or import whatever is on disk
 gptme-sessions sync --since 14d
-gptme-sessions sync --signals    # also extract productivity signals (slower)
+gptme-sessions sync --no-signals # fast index-only import (placeholder durations/tokens)
 gptme-sessions sync --dry-run
 
 # Amend a record after the fact (ID prefix match)
@@ -177,6 +199,7 @@ gptme-sessions query --run-type autonomous --outcome productive --json
 gptme-sessions export --format csv --category code --model opus -o sessions.csv
 gptme-sessions runs --since 14d     # duration distribution, NOOP rates, trends
 gptme-sessions cost --days 7 --by-model
+gptme-sessions compare --since 7d --roll-up --json  # after sync --comparison
 gptme-sessions search "rate limit" --days 30
 ```
 
@@ -337,7 +360,9 @@ gptme-sessions sql "SELECT harness, count(*) FROM sessions GROUP BY 1"
 ```
 
 `index` puts every discovered transcript (gptme, Claude Code, Codex, Copilot, Pi, agy) into a SQLite
-FTS5 database, one row per turn. It is a cache: delete it, or pass `--rebuild`, at any time.
+FTS5 database, one row per turn. It is a cache of the transcripts on disk: delete it, or pass
+`--rebuild`, at any time. The exception is a session whose transcript has been pruned: once its bundle
+is gone too, its rows in the index are the last local copy, so a rebuild cannot bring them back.
 Subagent transcripts that discovery does not list are not indexed.
 
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
@@ -355,6 +380,89 @@ Subagent transcripts that discovery does not list are not indexed.
 - **`read`**: verbatim except that long base64 runs are replaced by their length.
 - **`sql`**: one statement on a read-only connection whose authorizer denies writes, `ATTACH` and
   state-changing pragmas, with a time limit and row/value caps. `turns_fts.rowid = turns.id`.
+
+### Sealing finished transcripts
+
+```bash
+gptme-sessions seal --out ~/archive/sessions --older-than 14 --dry-run   # count only
+gptme-sessions seal --out ~/archive/sessions --older-than 14
+```
+
+`seal` packs transcripts with no writes for `--older-than` days into xz-compressed tar bundles
+(new bundle past `--max-bundle-mb` uncompressed). Each bundle gets a read-only
+`<bundle>.manifest.json` listing every member's original path, size, sha256, mtime and inode.
+Transcripts already listed in a manifest under `--out` are skipped, and a file that changes while it
+is read is left out. Sealing deletes nothing: the raw transcripts stay where they are.
+
+### Archived sessions
+
+```bash
+gptme-sessions index --archive ~/archive/sessions   # repeatable; the directories passed to 'seal --out'
+```
+
+When a transcript has left the disk but a sealed bundle holds the exact file the index read (same
+size, mtime and inode, and the member's sha256 still verifies), `index --archive` keeps the
+session's turns, refs and citations and sets `sessions.archived_at`. `search`, `read` and `sql`
+work on it as before. A session with no such bundle is dropped, as it always was. A transcript that
+reappears on disk is re-read and is no longer archived. An unreadable manifest is an error rather
+than a silent drop, and when the bundle itself cannot be read or verified (an unmounted drive, a
+damaged file) the rows stay and the next run checks again.
+
+An `--archive` directory with no manifest (an unmounted drive, or a `seal --out` directory that has
+sealed nothing yet) cannot vouch for anything. While any indexed session has no transcript on disk
+and no mark, `index --archive` (rebuild included) refuses before touching the index and says so;
+nothing is dropped. Drop `--archive` until the first `seal` has written a bundle.
+
+`index --rebuild` and an index version change would normally discard the index, which holds the
+only copy of an archived session's rows. They park the old index, carry every session
+whose transcript is gone across (columns the two versions share), and only then remove it. When `--archive` is given, each
+carried session is then re-read from its bundle (sha256 verified) so a parser change reaches it; a
+session whose bundle no longer verifies keeps its carried rows. Values that came from beside the
+transcript (the model in a gptme session directory, the repo of a bare `gh` command) are kept when
+the re-read cannot find them any more.
+
+### Replacing raw transcripts with their bundle
+
+```bash
+gptme-sessions prune --local-bundle ~/archive/sessions/sessions-X.tar.xz            # dry run
+gptme-sessions prune --local-bundle ~/archive/sessions/sessions-X.tar.xz --apply
+```
+
+`prune --local-bundle` (repeatable) first re-reads every member of the given bundles against its
+manifest sha256; one mismatch removes nothing. A raw transcript is then removed only if it still is
+the sealed file (size, mtime, inode and sha256) and the index holds that same version, so run
+`index` first. Its session is marked archived and stays searchable. The bundle becomes the only copy
+of the bytes on this host.
+
+All hard links go together. When a transcript has a link outside the bundle, name its directory with
+`--link-dir`; if a link is still not found, the transcript stays. The reported bytes are the
+allocated blocks, counted once per inode. Keep passing `--archive` to `index` so a later parser
+change can re-read the pruned sessions.
+
+### Pruning by receipt
+
+```bash
+gptme-sessions prune --receipt /path/to/receipt.json            # dry run
+gptme-sessions prune --receipt /path/to/receipt.json --apply
+```
+
+A receipt says that something outside gptme-sessions, such as an off-host backup, holds a copy.
+gptme-sessions only reads it and never writes one:
+
+```json
+{"version": 1, "files": [{"path": "/abs/path.jsonl", "size": 1234, "sha256": "..."}]}
+```
+
+A listed file is removed only if its size and sha256 match now and it is either a transcript the
+index is up to date with or a sealed bundle. A transcript with a write in the last `--older-than`
+days (default 7, as in `seal`) stays: the backup may have copied a session that is still running,
+and a harness that appends after the file is unlinked would lose those turns. Anything else is kept and reported,
+including a listed symlink, which does not vouch for its target. Hard links follow
+the rules above. Pruned sessions stay searchable. Once neither a raw file nor a bundle is left, a
+later parser change cannot re-read them, so their rows are carried across unchanged. A pruned
+bundle's manifest is renamed to `*.manifest.json.removed`: it stays as the record of what the
+bundle held, but no longer counts as a seal, so transcripts it covered that are still on disk can be
+sealed again.
 
 ### Scoped index API for tool integrations
 
@@ -412,7 +520,7 @@ resolve against `--journal-root` (default: the record's project dir).
 | Group | Commands |
 |-------|----------|
 | Record | `post-session`, `sync`, `annotate`, `append` (deprecated), `stamp-attempt-kind` |
-| Inspect | `stats` (also the default with no subcommand), `query`, `show`, `export`, `runs`, `yield`, `cost`, `cost-attribution` |
+| Inspect | `stats` (also the default with no subcommand), `query`, `show`, `export`, `runs`, `yield`, `cost`, `cost-attribution`, `compare` |
 | Search | `index`, `search`, `read`, `sql`, `schema` |
 | Trajectories | `reasoning`, `prompts`, `discover`, `signals PATH` (productivity signals, grade, `--usage`), `transcript PATH` (normalised transcript), `replay TARGET` (terminal replay) |
 | Classify & grade | `classify`, `classify-stats`, `auto-tag`, `judge`, `regrade`, `repair-grades` |
@@ -592,16 +700,47 @@ gptme-sessions yield --since 14d --outcomes outcomes.jsonl [--outcomes more.json
   `sessions_per_accepted`, which divides *all* of the source's sessions and so is a
   cost ceiling.
 
+## What a transcript keeps from its source
+
+`read_transcript` messages and the ATIF exports built from them carry what the harness
+recorded. A field that is absent was not recorded; it is never filled with a zero or a guess.
+
+| Harness | Usage per reply | Model per reply | Compaction | Approval | Parent session |
+|---|---|---|---|---|---|
+| Claude Code | yes, with reasoning tokens | yes | trigger, tokens before/after | yes | subagent |
+| Codex | yes, with reasoning tokens | yes | summary text, if readable | not read | subagent, fork |
+| Antigravity | yes | yes | not read | not read | not read |
+| Pi | yes, with cost | yes | tokens before | not read | not read |
+| gptme | yes, with cost | yes | not read | not read | subagent |
+| Grok | yes | no | not read | not read | not read |
+| Copilot | no | no | not read | not read | not read |
+
+- These are fields on existing messages. The one exception is a reply that showed nothing (hidden
+  reasoning, an empty content list): it becomes an empty message with `usage_only` set, which
+  holds its usage. `SESSION#turn` numbers skip those (`SessionTranscript.turns`), so citations do
+  not move. Empty messages the reader always emitted, such as a cut-off gptme reasoning turn,
+  stay turns.
+- A Codex parent is the parent's thread ID, which is the end of its rollout file name. A Codex
+  trajectory is exported under the whole file name stem, so match the parent by that suffix.
+- `input_tokens` on a message excludes cached tokens; ATIF counts them in. Codex usage is
+  per reply; the cumulative session total stays with the ledger's own extractors.
+- A compaction is attached to the message after it; several in a row share that message, and ATIF
+  gets a step for each. One that ends the transcript has no such
+  message and is not represented.
+- ATIF v2 actions also get a `canonical` type, derived from the tool name and arguments by the
+  `atif` package. The recorded name and arguments are kept beside it.
+
 ## Package layers
 
 The package has two sides. Only the first is a dependency of gptme core and the session
 adapters:
 
 - **Transcript layer (read-only).** Finds harness session files and reads them:
-  `discovery`, `trajectory` (`parse_trajectory`, `detect_format`), `transcript`
+  `discovery`, `trajectory` (`parse_trajectory`, `detect_format`, and `read_trajectory_tail`
+  for the last records of a file), `transcript`
   (`read_transcript`), `transcript_source`, `session_tree`, `search`, `session_index`,
-  `github_refs`, `shell_parse`, the per-harness readers
-  `agy`/`agy_transcript`/`pi`, and the `atif`/`letta` exporters. It never writes a
+  `github_refs`, `shell_parse`, `codex_results`, the per-harness readers
+  `agy`/`agy_transcript`/`pi`/`pi_transcript`, `source_evidence`, and the `atif`/`letta` exporters. It never writes a
   session-record, and it imports nothing from the other side. `session_index` keeps a
   derived SQLite cache of transcripts that `gptme-sessions index` can rebuild.
 - **Records, analytics and run-loop ops (write).** The session-record ledger (`record`,
@@ -620,6 +759,14 @@ reader never loads them (`tests/test_package_lazy_exports.py`). Old import paths
 (`gptme_sessions.signals.parse_trajectory`, `detect_format`, `extract_usage_pi`,
 `_codex_output_metadata`, `_command_words`) keep working.
 
+The write side lives in the separate
+[gptme-session-records](../gptme-session-records/README.md) package. Its modules keep their
+`gptme_sessions.<name>` import paths through an alias (`gptme_sessions/_moved.py`), which
+also falls back to the sibling source directory of a checkout that has not installed the new
+package yet. A reader-only install (gptme-sessions without gptme-session-records) runs the
+reader commands and prints an install hint for the record commands. Loggers of the moved
+modules are named `gptme_session_records.<name>`.
+
 ## Where trajectories are discovered
 
 | Harness | Default location | Override |
@@ -632,6 +779,10 @@ reader never loads them (`tests/test_package_lazy_exports.py`). Old import paths
 | Antigravity CLI (`agy`, native) | `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `AGY_BRAIN_DIR` |
 
 Grok Build trajectories are parsed by the signal/transcript extractors but are not auto-discovered.
+
+`read_transcript` also reads Cursor's conversation JSON files, and `discover_cursor_sessions` finds
+them under `~/.cursor`. They are not part of `discover`, `sync` or the transcript index, and Cursor's
+SQLite store is not read.
 
 Discovery and sync never modify or delete trajectories: a record keeps the source
 `trajectory_path` but does not own the file, so keep (or back up) your trajectories. For Pi,
@@ -700,3 +851,46 @@ errors, not passes):
 ```bash
 cd packages/gptme-sessions && uv run python3 scripts/check_pi_compat.py
 ```
+
+
+### Repeatable ATIF adapter and search comparison
+
+`scripts/compare-atif-parity.py` (repository root) compares the native reader,
+native accounting extractors and maintained ATIF adapters on the same immutable
+local snapshots. It supports `claude-code`, `codex` and `antigravity-cli` manifests.
+It is an offline research command for #3891; it changes no parser selection,
+production index, native archive or ledger. The standalone script can import both
+reader and records packages without adding a records dependency to the reader.
+
+Use a Python 3.12+ environment with `atif[adapters,pydantic]==2.0.0`,
+`gptme-sessions` and `gptme-session-records` installed. A private JSON manifest is
+a list of objects with `harness`, absolute snapshot `path` and `expected_sha256`.
+Give each distinct source its own content-addressed path. Keep the manifest and
+snapshots outside git, including when several harness files share a basename.
+
+```bash
+python3 scripts/compare-atif-parity.py --manifest /private/snapshots/manifest.json \
+  --output /tmp/atif-parity-aggregate.json
+```
+
+The report contains counts, source hashes, usage counters, single-pass timing
+observations and CLI validation exits. It also compares eight fixed queries,
+globally and per harness, using the production FTS schema/tokenizer/renderer and
+search function. A visible-text ATIF flattening and an ATIF-with-reasoning control
+expose membership/ranking and row-identity differences. They are experimental
+views: an ATIF ordinal is not a native transcript citation. When one side falls back
+to partial matches and the other has an exact match, `match_mode_comparable` is false and
+the overlap and order metrics are null, since they would compare different match modes. No transcript text or
+snippets enter the report; temporary indexes stay in a private temporary directory.
+Parser errors print their exception class only, since detailed errors may quote
+private records. A source change during the run fails the comparison.
+
+Snapshots are read from bytes, so an `antigravity-cli` run does not restore fields
+the compact log truncated from `transcript_full.jsonl`; native and ATIF both see the
+truncated text. Each search is capped at 100 sessions, so a session ranked past the cap
+on one side can appear as a native-only miss.
+
+Timing fields have different interface costs and are not a controlled benchmark.
+Schema validation does not establish accounting, lineage or search fidelity.
+Run the comparison again after changing a reader or the installed ATIF version;
+retain native formats as the archive of record.

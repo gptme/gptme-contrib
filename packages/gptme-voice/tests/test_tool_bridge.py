@@ -426,7 +426,9 @@ def test_execute_passes_bounded_transcript_tail_to_wrapper() -> None:
         async def _fake_create_subprocess_exec(*args, **kwargs):
             captured["args"] = args
             tail_file_index = args.index("--transcript-tail-file") + 1
-            captured["tail_text"] = Path(args[tail_file_index]).read_text()
+            captured["tail_text"] = Path(args[tail_file_index]).read_text(
+                encoding="utf-8"
+            )
             turns_index = args.index("--transcript-tail-turns") + 1
             captured["tail_turns"] = args[turns_index]
             captured["kwargs"] = kwargs
@@ -545,8 +547,17 @@ def test_execute_skips_transcript_tail_when_disabled() -> None:
     asyncio.run(_exercise())
 
 
-def test_subagent_status_shows_last_output() -> None:
+@pytest.mark.parametrize("model", [None, "openai/test-model"])
+def test_subagent_status_shows_last_output(monkeypatch, model) -> None:
     """subagent_status should include last_output once the subagent produces output."""
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_MODEL", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_PATH", raising=False)
+    monkeypatch.setattr(
+        "gptme_voice.realtime.subagent_model._has_openrouter_key", lambda _: False
+    )
+    if model:
+        monkeypatch.setenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", model)
 
     async def _exercise() -> None:
         class _SlowProcessWithOutput(_FakeProcess):
@@ -584,7 +595,7 @@ def test_subagent_status_shows_last_output() -> None:
             )
             assert entry is not None
             assert entry["stage"] == "running"
-            assert entry["model"] == bridge.model_fast
+            assert entry.get("model") == bridge.model_fast
             assert entry.get("last_output") is not None
             assert "Found 3 active tasks" in entry["last_output"]
             assert entry["lifecycle"] == "startup"
@@ -926,8 +937,17 @@ def test_subagent_status_empty_when_no_tasks() -> None:
     asyncio.run(_exercise())
 
 
-def test_subagent_status_lists_pending_dispatch() -> None:
+@pytest.mark.parametrize("model", [None, "openai/test-model"])
+def test_subagent_status_lists_pending_dispatch(monkeypatch, model) -> None:
     """After dispatching, status should show the task with metadata."""
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_MODEL", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_PATH", raising=False)
+    monkeypatch.setattr(
+        "gptme_voice.realtime.subagent_model._has_openrouter_key", lambda _: False
+    )
+    if model:
+        monkeypatch.setenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", model)
 
     async def _exercise() -> None:
         class _SlowProcess(_FakeProcess):
@@ -959,7 +979,7 @@ def test_subagent_status_lists_pending_dispatch() -> None:
             assert entry["task"] == "check one thing"
             assert entry["mode"] == "fast"
             assert entry["stage"] == "starting"
-            assert entry["model"] == bridge.model_fast
+            assert entry.get("model") == bridge.model_fast
             assert entry["elapsed_seconds"] >= 0
             assert entry.get("timings") is not None
             assert entry["timings"]["dispatch_to_spawn_seconds"] >= 0
@@ -1089,8 +1109,17 @@ def test_subagent_status_shows_asyncio_timeout() -> None:
     asyncio.run(_exercise())
 
 
-def test_subagent_dispatch_defaults_to_fast_mode() -> None:
+@pytest.mark.parametrize("model", [None, "openai/test-model"])
+def test_subagent_dispatch_defaults_to_fast_mode(monkeypatch, model) -> None:
     """Missing mode should still dispatch on the fast live-call path."""
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_MODEL", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", raising=False)
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_PATH", raising=False)
+    monkeypatch.setattr(
+        "gptme_voice.realtime.subagent_model._has_openrouter_key", lambda _: False
+    )
+    if model:
+        monkeypatch.setenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", model)
 
     async def _exercise() -> None:
         class _SlowProcess(_FakeProcess):
@@ -1119,7 +1148,7 @@ def test_subagent_dispatch_defaults_to_fast_mode() -> None:
             entry = status["pending"][0]
             assert entry["task_id"] == task_id
             assert entry["mode"] == "fast"
-            assert entry["model"] == bridge.model_fast
+            assert entry.get("model") == bridge.model_fast
 
             await bridge.handle_function_call("subagent_cancel", {"task_id": task_id})
 
@@ -1332,7 +1361,7 @@ def _pid_alive(pid: int) -> bool:
     # so a vanished /proc entry means dead. A reaped-but-unwaited child shows
     # up as a zombie; treat it as dead too.
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except (FileNotFoundError, ProcessLookupError):
         return False
     return stat.split(") ", 1)[1].split()[0] != "Z"
@@ -1343,7 +1372,7 @@ def test_pid_alive_proc_entry_vanished(monkeypatch: pytest.MonkeyPatch, error) -
     monkeypatch.setattr(os, "kill", lambda *_: None)
     monkeypatch.setattr(Path, "exists", lambda _: False)
 
-    def vanished(_path):
+    def vanished(_path, **_kwargs):
         raise error()
 
     monkeypatch.setattr(Path, "read_text", vanished)
@@ -1355,7 +1384,7 @@ def test_pid_alive_does_not_hide_permission_error(
 ) -> None:
     monkeypatch.setattr(os, "kill", lambda *_: None)
 
-    def denied(_path):
+    def denied(_path, **_kwargs):
         raise PermissionError()
 
     monkeypatch.setattr(Path, "read_text", denied)
@@ -1368,7 +1397,9 @@ def test_pid_alive_proc_state(
     monkeypatch: pytest.MonkeyPatch, state: str, expected: bool
 ) -> None:
     monkeypatch.setattr(os, "kill", lambda *_: None)
-    monkeypatch.setattr(Path, "read_text", lambda _: f"12345 (sleep) {state} 1 2 3")
+    monkeypatch.setattr(
+        Path, "read_text", lambda _, **_kwargs: f"12345 (sleep) {state} 1 2 3"
+    )
     assert _pid_alive(12345) is expected
 
 

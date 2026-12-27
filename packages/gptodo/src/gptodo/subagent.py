@@ -75,7 +75,7 @@ def load_session(session_id: str, workspace: Path | None = None) -> AgentSession
         return None
 
     try:
-        data = json.loads(session_file.read_text())
+        data = json.loads(session_file.read_text(encoding="utf-8"))
         return AgentSession(**data)
     except (json.JSONDecodeError, TypeError) as e:
         logger.error(f"Error loading session {session_id}: {e}")
@@ -86,7 +86,7 @@ def save_session(session: AgentSession, workspace: Path | None = None) -> Path:
     """Save a session to disk."""
     sessions_dir = get_sessions_dir(workspace)
     session_file = sessions_dir / f"{session.session_id}.json"
-    session_file.write_text(json.dumps(asdict(session), indent=2))
+    session_file.write_text(json.dumps(asdict(session), indent=2), encoding="utf-8")
     return session_file
 
 
@@ -253,7 +253,7 @@ def spawn_agent(
 
         # Write prompt to a temp file to avoid tmux command-length limits
         prompt_file = sessions_dir / f"{session_id}.prompt"
-        prompt_file.write_text(prompt)
+        prompt_file.write_text(prompt, encoding="utf-8")
         safe_prompt_file = shlex.quote(str(prompt_file))
         safe_output = shlex.quote(str(output_file))
 
@@ -457,7 +457,7 @@ def spawn_agent(
                 # Persist first-attempt output *before* sleep/retry. If the
                 # retry raises TimeoutExpired (or any other exception), the
                 # except path must not discard a complete first result.
-                output_file.write_text(combined_output)
+                output_file.write_text(combined_output, encoding="utf-8")
                 logger.warning(
                     "spawn_agent: transient 401 detected on first attempt; retrying in %ds …",
                     _AUTH_RETRY_BACKOFF_SECS,
@@ -475,7 +475,7 @@ def spawn_agent(
                 retried_401 = True
 
         # Save output
-        output_file.write_text(combined_output)
+        output_file.write_text(combined_output, encoding="utf-8")
 
         session.completed_at = datetime.now(timezone.utc).isoformat()
         if result.returncode == 0:
@@ -494,12 +494,12 @@ def spawn_agent(
 
     except subprocess.TimeoutExpired:
         if combined_output:
-            output_file.write_text(combined_output)
+            output_file.write_text(combined_output, encoding="utf-8")
         session.status = "failed"
         session.error = f"Timeout after {timeout}s"
     except Exception as e:
         if combined_output:
-            output_file.write_text(combined_output)
+            output_file.write_text(combined_output, encoding="utf-8")
         session.status = "failed"
         session.error = str(e)
 
@@ -533,7 +533,8 @@ def check_session(session_id: str, workspace: Path | None = None) -> AgentSessio
             session.completed_at = datetime.now(timezone.utc).isoformat()
 
             if session.output_file and Path(session.output_file).exists():
-                output = Path(session.output_file).read_text()
+                # Raw child bytes: a killed run can end inside a character
+                output = Path(session.output_file).read_text(encoding="utf-8", errors="replace")
                 if "EXIT_CODE=0" in output:
                     session.status = "completed"
                 elif "EXIT_CODE=124" in output:
@@ -575,7 +576,8 @@ def get_session_output(session_id: str, workspace: Path | None = None) -> str:
 
     # Also read from output file if exists
     if session.output_file and Path(session.output_file).exists():
-        output += f"=== Saved Output ===\n{Path(session.output_file).read_text()}\n"
+        saved = Path(session.output_file).read_text(encoding="utf-8", errors="replace")
+        output += f"=== Saved Output ===\n{saved}\n"
 
     return output or "No output available"
 

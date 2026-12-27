@@ -26,7 +26,8 @@ def _write_credential(path: Path, *, expires_at_ms: int, sub_type: str = "max") 
                     "rateLimitTier": "max",
                 }
             }
-        )
+        ),
+        encoding="utf-8",
     )
 
 

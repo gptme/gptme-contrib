@@ -16,7 +16,7 @@ from gptme_sessions.transcript import read_transcript
 
 
 def _write(path: Path, day: date) -> Path:
-    path.write_text('{"type":"text","text":"hi"}\n')
+    path.write_text('{"type":"text","text":"hi"}\n', encoding="utf-8")
     ts = datetime(day.year, day.month, day.day, 12, 0).timestamp()
     os.utime(path, (ts, ts))
     return path

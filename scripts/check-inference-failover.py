@@ -14,12 +14,13 @@ from inference_failover import LOGIN_EXPIRED
 
 def check(root: Path) -> None:
     fake = root / "gptme"
-    fake.write_text("#!/bin/sh\n: > model-started\nexit 99\n")
+    fake.write_text("#!/bin/sh\n: > model-started\nexit 99\n", encoding="utf-8")
     fake.chmod(0o700)
     config = root / "policy.toml"
     config.write_text(
         "[routing]\nschema_version = 1\n[lanes.auth_backup]\n"
-        'arm = "gptme:example/test"\nscope = "lights-on"\n'
+        'arm = "gptme:example/test"\nscope = "lights-on"\n',
+        encoding="utf-8",
     )
     stream, stderr = root / "stream", root / "stderr"
     program = Path(__file__).resolve().with_name("inference_failover.py")
@@ -60,25 +61,27 @@ def check(root: Path) -> None:
                 f"{case} failed (exit {result.returncode}). Check gptme-runloops installation."
             )
 
-    stream.write_text("")
-    stderr.write_text(LOGIN_EXPIRED)
+    stream.write_text("", encoding="utf-8")
+    stderr.write_text(LOGIN_EXPIRED, encoding="utf-8")
     expect("expired login", True)
     block = root / "state/backend-quota/gptme-blocked-until.txt"
     block.parent.mkdir(parents=True, exist_ok=True)
-    block.write_text("2099-01-01T00:00:00+00:00")
+    block.write_text("2099-01-01T00:00:00+00:00", encoding="utf-8")
     expect("blocked backend", False)
-    block.write_text("2000-01-01T00:00:00+00:00")
+    block.write_text("2000-01-01T00:00:00+00:00", encoding="utf-8")
     expect("expired backend block", True)
     unrelated = block.with_name("unrelated-blocked-until.txt")
-    unrelated.write_text("2099-01-01T00:00:00+00:00")
+    unrelated.write_text("2099-01-01T00:00:00+00:00", encoding="utf-8")
     expect("unrelated backend block", True)
     expect("unapproved model", False, "example/other")
-    stream.write_text('{"type":"assistant","message":{"model":"real"}}\n')
+    stream.write_text(
+        '{"type":"assistant","message":{"model":"real"}}\n', encoding="utf-8"
+    )
     expect("no replay", False)
-    stream.write_text("")
-    stderr.write_text("rate limited")
+    stream.write_text("", encoding="utf-8")
+    stderr.write_text("rate limited", encoding="utf-8")
     expect("no quota spill", False)
-    stderr.write_text(LOGIN_EXPIRED)
+    stderr.write_text(LOGIN_EXPIRED, encoding="utf-8")
     fake.rename(root / "claude")
     expect("missing backup", False)
 
@@ -86,7 +89,8 @@ def check(root: Path) -> None:
     config.write_text(
         "[routing]\nschema_version = 1\n[pools.reserve]\nrank = 1\nmax_width = 1\n"
         f"usage_cache = {json.dumps(str(cache))}\n[lanes.auth_backup]\n"
-        'arm = "claude-code:example"\nscope = "lights-on"\npool = "reserve"\n'
+        'arm = "claude-code:example"\nscope = "lights-on"\npool = "reserve"\n',
+        encoding="utf-8",
     )
     reserve = ("example", "--backend", "claude-code", "--pool", "reserve")
     expect("unknown subscription capacity", False, *reserve)
@@ -94,7 +98,8 @@ def check(root: Path) -> None:
         cache.write_text(
             json.dumps(
                 {"seven_day": {"utilization": used, "resets_in_seconds": 302400}}
-            )
+            ),
+            encoding="utf-8",
         )
         expect(f"subscription usage {used}", eligible, *reserve)
 

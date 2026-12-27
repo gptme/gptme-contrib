@@ -383,7 +383,7 @@ def test_locked_gptme_conversations_reads_lock_fds(tmp_path: Path) -> None:
     (tmp_path / "no-conv").mkdir()
     stray = tmp_path / "no-conv" / ".lock"
     stray.write_text("")
-    with open(lock) as held, open(stray) as held_stray:
+    with open(lock, encoding="utf-8") as held, open(stray, encoding="utf-8") as held_stray:
         assert held and held_stray
         assert act._locked_gptme_conversations(os.getpid()) == [conv]
 
@@ -1073,7 +1073,9 @@ def test_pane_ids_are_qualified_by_their_tmux_server(monkeypatch: pytest.MonkeyP
 def test_real_pane_on_a_private_tmux_socket_is_found(tmp_path: Path) -> None:
     sock = str(tmp_path / "s,1")  # a comma must not cut the path in $TMUX
     tmux = ["tmux", "-S", sock]
-    subprocess.run([*tmux, "-f", "/dev/null", "new-session", "-d", "sleep 60"], check=True)
+    # Two arguments, so tmux execs sleep itself. As one string it runs in a shell that
+    # execs sleep later, and /proc/<pid>/environ reads as empty during that exec.
+    subprocess.run([*tmux, "-f", "/dev/null", "new-session", "-d", "sleep", "60"], check=True)
     try:
         fmt = "#{pane_pid} #{pane_id}"
         out = subprocess.check_output([*tmux, "list-panes", "-a", "-F", fmt], text=True)

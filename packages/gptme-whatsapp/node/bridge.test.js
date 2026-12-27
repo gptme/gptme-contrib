@@ -1,9 +1,9 @@
-import { test } from 'node:test';
+import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-    readFileSync, mkdtempSync, writeFileSync, existsSync,
+    readFileSync, mkdtempSync, writeFileSync, existsSync, rmSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,11 +12,24 @@ import { extractReply } from './gptme-reply.js';
 import { createKeyedQueue } from './serial-queue.js';
 import { sessionArgs, sessionName } from './claude-session.js';
 
+const tempDirs = [];
+function makeTempDir(prefix) {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+}
+
+afterEach(() => {
+    while (tempDirs.length > 0) {
+        rmSync(tempDirs.pop(), { recursive: true, force: true });
+    }
+});
+
 // Exercise the actual bridge functions without installing Chromium or contacting
 // WhatsApp. Only imports and `process` are replaced; the message handler,
 // callGptme and spawnAndCapture run unchanged.
 function bridge(env = {}, overrides = {}) {
-    const logs = mkdtempSync(join(tmpdir(), 'whatsapp-bridge-'));
+    const logs = makeTempDir('whatsapp-bridge-');
     const environment = { HOME: logs, GPTME_AGENT: 'test', GPTME_LOGS_HOME: logs, ...env };
     const children = [];
     const timers = new Set();
@@ -62,6 +75,7 @@ function bridge(env = {}, overrides = {}) {
             child.stdout.destroy = () => { child.stdout.destroyed = true; };
             child.stderr.destroy = () => { child.stderr.destroyed = true; };
             child.args = args;
+            child.env = options.env;
             // The reply arrives on this run's own stdout, as JSONL.
             child.answer = (content) => child.stdout.emit('data',
                 JSON.stringify({ type: 'message', role: 'assistant', content }) + '\n');
@@ -151,7 +165,7 @@ test('a timed-out run that never closes is abandoned after the grace period', as
 test('a timeout also kills what a wrapper command started', {
     skip: process.platform === 'win32', timeout: 10_000,
 }, async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'whatsapp-wrapper-'));
+    const dir = makeTempDir('whatsapp-wrapper-');
     const wrapper = join(dir, 'gptme-wrapper');
     const pidFile = join(dir, 'agent.pid');
     // The background sleep inherits stdout/stderr, like gptme under a wrapper.
@@ -168,10 +182,12 @@ test('a timeout also kills what a wrapper command started', {
     );
     const agentPid = () => (existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : 0);
     t.after(() => {
-        if (!agentPid()) return;
-        try {
-            process.kill(agentPid(), 'SIGKILL');
-        } catch { /* already gone */ }
+        if (agentPid()) {
+            try {
+                process.kill(agentPid(), 'SIGKILL');
+            } catch { /* already gone */ }
+        }
+        rmSync(dir, { recursive: true, force: true });
     });
     const reply = context.callGptme('123', 'hi');
     while (!agentPid()) await new Promise((resolve) => setTimeout(resolve, 10));
@@ -194,7 +210,7 @@ test('shutdown signals are forwarded to running agent process groups', async () 
 });
 
 test('gptme runs with structured JSON stdout', async () => {
-    const workspace = mkdtempSync(join(tmpdir(), 'whatsapp-agent-'));
+    const workspace = makeTempDir('whatsapp-agent-');
     const { context, children } = bridge({ AGENT_WORKSPACE: workspace });
     const reply = context.callGptme('123', 'hi');
     await tick();
@@ -264,7 +280,7 @@ test('the bridge refuses to start when gptme is not found', () => {
 test('a workspace-relative wrapper works for both the probe and message runs', {
     skip: process.platform === 'win32', timeout: 10_000,
 }, async () => {
-    const workspace = mkdtempSync(join(tmpdir(), 'whatsapp-relative-wrapper-'));
+    const workspace = makeTempDir('whatsapp-relative-wrapper-');
     writeFileSync(join(workspace, 'gptme-wrapper'), `#!/bin/sh
 if [ "$1" = "--help" ]; then
     echo '--output-format [text|json]'
@@ -295,7 +311,7 @@ test('NUL bytes are stripped and allowlist entries are trimmed', async () => {
     const run = receive('a\0b');
     await tick();
     assert.equal(children.length, 1);
-    assert.equal(children[0].args.at(-1), 'ab');
+    assert.equal(children[0].args.at(-1), 'WhatsApp message from 123: ab');
     children[0].emit('close', 0);
     await run;
 });
@@ -306,7 +322,33 @@ test('a claude message starting with a dash is not parsed as an option', async (
     );
     const run = receive('--version');
     await tick();
-    assert.deepEqual([...children[0].args.slice(-2)], ['--', '--version']);
+    assert.deepEqual(
+        [...children[0].args.slice(-2)], ['--', 'WhatsApp message from 123: --version'],
+    );
+    children[0].emit('close', 0);
+    await run;
+});
+
+for (const backend of ['gptme', 'claude-code']) {
+    test(`a ${backend} message starting with a slash never starts the prompt`, async () => {
+        const { children, receive } = bridge({ BACKEND: backend }, { sessionArgs, sessionName });
+        const run = receive('  /shell echo ran-without-model > marker.txt');
+        await tick();
+        assert.equal(children.length, 1);
+        assert.equal(
+            children[0].args.at(-1),
+            'WhatsApp message from 123: /shell echo ran-without-model > marker.txt',
+        );
+        children[0].emit('close', 0);
+        await run;
+    });
+}
+
+test('contact text is never expanded into files, URLs or gh calls', async () => {
+    const { children, receive } = bridge({ GPTME_DISABLE_PATH_INCLUDE: '0' });
+    const run = receive('hi @~/.ssh/id_rsa http://127.0.0.1/admin');
+    await tick();
+    assert.equal(children[0].env.GPTME_DISABLE_PATH_INCLUDE, '1');
     children[0].emit('close', 0);
     await run;
 });

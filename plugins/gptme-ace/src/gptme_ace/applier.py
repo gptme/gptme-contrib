@@ -77,7 +77,7 @@ class DeltaApplier:
                 )
             raise ApplierError(f"Delta {delta_id} not found in approved/")
 
-        delta_dict = json.loads(delta_path.read_text())
+        delta_dict = json.loads(delta_path.read_text(encoding="utf-8"))
         return Delta(
             delta_id=delta_dict["delta_id"],
             created=delta_dict["created"],
@@ -144,7 +144,7 @@ class DeltaApplier:
             return result
 
         # Read current content
-        original_content = lesson_path.read_text()
+        original_content = lesson_path.read_text(encoding="utf-8")
         modified_content = original_content
 
         # Apply each operation
@@ -170,7 +170,7 @@ class DeltaApplier:
 
         # Write modified content
         if modified_content != original_content:
-            lesson_path.write_text(modified_content)
+            lesson_path.write_text(modified_content, encoding="utf-8")
             result["file_modified"] = True
         else:
             result["file_modified"] = False
@@ -363,7 +363,7 @@ class DeltaApplier:
             "applied_by": delta.applied_by,
         }
 
-        dest_path.write_text(json.dumps(delta_dict, indent=2))
+        dest_path.write_text(json.dumps(delta_dict, indent=2), encoding="utf-8")
 
         # Remove from approved
         if source_path.exists():
@@ -378,7 +378,7 @@ class DeltaApplier:
         deltas = []
         for delta_file in approved_dir.glob("*.json"):
             try:
-                delta_dict = json.loads(delta_file.read_text())
+                delta_dict = json.loads(delta_file.read_text(encoding="utf-8"))
                 deltas.append(
                     Delta(
                         delta_id=delta_dict["delta_id"],

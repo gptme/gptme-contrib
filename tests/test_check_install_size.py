@@ -695,7 +695,7 @@ def test_measure_install_size_unpins_git_dep_constraints():
             # Capture the requirements file content written to disk
             req_idx = cmd.index("-r") + 1 if "-r" in cmd else None
             if req_idx:
-                seen_req_contents.append(Path(cmd[req_idx]).read_text())
+                seen_req_contents.append(Path(cmd[req_idx]).read_text(encoding="utf-8"))
             result.stdout = ""
         elif "du" in cmd:
             result.stdout = f"{file_size}\t{cmd[-1]}\n"
@@ -763,7 +763,7 @@ def test_measure_install_size_preserves_env_markers():
         elif "install" in cmd:
             req_idx = cmd.index("-r") + 1 if "-r" in cmd else None
             if req_idx:
-                seen_req_contents.append(Path(cmd[req_idx]).read_text())
+                seen_req_contents.append(Path(cmd[req_idx]).read_text(encoding="utf-8"))
             result.stdout = ""
         elif "du" in cmd:
             result.stdout = f"{file_size}\t{cmd[-1]}\n"
@@ -962,7 +962,9 @@ dependencies = [{ name = "transport" }]
                 "mypkg @ git+https://example.com/mypkg.git@abc\n" + artifact + "\n"
             )
         elif "install" in cmd:
-            requirements.append(Path(cmd[cmd.index("-r") + 1]).read_text())
+            requirements.append(
+                Path(cmd[cmd.index("-r") + 1]).read_text(encoding="utf-8")
+            )
         elif "du" in cmd:
             result.stdout = f"1024\t{cmd[-1]}\n"
         return result
@@ -1084,7 +1086,9 @@ http = [{ name = "transport" }]
                 "client==1.0\ntransport==1.0\nunrelated==1.0\n"
             )
         elif "install" in cmd:
-            requirements.append(Path(cmd[cmd.index("-r") + 1]).read_text())
+            requirements.append(
+                Path(cmd[cmd.index("-r") + 1]).read_text(encoding="utf-8")
+            )
         elif "du" in cmd:
             result.stdout = f"1024\t{cmd[-1]}\n"
         return result
@@ -1133,7 +1137,9 @@ version = "2.0"
                 "client==2.0 ; sys_platform == 'linux'\n"
             )
         elif "install" in cmd:
-            requirements.append(Path(cmd[cmd.index("-r") + 1]).read_text())
+            requirements.append(
+                Path(cmd[cmd.index("-r") + 1]).read_text(encoding="utf-8")
+            )
         elif "du" in cmd:
             result.stdout = f"1024\t{cmd[-1]}\n"
         return result
@@ -1260,7 +1266,9 @@ source = { registry = "https://pypi.org/simple" }
                 "public-only==1.0\n"
             )
         elif "install" in cmd:
-            requirements.append(Path(cmd[cmd.index("-r") + 1]).read_text())
+            requirements.append(
+                Path(cmd[cmd.index("-r") + 1]).read_text(encoding="utf-8")
+            )
         elif "du" in cmd:
             result.stdout = f"1024\t{cmd[-1]}\n"
         return result
@@ -1372,7 +1380,9 @@ dependencies = [{ name = "shared" }]
             # The consumer independently declares these requirements. Resolve them
             # together with the checker's transformed export, without network/builds.
             combined = tmp_path / "combined.txt"
-            combined.write_text(requirements.read_text() + "mypkg==2.0\n")
+            combined.write_text(
+                requirements.read_text(encoding="utf-8") + "mypkg==2.0\n"
+            )
             result = real_run(
                 [
                     "uv",

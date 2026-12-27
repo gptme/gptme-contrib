@@ -920,7 +920,7 @@ def test_reply_fence_is_held_through_inbox_publication(
     calls: list[str] = []
 
     def gated_link(staged: Path, dest: Path, filename: str) -> Path:
-        calls.append(staged.read_text())
+        calls.append(staged.read_text(encoding="utf-8"))
         if len(calls) == 1:  # fence 1 is admitted and paused before linking
             in_link.set()
             assert release.wait(10)

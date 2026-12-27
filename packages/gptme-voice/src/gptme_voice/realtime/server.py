@@ -9,7 +9,6 @@ import asyncio
 import base64
 import contextlib
 import hashlib
-import ipaddress
 import json
 import logging
 import os
@@ -62,6 +61,11 @@ from .conversation_link import (  # noqa: F401
 )
 from .latency import latency_trace_from_env
 from .live_client import GPTLiveClient
+from .local_client import (
+    _is_local_client,
+    _is_loopback_host,
+    _websocket_peer_host,
+)
 from .missed_call_context import (
     CALLBACK_GREETING,
     CALLBACK_GUIDANCE,
@@ -132,41 +136,6 @@ def _drop_logged_query(record: logging.LogRecord) -> bool:
 
 # Header gptme-server's tunnel sets when this process is its voice sidecar.
 _BROWSER_SECRET_HEADER = "x-gptme-voice-secret"
-
-
-def _websocket_peer_host(websocket) -> str | None:
-    """Peer host from a Starlette (or mock) websocket.
-
-    Starlette's ``websocket.client`` is ``Address(host, port)`` — a namedtuple
-    with a ``.host`` field that is also a plain ``(host, port)`` tuple. ASGI
-    scope values and some test doubles are just the tuple. Accept both; never
-    assume ``.host`` exists.
-    """
-    client = getattr(websocket, "client", None)
-    if client is None:
-        return None
-    host = getattr(client, "host", None)
-    if isinstance(host, str) and host:
-        return host
-    if isinstance(client, tuple | list) and client:
-        first = client[0]
-        if isinstance(first, str) and first:
-            return first
-    return None
-
-
-def _is_loopback_host(host: str | None) -> bool:
-    """Whether a peer host is loopback, including IPv4-mapped IPv6."""
-    if host == "localhost":
-        return True
-    if host is None:
-        return False
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    mapped = getattr(address, "ipv4_mapped", None)
-    return address.is_loopback or (mapped is not None and mapped.is_loopback)
 
 
 def _websocket_has_vision(websocket) -> bool:
@@ -360,7 +329,7 @@ def _lookup_caller_identity(
         if people_dir.is_dir():
             for md_file in people_dir.glob("*.md"):
                 try:
-                    text = md_file.read_text()
+                    text = md_file.read_text(encoding="utf-8")
                     if from_number in text:
                         first_h1 = next(
                             (
@@ -970,6 +939,11 @@ class VoiceServer:
             or self.resume_window_seconds
         )
         self.post_call_command = _get_config_env("GPTME_VOICE_POST_CALL_COMMAND")
+        # Set when something outside this server (e.g. a monitor that reads the
+        # call archive) owns post-call follow-up, so the live prompt may promise it.
+        self.post_call_external = (
+            _get_config_env("GPTME_VOICE_POST_CALL_EXTERNAL") or ""
+        ).lower() in ("1", "true", "yes")
         self.gptme_server_url = _get_config_env("GPTME_VOICE_GPTME_SERVER_URL") or ""
         self.gptme_server_key = _get_config_env("GPTME_VOICE_GPTME_SERVER_KEY") or ""
         # Set by gptme-server when it runs this process as its voice sidecar:
@@ -1543,7 +1517,8 @@ class VoiceServer:
                 ),
                 indent=2,
                 sort_keys=True,
-            )
+            ),
+            encoding="utf-8",
         )
         return path
 
@@ -1566,7 +1541,7 @@ class VoiceServer:
                 continue
 
             try:
-                payload = json.loads(path.read_text())
+                payload = json.loads(path.read_text(encoding="utf-8"))
                 transcript = [
                     TranscriptTurn(
                         role=item["role"],
@@ -1812,7 +1787,12 @@ class VoiceServer:
         return call_group_id
 
     def _post_call_configured(self) -> bool:
-        """Whether hangup dispatches a post-call command (same test as the dispatcher)."""
+        """Whether post-call follow-up runs: an external owner, or a dispatchable command.
+
+        The command test matches the dispatcher's own emptiness check.
+        """
+        if self.post_call_external:
+            return True
         try:
             return bool(shlex.split(self.post_call_command or ""))
         except ValueError:
@@ -1882,7 +1862,7 @@ class VoiceServer:
             return None
 
         try:
-            payload = json.loads(path.read_text())
+            payload = json.loads(path.read_text(encoding="utf-8"))
         except Exception as exc:
             logger.warning("Failed to load handoff bootstrap %s: %s", path, exc)
             return None
@@ -3647,11 +3627,11 @@ class VoiceServer:
         Allows testing without Twilio by connecting directly from a browser
         or test client.
         """
-        peer_host = _websocket_peer_host(websocket)
-        if not _is_loopback_host(peer_host):
+        if not _is_local_client(websocket):
             logger.warning(
-                "Rejecting unauthenticated /local client %s",
-                peer_host or "unknown",
+                "Rejecting unauthenticated /local client %s: only clients and "
+                "web pages on this machine may call",
+                _websocket_peer_host(websocket) or "unknown",
             )
             await websocket.close(code=1008)
             return
@@ -4001,7 +3981,12 @@ class VoiceServer:
 @click.command()
 @click.option("--host", default="0.0.0.0", help="Host to bind to")
 @click.option("--port", default=8080, type=int, help="Port to bind to")
-@click.option("--workspace", default=None, help="Working directory for gptme commands")
+@click.option(
+    "--workspace",
+    default=None,
+    type=click.Path(exists=True, file_okay=False),
+    help="Working directory for gptme commands",
+)
 @click.option(
     "--provider",
     default=_PROVIDER_OPENAI,
@@ -4082,6 +4067,14 @@ def main(
         output_speed=output_speed,
         enable_browser_transport=enable_browser_transport,
     )
+    if not server._api_key:
+        # Without it the server starts fine and every call dies at connect,
+        # with only a traceback in this log and a dropped socket in the browser.
+        key = "XAI_API_KEY" if provider == _PROVIDER_GROK else "OPENAI_API_KEY"
+        raise click.ClickException(
+            f"{key} is not set. Export it, or put it under [env] in "
+            "~/.config/gptme/config.toml. Every call needs it."
+        )
 
     logger.info(
         "Starting voice server on %s:%s (provider=%s, model=%s, reasoning_effort=%s)",
