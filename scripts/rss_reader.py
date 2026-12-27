@@ -42,6 +42,7 @@ import yaml
 from bs4 import BeautifulSoup  # type: ignore[import-untyped]
 from dotenv import load_dotenv
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 # Load environment variables from .env file
@@ -177,7 +178,9 @@ def search_entries(
     try:
         pattern = re.compile(query, re.IGNORECASE)
     except re.error as e:
-        console.print(f"[red]Invalid regex pattern: {e}[/red]")
+        console.print(
+            f"[red]Invalid regex pattern: {escape(str(e))}[/red]", emoji=False
+        )
         return entries
 
     filtered = []
@@ -265,7 +268,10 @@ class FeedCache:
             with open(cache_path, "wb") as f:
                 pickle.dump(cached, f)
         except Exception as e:
-            console.print(f"[yellow]Warning: Failed to cache feed: {e}[/yellow]")
+            console.print(
+                f"[yellow]Warning: Failed to cache feed: {escape(str(e))}[/yellow]",
+                emoji=False,
+            )
 
     def clear(self) -> int:
         """Clear all cached feeds. Returns number of files removed."""
@@ -314,7 +320,10 @@ def format_entry(
     try:
         return template.format(**values)
     except KeyError as e:
-        console.print(f"[red]Error: Invalid placeholder in format template: {e}[/red]")
+        console.print(
+            f"[red]Error: Invalid placeholder in format template: {escape(str(e))}[/red]",
+            emoji=False,
+        )
         sys.exit(1)
 
 
@@ -338,7 +347,10 @@ def apply_filters(
                 if pattern.search(entry.title)
             ]
         except re.error as e:
-            console.print(f"[red]Error: Invalid title filter regex: {e}[/red]")
+            console.print(
+                f"[red]Error: Invalid title filter regex: {escape(str(e))}[/red]",
+                emoji=False,
+            )
             sys.exit(1)
 
     # Filter by source
@@ -349,7 +361,10 @@ def apply_filters(
                 (dt, src, entry) for dt, src, entry in filtered if pattern.search(src)
             ]
         except re.error as e:
-            console.print(f"[red]Error: Invalid source filter regex: {e}[/red]")
+            console.print(
+                f"[red]Error: Invalid source filter regex: {escape(str(e))}[/red]",
+                emoji=False,
+            )
             sys.exit(1)
 
     return filtered
@@ -359,7 +374,10 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
     """Load RSS feeds configuration from YAML file."""
     path = Path(config_path)
     if not path.exists():
-        console.print(f"[red]Error: Config file not found: {config_path}[/red]")
+        console.print(
+            f"[red]Error: Config file not found: {escape(str(config_path))}[/red]",
+            emoji=False,
+        )
         sys.exit(1)
 
     with open(path, encoding="utf-8") as f:
@@ -371,8 +389,15 @@ def get_feeds_for_domain(config: dict[str, Any], domain: str) -> dict[str, str]:
     """Extract feed URLs for a specific domain."""
     domains = config.get("domains", {})
     if domain not in domains:
-        console.print(f"[red]Error: Domain '{domain}' not found in config[/red]")
-        console.print(f"Available domains: {', '.join(domains.keys())}")
+        console.print(
+            f"[red]Error: Domain '{escape(domain)}' not found in config[/red]",
+            emoji=False,
+        )
+        console.print(
+            f"Available domains: {', '.join(domains.keys())}",
+            markup=False,
+            emoji=False,
+        )
         sys.exit(1)
 
     # Convert sources list to feeds dict
@@ -601,25 +626,25 @@ def format_validation_result(
     else:
         status = "[red]✗ INVALID[/red]"
 
-    lines.append(f"{status}: {result.url}")
+    lines.append(f"{status}: {escape(result.url)}")
 
     # Info
     if verbose and result.info:
         lines.append("\nInfo:")
         for key, value in result.info.items():
-            lines.append(f"  {key}: {value}")
+            lines.append(f"  {escape(str(key))}: {escape(str(value))}")
 
     # Errors
     if result.errors:
         lines.append("\nErrors:")
         for error in result.errors:
-            lines.append(f"  • {error}")
+            lines.append(f"  • {escape(str(error))}")
 
     # Warnings
     if result.warnings:
         lines.append("\nWarnings:")
         for warning in result.warnings:
-            lines.append(f"  • {warning}")
+            lines.append(f"  • {escape(str(warning))}")
 
     return "\n".join(lines)
 
@@ -656,14 +681,16 @@ def fetch_feed_safe(
     try:
         if not validate_url(url):
             console.print(
-                f"[yellow]Warning: Invalid URL for {source_name}: {url}[/yellow]"
+                f"[yellow]Warning: Invalid URL for {escape(source_name)}: {escape(url)}[/yellow]",
+                emoji=False,
             )
             return source_name, None
 
         feed = feedparser.parse(url)
         if feed.bozo:
             console.print(
-                f"[yellow]Warning: {describe_feed_failure(feed)} ({source_name})[/yellow]"
+                f"[yellow]Warning: {escape(describe_feed_failure(feed))} ({escape(source_name)})[/yellow]",
+                emoji=False,
             )
             return source_name, None
 
@@ -673,7 +700,10 @@ def fetch_feed_safe(
 
         return source_name, feed
     except Exception as e:
-        console.print(f"[yellow]Warning: Error fetching {source_name}: {e}[/yellow]")
+        console.print(
+            f"[yellow]Warning: Error fetching {escape(source_name)}: {escape(str(e))}[/yellow]",
+            emoji=False,
+        )
         return source_name, None
 
 
@@ -723,12 +753,14 @@ def fetch_feed(url: str, cache: FeedCache | None = None) -> feedparser.FeedParse
             return cached_feed
 
     if not validate_url(url):
-        console.print(f"[red]Error: Invalid URL: {url}[/red]")
+        console.print(f"[red]Error: Invalid URL: {escape(url)}[/red]", emoji=False)
         sys.exit(1)
 
     feed = feedparser.parse(url)
     if feed.bozo:  # feedparser sets this for malformed feeds AND fetch errors
-        console.print(f"[red]Error: {describe_feed_failure(feed)}[/red]")
+        console.print(
+            f"[red]Error: {escape(describe_feed_failure(feed))}[/red]", emoji=False
+        )
         sys.exit(1)
 
     # Cache successful fetch
@@ -924,7 +956,10 @@ def discover_feeds(url: str, timeout: int = 10) -> list[str]:
                     pass  # Skip failed attempts
 
     except requests.RequestException as e:
-        console.print(f"[yellow]Warning: Failed to fetch {url}: {e}[/yellow]")
+        console.print(
+            f"[yellow]Warning: Failed to fetch {escape(url)}: {escape(str(e))}[/yellow]",
+            emoji=False,
+        )
 
     return discovered
 
@@ -1279,13 +1314,15 @@ def main(
             console.print("[red]Error: --discover requires a website URL[/red]")
             sys.exit(1)
 
-        console.print(f"[cyan]Discovering feeds from {url}...[/cyan]\n")
+        console.print(
+            f"[cyan]Discovering feeds from {escape(url)}...[/cyan]\n", emoji=False
+        )
         discovered_feeds = discover_feeds(url)
 
         if discovered_feeds:
             console.print(f"[green]Found {len(discovered_feeds)} feed(s):[/green]\n")
             for i, feed_url in enumerate(discovered_feeds, 1):
-                console.print(f"  {i}. {feed_url}")
+                console.print(f"  {i}. {feed_url}", markup=False, emoji=False)
 
             # Optionally validate discovered feeds
             if validate or validate_verbose:
@@ -1295,7 +1332,7 @@ def main(
                     formatted = format_validation_result(
                         result, verbose=validate_verbose
                     )
-                    console.print(formatted)
+                    console.print(formatted, emoji=False)
                     console.print("")
         else:
             console.print("[yellow]No feeds discovered[/yellow]")
@@ -1345,7 +1382,7 @@ def main(
                 issues = len(result.errors) + len(result.warnings)
 
                 table.add_row(
-                    source_name,
+                    escape(source_name),
                     status,
                     entries,
                     age,
@@ -1353,15 +1390,15 @@ def main(
                     str(issues) if issues > 0 else "-",
                 )
 
-            console.print(table)
+            console.print(table, emoji=False)
 
             # Show detailed results if verbose
             if validate_verbose:
                 console.print("\n[bold]Detailed Results:[/bold]\n")
                 for source_name, result in results:
-                    console.print(f"\n[bold]{source_name}[/bold]")
+                    console.print(f"\n[bold]{escape(source_name)}[/bold]", emoji=False)
                     formatted = format_validation_result(result, verbose=True)
-                    console.print(formatted)
+                    console.print(formatted, emoji=False)
                     console.print("")
 
         else:
@@ -1376,7 +1413,7 @@ def main(
 
             result = validate_feed(url, cache=None)
             formatted = format_validation_result(result, verbose=validate_verbose)
-            console.print(formatted)
+            console.print(formatted, emoji=False)
 
             if not result.is_valid:
                 sys.exit(1)
@@ -1386,7 +1423,7 @@ def main(
     # Show search history if requested
     if search_history_flag:
         history = load_search_history(cache_dir)
-        console.print(format_search_history(history))
+        console.print(format_search_history(history), markup=False, emoji=False)
         return
 
     # Multi-feed mode (config-based)
@@ -1396,7 +1433,7 @@ def main(
         # Handle --list-tags
         if list_tags:
             tags_info = list_tags_info(cfg)
-            console.print(tags_info)
+            console.print(tags_info, markup=False, emoji=False)
             return
 
         # Handle --tags filtering
@@ -1405,7 +1442,8 @@ def main(
             feeds = get_feeds_by_tags(cfg, tag_list, tag_match)
             if not feeds:
                 console.print(
-                    f"[yellow]No feeds found matching tags: {', '.join(tag_list)} (match mode: {tag_match})[/yellow]"
+                    f"[yellow]No feeds found matching tags: {escape(', '.join(tag_list))} (match mode: {escape(tag_match)})[/yellow]",
+                    emoji=False,
                 )
                 return
         elif all_domains:
@@ -1440,7 +1478,9 @@ def main(
                         )
                     ],
                 }
-            console.print(json_lib.dumps(output_data, indent=2))
+            console.print(
+                json_lib.dumps(output_data, indent=2), markup=False, emoji=False
+            )
         else:
             # Text output with grouping
             if group_by == "tag":
@@ -1461,7 +1501,8 @@ def main(
                             search, search_in, len(all_entries), cache_dir
                         )
                     console.print(
-                        f"[dim]Found {len(all_entries)}/{original_count} entries matching '{search}' in {search_in}[/dim]\n"
+                        f"[dim]Found {len(all_entries)}/{original_count} entries matching '{escape(search)}' in {escape(search_in)}[/dim]\n",
+                        emoji=False,
                     )
 
                 # Convert back to (source, entry) format for format_by_tag_groups
@@ -1498,7 +1539,8 @@ def main(
                         )
 
                     console.print(
-                        f"[dim]Found {len(all_entries)}/{original_count} entries matching '{search}' in {search_in}[/dim]\n"
+                        f"[dim]Found {len(all_entries)}/{original_count} entries matching '{escape(search)}' in {escape(search_in)}[/dim]\n",
+                        emoji=False,
                     )
 
                     # Convert back to fetched_feeds structure
@@ -1525,7 +1567,7 @@ def main(
                     filter_title,
                     filter_source,
                 )
-            console.print(output)
+            console.print(output, markup=False, emoji=False)
 
         if show_cache_stats and cache:
             stats = cache.get_stats()
@@ -1565,7 +1607,7 @@ def main(
             },
             indent=2,
         )
-        console.print(output)
+        console.print(output, markup=False, emoji=False)
     else:
         # Text output
         from typing import cast
@@ -1587,7 +1629,8 @@ def main(
                 )
 
             console.print(
-                f"[dim]Found {len(searchable_entries)}/{original_count} entries matching '{search}' in {search_in}[/dim]\n"
+                f"[dim]Found {len(searchable_entries)}/{original_count} entries matching '{escape(search)}' in {escape(search_in)}[/dim]\n",
+                emoji=False,
             )
 
             # Convert back to feed structure
@@ -1605,7 +1648,7 @@ def main(
             filter_title,
             filter_source,
         )
-        console.print(output)
+        console.print(output, markup=False, emoji=False)
 
     if show_cache_stats and cache:
         stats = cache.get_stats()
