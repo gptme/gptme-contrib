@@ -40,7 +40,7 @@ def _split_top_level(body: str) -> list[str]:
     """Split an object literal's body on commas outside strings and brackets.
 
     Empty if a string or bracket is left open, or at a slash (a comment or a
-    regex, either of which can hold quotes): then the split can't be trusted.
+    regex) or ``${...}`` that can hold quotes: then the split can't be trusted.
     """
     parts, depth, start, quote, i = [], 0, 0, "", 0
     while i < len(body):
@@ -50,6 +50,8 @@ def _split_top_level(body: str) -> list[str]:
                 i += 1
             elif c == quote:
                 quote = ""
+            elif quote == "`" and body.startswith("${", i):
+                return []
         elif c in "\"'`":
             quote = c
         elif c == "/":
