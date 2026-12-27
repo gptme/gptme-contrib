@@ -101,7 +101,7 @@ def _get_cc_extra_projects_dirs() -> list[Path]:
     """
     raw = os.environ.get("GPTME_CC_EXTRA_PROJECTS_DIRS", "")
     dirs = [Path(part).expanduser() for part in raw.split(os.pathsep) if part.strip()]
-    return dirs + [_nested_root(root, "projects") for root in configured_roots("claude-code")]
+    return dirs + configured_roots("claude-code")
 
 
 def _unique(roots: Sequence[Path]) -> list[Path]:
@@ -797,7 +797,7 @@ def discover_codex_sessions(
         if codex_dir is not None
         else [
             _get_codex_sessions_dir(),
-            *(_nested_root(root, "sessions") for root in configured_roots("codex")),
+            *configured_roots("codex"),
         ]
     )
     found = [item for root in _unique(roots) for item in _dated_codex_sessions(start, end, root)]

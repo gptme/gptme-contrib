@@ -17,7 +17,7 @@ import click
 from . import session_index
 from .discovery import ROOT_ENV_HELP, parse_root_specs
 from .github_refs import ACTION_RANK, parse_ref
-from .config import config_path, load_config
+from .config import load_config
 from .search import strip_controls as _safe
 from .session_index import SessionIndexError
 
@@ -95,12 +95,6 @@ def index_command(
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--root") from exc
     config = load_config()
-    if config.missing:
-        # Its sessions would look deleted, and the index would drop them.
-        raise click.ClickException(
-            f"configured directory missing or empty: {', '.join(map(str, config.missing))}. "
-            f"Nothing was changed. Mount it, or remove it from {config_path()}"
-        )
     archives = tuple(dict.fromkeys([*archives, *config.archives]))
     records: Any = None
     try:

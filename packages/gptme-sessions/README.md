@@ -795,7 +795,8 @@ another file):
 # Directories of sealed bundles, as with `index --archive`.
 archives = ["~/agent-archive/sealed/laptop"]
 
-# Scanned in addition to this host's default location. One entry per directory, no globs.
+# Scanned in addition to this host's default location. Each path is the directory that holds the
+# sessions, not a parent of it. No globs.
 [[roots]]
 harness = "claude-code"   # gptme, claude-code, codex, copilot-cli, pi or agy
 path = "~/agent-archive/raw/laptop/.claude/projects"

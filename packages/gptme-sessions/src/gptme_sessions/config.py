@@ -22,6 +22,10 @@ CONFIG_ENV = "GPTME_SESSIONS_CONFIG"
 ROOT_HARNESSES = ("gptme", "claude-code", "codex", "copilot-cli", "pi", "agy")
 
 
+# Harness homes keep their sessions in this directory.
+_SESSIONS_IN = {"claude-code": "projects", "codex": "sessions"}
+
+
 class ConfigError(ValueError):
     """The configuration file cannot be read or is invalid."""
 
@@ -79,6 +83,10 @@ def _parse(data: dict[str, Any], path: Path) -> Config:
                 f"{path}: unknown harness {harness!r}; choose from {', '.join(ROOT_HARNESSES)}"
             )
         directory = _directory(entry["path"], path)
+        child = _SESSIONS_IN.get(harness)
+        if child and _is_dir(directory / child):
+            # Watching the parent would not notice that the child is gone.
+            raise ConfigError(f"{path}: use {directory / child} instead of {directory}")
         if _has_entries(directory):
             config.roots.setdefault(harness, []).append(directory)
         else:

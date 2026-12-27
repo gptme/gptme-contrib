@@ -40,7 +40,7 @@ from . import archived_rows
 from .agy import native_full_companion
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
-from .config import ConfigError, load_config
+from .config import ConfigError, config_path, load_config
 from .discovery import (
     discover_cc_sessions,
     discover_codex_sessions,
@@ -647,20 +647,16 @@ _JOIN_FIELDS = (
 )
 
 
-def _check_configured_roots(gone: int) -> None:
-    """Refuse to drop sessions while a configured root is away.
-
-    Checked after listing the files that are gone, so that a disk that
-    disappears during the run is noticed too.
-    """
+def _check_configured_roots() -> None:
+    """Refuse to go on while a configured root is away: its sessions would look deleted."""
     try:
         missing = load_config().missing
     except ConfigError as exc:
         raise SessionIndexError(str(exc)) from exc
     if missing:
         raise SessionIndexError(
-            f"configured directory missing or empty: {', '.join(map(str, missing))}; "
-            f"stopped before dropping {gone} sessions whose files are gone"
+            f"configured directory missing or empty: {', '.join(map(str, missing))}. "
+            f"No session was dropped. Mount it, or remove it from {config_path()}"
         )
 
 
@@ -924,21 +920,24 @@ def build_index(
         except ArchiveError as exc:
             raise SessionIndexError(str(exc)) from exc
         unmounted = empty_dirs(archives or ())
-        conn, carried = _open_writer_counting(
-            path, rebuild, sealing=bool(archives), empty_dirs=unmounted
-        )
-        stack.callback(conn.close)
         found = (
             discover_paths(days, roots) if paths is None else sorted({p.resolve() for p in paths})
         )
         stats.discovered = len(found)
+        # After discovery, so that a disk that disappeared during it is noticed,
+        # and before opening the index, because a rebuild discards the old one.
+        _check_configured_roots()
+        conn, carried = _open_writer_counting(
+            path, rebuild, sealing=bool(archives), empty_dirs=unmounted
+        )
+        stack.callback(conn.close)
         known = {
             row[0]: (row[1], row[2], row[3])
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
         gone = [p for p in known if not os.path.lexists(p)]
         if gone:
-            _check_configured_roots(len(gone))
+            _check_configured_roots()
         kept = archived_rows.archive_gone(conn, gone, known, sealed, empty_dirs=unmounted)
         for known_path in gone:
             if known_path in kept:

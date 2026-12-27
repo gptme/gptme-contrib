@@ -164,8 +164,9 @@ def test_index_refuses_when_a_disk_is_gone_but_its_path_is_not(
 
 
 @pytest.mark.usefixtures("empty_defaults")
+@pytest.mark.parametrize("args", [[], ["--rebuild"]])
 def test_a_disk_that_disappears_during_the_run_drops_nothing(
-    tmp_path: Path, write_config, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, write_config, monkeypatch: pytest.MonkeyPatch, args: list[str]
 ) -> None:
     disk = tmp_path / "disk"
     _claude(disk / "claude-code")
@@ -179,9 +180,9 @@ def test_a_disk_that_disappears_during_the_run_drops_nothing(
         return discover(*args, **kwargs)
 
     monkeypatch.setattr(session_index, "discover_paths", unmount_then_discover)
-    result = run.invoke(cli, ["index"])
+    result = run.invoke(cli, ["index", *args])
     assert result.exit_code == 1
-    assert "stopped before dropping 1 sessions" in result.output
+    assert "No session was dropped" in result.output
     count = run.invoke(cli, ["sql", "SELECT count(*) AS n FROM sessions", "--json"])
     assert json.loads(count.output)["rows"] == [[1]]
 
@@ -245,6 +246,15 @@ def test_order_is_by_date_across_roots(
     older = _sessions(tmp_path / "laptop")["codex"]
     write_config(_roots(tmp_path / "laptop", ["codex"]))
     assert discovery.discover_codex_sessions(*ALL) == [older, newer]
+
+
+@pytest.mark.parametrize(("harness", "child"), [("claude-code", "projects"), ("codex", "sessions")])
+def test_a_harness_home_is_an_error(tmp_path: Path, write_config, harness: str, child: str) -> None:
+    """Its settings would hide that the directory with the sessions is gone."""
+    (tmp_path / "home" / child).mkdir(parents=True)
+    write_config(f'[[roots]]\nharness = "{harness}"\npath = "{tmp_path / "home"}"\n')
+    with pytest.raises(ConfigError, match=f"use .*/home/{child} instead"):
+        load_config()
 
 
 def test_no_file_changes_nothing() -> None:
