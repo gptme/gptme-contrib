@@ -977,8 +977,11 @@ def _fetch_greptile_review_data(
 _UNSET: object = object()
 
 
-# Greptile's severity badge, e.g. `badges/p1.svg`. Only P0/P1 hold a merge.
-_GREPTILE_BLOCKING_BADGE_RE = re.compile(r"badges/p[01]\.svg", re.IGNORECASE)
+# Greptile's severity badge, e.g. `badges/p1.svg`, or its alt text `alt="P1"` (so a
+# new image address does not switch the rule off). Only P0/P1 hold a merge.
+_GREPTILE_BLOCKING_BADGE_RE = re.compile(
+    r"badges/p[01]\.svg|alt=[\"']P[01][\"']", re.IGNORECASE
+)
 # Inline comments of one review are created before the review's `submittedAt`.
 _GREPTILE_SKEW = timedelta(minutes=2)
 
@@ -1058,11 +1061,10 @@ def fetch_greptile_status(
         if "greptile" not in author.lower():
             continue
         # An open P0/P1 holds the merge whichever cycle or head it was posted
-        # on; an outdated thread (its lines changed) does not count.
-        if (
-            not thread.get("isResolved", False)
-            and not thread.get("isOutdated", False)
-            and _GREPTILE_BLOCKING_BADGE_RE.search(comments[0].get("body") or "")
+        # on. An outdated thread (its lines changed, also by an unrelated edit
+        # or a rebase) still counts until someone resolves it.
+        if not thread.get("isResolved", False) and _GREPTILE_BLOCKING_BADGE_RE.search(
+            comments[0].get("body") or ""
         ):
             unresolved_blocking += 1
         created_at = comments[0].get("createdAt", "")

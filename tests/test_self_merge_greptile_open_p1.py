@@ -67,17 +67,38 @@ def test_greptile_threads_posted_just_before_the_review_submit_count() -> None:
     assert status["unresolved_blocking"] == 1
 
 
-def test_greptile_blocking_count_ignores_p2_resolved_and_outdated_threads() -> None:
+def test_greptile_blocking_count_ignores_p2_and_resolved_but_not_outdated_threads() -> (
+    None
+):
     reviews = [
         {"author": {"login": "greptile-apps"}, "submittedAt": "2026-12-27T11:30:46Z"}
     ]
     threads = [
         _greptile_thread(P2_BODY, "2026-12-27T11:30:45Z"),
         _greptile_thread(P1_BODY, "2026-12-27T11:30:45Z", resolved=True),
-        _greptile_thread(P1_BODY, "2026-12-27T11:30:45Z", outdated=True),
     ]
     status = smc.fetch_greptile_status("o/r", 1, review_data=(reviews, threads))
     assert status["unresolved_blocking"] == 0
+
+
+def test_greptile_open_p1_thread_still_blocks_when_outdated() -> None:
+    """An unrelated edit or a rebase outdates a thread; only resolving it releases it."""
+    reviews = [
+        {"author": {"login": "greptile-apps"}, "submittedAt": "2026-12-27T11:30:46Z"}
+    ]
+    threads = [_greptile_thread(P1_BODY, "2026-12-27T11:30:45Z", outdated=True)]
+    status = smc.fetch_greptile_status("o/r", 1, review_data=(reviews, threads))
+    assert status["unresolved_blocking"] == 1
+
+
+def test_greptile_p1_is_recognized_by_alt_text_when_the_badge_address_changes() -> None:
+    reviews = [
+        {"author": {"login": "greptile-apps"}, "submittedAt": "2026-12-27T11:30:46Z"}
+    ]
+    body = '<img alt="P1" src="https://example.invalid/new/severity-high.png"> **x**'
+    threads = [_greptile_thread(body, "2026-12-27T11:30:45Z")]
+    status = smc.fetch_greptile_status("o/r", 1, review_data=(reviews, threads))
+    assert status["unresolved_blocking"] == 1
 
 
 def test_greptile_threads_of_an_older_cycle_stay_out_of_the_cycle_count() -> None:
