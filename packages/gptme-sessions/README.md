@@ -378,6 +378,8 @@ It also indexes Claude Code subagents and gptme eval runs, which `discover` and 
   hard links). A run that stops part-way leaves the
   file and the next `index` run continues it, or starts over if the old index was changed since
   (by `prune`, say); `--rebuild` always starts over.
+  Unless you pass `--rebuild`, a rebuild also reads every transcript the old index holds, so `--days`
+  never leaves you with a shorter index.
 - **Citations**: `<session_id>:<seq>`, where `seq` is the turn's position in the normalized
   transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
   only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.

@@ -1013,15 +1013,16 @@ def build_index(
             if paths is None
             else sorted({p.resolve() for p in paths})
         )
-        stats.discovered = len(found)
         if paths is None:
             # After discovery, so that a disk that disappeared during it is noticed,
             # and before opening the index, because a rebuild replaces the old one.
             _check_configured_roots()
-        conn, carried, publish = index_stage.open_build_writer(
+        conn, carried, owed, publish = index_stage.open_build_writer(
             path, rebuild, sealing=bool(archives), empty_dirs=unmounted
         )
         stack.callback(conn.close)
+        found += sorted(set(owed).difference(found))
+        stats.discovered = len(found)
         known = {
             row[0]: (row[1], row[2], row[3])
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")

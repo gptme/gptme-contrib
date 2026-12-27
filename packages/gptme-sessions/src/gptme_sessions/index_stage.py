@@ -136,11 +136,16 @@ def publish(conn: sqlite3.Connection, stage: Path, path: Path) -> None:
 
 def open_build_writer(
     path: Path, rebuild: bool, sealing: bool = False, empty_dirs: Sequence[Path] = ()
-) -> tuple[sqlite3.Connection, int, Callable[[], None]]:
+) -> tuple[sqlite3.Connection, int, list[Path], Callable[[], None]]:
     """Open the index for a build; caller holds the writer lock.
 
-    Returns the connection, the number of carried archived sessions and a
+    Returns the connection, the number of carried archived sessions, the
+    transcripts this build must read besides those it was given, and a
     ``publish`` callable to run once the build is complete.
+
+    Those transcripts are the ones the old index holds, unless ``rebuild`` was
+    asked for: a run for the last week that happens to upgrade the index, or to
+    finish an interrupted rebuild, must not swap in an index of one week.
 
     A rebuild or version change is built in a file beside the index and swapped
     in by ``publish``, so the old index keeps answering search, read and sql for
@@ -156,11 +161,13 @@ def open_build_writer(
     if not path.exists():
         return (
             *session_index._open_writer_counting(path, rebuild, sealing, empty_dirs),
+            [],
             lambda: None,
         )
     session_index._sweep_stale_probes(path)
     session_index._sweep_stale_probes(stage)
     version = session_index._existing_version(path)
+    asked = rebuild
     resume = False
     if stage.exists():
         resume = not rebuild and can_continue(stage, path)
@@ -171,6 +178,7 @@ def open_build_writer(
     if not (rebuild or version != session_index.INDEX_VERSION or resume):
         return (
             *session_index._open_writer_counting(path, rebuild, sealing, empty_dirs),
+            [],
             lambda: None,
         )
     # An index parked by an older release and never restored duplicates this one.
@@ -182,4 +190,10 @@ def open_build_writer(
     if not resume:
         mark_ready(conn)
 
-    return conn, carried, lambda: publish(conn, stage, path)
+    owed = [] if asked else _sources_on_disk(path)
+    return conn, carried, owed, lambda: publish(conn, stage, path)
+
+
+def _sources_on_disk(path: Path) -> list[Path]:
+    with closing(sqlite3.connect(path)) as old:
+        return [Path(p) for (p,) in old.execute("SELECT path FROM files") if os.path.lexists(p)]

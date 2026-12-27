@@ -290,6 +290,25 @@ def test_older_index_keeps_answering_during_and_until_the_rebuild(
         assert session_index._stored_version(conn) == session_index.INDEX_VERSION
 
 
+@pytest.mark.parametrize("start", ["version bump", "interrupted rebuild"])
+def test_a_narrow_run_does_not_swap_in_a_narrower_index(corpus: list[Path], start: str) -> None:
+    build_index(paths=corpus)
+    before = _digest()
+    if start == "version bump":
+        _downgrade(default_index_path(), session_index.INDEX_VERSION - 1)
+    else:
+
+        def stop(done: int, total: int) -> None:
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            build_index(paths=corpus, rebuild=True, progress=stop)
+
+    assert build_index(paths=corpus[:1]).discovered == len(corpus)
+    assert _digest() == before
+    assert build_index(paths=corpus[:1], rebuild=True).discovered == 1  # asked for
+
+
 def test_older_index_is_refused_for_calls_scoped_to_sources(corpus: list[Path]) -> None:
     """Their callers match ``seq`` against the current reader, and a version can renumber turns."""
     build_index(paths=corpus)
