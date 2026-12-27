@@ -7,7 +7,10 @@ the revision of the transcript it read.
 
 Rows live in ``grade-history.jsonl`` next to ``session-records.jsonl`` and are
 only ever appended. The newest row per ``(session_id, dimension)`` is the
-*current* one, so readers of the record fields keep working unchanged.
+*current* one: the newest value a grader computed. Readers of the record
+fields keep working unchanged. A value set by hand (``annotate``) or merged in
+from a concurrent writer is not a grader's verdict and is not a row, so the
+record can differ from the current row after one.
 
 Values that predate the history are not guessed: :func:`with_unknown` marks
 them ``version: "unknown"``.

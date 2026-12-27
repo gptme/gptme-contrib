@@ -3006,7 +3006,13 @@ def regrade(
         # rewrite() flushed the grades of the records it stored, after they
         # were accepted. Unchanged records are not rewritten, so their grades
         # go to the history here.
-        store.grade_history().append([event for rec in candidates for event in rec._grade_events])
+        # Under the store lock, like the flush inside rewrite(): the history
+        # append reads before it writes, so two overlapping writers could
+        # both emit the same row.
+        with store.lock():
+            store.grade_history().append(
+                [event for rec in candidates for event in rec._grade_events]
+            )
         for rec in candidates:
             rec._grade_events.clear()
 
@@ -4130,8 +4136,10 @@ def grades_group() -> None:
 
     ``regrade`` and the judge append to ``grade-history.jsonl`` next to the
     records and never erase a row. The newest row per session and dimension is
-    the current one. Grades from before the history are shown with version
-    ``unknown``.
+    the current one: the newest value a grader computed. An outcome an operator
+    set with ``annotate`` is not a grader's verdict and is not a row, so the
+    record can hold a different value than the current row. Grades from before
+    the history are shown with version ``unknown``.
     """
 
 

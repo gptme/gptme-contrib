@@ -231,7 +231,7 @@ def test_grades_versions_counts_archived_records(tmp_path: Path) -> None:
 
     code, out = _invoke(["grades", "versions"], tmp_path)
     assert code == 0
-    assert "outcome" in out and "2" in out
+    assert any(line.split() == ["outcome", "unknown", "2"] for line in out.splitlines())
 
 
 def test_regrade_keeps_no_history_for_a_rewrite_that_failed(tmp_path: Path, monkeypatch) -> None:
@@ -245,3 +245,44 @@ def test_regrade_keeps_no_history_for_a_rewrite_that_failed(tmp_path: Path, monk
     rc, _ = _invoke(["regrade", "--harness", "codex", "--outcome", "all"], tmp_path)
     assert rc != 0
     assert not store.grade_history().load()
+
+
+def test_regrade_appends_unchanged_grades_under_the_store_lock(tmp_path: Path, monkeypatch) -> None:
+    from gptme_sessions.grade_history import GradeHistory as GH
+
+    store = _seed(tmp_path, 1)
+    held: list[int] = []
+    real_append = GH.append
+
+    def _append(self, events):
+        held.append(SessionStore._lock_depth_of_current)
+        return real_append(self, events)
+
+    # Seeded as noop and graded noop again: nothing is rewritten, so the history
+    # append is the one in the regrade command itself.
+    orig_lock = SessionStore.lock
+
+    depth = {"n": 0}
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _lock(self):
+        with orig_lock(self):
+            depth["n"] += 1
+            try:
+                yield
+            finally:
+                depth["n"] -= 1
+
+    def _tracking_append(self, events):
+        held.append(depth["n"])
+        return real_append(self, events)
+
+    monkeypatch.setattr(SessionStore, "lock", _lock)
+    monkeypatch.setattr(GH, "append", _tracking_append)
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _extract(False))
+    rc, out = _invoke(["regrade", "--harness", "codex", "--outcome", "all"], tmp_path)
+    assert rc == 0, out
+    assert held and all(n > 0 for n in held)
+    assert [e.value for e in store.grade_history().load() if e.dimension == "outcome"]
