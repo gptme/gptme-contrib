@@ -348,3 +348,13 @@ def test_later_stdin_in_same_cell_cannot_resurrect_a_creation_session():
         + cell("finish", poll(), result(OTHER_URL))
     )
     assert extract_signals_codex(messages)["prs_submitted"] == []
+
+
+def test_create_and_completion_poll_in_same_cell_keep_creation_ownership():
+    messages = cell(
+        "create-and-poll",
+        'text(await tools.exec_command({cmd:"gh pr create"}));' + poll(),
+        result("", code=None, session=123),
+        result(PR_URL),
+    )
+    assert extract_signals_codex(messages)["prs_submitted"] == ["PR #42"]

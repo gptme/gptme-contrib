@@ -51,12 +51,10 @@ class CodexPRTracker:
             return "create", None
         if tool == "write_stdin":
             session = str(args.get("session_id"))
-            if session in self.sessions:
-                if args.get("chars", ""):
-                    self.sessions.pop(session)
-                    return "input", session
-                else:
-                    return "poll", session
+            if args.get("chars", ""):
+                self.sessions.pop(session, None)
+                return "input", session
+            return "poll", session
         return ("shell" if tool in ("exec_command", "write_stdin") else "other"), None
 
     def call(self, call_id: str, tool: str, args: object) -> None:
@@ -145,6 +143,8 @@ class CodexPRTracker:
                     self.sessions.pop(session, None)
                 continue
             if operation in ("other", "shell"):
+                continue
+            if operation == "poll" and session not in self.sessions:
                 continue
             previous = self.sessions.pop(session, "") if session else ""
             text = previous + "\n" + part.text
