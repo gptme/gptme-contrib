@@ -2883,6 +2883,8 @@ def regrade(
     Process-level outcomes (``failed``, ``violated_policy``) are never
     overwritten — the extractor cannot reconstruct them from a trajectory.
     A stored ``trajectory_grade`` is not changed either, despite the name.
+    Records whose transcript is missing (including after pruning) are skipped
+    without changing their outcome or other stored fields.
 
     After running this command, the store is updated in place.  Bandit
     posteriors are caller-side; recompute them separately from the corrected
@@ -2922,19 +2924,10 @@ def regrade(
     for rec in candidates:
         traj = Path(rec.trajectory_path) if rec.trajectory_path else None
         if traj is None or not traj.is_file():
-            if rec.outcome in _PROCESS_OUTCOMES or "outcome" in rec.annotated_fields:
-                unchanged += 1
-                continue
             no_trajectory += 1
-            if dry_run:
-                click.echo(
-                    f"  no-trajectory: {rec.session_id}  "
-                    f"outcome={rec.outcome}  (would reset to unknown)"
-                )
-            else:
-                rec.outcome = "unknown"
-                mutated.append(rec)
-            regraded += 1
+            click.echo(
+                f"  not regraded: transcript missing: {rec.session_id}  outcome={rec.outcome}"
+            )
             continue
 
         try:
@@ -2993,7 +2986,7 @@ def regrade(
     verb = "Would regrade" if dry_run else "Regraded"
     parts.append(f"{verb} {regraded} record(s)")
     if no_trajectory:
-        parts.append(f"{no_trajectory} missing trajectory (reset to unknown)")
+        parts.append(f"{no_trajectory} not regraded: transcript missing")
     if unchanged:
         parts.append(f"{unchanged} already correct")
     if errors:
