@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-from .agy import is_agy_wrapper_meta
+from .agy import _unquote_agy_arg, is_agy_wrapper_meta
 from .cc_usage import token_counter
 from .source_evidence import attach_usage
 from .transcript import NormalizedMessage
@@ -32,11 +32,94 @@ def unwrap_user_request(content: str) -> str:
     return match.group(1).strip() if match else content
 
 
+_TASK_DESCRIPTION = re.compile(r"^Task Description: (.*)$", re.MULTILINE)
+_NON_WORD = re.compile(r"[\s\\\"']+")
+# Characters of the command compared against a result's quoted ``Task Description``.
+_QUOTE_PROBE = 40
+
+
+def _contradicts_quoted_command(call: NormalizedMessage, result: str) -> bool:
+    """True when ``result`` quotes a command that is not the one ``call`` ran.
+
+    Background-task results repeat their command as ``Task Description: ...``.
+    The log may cut the text and JSON-quoting changes backslashes and quotes, so
+    only the first characters are compared, ignoring whitespace, quotes and
+    backslashes. A result that quotes nothing contradicts nothing.
+    """
+    match = _TASK_DESCRIPTION.search(result)
+    if not match:
+        return False
+    # Other tools (``schedule`` quotes ``Timer: ..., Prompt: ...``) use the same
+    # label for text that is not a command, so only ``run_command`` is compared.
+    if call.tool_name != "run_command":
+        return False
+    command = _unquote_agy_arg((call.tool_input or {}).get("CommandLine"))
+    if command is None:
+        return False
+    quoted = _NON_WORD.sub("", match.group(1))[:_QUOTE_PROBE]
+    ran = _NON_WORD.sub("", command)[:_QUOTE_PROBE]
+    n = min(len(quoted), len(ran))
+    return quoted[:n] != ran[:n]
+
+
+class _NativePairing:
+    """First-in, first-out pairing of native planner calls with ``GENERIC`` results.
+
+    Native agy logs carry no call ids, but ``GENERIC`` results follow the
+    ``PLANNER_RESPONSE`` that made the calls, one per call and in call order.
+    Each pair gets a generated ``seq-N`` id, so a recorded id is never mistaken
+    for one made here. The pairing is dropped for the rest of the session
+    (every id after it stays ``None``) as soon as it can no longer be trusted:
+    a result with no call waiting, a step that ends with calls unanswered
+    (except at the very end, where the log may simply be cut off), or a result
+    that quotes a different command than its call ran. The step that broke it
+    loses its ids too, since which of its calls the surviving results belong
+    to is no longer known.
+    """
+
+    def __init__(self) -> None:
+        self.enabled = True
+        self._next = 0
+        self._calls: list[NormalizedMessage] = []
+        self._pairs: list[tuple[NormalizedMessage, NormalizedMessage]] = []
+
+    def start_step(self, calls: list[NormalizedMessage]) -> None:
+        """A new planner step (or user turn, with no calls) ends the previous one."""
+        self.settle(at_end=False)
+        self._calls = calls
+        self._pairs = []
+
+    def settle(self, *, at_end: bool) -> None:
+        if self.enabled and len(self._pairs) < len(self._calls) and not at_end:
+            self._drop()
+
+    def result(self, message: NormalizedMessage) -> None:
+        if not self.enabled:
+            return
+        index = len(self._pairs)
+        if index >= len(self._calls) or _contradicts_quoted_command(
+            self._calls[index], message.content
+        ):
+            self._drop()
+            return
+        self._next += 1
+        call = self._calls[index]
+        call.tool_call_id = message.tool_call_id = f"seq-{self._next}"
+        self._pairs.append((call, message))
+
+    def _drop(self) -> None:
+        self.enabled = False
+        for call, result in self._pairs:
+            call.tool_call_id = result.tool_call_id = None
+
+
 def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
     """Normalize native agy step events or a runner-wrapper summary.
 
-    Native planner tool calls and ``GENERIC`` results carry no call IDs, so
-    ``tool_call_id`` stays ``None`` instead of a guessed pairing. A wrapper
+    Native planner tool calls and ``GENERIC`` results carry no call IDs. Where
+    the log is consistent they are paired first-in, first-out and given
+    generated ``seq-N`` ids (see :class:`_NativePairing` for when pairing is
+    dropped and the ids stay ``None``). A wrapper
     summary only carries the prompt and final response; newer wrappers also
     record text deltas and tool steps, paired by their recorded step identity.
     """
@@ -161,11 +244,13 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
         unfinished = {id(call) for key, (_, _, call) in active.items() if key not in completed}
         return [message for message in messages if id(message) not in unfinished]
 
+    pairing = _NativePairing()
     for record in msgs:
         rec_type = record.get("type")
         ts = record.get("created_at") if isinstance(record.get("created_at"), str) else None
         content = record.get("content") if isinstance(record.get("content"), str) else ""
         if rec_type == "USER_INPUT":
+            pairing.start_step([])
             if request := unwrap_user_request(str(content)):
                 messages.append(NormalizedMessage(role="user", content=request, timestamp=ts))
         elif rec_type == "SYSTEM_MESSAGE":
@@ -173,6 +258,7 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
                 messages.append(NormalizedMessage(role="system", content=content, timestamp=ts))
         elif rec_type == "PLANNER_RESPONSE":
             first = len(messages)
+            step_calls: list[NormalizedMessage] = []
             thinking = record.get("thinking")
             if isinstance(thinking, str) and thinking:
                 messages.append(
@@ -186,15 +272,16 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
                 if not isinstance(call, dict) or not isinstance(call.get("name"), str):
                     continue
                 args = call.get("args")
-                messages.append(
-                    NormalizedMessage(
-                        role="assistant",
-                        content="",
-                        tool_name=call["name"],
-                        tool_input=args if isinstance(args, dict) else None,
-                        timestamp=ts,
-                    )
+                call_message = NormalizedMessage(
+                    role="assistant",
+                    content="",
+                    tool_name=call["name"],
+                    tool_input=args if isinstance(args, dict) else None,
+                    timestamp=ts,
                 )
+                messages.append(call_message)
+                step_calls.append(call_message)
+            pairing.start_step(step_calls)
             # agy keeps the counters on the step itself; input excludes cached tokens.
             usage = {
                 key: count
@@ -221,13 +308,14 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
             is_error = record.get("status") == "ERROR"
             text = content or (error if isinstance(error, str) else "")
             if text or is_error:
-                messages.append(
-                    NormalizedMessage(
-                        role="tool_result",
-                        content=text,
-                        tool_result=text,
-                        is_error=is_error,
-                        timestamp=ts,
-                    )
+                result = NormalizedMessage(
+                    role="tool_result",
+                    content=text,
+                    tool_result=text,
+                    is_error=is_error,
+                    timestamp=ts,
                 )
+                messages.append(result)
+                pairing.result(result)
+    pairing.settle(at_end=True)
     return messages
