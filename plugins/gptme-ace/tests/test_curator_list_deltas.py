@@ -4,11 +4,13 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from click.testing import CliRunner
 from gptme_ace.curator import CuratorAgent, cli
 
 
-def _make_curator(tmp_path: Path) -> CuratorAgent:
+def _make_curator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> CuratorAgent:
+    monkeypatch.chdir(tmp_path)
     curator = CuratorAgent(dry_run=True)
     curator.delta_dir = tmp_path / "deltas"
     (curator.delta_dir / "pending").mkdir(parents=True, exist_ok=True)
@@ -37,8 +39,10 @@ def _write_json(path: Path, data: object) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
-def test_list_deltas_returns_valid_sorted_descending(tmp_path: Path) -> None:
-    curator = _make_curator(tmp_path)
+def test_list_deltas_returns_valid_sorted_descending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    curator = _make_curator(tmp_path, monkeypatch)
     pending = curator.delta_dir / "pending"
     _write_json(pending / "old.json", _valid_delta("delta-old", "2026-12-26T10:00:00Z"))
     _write_json(pending / "new.json", _valid_delta("delta-new", "2026-12-27T10:00:00Z"))
@@ -48,8 +52,10 @@ def test_list_deltas_returns_valid_sorted_descending(tmp_path: Path) -> None:
     assert result[0]["operations_count"] == 1
 
 
-def test_list_deltas_skips_corrupt_json(tmp_path: Path) -> None:
-    curator = _make_curator(tmp_path)
+def test_list_deltas_skips_corrupt_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    curator = _make_curator(tmp_path, monkeypatch)
     pending = curator.delta_dir / "pending"
     (pending / "corrupt.json").write_text("{not valid json", encoding="utf-8")
     _write_json(pending / "good.json", _valid_delta("delta-good"))
@@ -58,8 +64,10 @@ def test_list_deltas_skips_corrupt_json(tmp_path: Path) -> None:
     assert [d["delta_id"] for d in result] == ["delta-good"]
 
 
-def test_list_deltas_skips_invalid_utf8_file(tmp_path: Path) -> None:
-    curator = _make_curator(tmp_path)
+def test_list_deltas_skips_invalid_utf8_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    curator = _make_curator(tmp_path, monkeypatch)
     pending = curator.delta_dir / "pending"
     (pending / "bad_bytes.json").write_bytes(b"\xff\xfe\x00\x01")
     _write_json(pending / "good.json", _valid_delta("delta-good"))
@@ -68,8 +76,10 @@ def test_list_deltas_skips_invalid_utf8_file(tmp_path: Path) -> None:
     assert [d["delta_id"] for d in result] == ["delta-good"]
 
 
-def test_list_deltas_skips_unreadable_json_entry(tmp_path: Path) -> None:
-    curator = _make_curator(tmp_path)
+def test_list_deltas_skips_unreadable_json_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    curator = _make_curator(tmp_path, monkeypatch)
     pending = curator.delta_dir / "pending"
     (pending / "unreadable.json").mkdir()
     _write_json(pending / "good.json", _valid_delta("delta-good"))
@@ -78,8 +88,10 @@ def test_list_deltas_skips_unreadable_json_entry(tmp_path: Path) -> None:
     assert [d["delta_id"] for d in result] == ["delta-good"]
 
 
-def test_list_deltas_skips_non_dict_json(tmp_path: Path) -> None:
-    curator = _make_curator(tmp_path)
+def test_list_deltas_skips_non_dict_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    curator = _make_curator(tmp_path, monkeypatch)
     pending = curator.delta_dir / "pending"
     _write_json(pending / "list.json", ["not", "a", "dict"])
     _write_json(pending / "null.json", None)
@@ -90,8 +102,10 @@ def test_list_deltas_skips_non_dict_json(tmp_path: Path) -> None:
     assert [d["delta_id"] for d in result] == ["delta-good"]
 
 
-def test_list_deltas_skips_incomplete_delta_json(tmp_path: Path) -> None:
-    curator = _make_curator(tmp_path)
+def test_list_deltas_skips_incomplete_delta_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    curator = _make_curator(tmp_path, monkeypatch)
     pending = curator.delta_dir / "pending"
     for missing_key in (
         "delta_id",
@@ -109,8 +123,10 @@ def test_list_deltas_skips_incomplete_delta_json(tmp_path: Path) -> None:
     assert [d["delta_id"] for d in result] == ["delta-good"]
 
 
-def test_list_deltas_skips_null_or_non_list_operations(tmp_path: Path) -> None:
-    curator = _make_curator(tmp_path)
+def test_list_deltas_skips_null_or_non_list_operations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    curator = _make_curator(tmp_path, monkeypatch)
     pending = curator.delta_dir / "pending"
     null_ops = _valid_delta("delta-null-ops")
     null_ops["operations"] = None
@@ -127,9 +143,9 @@ def test_list_deltas_skips_null_or_non_list_operations(tmp_path: Path) -> None:
 
 
 def test_list_deltas_skips_invalid_source_insights_and_metadata_types(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    curator = _make_curator(tmp_path)
+    curator = _make_curator(tmp_path, monkeypatch)
     pending = curator.delta_dir / "pending"
 
     null_insights = _valid_delta("delta-null-ins")
@@ -150,8 +166,10 @@ def test_list_deltas_skips_invalid_source_insights_and_metadata_types(
     assert [d["delta_id"] for d in result] == ["delta-good"]
 
 
-def test_cli_list_survives_corrupt_and_incomplete_delta_files(tmp_path: Path) -> None:
-    curator = _make_curator(tmp_path)
+def test_cli_list_survives_corrupt_and_incomplete_delta_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    curator = _make_curator(tmp_path, monkeypatch)
     pending = curator.delta_dir / "pending"
     (pending / "corrupt.json").write_text("{broken", encoding="utf-8")
     null_ins = _valid_delta("delta-bad")
