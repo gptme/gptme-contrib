@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import BinaryIO, TextIO
 
+from .grade_history import GradeHistory
 from .record import ATTEMPT_KINDS, SessionRecord
 
 try:
@@ -441,6 +442,19 @@ class SessionStore:
         )
         return True
 
+    def grade_history(self) -> GradeHistory:
+        """The append-only grade history that sits beside the records file."""
+        return GradeHistory(self.sessions_dir)
+
+    def _flush_grade_events(self, records: list[SessionRecord]) -> None:
+        """Move queued grades from ``records`` into the grade history."""
+        events = [event for record in records for event in record._grade_events]
+        if not events:
+            return
+        self.grade_history().append(events)
+        for record in records:
+            record._grade_events.clear()
+
     def append(self, record: SessionRecord) -> Path:
         """Append and durably acknowledge one record after file and namespace sync."""
         with self.lock():
@@ -459,6 +473,7 @@ class SessionStore:
                 _fsync_directory(self.sessions_dir)
             _remember_stored(record, row)
             setattr(record, "_store_path", self.path)
+            self._flush_grade_events([record])
         return self.path
 
     def archive_paths(self) -> list[Path]:
@@ -656,6 +671,7 @@ class SessionStore:
                 if record._store_invented.get("session_id") not in (None, record.session_id):
                     del record._store_invented["session_id"]
                     record._store_invented.pop(_DERIVED_ID_FIELD, None)
+            self._flush_grade_events(records)
         return self.path
 
     def _without_archived(self, records: list[SessionRecord]) -> list[SessionRecord]:

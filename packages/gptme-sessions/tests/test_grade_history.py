@@ -1,0 +1,173 @@
+"""Grade history: every computed grade is kept, with the grader version."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from gptme_sessions.cli import cli
+from gptme_sessions.grade_history import (
+    GradeEvent,
+    GradeHistory,
+    diff_versions,
+    mixed_versions_note,
+    with_unknown,
+)
+from gptme_sessions.record import SessionRecord
+from gptme_sessions.store import SessionStore
+
+
+def _invoke(args: list[str], tmp_path: Path) -> tuple[int, str]:
+    result = CliRunner().invoke(cli, ["--sessions-dir", str(tmp_path)] + args)
+    return result.exit_code, result.output
+
+
+def _extract(productive: bool):
+    return lambda _path: {
+        "productive": productive,
+        "git_commits": [],
+        "file_writes": [],
+        "deliverables": [],
+        "deliverable_details": [],
+        "session_duration_s": 10,
+        "inferred_category": "code",
+        "usage": None,
+    }
+
+
+def _seed(tmp_path: Path, n: int) -> SessionStore:
+    store = SessionStore(sessions_dir=tmp_path)
+    for i in range(n):
+        traj = tmp_path / f"traj-{i}.jsonl"
+        traj.write_text("{}\n", encoding="utf-8")
+        store.append(
+            SessionRecord(
+                session_id=f"s{i}", harness="codex", outcome="noop", trajectory_path=str(traj)
+            )
+        )
+    return store
+
+
+def _regrade_with(monkeypatch, tmp_path: Path, version: str, productive: list[bool]) -> None:
+    """Regrade every session with a fake extractor ``version``; ``productive[i]`` is s{i}."""
+    monkeypatch.setattr("gptme_sessions.record.extractor_version", lambda: version)
+    monkeypatch.setattr("gptme_sessions.cli.extractor_version", lambda: version)
+    verdicts = {f"traj-{i}.jsonl": p for i, p in enumerate(productive)}
+    monkeypatch.setattr(
+        "gptme_sessions.cli.extract_from_path",
+        lambda path: _extract(verdicts[Path(path).name])(path),
+    )
+    rc, out = _invoke(["regrade", "--harness", "codex", "--outcome", "all"], tmp_path)
+    assert rc == 0, out
+
+
+def test_regrade_with_changed_extractor_keeps_old_and_new(tmp_path: Path, monkeypatch) -> None:
+    store = _seed(tmp_path, 4)
+    _regrade_with(monkeypatch, tmp_path, "ext-v1", [False, False, False, False])
+    _regrade_with(monkeypatch, tmp_path, "ext-v2", [True, True, False, False])
+
+    rows = [e for e in store.grade_history().load() if e.dimension == "outcome"]
+    s0 = sorted((e for e in rows if e.session_id == "s0"), key=lambda e: e.producer_version)
+    # the pre-history outcome, then the v1 and v2 results: nothing was erased
+    assert [(e.producer_version, e.value) for e in s0] == [
+        ("ext-v1", "noop"),
+        ("ext-v2", "productive"),
+        ("unknown", "noop"),
+    ]
+    assert all(e.transcript_revision for e in rows if e.producer_version != "unknown")
+
+    # the record field still holds the current value
+    assert {r.session_id: r.outcome for r in store.load_all()}["s0"] == "productive"
+
+    rc, out = _invoke(["grades", "diff", "--from", "ext-v1", "--to", "ext-v2"], tmp_path)
+    assert rc == 0, out
+    assert "2 of 4 sessions graded by both changed" in out
+    assert "noop -> productive: 2" in out
+
+
+def test_regrade_at_same_version_adds_nothing(tmp_path: Path, monkeypatch) -> None:
+    store = _seed(tmp_path, 2)
+    _regrade_with(monkeypatch, tmp_path, "ext-v1", [True, False])
+    before = store.grade_history().path.read_text()
+    _regrade_with(monkeypatch, tmp_path, "ext-v1", [True, False])
+    assert store.grade_history().path.read_text() == before
+
+
+def test_dry_run_regrade_writes_no_history(tmp_path: Path, monkeypatch) -> None:
+    store = _seed(tmp_path, 1)
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _extract(True))
+    rc, out = _invoke(["regrade", "--outcome", "all", "--dry-run"], tmp_path)
+    assert rc == 0, out
+    assert store.grade_history().load() == []
+
+
+def test_alignment_grade_records_judge_version_and_keeps_prior(tmp_path: Path) -> None:
+    store = SessionStore(sessions_dir=tmp_path)
+    rec = SessionRecord(session_id="j1", harness="gptme", llm_judge_score=0.4)
+    store.append(rec)
+    rec.set_alignment_grade(0.9, reason="r", model="haiku")
+    store.rewrite([rec])
+
+    rows = sorted(store.grade_history().load(), key=lambda e: e.at)
+    assert [(e.dimension, e.value, e.producer_kind) for e in rows] == [
+        ("alignment", 0.4, "judge"),
+        ("alignment", 0.9, "judge"),
+    ]
+    assert rows[0].producer_version == "unknown"
+    assert rows[1].producer_version.startswith("goal-alignment-")
+    assert rows[1].model == "haiku"
+
+
+def test_productivity_grade_is_flushed_on_append(tmp_path: Path) -> None:
+    store = SessionStore(sessions_dir=tmp_path)
+    rec = SessionRecord(session_id="p1", harness="gptme")
+    rec.set_productivity_grade(0.7)
+    store.append(rec)
+    (row,) = store.grade_history().load()
+    assert (row.dimension, row.value, row.producer_kind) == ("productivity", 0.7, "extractor")
+    assert row.producer_version.startswith("signals-")
+    assert "_grade_events" not in rec.to_dict()
+
+
+def test_pre_history_values_are_marked_unknown_not_guessed() -> None:
+    rec = SessionRecord(session_id="old", harness="gptme", outcome="productive")
+    rec.trajectory_grade = 0.6
+    events = with_unknown([], [rec])
+    assert {(e.dimension, e.value, e.producer_version) for e in events} == {
+        ("outcome", "productive", "unknown"),
+        ("productivity", 0.6, "unknown"),
+    }
+
+
+def test_mixed_versions_are_named() -> None:
+    events = [
+        GradeEvent("a", "alignment", 0.5, "judge", "j1", at="2026-01-01T00:00:00+00:00"),
+        GradeEvent("b", "alignment", 0.7, "judge", "j2", at="2026-01-02T00:00:00+00:00"),
+    ]
+    note = mixed_versions_note(events, "alignment")
+    assert note is not None and "j1 (1)" in note and "j2 (1)" in note
+    assert mixed_versions_note(events[:1], "alignment") is None
+
+
+def test_numeric_diff_reports_mean_delta() -> None:
+    events = [
+        GradeEvent("a", "productivity", 0.2, "extractor", "v1", at="2026-01-01T00:00:00+00:00"),
+        GradeEvent("a", "productivity", 0.6, "extractor", "v2", at="2026-01-02T00:00:00+00:00"),
+        GradeEvent("b", "productivity", 0.5, "extractor", "v1", at="2026-01-01T00:00:00+00:00"),
+        GradeEvent("b", "productivity", 0.5, "extractor", "v2", at="2026-01-02T00:00:00+00:00"),
+        GradeEvent("c", "productivity", 0.9, "extractor", "v1", at="2026-01-01T00:00:00+00:00"),
+    ]
+    d = diff_versions(events, "productivity", "v1", "v2")
+    assert (d.compared, d.changed) == (2, 1)
+    assert d.mean_delta == pytest.approx(0.2)
+    assert d.mean_abs_delta == pytest.approx(0.2)
+
+
+def test_history_survives_a_torn_line(tmp_path: Path) -> None:
+    history = GradeHistory(tmp_path)
+    history.append([GradeEvent("a", "outcome", "noop", "extractor", "v1")])
+    with open(history.path, "a", encoding="utf-8") as f:
+        f.write('{"session_id": "b", "dim')
+    assert [e.session_id for e in history.load()] == ["a"]
