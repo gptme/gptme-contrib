@@ -29,6 +29,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from gptme_sessions.codex_results import decode_codex_result
+from .codex_prs import CodexPRTracker
 from gptme_sessions.cc_usage import CCUsage, token_counter as _as_int
 from .deliverables import build_deliverable_detail, project_deliverable_details
 from gptme_sessions.github_posts import github_post_urls, is_single_creating_post
@@ -47,9 +49,9 @@ from gptme_sessions.pi import (
     validate_pi_records,
 )
 from gptme_sessions.trajectory import (
-    _CODEX_SCRIPT_WRAPPER_HEADER_RE,
-    _codex_output_metadata,
-    _codex_output_text,
+    _codex_output_text as _codex_output_text,
+    _codex_output_metadata as _codex_output_metadata,
+    _CODEX_SCRIPT_WRAPPER_HEADER_RE as _CODEX_SCRIPT_WRAPPER_HEADER_RE,
     _parse_timestamp,
     detect_format,
     parse_trajectory,
@@ -2593,9 +2595,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
 
     # Track function_call ids for matching with their outputs
     call_id_to_name: dict[str, str] = {}
-    pr_create_calls: set[str] = set()
-    pr_create_sessions: dict[str, str] = {}
-    pr_poll_sessions: dict[str, str] = {}
+    pr_tracker = CodexPRTracker()
     prs_submitted: list[str] = []
     pr_urls: list[str] = []
 
@@ -2661,21 +2661,13 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                     if call_id:
                         call_id_to_name[call_id] = tool
 
-                    if tool == "write_stdin":
-                        args = payload.get("arguments", "")
-                        if isinstance(args, str):
-                            try:
-                                args = json.loads(args)
-                            except ValueError:
-                                args = {}
-                        if isinstance(args, dict):
-                            session_id = str(args.get("session_id"))
-                            if session_id in pr_create_sessions:
-                                if args.get("chars", ""):
-                                    pr_create_sessions.pop(session_id)
-                                else:
-                                    pr_create_calls.add(call_id)
-                                    pr_poll_sessions[call_id] = session_id
+                    args = payload.get("arguments", "")
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            args = {}
+                    pr_tracker.call(call_id, tool, args)
 
                     # Detect file writes from exec_command arguments
                     if tool == "exec_command":
@@ -2687,8 +2679,6 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                                 pass
                         if isinstance(args, dict):
                             cmd = args.get("cmd") or ""
-                            if isinstance(cmd, str) and _has_pr_create_command(cmd):
-                                pr_create_calls.add(call_id)
                             _detect_codex_shell_file_writes(
                                 cmd,
                                 tool_name="exec_command",
@@ -2715,6 +2705,7 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
 
                 exec_input = payload.get("input", "") or ""
                 if isinstance(exec_input, str):
+                    pr_tracker.exec(call_id, exec_input)
                     for cmd_match in re.finditer(
                         r'tools\.exec_command\s*\(\s*[^)]*?(?:"cmd"|\bcmd)\s*:\s*("(?:[^"\\]|\\.)*")',
                         exec_input,
@@ -2723,10 +2714,6 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                             cmd = json.loads(cmd_match.group(1))
                         except (json.JSONDecodeError, ValueError):
                             continue
-                        if exec_input.count("tools.exec_command") == 1 and _has_pr_create_command(
-                            cmd
-                        ):
-                            pr_create_calls.add(call_id)
                         _detect_codex_shell_file_writes(
                             cmd,
                             tool_name="exec",
@@ -2738,37 +2725,22 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                         )
 
             elif payload_type == "function_call_output":
-                output = _codex_output_text(payload.get("output"))
                 call_id = payload.get("call_id", "")
                 tool_name = call_id_to_name.get(call_id, "")
 
-                # Error detection from shell output. Async ``wait`` output often
-                # nests the actual command result as escaped JSON.
-                scan_output, exit_code = _codex_output_metadata(
-                    output,
-                    allow_legacy_exec_command=(tool_name in ("exec_command", "write_stdin")),
+                result = decode_codex_result(
+                    payload.get("output"),
+                    allow_legacy_shell_result=tool_name in ("exec_command", "write_stdin"),
                 )
-                if exit_code is not None and exit_code != 0:
+                scan_output = result.text
+                if tool_name in ("exec_command", "write_stdin", "wait") and (
+                    result.script_failed
+                    or result.could_not_run
+                    or result.exit_code not in (None, 0)
+                ):
                     error_count += 1
-                if call_id in pr_create_calls:
-                    poll_session_id = pr_poll_sessions.get(call_id)
-                    previous = (
-                        pr_create_sessions.get(poll_session_id, "") if poll_session_id else ""
-                    )
-                    running = re.search(r"Process running with session ID (\d+)", output)
-                    if running:
-                        pr_create_sessions[running.group(1)] = previous + "\n" + scan_output
-                    else:
-                        if poll_session_id:
-                            pr_create_sessions.pop(poll_session_id, None)
-                        if exit_code == 0:
-                            _record_created_prs(
-                                previous + "\n" + scan_output,
-                                tool_name,
-                                prs_submitted,
-                                pr_urls,
-                                detail_by_value,
-                            )
+                for created in pr_tracker.outputs(call_id, result, payload.get("output")):
+                    _record_created_prs(created, tool_name, prs_submitted, pr_urls, detail_by_value)
 
                 # Git commit detection from shell output. Codex uses a persistent
                 # shell session: an initial exec_command spawns the shell, and
@@ -2799,33 +2771,20 @@ def extract_signals_codex(msgs: list[dict]) -> dict:
                 tool_name = call_id_to_name.get(call_id, "")
 
                 if tool_name == "exec":
-                    output = _codex_output_text(payload.get("output"))
-
-                    # Error detection from shell output
-                    scan_output, exit_code = _codex_output_metadata(output)
-                    if exit_code is not None and exit_code != 0:
+                    result = decode_codex_result(
+                        payload.get("output"), allow_legacy_shell_result=False
+                    )
+                    scan_output = result.text
+                    if (
+                        result.script_failed
+                        or result.could_not_run
+                        or result.exit_code not in (None, 0)
+                    ):
                         error_count += 1
-                    elif call_id in pr_create_calls:
-                        if exit_code == 0:
-                            _record_created_prs(
-                                scan_output, tool_name, prs_submitted, pr_urls, detail_by_value
-                            )
-                        elif exit_code is None:
-                            # A single structured shell result can hand its live
-                            # session to later read-only write_stdin polls.
-                            header = _CODEX_SCRIPT_WRAPPER_HEADER_RE.match(output)
-                            if header:
-                                try:
-                                    result = json.loads(output[header.end() :])
-                                except ValueError:
-                                    result = None
-                                if (
-                                    isinstance(result, dict)
-                                    and result.get("exit_code") is None
-                                    and type(result.get("session_id")) is int
-                                    and isinstance(result.get("output"), str)
-                                ):
-                                    pr_create_sessions[str(result["session_id"])] = result["output"]
+                    for created in pr_tracker.outputs(call_id, result, payload.get("output")):
+                        _record_created_prs(
+                            created, tool_name, prs_submitted, pr_urls, detail_by_value
+                        )
 
                     for commit_match in _iter_commit_matches(scan_output):
                         commit_hash = commit_match.group(1)

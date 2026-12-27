@@ -175,3 +175,38 @@ def test_unframed_tool_payload_mentioning_exit_code_is_not_an_error() -> None:
     r2 = decode_codex_result(with_output_line)
     assert r2.exit_code is None
     assert _codex_output_text(with_output_line) == (with_output_line, False)
+
+
+@pytest.mark.parametrize("prefix", ["", " ", "\n", "\t"])
+@pytest.mark.parametrize("cut", [False, True])
+def test_legacy_process_header_context_is_preserved_below_a_warning(prefix, cut):
+    text = prefix + "Process exited with code 1\nOutput:\napplication text"
+    if cut:
+        text = truncated(text)
+    assert decode_codex_result(text, allow_legacy_shell_result=False).exit_code is None
+    assert decode_codex_result(text).exit_code == 1
+
+
+def test_unwrapped_application_json_without_result_identity_has_no_status():
+    text = json.dumps({"exit_code": 1, "output": "application data"})
+    assert decode_codex_result(text, allow_legacy_shell_result=False).exit_code is None
+    assert decode_codex_result(text, allow_legacy_shell_result=False).text == text
+
+
+def test_malformed_script_header_does_not_promote_application_status():
+    result = decode_codex_result("Script completed\nProcess exited with code 1\napplication data")
+    assert result.exit_code is None
+
+
+def test_malformed_completed_script_does_not_invent_running_handles():
+    result = decode_codex_result("Script completed\nProcess running with session ID 123\n")
+    assert result.handles == frozenset()
+
+
+def test_js_framing_keeps_older_result_blocks_without_chunk_ids():
+    # The same bytes occur in genuine older write_stdin/wait results. Framing
+    # establishes that context; dictionary fields alone cannot identify origin.
+    legacy = json.dumps({"exit_code": 1, "output": "tests failed"})
+    result = decode_codex_result(blocks(legacy), allow_legacy_shell_result=False)
+    assert result.exit_code == 1
+    assert result.text.endswith("tests failed")
