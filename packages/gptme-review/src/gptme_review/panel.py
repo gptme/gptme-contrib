@@ -10,6 +10,7 @@ No brain checkout, private state directory or quota collector is consulted.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import signal
@@ -39,10 +40,34 @@ from .core import (
 _SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2}
 
 
+def _positive_float_env(name: str, default: float) -> float:
+    """Parse a positive finite float from the environment; invalid or <=0 keeps *default*."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value > 0 else default
+
+
+def _nonnegative_int_env(name: str, default: int) -> int:
+    """Parse a non-negative int from the environment; garbage or <0 keeps *default*."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
 #: Hard wall-clock cap per reviewer. The sweep's p90 target is one sweep
 #: interval (20 min); one-shot reviews measure 17-60s, so this is a runaway
 #: guard, not an expectation.
-PANEL_TIMEOUT_S = float(os.environ.get("AI_REVIEW_PANEL_TIMEOUT_S", "420"))
+PANEL_TIMEOUT_S = _positive_float_env("AI_REVIEW_PANEL_TIMEOUT_S", 420.0)
 
 
 #: Turn budget for the grok transport. One turn is not enough for a large
@@ -131,7 +156,7 @@ GROK_ENV_OVERRIDES = {"GROK_BACKEND_SEARCH": "0"}
 #: day, uncapped primary would take $120-380/day of ChatGPT-pool quota from
 #: autonomous work; past the cap reviews go to OpenRouter (the merge-gate
 #: fallback). 120 reviews is roughly $20/day list-equivalent.
-PRIMARY_DAILY_MAX = int(os.environ.get("AI_REVIEW_PANEL_PRIMARY_DAILY_MAX", "120"))
+PRIMARY_DAILY_MAX = _nonnegative_int_env("AI_REVIEW_PANEL_PRIMARY_DAILY_MAX", 120)
 
 
 #: Optional: in ``primary`` mode keep PUBLIC repos on OpenRouter while the key
