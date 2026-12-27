@@ -53,6 +53,29 @@ def _unmounted(empty_dirs: Sequence[Path], count: int) -> session_index.SessionI
     )
 
 
+def refuse_unmounted(path: Path, empty_dirs: Sequence[Path]) -> None:
+    """Raise what :func:`park` would raise for an unmounted archive, but earlier.
+
+    For a caller that is about to throw something away and then park: the run
+    refuses anyway, so what it would have thrown away must stay.
+    """
+    if not empty_dirs:
+        return
+    try:
+        with closing(sqlite3.connect(path)) as old:
+            columns = {row[1] for row in old.execute("PRAGMA table_info(sessions)")}
+            files = {row[1] for row in old.execute("PRAGMA table_info(files)")}
+            if "path" not in columns or "file_id" not in files:
+                return
+            mark = "archived_at" if "archived_at" in columns else "NULL"
+            rows = old.execute(f"SELECT path, {mark} FROM sessions").fetchall()  # noqa: S608
+    except sqlite3.DatabaseError:
+        return
+    unmarked = [p for p, m in rows if m is None and not os.path.lexists(p)]
+    if unmarked:
+        raise _unmounted(empty_dirs, len(unmarked))
+
+
 def park(
     path: Path,
     carry: Path,

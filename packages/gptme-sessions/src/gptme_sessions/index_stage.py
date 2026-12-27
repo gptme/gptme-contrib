@@ -192,6 +192,8 @@ def open_build_writer(
     if stage.exists():
         resume = not rebuild and can_continue(stage, path, sealed, empty_dirs=empty_dirs)
         if not resume:
+            # A run the unmounted archive will refuse must not throw the stage away first.
+            archived_rows.refuse_unmounted(path, empty_dirs)
             discard(stage)
             session_index._remove_db(carry)
             rebuild = True  # the build that was asked for never finished: start over

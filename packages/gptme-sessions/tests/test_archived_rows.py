@@ -947,6 +947,31 @@ def test_rebuild_with_archives_survives_an_unsealed_deletion_and_two_interruptio
     assert _citations(index, "zebra") and not _citations(index, "yak")
 
 
+def test_unmounted_archive_does_not_throw_away_an_interrupted_rebuild(
+    env: dict, tmp_path: Path
+) -> None:
+    """The run is refused anyway, so the hours of staged work must survive it."""
+    index = env["index"]
+    build_index(index, paths=env["paths"])
+
+    def crash(done: int, total: int) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        build_index(index, rebuild=True, paths=env["paths"], progress=crash)
+    stage = index.with_name(index.name + session_index.STAGE_SUFFIX)
+    inode = stage.stat().st_ino
+    env["paths"][0].unlink()
+    mount_point = tmp_path / "usb"
+    mount_point.mkdir()
+
+    with pytest.raises(SessionIndexError, match="drive mounted"):
+        build_index(index, paths=env["paths"][1:], archives=[mount_point])
+
+    assert stage.exists() and stage.stat().st_ino == inode
+    assert _citations(index, "gnu")
+
+
 def test_failed_copy_of_the_index_leaves_no_carry(
     env: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
