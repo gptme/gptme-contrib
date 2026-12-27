@@ -1,101 +1,97 @@
-"""Tool calls in gptme ``conversation.jsonl`` assistant messages.
+"""Tool calls in gptme ``conversation.jsonl`` assistant messages, as the ledger reads them.
 
-gptme writes calls in one of two formats: ``@tool(call_id): {...}`` lines
-(tool format) or fenced blocks named after the tool (markdown format). Both
-parsers return ``(tool, call_id, args_str)`` tuples with JSON ``args_str``.
+Which text is a call is decided by ``transcript.parse_gptme_toolcalls``. This
+module gives every call an id and pairs calls with their results.
 """
 
 from __future__ import annotations
 
-import json
 import re
+from dataclasses import dataclass
+from typing import Any
 
-from gptme_sessions.gptme_fences import BODY, CLOSE, OPEN, OUT, fence_roles
+from gptme_sessions.transcript import fenced_blocks, parse_gptme_toolcalls, runs_legacy_fences
 
-# gptme markdown tool format: a fenced block whose info string names the tool,
-# e.g. ```shell or ```save path/to/file. Only tools gptme runs from a block.
-_GPTME_MARKDOWN_TOOLS = frozenset(
-    {"shell", "ipython", "save", "append", "patch", "gh", "tmux", "read", "complete"}
-)
-_CALL_LINE_RE = re.compile(r"@(\w+)\(([^)]+)\):\s*(.*)")
-
-
-def _fenced(lines: list[str]) -> list[bool]:
-    """Whether each line is a fence or inside a fenced block (``fence_roles``)."""
-    return [role != OUT for role, _ in fence_roles(lines)]
+# Tools whose block text is a command line.
+_COMMAND_TOOLS = frozenset({"shell", "gh", "tmux"})
+_FILE_TOOLS = frozenset({"save", "append", "patch", "write", "edit"})
+_RAW_PATH_RE = re.compile(r'"path"\s*:\s*"([^"]+)"')
 
 
-def has_tool_format_call(content: str) -> bool:
-    """Whether ``content`` has an ``@tool(call_id):`` line outside fenced blocks.
+@dataclass(frozen=True)
+class GptmeCall:
+    """One call. ``call_id`` is synthetic when gptme wrote none (fences, XML)."""
 
-    The same text inside a block (a saved README, a quoted example) is file
-    content, not a call.
+    tool: str
+    call_id: str
+    args: dict[str, Any]
+    has_own_id: bool = False
+
+    @property
+    def command(self) -> str:
+        """The command line a ``shell``/``gh``/``tmux`` call gives, with ``gh`` in front."""
+        command = self.args.get("command")
+        if not isinstance(command, str) or not command:
+            return ""
+        return "gh " + command.removeprefix("gh ") if self.tool == "gh" else command
+
+
+def _args(tool: str, raw: dict[str, Any]) -> dict[str, Any]:
+    """``raw`` with a block's text under the argument name the tool uses."""
+    if set(raw) == {"raw"}:
+        # Malformed JSON that gptme repaired: a file it wrote is still named there.
+        path = _RAW_PATH_RE.search(raw["raw"]) if tool in _FILE_TOOLS else None
+        return {**raw, "path": path.group(1)} if path else raw
+    if "content" not in raw or "path" in raw:
+        return raw
+    body = str(raw["content"])
+    if tool in _COMMAND_TOOLS:
+        # ```gh pr create --title x``` has its command on the fence line.
+        return {"command": "\n".join(filter(None, [" ".join(raw.get("args", [])), body]))}
+    if tool == "ipython":
+        return {"code": body}
+    if tool == "read" and raw.get("args"):
+        return {**raw, "path": " ".join(raw["args"])}
+    return raw
+
+
+def message_calls(msg: dict, id_prefix: str) -> tuple[list[GptmeCall], list[str]]:
+    """``(calls, stamped_ids)`` of an assistant message.
+
+    ``stamped_ids[n]`` is the id of the call whose results carry
+    ``metadata["tool_call"] == n`` (see ``result_call_index``). It is empty if
+    that cannot be known: the message has a closed block with a tag that is not
+    a known tool, which a plugin or alias may have run, or it mixes XML calls
+    with others, of which gptme runs only one kind.
     """
-    lines = content.split("\n")
-    return any(
-        not fenced and _CALL_LINE_RE.match(line) for line, fenced in zip(lines, _fenced(lines))
+    content = msg.get("content")
+    if not isinstance(content, str) or not content:
+        return [], []
+    raw_calls = parse_gptme_toolcalls(
+        content, legacy_fences=runs_legacy_fences(msg.get("timestamp"))
     )
-
-
-def tool_format_calls(content: str) -> list[tuple[str, str, str]]:
-    """``(tool, call_id, args_str)`` for each ``@tool(call_id): {...}`` call.
-
-    A call starts at an ``@tool(call_id):`` line outside fenced blocks and its
-    args run to the next call.
-    """
-    calls: list[tuple[str, str, list[str]]] = []
-    lines = content.split("\n")
-    for line, fenced in zip(lines, _fenced(lines)):
-        m = None if fenced else _CALL_LINE_RE.match(line)
-        if m:
-            calls.append((m.group(1), m.group(2), [m.group(3)]))
-        elif calls:
-            calls[-1][2].append(line)
-    return [(tool, call_id, "\n".join(args)) for tool, call_id, args in calls]
-
-
-def markdown_format_calls(
-    content: str, id_prefix: str, *, require_alignment: bool = False
-) -> list[tuple[str, str, str]]:
-    """``(tool, call_id, args_str)`` for each closed top-level tool block.
-
-    Markdown-format calls carry no call id, so a synthetic one is used. Nested
-    fences (a ```shell block inside a saved markdown file) are not calls; see
-    ``fence_roles`` for how block boundaries are found.
-
-    ``require_alignment`` returns no calls if any closed top-level block has
-    an unrecognised tool name. Such blocks may execute through gptme aliases
-    (e.g. python -> ipython) or plugins, shifting result indices even if
-    execution stops before the last call. Do not infer alignment from results.
-    """
-    calls: list[tuple[str, str, str]] = []
-    aligned = True
-    tool = arg = ""
-    body: list[str] = []
-    lines = content.split("\n")
-    for line, (role, info) in zip(lines, fence_roles(lines)):
-        if role == OPEN:
-            name, _, arg = info.partition(" ")
-            tool = name if name in _GPTME_MARKDOWN_TOOLS else ""
-            arg = arg.strip()
-            body = []
-        elif role == BODY:
-            body.append(line)
-        elif role == CLOSE:
-            if tool:
-                text = "\n".join(body)
-                if tool in ("shell", "gh", "tmux"):
-                    args: dict[str, str] = {"command": text}
-                elif tool == "ipython":
-                    args = {"code": text}
-                elif arg:
-                    args = {"path": arg}
-                else:
-                    args = {}
-                calls.append((tool, f"{id_prefix}-{len(calls)}", json.dumps(args)))
-            else:
-                aligned = False
-    return calls if aligned or not require_alignment else []
+    if not raw_calls:
+        return [], []
+    calls: list[GptmeCall] = []
+    fenced: list[str] = []
+    native: list[str] = []
+    xml: list[str] = []
+    for i, raw in enumerate(raw_calls):
+        call_id = raw["call_id"] or f"{id_prefix}-{i}"
+        if raw["call_id"]:
+            native.append(call_id)
+        elif content[raw["start"]] == "<":
+            xml.append(call_id)
+        else:
+            fenced.append(call_id)
+        tool = raw["tool_name"]
+        calls.append(GptmeCall(tool, call_id, _args(tool, raw["tool_input"]), bool(raw["call_id"])))
+    if len(fenced_blocks(content)) != len(fenced):
+        return calls, []
+    if xml:
+        return calls, [] if fenced or native else xml
+    # gptme runs a message's fenced calls before its native ones.
+    return calls, fenced + native
 
 
 def result_call_index(msg: dict) -> int | None:

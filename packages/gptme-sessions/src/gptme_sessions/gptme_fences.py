@@ -15,8 +15,12 @@ _EXEC_LANGS = frozenset(
 _NESTED_CLOSER_LOOKAHEAD = 20
 _AFTER_CLOSER_LOOKAHEAD = 4
 
-# Per-line roles from ``fence_roles``.
-OUT, OPEN, BODY, CLOSE = "out", "open", "body", "close"
+# A closer that runs straight into the next opener: the opener part, after the
+# closer's own backticks (gptme.codeblock._JOINED_FENCE).
+_JOINED_OPENER_RE = re.compile(r"^(`{3,})([^\s`].*)$")
+
+# Per-line roles from ``fence_roles``. ``JOIN`` closes one block and opens the next.
+OUT, OPEN, BODY, CLOSE, JOIN = "out", "open", "body", "close", "join"
 
 
 def _opens_nested_bare_block(lines: list[str], i: int) -> bool:
@@ -45,7 +49,9 @@ def fence_roles(lines: list[str]) -> list[tuple[str, str]]:
 
     ``role`` is ``open``/``close`` for a top-level block's fences, ``body``
     for lines inside it (nested fences included) and ``out`` otherwise;
-    ``info`` is the open block's info string. Nested blocks follow gptme:
+    ``info`` is the open block's info string. ``join`` is a closer and the next
+    block's opener on one line (six backticks, then ``shell``), with the new
+    block's ``info``. Nested blocks follow gptme:
     a tagged fence opens one; a bare fence closes the innermost one, except
     that at the top level it opens one when ``_opens_nested_bare_block``
     says so (never in shell/ipython blocks), and only a bare fence at least
@@ -64,8 +70,14 @@ def fence_roles(lines: list[str]) -> list[tuple[str, str]]:
                 depth, fence_len, info = 1, len(m.group(1)), m.group(2).strip()
                 roles.append((OPEN, info))
             continue
+        joined = None
+        if depth == 1 and line.startswith("`" * fence_len):
+            joined = _JOINED_OPENER_RE.match(line[fence_len:])
         if m is None:
             roles.append((BODY, info))
+        elif joined:
+            fence_len, info = len(joined.group(1)), joined.group(2).strip()
+            roles.append((JOIN, info))
         elif m.group(2).strip():
             depth += 1
             roles.append((BODY, info))

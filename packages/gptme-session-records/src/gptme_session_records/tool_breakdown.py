@@ -14,7 +14,7 @@ import re
 from collections import Counter
 from typing import Any
 
-from .gptme_tool_calls import has_tool_format_call, markdown_format_calls, tool_format_calls
+from .gptme_tool_calls import GptmeCall, message_calls
 
 _JS_TOKEN = re.compile(r"[a-zA-Z_$][\w$]*|\d+(?:\.\d+)?|\?\.|[^\s]")
 # ">" ends an arrow ("=>") and is a comparison otherwise: a "/" after either
@@ -142,12 +142,11 @@ def extract_tool_breakdown(records: list[dict], harness: str) -> dict[str, Any]:
     seen: set[str] = set()
     compactions = compaction_events = 0
     image_reads = 0
-    markdown = not any(
-        record.get("role") == "assistant"
-        and isinstance(record.get("content"), str)
-        and has_tool_format_call(record["content"])
-        for record in records
-    )
+    gptme_calls: dict[int, list[GptmeCall]] = {}
+    if harness == "gptme":
+        for index, record in enumerate(records):
+            if record.get("role") == "assistant" and isinstance(record.get("content"), str):
+                gptme_calls[index] = message_calls(record, f"md{index}")[0]
 
     def add(name: object, call_id: object = None, args: object = None) -> bool:
         nonlocal image_reads
@@ -205,20 +204,8 @@ def extract_tool_breakdown(records: list[dict], harness: str) -> dict[str, Any]:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     add(block.get("name"), block.get("id"), block.get("input"))
         elif harness == "gptme":
-            content = record.get("content")
-            if record.get("role") != "assistant" or not isinstance(content, str):
-                continue
-            parsed = (
-                markdown_format_calls(content, f"md{index}")
-                if markdown
-                else tool_format_calls(content)
-            )
-            for name, call_id, arguments_text in parsed:
-                try:
-                    arguments = json.loads(arguments_text)
-                except ValueError:
-                    arguments = None
-                add(name, call_id, arguments)
+            for call in gptme_calls.get(index, ()):
+                add(call.tool, call.call_id, call.args)
         elif harness == "pi":
             if kind == "compaction":
                 compactions += 1

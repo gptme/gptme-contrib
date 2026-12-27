@@ -27,7 +27,7 @@ from .discovery import (
     extract_project,
     extract_session_name,
 )
-from .gptme_fences import CLOSE, OPEN, fence_roles
+from .gptme_fences import CLOSE, JOIN, OPEN, fence_roles
 from .pi import active_pi_records, extract_usage_pi
 from .source_evidence import (
     CC_REASONING_FIELDS,
@@ -326,7 +326,7 @@ _NATIVE_TOOL_RE = re.compile(
 _FILE_CONTENT_TOOLS = ("save", "append", "patch", "morph", "hashline_edit")
 
 
-def _fenced_blocks(content: str) -> list[tuple[int, int, str, str]]:
+def fenced_blocks(content: str) -> list[tuple[int, int, str, str]]:
     """``(start, end, lang tag, body)`` of each closed top-level fenced block.
 
     Where a block ends follows gptme's own rule, so a block may be empty and may
@@ -335,11 +335,17 @@ def _fenced_blocks(content: str) -> list[tuple[int, int, str, str]]:
     blocks = []
     lines = content.split("\n")
     pos = start = first = 0
+    tag = ""
     for i, (line, (role, info)) in enumerate(zip(lines, fence_roles(lines))):
+        if role in (CLOSE, JOIN):
+            # On a joined line the next block starts at its own three backticks.
+            end = pos + (len(line) if role == CLOSE else line.index(info) - 3)
+            blocks.append((start, end, tag, "\n".join(lines[first:i])))
+            start = end
         if role == OPEN:
-            start, first = pos, i + 1
-        elif role == CLOSE:
-            blocks.append((start, pos + len(line), info, "\n".join(lines[first:i])))
+            start = pos
+        if role in (OPEN, JOIN):
+            first, tag = i + 1, info
         pos += len(line) + 1
     return blocks
 
@@ -442,6 +448,11 @@ def _find_json_end(s: str, start: int) -> int | None:
     return None
 
 
+def runs_legacy_fences(timestamp: object) -> bool:
+    """Whether gptme still ran ``bash``/``sh``/``python`` fences at ``timestamp`` (ISO 8601)."""
+    return isinstance(timestamp, str) and "" < timestamp < _LEGACY_FENCES_UNTIL
+
+
 def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[dict[str, Any]]:
     """Parse tool calls from a gptme assistant message.
 
@@ -466,10 +477,13 @@ def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[
     results: list[dict[str, Any]] = []
 
     # Every fenced block, including ones that are not tool calls. Native
-    # ``@tool(id): {...}`` syntax inside a fence is example text (docs, quoted
+    # ``@tool(id): {...}`` or XML syntax inside a fence is example text (docs, quoted
     # transcripts), not an invocation — gptme's own parser skips these ranges
     # too. Without this, a ```txt example would be exported as a real call.
-    fence_ranges = [(start, end) for start, end, _, _ in _fenced_blocks(content)]
+    fence_ranges = [(start, end) for start, end, _, _ in fenced_blocks(content)]
+
+    def in_fence(pos: int) -> bool:
+        return any(start <= pos < end for start, end in fence_ranges)
 
     # --- Native @tool(id): {json} ---
     search_from = 0
@@ -485,14 +499,12 @@ def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[
         if json_end is None:
             search_from = m.end()
             continue
+        raw_args = content[json_start:json_end]
         try:
-            kwargs: dict[str, Any] = json.loads(content[json_start:json_end])
-        except (json.JSONDecodeError, ValueError):
-            search_from = m.end()
-            continue
-        if not isinstance(kwargs, dict):
-            search_from = m.end()
-            continue
+            kwargs: dict[str, Any] = json.loads(raw_args, strict=False)
+        except ValueError:
+            # gptme repairs malformed arguments and runs the call anyway.
+            kwargs = {"raw": raw_args}
         results.append(
             {
                 "tool_name": tool_name,
@@ -505,7 +517,7 @@ def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[
         search_from = json_end
 
     # --- Markdown fenced code blocks ---
-    for start, end, lang_tag, body in _fenced_blocks(content):
+    for start, end, lang_tag, body in fenced_blocks(content):
         if not lang_tag:
             continue
         lang_first = lang_tag.split()[0].lower()
@@ -535,6 +547,8 @@ def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[
 
     # --- XML <tool-use> ---
     for m in _XML_TOOLUSE_RE.finditer(content):
+        if in_fence(m.start()):
+            continue
         tool_name = m.group(1)
         body = m.group(2).strip()
         results.append(
@@ -549,6 +563,8 @@ def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[
 
     # --- XML <function_calls> (Anthropic-style used by some gptme sessions) ---
     for wrapper in _FUNCTION_CALLS_RE.finditer(content):
+        if in_fence(wrapper.start()):
+            continue
         invokes = list(_INVOKE_RE.finditer(wrapper.group(1)))
         for index, m in enumerate(invokes):
             tool_name = m.group(1)
@@ -678,9 +694,7 @@ def _normalize_gptme(
                 )
             if marked and not content:
                 continue
-        tool_calls = parse_gptme_toolcalls(
-            content, legacy_fences=ts is not None and ts < _LEGACY_FENCES_UNTIL
-        )
+        tool_calls = parse_gptme_toolcalls(content, legacy_fences=runs_legacy_fences(ts))
         if not tool_calls:
             normalized.append(
                 NormalizedMessage(role="assistant", content=content, timestamp=ts, usage=usage)
