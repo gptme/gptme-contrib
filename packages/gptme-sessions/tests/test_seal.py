@@ -457,8 +457,8 @@ def test_seal_cli_dry_run_names_no_bundle_count(
     dry = CliRunner().invoke(archive_cli.seal_command, [*args, "--dry-run"])
     real = CliRunner().invoke(archive_cli.seal_command, args)
 
-    assert dry.output.startswith("would seal 1 files (0.0 MiB); 0 already sealed")
-    assert real.output.startswith("sealed 1 files (0.0 MiB) into 1 bundles; ")
+    assert dry.output.startswith("would seal 1 transcripts (0.0 MiB); 0 already sealed")
+    assert real.output.startswith("sealed 1 transcripts (0.0 MiB) into 1 bundles; ")
 
 
 @pytest.mark.parametrize("days", ["nan", "inf", "1e308"])
@@ -504,7 +504,8 @@ def test_seal_takes_a_claude_sessions_own_directory(tmp_path: Path) -> None:
 
     assert _sealed(out, "members") == {str(main)}
     assert _sealed(out, "session_files") == {str(p) for p in beside}
-    assert result.sealed == 4
+    assert (result.sealed, result.session_files.sealed) == (1, 3)
+    assert result.sealed_bytes == main.stat().st_size
     (manifest,) = out.glob(f"*{archive.MANIFEST_SUFFIX}")
     child = next(m for m in archive.read_manifest(manifest, "session_files") if "agent-a" in m.path)
     assert archive.read_member(result.bundles[0], child.arcname) == b"child\n"
@@ -548,11 +549,34 @@ def test_seal_adds_side_files_to_an_older_archive_without_repeating_transcripts(
 
     result = archive.seal([main], out, older_than_days=7)
 
-    assert (result.sealed, result.already_sealed, result.too_recent) == (1, 1, 1)
+    assert (result.sealed, result.already_sealed, result.too_recent) == (0, 1, 0)
+    files = result.session_files
+    assert (files.sealed, files.already_sealed, files.too_recent) == (1, 0, 1)
     assert _sealed(out, "session_files") == {str(child)}
     assert recent.exists()
     again = archive.seal([main], out, older_than_days=7)
-    assert (again.sealed, again.already_sealed) == (0, 2)
+    assert (again.already_sealed, again.session_files.already_sealed) == (1, 1)
+    assert again.bundles == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything")
+def test_seal_reports_a_session_directory_it_cannot_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main = _old(tmp_path.resolve() / "projects" / "p" / "s1.jsonl")
+    without_dir = _old(tmp_path.resolve() / "projects" / "p" / "s2.jsonl")
+    hidden = _old(main.with_suffix("") / "subagents" / "agent-a.jsonl").parent
+    hidden.chmod(0)
+    monkeypatch.setattr(
+        archive_cli.session_index, "discover_paths", lambda *_, **__: [main, without_dir]
+    )
+    try:
+        result = CliRunner().invoke(archive_cli.seal_command, ["--out", str(tmp_path / "out")])
+    finally:
+        hidden.chmod(0o700)
+    assert "sealed 2 transcripts" in result.output
+    assert "sealed 0 files kept with them" in result.output
+    assert "1 unreadable" in result.output
 
 
 def test_seal_command_includes_eval_runs_that_the_index_leaves_out(

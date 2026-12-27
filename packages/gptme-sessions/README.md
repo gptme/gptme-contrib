@@ -400,7 +400,7 @@ results), and for gptme the rest of the session directory except `workspace`. Th
 these under `session_files`, apart from the transcripts in `members`. `index --archive` and `prune`
 act on `members` only, so pruning leaves the raw side files in place. gptme's eval runs
 (`gptme-evals-*`), which the other commands leave out, are sealed too. Bundles sealed before this
-lack both; the next `seal` adds them.
+lack both; the next `seal` adds them. `--json` counts side files apart, under `session_files`.
 
 ### Archived sessions
 

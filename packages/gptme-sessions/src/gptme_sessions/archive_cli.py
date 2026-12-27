@@ -103,11 +103,18 @@ def seal_command(
     # A dry run plans no bundles, so it has no number to give.
     into = "" if dry_run else f" into {len(result.bundles)} bundles"
     click.echo(
-        f"{verb} {result.sealed} files ({result.sealed_bytes / 2**20:.1f} MiB)"
+        f"{verb} {result.sealed} transcripts ({result.sealed_bytes / 2**20:.1f} MiB)"
         f"{into}; {result.already_sealed} already sealed, "
         f"{result.too_recent} too recent, {result.changed} changed while reading, "
         f"{result.unreadable} unreadable"
     )
+    files = result.session_files
+    if any(dataclasses.astuple(files)):
+        click.echo(
+            f"{verb} {files.sealed} files kept with them ({files.sealed_bytes / 2**20:.1f} MiB); "
+            f"{files.already_sealed} already sealed, {files.too_recent} too recent, "
+            f"{files.changed} changed while reading, {files.unreadable} unreadable"
+        )
     for bundle in result.bundles:
         click.echo(f"  {bundle}")
 

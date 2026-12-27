@@ -59,14 +59,21 @@ class Member:
 
 
 @dataclass
-class SealResult:
-    bundles: list[Path] = field(default_factory=list)
+class SealCounts:
     sealed: int = 0
     sealed_bytes: int = 0
     already_sealed: int = 0
     too_recent: int = 0
     changed: int = 0
     unreadable: int = 0
+
+
+@dataclass
+class SealResult(SealCounts):
+    """Counts of transcripts, and apart from them of the files kept beside them."""
+
+    bundles: list[Path] = field(default_factory=list)
+    session_files: SealCounts = field(default_factory=SealCounts)
 
 
 def sealed_versions(out_dir: Path) -> set[tuple[str, int, int, int]]:
@@ -86,7 +93,7 @@ def sealed_versions(out_dir: Path) -> set[tuple[str, int, int, int]]:
     return found
 
 
-def _files_beside(transcripts: Iterable[Path]) -> set[Path]:
+def _files_beside(transcripts: Iterable[Path], counts: SealCounts) -> set[Path]:
     """Files harnesses keep with the sessions of *transcripts* that discovery does not list.
 
     - Claude Code: ``<session-id>/`` beside ``<session-id>.jsonl``, with subagent
@@ -94,8 +101,15 @@ def _files_beside(transcripts: Iterable[Path]) -> set[Path]:
     - gptme: the rest of the session directory, except its ``workspace``. A
       subagent is a session of its own.
 
-    Symlinks are not followed: they lead out of the session.
+    Symlinks are not followed: they lead out of the session. What cannot be
+    read is counted, so that a run does not look complete when it is not.
     """
+
+    def failed(exc: OSError) -> None:
+        # Most Claude Code sessions have no directory of their own.
+        if not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            counts.unreadable += 1
+
     dirs = {
         path.parent if path.name == "conversation.jsonl" else path.with_suffix("")
         for path in transcripts
@@ -104,14 +118,15 @@ def _files_beside(transcripts: Iterable[Path]) -> set[Path]:
     for directory in dirs:
         if directory.is_symlink():
             continue
-        for parent, subdirs, names in os.walk(directory):
+        for parent, subdirs, names in os.walk(directory, onerror=failed):
             if Path(parent) == directory and "workspace" in subdirs:
                 subdirs.remove("workspace")
             for name in names:
                 file = Path(parent, name)
                 try:
                     st = file.lstat()
-                except OSError:
+                except OSError as exc:
+                    failed(exc)
                     continue
                 if stat.S_ISREG(st.st_mode) and st.st_size:
                     found.add(file)
@@ -321,20 +336,21 @@ def _seal(
     batch_bytes = 0
     groups = _groups(paths, result)
     transcripts = {path for group in groups for path in group}
-    beside = _files_beside(transcripts) - transcripts
+    beside = _files_beside(transcripts, result.session_files) - transcripts
     for group in [*groups, *((path,) for path in sorted(beside))]:
+        counts = result.session_files if group[0] in beside else result
         try:
             stats = [path.stat() for path in group]
         except OSError:
-            result.unreadable += len(group)
+            counts.unreadable += len(group)
             continue
         if all(
             (str(p), st.st_size, st.st_mtime_ns, st.st_ino) in done for p, st in zip(group, stats)
         ):
-            result.already_sealed += len(group)
+            counts.already_sealed += len(group)
             continue
         if max(st.st_mtime_ns for st in stats) >= cutoff_ns:
-            result.too_recent += len(group)
+            counts.too_recent += len(group)
             continue
         size = sum(st.st_size for st in stats)
         if batch and batch_bytes + size > max_bundle_bytes:
@@ -356,11 +372,12 @@ def _flush(
 ) -> None:
     if dry_run:
         for path in (p for group in batch for p in group):
+            counts = result.session_files if path in beside else result
             try:
-                result.sealed_bytes += path.stat().st_size
-                result.sealed += 1
+                counts.sealed_bytes += path.stat().st_size
+                counts.sealed += 1
             except OSError:
-                result.unreadable += 1
+                counts.unreadable += 1
         return
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     name = f"sessions-{stamp}"
@@ -379,10 +396,11 @@ def _flush(
                 read = [_read(path, cutoff_ns) for path in group]
                 good = [r for r in read if isinstance(r, tuple)]
                 if len(good) < len(group):
+                    counts = result.session_files if group[0] in beside else result
                     if any(isinstance(r, OSError) for r in read):
-                        result.unreadable += len(group)
+                        counts.unreadable += len(group)
                     else:
-                        result.changed += len(group)
+                        counts.changed += len(group)
                     continue
                 for path, (st, data) in zip(group, good):
                     arcname = f"{len(members) + len(files):06d}-{path.name}"
@@ -424,8 +442,9 @@ def _flush(
             bundle.unlink(missing_ok=True)
         raise
     result.bundles.append(bundle)
-    result.sealed += len(members) + len(files)
-    result.sealed_bytes += sum(m.size for m in (*members, *files))
+    for counts, added in ((result, members), (result.session_files, files)):
+        counts.sealed += len(added)
+        counts.sealed_bytes += sum(m.size for m in added)
 
 
 def _read(path: Path, cutoff_ns: int) -> tuple[os.stat_result, bytes] | OSError | None:

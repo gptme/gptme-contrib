@@ -49,7 +49,13 @@ def isolate_ambient_log_root_env(monkeypatch: pytest.MonkeyPatch) -> None:
     only ``CLAUDE_HOME``-less defaults would scan real transcripts. Tests that
     exercise these variables set them explicitly.
     """
-    for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_DATA_HOME", "GPTME_EXTRA_LOGS_DIRS"):
+    for name in (
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "XDG_DATA_HOME",
+        "GPTME_EXTRA_LOGS_DIRS",
+        "GROK_TRAJECTORY_DIR",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
