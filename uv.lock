@@ -536,6 +536,9 @@ wheels = [
 name = "aw-watcher-agent"
 version = "0.2.2"
 source = { editable = "packages/aw-watcher-agent" }
+dependencies = [
+    { name = "gptme-sessions" },
+]
 
 [package.optional-dependencies]
 dev = [
@@ -548,6 +551,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "gptme-sessions", editable = "packages/gptme-sessions" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" },

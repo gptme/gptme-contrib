@@ -23,6 +23,12 @@ RUN = 1
 ERROR = 2
 UTC = timezone.utc
 
+# A timer never fires at exactly the same second. Without this, a daily schedule
+# that starts a moment earlier than yesterday is "not due yet" and loses the day.
+# Covers systemd's default accuracy (1 min), and stays below a five-minute timer's
+# step, so such a timer doesn't run a whole tick early.
+TIMER_JITTER = timedelta(minutes=2)
+
 
 def parse_dt(value: str | None) -> datetime | None:
     if not value:
@@ -176,7 +182,9 @@ def decide(args: argparse.Namespace) -> tuple[int, list[str], dict[str, Any]]:
 
     if last_allowed_at is None:
         reasons.append("first-run")
-    elif now - last_allowed_at >= timedelta(hours=args.max_interval_hours):
+    elif now - last_allowed_at >= (
+        timedelta(hours=args.max_interval_hours) - TIMER_JITTER
+    ):
         reasons.append("max-interval")
 
     if reasons:

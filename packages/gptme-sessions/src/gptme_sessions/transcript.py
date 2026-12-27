@@ -19,14 +19,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .agy import agy_model, agy_session_id
+from .cc_usage import token_counter
 from .codex_results import decode_codex_result
 from .discovery import (
     extract_project,
     extract_session_name,
 )
 from .gptme_fences import CLOSE, OPEN, fence_roles
-from .pi import active_pi_records, pi_content_text
-from .pi import extract_usage_pi
+from .pi import active_pi_records, extract_usage_pi, pi_content_text
 from .trajectory import _parse_timestamp
 from .transcript_source import (
     claude_injected,
@@ -707,6 +707,33 @@ def cc_session_metadata(msgs: list[dict]) -> dict[str, Any]:
     }
 
 
+_CC_USAGE_FIELDS: dict[str, str] = {
+    "input_tokens": "input_tokens",
+    "output_tokens": "output_tokens",
+    "cache_creation_input_tokens": "cache_creation_tokens",
+    "cache_read_input_tokens": "cache_read_tokens",
+}
+
+_CODEX_USAGE_FIELDS: dict[str, str] = {
+    "input_tokens": "input_tokens",
+    "output_tokens": "output_tokens",
+    "cached_input_tokens": "cache_read_tokens",
+    "reasoning_output_tokens": "reasoning_tokens",
+}
+
+
+def _normalize_usage(raw: object, field_map: dict[str, str]) -> dict[str, int] | None:
+    """Normalize a provider usage dict into gptme's per-message usage shape."""
+    if not isinstance(raw, dict):
+        return None
+    usage: dict[str, int] = {}
+    for source, target in field_map.items():
+        val = token_counter(raw.get(source))
+        if val is not None and val >= 0:
+            usage[target] = val
+    return usage or None
+
+
 def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[NormalizedMessage]:
     """Normalize Claude Code .jsonl messages.
 
@@ -715,6 +742,10 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     - user: message.content is a prompt string, or a list of text/tool_result blocks
     """
     normalized: list[NormalizedMessage] = []
+    usage_target_by_msg_id: dict[str, NormalizedMessage] = {}
+    pending_usage_by_msg_id: dict[
+        str, tuple[int, dict[str, int], str | None, str | None, bool]
+    ] = {}
 
     for record in msgs:
         rec_type = record.get("type", "")
@@ -723,23 +754,31 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
         cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else None
 
         if rec_type == "assistant":
-            content_list = record.get("message", {}).get("content", [])
+            msg_obj = record.get("message")
+            if not isinstance(msg_obj, dict):
+                continue
+            content_list = msg_obj.get("content", [])
             if isinstance(content_list, str):
                 content_list = [{"type": "text", "text": content_list}]
             if not isinstance(content_list, list):
                 continue
-            if include_reasoning:
-                thought, _ = thinking_blocks(content_list)
-                if thought:
-                    normalized.append(
-                        NormalizedMessage(
-                            role="assistant",
-                            content=thought,
-                            timestamp=ts,
-                            cwd=cwd,
-                            is_reasoning=True,
-                        )
+            raw_usage = msg_obj.get("usage")
+            usage = _normalize_usage(raw_usage, _CC_USAGE_FIELDS)
+            raw_msg_id = msg_obj.get("id")
+            msg_id = raw_msg_id if isinstance(raw_msg_id, str) and raw_msg_id else None
+
+            emitted: list[NormalizedMessage] = []
+            thought, has_thinking = thinking_blocks(content_list)
+            if include_reasoning and thought:
+                emitted.append(
+                    NormalizedMessage(
+                        role="assistant",
+                        content=thought,
+                        timestamp=ts,
+                        cwd=cwd,
+                        is_reasoning=True,
                     )
+                )
             # Combine assistant text into one turn, then emit tool calls after it.
             text_parts: list[str] = []
             tool_messages: list[NormalizedMessage] = []
@@ -765,10 +804,63 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
             # Emit the text turn before tool calls (if any text)
             text = "\n".join(p for p in text_parts if p).strip()
             if text:
-                normalized.append(
+                emitted.append(
                     NormalizedMessage(role="assistant", content=text, timestamp=ts, cwd=cwd)
                 )
-            normalized.extend(tool_messages)
+            emitted.extend(tool_messages)
+            non_reasoning = next((m for m in emitted if not m.is_reasoning), None)
+            if msg_id is not None and msg_id in usage_target_by_msg_id:
+                prev_target = usage_target_by_msg_id[msg_id]
+                latest_usage = usage if usage is not None else prev_target.usage
+                if prev_target.is_reasoning and non_reasoning is not None:
+                    prev_target.usage = None
+                    non_reasoning.usage = latest_usage
+                    usage_target_by_msg_id[msg_id] = non_reasoning
+                elif usage is not None:
+                    prev_target.usage = usage
+            else:
+                pending_entry = pending_usage_by_msg_id.get(msg_id) if msg_id is not None else None
+                effective_usage = (
+                    usage
+                    if usage is not None
+                    else (pending_entry[1] if pending_entry is not None else None)
+                )
+                if effective_usage is not None:
+                    if emitted:
+                        target = non_reasoning if non_reasoning is not None else emitted[0]
+                        target.usage = effective_usage
+                        if msg_id is not None:
+                            usage_target_by_msg_id[msg_id] = target
+                            pending_usage_by_msg_id.pop(msg_id, None)
+                    elif msg_id is not None:
+                        if pending_entry is not None:
+                            pending_usage_by_msg_id[msg_id] = (
+                                pending_entry[0],
+                                effective_usage,
+                                pending_entry[2],
+                                pending_entry[3],
+                                pending_entry[4] or has_thinking,
+                            )
+                        else:
+                            pending_usage_by_msg_id[msg_id] = (
+                                len(normalized),
+                                effective_usage,
+                                ts,
+                                cwd,
+                                has_thinking,
+                            )
+                    else:
+                        emitted.append(
+                            NormalizedMessage(
+                                role="assistant",
+                                content="",
+                                timestamp=ts,
+                                cwd=cwd,
+                                is_reasoning=has_thinking,
+                                usage=effective_usage,
+                            )
+                        )
+            normalized.extend(emitted)
 
         elif rec_type == "user":
             content_list = record.get("message", {}).get("content", [])
@@ -829,6 +921,23 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
             if result and isinstance(result, str):
                 normalized.append(NormalizedMessage(role="system", content=result, timestamp=ts))
 
+    for _, (insert_idx, pending_usage, pending_ts, pending_cwd, is_reasoning) in sorted(
+        enumerate(pending_usage_by_msg_id.values()),
+        key=lambda item: (item[1][0], item[0]),
+        reverse=True,
+    ):
+        normalized.insert(
+            insert_idx,
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                timestamp=pending_ts,
+                cwd=pending_cwd,
+                is_reasoning=is_reasoning,
+                usage=pending_usage,
+            ),
+        )
+
     return normalized
 
 
@@ -864,6 +973,10 @@ def _normalize_codex(
     """
     normalized: list[NormalizedMessage] = []
     current_cwd: str | None = None
+    pending_assistant_idx: int | None = None
+    pending_hidden_reasoning: tuple[int, str | None] | None = None
+    reply_ended = False
+    last_total_usage: dict | None = None
 
     for record in msgs:
         rec_type = record.get("type", "")
@@ -912,20 +1025,65 @@ def _normalize_codex(
                 current_cwd = raw_cwd
             continue
 
+        if rec_type == "event_msg":
+            payload = record.get("payload") or {}
+            if payload.get("type") == "token_count":
+                info = payload.get("info")
+                if isinstance(info, dict):
+                    total = info.get("total_token_usage")
+                    if isinstance(total, dict) and total == last_total_usage:
+                        continue
+                    if isinstance(total, dict):
+                        last_total_usage = total
+                    usage = _normalize_usage(info.get("last_token_usage"), _CODEX_USAGE_FIELDS)
+                    if usage is not None and (
+                        pending_assistant_idx is not None or pending_hidden_reasoning is not None
+                    ):
+                        # Codex counts cached input inside input_tokens; gptme keeps them apart.
+                        if "input_tokens" in usage:
+                            cached = usage.get("cache_read_tokens", 0)
+                            usage["input_tokens"] = max(0, usage["input_tokens"] - cached)
+                        if pending_assistant_idx is not None:
+                            normalized[pending_assistant_idx].usage = usage
+                            pending_assistant_idx = None
+                        elif pending_hidden_reasoning is not None:
+                            idx, hidden_ts = pending_hidden_reasoning
+                            normalized.insert(
+                                idx,
+                                NormalizedMessage(
+                                    role="assistant",
+                                    content="",
+                                    timestamp=hidden_ts or ts,
+                                    is_reasoning=True,
+                                    usage=usage,
+                                ),
+                            )
+                        pending_hidden_reasoning = None
+                        reply_ended = False
+            continue
+
         if rec_type == "response_item":
             payload = record.get("payload") or {}
             if not isinstance(payload, dict):
                 continue
             payload_type = payload.get("type", "")
 
-            if payload_type == "reasoning" and include_reasoning:
-                summary = codex_summary(payload)
+            if payload_type == "reasoning":
+                if reply_ended:
+                    pending_assistant_idx = None
+                    reply_ended = False
+                summary = codex_summary(payload) if include_reasoning else ""
                 if summary:
                     normalized.append(
                         NormalizedMessage(
                             role="assistant", content=summary, timestamp=ts, is_reasoning=True
                         )
                     )
+                    if pending_assistant_idx is None:
+                        pending_assistant_idx = len(normalized) - 1
+                    pending_hidden_reasoning = None
+                elif pending_assistant_idx is None and pending_hidden_reasoning is None:
+                    pending_hidden_reasoning = (len(normalized), ts)
             elif payload_type == "message":
                 role = payload.get("role", "assistant")
                 # content can be a list of content blocks or a plain string
@@ -944,6 +1102,20 @@ def _normalize_codex(
                 elif role not in ("user", "assistant", "system"):
                     role = "assistant"
                 normalized.append(NormalizedMessage(role=role, content=content, timestamp=ts))
+                if role == "user":
+                    pending_assistant_idx = None
+                    pending_hidden_reasoning = None
+                    reply_ended = False
+                elif role == "assistant":
+                    if reply_ended:
+                        pending_assistant_idx = None
+                        reply_ended = False
+                    if (
+                        pending_assistant_idx is None
+                        or normalized[pending_assistant_idx].is_reasoning
+                    ):
+                        pending_assistant_idx = len(normalized) - 1
+                    pending_hidden_reasoning = None
 
             elif payload_type in ("function_call", "custom_tool_call"):
                 tool_name = payload.get("name", "")
@@ -974,6 +1146,12 @@ def _normalize_codex(
                         cwd=call_cwd,
                     )
                 )
+                if reply_ended:
+                    pending_assistant_idx = None
+                    reply_ended = False
+                if pending_assistant_idx is None or normalized[pending_assistant_idx].is_reasoning:
+                    pending_assistant_idx = len(normalized) - 1
+                pending_hidden_reasoning = None
 
             elif payload_type in ("function_call_output", "custom_tool_call_output"):
                 output, is_error = _codex_output_text(payload.get("output") or "")
@@ -987,6 +1165,7 @@ def _normalize_codex(
                         tool_call_id=payload.get("call_id") or None,
                     )
                 )
+                reply_ended = True
 
     return normalized
 
@@ -1269,6 +1448,8 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
     finalized: set[str] = set()
     placeholder_results: set[str] = set()
     delta_type: str | None = None
+    pending_assistant_idx: int | None = None
+    reply_ended = False
 
     def put_result(
         call_id: str,
@@ -1332,9 +1513,24 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
                             is_reasoning=rec_type == "thought",
                         )
                     )
+                    if reply_ended:
+                        pending_assistant_idx = None
+                        reply_ended = False
+                    if pending_assistant_idx is None or (
+                        rec_type == "text" and normalized[pending_assistant_idx].is_reasoning
+                    ):
+                        pending_assistant_idx = len(normalized) - 1
                 delta_type = rec_type
             continue
         delta_type = None
+
+        if rec_type == "usage":
+            usage = _normalize_usage(record.get("usage"), _CC_USAGE_FIELDS)
+            if usage is not None and pending_assistant_idx is not None:
+                normalized[pending_assistant_idx].usage = usage
+                pending_assistant_idx = None
+                reply_ended = False
+            continue
 
         if rec_type == "error":
             message = record.get("message") or record.get("data") or record.get("content")
@@ -1361,6 +1557,11 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
                         tool_call_id=record.get("toolCallId") or None,
                     )
                 )
+                if reply_ended:
+                    pending_assistant_idx = None
+                    reply_ended = False
+                if pending_assistant_idx is None or normalized[pending_assistant_idx].is_reasoning:
+                    pending_assistant_idx = len(normalized) - 1
         elif rec_type == "tool_call_update":
             status = record.get("status")
             if status not in ("completed", "in_progress"):
@@ -1402,6 +1603,8 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
                     and raw.get("type") != "BackgroundTaskStarted"
                 )
                 is_final = status == "completed" and call_id not in background_calls
+                if is_final or not (call_id and call_id in results):
+                    reply_ended = True
                 put_result(
                     call_id,
                     text,

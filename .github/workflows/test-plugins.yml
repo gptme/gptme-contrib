@@ -39,8 +39,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
+      actions: read
       pull-requests: read
     outputs:
+      queue_passed: ${{ steps.queue.outputs.passed }}
       plugins: ${{ steps.filter.outputs.plugins }}
       action_receipts: ${{ steps.filter.outputs.action_receipts }}
     steps:
@@ -64,6 +67,14 @@ jobs:
           action_receipts:
             - 'plugins/gptme-action-receipts/**'
             - '.github/workflows/test-plugins.yml'
+
+    # What the merge queue already passed is not tested again on master.
+    - name: Check whether the merge queue passed this push
+      id: queue
+      if: github.event_name == 'push'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: echo "passed=$(scripts/github/push-passed-in-queue.sh test-plugins.yml)" >> "$GITHUB_OUTPUT"
 
   # Discovery job - outputs plugin matrix dynamically using Makefile (single source of truth)
   # On PRs, filters the matrix to only plugins with actual file changes
@@ -201,8 +212,8 @@ jobs:
   # Test the plugins in a few shards (see "Shard plugins" in discover)
   test:
     name: test (${{ matrix.python-version }}, shard ${{ matrix.shard.id }}/${{ matrix.shard.of }})
-    needs: discover
-    if: needs.discover.result == 'success' && needs.discover.outputs.plugins != '[]'
+    needs: [changes, discover]
+    if: needs.changes.outputs.queue_passed != 'true' && needs.discover.result == 'success' && needs.discover.outputs.plugins != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.shard.timeout }}
     strategy:
@@ -276,7 +287,7 @@ jobs:
     needs: changes
     # Always run on push to master; on PRs and in the merge queue, only when
     # plugin code changed
-    if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.plugins == 'true'
+    if: needs.changes.outputs.queue_passed != 'true' && ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.plugins == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -304,7 +315,7 @@ jobs:
   action-receipts-deny:
     name: Plugins / action-receipts deny path
     needs: changes
-    if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.action_receipts == 'true'
+    if: needs.changes.outputs.queue_passed != 'true' && ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.action_receipts == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
