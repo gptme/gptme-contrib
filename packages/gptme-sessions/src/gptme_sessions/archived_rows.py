@@ -334,6 +334,47 @@ def compressed_since(conn: sqlite3.Connection) -> list[tuple[str, str]]:
     ).fetchall()
 
 
+def fall_back_to_plain(
+    conn: sqlite3.Connection,
+    gone: Sequence[str],
+    known: dict[str, Fingerprint],
+    sealed: Sealed,
+) -> list[str]:
+    """Undo ``compressed_since`` for a compressed file that left the disk unsealed.
+
+    If a bundle holds the plain rollout, the rows go back to that path, so
+    ``archive_gone`` can verify and keep them. Updates *known* and returns the
+    gone paths under their new names.
+    """
+    paths = []
+    for path in gone:
+        plain = path.removesuffix(COMPRESSED_SUFFIX)
+        if (
+            plain == path
+            or plain not in sealed
+            or plain in known
+            or os.path.lexists(plain)
+            or sealed_as(path, known[path], sealed)
+            or not conn.execute(
+                "SELECT 1 FROM sessions WHERE path = ? AND archived_at IS NULL", (path,)
+            ).fetchone()
+        ):
+            paths.append(path)
+            continue
+        member = max((m.member for m in sealed[plain]), key=lambda m: m.mtime_ns)
+        file_id = f"0:{member.ino}"  # the device is not recorded, and not compared
+        token = session_index._stamp_token(f"{member.mtime_ns}:{file_id}")
+        conn.execute("UPDATE sessions SET path = ? WHERE path = ?", (plain, path))
+        conn.execute(
+            "UPDATE files SET path = ?, size = ?, mtime_ns = ?, file_id = ? WHERE path = ?",
+            (plain, member.size, token, file_id, path),
+        )
+        del known[path]
+        known[plain] = (member.size, token, file_id)
+        paths.append(plain)
+    return paths
+
+
 def hand_over(conn: sqlite3.Connection, old: str, new: str) -> None:
     """Give the row at *new* what only the row at *old* knows, before *old* is dropped:
     the context the parser can no longer read, and the ledger fields."""

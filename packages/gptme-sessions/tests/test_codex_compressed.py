@@ -608,3 +608,22 @@ def test_a_shorter_compressed_copy_does_not_replace_the_archived_rollout(tmp_pat
     compressed.write_bytes(full)
     build_index(index, paths=[compressed], archives=[bundles])
     assert _indexed(index) == [(".zst", False)]
+
+
+def test_compressed_rollout_that_vanishes_unsealed_falls_back_to_the_sealed_plain_one(
+    tmp_path: Path,
+) -> None:
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    build_index(index, paths=[compressed], archives=[bundles])
+    before = _citations(index)
+    compressed.unlink()
+
+    stats = build_index(index, paths=[], archives=[bundles])
+    assert _indexed(index) == [(".jsonl", True)]
+    assert _citations(index) == before
+    assert (stats.archived, stats.removed) == (1, 0)
+
+    # The bundle can be read for it again, also by a later rebuild.
+    build_index(index, paths=[], archives=[bundles], rebuild=True)
+    assert _indexed(index) == [(".jsonl", True)]
+    assert _citations(index) == before
