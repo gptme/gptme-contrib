@@ -429,6 +429,9 @@ def _live_context(conn: sqlite3.Connection, path: str) -> _Context:
 
 def _restore_context(conn: sqlite3.Connection, path: str, context: _Context) -> None:
     (model, *names), refs = context
+    # `names` is project, session_name, kind, kind_source, host, all read from the
+    # old row in _live_context. kind, kind_source and host are written back as
+    # carried (no COALESCE): the re-read has no value of its own for them.
     conn.execute(
         "UPDATE sessions SET model = CASE harness WHEN 'gptme' THEN COALESCE(?, model)"
         " ELSE COALESCE(model, ?) END, project = COALESCE(?, project),"
