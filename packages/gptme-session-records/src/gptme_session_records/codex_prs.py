@@ -19,6 +19,7 @@ _DIRECT = re.compile(
 # The exec tool's ``// @exec: {...}`` directive and other leading comment lines.
 _LEADING_COMMENTS = re.compile(r"(?:\s*//[^\n]*(?:\n|$))*")
 _PROPERTY = re.compile(r"([,{]\s*)([A-Za-z_]\w*)(\s*:)")
+_KEY = re.compile(r"""\s*(["']?)([A-Za-z_$][\w$]*)\1\s*(?::(.*))?""", re.DOTALL)
 _TRAILING_COMMA = re.compile(r",(\s*\})")
 
 
@@ -36,7 +37,10 @@ def _literal_args(source: str) -> dict | None:
 
 
 def _split_top_level(body: str) -> list[str]:
-    """Split an object literal's body on commas outside strings and brackets."""
+    """Split an object literal's body on commas outside strings and brackets.
+
+    Empty if a string or bracket is left open: then the split can't be trusted.
+    """
     parts, depth, start, quote, i = [], 0, 0, "", 0
     while i < len(body):
         c = body[i]
@@ -55,7 +59,10 @@ def _split_top_level(body: str) -> list[str]:
             parts.append(body[start:i])
             start = i + 1
         i += 1
-    parts.append(body[start:])
+    if quote or depth:
+        return []
+    if body[start:].strip():  # else a trailing comma
+        parts.append(body[start:])
     return parts
 
 
@@ -63,19 +70,22 @@ def _exec_command_args(source: str) -> dict | None:
     """Arguments of one ``exec_command`` call, requiring only ``cmd`` to be literal.
 
     Other arguments (``workdir``, ``yield_time_ms``, ...) say where or how long
-    the command ran, not which command ran, so they may be variables.
+    the command ran, not which command ran, so they may be variables. As in
+    JavaScript, the last ``cmd`` counts. A spread or computed key could set
+    ``cmd`` too, so anything but plain ``key: value`` entries gives None.
     """
     if (args := _literal_args(source)) is not None:
         return args
+    command = None
     for part in _split_top_level(source.strip()[1:-1]):
-        key, colon, value = part.partition(":")
-        if colon and key.strip().strip('"') == "cmd":
+        if (entry := _KEY.fullmatch(part)) is None:
+            return None
+        if entry[2] == "cmd":
             try:
-                command = json.loads(value.strip())
+                command = json.loads(entry[3] or "")
             except ValueError:
                 return None
-            return {"cmd": command} if isinstance(command, str) else None
-    return None
+    return {"cmd": command} if isinstance(command, str) else None
 
 
 class CodexPRTracker:

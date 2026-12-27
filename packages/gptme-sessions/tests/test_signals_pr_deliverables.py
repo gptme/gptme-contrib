@@ -123,10 +123,20 @@ _CREATE = '"gh pr create --repo example/project"'
         (f"{{cmd: {_CREATE}, workdir: dir}}", 1),
         (f"{{cmd: {_CREATE}, workdir: cfg.repo, yield_time_ms: wait * 2}}", 1),
         (f'{{workdir: dir, "cmd": {_CREATE}, max_output_tokens: limit(1, 2)}}', 1),
+        (f"{{cmd: {_CREATE}, workdir,}}", 1),
+        (f"{{cmd: command, workdir: dir, cmd: {_CREATE}}}", 0),
+        (f'{{cmd: "ls", workdir: dir, cmd: {_CREATE}}}', 1),
         # A non-literal cmd, or a cmd hidden in a nested value, earns nothing.
         ("{cmd: command, workdir: dir}", 0),
-        ("{cmd: `${prefix} ${x}`, workdir: dir}", 0),
-        (f"{{env: {{cmd: {_CREATE}}}, cmd: command}}", 0),
+        ("{cmd: `gh pr create --repo example/project`, workdir: dir}", 0),
+        (f"{{env: [dir, cmd, {_CREATE}], cmd: command}}", 0),
+        (f"{{env: `, cmd: {_CREATE}, `, workdir: dir}}", 0),
+        # A later cmd, a spread or a computed key can replace the literal one.
+        (f"{{cmd: {_CREATE}, workdir: dir, cmd: command}}", 0),
+        (f'{{cmd: {_CREATE}, workdir: dir, cmd: "ls"}}', 0),
+        (f"{{cmd: {_CREATE}, ...opts}}", 0),
+        (f"{{cmd: {_CREATE}, [key]: command}}", 0),
+        (f"{{cmd: {_CREATE}, workdir: dir, cmd}}", 0),
         ("{cmd: 'gh pr create --repo example/project', workdir: dir}", 0),
     ],
 )
