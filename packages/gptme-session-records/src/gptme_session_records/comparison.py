@@ -208,7 +208,7 @@ def link_codex_parents(records: list[SessionRecord]) -> set[str]:
     by_id = {r.session_id: r for r in records}
     for record in records:
         candidates = by_native.get(parents.get(record.session_id, ""), [])
-        if record.parent_session_id or len(candidates) != 1:
+        if record.parent_session_id or len({c.session_id for c in candidates}) != 1:
             continue
         parent = candidates[0]
         visited = {record.session_id}
@@ -304,6 +304,15 @@ def _list_price(metrics: dict, harness: str, prices: dict) -> float | None:
             return None
         total += amount
     return total
+
+
+def _token_count(usage: dict, key: str) -> int | None:
+    """A count the log states, or the zero that a missing cache count stands for."""
+    if key in usage or not usage:
+        return usage.get(key)
+    if key == "cache_creation_1h_tokens":
+        return None if usage.get("cache_creation_tokens") else 0
+    return 0 if key in {"cache_read_tokens", "cache_creation_tokens"} else None
 
 
 def _complete_sum(values: list[float | None]) -> float | None:
@@ -408,11 +417,18 @@ def compare_records(
     if monthly_usd is not None and _number(monthly_usd) is None:
         raise ValueError("subscription monthly USD must be finite and non-negative")
     records = [row["_record"] for row in report_rows(records, since_days=None)]
+    embeds: dict[str, set[str]] = defaultdict(set)
+    for r in records:
+        own_path = str(Path(r.trajectory_path).resolve()) if r.trajectory_path else ""
+        for child in (r.comparison_metrics or {}).get("embedded_children") or []:
+            if child.get("trajectory_path"):
+                embeds[own_path].add(child["trajectory_path"])
+    # Teams that lead each other embed each other: keep the first path's row.
     embedded_paths = {
-        child["trajectory_path"]
-        for r in records
-        for child in ((r.comparison_metrics or {}).get("embedded_children") or [])
-        if child.get("trajectory_path")
+        child
+        for parent, children in embeds.items()
+        for child in children
+        if not (child < parent and parent in embeds.get(child, ()))
     }
     embedded_extras = {
         str(Path(r.trajectory_path).resolve()): sum((r.extra_costs or {}).values())
@@ -433,18 +449,7 @@ def compare_records(
         usage = metrics.get("usage") or {}
         tokens = {}
         for key in _TOKEN_KEYS:
-            tokens[key] = _complete_sum(
-                [
-                    u.get(key)
-                    if key in u
-                    else (
-                        0
-                        if u and key not in {"input_tokens", "output_tokens", "total_tokens"}
-                        else None
-                    )
-                    for u in usages
-                ]
-            )
+            tokens[key] = _complete_sum([_token_count(u, key) for u in usages])
         starts = [m.get("start") for m in components]
         ends = [m.get("end") for m in components]
         start = min(starts) if all(t is not None for t in starts) else None

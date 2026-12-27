@@ -3974,7 +3974,7 @@ def extract_from_path(jsonl_path: Path) -> dict:
     msgs = parse_trajectory(jsonl_path)
     parent_msgs = list(msgs)
     subagent_msgs: list[list[dict]] = []
-    comparison_child_paths: list[str] = []
+    comparison_children: list[tuple[str, list[dict]]] = []
     child_specs: list = []
     # Include subagent records so their tool calls and file writes count toward
     # the parent session (trajectory attribution, item 1). Keep each transcript
@@ -3997,10 +3997,11 @@ def extract_from_path(jsonl_path: Path) -> dict:
                 continue
             # Separately discovered sessions (CC teammates, agy child brains)
             # feed subagent_summary only, matching the Codex rollout contract so
-            # fleet totals do not double-count their tokens or deliverables.
+            # fleet totals do not double-count their tokens or deliverables. A
+            # comparison takes them too: it drops the separately imported record.
+            comparison_children.append((str(sub_file.resolve()), child_msgs))
             if not meta.get("standalone_session"):
                 subagent_msgs.append(child_msgs)
-                comparison_child_paths.append(str(sub_file.resolve()))
                 msgs.extend(child_msgs)
             child_specs.append(
                 ChildSpec(
@@ -4113,7 +4114,7 @@ def extract_from_path(jsonl_path: Path) -> dict:
     comparison_metrics = None
     if fmt in {"gptme", "claude_code", "codex"}:
         comparison_harness = {"claude_code": "claude-code"}.get(fmt, fmt)
-        comparison_msgs = [parent_msgs, *subagent_msgs]
+        comparison_msgs = [parent_msgs, *(child for _, child in comparison_children)]
         if fmt == "claude_code":
             comparison_msgs = _without_inherited_responses(comparison_msgs)
         comparison_metrics = extract_comparison_metrics(comparison_msgs[0], comparison_harness)
@@ -4122,7 +4123,7 @@ def extract_from_path(jsonl_path: Path) -> dict:
                 **extract_comparison_metrics(child_msgs, comparison_harness),
                 "trajectory_path": child_path,
             }
-            for child_msgs, child_path in zip(comparison_msgs[1:], comparison_child_paths)
+            for child_msgs, (child_path, _) in zip(comparison_msgs[1:], comparison_children)
         ]
     inferred_category = infer_category(signals)
     grade = grade_signals(signals, category=inferred_category)

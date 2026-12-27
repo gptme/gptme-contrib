@@ -632,3 +632,48 @@ def test_total_that_several_models_share_has_no_price(second_model, expected):
     )[0]
     assert row["input_tokens"] == 300
     assert row["list_price_usd"] == expected
+
+
+def test_counts_a_claude_log_does_not_state_are_unknown():
+    def row(**usage):
+        usage = {"input_tokens": 10, "output_tokens": 1, **usage}
+        message = {"id": "m", "model": "custom", "usage": usage}
+        metrics = extract_comparison_metrics(
+            [{"type": "assistant", "message": message}], "claude-code"
+        )
+        r = SessionRecord(session_id="s", harness="claude-code", comparison_metrics=metrics)
+        return compare_records([r])[0]
+
+    unsplit = row(cache_creation_input_tokens=100)
+    assert unsplit["cache_creation_tokens"] == 100
+    assert unsplit["cache_creation_1h_tokens"] is None
+    assert unsplit["reasoning_tokens"] is None
+    assert row()["cache_creation_1h_tokens"] == 0  # no writes at all
+
+
+def test_codex_parent_with_two_ledger_rows_is_not_ambiguous(tmp_path):
+    def rollout(native, parent=None):
+        path = tmp_path / f"rollout-{native}.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in codex_rows(native, parent)))
+        return str(path)
+
+    root = rollout("native-r")
+    rows = [
+        record("r", trajectory_path=root),
+        record("r", trajectory_path=root),
+        record("c", trajectory_path=rollout("native-c", "native-r")),
+    ]
+    assert link_codex_parents(rows) == {"c"}
+    assert rows[2].parent_session_id == "r"
+
+
+def test_sessions_that_embed_each_other_keep_one_row(tmp_path):
+    a, b = record("a"), record("b")
+    a.trajectory_path, b.trajectory_path = str(tmp_path / "a.jsonl"), str(tmp_path / "b.jsonl")
+    a_child, b_child = (
+        {**r.comparison_metrics, "trajectory_path": r.trajectory_path} for r in (a, b)
+    )
+    a.comparison_metrics["embedded_children"] = [b_child]
+    b.comparison_metrics["embedded_children"] = [a_child]
+    rows = compare_records([b, a], roll_up=True, prices=PRICES)
+    assert [(row["session_id"], row["input_tokens"]) for row in rows] == [("a", 400)]

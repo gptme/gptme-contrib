@@ -70,7 +70,9 @@ remain independent runs. The comparison excludes replayed history before Codex's
 counters. This also backfills parent links on existing records. `compare --roll-up`
 reports one row per recorded root, summing each descendant once. Embedded
 Claude Code/gptme children are extracted separately before combining their
-usage; a child's cumulative stream summary cannot replace its parent.
+usage; a child's cumulative stream summary cannot replace its parent. A Claude
+Code team is one run: the lead's row contains its teammates, which get no row of
+their own.
 `wall_seconds` is the run's elapsed span; `session_seconds` sums session time,
 including overlapping sessions. Only children present in the store or embedded
 transcripts count. `missing_subagent_count` flags descendants known from the
