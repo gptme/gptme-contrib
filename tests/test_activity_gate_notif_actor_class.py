@@ -93,6 +93,11 @@ if argv[0] == "api":
     endpoint, jq_expr = parse_endpoint_and_jq(argv)
     if os.environ.get("TEST_FAIL_ENDPOINT") and os.environ["TEST_FAIL_ENDPOINT"] in endpoint:
         sys.exit(1)
+    if endpoint == "graphql" and "TEST_THREADS_RESOLVED" in os.environ:
+        nodes = [{"isResolved": r} for r in json.loads(os.environ["TEST_THREADS_RESOLVED"])]
+        threads = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}
+        print(json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}}))
+        sys.exit(0)
     if "notifications" in endpoint:
         notifs = [{
             "id": notif_id,
@@ -444,6 +449,63 @@ def test_first_sight_self_comment_emits_with_actor_class() -> None:
             "id": NOTIF_ID,
             "updated_at": "2026-08-26T17:15:04Z",
         }
+
+
+@pytest.mark.parametrize("output_format", ["jsonl", "markdown"])
+@pytest.mark.parametrize(
+    ("state", "threads", "fail_endpoint", "human", "emits"),
+    [
+        ("closed", "[]", "", False, False),
+        ("closed", "[true, true]", "", False, False),
+        # A finding left open on a merged PR is still work.
+        ("closed", "[true, false]", "", False, True),
+        ("open", "[]", "", False, True),
+        # A person wrote before our comment: they may be owed a reply.
+        ("closed", "[]", "", True, True),
+        # Failed lookups must not swallow the notification.
+        ("closed", "[]", "graphql", False, True),
+        ("closed", "[]", f"/issues/{NOTIF_NUMBER}", False, True),
+    ],
+)
+def test_first_sight_self_comment_on_closed_pr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    threads: str,
+    fail_endpoint: str,
+    human: bool,
+    emits: bool,
+    output_format: str,
+) -> None:
+    """Our own comment on a merged PR with nothing open starts no session.
+
+    On 2026-12-26 and 12-27, 90 of the 92 sessions started this way did nothing.
+    """
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setenv("TEST_SUBJECT_STATE", state)
+    monkeypatch.setenv("TEST_THREADS_RESOLVED", threads)
+    monkeypatch.setenv("TEST_FAIL_ENDPOINT", fail_endpoint)
+    own = {
+        "user": {"login": "test-author", "type": "User"},
+        "body": "Review: no findings.",
+        "created_at": "2026-08-26T17:00:00Z",
+    }
+    earlier = [_human_comment("2026-08-26T16:00:00Z")] if human else []
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        reason="comment",
+        comments=[*earlier, own],
+        output_format=output_format,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    if output_format == "jsonl":
+        assert len(_emitted_notifications(result.stdout)) == int(emits), result.stdout
+    else:
+        assert ("notification" in result.stdout.lower()) == emits, result.stdout
+    # Consumed either way, so the next poll does not look it up again.
+    assert (state_dir / f"notif-{NOTIF_ID}.state").read_text() == "2026-08-26T17:15:04Z"
 
 
 def test_actor_probe_failure_fails_open() -> None:
