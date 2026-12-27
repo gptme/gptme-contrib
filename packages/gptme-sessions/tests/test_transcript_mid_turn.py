@@ -86,6 +86,7 @@ def test_job_result_and_typed_message_arriving_mid_turn(tmp_path: Path) -> None:
         (NOTE, {}, "system", "task-notification"),
         ("Monitor event", {"commandMode": "task-notification"}, "system", "task-notification"),
         ("hello", {"isMeta": True, "origin": {"kind": "peer"}}, "system", "peer"),
+        (NOTE, {"origin": {"kind": "human"}}, "user", "human"),
         ("reminder", {"isMeta": True}, "system", "injected"),
         ([{"type": "text", "text": "see image"}, {"type": "image"}], {}, "user", "human"),
     ],
@@ -98,3 +99,10 @@ def test_sender_of_a_mid_turn_message(tmp_path: Path, prompt, fields, role, orig
 @pytest.mark.parametrize("prompt", [None, "", "  ", [], [{"type": "image"}], 3])
 def test_mid_turn_record_without_text_is_skipped(tmp_path: Path, prompt) -> None:
     assert len(_read(tmp_path, [_user("go", 1), _queued(prompt, 2)])) == 1
+
+
+def test_replayed_mid_turn_record_appears_once(tmp_path: Path) -> None:
+    # A resumed session's file repeats earlier rows under the same uuid.
+    queued = {**_queued(NOTE, 2), "uuid": "u2"}
+    messages = _read(tmp_path, [_user("go", 1, uuid="u1"), queued, queued])
+    assert [m.mid_turn for m in messages] == [False, True]

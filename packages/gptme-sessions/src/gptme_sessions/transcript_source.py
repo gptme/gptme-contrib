@@ -138,7 +138,11 @@ def read_transcript_source(
             if not _cc_row_is_owned(row, owner):
                 continue
             uid = row.get("uuid")
-            if isinstance(uid, str) and uid and row.get("type") in ("assistant", "user"):
+            if (
+                isinstance(uid, str)
+                and uid
+                and row.get("type") in ("assistant", "user", "attachment")
+            ):
                 if uid in seen:
                     continue
                 seen.add(uid)

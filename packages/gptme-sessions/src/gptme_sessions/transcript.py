@@ -832,7 +832,7 @@ def _cc_queued_message(record: dict, ts: str | None) -> NormalizedMessage | None
         return None
     origin = cc_origin(att)
     # Records without an origin still name the mode or carry the tag.
-    if origin == "human" and (
+    if not att.get("origin") and (
         att.get("commandMode") == "task-notification" or content.startswith("<task-notification>")
     ):
         origin = "task-notification"
