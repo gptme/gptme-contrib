@@ -375,3 +375,24 @@ def test_unreadable_compressed_metadata_is_skipped(
         path.write_bytes(b"not a zstd frame")
     assert session_datetime_from_path("codex", path) is None
     assert extract_project("codex", path) is None
+
+
+def test_extra_dirs_are_scanned_without_a_codex_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """extra_dirs add roots to the default ones instead of being ignored."""
+    live, extra = tmp_path / "live", tmp_path / "extra"
+    path = (
+        extra
+        / "2026"
+        / "03"
+        / "05"
+        / "rollout-2026-03-05T10-00-00-01a078c0-2ff3-7080-a370-221c9c968dae.jsonl"
+    )
+    path.parent.mkdir(parents=True)
+    path.write_text(_codex_rollout_text())
+    live.mkdir()
+    monkeypatch.setattr("gptme_sessions.discovery._get_codex_sessions_dir", lambda: live)
+    monkeypatch.setattr("gptme_sessions.discovery.configured_roots", lambda _h: [])
+    result = discover_codex_sessions(date(2026, 3, 5), date(2026, 3, 5), extra_dirs=[extra])
+    assert result == [path]

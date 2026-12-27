@@ -810,6 +810,7 @@ def discover_codex_sessions(
         else [
             _get_codex_sessions_dir(),
             *configured_roots("codex"),
+            *extra_dirs,
         ]
     )
     found = [item for root in _unique(roots) for item in _dated_codex_sessions(start, end, root)]
