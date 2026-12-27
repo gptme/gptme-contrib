@@ -23,6 +23,7 @@ from urllib.parse import urlsplit, urlunsplit
 from gptme_sessions.codex_results import CodexResult, decode_codex_result
 from gptme_sessions.shell_parse import command_repo_dir
 from gptme_sessions.transcript import parse_gptme_toolcalls
+from gptme_sessions.transcript_source import gptme_parts
 
 from .classify import classify_tool, landing_kinds
 from .event import AgentEvent, normalize_ts
@@ -358,7 +359,8 @@ class GptmeExtractor(Extractor):
             return []
 
         out: list[AgentEvent] = []
-        calls = self._tool_calls(content)
+        # A tool example drafted inside thinking is not a call (as in the transcript reader).
+        calls = self._tool_calls(gptme_parts(rec)[0] if isinstance(rec.get("content"), str) else "")
         for name, call_id, command, path in calls:
             ev, kinds = self._tool(ts, name, command, call_id)
             if ev.tool_class == "write" and path:

@@ -187,6 +187,25 @@ class TestGptme:
         events = GptmeExtractor("c").feed(gptme_msg("assistant", content))
         assert kinds(events) == [("tool", "shell"), ("tool", "shell"), "push"]
 
+    @pytest.mark.parametrize(
+        "draft",
+        [
+            "<tool-use><shell>git commit -m x</shell></tool-use>",
+            "```shell\ngit commit -m x\n```",
+            '@shell(call_1): {"command": "git commit -m x"}',
+        ],
+    )
+    def test_tool_draft_inside_thinking_is_not_a_call(self, draft):
+        content = f"<think>Plan:\n{draft}\n</think>\nAll done."
+        ex = GptmeExtractor("c")
+        assert kinds(ex.feed(gptme_msg("assistant", content))) == ["turn_end"]
+        assert not ex.has_open_calls
+
+    def test_call_after_thinking_still_runs(self):
+        content = "<think>hm</think>\n```shell\ngit commit -m x\n```"
+        events = GptmeExtractor("c").feed(gptme_msg("assistant", content))
+        assert kinds(events) == [("tool", "shell"), "commit"]
+
     def test_quoted_native_syntax_is_not_a_call(self):
         content = 'It looks like:\n```\n@shell(call_1): {"command": "git push"}\n```'
         ex = GptmeExtractor("c")
