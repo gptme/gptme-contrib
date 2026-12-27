@@ -860,24 +860,24 @@ def _dated_codex_sessions(start: date, end: date, codex_dir: Path) -> list[tuple
 
 
 def _one_copy_per_session(dated_sessions: list[tuple[date, Path]]) -> list[tuple[date, Path]]:
-    """Keep one file per Codex session when both a plain and a compressed copy exist.
+    """Drop a compressed Codex rollout when a plain copy of the same session exists.
 
     Codex can leave ``X.jsonl`` and ``X.jsonl.zst`` side by side while it
     rewrites a rollout. Both would share one session id, so discovery would
     report the same session twice. Prefer the plain file while both exist:
     the compressed copy may still be in progress even if its mtime is newer.
+    Plain copies in different roots are all kept.
     """
-    chosen: dict[tuple[date, str], tuple[date, Path]] = {}
-    for dir_date, path in dated_sessions:
-        key = (dir_date, session_stem(path))
-        current = chosen.get(key)
-        if current is None or _prefer_session_copy(path, current[1]):
-            chosen[key] = (dir_date, path)
-    return list(chosen.values())
-
-
-def _prefer_session_copy(candidate: Path, current: Path) -> bool:
-    return is_compressed(current) and not is_compressed(candidate)
+    plain = {
+        (dir_date, session_stem(path))
+        for dir_date, path in dated_sessions
+        if not is_compressed(path)
+    }
+    return [
+        (dir_date, path)
+        for dir_date, path in dated_sessions
+        if not (is_compressed(path) and (dir_date, session_stem(path)) in plain)
+    ]
 
 
 def _safe_iterdir(path: Path) -> list[Path]:

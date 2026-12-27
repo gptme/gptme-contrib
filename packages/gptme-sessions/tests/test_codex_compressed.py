@@ -150,6 +150,23 @@ def test_explicit_roots_dedup_a_plain_and_compressed_copy_across_roots(
     assert discover_harness_sessions("codex", date(2026, 3, 5), date(2026, 3, 5), []) == []
 
 
+def test_plain_copies_of_one_session_in_two_roots_are_both_kept(tmp_path: Path) -> None:
+    """Only a compressed copy is dropped for a plain sibling; two plain files stay."""
+    from gptme_sessions.discovery import discover_harness_sessions
+
+    stem = "rollout-2026-03-05T10-00-00-01a078c0-2ff3-7080-a370-221c9c968dae"
+    paths = []
+    for root in ("live", "archive"):
+        path = tmp_path / root / "2026" / "03" / "05" / f"{stem}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(_codex_rollout_text())
+        paths.append(path)
+    result = discover_harness_sessions(
+        "codex", date(2026, 3, 5), date(2026, 3, 5), [tmp_path / "live", tmp_path / "archive"]
+    )
+    assert sorted(result) == sorted(paths)
+
+
 def test_compressed_rollout_keeps_session_name_and_transcript(tmp_path: Path) -> None:
     """A rollout compressed from .jsonl stays one session with the same content."""
     stem = "rollout-2026-03-05T10-00-00-01a078c0-2ff3-7080-a370-221c9c968dae"
