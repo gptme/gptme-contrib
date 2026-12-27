@@ -155,6 +155,7 @@ def test_hook_list_skips_non_dict_json(hooks_dir):
     hook_start("valid-task", "Valid context", "Valid action")
     (hooks_dir / "corrupt-list.json").write_text("[]", encoding="utf-8")
     (hooks_dir / "corrupt-null.json").write_text("null", encoding="utf-8")
+    (hooks_dir / "corrupt-bytes.json").write_bytes(b"\xff\xfe\x00\x01")
 
     hooks = hook_list()
     assert [h["task_id"] for h in hooks] == ["valid-task"]

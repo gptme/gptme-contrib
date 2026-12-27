@@ -50,7 +50,7 @@ def _load_hook(hook_file: Path) -> dict[str, Any] | None:
     """Load a hook JSON file and validate that it is a JSON object."""
     try:
         data = json.loads(hook_file.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as e:
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
         logger.warning(f"Error reading hook file {hook_file}: {e}")
         return None
     if not isinstance(data, dict):
@@ -207,21 +207,19 @@ def hook_list() -> list[dict[str, Any]]:
     # Sort by priority (high first) then by updated_at (recent first)
     # Use two-step stable sort: first by time descending, then by priority
     priority_order = {"high": 0, "medium": 1, "low": 2}
+
+    def updated_key(hook: dict[str, Any]) -> str:
+        updated = hook.get("updated_at")
+        return updated if isinstance(updated, str) else ""
+
+    def priority_key(hook: dict[str, Any]) -> int:
+        priority = hook.get("priority")
+        return priority_order.get(priority, 1) if isinstance(priority, str) else 1
+
     # First sort by updated_at descending (recent first)
-    hooks.sort(
-        key=lambda h: (
-            h.get("updated_at") if isinstance(h.get("updated_at"), str) else ""
-        ),
-        reverse=True,
-    )
+    hooks.sort(key=updated_key, reverse=True)
     # Then stable sort by priority (high first) - preserves time order within groups
-    hooks.sort(
-        key=lambda h: (
-            priority_order.get(h.get("priority"), 1)
-            if isinstance(h.get("priority"), str)
-            else 1
-        )
-    )
+    hooks.sort(key=priority_key)
 
     return hooks
 
