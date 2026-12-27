@@ -22,6 +22,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from gptme_sessions.codex_results import CodexResult, decode_codex_result
 from gptme_sessions.shell_parse import command_repo_dir
+from gptme_sessions.transcript import parse_gptme_toolcalls
+from gptme_sessions.transcript_source import gptme_parts
 
 from .classify import classify_tool, landing_kinds
 from .event import AgentEvent, normalize_ts
@@ -323,12 +325,6 @@ class ClaudeCodeExtractor(Extractor):
         return out
 
 
-# gptme tool-format calls: "@shell(call_abc): {json args}"
-_GPTME_CALL_RE = re.compile(r"\n@(\w+)\(([^)\s]+)\):\s*(.*)", re.DOTALL)
-# gptme markdown-format calls: ```shell / ```save path.py
-_GPTME_FENCE_RE = re.compile(
-    r"^```(\w+)(?:[ \t]+(\S+))?[^\n]*\n(.*?)^```", re.MULTILINE | re.DOTALL
-)
 # gptme's own result framing, outside the fenced stdout/stderr blocks: a tool
 # exception ("Error executing tool ...") or a shell status line. Matching only
 # there keeps a line like "error: ..." printed by a hook during a successful
@@ -363,14 +359,15 @@ class GptmeExtractor(Extractor):
             return []
 
         out: list[AgentEvent] = []
-        calls = self._tool_calls(content)
+        # A tool example drafted inside thinking is not a call (as in the transcript reader).
+        calls = self._tool_calls(gptme_parts(rec)[0] if isinstance(rec.get("content"), str) else "")
         for name, call_id, command, path in calls:
             ev, kinds = self._tool(ts, name, command, call_id)
             if ev.tool_class == "write" and path:
                 ev.detail["path"] = path
             out.append(ev)
             if call_id is None:
-                # Markdown-format results carry no call id to pair with, so
+                # Markdown and XML results carry no call id to pair with, so
                 # report landings when the call is made.
                 out += self._landed(ts, name, kinds, command, self.cwd, "")
         if not calls:
@@ -379,32 +376,18 @@ class GptmeExtractor(Extractor):
 
     @staticmethod
     def _tool_calls(content: str) -> list[tuple[str, str | None, str | None, str | None]]:
-        calls: list[tuple[str, str | None, str | None, str | None]] = []
-        for block in re.split(r"(?=\n@\w+\()", "\n" + content):
-            m = _GPTME_CALL_RE.match(block)
-            if not m:
-                continue
-            name, call_id, raw = m.group(1), m.group(2), m.group(3)
-            try:
-                args = json.loads(raw)
-            except ValueError:
-                args = {}
-            args = args if isinstance(args, dict) else {}
-            command = args.get("command") if isinstance(args.get("command"), str) else None
+        """``(tool, call id, shell command, path)`` of each call in a message."""
+        calls = []
+        for call in parse_gptme_toolcalls(content):
+            name, args = call["tool_name"], call["tool_input"]
+            command = args.get("command")
+            if command is None and name in ("shell", "gh", "tmux"):
+                command = args.get("content")
+            command = command if isinstance(command, str) else None
             if name == "gh" and command:
                 command = "gh " + command
             path = args.get("path") if isinstance(args.get("path"), str) else None
-            calls.append((name, call_id, command, path))
-        if calls:
-            return calls
-        for m in _GPTME_FENCE_RE.finditer(content):
-            lang, arg, body = m.group(1), m.group(2), m.group(3)
-            if lang not in ("shell", "gh", "save", "append", "patch", "morph", "ipython", "tmux"):
-                continue
-            command = (
-                body if lang in ("shell", "tmux") else ("gh " + body if lang == "gh" else None)
-            )
-            calls.append((lang, None, command, arg))
+            calls.append((name, call["call_id"], command, path))
         return calls
 
 

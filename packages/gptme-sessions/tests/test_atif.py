@@ -799,7 +799,7 @@ def test_gptme_prose_preserved_alongside_markdown_tool_call(tmp_path):
         {"role": "user", "content": "list files", "timestamp": "2026-10-18T00:00:01+00:00"},
         {
             "role": "assistant",
-            "content": "Listing files.\n\n```bash\nls\n```",
+            "content": "Listing files.\n\n```shell\nls\n```",
             "timestamp": "2026-10-18T00:00:02+00:00",
             "metadata": {"usage": {"input_tokens": 10, "output_tokens": 6}},
         },
@@ -829,7 +829,7 @@ def test_gptme_prose_preserved_alongside_markdown_tool_call(tmp_path):
     tool_steps = [s for s in agent_steps if s.get("tool_calls")]
     assert tool_steps, "markdown fenced block must be parsed into a tool call"
     tc = tool_steps[0]["tool_calls"][0]
-    assert tc["function_name"] == "shell"  # bash -> shell canonicalization
+    assert tc["function_name"] == "shell"
     assert "ls" in tc["arguments"].get("content", "")
 
 

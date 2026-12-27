@@ -391,37 +391,25 @@ class TestNormalizeGptme:
     @pytest.mark.parametrize("tag", ["bash", "Bash", "BASH"])
     def test_exec_fence_tag_case_does_not_change_where_the_block_ends(self, tag):
         content = f"```{tag}\nls\n```\nLooks fine\n```\nDone."
-        records = [{"role": "assistant", "content": content}]
+        records = [{"role": "assistant", "content": content, "timestamp": "2024-10-01"}]
         calls = [(m.tool_name, m.tool_input) for m in _normalize_gptme(records) if m.tool_name]
         assert calls == [("shell", {"content": "ls"})]
 
-    def test_markdown_bash_alias(self):
-        """```bash maps to tool_name='shell'."""
-        records = [
-            {
-                "role": "assistant",
-                "content": "```bash\necho hello\n```",
-                "timestamp": "2026-03-01T10:00:00+00:00",
-            },
-        ]
-        norm = _normalize_gptme(records)
-        tool_msgs = [m for m in norm if m.tool_name]
-        assert len(tool_msgs) == 1
-        assert tool_msgs[0].tool_name == "shell"
+    @pytest.mark.parametrize(
+        "tag, tool", [("bash", "shell"), ("sh", "shell"), ("python", "ipython")]
+    )
+    def test_fences_gptme_stopped_running_are_calls_only_in_old_logs(self, tag, tool):
+        def tools(timestamp):
+            record = {"role": "assistant", "content": f"```{tag}\nx\n```", "timestamp": timestamp}
+            return [m.tool_name for m in _normalize_gptme([record])]
 
-    def test_markdown_python_alias(self):
-        """```python maps to tool_name='ipython'."""
-        records = [
-            {
-                "role": "assistant",
-                "content": "```python\nprint('hi')\n```",
-                "timestamp": "2026-03-01T10:00:00+00:00",
-            },
-        ]
-        norm = _normalize_gptme(records)
-        tool_msgs = [m for m in norm if m.tool_name]
-        assert len(tool_msgs) == 1
-        assert tool_msgs[0].tool_name == "ipython"
+        assert tools("2024-10-01T10:00:00") == [tool]
+        assert tools("2026-03-01T10:00:00+00:00") == [None]
+        assert tools(None) == [None]
+
+    def test_markdown_py_fence_is_ipython(self):
+        records = [{"role": "assistant", "content": "```py\nprint('hi')\n```"}]
+        assert [m.tool_name for m in _normalize_gptme(records)] == ["ipython"]
 
     @pytest.mark.parametrize("tool", ["save", "morph", "hashline_edit"])
     def test_markdown_edit_with_path(self, tool: str):
