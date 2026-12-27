@@ -32,7 +32,10 @@ def unwrap_user_request(content: str) -> str:
     return match.group(1).strip() if match else content
 
 
-_TASK_DESCRIPTION = re.compile(r"^Task Description: (.*)$", re.MULTILINE)
+# Only the header agy writes itself; a command's output may hold the same words.
+_TASK_DESCRIPTION = re.compile(
+    r"\A(?:Created At: .*\n)?Tool is running as a background task.*\nTask Description: (.*)"
+)
 _NON_WORD = re.compile(r"[\s\\\"']+")
 # Characters of the command compared against a result's quoted ``Task Description``.
 _QUOTE_PROBE = 40
@@ -307,15 +310,16 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
             error = record.get("error")
             is_error = record.get("status") == "ERROR"
             text = content or (error if isinstance(error, str) else "")
-            if text or is_error:
-                result = NormalizedMessage(
-                    role="tool_result",
-                    content=text,
-                    tool_result=text,
-                    is_error=is_error,
-                    timestamp=ts,
-                )
-                messages.append(result)
-                pairing.result(result)
+            # An empty result still answers its call; leaving it out would give the
+            # call the next call's result.
+            result = NormalizedMessage(
+                role="tool_result",
+                content=text,
+                tool_result=text,
+                is_error=is_error,
+                timestamp=ts,
+            )
+            messages.append(result)
+            pairing.result(result)
     pairing.settle(at_end=True)
     return messages
