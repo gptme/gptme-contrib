@@ -24,6 +24,13 @@ from typing import Any
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
+from .compressed import (
+    CODEX_ROLLOUT_PATTERNS,
+    decompressor_available,
+    is_compressed,
+    read_session_bytes,
+    session_stem,
+)
 from .config import ROOT_HARNESSES, configured_roots
 from .pi import (
     PiSessionFormatError,
@@ -826,10 +833,22 @@ def _dated_codex_sessions(start: date, end: date, codex_dir: Path) -> list[tuple
                         continue
                     if not (start <= dir_date <= end):
                         continue
-                    for jsonl_file in sorted(day_dir.glob("*.jsonl")):
-                        dated_sessions.append((dir_date, jsonl_file))
+                    for pattern in CODEX_ROLLOUT_PATTERNS:
+                        for jsonl_file in sorted(day_dir.glob(pattern)):
+                            dated_sessions.append((dir_date, jsonl_file))
     except PermissionError:
         logger.warning("Permission denied reading: %s", codex_dir)
+    if not decompressor_available():
+        # Codex compresses older rollouts; without a decompressor they cannot
+        # be read, so say how many are missing instead of dropping them quietly.
+        skipped = sum(1 for _, path in dated_sessions if is_compressed(path))
+        if skipped:
+            logger.warning(
+                "Skipped %d compressed Codex rollout(s): no zstd decompressor "
+                "(install the 'zstandard' package or the 'zstd' CLI)",
+                skipped,
+            )
+            dated_sessions = [(d, p) for d, p in dated_sessions if not is_compressed(p)]
     return dated_sessions
 
 
@@ -1146,7 +1165,9 @@ def extract_session_name(harness: str, path: Path) -> str | None:
         # JSONL filename is a UUID like "abc12345-...-def67890.jsonl"
         return path.stem[:8]
     elif harness == "codex":
-        return _codex_session_name(path.stem)
+        # A compressed rollout keeps the same name as its plain form, so the
+        # session stays one session when Codex rewrites it as .jsonl.zst.
+        return _codex_session_name(session_stem(path))
     elif harness == "copilot":
         return path.parent.name[:8]
     elif harness == "agy":
@@ -1218,15 +1239,17 @@ _CODEX_FIRST_LINE_LIMIT = 1 << 20
 def _first_event_cwd(jsonl_path: Path) -> str | None:
     """Extract ``payload.cwd`` from the first event in a Codex JSONL file."""
     try:
-        with jsonl_path.open(encoding="utf-8") as f:
-            first_line = f.readline(_CODEX_FIRST_LINE_LIMIT).strip()
+        raw = read_session_bytes(jsonl_path)
+        first_line = (
+            raw.split(b"\n", 1)[0][:_CODEX_FIRST_LINE_LIMIT].decode("utf-8", "replace").strip()
+        )
         if not first_line:
             return None
         event = json.loads(first_line)
         payload: dict[str, object] = event.get("payload", {})
         cwd: object = payload.get("cwd")
         return str(cwd) if isinstance(cwd, str) else None
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError, RuntimeError):
         return None
 
 
