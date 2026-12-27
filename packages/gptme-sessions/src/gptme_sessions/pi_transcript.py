@@ -106,7 +106,19 @@ def normalize_pi_active(
                         tool_call_id=block.get("id") or None,
                     )
                 )
-            attach_usage(normalized[first:], _pi_usage(message))
+            usage = _pi_usage(message)
+            if usage and len(normalized) == first:
+                # A reply that showed nothing still spent tokens: keep them.
+                normalized.append(
+                    NormalizedMessage(
+                        role="assistant",
+                        content="",
+                        timestamp=ts,
+                        is_reasoning=True,
+                        usage_only=True,
+                    )
+                )
+            attach_usage(normalized[first:], usage)
 
         elif role == "toolResult":
             content = pi_content_text(message.get("content"))

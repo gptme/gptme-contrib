@@ -403,3 +403,16 @@ def test_a_command_the_pi_user_ran_has_no_model_and_no_unknown_cost():
     assert [m.model for m in messages] == ["pi-m", None, None, "pi-m"]
     transcript = SessionTranscript(1, "s", "pi", "x", messages=messages)
     assert _v2(transcript).trajectory.final_metrics.total_cost_usd == 1.0
+
+
+def test_a_pi_reply_that_showed_nothing_keeps_its_usage_but_is_not_a_turn():
+    from gptme_sessions.pi_transcript import normalize_pi_active
+
+    usage = {"input": 10, "output": 5, "cost": {"total": 0.25}}
+    empty = {"role": "assistant", "content": [], "model": "pi-m", "usage": usage}
+    messages = normalize_pi_active([{"type": "message", "timestamp": TS, "message": empty}])
+    assert [(m.usage_only, m.model) for m in messages] == [(True, "pi-m")]
+    assert messages[0].usage
+    transcript = SessionTranscript(1, "s", "pi", "x", messages=messages)
+    assert transcript.turns == []
+    assert _v2(transcript).trajectory.final_metrics.total_cost_usd == 0.25

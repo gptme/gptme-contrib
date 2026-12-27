@@ -82,7 +82,8 @@ class IndexRecord(Protocol):
 # 9: file mtime of timestamp-free Grok captures moved from started_at to recency_at.
 # 10: record refs_error separately on files; rebuild recovers transcripts previously dropped on ref-extraction errors.
 # 11: render nested tool-input strings verbatim instead of JSON-escaping them.
-INDEX_VERSION = 12
+# 13: rows number SessionTranscript.turns, so a reply that showed nothing is not a turn.
+INDEX_VERSION = 13
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction

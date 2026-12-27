@@ -692,9 +692,13 @@ recorded. A field that is absent was not recorded; it is never filled with a zer
 | Grok | yes | no | not read | not read | not read |
 | Copilot | no | no | not read | not read | not read |
 
-- These are fields on existing messages. The one exception is a reply that only reasoned, without
-  readable text: it becomes an empty reasoning message that holds its usage. `SESSION#turn` numbers
-  skip those (`SessionTranscript.turns`), so citations do not move.
+- These are fields on existing messages. The one exception is a reply that showed nothing (hidden
+  reasoning, an empty content list): it becomes an empty message with `usage_only` set, which
+  holds its usage. `SESSION#turn` numbers skip those (`SessionTranscript.turns`), so citations do
+  not move. Empty messages the reader always emitted, such as a cut-off gptme reasoning turn,
+  stay turns.
+- A Codex parent is the parent's thread ID, which is the end of its rollout file name. A Codex
+  trajectory is exported under the whole file name stem, so match the parent by that suffix.
 - `input_tokens` on a message excludes cached tokens; ATIF counts them in. Codex usage is
   per reply; the cumulative session total stays with the ledger's own extractors.
 - A compaction is attached to the message after it. One that ends the transcript has no such
