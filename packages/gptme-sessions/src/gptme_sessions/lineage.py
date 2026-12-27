@@ -126,8 +126,11 @@ def label_sessions(conn: sqlite3.Connection) -> None:
             above, starter = own.get((harness, starter), ("unknown", None))
             if above in ("eval", "test"):
                 new_kind = above
-        # An archived transcript is gone from its directory; its host stays as it was.
-        new_host = host if archived else here if path.startswith(roots) else None
+        # An archived transcript may be gone from its directory, but its path still says
+        # where it lived: a row re-read or carried from an older index has no host stored.
+        # A path outside the roots keeps an archived row's stored host (its log directory
+        # may have been taken out of the configuration since).
+        new_host = here if path.startswith(roots) else host if archived else None
         if (parents[key], new_kind, new_host) != (parent, kind, host):
             updates.append((parents[key], new_kind, new_host, key))
     conn.executemany(

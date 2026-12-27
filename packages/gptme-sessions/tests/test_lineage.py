@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from datetime import date
 from pathlib import Path
 
@@ -216,6 +217,17 @@ def test_host_is_known_only_for_own_directories(
     monkeypatch.setenv("GPTME_CC_EXTRA_PROJECTS_DIRS", str(copies))
     session_index.build_index()
     assert _rows("session_id, host") == {(PARENT, "here"), ("agent-far", None)}
+
+
+def test_archived_row_without_a_host_gets_it_from_its_path(home: Path) -> None:
+    """A row carried from an older index, or re-read from a bundle, has no host stored."""
+    _claude(home / "claude" / "projects")
+    session_index.build_index()
+    conn = sqlite3.connect(session_index.default_index_path())
+    conn.execute("UPDATE sessions SET host = NULL, archived_at = '2026-01-01T00:00:00+00:00'")
+    lineage.label_sessions(conn)
+    assert conn.execute("SELECT host FROM sessions").fetchall() == [("here",)]
+    conn.close()
 
 
 def test_refs_name_the_parent_and_can_leave_subagents_out(home: Path) -> None:
