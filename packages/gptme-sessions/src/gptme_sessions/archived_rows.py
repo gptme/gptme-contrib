@@ -409,10 +409,13 @@ def _live_context(conn: sqlite3.Connection, path: str) -> _Context:
     The project of a Claude Code session is worse than missing: without the
     file it falls back to a lossy decoding of the directory name. A gptme
     directory may even hold another session by now, with its own model. So the
-    carried project, name and gptme model win over the re-read ones.
+    carried project, name and gptme model win over the re-read ones. The kind of
+    run and the host are not in the bytes at all.
     """
     key, *fields = conn.execute(
-        "SELECT key, model, project, session_name FROM sessions WHERE path = ?", (path,)
+        "SELECT key, model, project, session_name, kind, kind_source, host"
+        " FROM sessions WHERE path = ?",
+        (path,),
     ).fetchone()
     refs: dict[_RefKey, set[tuple[str, str | None]]] = {}
     for repo, head_repo, *ref in conn.execute(
@@ -426,10 +429,14 @@ def _live_context(conn: sqlite3.Connection, path: str) -> _Context:
 
 def _restore_context(conn: sqlite3.Connection, path: str, context: _Context) -> None:
     (model, *names), refs = context
+    # `names` is project, session_name, kind, kind_source, host, all read from the
+    # old row in _live_context. kind, kind_source and host are written back as
+    # carried (no COALESCE): the re-read has no value of its own for them.
     conn.execute(
         "UPDATE sessions SET model = CASE harness WHEN 'gptme' THEN COALESCE(?, model)"
         " ELSE COALESCE(model, ?) END, project = COALESCE(?, project),"
-        " session_name = COALESCE(?, session_name) WHERE path = ?",
+        " session_name = COALESCE(?, session_name), kind = ?, kind_source = ?, host = ?"
+        " WHERE path = ?",
         (model, model, *names, path),
     )
     for rowid, *ref in conn.execute(
