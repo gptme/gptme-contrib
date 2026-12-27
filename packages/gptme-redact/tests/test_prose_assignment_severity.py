@@ -146,3 +146,27 @@ def test_short_value_overlapping_literal_stays_critical():
     # A Layer-1 literal is CRITICAL regardless of the assignment downgrade.
     result = redact("token: abc12", literals=["abc12"])
     assert result.blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # A gptme PR title that blocked a weekly digest from being published.
+        "refuse a secret file named behind key=, @ or <",
+        "drop `token=`, keep the rest",
+        "the flag (password=) is gone",
+        "it reads api_key=.",
+    ],
+)
+def test_punctuation_after_a_bare_name_does_not_block(text):
+    result = redact(text, literals=[])
+    assert not result.blocked
+    assert {f.severity for f in result.findings} == {Severity.HIGH}
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["password=,x", "password=,;.", "password=!!", "TOKEN=x", 'password=","'],
+)
+def test_other_short_tight_values_still_block(text):
+    assert redact(text, literals=[]).blocked
