@@ -84,3 +84,18 @@ def test_without_a_run_dir_every_read_goes_to_github(tmp_path):
         memo_dir=False,
     )
     assert reads == 2
+
+
+def test_notification_checks_do_not_see_the_repo_checks_copy(tmp_path):
+    """A comment that lands mid-run must reach the check that consumes it."""
+    source = GATE.read_text()
+    drop = 'rm -f "$PARALLEL_TMPDIR"/.comments-*\n'
+    after_repo_checks = source.index("# Collect results from all repos")
+    assert after_repo_checks < source.index(drop)
+    assert source.index(drop) < source.index("notif_items=$(check_notifications)")
+    assert source.index(drop) < source.index("notif_count=$(check_notifications)")
+    _, reads = _run(
+        tmp_path,
+        f"fetch_issue_comments_json o/r 7; {drop}fetch_issue_comments_json o/r 7",
+    )
+    assert reads == 2

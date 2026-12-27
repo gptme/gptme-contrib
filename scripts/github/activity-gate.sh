@@ -217,7 +217,8 @@ portable_hash() {
 # One run asks about the same thread from several checks (Greptile score, AI
 # verdict, maintainer handoff), so a run reads each thread once: 39 of 163 reads
 # in a measured run were repeats. The memo lives in the run's own temp dir and
-# goes with it; a failed read is not kept.
+# goes with it, and is dropped before the notification checks; a failed read is
+# not kept.
 fetch_issue_comments_json() {
     local repo=$1 number=$2 raw memo=""
     if [ -n "${PARALLEL_TMPDIR:-}" ]; then
@@ -3054,6 +3055,10 @@ for f in "$PARALLEL_TMPDIR"/*; do
     all_items+="$(cat "$f")"$'\n'
 done
 shopt -u nullglob
+
+# A notification is consumed on what its thread says, so a comment newer than
+# the repo checks' copy must be seen: read those threads again.
+rm -f "$PARALLEL_TMPDIR"/.comments-*
 
 if [ "$FORMAT" = "jsonl" ]; then
     notif_items=$(check_notifications)
