@@ -1072,19 +1072,13 @@ def format_multi_feed_output(
     domain_feeds: dict[str, list[tuple[str, feedparser.FeedParserDict]]] = {}
     for source_name, feed in feeds.items():
         # Find which domain this source belongs to
-        domain_name = None
         for d_name, d_config in _get_domains(config).items():
-            for source_config in _get_domain_sources(d_name, d_config):
-                if source_config["name"] == source_name:
-                    domain_name = d_name
-                    break
-            if domain_name is not None:
+            if any(
+                source_config["name"] == source_name
+                for source_config in _get_domain_sources(d_name, d_config)
+            ):
+                domain_feeds.setdefault(d_name, []).append((source_name, feed))
                 break
-
-        if domain_name is not None:
-            if domain_name not in domain_feeds:
-                domain_feeds[domain_name] = []
-            domain_feeds[domain_name].append((source_name, feed))
 
     # Collect all entries with source info
     all_entries: list[tuple[str, feedparser.FeedParserDict]] = []

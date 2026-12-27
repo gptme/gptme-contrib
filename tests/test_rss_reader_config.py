@@ -316,6 +316,38 @@ def test_list_tags_info_and_apply_filters_handle_numeric_source_names() -> None:
     assert filtered[0][1] == 2600
 
 
+@pytest.mark.parametrize("yaml_key", ["~", "null"])
+def test_null_domain_feed_survives_config_to_output(
+    tmp_path: Path, yaml_key: str
+) -> None:
+    cfg_file = tmp_path / "feeds.yaml"
+    cfg_file.write_text(
+        f"domains:\n  {yaml_key}:\n"
+        "    sources:\n"
+        "      - name: Null Domain Feed\n"
+        "        url: https://example.com/feed.xml\n"
+        "        keywords: [news]\n",
+        encoding="utf-8",
+    )
+    cfg = rss_reader.load_config(cfg_file)
+    expected = {"Null Domain Feed": "https://example.com/feed.xml"}
+    assert rss_reader.get_all_feeds(cfg) == expected
+    assert rss_reader.get_feeds_by_tags(cfg, ["news"]) == expected
+    feed = rss_reader.feedparser.parse(
+        '<rss version="2.0"><channel><title>News</title><item>'
+        "<title>Null Domain Entry</title><link>https://example.com/1</link>"
+        "</item></channel></rss>"
+    )
+    feeds = {name: feed for name in expected}
+    feeds["Unconfigured Feed"] = rss_reader.feedparser.parse(
+        '<rss version="2.0"><channel><item><title>Unconfigured Entry</title>'
+        "<link>https://example.com/unconfigured</link></item></channel></rss>"
+    )
+    output = rss_reader.format_multi_feed_output(feeds, cfg)
+    assert "Null Domain Entry" in output
+    assert "Unconfigured Entry" not in output
+
+
 @pytest.mark.parametrize("domain_key", [0, "", False])
 def test_format_multi_feed_output_handles_falsy_domain_keys(
     domain_key: object,
