@@ -159,7 +159,11 @@ with SessionIndex(Path("~/.local/share/gptme/session-index-v2.db").expanduser())
     print(counts)
 ```
 
-Every source is optional — pass only the directories you have.
+Every source is optional — pass only the directories you have. Codex indexing uses
+`gptme-sessions` discovery and normalized transcripts, including dated
+`~/.codex/sessions/YYYY/MM/DD/` rollouts and legacy flat files. User and assistant
+text is searchable; system instructions and reasoning are excluded. Tool commands
+and results are bounded to 200 and 300 characters respectively.
 
 ## Development
 

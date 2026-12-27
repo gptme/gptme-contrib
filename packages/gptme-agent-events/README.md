@@ -76,6 +76,14 @@ Default roots: `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`),
 | `subagent` | `true` for work done by a subagent of the session |
 | `detail` | `cwd` (private) and `repo` (GitHub `owner/name`) where known; `path` (private) for file writes; `sha`, `url`, `ref`, `dir` (private) and `source` (`git` or shell) for commits, pushes and PRs |
 
+The follower keeps append offsets and buffers partial lines until their newline.
+`gptme-sessions` decodes each complete line and selected Codex identity headers
+from those bytes, without re-reading the file. Records must be UTF-8 JSON
+objects without a BOM and with finite numbers. Malformed or undecodable lines
+are skipped individually, so they do not discard valid neighboring events.
+The event extractors still interpret tools; the follower still owns delivery and
+file replacement handling.
+
 ### Commits and pushes come from git
 
 Shell output is a weak signal for whether a commit landed: wrapper scripts,

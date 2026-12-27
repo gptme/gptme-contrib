@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from .agy import agy_model, agy_session_id
 from .cc_usage import token_counter
+from .codex_legacy import project_legacy_record, record_datetime
 from .codex_results import decode_codex_result
 from .discovery import (
     extract_project,
@@ -984,8 +985,9 @@ def _normalize_codex(
     last_total_usage: dict | None = None
 
     for record in msgs:
+        record = project_legacy_record(record)
         rec_type = record.get("type", "")
-        ts = _ts_str(_parse_timestamp(record.get("timestamp", "")))
+        ts = _ts_str(record_datetime(record.get("timestamp", "")))
 
         if rec_type in ("session_meta", "turn_context"):
             payload = record.get("payload") or {}
@@ -1033,6 +1035,8 @@ def _normalize_codex(
 
         if rec_type == "response_item":
             payload = record.get("payload") or {}
+            if not isinstance(payload, dict):
+                continue
             payload_type = payload.get("type", "")
 
             if payload_type == "reasoning":
