@@ -595,6 +595,8 @@ def discover_gptme_sessions(
     start: date,
     end: date,
     logs_dir: Path | None = None,
+    *,
+    include_evals: bool = False,
 ) -> list[Path]:
     """Find gptme session directories within a date range.
 
@@ -603,8 +605,8 @@ def discover_gptme_sessions(
     with ``YYYY-MM-DD-``; conversations started with a custom ``--name`` lack
     that prefix and are dated by ``conversation.jsonl``'s modification time.
 
-    Eval sessions (``gptme-evals-*``) are excluded — these are automated
-    benchmark runs that should not count as real agent work sessions.
+    Eval sessions (``gptme-evals-*``) are excluded unless *include_evals*: these
+    are automated benchmark runs that should not count as real agent work sessions.
 
     Returns sorted list of session directory paths.
     """
@@ -621,7 +623,7 @@ def discover_gptme_sessions(
                 continue
             # Skip eval benchmark sessions — they are not real work sessions
             # and inflate NOOP counts when synced into session records.
-            if _strip_date_prefix(entry.name).startswith("gptme-evals-"):
+            if not include_evals and is_eval_run(entry.name):
                 continue
             day = _gptme_conversation_day(entry)
             if day is not None and start <= day <= end:
@@ -1378,10 +1380,17 @@ def _gptme_conversation_day(entry: Path) -> date | None:
     return datetime.fromtimestamp(mtime).date()
 
 
+def is_eval_run(name: str) -> bool:
+    """Whether a gptme conversation directory called *name* holds an eval run."""
+    return _strip_date_prefix(name).startswith("gptme-evals-")
+
+
 def discover_gptme_extra_sessions(
     start: date,
     end: date,
     logs_dirs: Sequence[Path] | None = None,
+    *,
+    include_evals: bool = False,
 ) -> list[Path]:
     """Find gptme conversations in extra logs dirs within a date range.
 
@@ -1412,7 +1421,7 @@ def discover_gptme_extra_sessions(
                     # strip the optional YYYY-MM-DD- prefix (only when the name
                     # actually carries one), then match the remainder by
                     # prefix, not substring.
-                    if _strip_date_prefix(entry.name).startswith("gptme-evals-"):
+                    if not include_evals and is_eval_run(entry.name):
                         continue
                     day = _gptme_conversation_day(entry)
                     if day is not None and start <= day <= end:
@@ -1532,6 +1541,7 @@ def discover_harness_sessions(
     cc_newest: int | None = None,
     cc_undated: bool = False,
     start_dates: dict[Path, date] | None = None,
+    include_evals: bool = False,
 ) -> list[Path]:
     """Discover one harness's sessions, from *roots* if given, else the defaults.
 
@@ -1544,14 +1554,23 @@ def discover_harness_sessions(
 
     *cc_newest* and *start_dates* are passed to :func:`discover_cc_sessions`;
     with *cc_undated*, :func:`list_cc_transcripts` is used instead. They have no
-    effect on other harnesses.
+    effect on other harnesses, and *include_evals* only affects gptme.
     """
     found: list[Path] = []
     if harness == "gptme":
         if roots is None:
-            found = discover_gptme_sessions(start, end) + discover_gptme_extra_sessions(start, end)
+            found = [
+                *discover_gptme_sessions(start, end, include_evals=include_evals),
+                *discover_gptme_extra_sessions(start, end, include_evals=include_evals),
+            ]
         else:
-            found = [p for r in roots for p in discover_gptme_sessions(start, end, logs_dir=r)]
+            found = [
+                p
+                for r in roots
+                for p in discover_gptme_sessions(
+                    start, end, logs_dir=r, include_evals=include_evals
+                )
+            ]
     elif harness == "claude-code":
         cc_dirs: dict[str, Any] = {}
         if roots:

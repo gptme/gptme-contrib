@@ -27,6 +27,7 @@ from pathlib import Path
 from . import archive, archived_rows, session_index
 from .agy import full_companion_path
 from .archive import ArchiveError, Member, SealedMember
+from .discovery import is_eval_run
 
 Inode = tuple[int, int]
 RECEIPT_VERSION = 1
@@ -43,6 +44,7 @@ class PruneResult:
     freed_bytes: int = 0  # allocated blocks, each inode once
     already_gone: int = 0
     kept: dict[str, str] = field(default_factory=dict)  # path -> why it stays
+    evals: int = 0  # sealed eval runs that stay, because the index leaves them out
 
 
 @dataclass(frozen=True)
@@ -182,6 +184,8 @@ def _sealed_units(
             continue
         if not os.path.lexists(path):
             result.already_gone += 1
+        elif path not in known and is_eval_run(os.path.basename(os.path.dirname(path))):
+            result.evals += 1
         else:
             result.kept[path] = (
                 "the indexed version is not in the given bundles; run 'gptme-sessions index'"
