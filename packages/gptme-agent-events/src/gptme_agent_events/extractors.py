@@ -419,7 +419,9 @@ def _js_string(body: str) -> str:
         if code := m[1] or m[2] or m[3]:
             return chr(int(code, 16)) if int(code, 16) <= sys.maxunicode else m[0]
         # A backslash at the end of a line joins it with the next one.
-        return "" if m[4] in ("\n", "\r\n") else _JS_CONTROL.get(m[4], m[4])
+        return (
+            "" if m[4] in ("\n", "\r\n", "\r", "\u2028", "\u2029") else _JS_CONTROL.get(m[4], m[4])
+        )
 
     # An emoji may be written as two \\u escapes, which are one character together.
     text = _JS_ESCAPE_RE.sub(char, body)

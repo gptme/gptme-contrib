@@ -298,7 +298,7 @@ class TestCodex:
         [
             (r"a\tb\\n\$x\`", "a\tb\\n$x`"),
             (r"\x41\u00e5\u{1F600}\ud83d\ude00", "Aå😀😀"),
-            ("one \\\ntwo", "one two"),
+            ("one \\\ntwo\\\r\nthree\\\rfour\\\u2028five", "one twothreefourfive"),
         ],
     )
     def test_js_string(self, body, value):
@@ -384,7 +384,8 @@ class TestLandingDetail:
             ),
             ("   1a2b3c4..9f8e7d6 main -> origin/main", None),
             (
-                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n * [new branch] feat -> feat",
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n"
+                " * [new branch] feat -> feat",
                 None,
             ),
             (
@@ -403,11 +404,11 @@ class TestLandingDetail:
                 None,
             ),
             (
-                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n - [deleted] old-branch",
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n" " - [deleted] old-branch",
                 None,
             ),
             (
-                "To /remote.git\n - [deleted] old-branch\n   1a2b3c4..abcdef123 main -> main",
+                "To /remote.git\n - [deleted] old-branch\n" "   1a2b3c4..abcdef123 main -> main",
                 None,
             ),
             # `git push --all` updates several refs: no single identity is asserted.
