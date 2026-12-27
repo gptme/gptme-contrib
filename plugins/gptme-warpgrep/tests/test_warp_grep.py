@@ -1,5 +1,6 @@
 """Tests for warp-grep plugin."""
 
+import subprocess
 from unittest.mock import patch
 
 from gptme_warp_grep.tools.warp_grep import (
@@ -145,6 +146,35 @@ class TestLocalProvider:
         result = provider.read("nonexistent.py")
         assert "error" in result
         assert "not found" in result["error"].lower()
+
+    def test_grep_invalid_pattern_is_an_error(self, tmp_path, monkeypatch):
+        """An invalid pattern must not look like 'no matches' (git grep exits 128)."""
+        (tmp_path / "app.py").write_text("x")
+        provider = LocalProvider(tmp_path)
+
+        def fake_run(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=[], returncode=128, stdout="", stderr="fatal: invalid regexp"
+            )
+
+        monkeypatch.setattr("gptme_warp_grep.tools.warp_grep.subprocess.run", fake_run)
+        result = provider.grep("[unclosed", ".")
+        assert "error" in result
+        assert "invalid regexp" in result["error"]
+
+    def test_grep_no_match_is_not_an_error(self, tmp_path, monkeypatch):
+        """Exit 1 means 'no matches' for both git grep and ripgrep."""
+        (tmp_path / "app.py").write_text("x")
+        provider = LocalProvider(tmp_path)
+
+        def fake_run(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=[], returncode=1, stdout="", stderr=""
+            )
+
+        monkeypatch.setattr("gptme_warp_grep.tools.warp_grep.subprocess.run", fake_run)
+        result = provider.grep("zzz", ".")
+        assert result == {"lines": []}
 
     def test_read_file(self, tmp_path):
         # Create a test file

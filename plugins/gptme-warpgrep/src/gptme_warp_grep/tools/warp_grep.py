@@ -399,6 +399,15 @@ class LocalProvider:
                     timeout=30,
                 )
 
+            # git grep exits 1 for "no matches" and >1 for a real error (e.g. an
+            # invalid pattern); ripgrep exits 1 for "no matches" and 2 for an
+            # error. Returning [] for an error reads as "the string is absent".
+            if result.returncode > 1:
+                detail = (
+                    result.stderr.strip() or f"search failed (exit {result.returncode})"
+                )
+                return {"lines": [], "error": detail}
+
             lines = result.stdout.strip().split("\n") if result.stdout.strip() else []
             # Limit output to prevent token explosion
             if len(lines) > 100:
