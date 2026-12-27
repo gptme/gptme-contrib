@@ -50,6 +50,8 @@ def _args(tool: str, raw: dict[str, Any]) -> dict[str, Any]:
         return {"command": "\n".join(filter(None, [" ".join(raw.get("args", [])), body]))}
     if tool == "ipython":
         return {"code": body}
+    if tool == "read" and raw.get("args"):
+        return {**raw, "path": " ".join(raw["args"])}
     return raw
 
 

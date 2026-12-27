@@ -143,6 +143,9 @@ def test_cmd_mutation_graphql_query_is_a_read(command: str) -> None:
         # The document is not in the command: it may be a mutation.
         "gh api graphql -F query=@q.graphql",
         "gh api graphql --input body.json",
+        # With --input the file is the request body and -f only adds to the address.
+        "gh api graphql --input m.json -f query='{a}'",
+        "gh api graphql -f query='{a}' --input=-",
         "gh api graphql -f query=$Q",
         # A document that only appears inside quoted text is not the call's.
         "echo \"e.g. gh api graphql -f query='{a}'\"; gh api graphql -F query=@m.graphql",

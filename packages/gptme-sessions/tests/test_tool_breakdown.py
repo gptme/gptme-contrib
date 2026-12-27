@@ -137,13 +137,21 @@ def test_gptme_uses_the_existing_fence_and_call_parsers():
     records = [
         {"role": "assistant", "content": '@shell(c1): {"command": "ls"}'},
         {"role": "system", "content": "@shell(c1): example"},
-        {"role": "assistant", "content": "```shell\nexample in tool-format conversation\n```"},
+        # The tool format runs fenced blocks too.
+        {"role": "assistant", "content": "```shell\npwd\n```"},
     ]
-    assert extract_tool_breakdown(records, "gptme")["tool_calls"] == {"shell": 1}
+    assert extract_tool_breakdown(records, "gptme")["tool_calls"] == {"shell": 2}
     assert extract_tool_breakdown(
         [{"role": "assistant", "content": "```shell\nls\n```\n```save a.py\nx=1\n```"}],
         "gptme",
     )["tool_calls"] == {"shell": 1, "save": 1}
+
+
+def test_gptme_fenced_image_reads_are_counted():
+    content = "```read shot.png\n```\n```read notes.md\n```"
+    report = extract_tool_breakdown([{"role": "assistant", "content": content}], "gptme")
+    assert report["tool_calls"] == {"read": 2}
+    assert report["image_views"] == 1
 
 
 def test_unknown_harness_and_bad_shapes_have_no_observed_calls():

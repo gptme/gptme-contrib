@@ -420,6 +420,8 @@ def _graphql_only_reads(cmd: str) -> bool:
     if not calls:
         return False
     for seg in calls:
+        if re.search(r"\s--input\b", seg):
+            return False  # the request body comes from there, not from ``query=``
         seg_docs = re.findall(r"\bquery=<doc(\d+)>", seg)
         if len(seg_docs) != 1 or not _GRAPHQL_READ_RE.match(documents[int(seg_docs[0])]):
             return False

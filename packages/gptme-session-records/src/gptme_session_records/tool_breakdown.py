@@ -143,14 +143,10 @@ def extract_tool_breakdown(records: list[dict], harness: str) -> dict[str, Any]:
     compactions = compaction_events = 0
     image_reads = 0
     gptme_calls: dict[int, list[GptmeCall]] = {}
-    tool_format = False
     if harness == "gptme":
         for index, record in enumerate(records):
             if record.get("role") == "assistant" and isinstance(record.get("content"), str):
                 gptme_calls[index] = message_calls(record, f"md{index}")[0]
-        # A tool-format conversation writes ``@tool(id):`` calls; a fenced block
-        # there is prose, which gptme does not run. Same rule as the fence parser.
-        tool_format = any(call.has_own_id for parsed in gptme_calls.values() for call in parsed)
 
     def add(name: object, call_id: object = None, args: object = None) -> bool:
         nonlocal image_reads
@@ -209,8 +205,6 @@ def extract_tool_breakdown(records: list[dict], harness: str) -> dict[str, Any]:
                     add(block.get("name"), block.get("id"), block.get("input"))
         elif harness == "gptme":
             for call in gptme_calls.get(index, ()):
-                if tool_format and not call.has_own_id:
-                    continue
                 add(call.tool, call.call_id, call.args)
         elif harness == "pi":
             if kind == "compaction":
