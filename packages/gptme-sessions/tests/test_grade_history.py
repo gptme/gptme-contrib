@@ -151,6 +151,24 @@ def test_pre_history_productivity_does_not_guess_producer(grades: dict[str, floa
     assert event.producer_kind == "unknown"
 
 
+def test_first_productivity_regrade_keeps_prior_producer_unknown(tmp_path: Path) -> None:
+    store = SessionStore(sessions_dir=tmp_path)
+    rec = SessionRecord(session_id="old", harness="gptme", grades={"productivity": 0.4})
+    store.append(rec)
+    rec.set_productivity_grade(0.9)
+    store.rewrite([rec])
+
+    prior, computed = store.grade_history().load()
+    assert (prior.value, prior.producer_kind, prior.producer_version) == (
+        0.4,
+        "unknown",
+        "unknown",
+    )
+    assert (computed.value, computed.producer_kind) == (0.9, "extractor")
+    assert computed.producer_version.startswith("signals-")
+    assert with_unknown([prior, computed], store.load_all()) == [prior, computed]
+
+
 def test_mixed_versions_are_named() -> None:
     events = [
         GradeEvent("a", "alignment", 0.5, "judge", "j1", at="2026-01-01T00:00:00+00:00"),

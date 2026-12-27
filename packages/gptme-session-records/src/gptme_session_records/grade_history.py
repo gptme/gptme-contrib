@@ -160,7 +160,9 @@ class GradeHistory:
                     session_id=event.session_id,
                     dimension=event.dimension,
                     value=event.prior,
-                    producer_kind=event.producer_kind,
+                    producer_kind=(
+                        KIND_UNKNOWN if event.dimension == DIM_PRODUCTIVITY else event.producer_kind
+                    ),
                     at="1970-01-01T00:00:00+00:00",
                 )
                 seen.append(before)
