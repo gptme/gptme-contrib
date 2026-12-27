@@ -17,7 +17,9 @@ lines here, so a plain ``git push`` is covered too.
 With ``git config --global pre-push.redraftOwnPr true`` the pusher's own ready PR
 also goes back to draft. The test suite skips drafts, and a push to a ready PR
 cancels the run before it, so review fixes no longer cost one suite each. Mark
-the PR ready again once its review is clean.
+the PR ready again once its review is clean. ``pre-push.redraftRepo OWNER/NAME``
+(repeatable) adds repos without a merge queue whose long suite skips drafts: they
+get only this part, and it never refuses their pushes.
 
 Exit codes:
   0  not a repo that gets armed, no open PR for the branch, unarmed, or disarmed
@@ -102,15 +104,39 @@ def _graphql_pr(base: str, number: str, query: str, jq: str) -> tuple[bool, str]
     )
 
 
-def _redraft_wanted() -> bool:
+def _open_prs(base: str, owner: str, branch: str) -> tuple[bool, str]:
+    return _gh(
+        "api",
+        "-X",
+        "GET",
+        f"repos/{base}/pulls",
+        "-f",
+        f"head={owner}:{branch}",
+        "-f",
+        "state=open",
+        "--jq",
+        ".[].number",
+    )
+
+
+def _machine_setting(*args: str) -> str:
     """The machine's own setting; never read from the pushed repository."""
     proc = subprocess.run(
-        ["git", "config", "--global", "--type=bool", "pre-push.redraftOwnPr"],
+        ["git", "config", "--global", *args],
         capture_output=True,
         text=True,
         check=False,
     )
-    return proc.stdout.strip() == "true"
+    return proc.stdout.strip()
+
+
+def _redraft_wanted() -> bool:
+    return _machine_setting("--type=bool", "pre-push.redraftOwnPr") == "true"
+
+
+def _redraft_only_repos() -> list[str]:
+    repos = _machine_setting("--get-all", "pre-push.redraftRepo").split()
+    return [r for r in repos if r.count("/") == 1 and r not in _QUEUE_ARM_REPOS]
 
 
 def _redraft(base: str, number: str) -> None:
@@ -207,32 +233,35 @@ def main(remote_url: str, ref_lines: Iterable[str]) -> int:
         return 0
     owner, name = match["owner"], match["name"].lower()
     branches = list(pushed_branches(ref_lines))
+    redraft = _redraft_wanted()
     allowed: list[tuple[str, str]] = []
     for base in _QUEUE_ARM_REPOS:
         if name != base.split("/")[1]:
             continue
         for branch in branches:
-            ok, out = _gh(
-                "api",
-                "-X",
-                "GET",
-                f"repos/{base}/pulls",
-                "-f",
-                f"head={owner}:{branch}",
-                "-f",
-                "state=open",
-                "--jq",
-                ".[].number",
-            )
+            ok, out = _open_prs(base, owner, branch)
             if not ok:
                 return _refuse(f"look up the {base} PR for {branch}", out)
             for number in out.split():
                 if _disarm(base, number):
                     return 1
                 allowed.append((base, number))
-    if allowed and _redraft_wanted():
-        for base, number in allowed:
-            _redraft(base, number)
+    if not redraft:
+        return 0
+    for base in _redraft_only_repos():
+        if name != base.split("/")[1].lower():
+            continue
+        for branch in branches:
+            ok, out = _open_prs(base, owner, branch)
+            if ok:
+                allowed += [(base, number) for number in out.split()]
+            else:
+                print(
+                    f"WARNING: could not look up the {base} PR for {branch}: {out}",
+                    file=sys.stderr,
+                )
+    for base, number in allowed:
+        _redraft(base, number)
     return 0
 
 
