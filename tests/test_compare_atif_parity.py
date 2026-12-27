@@ -9,6 +9,9 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("atif", reason="optional ATIF comparison dependency")
+pytest.importorskip(
+    "gptme_session_records", reason="records package required by the comparison script"
+)
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "compare-atif-parity.py"
 
@@ -122,3 +125,37 @@ def test_source_fingerprint_works_without_git(parity, monkeypatch):
     assert provenance["checkout_commit"] is None
     assert len(provenance["source_sha256"]) == 64
     assert provenance["source_files"] > 0
+
+
+def test_exact_and_partial_matches_are_not_compared_as_overlap(parity, monkeypatch):
+    """Native exact vs ATIF partial fallback must not count as shared sessions."""
+    from types import SimpleNamespace
+
+    def result(session_id):
+        return SimpleNamespace(session_id=session_id, snippets=[])
+
+    def fake_search(query, path, harness=None, max_results=100):
+        if path == "native":
+            return SimpleNamespace(results=[result("a")], partial=False)
+        return SimpleNamespace(results=[result("a"), result("b")], partial=True)
+
+    monkeypatch.setattr(parity.index, "search_index", fake_search)
+    rows = parity.compare_search("native", "atif", "atif", {}, {}, [])
+    row = next(r for r in rows if r["query"] == "git-safe-commit")
+    assert row["match_mode_comparable"] is False
+    assert row["native_partial"] is False and row["atif_partial"] is True
+    for key in (
+        "shared_sessions",
+        "native_only_sessions",
+        "atif_only_sessions",
+        "native_only_restored_by_reasoning",
+        "same_top5_order",
+    ):
+        assert row[key] is None
+
+    def same_mode(query, path, harness=None, max_results=100):
+        return SimpleNamespace(results=[result("a")], partial=False)
+
+    monkeypatch.setattr(parity.index, "search_index", same_mode)
+    row = parity.compare_search("native", "atif", "atif", {}, {}, [])[0]
+    assert row["match_mode_comparable"] is True and row["shared_sessions"] == 1

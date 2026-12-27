@@ -821,7 +821,9 @@ observations and CLI validation exits. It also compares eight fixed queries,
 globally and per harness, using the production FTS schema/tokenizer/renderer and
 search function. A visible-text ATIF flattening and an ATIF-with-reasoning control
 expose membership/ranking and row-identity differences. They are experimental
-views: an ATIF ordinal is not a native transcript citation. No transcript text or
+views: an ATIF ordinal is not a native transcript citation. When one side falls back
+to partial matches and the other has an exact match, `match_mode_comparable` is false and
+the overlap and order metrics are null, since they would compare different match modes. No transcript text or
 snippets enter the report; temporary indexes stay in a private temporary directory.
 Parser errors print their exception class only, since detailed errors may quote
 private records. A source change during the run fails the comparison.

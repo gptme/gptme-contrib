@@ -174,6 +174,9 @@ def compare_search(native_db, atif_db, reasoning_db, native_text, atif_text, har
             control = index.search_index(
                 query, path=reasoning_db, harness=harness, max_results=100
             )
+            # A partial result is a token-level fallback, not an exact match; set
+            # metrics across the two modes would count non-matches as shared.
+            comparable = left.partial == right.partial
             native_ids = [r.session_id for r in left.results]
             atif_ids = [r.session_id for r in right.results]
             control_ids = {r.session_id for r in control.results}
@@ -194,14 +197,25 @@ def compare_search(native_db, atif_db, reasoning_db, native_text, atif_text, har
                     "query": query,
                     "native_sessions": len(native_ids),
                     "atif_sessions": len(atif_ids),
-                    "shared_sessions": len(set(native_ids) & set(atif_ids)),
-                    "native_only_sessions": len(set(native_ids) - set(atif_ids)),
-                    "atif_only_sessions": len(set(atif_ids) - set(native_ids)),
-                    "atif_reasoning_control_sessions": len(control_ids),
-                    "native_only_restored_by_reasoning": len(
-                        (set(native_ids) - set(atif_ids)) & control_ids
+                    "match_mode_comparable": comparable,
+                    "shared_sessions": (
+                        len(set(native_ids) & set(atif_ids)) if comparable else None
                     ),
-                    "same_top5_order": native_ids[:5] == atif_ids[:5],
+                    "native_only_sessions": (
+                        len(set(native_ids) - set(atif_ids)) if comparable else None
+                    ),
+                    "atif_only_sessions": (
+                        len(set(atif_ids) - set(native_ids)) if comparable else None
+                    ),
+                    "atif_reasoning_control_sessions": len(control_ids),
+                    "native_only_restored_by_reasoning": (
+                        len((set(native_ids) - set(atif_ids)) & control_ids)
+                        if comparable
+                        else None
+                    ),
+                    "same_top5_order": (
+                        native_ids[:5] == atif_ids[:5] if comparable else None
+                    ),
                     "native_partial": left.partial,
                     "atif_partial": right.partial,
                     "atif_citations_checked": citations,
