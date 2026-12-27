@@ -1035,6 +1035,8 @@ def fetch_greptile_status(
                 "unresolved": 0,
                 "total": 0,
                 "unknown": True,
+                # Known from the thread snapshot, whatever the lookup did.
+                "unresolved_blocking": unresolved_blocking,
             }
         return {
             "has_review": bool(comments_raw.strip()),

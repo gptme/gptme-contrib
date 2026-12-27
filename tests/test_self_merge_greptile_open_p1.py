@@ -135,3 +135,32 @@ def test_open_p1_thread_counts_when_greptile_review_is_out_of_the_review_window(
         "total": 0,
         "unresolved_blocking": 1,
     }
+
+
+def test_open_p1_thread_is_kept_when_the_summary_comment_lookup_fails() -> None:
+    """The unknown result must not drop the P0/P1 count the thread snapshot gave."""
+    other_reviews = [
+        {"author": {"login": "someone"}, "submittedAt": "2026-12-27T11:30:46Z"}
+    ]
+    threads = [_greptile_thread(P1_BODY, "2026-12-27T11:30:45Z")]
+    with patch.object(smc, "run_gh_checked", return_value=None):
+        status = smc.fetch_greptile_status(
+            "o/r", 1, review_data=(other_reviews, threads)
+        )
+    assert status["unknown"] is True
+    assert status["unresolved_blocking"] == 1
+
+
+def test_unknown_greptile_with_open_p1_thread_blocks_despite_clean_ai_review(
+    evaluate: Any,  # noqa: F811
+) -> None:
+    greptile = {
+        "has_review": False,
+        "unresolved": 0,
+        "total": 0,
+        "unknown": True,
+        "unresolved_blocking": 1,
+    }
+    result, _ = evaluate(greptile=greptile, comments=[_comment(_marker())])
+    assert result.eligible is False
+    assert any("unresolved Greptile P0/P1" in r for r in result.reasons)
