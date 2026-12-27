@@ -134,7 +134,7 @@ import re
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 from functools import cache
 from pathlib import Path
@@ -977,6 +977,12 @@ def _fetch_greptile_review_data(
 _UNSET: object = object()
 
 
+# Greptile's severity badge, e.g. `badges/p1.svg`. Only P0/P1 hold a merge.
+_GREPTILE_BLOCKING_BADGE_RE = re.compile(r"badges/p[01]\.svg", re.IGNORECASE)
+# Inline comments of one review are created before the review's `submittedAt`.
+_GREPTILE_SKEW = timedelta(minutes=2)
+
+
 def fetch_greptile_status(
     repo: str,
     pr_number: int,
@@ -1043,6 +1049,7 @@ def fetch_greptile_status(
 
     total = 0
     unresolved = 0
+    unresolved_blocking = 0
     for thread in threads:
         comments = thread.get("comments", {}).get("nodes", [])
         if not comments:
@@ -1050,14 +1057,28 @@ def fetch_greptile_status(
         author = (comments[0].get("author") or {}).get("login", "")
         if "greptile" not in author.lower():
             continue
+        # An open P0/P1 holds the merge whichever cycle or head it was posted
+        # on; an outdated thread (its lines changed) does not count.
+        if (
+            not thread.get("isResolved", False)
+            and not thread.get("isOutdated", False)
+            and _GREPTILE_BLOCKING_BADGE_RE.search(comments[0].get("body") or "")
+        ):
+            unresolved_blocking += 1
         created_at = comments[0].get("createdAt", "")
-        if created_at and _parse_ts(created_at) < latest_review_time:
+        # Inline comments precede the review's `submittedAt` by about a second.
+        if created_at and _parse_ts(created_at) + _GREPTILE_SKEW < latest_review_time:
             continue
         total += 1
         if not thread.get("isResolved", False):
             unresolved += 1
 
-    return {"has_review": True, "unresolved": unresolved, "total": total}
+    return {
+        "has_review": True,
+        "unresolved": unresolved,
+        "total": total,
+        "unresolved_blocking": unresolved_blocking,
+    }
 
 
 # --- Our own AI reviewer's explicit abstention -------------------------------
@@ -4909,6 +4930,15 @@ def evaluate_pr(
             result.warnings.append(
                 "Greptile review not found (credit-exhausted or dark) — AI review is the gate"
             )
+
+    # Our own reviewer reads only its own threads, so a Greptile P0/P1 left open
+    # (fresh review or not) is checked here (gptme-agent-template#206).
+    if greptile.get("unresolved_blocking") and not (
+        greptile_is_fresh and greptile_unresolved
+    ):
+        result.reasons.append(
+            "unresolved Greptile P0/P1 thread(s) — answer and resolve"
+        )
 
     # --- AI review (required: own reviewer + consensus gate are the signal) ---
     # `fetch_ai_review_status` covers abstention (score: null → not accepted)
