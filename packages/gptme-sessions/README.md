@@ -749,6 +749,10 @@ modules are named `gptme_session_records.<name>`.
 
 Grok Build trajectories are parsed by the signal/transcript extractors but are not auto-discovered.
 
+`read_transcript` also reads Cursor's conversation JSON files, and `discover_cursor_sessions` finds
+them under `~/.cursor`. They are not part of `discover`, `sync` or the transcript index, and Cursor's
+SQLite store is not read.
+
 Discovery and sync never modify or delete trajectories: a record keeps the source
 `trajectory_path` but does not own the file, so keep (or back up) your trajectories. For Pi,
 print-mode streams and unsupported session versions are skipped with a warning rather than

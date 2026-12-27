@@ -1249,6 +1249,45 @@ def discover_agy_sessions(
     return [path for _, path in sorted(sessions_with_dates)]
 
 
+def discover_cursor_sessions(
+    start: date,
+    end: date,
+    cursor_dir: Path | None = None,
+) -> list[Path]:
+    """Find Cursor conversation JSON files within a date range.
+
+    Looks under *cursor_dir* (default ``~/.cursor``) for:
+
+    - ``conversations/<uuid>/conversation.json`` and ``conversations/<uuid>.json``
+    - ``cursor-chat-history.json`` and
+      ``User/workspaceStorage/<hash>/cursor-chat-history.json``
+
+    Messages may carry no timestamps, so the file's modification date (its last
+    write) is used for the range filter. Returns a sorted list of paths.
+    """
+    if cursor_dir is None:
+        cursor_dir = Path.home() / ".cursor"
+    candidates = [cursor_dir / "cursor-chat-history.json"]
+    conversations = cursor_dir / "conversations"
+    if conversations.is_dir():
+        for entry in _safe_iterdir(conversations):
+            candidates.append(entry if entry.suffix == ".json" else entry / "conversation.json")
+    storage = cursor_dir / "User" / "workspaceStorage"
+    if storage.is_dir():
+        candidates.extend(entry / "cursor-chat-history.json" for entry in _safe_subdirs(storage))
+    found = []
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            modified = datetime.fromtimestamp(path.stat().st_mtime).date()
+        except OSError:
+            continue
+        if start <= modified <= end:
+            found.append(path)
+    return sorted(found)
+
+
 def discover_grok_sessions(
     start: date,
     end: date,

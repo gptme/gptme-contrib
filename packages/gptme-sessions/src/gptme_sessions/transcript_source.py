@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .cursor import cursor_rows, load_cursor_document
 from .pi import active_pi_records
 from .trajectory import _parse_trajectory_with_tail, detect_format
 
@@ -100,6 +101,11 @@ def read_transcript_source(
                 f"{path} is a directory and does not contain conversation.jsonl"
             )
         path = jsonl
+    # A Cursor file is one JSON document, so it never reaches the JSONL parser.
+    cursor_document = load_cursor_document(path, data)
+    if cursor_document is not None:
+        messages = cursor_rows(cursor_document, path)
+        return TranscriptSource(path, "cursor", messages, messages, False)
     rows, incomplete_trailing_line = _parse_trajectory_with_tail(path, data)
     no_complete_row = not rows
     # A fork's first header may omit originator, before a replayed parent header.

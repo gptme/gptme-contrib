@@ -30,6 +30,7 @@ TRANSCRIPT_LAYER = {
     "cc_usage",
     "codex_legacy",
     "codex_results",
+    "cursor",
     "discovery",
     "github_refs",
     "gptme_fences",
@@ -42,6 +43,7 @@ TRANSCRIPT_LAYER = {
     "trajectory",
     "trajectory_identity",
     "transcript",
+    "transcript_metadata",
     "transcript_source",
 }
 
