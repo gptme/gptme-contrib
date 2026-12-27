@@ -343,10 +343,13 @@ def fall_back_to_plain(
     """Undo ``compressed_since`` for a compressed file that left the disk unsealed.
 
     If a bundle holds the plain rollout, the rows go back to that path, so
-    ``archive_gone`` can verify and keep them. Updates *known* and returns the
-    gone paths under their new names.
+    ``archive_gone`` can verify and keep them. The compressed file may have held
+    more turns than were sealed, so the sessions are also marked for a re-read:
+    the index must show what the bundle holds, as a rebuild would. Updates
+    *known* and returns the gone paths under their new names.
     """
     paths = []
+    restored = set()
     for path in gone:
         plain = path.removesuffix(COMPRESSED_SUFFIX)
         if (
@@ -372,6 +375,12 @@ def fall_back_to_plain(
         del known[path]
         known[plain] = (member.size, token, file_id)
         paths.append(plain)
+        restored.add(plain)
+    if restored:
+        pending, only = take_reparse_pending(conn)
+        if not pending or only is not None:  # None: every session is already due
+            only = [*(only or ()), *restored]
+        mark_reparse_pending(conn, only)
     return paths
 
 

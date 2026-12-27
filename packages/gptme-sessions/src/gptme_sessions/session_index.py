@@ -895,8 +895,10 @@ def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> N
         key = key_by_path.get(resolved[raw])
         if key is not None:
             exact.add(key)
-        else:  # recorded before Codex compressed the rollout
-            key = key_by_path.get(resolved[raw] + COMPRESSED_SUFFIX)
+        else:  # Codex compressed the rollout since, or only the sealed plain one is left
+            plain = resolved[raw].removesuffix(COMPRESSED_SUFFIX)
+            other = plain if plain != resolved[raw] else plain + COMPRESSED_SUFFIX
+            key = key_by_path.get(other)
             if key in exact:
                 continue
         if key is not None:

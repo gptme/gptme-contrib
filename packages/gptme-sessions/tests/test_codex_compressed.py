@@ -627,3 +627,40 @@ def test_compressed_rollout_that_vanishes_unsealed_falls_back_to_the_sealed_plai
     build_index(index, paths=[], archives=[bundles], rebuild=True)
     assert _indexed(index) == [(".jsonl", True)]
     assert _citations(index) == before
+
+
+def test_fallback_shows_what_the_bundle_holds(tmp_path: Path) -> None:
+    """Resumed after sealing, then compressed and deleted: the later turns have no source left."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    sealed_only = _citations(index)
+    lines = _codex_rollout_text().splitlines(keepends=True)
+    _write_zst(compressed, "".join([*lines, lines[-1]]))
+    build_index(index, paths=[compressed], archives=[bundles])
+    assert len(_citations(index)) > len(sealed_only)
+    _sql(index, "UPDATE sessions SET outcome = 'productive', project = '/work/app'")
+    compressed.unlink()
+
+    build_index(index, paths=[], archives=[bundles])
+    assert _indexed(index) == [(".jsonl", True)]
+    assert _citations(index) == sealed_only
+    assert _sql(index, "SELECT outcome, project FROM sessions") == [("productive", "/work/app")]
+
+    build_index(index, paths=[], archives=[bundles], rebuild=True)
+    assert _citations(index) == sealed_only
+
+
+def test_a_record_that_names_the_compressed_rollout_joins_the_sealed_plain_one(
+    tmp_path: Path,
+) -> None:
+    """``sync`` moved the record to the compressed file, which then vanished unsealed."""
+    index, bundles, compressed = _sealed_then_compressed(tmp_path)
+    record = SessionRecord(trajectory_path=str(compressed), outcome="productive")
+    build_index(index, paths=[compressed], archives=[bundles], records=[record])
+    compressed.unlink()
+
+    build_index(index, paths=[], archives=[bundles], records=[record])
+
+    assert _indexed(index) == [(".jsonl", True)]
+    assert _sql(index, "SELECT record_id, outcome FROM sessions") == [
+        (record.session_id, "productive")
+    ]
