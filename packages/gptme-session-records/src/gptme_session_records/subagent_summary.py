@@ -79,7 +79,7 @@ _QUOTED_OR_QUERY_RE = re.compile(
 )
 # Inside double quotes the shell still expands ``$VAR``, ``$(...)`` and ``` ` ```,
 # so the document that is sent is not the one visible in the command.
-_SHELL_EXPANSION_RE = re.compile(r"(?<!\\)(?:\$|`)")
+_SHELL_EXPANSION_RE = re.compile(r"(?<!\\)(?:\\\\)*(?:\$|`)")
 # User-agnostic home dir — contrib must not hardcode an agent username.
 _HOME_DIR = r"(?:~|/home/[^/]+)"
 _CD_SCRATCH_RE = re.compile(
@@ -953,11 +953,15 @@ def _scan_gptme(records: list[dict[str, Any]]) -> TranscriptScan:
                     if call.command:
                         scan.bash_cmds.append(call.command)
                     elif call.tool == "ipython" and code:
-                        # Written as the shell command it equals, so cmd_mutation looks
-                        # for Python writes and does not read ``x > self.y`` as a redirect.
-                        scan.bash_cmds.append(f"python3 - <<'IPYTHON'\n{code}\nIPYTHON")
-                        scan.bash_cmds.extend(_ipython_shell_lines(str(code)))
-                        scan.write_paths.extend(_ipython_write_targets(str(code)))
+                        if _IPYTHON_WRITE_MAGIC_RE.match(str(code)):
+                            # This cell saves its body as data; neither Python nor
+                            # shell-looking lines in that body are executed.
+                            scan.write_paths.extend(_ipython_write_targets(str(code)))
+                        else:
+                            # Written as the shell command it equals, so cmd_mutation looks
+                            # for Python writes and does not read ``x > self.y`` as a redirect.
+                            scan.bash_cmds.append(f"python3 - <<'IPYTHON'\n{code}\nIPYTHON")
+                            scan.bash_cmds.extend(_ipython_shell_lines(str(code)))
                     if path and call.tool not in _GPTME_READ_TOOLS:
                         scan.write_paths.append(str(path))
             elif role == "system":

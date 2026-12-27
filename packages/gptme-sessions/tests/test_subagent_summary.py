@@ -1137,6 +1137,39 @@ def test_gptme_child_that_writes_from_python_or_gh_is_acting(call: str) -> None:
     assert classify_agent(scan.tools, scan.bash_cmds, scan.write_paths)[0] == "acting"
 
 
+@pytest.mark.parametrize("backslashes", range(5))
+@pytest.mark.parametrize("expansion", ["$DOC", "$(cat m.graphql)", "`cat m.graphql`"])
+def test_gptme_graphql_expansion_respects_backslash_pairs(backslashes: int, expansion: str) -> None:
+    from gptme_sessions.subagent_summary import _scan_gptme
+
+    if expansion.startswith("`") and backslashes % 2:
+        expansion = expansion[:-1] + "\\`"  # Both literal backticks must be escaped.
+    command = 'gh api graphql -f query="query A{a} ' + "\\" * backslashes + expansion + '"'
+    scan = _scan_gptme([{"role": "assistant", "content": f"```shell\n{command}\n```\n"}])
+    expected = "acting" if backslashes % 2 == 0 else "readonly"
+    assert classify_agent(scan.tools, scan.bash_cmds, scan.write_paths)[0] == expected
+
+
+@pytest.mark.parametrize("magic", ["%%writefile", "%%file -a", "%%writefile --append"])
+@pytest.mark.parametrize(
+    "body", ["open('out.txt','w').write('x')", "!git push origin fix", "%system git push"]
+)
+@pytest.mark.parametrize("call_format", ["fence", "native"])
+def test_gptme_scratch_writefile_body_is_data(magic: str, body: str, call_format: str) -> None:
+    from gptme_sessions.subagent_summary import _scan_gptme
+
+    code = f"{magic} /tmp/scratch/t.py\n{body}"
+    call = (
+        f"```ipython\n{code}\n```\n"
+        if call_format == "fence"
+        else "@ipython(c1): " + json.dumps({"code": code})
+    )
+    scan = _scan_gptme([{"role": "assistant", "content": call}])
+    assert scan.write_paths == ["/tmp/scratch/t.py"]
+    assert classify_agent(scan.tools, scan.bash_cmds, scan.write_paths)[0] == "scratch"
+    assert scan.bash_cmds == []
+
+
 @pytest.mark.parametrize("magic", ["", "%%script python3\n", "%%script --bg /usr/bin/node\n"])
 def test_gptme_child_that_only_compares_in_python_is_readonly(magic: str) -> None:
     from gptme_sessions.subagent_summary import _scan_gptme, classify_agent
