@@ -320,6 +320,8 @@ def _run_helper(
 
         gh_log = tmp_path / "gh-log.json"
         env = os.environ.copy()
+        # An agent's shell may export its live state file, which can pause any repo.
+        env.pop("GREPTILE_AVAILABILITY_FILE", None)
         env["GH_FIXTURE"] = str(fixture_path)
         env["GH_LOG"] = str(gh_log)
         env["GITHUB_AUTHOR"] = "test-user"
