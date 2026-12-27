@@ -137,6 +137,10 @@ _CREATE = '"gh pr create --repo example/project"'
         (f"{{cmd: {_CREATE}, ...opts}}", 0),
         (f"{{cmd: {_CREATE}, [key]: command}}", 0),
         (f"{{cmd: {_CREATE}, workdir: dir, cmd}}", 0),
+        # A commented-out cmd did not run.
+        (f'{{cmd: "gh pr view 42", workdir: dir // , cmd: {_CREATE}\n}}', 0),
+        (f'{{cmd: "gh pr view 42", workdir: dir /* , cmd: {_CREATE} */}}', 0),
+        (f'{{cmd: {_CREATE}, workdir: "https://example.com", yield_time_ms: wait}}', 1),
         ("{cmd: 'gh pr create --repo example/project', workdir: dir}", 0),
     ],
 )
