@@ -103,8 +103,8 @@ def test_record_commands_include_the_selected_calendar_day(
     elif command == "runs":
         assert json.loads(result.output)["total"] == 1
     else:
-        assert "no-trajectory: inside" in result.output
-        assert "no-trajectory: before" not in result.output
+        assert "not regraded: transcript missing: inside" in result.output
+        assert "not regraded: transcript missing: before" not in result.output
 
 
 @pytest.mark.parametrize(
