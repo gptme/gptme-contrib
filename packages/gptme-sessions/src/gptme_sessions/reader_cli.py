@@ -21,6 +21,7 @@ from typing import Any, Iterable
 
 import click
 
+from .config import ConfigError
 from .discovery import (
     ROOT_ENV_HELP,
     discover_harness_sessions,
@@ -231,6 +232,12 @@ class _SessionsGroup(click.Group):
     """Click group that keeps reader commands fast and loads record commands lazily."""
 
     _records_state: str = "unloaded"  # "unloaded" | "loaded" | "absent"
+
+    def invoke(self, ctx: click.Context) -> Any:
+        try:
+            return super().invoke(ctx)
+        except ConfigError as exc:
+            raise click.ClickException(str(exc)) from exc
 
     def _ensure_records(self) -> bool:
         if self._records_state != "unloaded":

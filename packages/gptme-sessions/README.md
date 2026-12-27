@@ -746,7 +746,7 @@ The package has two sides. Only the first is a dependency of gptme core and the 
 adapters:
 
 - **Transcript layer (no session-records).** Finds harness session files and reads them:
-  `discovery`, `trajectory` (`parse_trajectory`, `detect_format`, and `read_trajectory_tail`
+  `config`, `discovery`, `trajectory` (`parse_trajectory`, `detect_format`, and `read_trajectory_tail`
   for the last records of a file), `transcript`
   (`read_transcript`), `transcript_source`, `session_tree`, `search`, `session_index`,
   `github_refs`, `shell_parse`, `codex_results`, the per-harness readers
@@ -793,6 +793,33 @@ modules are named `gptme_session_records.<name>`.
 | Copilot CLI | `~/.copilot/session-state` | `COPILOT_STATE_DIR` |
 | Pi (native v3) | `~/.pi/agent/sessions` | `PI_CODING_AGENT_SESSION_DIR`, else `sessionDir` in Pi's `settings.json`, else `$PI_CODING_AGENT_DIR/sessions` |
 | Antigravity CLI (`agy`, native) | `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `AGY_BRAIN_DIR` |
+
+### Extra roots (`config.toml`)
+
+To cover sessions outside the default locations, such as folders copied from another host, list them
+in `~/.config/gptme-sessions/config.toml` (`XDG_CONFIG_HOME` applies; `GPTME_SESSIONS_CONFIG` names
+another file):
+
+```toml
+# Directories of sealed bundles, as with `index --archive`.
+archives = ["~/agent-archive/sealed/laptop"]
+
+# Scanned in addition to this host's default location. Each path is the directory that holds the
+# sessions, not a parent of it. No globs.
+[[roots]]
+harness = "claude-code"   # gptme, claude-code, codex, copilot-cli, pi or agy
+path = "~/agent-archive/raw/laptop/.claude/projects"
+
+[[roots]]
+harness = "codex"
+path = "~/agent-archive/raw/laptop/.codex/sessions"
+```
+
+`discover`, `sync`, `search`, `index` and `seal` all use these roots. `--root` replaces them, like
+the defaults, for its harness. `index` refuses to run while a listed root is missing or empty, whatever
+`--root` says: the sessions in it would look deleted and be dropped from the index. It also stops on
+a mistake in the file, such as an unknown key or harness; the other commands log a warning and use
+the defaults.
 
 Grok Build trajectories are parsed by the signal/transcript extractors but are not auto-discovered.
 
