@@ -443,6 +443,7 @@ def cleanup_merged_worktrees(
     worktrees_dir = get_worktrees_dir(workspace)
     if not worktrees_dir.exists():
         return 0
+    worktrees_root = worktrees_dir.resolve()
 
     merged_branches = _merged_branch_names(workspace, base_branch)
     if merged_branches is None:
@@ -453,11 +454,15 @@ def cleanup_merged_worktrees(
     count = 0
 
     for worktree in list_worktrees(workspace):
-        path = Path(worktree.get("path", ""))
+        raw_path = worktree.get("path", "")
+        if not raw_path:
+            continue
+        path = Path(raw_path)
         branch = worktree.get("branch", "")
 
         # Skip if not in our worktrees directory
-        if not str(path).startswith(str(worktrees_dir)):
+        resolved_path = path.resolve()
+        if resolved_path == worktrees_root or not resolved_path.is_relative_to(worktrees_root):
             continue
 
         # Skip if no branch (detached HEAD)
