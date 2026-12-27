@@ -7,6 +7,7 @@ import hmac
 import importlib.util
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -151,3 +152,60 @@ def test_build_gptme_prompt_handles_null_issue(
         {"session_id": "sess-4", "action": "created", "issue": None}
     )
     assert "unknown" in prompt
+
+
+def test_sessions_without_an_issue_do_not_clean_up_each_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two issue-less sessions must not share one active_issues entry."""
+    mod = load_webhook_module(tmp_path, monkeypatch)
+    first_running = threading.Event()
+    let_first_finish = threading.Event()
+    running: set[str] = set()
+    cleaned_while_running: list[str] = []
+
+    def create_worktree(session_id: str) -> Path:
+        path = tmp_path / session_id
+        path.mkdir()
+        return path
+
+    def spawn_gptme(worktree_path: Path, prompt: str, session_id: str) -> int:
+        running.add(session_id)
+        if session_id == "first":
+            first_running.set()
+            let_first_finish.wait(10)
+        running.discard(session_id)
+        return 0
+
+    def cleanup_worktree(session_id: str, worktree_path: Path) -> None:
+        if session_id in running:
+            cleaned_while_running.append(session_id)
+
+    monkeypatch.setattr(mod, "ensure_valid_token", lambda: True)
+    monkeypatch.setattr(mod, "emit_activity", lambda *a, **kw: True)
+    monkeypatch.setattr(mod, "create_worktree", create_worktree)
+    monkeypatch.setattr(mod, "spawn_gptme", spawn_gptme)
+    monkeypatch.setattr(mod, "cleanup_worktree", cleanup_worktree)
+
+    notif_file = tmp_path / "notif.json"
+    notif_file.write_text("{}", encoding="utf-8")
+
+    def event(session_id: str) -> dict[str, Any]:
+        return {
+            "action": "created",
+            "agentSession": {"id": session_id, "issue": None},
+        }
+
+    first = threading.Thread(
+        target=mod.process_agent_session_event, args=(event("first"), notif_file)
+    )
+    first.start()
+    try:
+        assert first_running.wait(10)
+        mod.process_agent_session_event(event("second"), notif_file)
+    finally:
+        let_first_finish.set()
+        first.join(10)
+
+    assert cleaned_while_running == []
+    assert mod.active_issues == {}
