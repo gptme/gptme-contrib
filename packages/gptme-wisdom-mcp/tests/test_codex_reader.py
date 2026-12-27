@@ -202,6 +202,8 @@ def test_legacy_metadata_preamble_does_not_hide_typed_messages(tmp_path: Path):
     doc = parse_codex_session(path)
     assert doc is not None
     assert doc.content == "[user] Legacy question\n\n[assistant] Legacy answer"
+    # The preamble's start time dates the session, not the file's mtime.
+    assert doc.date == datetime(2025, 1, 2, 10, 0, 0)
 
 
 def test_numeric_metadata_timestamp_does_not_crash_codex_conversion(tmp_path: Path):

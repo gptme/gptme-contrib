@@ -428,6 +428,7 @@ def parse_codex_session(path: Path) -> SessionDocument | None:
 
     first_ts = _parse_ts(transcript.started_at) if transcript.started_at else None
     last_ts = _parse_ts(transcript.last_activity) if transcript.last_activity else None
+    first_ts = first_ts or _legacy_preamble_ts(path)
     date = first_ts or _ts_from_path(path) or datetime.now()
     full_text = "\n\n".join(messages)
     metadata: dict = {"message_count": len(messages)}
@@ -446,6 +447,18 @@ def parse_codex_session(path: Path) -> SessionDocument | None:
 
 
 # --- Helper functions ---
+
+
+def _legacy_preamble_ts(path: Path) -> datetime | None:
+    """Start time from a legacy Codex metadata preamble (an untyped first row)."""
+    try:
+        with path.open(encoding="utf-8", errors="replace") as f:
+            row = json.loads(f.readline())
+        if isinstance(row, dict) and "type" not in row:
+            return _parse_ts(row.get("timestamp"))
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _parse_ts(ts_str: object) -> datetime:
