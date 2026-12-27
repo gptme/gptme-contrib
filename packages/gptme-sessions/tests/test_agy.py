@@ -737,6 +737,45 @@ def test_native_agy_result_quoting_another_command_drops_pairing() -> None:
         ]
     )
     assert [m.tool_call_id for m in msgs if m.tool_call_id] == ["seq-1", "seq-1"]
+    # The step that broke the pairing loses its ids too: the call it made and the
+    # result that contradicted it are both unlinked, as is everything after.
+    broken = [m for m in msgs if m.tool_name == "run_command"][1]
+    assert broken.tool_input == {"CommandLine": '"pytest -q"'}
+    assert broken.tool_call_id is None
+    assert [m.tool_call_id for m in msgs if m.role == "tool_result"] == ["seq-1", None, None]
+
+
+def test_native_agy_contradiction_is_found_in_a_full_agy_background_header() -> None:
+    """The header as agy writes it (recorded 2026-12-17, all 3,145 background
+    results in 620 local transcripts have this shape): the quoted command sits on
+    the line right after the marker, followed by the log location and the output.
+    """
+    from gptme_sessions.agy_transcript import normalize_agy
+
+    def background(command: str) -> str:
+        return (
+            "Created At: 2026-12-17T10:23:28Z\n"
+            "Tool is running as a background task with task id: 002c5313/task-14\n"
+            f"Task Description: {command}\n"
+            "Task logs are available at: file:///brain/002c5313/.system_generated/tasks/task-14.log\n"
+            "Log output:\n<truncated 2 lines>\nTask Description: git status\r\n"
+        )
+
+    matching = normalize_agy(
+        [
+            _planner([("run_command", {"CommandLine": '"cargo test -j 2"'})]),
+            _generic(background("cargo test -j 2")),
+        ]
+    )
+    assert [m.tool_call_id for m in matching] == ["seq-1", "seq-1"]
+
+    contradicting = normalize_agy(
+        [
+            _planner([("run_command", {"CommandLine": '"cargo test -j 2"'})]),
+            _generic(background("npm run build")),
+        ]
+    )
+    assert [m.tool_call_id for m in contradicting] == [None, None]
 
 
 def test_native_agy_schedule_result_quoting_a_timer_is_not_a_contradiction() -> None:
