@@ -53,14 +53,24 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
                     messages.append(NormalizedMessage(role="user", content=content, timestamp=ts))
             elif record.get("type") == "result":
                 response = record.get("response")
+                # Skip reservations of tool steps that have not completed: they
+                # are the only assistant messages without content or a tool name.
+                last = next(
+                    (
+                        m
+                        for m in reversed(messages)
+                        if m.role != "assistant" or m.content or m.tool_name
+                    ),
+                    None,
+                )
                 if (
                     isinstance(response, str)
                     and response
                     and not (
-                        messages
-                        and messages[-1].role == "assistant"
-                        and not messages[-1].tool_name
-                        and messages[-1].content == response
+                        last
+                        and last.role == "assistant"
+                        and not last.tool_name
+                        and last.content == response
                     )
                 ):
                     messages.append(

@@ -251,3 +251,22 @@ def test_overlapping_tool_steps_keep_invocations_in_issue_order(tmp_path: Path) 
     assert messages[0].tool_input == {"x": 1}
     assert messages[0].tool_call_id == messages[-1].tool_call_id
     assert messages[2].tool_call_id == messages[3].tool_call_id
+
+
+def test_result_after_an_unfinished_tool_step_is_not_repeated(tmp_path: Path) -> None:
+    records = [
+        {"type": "session_meta", "harness": "agy"},
+        _stream(
+            1,
+            "ACTIVE",
+            "2026-12-27T10:00:01Z",
+            step_type="agent_response",
+            text_delta="Tests failed.",
+        ),
+        _stream(2, "ACTIVE", "2026-12-27T10:00:02Z", step_type="tool", tool_name="run_command"),
+        {"type": "result", "response": "Tests failed."},
+    ]
+    path = tmp_path / "wrapper.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    messages = read_transcript(path).messages
+    assert [(m.role, m.content) for m in messages] == [("assistant", "Tests failed.")]
