@@ -423,7 +423,10 @@ class LocalProvider:
                     result.stderr.strip() or f"search failed (exit {result.returncode})"
                 )
                 if not lines:
-                    return {"lines": [], "error": detail}
+                    return {
+                        "lines": [],
+                        "error": f"search incomplete, no matches in readable files: {detail}",
+                    }
                 # Keep the matches, but say the search did not complete: an
                 # unreadable path or a killed child means some hits are missing.
                 return {"lines": lines, "error": f"search incomplete: {detail}"}

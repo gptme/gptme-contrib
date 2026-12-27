@@ -174,7 +174,9 @@ class TestLocalProvider:
 
         monkeypatch.setattr("gptme_warp_grep.tools.warp_grep.subprocess.run", fake_run)
         result = provider.grep("zzz", ".")
-        assert result == {"lines": [], "error": "search failed (exit -9)"}
+        assert result["lines"] == []
+        assert "search failed (exit -9)" in result["error"]
+        assert "search incomplete" in result["error"]
 
     def test_grep_caps_a_long_error(self, tmp_path, monkeypatch):
         """One 'Permission denied' line per unreadable entry must not flood the prompt."""
