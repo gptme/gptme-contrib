@@ -69,6 +69,20 @@ def test_fork_branch_is_not_created_on_origin(repo: Path, remote: str) -> None:
     assert _branches(repo, "origin") == ""
 
 
+def test_every_push_url_of_origin_is_checked(repo: Path, tmp_path: Path) -> None:
+    second = tmp_path / "second.git"
+    _git(tmp_path, "init", "-q", "--bare", str(second))
+    _git(repo, "push", "fork", "HEAD")
+    for url in (tmp_path / "origin.git", second):
+        _git(repo, "remote", "set-url", "--add", "--push", "origin", str(url))
+    # The first URL already has the branch, so only the second would create it.
+    _git(
+        repo, "push", str(tmp_path / "origin.git"), "HEAD", ALLOW_NEW_ORIGIN_BRANCH="1"
+    )
+    assert _git(repo, "push", "origin", "HEAD", check=False).returncode != 0
+    assert _branches(repo, str(second)) == ""
+
+
 def test_suggested_command_pushes_the_same_ref(repo: Path) -> None:
     _git(repo, "push", "fork", "fix/topic")
     _git(repo, "checkout", "-q", "main")

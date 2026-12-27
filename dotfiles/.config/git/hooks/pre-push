@@ -229,8 +229,9 @@ _guard_wrong_remote() {
     local dest line lref lsha rref rsha branch ref remote url
     [ "${ALLOW_NEW_ORIGIN_BRANCH:-}" = 1 ] && return 0
     url="$(git remote get-url --push origin 2>/dev/null)" || return 0
-    dest="$(_canonical_remote_url "${1:-$url}")"
-    [ "$dest" = "$(_canonical_remote_url "$url")" ] || return 0
+    dest="$(_canonical_remote_url "${2:-$url}")"
+    # By name too: origin can have several push URLs, and git runs the hook for each.
+    [ "$1" = origin ] || [ "$dest" = "$(_canonical_remote_url "$url")" ] || return 0
     for line in "${STDIN_LINES[@]}"; do
         read -r lref lsha rref rsha <<< "$line"
         # Only a branch being created: an all-zero old side, not a deletion.
@@ -255,7 +256,7 @@ _guard_wrong_remote() {
     done
     return 0
 }
-_guard_wrong_remote "${2:-}" || exit 1
+_guard_wrong_remote "${1:-}" "${2:-}" || exit 1
 
 # --- Mass-deletion guard (per-commit scan) ---
 # Scans every commit in the push range for catastrophic deletions.
