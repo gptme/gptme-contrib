@@ -15,7 +15,6 @@ import json
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from html import unescape
 from pathlib import Path
 from typing import Any, Literal
 
@@ -29,6 +28,7 @@ from .discovery import (
     extract_session_name,
 )
 from .gptme_fences import CLOSE, JOIN, OPEN, fence_roles
+from .gptme_xml import iter_xml_calls
 from .pi import active_pi_records, extract_usage_pi
 from .source_evidence import (
     CC_REASONING_FIELDS,
@@ -373,24 +373,6 @@ def _is_injected_context(content: str, ui_only: bool = False) -> bool:
     return bool(_INJECTED_CONTEXT_RE.match(content))
 
 
-# Attributes of an XML call. gptme takes their values as the tool's arguments,
-# e.g. <patch args="path/to/file">.
-_XML_ATTRS = r"""((?:\s+[\w-]+=(?:"[^"]*"|'[^']*'))*)\s*"""
-_XML_ATTR_VALUE_RE = re.compile(r"""=(?:"([^"]*)"|'([^']*)')""")
-
-# gptme XML format: <tool-use><tool_name>body</tool_name></tool-use>
-_XML_TOOLUSE_RE = re.compile(
-    r"<tool-use>\s*<([\w-]+)" + _XML_ATTRS + r">(.*?)</\1>\s*</tool-use>",
-    re.DOTALL,
-)
-
-# gptme Anthropic-style XML: <function_calls><invoke name="…">…</invoke></function_calls>
-_FUNCTION_CALLS_RE = re.compile(r"<function_calls>(.*?)</function_calls>", re.DOTALL)
-_INVOKE_RE = re.compile(
-    r'<invoke\s+name="([\w-]+)"' + _XML_ATTRS + r">(.*?)</invoke>",
-    re.DOTALL,
-)
-
 # Markdown lang tags that map to a different canonical tool name.
 _LANG_TO_TOOL: dict[str, str] = {"py": "ipython"}
 # Tags gptme ran until v0.20.0. Since then they are code samples in a reply.
@@ -472,16 +454,6 @@ def _block_input(tool_name: str, args: str, body: str) -> dict[str, Any]:
     return {"args": args.split(), "content": body}
 
 
-def _xml_args(attrs: str) -> str:
-    """The attribute values of an XML call, as gptme's own output joins them.
-
-    In an attribute, unlike in text, gptme's HTML parser leaves ``&copy=2`` alone:
-    only entities that end in a semicolon count.
-    """
-    values = " ".join(a or b for a, b in _XML_ATTR_VALUE_RE.findall(attrs))
-    return re.sub(r"&#?\w+;", lambda m: unescape(m.group()), values)
-
-
 def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[dict[str, Any]]:
     """Parse tool calls from a gptme assistant message.
 
@@ -510,9 +482,6 @@ def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[
     # transcripts), not an invocation — gptme's own parser skips these ranges
     # too. Without this, a ```txt example would be exported as a real call.
     fence_ranges = [(start, end) for start, end, _, _ in fenced_blocks(content)]
-
-    def in_fence(pos: int) -> bool:
-        return any(start <= pos < end for start, end in fence_ranges)
 
     # --- Native @tool(id): {json} ---
     search_from = 0
@@ -567,51 +536,17 @@ def parse_gptme_toolcalls(content: str, *, legacy_fences: bool = False) -> list[
             }
         )
 
-    # --- XML <tool-use> ---
-    for m in _XML_TOOLUSE_RE.finditer(content):
-        if in_fence(m.start()):
-            continue
-        tool_name = m.group(1)
+    # --- XML <tool-use> and <function_calls> ---
+    for xml in iter_xml_calls(content, fence_ranges, _KNOWN_TOOL_LANGS):
         results.append(
             {
-                "tool_name": tool_name,
-                "tool_input": _block_input(
-                    tool_name, _xml_args(m.group(2)), unescape(m.group(3).strip())
-                ),
+                "tool_name": xml.tool,
+                "tool_input": xml.params or _block_input(xml.tool, xml.args, xml.content),
                 "call_id": None,
-                "start": m.start(),
-                "end": m.end(),
+                "start": xml.start,
+                "end": xml.end,
             }
         )
-
-    # --- XML <function_calls> (Anthropic-style used by some gptme sessions) ---
-    for wrapper in _FUNCTION_CALLS_RE.finditer(content):
-        if in_fence(wrapper.start()):
-            continue
-        invokes = list(_INVOKE_RE.finditer(wrapper.group(1)))
-        for index, m in enumerate(invokes):
-            tool_name = m.group(1)
-            args = _xml_args(m.group(2))
-            body = m.group(3).strip()
-            # Extract simple <param>value</param> pairs inside invoke body. With
-            # attributes, the body is the tool's content and may hold any tags.
-            params: dict[str, Any] = {}
-            if not args:
-                for pm in re.finditer(r"<([\w]+)>(.*?)</\1>", body, re.DOTALL):
-                    params[pm.group(1)] = unescape(pm.group(2).strip())
-            results.append(
-                {
-                    "tool_name": tool_name,
-                    "tool_input": params or _block_input(tool_name, args, unescape(body)),
-                    "call_id": None,
-                    # Consume wrapper tags with the first/last call so they
-                    # do not become assistant prose during normalization.
-                    "start": wrapper.start() if index == 0 else wrapper.start(1) + m.start(),
-                    "end": (
-                        wrapper.end() if index == len(invokes) - 1 else wrapper.start(1) + m.end()
-                    ),
-                }
-            )
 
     results.sort(key=lambda x: x["start"])
     # Inner syntax belongs to the enclosing call's arguments, not the trace.
