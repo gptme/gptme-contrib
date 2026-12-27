@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -103,7 +103,12 @@ def recency_score(last_updated: datetime, decay_days: float = 30.0) -> float:
     Returns:
         Recency score (1.0 for just updated, decays to 0)
     """
-    days_since = (datetime.now() - last_updated).days
+    now = (
+        datetime.now(last_updated.tzinfo)
+        if last_updated.tzinfo is not None
+        else datetime.now()
+    )
+    days_since = (now - last_updated).days
     return math.exp(-days_since / decay_days)
 
 
@@ -219,9 +224,11 @@ class HybridLessonMatcher:
             eff = effectiveness_score(metadata)
 
             # Recency from metadata
-            last_update = metadata.get("updated", datetime.now())
+            last_update = metadata.get("updated")
             if isinstance(last_update, str):
                 last_update = datetime.fromisoformat(last_update)
+            elif last_update is None:
+                last_update = datetime.now(timezone.utc)
             rec = recency_score(last_update, self.config.recency_decay_days)
 
             tb = tool_bonus(lesson.metadata.tools, tools)
