@@ -691,6 +691,44 @@ def test_codex_parent_with_two_ledger_rows_is_not_ambiguous(tmp_path):
     assert rows[2].parent_session_id == "r"
 
 
+def test_codex_child_without_its_own_context_keeps_the_inherited_model():
+    rows = codex_rows("child", "root")
+    rows[0]["payload"]["subagent_history_start_ordinal"] = 3
+    for ordinal, row in enumerate(rows):
+        row["ordinal"] = ordinal
+    child = record("child", rows=rows)
+    assert child.comparison_metrics["usage"]["model"] == "custom"
+    (row,) = compare_records([child], prices=PRICES)
+    assert row["input_tokens"] == 100
+    assert row["list_price_usd"] is not None
+
+
+def test_rollup_window_agrees_on_the_lead_of_mutual_teams(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    runs = []
+    for name, days in (("a", 20), ("b", 1)):
+        run = record(name, trajectory_path=str((tmp_path / f"{name}.jsonl").resolve()))
+        when = datetime.now(timezone.utc) - timedelta(days=days)
+        run.timestamp = when.strftime("%Y-%m-%dT%H:%M:%SZ")
+        runs.append(run)
+    children = [{**r.comparison_metrics, "trajectory_path": r.trajectory_path} for r in runs]
+    store = SessionStore(sessions_dir=tmp_path)
+    for run, child in zip(runs, reversed(children)):
+        run.comparison_metrics["embedded_children"] = [child]
+        store.append(run)
+
+    def shown(*args):
+        command = ["--sessions-dir", str(tmp_path), "compare", "--json", "--roll-up", *args]
+        result = CliRunner().invoke(cli, command)
+        assert result.exit_code == 0, result.output
+        return [row["session_id"] for row in json.loads(result.output)["sessions"]]
+
+    # Run a leads and is 20 days old; b must not bring it back into the window.
+    assert shown() == []
+    assert shown("--since", "30d") == ["a"]
+
+
 def test_sessions_that_embed_each_other_keep_one_row(tmp_path):
     a, b = record("a"), record("b")
     a.trajectory_path, b.trajectory_path = str(tmp_path / "a.jsonl"), str(tmp_path / "b.jsonl")

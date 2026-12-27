@@ -47,7 +47,7 @@ def compare(
     Run sync --signals first to backfill existing records. Unknown coverage is
     null, never zero. Nested code-mode tool counts are static call sites.
     """
-    from .comparison import compare_records, validate_prices
+    from .comparison import compare_records, team_leads, validate_prices
     from .cli import _parse_since, _parse_record_datetime
 
     try:
@@ -67,11 +67,7 @@ def compare(
             # on another harness) must not be promoted to a root row with partial totals.
             by_id = {r.session_id: r for r in records}
             # A Claude team lead owns its teammates by transcript path, not parent id.
-            lead_of: dict[str, SessionRecord] = {}
-            for r in records:
-                for child in (r.comparison_metrics or {}).get("embedded_children") or []:
-                    if child.get("trajectory_path"):
-                        lead_of.setdefault(str(Path(child["trajectory_path"]).resolve()), r)
+            lead_of = team_leads(records)
 
             def parent_of(r: SessionRecord) -> SessionRecord | None:
                 if r.parent_session_id in by_id:

@@ -48,6 +48,7 @@ def test_quoted_and_commented_examples_are_not_nested_calls():
         const c = `tools.fake_e()`;
         const d = /tools.fake_f\(\)/;
         const e = /[/*]tools.fake_g()[/]/g;
+        const f = value => /tools.fake_i()/.test(value);
         await tools /* a comment */ . exec_command /* b */ ({cmd: "ls"});
         const fn = tools.write_stdin;
         await object.tools.fake_h();

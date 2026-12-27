@@ -40,6 +40,10 @@ def _number(value: object) -> float | None:
     return result if math.isfinite(result) and result >= 0 else None
 
 
+def _dict(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def _timestamp(value: object) -> float | None:
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -57,32 +61,37 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
         harness, extract_usage_gptme
     )
     previous: dict[str, int] = {}
+    inherited_model = None
     if harness == "codex" and msgs and msgs[0].get("type") == "session_meta":
         boundary = (msgs[0].get("payload") or {}).get("subagent_history_start_ordinal")
         if isinstance(boundary, int) and not isinstance(boundary, bool) and boundary > 0:
             inherited = [r for i, r in enumerate(msgs[1:], 1) if r.get("ordinal", i) < boundary]
             prior = extract_usage_codex(inherited)
             previous = {k: prior[k] for k in _TOKEN_KEYS if k in prior}
+            # The last inherited turn_context still describes what follows it.
+            inherited_model = prior.get("model")
             msgs = [
                 msgs[0],
                 *(r for i, r in enumerate(msgs[1:], 1) if r.get("ordinal", i) >= boundary),
             ]
     usage = extractor(msgs)
+    if inherited_model and usage:
+        usage.setdefault("model", inherited_model)
     timestamps = [t for row in msgs if (t := _timestamp(row.get("timestamp"))) is not None]
     turns: list[dict] = []
     quotas: list[dict] = []
-    model = usage.get("model")
+    model = inherited_model or usage.get("model")
     previous_cc = None
     counter_keys: set[str] = set()
     cost_complete = True
     for row in msgs:
-        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        payload = _dict(row.get("payload"))
         if harness == "codex":
             if row.get("type") == "turn_context":
                 model = payload.get("model") or model
             if row.get("type") != "event_msg" or payload.get("type") != "token_count":
                 continue
-            info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+            info = _dict(payload.get("info"))
             total = info.get("total_token_usage")
             if isinstance(total, dict):
                 current = extract_usage_codex(
@@ -107,19 +116,15 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
                         {
                             **delta,
                             "model": model,
-                            "context_tokens": (
-                                info["last_token_usage"]
-                                if isinstance(info.get("last_token_usage"), dict)
-                                else {}
-                            ).get("input_tokens"),
+                            "context_tokens": _dict(info.get("last_token_usage")).get(
+                                "input_tokens"
+                            ),
                         }
                     )
                 previous = counters
-            limits = (
-                payload.get("rate_limits") if isinstance(payload.get("rate_limits"), dict) else {}
-            )
+            limits = _dict(payload.get("rate_limits"))
             for name in ("primary", "secondary"):
-                window = limits.get(name) if isinstance(limits.get(name), dict) else {}
+                window = _dict(limits.get(name))
                 pct = _number(window.get("used_percent"))
                 ts = _timestamp(row.get("timestamp"))
                 # Choose the actual 7-day window by duration, not its name.
@@ -140,7 +145,7 @@ def extract_comparison_metrics(msgs: list[dict], harness: str) -> dict[str, Any]
         elif harness == "claude-code":
             if row.get("type") != "assistant":
                 continue
-            message = row.get("message") if isinstance(row.get("message"), dict) else {}
+            message = _dict(row.get("message"))
             key = CCUsage.parse(message.get("usage")).key(message.get("id"))
             if key is not None and key == previous_cc:
                 continue
@@ -418,6 +423,25 @@ def _known_descendants(root: str, members: list[dict], by_id: dict[str, SessionR
     return below(root)
 
 
+def team_leads(records: list[SessionRecord]) -> dict[str, SessionRecord]:
+    """The lead that owns each Claude teammate, by the teammate's transcript path.
+
+    Teams that lead each other embed each other: the first path leads.
+    """
+    embeds: dict[str, dict[str, SessionRecord]] = defaultdict(dict)
+    for r in records:
+        own_path = str(Path(r.trajectory_path).resolve()) if r.trajectory_path else ""
+        for child in (r.comparison_metrics or {}).get("embedded_children") or []:
+            if child.get("trajectory_path"):
+                embeds[own_path].setdefault(str(Path(child["trajectory_path"]).resolve()), r)
+    leads: dict[str, SessionRecord] = {}
+    for parent, children in embeds.items():
+        for child, lead in children.items():
+            if not (child < parent and parent in embeds.get(child, ())):
+                leads.setdefault(child, lead)
+    return leads
+
+
 def compare_records(
     records: list[SessionRecord],
     *,
@@ -430,19 +454,7 @@ def compare_records(
     if monthly_usd is not None and _number(monthly_usd) is None:
         raise ValueError("subscription monthly USD must be finite and non-negative")
     records = [row["_record"] for row in report_rows(records, since_days=None)]
-    embeds: dict[str, set[str]] = defaultdict(set)
-    for r in records:
-        own_path = str(Path(r.trajectory_path).resolve()) if r.trajectory_path else ""
-        for child in (r.comparison_metrics or {}).get("embedded_children") or []:
-            if child.get("trajectory_path"):
-                embeds[own_path].add(child["trajectory_path"])
-    # Teams that lead each other embed each other: keep the first path's row.
-    embedded_paths = {
-        child
-        for parent, children in embeds.items()
-        for child in children
-        if not (child < parent and parent in embeds.get(child, ()))
-    }
+    embedded_paths = team_leads(records).keys()
     embedded_extras = {
         str(Path(r.trajectory_path).resolve()): sum((r.extra_costs or {}).values())
         for r in records

@@ -78,7 +78,7 @@ def _js_tokens(source: str) -> list[str]:
             templates.append(None)
             pos += 1
             continue
-        if char == "/" and (not tokens or tokens[-1] in _REGEX_PREFIX):
+        if char == "/" and (not tokens or tokens[-1] in _REGEX_PREFIX or tokens[-2:] == ["=", ">"]):
             pos += 1
             in_class = False
             while pos < len(source):
