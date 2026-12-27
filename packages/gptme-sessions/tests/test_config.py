@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import date
 from pathlib import Path
 
@@ -120,8 +121,44 @@ def test_index_refuses_while_a_configured_root_is_missing(tmp_path: Path, write_
     for args in ([], ["--root", f"claude-code={tmp_path / 'default'}"]):
         result = run.invoke(cli, ["index", *args])
         assert result.exit_code == 1
-        assert "configured directory not found" in result.output
+        assert "configured directory missing or empty" in result.output
     # The session is still in the index.
+    count = run.invoke(cli, ["sql", "SELECT count(*) AS n FROM sessions", "--json"])
+    assert json.loads(count.output)["rows"] == [[1]]
+
+
+@pytest.mark.usefixtures("empty_defaults")
+@pytest.mark.parametrize(
+    "gone",
+    [
+        "empty mount point",
+        pytest.param(
+            "unreadable parent",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root can read everything"),
+        ),
+    ],
+)
+def test_index_refuses_when_a_disk_is_gone_but_its_path_is_not(
+    tmp_path: Path, write_config, gone: str
+) -> None:
+    disk = tmp_path / "disk"
+    root = disk / "claude-code"
+    _claude(root)
+    write_config(_roots(disk, ["claude-code"]))
+    run = CliRunner()
+    assert run.invoke(cli, ["index"]).exit_code == 0
+    if gone == "empty mount point":
+        (root / "-home-me").rename(tmp_path / "elsewhere")
+    else:
+        disk.chmod(0)
+    try:
+        result = run.invoke(cli, ["index"])
+        lookup = discovery.find_cc_session_file("s1")
+    finally:
+        disk.chmod(0o700)
+    assert result.exit_code == 1
+    assert "configured directory missing or empty" in result.output
+    assert lookup is None
     count = run.invoke(cli, ["sql", "SELECT count(*) AS n FROM sessions", "--json"])
     assert json.loads(count.output)["rows"] == [[1]]
 

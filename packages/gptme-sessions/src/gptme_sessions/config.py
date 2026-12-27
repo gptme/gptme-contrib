@@ -30,7 +30,7 @@ class ConfigError(ValueError):
 class Config:
     roots: dict[str, list[Path]] = field(default_factory=dict)
     archives: list[Path] = field(default_factory=list)
-    # Configured directories that do not exist now, such as an unmounted disk.
+    # Configured directories that are not available now, such as an unmounted disk.
     missing: list[Path] = field(default_factory=list)
 
 
@@ -79,7 +79,7 @@ def _parse(data: dict[str, Any], path: Path) -> Config:
                 f"{path}: unknown harness {harness!r}; choose from {', '.join(ROOT_HARNESSES)}"
             )
         directory = _directory(entry["path"], path)
-        if directory.is_dir():
+        if _has_entries(directory):
             config.roots.setdefault(harness, []).append(directory)
         else:
             config.missing.append(directory)
@@ -88,8 +88,24 @@ def _parse(data: dict[str, Any], path: Path) -> Config:
         raise ConfigError(f"{path}: archives must be a list of directories")
     for value in archives:
         directory = _directory(value, path)
-        (config.archives if directory.is_dir() else config.missing).append(directory)
+        (config.archives if _is_dir(directory) else config.missing).append(directory)
     return config
+
+
+def _is_dir(directory: Path) -> bool:
+    try:
+        return directory.is_dir()
+    except OSError:  # a parent that is not accessible, or a dropped network mount
+        return False
+
+
+def _has_entries(directory: Path) -> bool:
+    """False for a missing, unreadable or empty directory, such as a bare mount point."""
+    try:
+        with os.scandir(directory) as entries:
+            return any(True for _ in entries)
+    except OSError:
+        return False
 
 
 def _directory(value: object, path: Path) -> Path:
@@ -98,14 +114,14 @@ def _directory(value: object, path: Path) -> Path:
     directory = Path(os.path.expanduser(value.strip()))
     if not directory.is_absolute():
         raise ConfigError(f"{path}: {value!r} must be an absolute path or start with ~")
-    if any(ch in value for ch in "*?[") and not directory.is_dir():
+    if any(ch in value for ch in "*?[") and not _is_dir(directory):
         # A glob cannot tell a directory that is gone from one that never was.
         raise ConfigError(f"{path}: {value!r}: list each directory, globs are not supported")
     return directory
 
 
 def configured_roots(harness: str) -> list[Path]:
-    """Extra roots for *harness* that exist now.
+    """Extra roots for *harness* that are available now.
 
     Discovery is also used as a library, where a mistake in this file must not
     break a lookup: it is logged, and the defaults still apply. ``index`` calls

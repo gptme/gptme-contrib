@@ -799,7 +799,7 @@ path = "~/agent-archive/raw/laptop/.codex/sessions"
 ```
 
 `discover`, `sync`, `search`, `index` and `seal` all use these roots. `--root` replaces them, like
-the defaults, for its harness. `index` refuses to run while a listed directory is missing, whatever
+the defaults, for its harness. `index` refuses to run while a listed root is missing or empty, whatever
 `--root` says: the sessions in it would look deleted and be dropped from the index. It also stops on
 a mistake in the file, such as an unknown key or harness; the other commands log a warning and use
 the defaults.

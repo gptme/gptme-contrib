@@ -98,7 +98,7 @@ def index_command(
     if config.missing:
         # Its sessions would look deleted, and the index would drop them.
         raise click.ClickException(
-            f"configured directory not found: {', '.join(map(str, config.missing))}. "
+            f"configured directory missing or empty: {', '.join(map(str, config.missing))}. "
             f"Nothing was changed. Mount it, or remove it from {config_path()}"
         )
     archives = tuple(dict.fromkeys([*archives, *config.archives]))
