@@ -108,6 +108,12 @@ class GradeEvent:
             return None
 
 
+def _ends_with_newline(path: Path) -> bool:
+    with open(path, "rb") as f:
+        f.seek(-1, os.SEEK_END)
+        return f.read(1) == b"\n"
+
+
 class GradeHistory:
     """Reader/writer for ``grade-history.jsonl``."""
 
@@ -181,7 +187,10 @@ class GradeHistory:
         # cannot interleave inside a row.
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
-            os.write(fd, ("\n".join(lines) + "\n").encode("utf-8"))
+            # A crash can leave a partial last line; start on a fresh line so
+            # the new rows are not glued onto it and lost with it.
+            torn = os.fstat(fd).st_size > 0 and not _ends_with_newline(self.path)
+            os.write(fd, (("\n" if torn else "") + "\n".join(lines) + "\n").encode("utf-8"))
             os.fsync(fd)
         finally:
             os.close(fd)

@@ -172,6 +172,9 @@ def test_history_survives_a_torn_line(tmp_path: Path) -> None:
     with open(history.path, "a", encoding="utf-8") as f:
         f.write('{"session_id": "b", "dim')
     assert [e.session_id for e in history.load()] == ["a"]
+    # the next append starts on its own line instead of joining the torn one
+    history.append([GradeEvent("c", "outcome", "noop", "extractor", "v1")])
+    assert [e.session_id for e in history.load()] == ["a", "c"]
 
 
 def test_regrade_does_not_record_operator_or_process_outcomes(tmp_path: Path, monkeypatch) -> None:
