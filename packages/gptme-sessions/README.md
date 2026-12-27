@@ -97,8 +97,8 @@ can increase delivery credit. Consumers comparing grades or fitting rewards must
 use one extractor version across the comparison window, or keep the deployment
 of this change as a boundary. The date above describes the semantics change;
 the actual boundary is when the consumer installs the commit. `regrade` cannot
-refresh a historical window for this: it updates outcome, deliverables and
-duration, and leaves a stored `trajectory_grade` as it is. To compare across the
+refresh a historical window for this: it updates the outcome, fills in missing
+deliverables and duration, and leaves a stored `trajectory_grade` as it is. To compare across the
 boundary, grade the transcripts of the whole window again with one version.
 
 ## Native gptme child sessions
