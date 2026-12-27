@@ -206,6 +206,18 @@ def test_unknown_block_after_create_also_prevents_assumed_alignment():
     assert signals["prs_submitted"] == []
 
 
+def test_unknown_block_before_an_xml_call_prevents_assumed_alignment():
+    create = "gh pr create --repo example/project --title fix --body fix"
+    xml = f"<tool-use>\n<shell>\n{create}\n</shell>\n</tool-use>"
+    signals = extract_signals(_pr_turn(xml, [(0, PR_RESULT)]))
+    assert signals["prs_submitted"] == ["PR #42"]
+    signals = extract_signals(
+        _pr_turn(f"{FENCE}custom_plugin\nexecute\n{FENCE}\n{xml}", [(0, PR_RESULT)])
+    )
+    assert signals["tool_calls"] == {"shell": 1}
+    assert signals["prs_submitted"] == []
+
+
 def test_known_partial_turn_still_pairs_create_result():
     assistant = (
         f"{FENCE}shell\ngh pr create --repo example/project --title fix --body fix\n{FENCE}\n"

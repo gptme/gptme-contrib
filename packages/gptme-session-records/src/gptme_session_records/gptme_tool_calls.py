@@ -86,10 +86,10 @@ def message_calls(msg: dict, id_prefix: str) -> tuple[list[GptmeCall], list[str]
             fenced.append(call_id)
         tool = raw["tool_name"]
         calls.append(GptmeCall(tool, call_id, _args(tool, raw["tool_input"]), bool(raw["call_id"])))
-    if xml:
-        return calls, [] if fenced or native else xml
     if len(fenced_blocks(content)) != len(fenced):
         return calls, []
+    if xml:
+        return calls, [] if fenced or native else xml
     # gptme runs a message's fenced calls before its native ones.
     return calls, fenced + native
 
