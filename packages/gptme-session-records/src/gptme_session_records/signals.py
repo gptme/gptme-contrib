@@ -4113,19 +4113,25 @@ def extract_from_path(jsonl_path: Path, *, comparison: bool = False) -> dict:
     if comparison and fmt in {"gptme", "claude_code", "codex"}:
         from .comparison import extract_comparison_metrics
 
-        comparison_harness = {"claude_code": "claude-code"}.get(fmt, fmt)
-        comparison_msgs = [parent_msgs, *(child for _, child in comparison_children)]
-        if fmt == "claude_code":
-            comparison_msgs = _without_inherited_responses(comparison_msgs)
-        comparison_metrics = extract_comparison_metrics(comparison_msgs[0], comparison_harness)
-        comparison_metrics["embedded_children"] = [
-            {
-                **extract_comparison_metrics(child_msgs, comparison_harness),
-                "trajectory_path": child_path,
-            }
-            for child_msgs, (child_path, _) in zip(comparison_msgs[1:], comparison_children)
-        ]
-        comparison_result["comparison_metrics"] = comparison_metrics
+        try:
+            comparison_harness = {"claude_code": "claude-code"}.get(fmt, fmt)
+            comparison_msgs = [parent_msgs, *(child for _, child in comparison_children)]
+            if fmt == "claude_code":
+                comparison_msgs = _without_inherited_responses(comparison_msgs)
+            comparison_metrics = extract_comparison_metrics(comparison_msgs[0], comparison_harness)
+            comparison_metrics["embedded_children"] = [
+                {
+                    **extract_comparison_metrics(child_msgs, comparison_harness),
+                    "trajectory_path": child_path,
+                }
+                for child_msgs, (child_path, _) in zip(comparison_msgs[1:], comparison_children)
+            ]
+            comparison_result["comparison_metrics"] = comparison_metrics
+        except Exception as exc:
+            # An optional report must not cost the record its ordinary signals.
+            logging.getLogger(__name__).warning(
+                "comparison metrics failed for %s: %s", jsonl_path, exc
+            )
     inferred_category = infer_category(signals)
     grade = grade_signals(signals, category=inferred_category)
     result: dict = {

@@ -14,6 +14,7 @@ from gptme_session_records.comparison import (
     validate_prices,
 )
 from gptme_session_records.record import SessionRecord
+from gptme_session_records.signals import extract_from_path
 from gptme_session_records.store import SessionStore
 from gptme_sessions.reader_cli import cli
 
@@ -895,3 +896,17 @@ def test_malformed_rows_do_not_abort_comparison_extraction():
     rows[2]["payload"]["info"]["last_token_usage"] = "x"
     assert extract_comparison_metrics(rows, "codex")["usage"]["input_tokens"] == 200
     extract_comparison_metrics([{"type": "assistant", "message": "x"}], "claude-code")
+
+
+def test_failed_comparison_keeps_the_ordinary_signals(tmp_path, monkeypatch):
+    def broken(*_):
+        raise TypeError("unexpected row")
+
+    path = tmp_path / "session.jsonl"
+    usage = {"input_tokens": 100, "output_tokens": 1}
+    message = {"id": "m", "model": "model-a", "content": [], "usage": usage}
+    path.write_text(json.dumps({"type": "assistant", "sessionId": "s", "message": message}) + "\n")
+    monkeypatch.setattr("gptme_session_records.comparison.extract_comparison_metrics", broken)
+    result = extract_from_path(path, comparison=True)
+    assert "comparison_metrics" not in result
+    assert result["usage"]["input_tokens"] == 100
