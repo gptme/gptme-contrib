@@ -1,7 +1,10 @@
 """Tests for warp-grep plugin."""
 
+import shutil
+import subprocess
 from unittest.mock import patch
 
+import pytest
 from gptme_warp_grep.tools.warp_grep import (
     LocalProvider,
     format_analyse_tree,
@@ -145,6 +148,114 @@ class TestLocalProvider:
         result = provider.read("nonexistent.py")
         assert "error" in result
         assert "not found" in result["error"].lower()
+
+    def test_grep_invalid_pattern_is_an_error(self, tmp_path, monkeypatch):
+        """An invalid pattern must not look like 'no matches' (git grep exits 128)."""
+        (tmp_path / "app.py").write_text("x")
+        provider = LocalProvider(tmp_path)
+
+        def fake_run(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=[], returncode=128, stdout="", stderr="fatal: invalid regexp"
+            )
+
+        monkeypatch.setattr("gptme_warp_grep.tools.warp_grep.subprocess.run", fake_run)
+        result = provider.grep("[unclosed", ".")
+        assert "error" in result
+        assert "invalid regexp" in result["error"]
+        # It must not claim the search ran and found nothing.
+        assert result["error"].startswith("search failed, results unknown: ")
+        assert "no matches" not in result["error"]
+
+    def test_grep_reports_a_signal_killed_search(self, tmp_path, monkeypatch):
+        """A child killed by a signal reports a negative code, not 0 or 1."""
+        (tmp_path / "app.py").write_text("x")
+        provider = LocalProvider(tmp_path)
+
+        def fake_run(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=[], returncode=-9, stdout="", stderr=""
+            )
+
+        monkeypatch.setattr("gptme_warp_grep.tools.warp_grep.subprocess.run", fake_run)
+        result = provider.grep("zzz", ".")
+        assert result["lines"] == []
+        assert "search failed (exit -9)" in result["error"]
+        assert result["error"].startswith("search failed, results unknown: ")
+
+    def test_grep_caps_a_long_error(self, tmp_path, monkeypatch):
+        """One 'Permission denied' line per unreadable entry must not flood the prompt."""
+        (tmp_path / "app.py").write_text("x")
+        provider = LocalProvider(tmp_path)
+        stderr = "\n".join(f"rg: ./d{i}: Permission denied" for i in range(50))
+
+        def fake_run(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=[], returncode=2, stdout="", stderr=stderr
+            )
+
+        monkeypatch.setattr("gptme_warp_grep.tools.warp_grep.subprocess.run", fake_run)
+        result = provider.grep("zzz", ".")
+        assert "error" in result
+        assert len(result["error"].splitlines()) == 21
+        assert "... (30 more lines)" in result["error"]
+
+    def test_grep_keeps_matches_when_rg_reports_a_walk_error(
+        self, tmp_path, monkeypatch
+    ):
+        """ripgrep exits 2 for an unreadable file but can still print matches."""
+        (tmp_path / "app.py").write_text("x")
+        provider = LocalProvider(tmp_path)
+
+        def fake_run(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=[],
+                returncode=2,
+                stdout="app.py:1:def hello():\n",
+                stderr="rg: ./secret: Permission denied",
+            )
+
+        monkeypatch.setattr("gptme_warp_grep.tools.warp_grep.subprocess.run", fake_run)
+        result = provider.grep("def", ".")
+        # The match is kept, but the result says the search did not complete.
+        assert result["lines"] == ["app.py:1:def hello():"]
+        assert result["error"].startswith("search incomplete: ")
+        assert "Permission denied" in result["error"]
+
+    def test_grep_no_match_is_not_an_error(self, tmp_path, monkeypatch):
+        """Exit 1 means 'no matches' for both git grep and ripgrep."""
+        (tmp_path / "app.py").write_text("x")
+        provider = LocalProvider(tmp_path)
+
+        def fake_run(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=[], returncode=1, stdout="", stderr=""
+            )
+
+        monkeypatch.setattr("gptme_warp_grep.tools.warp_grep.subprocess.run", fake_run)
+        result = provider.grep("zzz", ".")
+        assert result == {"lines": []}
+
+    @pytest.mark.skipif(
+        not (shutil.which("rg") and shutil.which("git")),
+        reason="runs the real rg and git grep binaries",
+    )
+    def test_grep_pattern_starting_with_a_dash_is_a_pattern(self, tmp_path):
+        """'-> Result' is a regex, not an option (git grep exit 129, rg exit 2)."""
+        (tmp_path / "app.py").write_text("def f() -> Result:\n    pass\n")
+        provider = LocalProvider(tmp_path)
+        provider._is_git_repo = False
+        result = provider.grep("-> Result", ".")
+        assert result.get("error") is None
+        assert result["lines"] and "-> Result" in result["lines"][0]
+
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+        git_provider = LocalProvider(tmp_path)
+        assert git_provider._is_git_repo
+        result = git_provider.grep("-> Result", ".")
+        assert result.get("error") is None
+        assert result["lines"] == ["app.py:1:def f() -> Result:"]
 
     def test_read_file(self, tmp_path):
         # Create a test file
