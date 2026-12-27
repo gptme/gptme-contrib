@@ -922,6 +922,31 @@ def test_interrupted_rebuild_is_not_continued_after_a_sealed_transcript_is_delet
     assert _citations(index, "zebra")
 
 
+def test_rebuild_with_archives_survives_an_unsealed_deletion_and_two_interruptions(
+    env: dict,
+) -> None:
+    """No bundle holds the deleted session, so each run drops it; that must not restart the build."""
+    index = env["index"]
+    unsealed = _gptme(env["logs"], "gamma", "find the yak")
+    paths, sealed = env["paths"], [env["bundles"]]
+    build_index(index, paths=[*paths, unsealed], archives=sealed)
+
+    def crash(done: int, total: int) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        build_index(index, rebuild=True, paths=paths, archives=sealed, progress=crash)
+    stage = index.with_name(index.name + session_index.STAGE_SUFFIX)
+    inode = stage.stat().st_ino
+    unsealed.unlink()
+    with pytest.raises(KeyboardInterrupt):
+        build_index(index, paths=paths, archives=sealed, progress=crash)
+    build_index(index, paths=paths, archives=sealed)
+
+    assert index.stat().st_ino == inode
+    assert _citations(index, "zebra") and not _citations(index, "yak")
+
+
 def test_failed_copy_of_the_index_leaves_no_carry(
     env: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:

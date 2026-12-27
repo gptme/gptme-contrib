@@ -1018,7 +1018,7 @@ def build_index(
             # and before opening the index, because a rebuild replaces the old one.
             _check_configured_roots()
         conn, carried, owed, publish = index_stage.open_build_writer(
-            path, rebuild, sealing=bool(archives), empty_dirs=unmounted
+            path, rebuild, sealed, sealing=bool(archives), empty_dirs=unmounted
         )
         stack.callback(conn.close)
         found += sorted(set(owed).difference(found))

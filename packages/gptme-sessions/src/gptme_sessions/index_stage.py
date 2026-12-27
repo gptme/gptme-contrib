@@ -40,15 +40,18 @@ def mark_ready(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def can_continue(stage: Path, path: Path, *, sealing: bool) -> bool:
+def can_continue(
+    stage: Path, path: Path, sealed: archived_rows.Sealed, *, empty_dirs: Sequence[Path] = ()
+) -> bool:
     """Whether finishing *stage* gives everything a build started now from *path* would.
 
     Transcripts on disk are compared one by one anyway. What the build cannot read
     again is a session whose transcript is gone, or the mark of an archived one:
     the stage must have those as the index has them. A gone session that is not
-    marked counts only when this run reads sealed manifests (``sealing``): any
-    other build drops it, so it must not make each run start over. Comparing the files instead
-    would drop a finished build whenever SQLite tidies up the index's WAL.
+    marked counts only when *sealed* holds it, or could if ``empty_dirs`` were
+    mounted: any other build drops it, so it must not make each run start over.
+    Comparing the files instead would drop a finished build whenever SQLite
+    tidies up the index's WAL.
     """
     if not is_current(stage):
         return False
@@ -59,12 +62,17 @@ def can_continue(stage: Path, path: Path, *, sealing: bool) -> bool:
             columns = {row[1] for row in old.execute("PRAGMA table_info(sessions)")}
             mark = "archived_at IS NOT NULL" if "archived_at" in columns else "0"
             staged = dict(new.execute("SELECT path, archived_at IS NOT NULL FROM sessions"))
-            return all(
-                os.path.lexists(p)
-                or not (marked or sealing)
-                or (p in staged and (not marked or staged[p]))
-                for p, marked in old.execute(f"SELECT path, {mark} FROM sessions")  # noqa: S608
-            )
+            files = {row[1] for row in old.execute("PRAGMA table_info(files)")}
+            file_id = "f.file_id" if "file_id" in files else "NULL"
+            for p, marked, *stored in old.execute(
+                f"SELECT s.path, {mark}, f.size, f.mtime_ns, {file_id}"  # noqa: S608
+                " FROM sessions s LEFT JOIN files f ON f.path = s.path"
+            ):
+                if os.path.lexists(p) or (p in staged and (not marked or staged[p])):
+                    continue
+                if marked or empty_dirs or archived_rows.sealed_as(p, tuple(stored), sealed):
+                    return False
+            return True
     except sqlite3.DatabaseError:
         return False
 
@@ -142,7 +150,12 @@ def publish(conn: sqlite3.Connection, stage: Path, path: Path) -> None:
 
 
 def open_build_writer(
-    path: Path, rebuild: bool, sealing: bool = False, empty_dirs: Sequence[Path] = ()
+    path: Path,
+    rebuild: bool,
+    sealed: archived_rows.Sealed,
+    *,
+    sealing: bool = False,
+    empty_dirs: Sequence[Path] = (),
 ) -> tuple[sqlite3.Connection, int, list[Path], Callable[[], None]]:
     """Open the index for a build; caller holds the writer lock.
 
@@ -177,7 +190,7 @@ def open_build_writer(
     asked = rebuild
     resume = False
     if stage.exists():
-        resume = not rebuild and can_continue(stage, path, sealing=sealing)
+        resume = not rebuild and can_continue(stage, path, sealed, empty_dirs=empty_dirs)
         if not resume:
             discard(stage)
             session_index._remove_db(carry)
