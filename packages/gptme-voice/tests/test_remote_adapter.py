@@ -400,21 +400,54 @@ def test_command_ids_are_not_reused_after_a_restart() -> None:
 
     async def scenario() -> None:
         requests: list[dict[str, Any]] = []
-        server = await asyncio.start_server(
-            lambda reader, writer: _body_node(reader, writer, requests),
-            "127.0.0.1",
-            0,
-        )
+        completed: dict[str, dict[str, Any]] = {}
+        position = 0.0
+
+        async def deduplicating_node(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            nonlocal position
+            try:
+                while line := await reader.readline():
+                    request = json.loads(line)
+                    requests.append(request)
+                    if request["type"] == "handshake":
+                        response = dict(_HANDSHAKE_OK)
+                    else:
+                        command_id = request["command_id"]
+                        if command_id not in completed:
+                            position += request["args"]["forward_m"]
+                            completed[command_id] = {
+                                "type": "command_result",
+                                "command_id": command_id,
+                                "status": "accepted",
+                                "telemetry": {"position": {"z": position}},
+                            }
+                        response = completed[command_id]
+                    writer.write((json.dumps(response) + "\n").encode())
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(deduplicating_node, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
+        positions = []
         try:
             for _ in range(2):  # two voice-server processes, one after the other
                 adapter = RemoteAdapter("secret", port=port)
-                await adapter.move(1.0, 0.0)
-                await adapter.move(1.0, 0.0)
-                await adapter.close()
+                try:
+                    for _ in range(2):
+                        result = await adapter.move(1.0, 0.0)
+                        assert result["status"] == "accepted"
+                        positions.append(result["telemetry"]["position"]["z"])
+                finally:
+                    await adapter.close()
         finally:
             server.close()
             await server.wait_closed()
+        assert positions == [1.0, 2.0, 3.0, 4.0]
+        assert position == 4.0
         ids = [r["command_id"] for r in requests if r["type"] == "command"]
         assert len(ids) == len(set(ids)) == 4
 
