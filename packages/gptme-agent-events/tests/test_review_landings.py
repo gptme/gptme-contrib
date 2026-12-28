@@ -114,6 +114,17 @@ def test_preview_like_values_still_land(parser_mode, command, kind):
     assert [event.kind for event in shell_result(command)] == [kind]
 
 
+@pytest.mark.parametrize(
+    "command,kind",
+    [
+        ("git commit -m x  # run with --dry-run", "commit"),
+        ("git push origin main  # run with --dry-run", "push"),
+    ],
+)
+def test_preview_flags_in_comments_are_not_options(parser_mode, command, kind):
+    assert [event.kind for event in shell_result(command)] == [kind]
+
+
 def test_single_foreign_pr_url_is_not_linked(parser_mode):
     command = "gh pr view 12 --json url -q .url && gh pr create --fill 2>/dev/null || true"
     events = shell_result(command, "https://github.com/o/r/pull/12\n")

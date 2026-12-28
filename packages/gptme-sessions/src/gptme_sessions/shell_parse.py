@@ -541,7 +541,9 @@ def _git_pushes(cmd: str) -> list[list[str]]:
 
 def _words_after(cmd: str, start: int) -> list[str]:
     """Words from ``start`` to the end of that simple command (regex fallback)."""
-    return re.split(r"[;&|\n)]", cmd[start:], maxsplit=1)[0].split()
+    # The segment tokenizer strips comments before preview flags are examined.
+    segment = _split_shell_segments(cmd[start:])[0]
+    return re.split(r"[;&|\n)]", segment, maxsplit=1)[0].split()
 
 
 def runs_pr_create(cmd: str) -> bool:
