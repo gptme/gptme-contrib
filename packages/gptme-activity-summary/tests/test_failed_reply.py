@@ -184,6 +184,31 @@ def test_human_themes_alone_are_not_a_summary(monkeypatch, summarizer, args, acc
     assert summarizer(*args).get("_cc_failed")
 
 
+@pytest.mark.parametrize("summarizer,args,accepted", SUMMARY_CALLERS)
+@pytest.mark.parametrize("with_narrative", [False, True])
+def test_malformed_content_does_not_swallow_quota(
+    monkeypatch, summarizer, args, accepted, with_narrative
+):
+    field = sorted(accepted)[-1]
+    reply = {field: {"error": "Claude subscription unavailable"}}
+    if with_narrative:
+        reply[
+            "month_narrative" if summarizer is cc_backend.summarize_monthly_with_cc else "narrative"
+        ] = "A report."
+    monkeypatch.delenv("GPTME_CC_FALLBACK_CREDS", raising=False)
+    monkeypatch.delenv("GPTME_CC_CMD_PREFIX", raising=False)
+    monkeypatch.setattr(
+        cc_backend.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(
+            "claude", 1, "You've hit your weekly limit", ""
+        ),
+    )
+    monkeypatch.setattr(cc_backend, "call_gptme", lambda *a, **k: json.dumps(reply))
+    with pytest.raises(cc_backend.ClaudeQuotaExhaustedError):
+        summarizer(*args)
+
+
 def test_human_day_reply_with_only_a_time_breakdown_is_not_a_failure(monkeypatch):
     reply = json.dumps({"time_breakdown": ["Coding: 3h (gptme)"], "themes": ["coding"]})
     monkeypatch.setattr(cc_backend, "call_claude_code", lambda *a, **k: reply)

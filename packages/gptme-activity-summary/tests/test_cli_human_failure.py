@@ -89,6 +89,30 @@ def test_valid_backend_response_still_renders_summary(args, cc_call):
     assert "Error:" not in result.output
 
 
+@pytest.mark.parametrize("with_narrative", [False, True])
+@pytest.mark.parametrize("invalid_shape", ["dict", "list_with_wrong_item"])
+def test_malformed_content_exits_before_rendering(args, cc_call, with_narrative, invalid_shape):
+    github_report = args[0] != "daily" and "--github-user" in args
+    field = "projects_active" if github_report else "time_breakdown"
+    invalid = (
+        {"error": "Claude subscription unavailable"}
+        if invalid_shape == "dict"
+        else (["not a project"] if github_report else [{"coding": "3h"}])
+    )
+    reply = {field: invalid}
+    if with_narrative:
+        reply["narrative"] = "A report."
+    cc_call.return_value = json.dumps(reply)
+    result = CliRunner().invoke(cli_module.cli, args)
+
+    cc_call.assert_called_once()
+    assert result.exit_code != 0, result.output
+    assert "Summary generation failed" in result.output
+    assert "--raw" in result.output
+    assert "## Daily Summary" not in result.output
+    assert "## Activity Summary" not in result.output
+
+
 def test_raw_report_succeeds_without_calling_backend(args, cc_call):
     result = CliRunner().invoke(cli_module.cli, [*args, "--raw"])
 

@@ -628,8 +628,21 @@ def _is_summary_reply(
     narrative_key: str | None,
     content_keys: tuple[str, ...] = (),
 ) -> bool:
-    """Accept only a narrative or structured fields the requesting caller uses."""
+    """Accept only renderable narrative/structured fields the requesting caller uses."""
     keys = (narrative_key,) if narrative_key else _SUMMARY_NARRATIVE_KEYS
+    for key in content_keys:
+        if key not in result:
+            continue
+        value = result[key]
+        if key in keys:
+            if not isinstance(value, str):
+                return False
+        else:
+            item_type = dict if key == "projects_active" else str
+            if not isinstance(value, list) or not all(
+                isinstance(item, item_type) for item in value
+            ):
+                return False
     return any(isinstance(result.get(key), str) and result[key].strip() for key in keys) or any(
         _has_text(result.get(key)) for key in content_keys if key not in keys
     )
@@ -640,7 +653,7 @@ def _flag_failed_reply(result: dict[str, Any], *content_keys: str) -> None:
 
     That is what an empty reply, prose, or cut-off JSON leaves.
     """
-    if not any(_has_text(result[key]) for key in content_keys):
+    if not _is_summary_reply(result, content_keys[0], content_keys):
         result["_cc_failed"] = True
 
 
