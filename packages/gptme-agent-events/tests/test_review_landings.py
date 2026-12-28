@@ -112,6 +112,16 @@ def test_push_mentions_do_not_land(parser_mode, command):
 @pytest.mark.parametrize(
     "command",
     [
+        "git push '--dry-run' origin main",
+        'git push "--dry-run" origin main',
+        r"git push --dry\-run origin main",
+        "git push --dry''-run origin main",
+        "git commit '--dry-run'",
+        'git commit "--dry-run"',
+        "git commit '--short'",
+        "git commit '--help'",
+        "git-safe-commit '--dry-run'",
+        "git push '-nf' origin main",
         "git commit --short",
         "git commit --porcelain",
         "git commit --long",
@@ -129,6 +139,11 @@ def test_git_preview_options(parser_mode, command):
 @pytest.mark.parametrize(
     "command,kind",
     [
+        ("git commit '-am' '--short'", "commit"),
+        ("git commit -m 'a --help b'", "commit"),
+        ("git commit -m 'a; --help b'", "commit"),
+        ("git push '-o' '-nf' origin main", "push"),
+        ("git commit '--' '--dry-run'", "commit"),
         ("git commit -am --short", "commit"),  # --short is the message
         ("git commit -m --porcelain", "commit"),
         ("git commit -m --long", "commit"),

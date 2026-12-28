@@ -220,6 +220,16 @@ def _lands_nothing(words: list[str], push: bool = False) -> bool:
 
     ``-n`` is ``--dry-run`` for ``git push`` but ``--no-verify`` for ``git commit``.
     """
+    # Tree-sitter retains quotes and escapes in each argument. Compare the
+    # literal shell word Git receives, not its source spelling.
+    normalized = []
+    for word in words:
+        try:
+            parts = shlex.split(word)
+        except ValueError:
+            parts = []
+        normalized.append(parts[0] if len(parts) == 1 else word)
+    words = normalized
     stops = {"--dry-run", "--help"} | (set() if push else {"--short", "--porcelain", "--long"})
     value_opts = _PUSH_VALUE_OPTS if push else _COMMIT_VALUE_OPTS
     i = 0
@@ -497,7 +507,7 @@ def has_git_commit_command(cmd: str) -> bool:
         return _ts_has_git_commit(cmd)
     masked = _mask_quoted(cmd)
     return any(
-        not _lands_nothing(_words_after(masked, m.end()))
+        not _lands_nothing(_words_after(cmd, m.end()))
         for m in _COMMIT_AT_CMD_POS_RE.finditer(masked)
     )
 
@@ -577,7 +587,10 @@ def _words_after(cmd: str, start: int) -> list[str]:
     """Words from ``start`` to the end of that simple command (regex fallback)."""
     # The segment tokenizer strips comments before preview flags are examined.
     segment = _split_shell_segments(cmd[start:])[0]
-    return re.split(r"[;&|\n)]", segment, maxsplit=1)[0].split()
+    masked = re.split(r"[;&|\n)]", _mask_quoted(segment), maxsplit=1)[0]
+    # Use masked spans to keep quoted spaces/operators inside one word, but
+    # retain the spelling so preview checks can remove quotes and escapes.
+    return [segment[m.start() : m.end()] for m in re.finditer(r"\S+", masked)]
 
 
 def runs_pr_create(cmd: str) -> bool:
