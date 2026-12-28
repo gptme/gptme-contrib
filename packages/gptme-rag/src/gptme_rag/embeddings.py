@@ -75,10 +75,11 @@ def stored_model_error(problem: str, name: str, backend: str | None) -> RuntimeE
             f"{problem}: the stored embedding model {name!r} is not in use. Leave out "
             "--embedding-function to use it, or rebuild the index with --force-recreate."
         )
-    remedy = "Set OPENROUTER_API_KEY" if backend == "openrouter" else "Install gptme-rag[torch]"
+    remedy = "set OPENROUTER_API_KEY" if backend == "openrouter" else "install gptme-rag[torch]"
     return RuntimeError(
-        f"{problem}: the stored embedding model {name!r} could not be loaded. "
-        f"{remedy} to keep using it, or rebuild the index with "
+        f"{problem}: the stored embedding model {name!r} is not in use. "
+        "If you passed --embedding-function, leave it out. "
+        f"Otherwise {remedy} to keep using it, or rebuild the index with "
         "`gptme-rag index DIR --embedding-function default --force-recreate`."
     )
 
