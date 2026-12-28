@@ -303,31 +303,16 @@
     {% endfor %}
   </div>
   {% endif %}
-  <table id="tasks-table" class="stack">
+  <table id="tasks-table" class="stack"{% if "tasks" in deferred_rows %} data-rows-src="tasks-rows.html"{% endif %}>
     <thead>
       <tr><th>Title</th><th class="shrink">State</th><th class="shrink">Priority</th><th>Tags</th><th class="shrink">Assigned</th>{% if gh_repo_url %}<th></th>{% endif %}</tr>
     </thead>
     <tbody>
-    {% for task in tasks %}
-      <tr data-state="{{ task.state }}"{% if loop.index > 15 %} class="collapsed-row" style="display:none"{% endif %}>
-        <td>
-          <a href="{{ task.page_url | urlencode }}">{{ task.title }}</a>
-          {% if task.store %}<span class="tag tag-source">{{ task.store }}</span>{% endif %}
-          {% if task.state in ('active', 'ready_for_review') and task.next_action %}<span class="task-hint">→ {{ task.next_action }}</span>{% endif %}
-          {% if task.state == 'waiting' and task.waiting_for %}<span class="task-hint">⏳ {{ task.waiting_for }}</span>{% endif %}
-          {% if task.age_label %}<span class="task-hint age">{{ task.age_label }}</span>{% endif %}
-        </td>
-        <td><span class="tag {% if task.state in ('active', 'ready_for_review') %}tag-active{% elif task.state in ('waiting', 'todo') %}tag-medium{% elif task.state in ('backlog', 'someday', 'draft') %}tag-source{% elif task.state in ('done', 'cancelled') %}tag-deprecated{% endif %}">{{ task.state }}</span></td>
-        <td>{% if task.priority %}<span class="tag {% if task.priority == 'high' %}tag-active{% elif task.priority == 'medium' %}tag-medium{% endif %}">{{ task.priority }}</span>{% endif %}</td>
-        <td>{% for t in task.tags[:5] %}<span class="tag tag-category">{{ t }}</span>{% endfor %}</td>
-        <td>{% if task.assigned_to %}{{ task.assigned_to }}{% endif %}</td>
-        {% if gh_repo_url %}<td>{% if task.gh_url %}<a href="{{ task.gh_url }}" title="View on GitHub" class="gh-link">src</a>{% endif %}</td>{% endif %}
-      </tr>
-    {% endfor %}
+    {% with rows = tasks[:15] if "tasks" in deferred_rows else tasks %}{% include "_tasks_rows.html" %}{% endwith %}
     </tbody>
   </table>
   {% if tasks | length > 15 %}
-  <button class="show-more-btn" id="tasks-show-more" data-noun="tasks" onclick="toggleRows(this, 'tasks-table')">Show all {{ tasks | length }} tasks</button>
+  <button class="show-more-btn" id="tasks-show-more" data-noun="tasks" data-collapsed-label="Show all {{ tasks | length }} tasks" onclick="toggleRows(this, 'tasks-table')">Show all {{ tasks | length }} tasks</button>
   {% endif %}
 </section>
 {% endif %}
@@ -491,22 +476,12 @@
     </div>
     {% endif %}
   </div>
-  <table id="guidance-table" class="stack">
+  <table id="guidance-table" class="stack"{% if "guidance" in deferred_rows %} data-rows-src="guidance-rows.html"{% endif %}>
     <thead>
       <tr><th>Title</th><th>Kind</th><th>Category</th><th>Status</th><th>Keywords</th>{% if sources %}<th>Source</th>{% endif %}{% if gh_repo_url %}<th></th>{% endif %}</tr>
     </thead>
     <tbody>
-    {% for item in guidance %}
-      <tr data-category="{{ item.category }}" data-kind="{{ item.kind }}" data-source="{{ item.source | default('', true) }}"{% if loop.index > 5 %} class="collapsed-row" style="display:none"{% endif %}>
-        <td>{% if item.page_url %}<a href="{{ item.page_url | urlencode }}">{{ item.title | default(item.name, true) }}</a>{% else %}{{ item.title | default(item.name, true) }}{% endif %}</td>
-        <td><span class="tag tag-kind-{{ item.kind }}">{{ item.kind }}</span></td>
-        <td><span class="tag tag-category">{{ item.category }}</span></td>
-        <td><span class="tag {% if item.status == 'active' %}tag-active{% elif item.status == 'deprecated' %}tag-deprecated{% endif %}">{{ item.status }}</span></td>
-        <td>{% for kw in item.keywords %}<span class="tag">{{ kw }}</span>{% endfor %}</td>
-        {% if sources %}<td>{% if item.source %}<span class="tag tag-source">{{ item.source }}</span>{% endif %}</td>{% endif %}
-        {% if gh_repo_url %}<td>{% if item.gh_url %}<a href="{{ item.gh_url }}" title="View on GitHub" class="gh-link">src</a>{% endif %}</td>{% endif %}
-      </tr>
-    {% endfor %}
+    {% with rows = guidance[:5] if "guidance" in deferred_rows else guidance %}{% include "_guidance_rows.html" %}{% endwith %}
     </tbody>
   </table>
   {% if guidance | length > 5 %}
@@ -594,9 +569,57 @@
 
 {% block scripts %}
 <script>
+// A long table ships only the rows it opens with. The full set is a file next to
+// this page, fetched once, when the reader first expands or filters the table.
+// Resolves to false, with a message under the table, if the file cannot be read.
+const _rowLoads = new Map();
+function loadRows(table) {
+  if (!table.dataset.rowsSrc) return Promise.resolve(true);
+  if (!_rowLoads.has(table)) {
+    _rowLoads.set(table, _fetchRows(table).finally(() => _rowLoads.delete(table)));
+  }
+  return _rowLoads.get(table);
+}
+
+async function _fetchRows(table) {
+  const errorId = table.id + '-error';
+  let note = document.getElementById(errorId);
+  try {
+    const resp = await fetch(table.dataset.rowsSrc, { cache: 'no-cache' });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const parsed = document.createElement('template');
+    parsed.innerHTML = await resp.text();
+    if (!parsed.content.querySelector('tr')) throw new Error('no rows');
+    table.tBodies[0].replaceChildren(parsed.content);
+    delete table.dataset.rowsSrc;
+    if (note) note.remove();
+    return true;
+  } catch (e) {
+    console.warn('gptme-dashboard: ' + table.dataset.rowsSrc + ' failed: ' + e.message);
+    if (!note) {
+      note = document.createElement('p');
+      note.id = errorId;
+      note.className = 'filter-note';
+      note.setAttribute('role', 'alert');
+      table.after(note);
+    }
+    // Browsers refuse fetch() on file://, so there a second try cannot help.
+    note.textContent = location.protocol === 'file:'
+      ? 'The other rows only load from a web server, not from a file on disk. Run gptme-dashboard serve.'
+      : 'Could not load the other rows. Try again.';
+    return false;
+  }
+}
+
 // Toggle collapsed rows in a table
-function toggleRows(btn, tableId) {
+async function toggleRows(btn, tableId) {
   const table = document.getElementById(tableId);
+  if (table.dataset.rowsSrc) {
+    btn.disabled = true;
+    const loaded = await loadRows(table);
+    btn.disabled = false;
+    if (!loaded) return;
+  }
   const rows = table.querySelectorAll('.collapsed-row');
   const showing = rows[0] && rows[0].style.display !== 'none';
   rows.forEach(r => r.style.display = showing ? 'none' : '');
@@ -621,7 +644,6 @@ function toggleRows(btn, tableId) {
 const filterChips = document.querySelectorAll('#guidance-filters .cat-chip');
 const kindBtns = document.querySelectorAll('#kind-filters .filter-btn');
 const sourceBtns = document.querySelectorAll('#source-filters .filter-btn');
-const guidanceRows = document.querySelectorAll('#guidance-table tbody tr');
 const searchBox = document.getElementById('guidance-search');
 const showMoreBtn = document.getElementById('guidance-show-more');
 
@@ -662,7 +684,7 @@ function applyFilters() {
   }
 
   let idx = 0;
-  guidanceRows.forEach(row => {
+  document.querySelectorAll('#guidance-table tbody tr').forEach(row => {
     const cat = row.dataset.category;
     const kind = row.dataset.kind;
     const source = row.dataset.source;
@@ -741,7 +763,8 @@ const tasksShowMoreBtn = document.getElementById('tasks-show-more');
 
 if (taskStateBtns.length > 0 && tasksTable) {
   taskStateBtns.forEach(btn => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
+      if (tasksTable.dataset.rowsSrc && !(await loadRows(tasksTable))) return;
       taskStateBtns.forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       const state = btn.dataset.state;

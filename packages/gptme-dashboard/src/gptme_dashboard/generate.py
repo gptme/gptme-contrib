@@ -2250,6 +2250,11 @@ def collect_workspace_data(
     }
 
 
+# A longer index table opens with its first rows and loads the rest on demand:
+# with 1,600 hidden rows the index was 1.8 MB and 34,800 elements. Shorter ones keep
+# every row in the page, so a small site also works when opened from disk.
+_MAX_INLINE_ROWS = 100
+
 _KNOWN_PRIORITIES = ("high", "medium", "low")
 
 
@@ -2412,9 +2417,12 @@ def _generate(
     # Pass tasks_index as tasks so the template's listing only shows non-terminal tasks.
     # data["tasks"] (all tasks) is still used below to generate every task's detail page.
     template_ctx = {k: v for k, v in data.items() if k != "tasks"}
+    row_sets = {"tasks": data["tasks_index"], "guidance": data["guidance"]}
+    deferred_rows = [name for name, rows in row_sets.items() if len(rows) > _MAX_INLINE_ROWS]
     index_html = template.render(
         **template_ctx,
         tasks=data["tasks_index"],
+        deferred_rows=deferred_rows,
         readme_html=readme_html,
         feed_url=feed_url,
         root_prefix="",
@@ -2422,6 +2430,16 @@ def _generate(
 
     output.mkdir(parents=True, exist_ok=True)
     (output / "index.html").write_text(index_html, encoding="utf-8")
+    for name, rows in row_sets.items():
+        rows_path = output / f"{name}-rows.html"
+        # A custom index.html that lists every row itself never asks for the file.
+        if name in deferred_rows and f'data-rows-src="{rows_path.name}"' in index_html:
+            rows_html = env.get_template(f"_{name}_rows.html").render(
+                rows=rows, sources=data["sources"], gh_repo_url=data.get("gh_repo_url", "")
+            )
+            rows_path.write_text(rows_html, encoding="utf-8")
+        else:
+            rows_path.unlink(missing_ok=True)
     write_assets(output, stylesheets)
     for rel in extra_files:
         dest = output / rel
