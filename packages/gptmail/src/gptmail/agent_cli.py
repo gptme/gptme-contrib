@@ -292,7 +292,7 @@ def _resolve_alias(agents: dict[str, dict[str, str]], name: str) -> str:
     target = str((agents.get(name) or {}).get("alias_of") or "").lower()
     if not target or target == name:
         return name
-    if target not in agents:
+    if target not in agents and not any(base_name(key) == target for key in agents):
         click.echo(f"Error: '{name}' is an alias of unknown agent '{target}'.", err=True)
         sys.exit(1)
     click.echo(f"Note: '{name}' is an alias; sending to '{target}'.", err=True)

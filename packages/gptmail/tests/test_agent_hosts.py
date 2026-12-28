@@ -418,3 +418,13 @@ def test_a_local_thread_candidate_for_another_machine_is_not_ours(fleet: Fleet) 
     answer = {"from": "bob", "to": "erbot", "to_host": "workstation", "in_reply_to": "x"}
     assert not for_this_host(answer, "erbot")
     assert for_this_host({**answer, "to_host": "laptop"}, "erbot")
+
+
+def test_an_old_name_reaches_an_agent_listed_per_host_only(fleet: Fleet) -> None:
+    fleet.registry.pop("erbot")
+    fleet.registry["old"] = {"alias_of": "erbot"}
+    fleet.write_registry()
+    result = fleet.on("bob", "send", "old@laptop", "Q", "body")
+    assert result.exit_code == 0, result.output
+    (message,) = fleet.files("laptop")
+    assert (meta_of(message) or {})["to_host"] == "laptop"
