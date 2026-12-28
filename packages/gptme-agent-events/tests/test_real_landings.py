@@ -212,3 +212,85 @@ def test_pr_url_with_a_rival_is_not_linked():
     assert landing_detail("pr_open", command, None, f"{old}\n{new}\n") == {}
     assert landing_detail("pr_open", command, None, f"{new}\n") == {}
     assert landing_detail("pr_open", "gh pr create --fill", None, f"{new}\n")["url"] == new
+
+
+@pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
+@pytest.mark.parametrize("mode", ["current", "simple", "upstream"])
+@pytest.mark.parametrize("tracked", [False, True])
+@pytest.mark.parametrize("command", ["git push -q origin", "git push -q"])
+def test_quiet_default_push_without_an_existing_tracking_ref(
+    tmp_path, monkeypatch, mode, tracked, command
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", tmp_path, *args], check=True, capture_output=True, text=True
+        )
+
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    git("init", "-q", "-b", "feature")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x", "--allow-empty")
+    git("remote", "add", "-t", "*" if tracked else "main", "origin", str(remote))
+    git("config", "branch.feature.remote", "origin")
+    git("config", "branch.feature.merge", "refs/heads/feature")
+    git("config", "push.default", mode)
+    assert git("for-each-ref", "refs/remotes").stdout == ""
+    result = git(*command.split()[1:])
+    assert result.stderr == ""
+    # Inference must not depend on a ref object existing at extraction time.
+    git("update-ref", "-d", "refs/remotes/origin/feature")
+    detail = landing_detail("push", command, str(tmp_path), result.stderr)
+    assert detail == {"dir": str(tmp_path), "ref": "origin/feature" if tracked else ""}
+
+
+@pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
+@pytest.mark.parametrize(
+    "settings,destination",
+    [
+        ({"push.default": "current"}, "feature"),
+        ({"push.default": "simple", "branch.feature.merge": "refs/heads/renamed"}, "feature"),
+        (
+            {
+                "push.default": "upstream",
+                "branch.feature.remote": "publish",
+                "branch.feature.merge": "refs/heads/renamed",
+            },
+            "renamed",
+        ),
+        ({"remote.publish.push": "HEAD:refs/heads/renamed"}, "renamed"),
+    ],
+)
+@pytest.mark.parametrize("selector", ["branch.feature.pushRemote", "remote.pushDefault"])
+def test_quiet_default_push_uses_the_selected_remote_and_destination(
+    tmp_path, monkeypatch, settings, destination, selector
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", tmp_path, *args], check=True, capture_output=True, text=True
+        )
+
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    git("init", "-q", "-b", "feature")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x", "--allow-empty")
+    git("remote", "add", "origin", str(remote))
+    git("remote", "add", "publish", str(remote))
+    git("config", "branch.feature.remote", "origin")
+    git("config", "branch.feature.merge", "refs/heads/feature")
+    if selector == "branch.feature.pushRemote":
+        git("config", "remote.pushDefault", "origin")
+    git("config", selector, "publish")
+    for key, value in settings.items():
+        git("config", key, value)
+    result = git("push", "-q")
+    assert result.stderr == ""
+    assert landing_detail("push", "git push -q", str(tmp_path), result.stderr) == {
+        "dir": str(tmp_path),
+        "ref": f"publish/{destination}",
+    }

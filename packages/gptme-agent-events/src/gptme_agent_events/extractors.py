@@ -219,12 +219,29 @@ def _quiet_push_refs(directory: str, remote: str, specs: list[str] | None) -> li
     run = partial(subprocess.run, capture_output=True, text=True, timeout=5)
     try:
         if not specs:
-            # git's default: the upstream's tracking ref, which exists only when tracked.
-            push = run([*git, "rev-parse", "--abbrev-ref", "@{push}"])
-            upstream = push.stdout.strip()
-            return (
-                [upstream] if push.returncode == 0 and upstream.startswith(f"{remote}/") else None
-            )
+            configured = run([*git, "config", "--get-all", f"remote.{remote}.push"])
+            if configured.returncode not in (0, 1):
+                return None
+            specs = configured.stdout.splitlines()
+            if not specs:
+                # @{push} needs an existing tracking ref. Configuration describes
+                # the destination even on a first push or a single-branch clone.
+                current = run([*git, "rev-parse", "--abbrev-ref", "HEAD"])
+                name = current.stdout.strip()
+                mode = _push_config(directory, "push.default") or "simple"
+                if (
+                    current.returncode
+                    or name == "HEAD"
+                    or mode not in ("current", "simple", "upstream")
+                ):
+                    return None
+                upstream_remote = _push_config(directory, f"branch.{name}.remote")
+                destination = name
+                if mode == "upstream" or (mode == "simple" and upstream_remote == remote):
+                    destination = _push_config(directory, f"branch.{name}.merge")
+                    if not destination:
+                        return None
+                specs = [f"{name}:{destination}"]
         branches = []
         for spec in specs:
             src, _, dst = spec.lstrip("+").partition(":")
@@ -232,7 +249,7 @@ def _quiet_push_refs(directory: str, remote: str, specs: list[str] | None) -> li
             if branch == "HEAD":
                 head = run([*git, "symbolic-ref", "-q", "--short", "HEAD"])
                 branch = head.stdout.strip() if head.returncode == 0 else ""
-            if not branch or branch.startswith("refs/"):
+            if not branch or branch.startswith("refs/") or "*" in branch:
                 return None
             branches.append(branch)
         # Exit 1 is "no such key": a remote without fetch refspecs tracks nothing.
@@ -268,6 +285,18 @@ def _tracking_ref(fetch_specs: list[str], head: str) -> str | None:
     return None
 
 
+def _push_config(directory: str, key: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", directory, "config", "--get", key],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    return result.stdout.strip()
+
+
 def _push_remote(directory: str, destination: str | None) -> str | None:
     """The configured remote a push named ("" for git's default) went to.
 
@@ -282,8 +311,14 @@ def _push_remote(directory: str, destination: str | None) -> str | None:
         if destination in remotes:
             return destination
         if not destination:
-            ref = run([*git, "rev-parse", "--abbrev-ref", "@{push}"]).stdout.strip()
-            return next((r for r in remotes if ref.startswith(f"{r}/")), None)
+            branch = run([*git, "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+            target = (
+                _push_config(directory, f"branch.{branch}.pushRemote")
+                or _push_config(directory, "remote.pushDefault")
+                or _push_config(directory, f"branch.{branch}.remote")
+                or (remotes[0] if len(remotes) == 1 else "origin")
+            )
+            return target if target in remotes else None
     except (OSError, subprocess.SubprocessError):
         return None
     refs = _push_refs(directory, _without_userinfo(destination), "")
