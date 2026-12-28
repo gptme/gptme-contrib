@@ -25,8 +25,12 @@ towards the growth of a test file: adding tests for a change does not move any
 code out of a source file. More than ``--hard-stop``
 lines (default 100) to a file that was already ``--hard-stop-size`` lines
 (default 5,000) at the base always fails. The base is ``--base`` if given, else
-``origin/$GITHUB_BASE_REF`` on a GitHub pull request, else ``HEAD`` (what a
-local commit adds). When the base cannot be resolved (e.g. a shallow checkout)
+``origin/$GITHUB_BASE_REF`` on a GitHub pull request. A local commit on a feature
+branch is measured from where the branch left the remote's default branch, as
+the pull request will be, so several small commits cannot add up to a red CI
+run; it fails only if the commit itself grows the file. For a stacked branch, set
+``FILE_SIZE_RATCHET_BASE`` to the parent branch. Any other local commit is
+measured against ``HEAD``. When the base cannot be resolved (e.g. a shallow checkout)
 a listed file that grows above its baseline entry fails instead of passing
 silently: fetch the base branch or pass ``--base``.
 
@@ -245,6 +249,34 @@ def resolve_base(base: str | None) -> str | None:
     return result.stdout.strip() or None
 
 
+def local_branch_base() -> str | None:
+    """Where a local feature branch left the remote's default branch, else None.
+
+    None on the default branch, on a detached HEAD (a rebase), and while a merge
+    is being committed: the merged-in growth is not this branch's.
+    """
+    if any(
+        os.environ.get(name)
+        for name in ("FILE_SIZE_RATCHET_BASE", "GITHUB_BASE_REF", "GITHUB_ACTIONS")
+    ):
+        return None
+
+    def git(*args: str) -> str:
+        result = subprocess.run(["git", *args], capture_output=True, text=True)
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
+    if not branch or git("rev-parse", "--verify", "--quiet", "MERGE_HEAD"):
+        return None
+    head = git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+    for default in dict.fromkeys(filter(None, (head, "origin/master", "origin/main"))):
+        if git("rev-parse", "--verify", "--quiet", f"{default}^{{commit}}"):
+            if branch == default.removeprefix("origin/"):
+                return None
+            return git("merge-base", default, "HEAD") or None
+    return None
+
+
 def lines_at(rev: str, rel: str) -> int | None:
     result = subprocess.run(["git", "show", f"{rev}:./{rel}"], capture_output=True)
     return count_bytes(result.stdout) if result.returncode == 0 else None
@@ -315,7 +347,9 @@ def check(
     errors: list[str] = []
     changed = False
     sizes: dict[str, int] = {}
-    base_rev = resolve_base(base) if growth == "budget" else None
+    budgeted = growth == "budget"
+    branch_base = local_branch_base() if budgeted and base is None else None
+    base_rev = branch_base or (resolve_base(base) if budgeted else None)
     if growth == "budget" and base_rev is None:
         warn(
             str(baseline_path),
@@ -359,17 +393,26 @@ def check(
                 new_module_lines = added[1] if test else added[0]
                 kind = "new files" if test else "new non-test files"
                 grew = f"grew by {grown} lines (from {before} to {lines})"
-                if before >= hard_stop_size and grown > hard_stop:
+                hint = ""
+                if branch_base is not None:
+                    grew += " on this branch"
+                    hint = (
+                        " (Stacked branch? Set FILE_SIZE_RATCHET_BASE to its parent.)"
+                    )
+                if branch_base is not None and lines <= (lines_at("HEAD", rel) or 0):
+                    # Growth from earlier commits; do not block an unrelated one.
+                    warn(rel, f"{grew}; it is already over the limit.")
+                elif before >= hard_stop_size and grown > hard_stop:
                     errors.append(
                         f"{rel}: {grew}; files over {hard_stop_size} lines may "
-                        f"grow by at most {hard_stop} lines per change. Split it."
+                        f"grow by at most {hard_stop} lines per change. Split it.{hint}"
                     )
                 elif grown > budget and new_module_lines < grown:
                     errors.append(
                         f"{rel}: {grew}, over the {budget}-line budget for a "
                         f"file at or over the {threshold}-line limit, and the {kind} "
                         f"in this change add only {new_module_lines} lines. "
-                        "Move the new code into a new module."
+                        f"Move the new code into a new module.{hint}"
                     )
                 else:
                     warn(rel, f"{grew}; it is already over the limit.")

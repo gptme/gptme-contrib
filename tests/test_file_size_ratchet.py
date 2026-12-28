@@ -538,3 +538,53 @@ def test_budget_unresolved_base_does_not_lower_a_stale_baseline(repo, capsys):
     assert read_baseline()["files"] == {"big.py": 15}
     captured = capsys.readouterr()
     assert "leaving the entry unchanged" in captured.out
+
+
+@pytest.fixture
+def branch(repo, monkeypatch):
+    """A feature branch that already grew big.py (15 on master) by 2 lines."""
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    baseline({"big.py": 15})
+    write("big.py", 15)
+    commit()
+    git("branch", "-M", "master")
+    git("update-ref", "refs/remotes/origin/master", "HEAD")
+    git("checkout", "-qb", "feature")
+    write("big.py", 17)
+    commit()
+
+
+def git(*args: str) -> None:
+    subprocess.run(["git", *args], check=True, capture_output=True)
+
+
+def test_budget_counts_earlier_commits_of_a_local_branch(branch, capsys):
+    # 2 more lines are within the budget of 3, but the pull request adds 4.
+    assert ratchet.main([*BUDGET, write("big.py", 19)]) == 1
+    err = capsys.readouterr().err
+    assert "grew by 4 lines (from 15 to 19) on this branch" in err
+    assert "FILE_SIZE_RATCHET_BASE" in err
+
+
+def test_budget_local_branch_over_budget_only_blocks_new_growth(branch):
+    write("big.py", 20)
+    commit()
+    assert ratchet.main([*BUDGET, "big.py"]) == 0  # the commit leaves it alone
+    assert ratchet.main([*BUDGET, write("big.py", 19)]) == 0  # or shrinks it
+    assert ratchet.main([*BUDGET, write("big.py", 21)]) == 1
+
+
+@pytest.mark.parametrize("state", ["default", "detached", "merging", "stacked", "ci"])
+def test_budget_measures_other_local_commits_from_head(branch, monkeypatch, state):
+    if state == "default":
+        git("checkout", "-qB", "master")
+    elif state == "detached":
+        git("checkout", "-q", "--detach")
+    elif state == "merging":
+        git("update-ref", "MERGE_HEAD", "HEAD")
+    elif state == "stacked":
+        monkeypatch.setenv("FILE_SIZE_RATCHET_BASE", "HEAD")
+    else:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert ratchet.main([*BUDGET, write("big.py", 19)]) == 0
+    assert ratchet.main([*BUDGET, write("big.py", 21)]) == 1
