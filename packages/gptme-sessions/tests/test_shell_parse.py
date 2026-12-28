@@ -595,11 +595,23 @@ def test_previews_and_help_are_not_landings(monkeypatch, tree_sitter, command, c
         ("gh pr create --help", False),
         ("grep -rn 'gh pr create' docs/", False),
         ("cat > t.sh <<'EOF'\ngh pr create --fill\nEOF", False),
+        # A shell reading its script from a heredoc runs the body.
+        ("bash <<'EOF'\ngh pr create --fill\nEOF", True),
+        ("sh <<EOF\ngh pr create --fill\nEOF", True),
+        ("bash -s <<'EOF'\ngit push\ngh pr create --fill\nEOF", True),
+        ("bash <<-'EOF'\n\tgh pr create --fill\n\tEOF", True),
+        ("bash <<'EOF'\ngh pr create --dry-run\nEOF", False),
+        ("bash <<'EOF'\ngh pr view 1\nEOF", False),
+        ("bash -c 'gh pr create' <<'EOF'\nx\nEOF", True),  # the -c script
+        ("cat <<'EOF'\ngh pr create --fill\nEOF", False),  # data, not a shell
+        ("bash script.sh <<'EOF'\ngh pr create --fill\nEOF", False),  # stdin unused
     ],
 )
-def test_runs_pr_create(command, expected):
-    if not shell_parse._TREE_SITTER_AVAILABLE:
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_runs_pr_create(monkeypatch, tree_sitter, command, expected):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
         pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
     assert shell_parse.runs_pr_create(command) is expected
 
 

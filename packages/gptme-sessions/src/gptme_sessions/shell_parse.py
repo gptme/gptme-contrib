@@ -298,10 +298,26 @@ _PR_PREVIEW = {"--dry-run", "--help", "-h"}
 
 def _ts_has_gh_pr_create(cmd: str) -> bool:
     """Tree-sitter: True when cmd runs ``gh pr create`` for real."""
-    root = _PARSER.parse(cmd.encode()).root_node
+    data = cmd.encode()
+    root = _PARSER.parse(data).root_node
     for cmd_node in _ts_find_all(root, "command"):
         if _segment_runs_pr_create(cmd_node.text.decode(errors="replace")):
             return True
+    # ``bash <<'EOF' ... EOF`` runs its body as a script, but tree-sitter keeps
+    # the body as data under heredoc_body, never as ``command`` nodes.
+    for stmt in _ts_find_all(root, "redirected_statement"):
+        for redirect in (c for c in stmt.children if c.type == "heredoc_redirect"):
+            body = next((c for c in redirect.children if c.type == "heredoc_body"), None)
+            if body is None:
+                continue
+            header = data[stmt.start_byte : redirect.start_byte].decode(errors="replace")
+            if not _shell_reads_stdin(header):
+                continue
+            script = body.text.decode(errors="replace")
+            if redirect.text.startswith(b"<<-"):
+                script = "\n".join(line.lstrip("\t") for line in script.split("\n"))
+            if runs_pr_create(script):
+                return True
     return False
 
 
