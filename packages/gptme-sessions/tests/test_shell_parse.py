@@ -642,7 +642,20 @@ def test_push_destination_is_never_a_redirect(monkeypatch, redirect):
     ],
 )
 def test_push_refspecs_only_for_plain_branch_updates(arguments, expected):
-    assert shell_parse.git_push_refspecs(f"git push {arguments}") == expected
+    command = f"git push {arguments}"
+    assert shell_parse.git_push_refspecs(command) == expected
+    assert shell_parse.git_push_destination(command) == ("origin" if arguments else "")
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_abbreviated_preview_flags_land_nothing(monkeypatch, tree_sitter):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    assert not has_git_push_command("git push --dry origin main")
+    assert not has_git_commit_command("git commit --dry-r")
+    assert has_git_commit_command("git commit -m --dry")
+    assert has_git_push_command("git push --del origin old")
 
 
 @pytest.mark.parametrize("shell", ["bash", "sh", "zsh", "dash", "/bin/ksh"])

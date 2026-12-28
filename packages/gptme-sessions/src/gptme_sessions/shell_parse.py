@@ -238,7 +238,8 @@ def _lands_nothing(words: list[str], push: bool = False) -> bool:
     i = 0
     while i < len(words) and words[i] != "--":
         word = words[i]
-        if word in stops:
+        # Git takes a unique prefix too: --dry is --dry-run.
+        if len(word) >= 5 and any(stop.startswith(word) for stop in stops):
             return True
         if word.startswith("-") and not word.startswith("--"):
             for j, flag in enumerate(word[1:], start=1):
@@ -534,15 +535,37 @@ def git_push_destination(cmd: str) -> str | None:
     pushes = _ts_git_pushes(cmd) if _TREE_SITTER_AVAILABLE else []
     if len(pushes) != 1:
         return None
-    words = iter(_literal_words(pushes[0]))
-    for word in words:
-        if word.startswith("--repo"):
-            return None
-        if word in _PUSH_VALUE_OPTS:
-            next(words, None)
+    flags, operands = _push_arguments(pushes[0])
+    if any(flag.startswith("--repo") for flag in flags):
+        return None
+    if not operands:
+        return ""
+    return None if "$" in operands[0] or "`" in operands[0] else operands[0]
+
+
+def _push_arguments(words: list[str]) -> tuple[list[str], list[str]]:
+    """Split ``git push`` arguments into flags (without values) and operands.
+
+    Clusters are taken apart: ``-qo ci.skip`` gives ``-q`` and ``-o``.
+    """
+    flags: list[str] = []
+    operands: list[str] = []
+    rest = iter(_literal_words(words))
+    for word in rest:
+        if word == "--":
+            operands.extend(rest)
         elif not word.startswith("-"):
-            return None if "$" in word or "`" in word else word
-    return ""
+            operands.append(word)
+        elif word.startswith("--"):
+            flags.append(word.split("=", 1)[0])
+            if word in _PUSH_VALUE_OPTS:
+                next(rest, None)
+        else:
+            cluster, option, value = word[1:].partition("o")  # -o takes a value
+            flags.extend(f"-{flag}" for flag in cluster + option)
+            if option and not value:
+                next(rest, None)
+    return flags, operands
 
 
 # Flags that leave a push a plain branch update. Any other flag (``--tags``,
@@ -569,9 +592,9 @@ _PUSH_BRANCH_FLAGS = frozenset(
         "--no-follow-tags",
         "--ipv4",
         "--ipv6",
+        *("-q", "-v", "-f", "-u", "-4", "-6"),
     }
 )
-_PUSH_BRANCH_SHORT_FLAGS = frozenset("qvfu46")
 
 
 def git_push_refspecs(cmd: str) -> list[str] | None:
@@ -584,26 +607,10 @@ def git_push_refspecs(cmd: str) -> list[str] | None:
     pushes = _ts_git_pushes(cmd) if _TREE_SITTER_AVAILABLE else []
     if len(pushes) != 1:
         return None
-    words = iter(_literal_words(pushes[0]))
-    positional: list[str] = []
-    for word in words:
-        name, has_value, _ = word.partition("=")
-        if word == "--":
-            positional.extend(words)
-        elif word in _PUSH_VALUE_OPTS:
-            next(words, None)
-        elif not word.startswith("-"):
-            positional.append(word)
-        elif word.startswith("--"):
-            if name not in _PUSH_BRANCH_FLAGS and not (has_value and name in _PUSH_VALUE_OPTS):
-                return None
-        else:
-            flags, option, value = word[1:].partition("o")  # -o takes a value
-            if not _PUSH_BRANCH_SHORT_FLAGS.issuperset(flags):
-                return None
-            if option and not value:
-                next(words, None)
-    specs = positional[1:]  # the first operand is the destination
+    flags, operands = _push_arguments(pushes[0])
+    if not _PUSH_BRANCH_FLAGS.union(_PUSH_VALUE_OPTS).issuperset(flags):
+        return None
+    specs = operands[1:]  # the first operand is the destination
     for spec in specs:
         dst = spec.lstrip("+").split(":", 1)[-1]
         if not spec.lstrip("+").split(":", 1)[0] or (
