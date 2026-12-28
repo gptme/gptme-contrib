@@ -320,3 +320,49 @@ def test_quiet_push_to_a_branch_literally_named_head(tmp_path, monkeypatch, dest
         "dir": str(tmp_path),
         "ref": "origin/HEAD",
     }
+
+
+@pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
+@pytest.mark.parametrize("mode", ["current", "simple", "upstream"])
+@pytest.mark.parametrize(
+    "command", ["git push -q origin", "git push -q", "git push -q origin HEAD"]
+)
+def test_quiet_push_when_a_tag_shares_the_branch_name(tmp_path, monkeypatch, mode, command):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", tmp_path, *args], check=True, capture_output=True, text=True
+        )
+
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    git("init", "-q", "-b", "main")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x", "--allow-empty")
+    git("tag", "main")
+    git("remote", "add", "origin", str(remote))
+    git("config", "branch.main.remote", "origin")
+    git("config", "branch.main.merge", "refs/heads/main")
+    git("config", "push.default", mode)
+    # The bare command must also honor the branch-specific push remote, even
+    # though rev-parse --abbrev-ref HEAD calls the branch "heads/main".
+    if command == "git push -q":
+        git("remote", "add", "publish", str(remote))
+        git("config", "branch.main.pushRemote", "publish")
+        git("config", "remote.pushDefault", "origin")
+        if mode == "upstream":
+            git("config", "branch.main.remote", "publish")
+        expected = "publish/main"
+    else:
+        expected = "origin/main"
+    result = git(*command.split()[1:])
+    assert result.stderr == ""
+    assert (
+        git("rev-parse", f"refs/remotes/{expected}").stdout
+        == git("rev-parse", "refs/heads/main").stdout
+    )
+    assert landing_detail("push", command, str(tmp_path), result.stderr) == {
+        "dir": str(tmp_path),
+        "ref": expected,
+    }

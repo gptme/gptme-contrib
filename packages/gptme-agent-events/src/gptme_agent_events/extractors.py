@@ -226,14 +226,10 @@ def _quiet_push_refs(directory: str, remote: str, specs: list[str] | None) -> li
             if not specs:
                 # @{push} needs an existing tracking ref. Configuration describes
                 # the destination even on a first push or a single-branch clone.
-                current = run([*git, "rev-parse", "--abbrev-ref", "HEAD"])
-                name = current.stdout.strip()
+                current = run([*git, "symbolic-ref", "-q", "HEAD"])
+                name = current.stdout.strip().removeprefix("refs/heads/")
                 mode = _push_config(directory, "push.default") or "simple"
-                if (
-                    current.returncode
-                    or name == "HEAD"
-                    or mode not in ("current", "simple", "upstream")
-                ):
+                if current.returncode or not name or mode not in ("current", "simple", "upstream"):
                     return None
                 upstream_remote = _push_config(directory, f"branch.{name}.remote")
                 destination = name
@@ -247,8 +243,10 @@ def _quiet_push_refs(directory: str, remote: str, specs: list[str] | None) -> li
             src, _, dst = spec.lstrip("+").partition(":")
             branch = (dst or src).removeprefix("refs/heads/")
             if src == "HEAD" and not dst:
-                head = run([*git, "symbolic-ref", "-q", "--short", "HEAD"])
-                branch = head.stdout.strip() if head.returncode == 0 else ""
+                head = run([*git, "symbolic-ref", "-q", "HEAD"])
+                branch = (
+                    head.stdout.strip().removeprefix("refs/heads/") if head.returncode == 0 else ""
+                )
             if not branch or branch.startswith("refs/") or "*" in branch:
                 return None
             branches.append(branch)
@@ -311,7 +309,13 @@ def _push_remote(directory: str, destination: str | None) -> str | None:
         if destination in remotes:
             return destination
         if not destination:
-            branch = run([*git, "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+            # Preserve the unknown destination for an unborn checkout.
+            run([*git, "rev-parse", "--verify", "HEAD"])
+            branch = (
+                run([*git, "symbolic-ref", "-q", "HEAD"], check=False)
+                .stdout.strip()
+                .removeprefix("refs/heads/")
+            )
             target = (
                 _push_config(directory, f"branch.{branch}.pushRemote")
                 or _push_config(directory, "remote.pushDefault")
