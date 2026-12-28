@@ -500,6 +500,29 @@ def test_active_task_comes_before_old_todos(
     assert result[1:] == [f"old-todo-{i}" for i in range(4)] + ["... and 2 more"]
 
 
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [(0, []), (1, ["active-id"]), (2, ["active-id", "todo-id"])],
+)
+def test_collect_active_tasks_small_limits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, limit: int, expected: list[str]
+) -> None:
+    from gptme_daily_briefing import collectors as col
+
+    # The gptodo caller returns oldest-first: the todo precedes the active task.
+    payload = {
+        "tasks": [{"id": "todo-id", "state": "todo"}, {"id": "active-id", "state": "active"}]
+    }
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert cmd == ["uv", "run", "gptodo", "list", "--json"]
+        assert kwargs["cwd"] == str(tmp_path)
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(col.subprocess, "run", fake_run)
+    assert col.collect_active_tasks(tmp_path, limit=limit) == expected
+
+
 def test_collect_active_tasks_marks_truncation_only_when_cut(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

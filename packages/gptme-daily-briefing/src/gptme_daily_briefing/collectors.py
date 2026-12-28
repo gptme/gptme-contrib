@@ -143,12 +143,16 @@ def collect_active_tasks(workspace_root: Path, limit: int = 6) -> list[str]:
     """Active, then todo, task ids via `gptodo list --json` (run inside workspace_root).
 
     Active tasks always come first. At most ``limit`` entries: if more tasks match,
-    the last entry is ``"... and N more"``.
+    the last entry is ``"... and N more"``. With ``limit=1``, keep the first task
+    instead of a marker; nonpositive limits return no entries.
 
     A failed fetch is not "no active tasks": a successful call always prints
     ``{"tasks": [...]}``. Anything else returns a single
     ``"active tasks unavailable: <reason>"`` entry instead of an empty list.
     """
+
+    if limit <= 0:
+        return []
 
     def unavailable(reason: str) -> list[str]:
         print(f"[warn] active tasks: {reason}", file=sys.stderr)
@@ -172,8 +176,10 @@ def collect_active_tasks(workspace_root: Path, limit: int = 6) -> list[str]:
         for t in tasks
         if t.get("state") == state and t.get("id")
     ]
+    if limit == 1:
+        return ids[:1]
     if len(ids) > limit:
-        keep = max(limit - 1, 0)  # the last entry says how many were cut
+        keep = limit - 1  # the last entry says how many were cut
         return [*ids[:keep], f"... and {len(ids) - keep} more"]
     return ids
 
