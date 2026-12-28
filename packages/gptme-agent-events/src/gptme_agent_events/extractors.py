@@ -148,7 +148,8 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
                 else:
                     detail["ref"] = ""  # no tracking ref moves, so no reflog to pair with
             elif remote is not None:
-                detail["ref"] = ""
+                moved = _refs_moved_by_url_push(directory, command or "")
+                detail["refs" if len(moved) > 1 else "ref"] = " ".join(moved)
     return detail
 
 
@@ -278,6 +279,36 @@ def _quiet_push_refs(directory: str, remote: str, specs: list[str] | None) -> li
         return None
 
 
+def _refs_moved_by_url_push(directory: str, command: str) -> list[str]:
+    """The tracking refs a quiet push to a URL moved.
+
+    Git 2.43 moves none, even for the URL of a configured remote; 2.56 does. So
+    look: the ref's last reflog entry is a push, and it is at what was pushed.
+    """
+    url, specs = git_push_destination(command), git_push_refspecs(command)
+    if not url or not specs or len(specs) != 1 or not _updates_branches_only(directory, command):
+        return []
+    source = specs[0].lstrip("+").split(":", 1)[0]
+    run = partial(subprocess.run, capture_output=True, text=True, timeout=5, check=True)
+    git = ["git", "-C", directory]
+    moved = []
+    try:
+        tip = run([*git, "rev-parse", "--verify", f"{source}^{{commit}}"]).stdout.strip()
+        for remote in run([*git, "remote"]).stdout.split():
+            urls = run([*git, "remote", "get-url", "--push", "--all", remote]).stdout.splitlines()
+            if url not in urls:
+                continue
+            for ref in _quiet_push_refs(directory, remote, specs) or []:
+                last = run(
+                    [*git, "log", "-g", "-1", "--format=%H %gs", f"refs/remotes/{ref}"], check=False
+                )
+                if last.stdout.strip() == f"{tip} update by push":
+                    moved.append(ref)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return moved
+
+
 def _tracking_ref(fetch_specs: list[str], head: str) -> str | None:
     """Where the first fetch refspec matching ``head`` stores it, under refs/remotes/."""
     dst = _refspec_destination(fetch_specs, head)
@@ -318,8 +349,7 @@ def _push_config(directory: str, key: str) -> str:
 def _push_remote(directory: str, destination: str | None) -> str | None:
     """The configured remote a push named ("" for git's default) went to.
 
-    Empty when it is a URL or path (git treats it as an anonymous remote, even if
-    a configured remote has the same URL); None when unknown.
+    Empty when it is a URL or path; None when unknown.
     """
     if destination is None:
         return None
@@ -346,9 +376,7 @@ def _push_remote(directory: str, destination: str | None) -> str | None:
             return target if target in remotes else None
     except (OSError, subprocess.SubprocessError):
         return None
-    # A URL or path builds an anonymous remote with no fetch refspecs, even when
-    # a configured remote has the same URL: such a push moves no refs/remotes ref.
-    return ""
+    return ""  # a URL or path: see _refs_moved_by_url_push
 
 
 def _without_userinfo(url: str) -> str:

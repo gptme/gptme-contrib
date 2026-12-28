@@ -427,8 +427,8 @@ def test_quiet_push_source_without_destination_uses_configured_mapping(
 
 
 @pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
-def test_quiet_push_to_a_remotes_url_moves_no_tracking_ref(tmp_path, monkeypatch):
-    """Git pushes to a URL through an anonymous remote, even if origin has that URL."""
+def test_quiet_push_to_a_remotes_url_names_the_ref_only_if_it_moved(tmp_path, monkeypatch):
+    """Git 2.43 leaves origin/main alone when pushing to origin's URL; 2.56 moves it."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
@@ -448,8 +448,12 @@ def test_quiet_push_to_a_remotes_url_moves_no_tracking_ref(tmp_path, monkeypatch
     command = f"git push -q {remote} main"
     result = git(*command.split()[1:])
     assert result.stderr == ""
-    assert git("rev-parse", "refs/remotes/origin/main").stdout == before  # nothing moved
+    if git("rev-parse", "refs/remotes/origin/main").stdout == before:
+        detail = landing_detail("push", command, str(tmp_path), result.stderr)
+        assert detail == {"dir": str(tmp_path), "ref": ""}
+        # What the newer git records.
+        git("update-ref", "-m", "update by push", "refs/remotes/origin/main", "main")
     assert landing_detail("push", command, str(tmp_path), result.stderr) == {
         "dir": str(tmp_path),
-        "ref": "",
+        "ref": "origin/main",
     }
