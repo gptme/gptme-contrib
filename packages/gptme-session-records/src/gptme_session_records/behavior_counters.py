@@ -16,6 +16,7 @@ prompt, and the commands that count as looking at the task queue.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import deque
@@ -55,6 +56,13 @@ class BehaviorSettings:
         r"ready-tasks|cascade-selector|claim-cascade-task|gptodo (?:next|ready|status)"
     )
     """A command that looks at the task queue."""
+
+    def fingerprint(self) -> str | None:
+        """Tells rows counted with other phrases apart; ``None`` for the defaults."""
+        if self == BehaviorSettings():
+            return None
+        patterns = [(p.pattern, p.flags) for p in (self.deadline_pattern, self.queue_pattern)]
+        return hashlib.sha256(repr(patterns).encode()).hexdigest()[:12]
 
 
 # --------------------------------------------------------------------------
@@ -247,7 +255,9 @@ def minutes_left(
                 last_queue = calls
         elif m.role in ("user", "system") and m.content and deadline is None:
             d = settings.deadline_pattern.search(m.content)
-            if d:
+            # An agent's own pattern can capture something other than two numbers:
+            # then the deadline is unknown, and the other counters still count.
+            if d and all((d[i] or "").isdecimal() for i in (1, 2)):
                 deadline = int(d[1]) * 60 + int(d[2])
     end = max(stamps) if len(stamps) > 1 else _ts(fallback_end)
     left = None

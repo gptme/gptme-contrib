@@ -15,13 +15,18 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .behavior_counters import VERSIONS, BehaviorCounts, BehaviorSettings, count_transcript
+from gptme_sessions.compressed import DecompressorUnavailable, open_session_text
+from gptme_sessions.config import BehaviorConfig, load_config
+from gptme_sessions.transcript import read_transcript
+
+from .behavior_counters import VERSIONS, BehaviorCounts, BehaviorSettings, count_messages
 from .session_rows import dedupe_monitoring_pairs
 
 if TYPE_CHECKING:
@@ -43,13 +48,31 @@ class BehaviorRow:
     at: str = ""
     versions: dict[str, str] = field(default_factory=dict)
     """Every definition the session was counted under, also of counters without a value."""
+    started_at: str | None = None
+    """When the session began, so that rows can be put on a time axis without the records.
+    ``None`` when neither the transcript nor the record says."""
+    run_type: str | None = None
+    harness_version: str | None = None
+    settings: str | None = None
+    """Fingerprint of the agent's own phrases; ``None`` when counted with the defaults."""
+    has_start_field: bool = True
+    """``False`` for a stored row from before ``started_at`` existed: count it again.
+    A row that has the field with ``None`` is finished; its start is unknown. Not stored."""
 
     def __post_init__(self) -> None:
         if not self.at:
             self.at = datetime.now(timezone.utc).isoformat()
 
     @classmethod
-    def build(cls, record: SessionRecord, counts: BehaviorCounts) -> BehaviorRow:
+    def build(
+        cls,
+        record: SessionRecord,
+        counts: BehaviorCounts,
+        *,
+        started_at: str | None = None,
+        harness_version: str | None = None,
+        settings: BehaviorSettings | None = None,
+    ) -> BehaviorRow:
         """A row whose every counter value names its own version."""
         body = counts.to_dict()
         versions = body.pop("versions")
@@ -64,6 +87,10 @@ class BehaviorRow:
             reasoning_effort=record.reasoning_effort,
             counters=counters,
             versions=versions,
+            started_at=started_at or record.start_time,
+            run_type=record.run_type,
+            harness_version=harness_version,
+            settings=settings.fingerprint() if settings else None,
         )
 
     def to_row(self) -> dict[str, Any]:
@@ -75,6 +102,10 @@ class BehaviorRow:
             "reasoning_effort": self.reasoning_effort,
             "counters": self.counters,
             "versions": self.versions,
+            "started_at": self.started_at,
+            "run_type": self.run_type,
+            "harness_version": self.harness_version,
+            "settings": self.settings,
         }
 
     @classmethod
@@ -88,6 +119,11 @@ class BehaviorRow:
                 counters=dict(row["counters"]),
                 at=str(row.get("at") or ""),
                 versions=dict(row.get("versions") or {}),
+                started_at=row.get("started_at"),
+                run_type=row.get("run_type"),
+                harness_version=row.get("harness_version"),
+                settings=row.get("settings"),
+                has_start_field="started_at" in row,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -129,7 +165,7 @@ class BehaviorHistory:
         new: list[BehaviorRow] = []
         for row in rows:
             held = have.get(row.session_id)
-            if held is not None and held.counters == row.counters and held.versions == row.versions:
+            if held is not None and replace(held, at=row.at) == row:
                 continue
             have[row.session_id] = row
             new.append(row)
@@ -168,26 +204,88 @@ def recorded_path(record: SessionRecord) -> Path | None:
     return path if path.is_file() else None
 
 
+_GPTME_VERSION = re.compile(r"\bagent running in gptme v([\w.+-]+\w)")
+_VERSION_LINES = 50  # the harness names itself near the start
+
+
+def harness_version(path: Path) -> str | None:
+    """The version of the harness that wrote this transcript, where it says so.
+
+    Claude Code puts it on its rows, Codex in the session header and gptme in the
+    system prompt. The other formats don't record it.
+    """
+    try:
+        with open_session_text(path) as f:
+            for _, line in zip(range(_VERSION_LINES), f):
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                payload = row.get("payload")
+                if row.get("type") == "session_meta" and isinstance(payload, dict):
+                    found = payload.get("cli_version")
+                elif row.get("role") == "system" and isinstance(row.get("content"), str):
+                    m = _GPTME_VERSION.search(row["content"][:2000])
+                    found = m[1] if m else None
+                else:
+                    found = row.get("version") if "sessionId" in row else None
+                if isinstance(found, str) and found:
+                    return found
+    except (OSError, ValueError, DecompressorUnavailable):
+        pass
+    return None
+
+
+def configured_settings(config: BehaviorConfig | None = None) -> BehaviorSettings:
+    """The agent's own deadline phrase and queue commands from the config file."""
+    if config is None:
+        config = load_config().behavior
+    own = {
+        "deadline_pattern": config.deadline_pattern,
+        "queue_pattern": config.queue_pattern,
+    }
+    return BehaviorSettings(**{k: re.compile(v) for k, v in own.items() if v is not None})
+
+
 def count_record(
     record: SessionRecord,
     settings: BehaviorSettings | None = None,
     locate: Callable[[SessionRecord], Path | None] = recorded_path,
 ) -> BehaviorRow | None:
-    """Count a record's transcript. ``None`` when it has none to read.
+    """Count a record's transcript. ``None`` when disabled or it has none to read.
 
     An agent that moves old transcripts elsewhere passes its own ``locate``.
+    Without ``settings``, those of the config file apply. Configuration errors
+    propagate; only transcript failures are treated as missing data.
     """
+    config = load_config().behavior
+    if not config.enabled:
+        return None
+    settings = settings or configured_settings(config)
     path = locate(record)
     if path is None:
         return None
     try:
-        counts = count_transcript(
-            path, record.harness or "unknown", settings=settings, fallback_end=record.end_time
+        transcript = read_transcript(path)
+        counts = count_messages(
+            transcript.messages,
+            record.harness or "unknown",
+            path=path,
+            settings=settings,
+            fallback_end=record.end_time,
         )
     except Exception as exc:  # a broken transcript must not fail the session hook
         logger.warning("behavior counters not written for %s: %s", record.session_id, exc)
         return None
-    return BehaviorRow.build(record, counts)
+    return BehaviorRow.build(
+        record,
+        counts,
+        started_at=transcript.started_at,
+        harness_version=harness_version(path),
+        settings=settings,
+    )
 
 
 def one_per_session(rows: Iterable[BehaviorRow], raw_records: Iterable[dict]) -> list[BehaviorRow]:
@@ -210,20 +308,30 @@ def backfill(
     settings: BehaviorSettings | None = None,
     locate: Callable[[SessionRecord], Path | None] = recorded_path,
 ) -> tuple[int, int]:
-    """Count every record without a row, or with one from an older counter version.
+    """Count every record without a row, or with one from an older counter version,
+    from other settings or from before rows had the start field.
 
-    Returns ``(written, no_transcript)``.
+    Returns ``(written, no_transcript)``, or ``(0, 0)`` when disabled.
+    Invalid configuration raises before any rows are counted or written.
     """
+    config = load_config().behavior
+    if not config.enabled:
+        return 0, 0
+    settings = settings or configured_settings(config)
+    counted_with = settings.fingerprint()
     have = history.current()
     rows: list[BehaviorRow] = []
     missing = 0
     for record in records:
         held = have.get(record.session_id)
-        if held is not None and held.versions == VERSIONS:
+        current = held is not None and held.versions == VERSIONS and held.settings == counted_with
+        if current and held is not None and held.has_start_field:
             continue
         row = count_record(record, settings, locate)
         if row is None:
-            missing += 1
+            # A row that only lacks the start field stays as it is.
+            if not current:
+                missing += 1
         else:
             rows.append(row)
     return history.append(rows), missing

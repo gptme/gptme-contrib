@@ -880,6 +880,22 @@ recorded conversation/step identity, with the first active timestamp for the cal
 (completion time if absent) and completion timestamp for its result. Wrappers are not
 auto-discovered.
 
+### Behavior counters
+
+`post-session` adds one row per session to `behavior-counters.jsonl` beside the session records: slow
+searches, minutes left at the end, blocked waiting, failed tool calls and auto-compactions, with the
+start time, run type, model, harness and harness version. The deadline phrase and the queue commands
+differ per agent, so set your own; both are regular expressions:
+
+```toml
+[behavior]
+enabled = true   # the default; false writes no rows
+deadline_pattern = 'Stop by (\d\d):(\d\d) UTC'   # hour and minute; without a match, no "stopped early"
+queue_pattern = 'gptodo (?:next|ready|status)'
+```
+
+After you change a phrase, the next `backfill` counts the older sessions again.
+
 ## Records and storage
 
 Records are append-only JSONL (`session-records.jsonl`, one object per line); `rotate` moves old

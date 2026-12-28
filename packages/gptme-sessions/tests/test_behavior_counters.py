@@ -23,8 +23,13 @@ from gptme_session_records.behavior_history import (
     BehaviorHistory,
     BehaviorRow,
     backfill,
+    configured_settings,
+    count_record,
+    harness_version,
     one_per_session,
 )
+from gptme_session_records.post_session import _write_behavior_row
+from gptme_session_records.store import SessionStore
 from gptme_sessions.record import SessionRecord
 from gptme_sessions.transcript import NormalizedMessage
 
@@ -270,3 +275,159 @@ def test_row_roundtrip() -> None:
         "s", "claude-code", "m", "high", {"failed_calls": {"failed": 1, "version": "v"}}
     )
     assert BehaviorRow.from_row(row.to_row()) == row
+
+
+@pytest.mark.parametrize(
+    ("line", "version"),
+    [
+        ({"sessionId": "s", "type": "user", "version": "2.1.358"}, "2.1.358"),
+        ({"type": "session_meta", "payload": {"cli_version": "0.177.3"}}, "0.177.3"),
+        (
+            {
+                "role": "system",
+                "content": "You are Bob, an agent running in gptme v0.41.1+cdecd05e, a",
+            },
+            "0.41.1+cdecd05e",
+        ),
+        ({"role": "user", "content": "an agent running in gptme v0.41.1, really"}, None),
+        ({"type": "tool_call", "version": "7"}, None),
+    ],
+)
+def test_harness_version(tmp_path: Path, line: dict, version: str | None) -> None:
+    path = tmp_path / "s.jsonl"
+    path.write_text("not json\n[]\n" + json.dumps(line) + "\n")
+    assert harness_version(path) == version
+
+
+def test_rows_say_when_and_what_kind_of_run(tmp_path: Path) -> None:
+    """A row from before these fields is counted again; one that has them is not."""
+    history = BehaviorHistory(tmp_path)
+    record = _record("a", CASES / "search-slow.jsonl")
+    record.run_type = "autonomous"
+    backfill([record], history)
+    row = history.current()["a"]
+    assert row.started_at and row.run_type == "autonomous"
+    bare = {k: v for k, v in row.to_row().items() if k not in ("started_at", "run_type")}
+    history.path.write_text(json.dumps(bare) + "\n")
+    assert backfill([record], history) == (1, 0)
+    assert history.current()["a"].started_at == row.started_at
+    assert backfill([record], history) == (0, 0)
+
+    history.path.write_text(json.dumps(bare) + "\n")
+    record.trajectory_path = str(tmp_path / "pruned.jsonl")
+    assert backfill([record], history) == (0, 0)  # it has a current row, so not missing
+
+
+def test_the_time_of_the_record_is_not_a_start(tmp_path: Path) -> None:
+    undated = tmp_path / "t.jsonl"
+    undated.write_text(
+        json.dumps({"type": "user", "sessionId": "s", "message": {"role": "user", "content": "x"}})
+        + "\n"
+    )
+    record = _record("a", undated)
+    assert record.timestamp
+    row = count_record(record)
+    assert row is not None and row.started_at is None
+    history = BehaviorHistory(tmp_path / "sessions")
+    assert backfill([record], history) == (1, 0)
+    assert backfill([record], history) == (0, 0)  # finished, though it has no start
+    old = {k: v for k, v in row.to_row().items() if k != "started_at"}
+    history.path.write_text(json.dumps(old) + "\n")
+    assert backfill([record], history) == (1, 0)  # from before the field
+    assert backfill([record], history) == (0, 0)
+
+
+def test_an_agent_sets_its_own_phrases_and_can_switch_rows_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "config.toml"
+    monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(config))
+    transcript = tmp_path / "t.jsonl"
+    rows = [
+        ("user", "2026-12-01T10:00:00Z", "Stop by 11.00Z"),
+        ("assistant", "2026-12-01T10:30:00Z", "done"),
+    ]
+    transcript.write_text(
+        "".join(
+            json.dumps(
+                {"type": r, "sessionId": "s", "timestamp": t, "message": {"role": r, "content": c}}
+            )
+            + "\n"
+            for r, t, c in rows
+        )
+    )
+    record = _record("a", transcript)
+    row = count_record(record)
+    assert row is not None and row.counters["minutes_left"]["minutes"] is None
+    history = BehaviorHistory(tmp_path)
+    assert backfill([record], history) == (1, 0)
+    config.write_text("[behavior]\ndeadline_pattern = 'Stop by (\\d\\d)\\.(\\d\\d)Z'\n")
+    row = count_record(record)
+    assert row is not None and row.counters["minutes_left"]["minutes"] == 30
+    assert backfill([record], history) == (1, 0)  # other phrases: counted again, once
+    assert history.current()["a"].counters["minutes_left"]["minutes"] == 30
+    assert backfill([record], history) == (0, 0)
+    for groups in ("(Stop) by (\\d\\d)", "(\\d\\d):|Stop(x)? by"):  # no two numbers
+        config.write_text(f"[behavior]\ndeadline_pattern = '{groups}'\n")
+        row = count_record(record)
+        assert row is not None and row.counters["minutes_left"]["minutes"] is None
+    config.write_text("[behavior]\nqueue_pattern = ''\n")  # matches every command
+    assert configured_settings().queue_pattern.pattern == ""
+    config.write_text("")
+    assert backfill([record], history) == (1, 0)
+    assert history.current()["a"].counters["minutes_left"]["minutes"] is None
+
+    store = SessionStore(sessions_dir=tmp_path / "sessions")
+    _write_behavior_row(store, record)
+    assert set(store.behavior_history().current()) == {"a"}
+    store.behavior_history().path.unlink()
+    for text in ("", "[[roots]]\n"):  # also with a mistake elsewhere in the file
+        config.write_text(text + "[behavior]\nenabled = false\n")
+        _write_behavior_row(store, record)
+        assert not store.behavior_history().path.exists()
+
+
+@pytest.mark.parametrize("caller", ["count_record", "backfill"])
+@pytest.mark.parametrize("settings", [None, BehaviorSettings()])
+@pytest.mark.parametrize(
+    "invalid", ["[[roots]]\n", "typo = true\n", "[behavior]\nenabled = 'no'\n"]
+)
+def test_behavior_config_errors_are_not_missing_transcripts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+    settings: BehaviorSettings | None,
+    invalid: str,
+) -> None:
+    from gptme_sessions.config import ConfigError
+
+    config = tmp_path / "config.toml"
+    monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(config))
+    config.write_text(invalid)
+    record = _record("a", CASES / "search-slow.jsonl")
+    history = BehaviorHistory(tmp_path / "sessions")
+    with pytest.raises(ConfigError, match="config.toml"):
+        if caller == "backfill":
+            backfill([record], history, settings=settings)
+        else:
+            count_record(record, settings=settings)
+    assert not history.path.exists()
+
+
+@pytest.mark.parametrize("settings", [None, BehaviorSettings()])
+def test_backfill_and_direct_count_respect_behavior_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: BehaviorSettings | None
+) -> None:
+    config = tmp_path / "config.toml"
+    monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(config))
+    record = _record("a", CASES / "search-slow.jsonl")
+    missing = _record("gone", tmp_path / "missing.jsonl")
+    history = BehaviorHistory(tmp_path / "sessions")
+
+    # The same inputs write a row by default, but none after opting out.
+    assert backfill([record, missing], history, settings=settings) == (1, 1)
+    history.path.unlink()
+    config.write_text("[behavior]\nenabled = false\n")
+    assert count_record(record, settings=settings) is None
+    assert backfill([record, missing], history, settings=settings) == (0, 0)
+    assert not history.path.exists()
