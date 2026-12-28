@@ -74,3 +74,10 @@ def test_archived_store_without_dated_records_still_says_so(store, stats):
     body = stats()
     assert body["total"] == 1
     assert body["period"] == {"oldest": None}
+
+
+def test_empty_log_scan_still_names_its_period(tmp_path):
+    with patch("gptme_dashboard.generate.scan_recent_sessions", return_value=[]):
+        client = create_app(tmp_path, site_dir=tmp_path / "_site").test_client()
+        body = client.get("/api/sessions/stats?days=365").get_json()
+    assert body == {"total": 0, "period": {"days": 365}}

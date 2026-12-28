@@ -571,7 +571,7 @@ def create_app(
             scan_days = days if days and days > 0 else 30
             scanned = _get_scanned_sessions(ws, scan_days)
             if not scanned:
-                return jsonify({"total": 0})
+                return jsonify({"total": 0, "period": {"days": scan_days}})
 
             total = len(scanned)
 
