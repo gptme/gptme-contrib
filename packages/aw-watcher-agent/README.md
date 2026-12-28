@@ -82,7 +82,7 @@ aw-watcher-agent tail-claude-code            # every transcript
 aw-watcher-agent tail-claude-code --gap 600  # split blocks on 10 min idle
 ```
 
-Only `timestamp`, `sessionId` and `cwd` are read; prompts, replies and tool
+Only `timestamp`, `sessionId`, `uuid` and `cwd` are read; prompts, replies and tool
 payloads are never touched. A session is split into blocks on idle gaps
 longer than `--gap` (default 15 min), so a session left open overnight is not
 counted as agent time. The trailing block is held back until it has been idle
@@ -116,9 +116,21 @@ transcript's file name are skipped, so each block is posted once, from the trans
 that owns it. `--file` is exempt: a file you name yourself is processed as-is, because
 its name is not a session id and filtering by it would drop every row.
 
-A cursor written by an older version for such a transcript recorded the copied rows;
-it now fails the checkpointed-prefix check. Delete that one cursor to let the
-transcript be re-imported. The re-import posts every row the transcript owns (the
+A forked session copies rows too, but under its own `sessionId`; only their `uuid` is
+unchanged. The scan gives each `uuid` to one transcript and skips it in the others, so
+the shared time is posted once and the fork adds only what was done in it. This is
+decided the first time a transcript is scanned and kept in its cursor, so it still holds
+after Claude Code deletes the original. Transcripts that already have a cursor come
+first, then new ones from oldest to newest (by creation time, or by last write where
+Python does not expose it, as on Linux). `--file` is exempt here as well.
+
+A cursor written before forks were recognized stays valid: that transcript keeps the
+copied rows it already posted, and new work is posted once. The duplicates already in the
+bucket are not removed.
+
+A cursor written for a resumed transcript by a version without the `sessionId` filter
+recorded the copied rows; it now fails the checkpointed-prefix check. Delete that one
+cursor to let the transcript be re-imported. The re-import posts every row the transcript owns (the
 copied rows stay filtered), so reconcile the events it already posted — both the
 copied ones and its own — before deleting it, e.g. by `timestamp`, `duration` and
 `session_id`.

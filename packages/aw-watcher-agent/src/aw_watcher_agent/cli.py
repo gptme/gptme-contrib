@@ -183,16 +183,19 @@ def cmd_tail_claude_code(args: argparse.Namespace) -> int:
     # owner to filter copied rows by. An explicit --file has no such guarantee:
     # filtering it by name would drop every row of a renamed or copied file.
     explicit = Path(args.file) if args.file else None
-    files = [explicit] if explicit else cc_tailer.transcripts()
+    files = [explicit] if explicit else cc_tailer.scan_order(client, host, cc_tailer.transcripts())
     if not files:
         print("no Claude Code transcripts found", file=sys.stderr)
         return 0
     total = 0
     failed = False
+    claimed: set[str] | None = None if explicit else set()
     for path in files:
         owner = None if explicit else path.stem
         try:
-            total += cc_tailer.emit_file(client, host, path, gap_s=args.gap, owner=owner)
+            total += cc_tailer.emit_file(
+                client, host, path, gap_s=args.gap, owner=owner, claimed=claimed
+            )
         except AWConnectionError:
             raise
         except _NON_FATAL as exc:
