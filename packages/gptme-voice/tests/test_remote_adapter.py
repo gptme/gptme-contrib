@@ -64,9 +64,10 @@ def test_remote_adapter_handshake_capabilities_and_goal_translation() -> None:
             assert characteristics["envelope"]["max_altitude_m"] > 0
             assert characteristics["source"] == "fallback"
             assert characteristics["link_loss"]["authority"] == "body-node"
-            assert await adapter.move(2.0, -0.5, 0.0) == {
+            moved = await adapter.move(2.0, -0.5, 0.0)
+            assert moved == {
                 "type": "command_result",
-                "command_id": "remote-0001",
+                "command_id": requests[1]["command_id"],
                 "status": "accepted",
                 "telemetry": {"motion": "move"},
             }
@@ -384,11 +385,37 @@ def test_remote_adapter_reconnects_after_timeout() -> None:
                 await adapter.move(1.0, 0.0)
             assert adapter._writer is None
             result = await adapter.move(1.0, 0.0)
-            assert result["command_id"] == "remote-0002"
+            assert result["command_id"].endswith("-0002")
             assert result["status"] == "accepted"
         finally:
             await adapter.close()
             server.close()
             await server.wait_closed()
+
+    asyncio.run(scenario())
+
+
+def test_command_ids_are_not_reused_after_a_restart() -> None:
+    """A body node ignores a command id it has seen, also from an earlier process."""
+
+    async def scenario() -> None:
+        requests: list[dict[str, Any]] = []
+        server = await asyncio.start_server(
+            lambda reader, writer: _body_node(reader, writer, requests),
+            "127.0.0.1",
+            0,
+        )
+        port = server.sockets[0].getsockname()[1]
+        try:
+            for _ in range(2):  # two voice-server processes, one after the other
+                adapter = RemoteAdapter("secret", port=port)
+                await adapter.move(1.0, 0.0)
+                await adapter.move(1.0, 0.0)
+                await adapter.close()
+        finally:
+            server.close()
+            await server.wait_closed()
+        ids = [r["command_id"] for r in requests if r["type"] == "command"]
+        assert len(ids) == len(set(ids)) == 4
 
     asyncio.run(scenario())
