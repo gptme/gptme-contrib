@@ -1,0 +1,12 @@
+{# Rows of the lessons and skills table. index.html includes them; generate.py also writes them all to guidance-rows.html when the table is long. #}
+    {% for item in rows %}
+      <tr data-category="{{ item.category }}" data-kind="{{ item.kind }}" data-source="{{ item.source | default('', true) }}"{% if loop.index > 5 %} class="collapsed-row" style="display:none"{% endif %}>
+        <td>{% if item.page_url %}<a href="{{ item.page_url | urlencode }}">{{ item.title | default(item.name, true) }}</a>{% else %}{{ item.title | default(item.name, true) }}{% endif %}</td>
+        <td><span class="tag tag-kind-{{ item.kind }}">{{ item.kind }}</span></td>
+        <td><span class="tag tag-category">{{ item.category }}</span></td>
+        <td><span class="tag {% if item.status == 'active' %}tag-active{% elif item.status == 'deprecated' %}tag-deprecated{% endif %}">{{ item.status }}</span></td>
+        <td>{% for kw in item.keywords %}<span class="tag">{{ kw }}</span>{% endfor %}</td>
+        {% if sources %}<td>{% if item.source %}<span class="tag tag-source">{{ item.source }}</span>{% endif %}</td>{% endif %}
+        {% if gh_repo_url %}<td>{% if item.gh_url %}<a href="{{ item.gh_url }}" title="View on GitHub" class="gh-link">src</a>{% endif %}</td>{% endif %}
+      </tr>
+    {% endfor %}

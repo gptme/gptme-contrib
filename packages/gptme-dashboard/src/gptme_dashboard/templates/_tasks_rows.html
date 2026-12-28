@@ -1,0 +1,17 @@
+{# Rows of the task table. index.html includes them; generate.py also writes them all to tasks-rows.html when the table is long. #}
+    {% for task in rows %}
+      <tr data-state="{{ task.state }}"{% if loop.index > 15 %} class="collapsed-row" style="display:none"{% endif %}>
+        <td>
+          <a href="{{ task.page_url | urlencode }}">{{ task.title }}</a>
+          {% if task.store %}<span class="tag tag-source">{{ task.store }}</span>{% endif %}
+          {% if task.state in ('active', 'ready_for_review') and task.next_action %}<span class="task-hint">→ {{ task.next_action }}</span>{% endif %}
+          {% if task.state == 'waiting' and task.waiting_for %}<span class="task-hint">⏳ {{ task.waiting_for }}</span>{% endif %}
+          {% if task.age_label %}<span class="task-hint age">{{ task.age_label }}</span>{% endif %}
+        </td>
+        <td><span class="tag {% if task.state in ('active', 'ready_for_review') %}tag-active{% elif task.state in ('waiting', 'todo') %}tag-medium{% elif task.state in ('backlog', 'someday', 'draft') %}tag-source{% elif task.state in ('done', 'cancelled') %}tag-deprecated{% endif %}">{{ task.state }}</span></td>
+        <td>{% if task.priority %}<span class="tag {% if task.priority == 'high' %}tag-active{% elif task.priority == 'medium' %}tag-medium{% endif %}">{{ task.priority }}</span>{% endif %}</td>
+        <td>{% for t in task.tags[:5] %}<span class="tag tag-category">{{ t }}</span>{% endfor %}</td>
+        <td>{% if task.assigned_to %}{{ task.assigned_to }}{% endif %}</td>
+        {% if gh_repo_url %}<td>{% if task.gh_url %}<a href="{{ task.gh_url }}" title="View on GitHub" class="gh-link">src</a>{% endif %}</td>{% endif %}
+      </tr>
+    {% endfor %}
