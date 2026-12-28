@@ -258,12 +258,33 @@ def _lands_nothing(words: list[str], push: bool = False) -> bool:
     return False
 
 
+def _ts_commands(cmd: str) -> list:
+    """Tree-sitter: the commands cmd runs, not misled by its heredocs.
+
+    The grammar reads the script of ``bash <<'EOF'`` as text. It also ends a
+    heredoc at a line that only starts with the delimiter (``<<E`` at "Every"):
+    the rest of the body then counts as commands and can hide those after it.
+    ``_strip_heredoc_bodies`` drops bodies and keeps a shell's script as ``$(...)``.
+    """
+    raw = cmd.encode()
+    root = _PARSER.parse(raw).root_node
+    commands = _ts_find_all(root, "command")
+    if "<<" not in cmd:
+        return commands
+    ended_early = any(
+        raw[end.end_byte : end.end_byte + 1] not in (b"", b"\n")
+        for end in _ts_find_all(root, "heredoc_end")
+    )
+    stripped = _PARSER.parse(_strip_heredoc_bodies(cmd).encode()).root_node
+    without_bodies = _ts_find_all(stripped, "command")
+    if ended_early or len(without_bodies) > len(commands):
+        return without_bodies
+    return commands
+
+
 def _ts_has_git_commit(cmd: str) -> bool:
     """Tree-sitter: True when cmd contains a git commit or git-safe-commit."""
-    tree = _PARSER.parse(cmd.encode())
-    root = tree.root_node
-
-    for cmd_node in _ts_find_all(root, "command"):
+    for cmd_node in _ts_commands(cmd):
         name_nodes = [c for c in cmd_node.children if c.type == "command_name"]
         if not name_nodes:
             continue
@@ -281,10 +302,7 @@ def _ts_has_git_commit(cmd: str) -> bool:
 def _ts_git_pushes(cmd: str) -> list[list[str]]:
     """Tree-sitter: the arguments of each real ``git push`` in cmd."""
     pushes = []
-    tree = _PARSER.parse(cmd.encode())
-    root = tree.root_node
-
-    for cmd_node in _ts_find_all(root, "command"):
+    for cmd_node in _ts_commands(cmd):
         name_nodes = [c for c in cmd_node.children if c.type == "command_name"]
         if not name_nodes:
             continue
@@ -302,8 +320,7 @@ _PR_PREVIEW = {"--dry-run", "--help", "-h"}
 
 def _ts_has_gh_pr_create(cmd: str) -> bool:
     """Tree-sitter: True when cmd runs ``gh pr create`` for real."""
-    root = _PARSER.parse(cmd.encode()).root_node
-    for cmd_node in _ts_find_all(root, "command"):
+    for cmd_node in _ts_commands(cmd):
         if _segment_runs_pr_create(cmd_node.text.decode(errors="replace")):
             return True
     return False
