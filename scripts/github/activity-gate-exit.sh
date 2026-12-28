@@ -5,6 +5,8 @@
 # `set -e` ends a crashed scan with the failed command's status, usually 1,
 # which callers read as "no work". Report any unfinished scan as 2.
 _scan_finished=0
+# Never delete a directory named by the caller's environment.
+PARALLEL_TMPDIR=""
 on_exit() {
     local rc=$?
     [ -z "${PARALLEL_TMPDIR:-}" ] || rm -rf "$PARALLEL_TMPDIR"
