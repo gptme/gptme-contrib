@@ -30,6 +30,7 @@ def _extract_cc_metadata(msgs: list[dict]) -> dict:
     is_bypass = False
     message_count = 0
     assistant_turns = 0
+    seen_replies: set[str] = set()
     first_ts: datetime | None = None
     last_ts: datetime | None = None
 
@@ -55,12 +56,18 @@ def _extract_cc_metadata(msgs: list[dict]) -> dict:
         if entry.get("permissionMode") == "bypassPermissions":
             is_bypass = True
 
-        # Count user + assistant messages
+        # Count user + assistant messages. Claude Code writes one record per
+        # content block of a reply, all with the same message.id.
         entry_type = entry.get("type")
+        if entry_type == "assistant":
+            reply_id = (entry.get("message") or {}).get("id")
+            if reply_id:
+                if reply_id in seen_replies:
+                    continue
+                seen_replies.add(reply_id)
+            assistant_turns += 1
         if entry_type in ("assistant", "user"):
             message_count += 1
-        if entry_type == "assistant":
-            assistant_turns += 1
 
     duration = 0.0
     if first_ts and last_ts:

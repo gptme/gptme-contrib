@@ -87,6 +87,26 @@ def test_extract_cc_metadata_interactive():
     assert meta["steps"] == 1
 
 
+def test_steps_count_replies_not_content_blocks():
+    """Claude Code writes one record per content block, all with the same message.id."""
+    first = [_make_assistant_msg(f"2026-02-17T10:01:0{i}Z") for i in range(3)]
+    second = [_make_assistant_msg(f"2026-02-17T10:03:0{i}Z") for i in range(2)]
+    for entry in first:
+        entry["message"]["id"] = "msg_1"
+    for entry in second:
+        entry["message"]["id"] = "msg_2"
+    msgs = [
+        _make_user_msg("2026-02-17T10:00:00Z"),
+        *first,
+        _make_user_msg("2026-02-17T10:02:00Z"),
+        *second,
+    ]
+    meta = _extract_cc_metadata(msgs)
+    assert meta["steps"] == 2
+    assert meta["message_count"] == 4  # 2 user + 2 replies
+    assert meta["duration_seconds"] == 181.0  # the last block still counts
+
+
 def test_empty_session_filtered(tmp_path):
     """Test that sessions with no assistant turns are filtered out."""
     empty_msgs = [
