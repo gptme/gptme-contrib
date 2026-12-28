@@ -211,10 +211,17 @@ materialize_local() {
 if ! python3 - "$before" "$after" <<'PY'
 import atexit
 import os
+import signal
 import stat
 import subprocess
 import sys
 import time
+
+# The caller ignores TERM and HUP, but git does not keep an ignored signal ignored: once
+# it takes index.lock it installs its own handler, which deletes the lock and fails the
+# restore when the signal reaches the whole process group. A blocked signal stays
+# blocked through exec, so git never sees it.
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP})
 
 
 def git(*args, **kwargs):

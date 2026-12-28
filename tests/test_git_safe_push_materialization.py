@@ -641,6 +641,34 @@ def test_materialization_finishes_when_the_session_closes(sandbox, signame, comm
     assert not (sandbox.local / ".git" / "gsc-unreconciled.tsv").exists()
 
 
+def test_git_restore_inherits_blocked_term_and_hup(sandbox):
+    # Git installs its own TERM/HUP handler once it holds index.lock, whatever
+    # disposition it inherited, so a group-wide signal would make `git restore` fail.
+    # Only a blocked signal survives that: it stays pending until the process exits.
+    _prepare(sandbox, "subject", "file", "updated")
+    real_git = shutil.which("git", path=sandbox.env["PATH"])
+    assert real_git is not None
+    wrapper_dir = sandbox.root / "git-wrapper"
+    wrapper_dir.mkdir()
+    wrapper = wrapper_dir / "git"
+    seen = sandbox.root / "blocked-in-restore"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import os, signal, sys\n"
+        "if sys.argv[1:2] == ['restore']:\n"
+        "    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, set())\n"
+        f"    open({str(seen)!r}, 'a').write(\n"
+        "        f'{int(signal.SIGTERM in blocked)}{int(signal.SIGHUP in blocked)}\\n')\n"
+        f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n"
+    )
+    wrapper.chmod(0o755)
+    sandbox.env["PATH"] = f"{wrapper_dir}{os.pathsep}{sandbox.env['PATH']}"
+    sandbox.publish()
+    assert (sandbox.local / "subject").read_bytes() == b"upstream\n"
+    assert seen.read_text().split() == ["11"] * len(seen.read_text().split())
+    assert seen.read_text().strip()
+
+
 def test_ctrl_c_clears_the_rows_of_restored_files(sandbox):
     _prepare(sandbox, "subject", "file", "updated")
     # The file being restored when the signal lands keeps its row; the one before
