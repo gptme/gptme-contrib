@@ -263,7 +263,15 @@ def count_record(
     config = load_config().behavior
     if not config.enabled:
         return None
-    settings = settings or configured_settings(config)
+    return _count(record, settings or configured_settings(config), locate)
+
+
+def _count(
+    record: SessionRecord,
+    settings: BehaviorSettings,
+    locate: Callable[[SessionRecord], Path | None],
+) -> BehaviorRow | None:
+    """Count with settings already read, so a backfill reads the config file once."""
     path = locate(record)
     if path is None:
         return None
@@ -327,7 +335,7 @@ def backfill(
         current = held is not None and held.versions == VERSIONS and held.settings == counted_with
         if current and held is not None and held.has_start_field:
             continue
-        row = count_record(record, settings, locate)
+        row = _count(record, settings, locate)
         if row is None:
             # A row that only lacks the start field stays as it is.
             if not current:

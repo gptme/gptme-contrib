@@ -27,6 +27,7 @@ from gptme_session_records.behavior_history import (
     count_record,
     harness_version,
     one_per_session,
+    recorded_path,
 )
 from gptme_session_records.post_session import _write_behavior_row
 from gptme_session_records.store import SessionStore
@@ -431,3 +432,18 @@ def test_backfill_and_direct_count_respect_behavior_opt_out(
     assert count_record(record, settings=settings) is None
     assert backfill([record, missing], history, settings=settings) == (0, 0)
     assert not history.path.exists()
+
+
+def test_backfill_reads_the_config_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A config that breaks during a long run must not end it after some records."""
+    config = tmp_path / "config.toml"
+    config.write_text("")
+    monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(config))
+
+    def locate(record: SessionRecord) -> Path | None:
+        config.write_text("typo = true\n")
+        return recorded_path(record)
+
+    records = [_record("a", CASES / "search-slow.jsonl"), _record("b", CASES / "stop-early.jsonl")]
+    history = BehaviorHistory(tmp_path / "sessions")
+    assert backfill(records, history, locate=locate) == (2, 0)

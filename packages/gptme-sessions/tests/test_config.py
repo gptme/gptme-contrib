@@ -237,6 +237,7 @@ def test_configured_archives_reach_index(
         ("[behavior]\nqueue_pattern = '('\n", "not a pattern"),
         ("[behavior]\nqueue_pattern = 'a{999999999999999999999}'\n", "not a pattern"),
         ("[behavior]\ndeadline_pattern = 'a{999999999999999999999}'\n", "not a pattern"),
+        (f"[behavior]\nqueue_pattern = '{'(' * 5000}a{')' * 5000}'\n", "not a pattern"),
         ("[behavior]\ndeadline_pattern = 'by (.*)'\n", "hour and minute"),
     ],
 )
@@ -256,6 +257,7 @@ def test_invalid_config_is_an_error(write_config, text: str, message: str) -> No
         ("[[root]]\n", "unknown key root"),
         ("[behavior]\nqueue_pattern = 'a{999999999999999999999}'\n", "not a pattern"),
         ("[behavior]\ndeadline_pattern = 'a{999999999999999999999}'\n", "not a pattern"),
+        (f"[behavior]\nqueue_pattern = '{'(' * 5000}a{')' * 5000}'\n", "not a pattern"),
     ],
 )
 def test_a_mistake_in_the_file_does_not_break_a_lookup(
