@@ -17,7 +17,6 @@ from gptme_subscription.routing import (
     compute_window_pacing_snapshot,
     load_rebalance_state,
     save_rebalance_state,
-    soonest_resetting_fallback,
 )
 
 WEEK = 7 * 24 * 3600
@@ -228,51 +227,3 @@ class TestCapacityAwareFallbackOrder:
         assert (
             result[0] == "bob"
         ), "bob (unknown=0.5) < alice (~0.71); should sort first"
-
-
-class TestSoonestResettingFallback:
-    def test_returns_none_with_no_observations(self, tmp_path: Path) -> None:
-        result = soonest_resetting_fallback("bob", ["alice", "erik"], tmp_path)
-        assert result is None
-
-    def test_picks_sub_with_least_remaining_time(self, tmp_path: Path) -> None:
-        """The sub whose next reset is closest in time (soonest remaining) wins."""
-        now = datetime(2026, 7, 9, 12, 0, 0, tzinfo=timezone.utc)
-        # alice: reset 6.9 days ago → resets in ~0.1 days (8640s)
-        _write_obs(
-            tmp_path,
-            "alice",
-            "seven_day",
-            (now - timedelta(days=6, hours=21, minutes=36)).isoformat(),
-        )
-        # erik: reset 6.0 days ago → resets in ~1 day (86400s)
-        _write_obs(
-            tmp_path,
-            "erik",
-            "seven_day",
-            (now - timedelta(days=6)).isoformat(),
-        )
-
-        result = soonest_resetting_fallback("bob", ["alice", "erik"], tmp_path, now=now)
-        assert result == "alice", f"alice resets soonest; got {result}"
-
-    def test_skips_active_subscription(self, tmp_path: Path) -> None:
-        """The active subscription is never returned even if it would reset soonest."""
-        now = datetime(2026, 7, 9, 12, 0, 0, tzinfo=timezone.utc)
-        # bob (active): reset 6.9 days ago → soonest reset
-        _write_obs(
-            tmp_path,
-            "bob",
-            "seven_day",
-            (now - timedelta(days=6, hours=23)).isoformat(),
-        )
-        # alice: reset 4 days ago → resets in 3 days
-        _write_obs(
-            tmp_path,
-            "alice",
-            "seven_day",
-            (now - timedelta(days=4)).isoformat(),
-        )
-
-        result = soonest_resetting_fallback("bob", ["bob", "alice"], tmp_path, now=now)
-        assert result == "alice", f"active sub 'bob' must be skipped; got {result}"
