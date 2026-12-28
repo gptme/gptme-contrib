@@ -686,3 +686,11 @@ def test_latest_checks_keeps_a_plain_job_beside_a_matrix_that_changed() -> None:
     runs = [total, _job("test (a)", "SUCCESS", 1), _job("test (b)", "SUCCESS", 2)]
     assert total in latest_checks(runs)
     assert total not in latest_checks([*runs, _job("test", "SUCCESS", 2)])
+
+
+def test_latest_checks_drops_two_matrix_jobs_with_the_same_start() -> None:
+    # Neither had its names yet, so the raw one says nothing about "Test".
+    test = _job("Test", "CANCELLED", 1)
+    shell = _job("Test (${{ matrix.shard }}/4)", "CANCELLED", 1)
+    jobs = [_job("Test (3.12)", "SUCCESS", 2), _job("Test (1/4)", "SUCCESS", 2)]
+    assert latest_checks([test, shell, *jobs]) == jobs

@@ -276,7 +276,8 @@ def _drop_replaced_matrix_shells(
             # ``test`` beside ``test (a)`` in one run is a job of its own, not a matrix
             # that never got its names: a newer ``test (b)`` says nothing about it.
             default = _matrix_job_names(name)
-            if default and any(default.fullmatch(other) for other in own):
+            filled_in = {other for other in own if "${{" not in other}
+            if default and any(default.fullmatch(other) for other in filled_in):
                 return False
         return any(
             check["name"] in _started_matrix_jobs(own, there - own)
