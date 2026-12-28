@@ -38,7 +38,6 @@ from gptme_subscription.routing import (
     compute_window_pacing_snapshot,
     load_rebalance_state,
     save_rebalance_state,
-    soonest_resetting_fallback,
 )
 
 __all__ = [
@@ -60,7 +59,6 @@ __all__ = [
     "compute_rebalance_hold_seconds",
     "capacity_aware_fallback_order",
     "best_lower_pressure_fallback",
-    "soonest_resetting_fallback",
     "load_rebalance_state",
     "save_rebalance_state",
     "clear_rebalance_state",
