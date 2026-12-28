@@ -615,13 +615,19 @@ def call_claude_code(
     return ""
 
 
-def _flag_failed_reply(result: dict[str, Any], defaults: dict[str, Any]) -> None:
-    """Mark a reply that filled in none of the fields: empty, prose, or cut-off JSON."""
-    for key, default in defaults.items():
-        value = result[key]
-        if (value.strip() if isinstance(value, str) else value) not in (default, None):
-            return
-    result["_cc_failed"] = True
+def _has_text(value: Any) -> bool:
+    if isinstance(value, list):
+        return any(_has_text(item) for item in value)
+    return bool(value.strip() if isinstance(value, str) else value)
+
+
+def _flag_failed_reply(result: dict[str, Any], *content_keys: str) -> None:
+    """Mark a reply with no text in the fields that make it a summary.
+
+    That is what an empty reply, prose, or cut-off JSON leaves.
+    """
+    if not any(_has_text(result[key]) for key in content_keys):
+        result["_cc_failed"] = True
 
 
 def extract_json_from_response(response: str) -> dict[str, Any]:
@@ -770,7 +776,7 @@ Return ONLY the JSON, no additional text."""
         if key not in result:
             result[key] = default
 
-    _flag_failed_reply(result, defaults)
+    _flag_failed_reply(result, "narrative", "accomplishments")
 
     return result
 
@@ -888,7 +894,7 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    _flag_failed_reply(result, defaults)
+    _flag_failed_reply(result, "narrative", "accomplishments")
 
     return result
 
@@ -991,7 +997,7 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    _flag_failed_reply(result, defaults)
+    _flag_failed_reply(result, "narrative", "top_accomplishments")
 
     return result
 
@@ -1066,7 +1072,7 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    _flag_failed_reply(result, defaults)
+    _flag_failed_reply(result, "narrative", "highlights")
 
     return result
 
@@ -1127,7 +1133,7 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    _flag_failed_reply(result, defaults)
+    _flag_failed_reply(result, "narrative", "highlights")
 
     return result
 
@@ -1232,6 +1238,6 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    _flag_failed_reply(result, defaults)
+    _flag_failed_reply(result, "month_narrative", "major_achievements")
 
     return result

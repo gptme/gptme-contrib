@@ -19,6 +19,8 @@ BAD_REPLIES = [
     '{"decisions": [{"topic": "t", "decision": "d"}], "narrative": "cut o',
     '```json\n["a"]\n```',
     '{"narrative": " ", "month_narrative": null, "accomplishments": null}',
+    # Fields that a weekly or monthly file does not keep, or that are no summary.
+    '{"weekly_insight": "i", "monthly_themes": ["t"], "themes": ["t"], "accomplishments": [""]}',
 ]
 
 
@@ -73,9 +75,17 @@ def test_failed_reply_keeps_the_saved_summary(workspace, monkeypatch, args, repl
     assert "no usable summary" in result.output
 
 
-def test_reply_without_a_narrative_is_still_saved(workspace, monkeypatch):
-    reply = '{"accomplishments": ["shipped it"]}'
+@pytest.mark.parametrize(
+    ("args", "field", "name"),
+    [
+        (["daily", "--date", "2026-12-22"], "accomplishments", "daily/2026-12-22"),
+        (["weekly", "--week", "2026-W52"], "top_accomplishments", "weekly/2026-W52"),
+        (["monthly", "--month", "2026-12"], "major_achievements", "monthly/2026-12"),
+    ],
+)
+def test_reply_without_a_narrative_is_still_saved(workspace, monkeypatch, args, field, name):
+    reply = json.dumps({field: ["shipped it"]})
     monkeypatch.setattr(cc_backend, "call_claude_code", lambda *a, **k: reply)
-    result = CliRunner().invoke(cli.cli, ["daily", "--date", "2026-12-22"])
+    result = CliRunner().invoke(cli.cli, args)
     assert result.exit_code == 0, result.output
-    assert "shipped it" in (workspace / "daily" / "2026-12-22.md").read_text()
+    assert "shipped it" in (workspace / f"{name}.md").read_text()
