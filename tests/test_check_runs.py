@@ -677,3 +677,12 @@ def test_latest_checks_tells_a_default_name_from_a_spelled_out_one() -> None:
         kept = latest_checks([*order, _job("Test (3.12)", "SUCCESS", 2)])
         assert test in kept
         assert exact not in kept
+
+
+def test_latest_checks_keeps_a_plain_job_beside_a_matrix_that_changed() -> None:
+    # The matrix is built per run: "test (a)" before, "test (b)" now. The cancelled
+    # "test" is the job that sums them up, and the newer run has not started it yet.
+    total = _job("test", "CANCELLED", 1)
+    runs = [total, _job("test (a)", "SUCCESS", 1), _job("test (b)", "SUCCESS", 2)]
+    assert total in latest_checks(runs)
+    assert total not in latest_checks([*runs, _job("test", "SUCCESS", 2)])

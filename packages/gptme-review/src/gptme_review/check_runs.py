@@ -271,6 +271,13 @@ def _drop_replaced_matrix_shells(
             return False
         workflow = str(check.get("workflowName") or "")
         own = jobs[workflow, run]
+        name = str(check["name"])
+        if "${{" not in name:
+            # ``test`` beside ``test (a)`` in one run is a job of its own, not a matrix
+            # that never got its names: a newer ``test (b)`` says nothing about it.
+            default = _matrix_job_names(name)
+            if default and any(default.fullmatch(other) for other in own):
+                return False
         return any(
             check["name"] in _started_matrix_jobs(own, there - own)
             for (other, newer), there in jobs.items()
