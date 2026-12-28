@@ -645,6 +645,19 @@ class SessionStore:
             emitted_indices: set[int] = set()
             out_lines: list[str] = []
             taken_ids: set[str] = set()
+            # Fast path for small upserts (e.g. single-record grade updates):
+            # untouched rows that cannot match any target session_id and are
+            # not id-less pass through verbatim without JSON decode/encode.
+            fast_target_ids: tuple[str, ...] = ()
+            if 0 < len(by_id) <= 64 and all(
+                tid
+                and tid.isascii()
+                and '"' not in tid
+                and "\\" not in tid
+                and not tid.startswith("noid-")
+                for tid in by_id
+            ):
+                fast_target_ids = tuple(by_id)
 
             if self.path.exists():
                 with open(
@@ -654,6 +667,20 @@ class SessionStore:
                     newline="",
                 ) as f:
                     for raw in f:
+                        if (
+                            fast_target_ids
+                            and '"session_id"' in raw
+                            and '"noid-' not in raw
+                            and '"session_id": ""' not in raw
+                            and '"session_id":""' not in raw
+                            and '"session_id": null' not in raw
+                            and '"session_id":null' not in raw
+                            and not any(tid in raw for tid in fast_target_ids)
+                        ):
+                            if not raw.strip():
+                                continue
+                            out_lines.append(raw if raw.endswith("\n") else raw + "\n")
+                            continue
                         line = raw.strip()
                         if not line:
                             continue
