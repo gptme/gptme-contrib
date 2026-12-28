@@ -161,7 +161,8 @@ def slow_searches(
     """Whole-tree ``find``/``du``/``grep -r``/``rg --files`` over 30 s.
 
     Timed to the real end, also when the harness moved the command to the
-    background. The whole command is timed, so a command that also does other
+    background. If nothing in the transcript says when that was, the session's
+    end stands in, so ``seconds`` can be far too high there. The whole command is timed, so a command that also does other
     work counts in full: an upper limit. Any ``du`` or ``find -L`` counts,
     whatever the folder. ``None`` for harnesses that never say when a command
     ended.
@@ -263,6 +264,8 @@ def minutes_left(
 # 3. blocked waiting
 
 _SLEEP = re.compile(_PRE + r"sleep\s+(\d+)")
+_SLEEP_LENGTH = re.compile(r"\bsleep\s+(\d+(?:\.\d+)?)([smhd]?)\b")
+_UNIT_SECONDS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 _PYSLEEP = re.compile(r"time\.sleep\(|asyncio\.sleep\(")
 _WATCH = re.compile(
     _PRE
@@ -342,7 +345,7 @@ def _asked(m: NormalizedMessage) -> float:
     i = m.tool_input if isinstance(m.tool_input, dict) else {}
     if i.get("duration_ms"):
         return int(i["duration_ms"]) / 1000
-    return float(sum(int(x) for x in re.findall(r"\bsleep\s+(\d+)", s)))
+    return sum(float(n) * _UNIT_SECONDS[unit] for n, unit in _SLEEP_LENGTH.findall(s))
 
 
 def blocked_waiting(messages: list[NormalizedMessage]) -> dict[str, Any]:

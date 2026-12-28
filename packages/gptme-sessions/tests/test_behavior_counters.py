@@ -156,6 +156,8 @@ def _call(command: str, n: int, at: str) -> NormalizedMessage:
     ("command", "end", "blocked"),
     [
         ("for f in a b; do echo $f; done; sleep 5; pytest", "2026-01-01T00:10:00Z", 5),
+        ("sleep 1m; pytest", "2026-01-01T00:10:00Z", 60),
+        ("sleep 2.5 && sleep 1.5s; pytest", "2026-01-01T00:10:00Z", 4),
         (
             "while true; do for x in a b; do echo $x; done; sleep 30; done",
             "2026-01-01T00:05:00Z",
@@ -163,7 +165,7 @@ def _call(command: str, n: int, at: str) -> NormalizedMessage:
         ),
     ],
 )
-def test_waiting_time_of_a_command_with_a_loop(command: str, end: str, blocked: int) -> None:
+def test_waiting_time_of_a_command(command: str, end: str, blocked: int) -> None:
     result = NormalizedMessage(
         role="tool_result", content="", timestamp=end, tool_result="ok", tool_call_id="c0"
     )
