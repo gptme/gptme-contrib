@@ -844,7 +844,7 @@ def _format_age(days: int | None) -> str:
 
 
 def _assignees(value: object) -> str:
-    """``assigned_to`` as text; a list of people becomes "bob, alice"."""
+    """``assigned_to`` as text; a list of people is joined with ", "."""
     if isinstance(value, list):
         return ", ".join(str(v) for v in value if v)
     return str(value or "")
