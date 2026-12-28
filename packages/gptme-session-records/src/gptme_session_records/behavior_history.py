@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from gptme_sessions.compressed import DecompressorUnavailable, open_session_text
-from gptme_sessions.config import load_config
+from gptme_sessions.config import BehaviorConfig, load_config
 from gptme_sessions.transcript import read_transcript
 
 from .behavior_counters import VERSIONS, BehaviorCounts, BehaviorSettings, count_messages
@@ -228,9 +228,10 @@ def harness_version(path: Path) -> str | None:
     return None
 
 
-def configured_settings() -> BehaviorSettings:
+def configured_settings(config: BehaviorConfig | None = None) -> BehaviorSettings:
     """The agent's own deadline phrase and queue commands from the config file."""
-    config = load_config().behavior
+    if config is None:
+        config = load_config().behavior
     own = {
         "deadline_pattern": config.deadline_pattern,
         "queue_pattern": config.queue_pattern,
@@ -243,11 +244,16 @@ def count_record(
     settings: BehaviorSettings | None = None,
     locate: Callable[[SessionRecord], Path | None] = recorded_path,
 ) -> BehaviorRow | None:
-    """Count a record's transcript. ``None`` when it has none to read.
+    """Count a record's transcript. ``None`` when disabled or it has none to read.
 
     An agent that moves old transcripts elsewhere passes its own ``locate``.
-    Without ``settings``, those of the config file apply.
+    Without ``settings``, those of the config file apply. Configuration errors
+    propagate; only transcript failures are treated as missing data.
     """
+    config = load_config().behavior
+    if not config.enabled:
+        return None
+    settings = settings or configured_settings(config)
     path = locate(record)
     if path is None:
         return None
@@ -257,7 +263,7 @@ def count_record(
             transcript.messages,
             record.harness or "unknown",
             path=path,
-            settings=settings or configured_settings(),
+            settings=settings,
             fallback_end=record.end_time,
         )
     except Exception as exc:  # a broken transcript must not fail the session hook
@@ -294,8 +300,13 @@ def backfill(
     """Count every record without a row, or with one from an older counter version
     or from before rows had a start time.
 
-    Returns ``(written, no_transcript)``.
+    Returns ``(written, no_transcript)``, or ``(0, 0)`` when disabled.
+    Invalid configuration raises before any rows are counted or written.
     """
+    config = load_config().behavior
+    if not config.enabled:
+        return 0, 0
+    settings = settings or configured_settings(config)
     have = history.current()
     rows: list[BehaviorRow] = []
     missing = 0

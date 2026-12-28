@@ -363,3 +363,49 @@ def test_an_agent_sets_its_own_phrases_and_can_switch_rows_off(
         config.write_text(text + "[behavior]\nenabled = false\n")
         _write_behavior_row(store, record)
         assert not store.behavior_history().path.exists()
+
+
+@pytest.mark.parametrize("caller", ["count_record", "backfill"])
+@pytest.mark.parametrize("settings", [None, BehaviorSettings()])
+@pytest.mark.parametrize(
+    "invalid", ["[[roots]]\n", "typo = true\n", "[behavior]\nenabled = 'no'\n"]
+)
+def test_behavior_config_errors_are_not_missing_transcripts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+    settings: BehaviorSettings | None,
+    invalid: str,
+) -> None:
+    from gptme_sessions.config import ConfigError
+
+    config = tmp_path / "config.toml"
+    monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(config))
+    config.write_text(invalid)
+    record = _record("a", CASES / "search-slow.jsonl")
+    history = BehaviorHistory(tmp_path / "sessions")
+    with pytest.raises(ConfigError, match="config.toml"):
+        if caller == "backfill":
+            backfill([record], history, settings=settings)
+        else:
+            count_record(record, settings=settings)
+    assert not history.path.exists()
+
+
+@pytest.mark.parametrize("settings", [None, BehaviorSettings()])
+def test_backfill_and_direct_count_respect_behavior_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: BehaviorSettings | None
+) -> None:
+    config = tmp_path / "config.toml"
+    monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(config))
+    record = _record("a", CASES / "search-slow.jsonl")
+    missing = _record("gone", tmp_path / "missing.jsonl")
+    history = BehaviorHistory(tmp_path / "sessions")
+
+    # The same inputs write a row by default, but none after opting out.
+    assert backfill([record, missing], history, settings=settings) == (1, 1)
+    history.path.unlink()
+    config.write_text("[behavior]\nenabled = false\n")
+    assert count_record(record, settings=settings) is None
+    assert backfill([record, missing], history, settings=settings) == (0, 0)
+    assert not history.path.exists()
