@@ -935,7 +935,8 @@ class Follower:
         none was left to pair with, it was reported already (a slow command), or
         it never happened (a refusal hidden by ``| tail``). A push may go to a
         URL that has no reflog, so it is dropped only for the one receipt of its
-        own ref or remote, and never when neither is known.
+        own ref or remote (one of each ref if it names several), and never when
+        neither is known.
         """
         assert self.git is not None
         if e.detail.get("sha"):
@@ -955,9 +956,13 @@ class Follower:
             and item[4]
             and (refs & item[5] if refs else any(r.startswith(f"{remote}/") for r in item[5]))
         ]
-        if len(receipts) != 1:
+        # A quiet push of several branches names them all: one receipt for each
+        # accounts for the whole push.
+        named = sorted(ref for item in receipts for ref in item[5])
+        if not receipts or (len(receipts) > 1 and named != sorted(refs)):
             return False
-        self._git_emitted.remove(receipts[0])
+        for receipt in receipts:
+            self._git_emitted.remove(receipt)
         return True
 
     def _same_tip(self, common: Path, e: AgentEvent, shell: AgentEvent) -> bool:
