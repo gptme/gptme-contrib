@@ -161,10 +161,13 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
     # That holds for its own run of changed lines, and after a run that leaves a
     # string open on one side only. With both kinds of quotes, one may be text
     # inside the other, so counting doesn't tell. The same goes for a line whose
-    # quotes may be text in a literal.
+    # quotes may be text in a literal. A hunk that leaves a string open at its end
+    # moved one that began or ends outside it, where no run shows it.
     changed = "".join(line for line in lines if line[:1] in ("+", "-"))
-    both_kinds = ('"""' in changed and "'''" in changed) or any(
-        map(_quotes_are_unclear, lines)
+    both_kinds = (
+        ('"""' in changed and "'''" in changed)
+        or any(map(_quotes_are_unclear, lines))
+        or sum(map(_moves_a_string_end, lines)) % 2 == 1
     )
     string_moved = both_kinds
     run_string_ends = 0
