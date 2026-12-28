@@ -58,7 +58,7 @@ from gptmail.agent_hosts import (
     entry_key,
     for_this_host,
     is_own_message,
-    is_self_entry,
+    peer_entries,
     require_known_host,
     require_own_host,
     route,
@@ -1101,9 +1101,7 @@ def _fleet_pending_rows(
     rows = _outbox_rows_for_recipient(mailboxes, recipient=recipient, self_name=self_name)
     if not fleet:
         return rows
-    for agent_name, agent in agents.items():
-        if is_self_entry(agent_name, self_name):
-            continue
+    for agent_name, agent in peer_entries(agents, self_name).items():
         # Receive-only and pull-only peers expose no outbox to read over SSH:
         # anything they owe us arrives as a pushed message in our own inbox.
         if agent.get("delivery") in ("pull-only", "receive-only"):
@@ -2197,9 +2195,7 @@ def pull(
     if dry_run and not json_output:
         click.echo("[dry-run] Listing candidates only; message binding is not verified.")
 
-    for agent_name, agent_cfg in agents.items():
-        if is_self_entry(agent_name, self_name):
-            continue
+    for agent_name, agent_cfg in peer_entries(agents, self_name).items():
         # Skip pull-only agents (no inbound SSH) and receive-only peers: the
         # forced command exposes no shell, so fetching from their outbox is not
         # possible. Replies from them arrive pushed into our own inbox instead.
@@ -2474,7 +2470,7 @@ def watch(
             click.echo(f"Warning: unknown agent '{u}' in --from, skipping.", err=True)
         watch_agents = {n: agents[n] for n in names if n in agents}
     else:
-        watch_agents = {k: v for k, v in agents.items() if not is_self_entry(k, recipient)}
+        watch_agents = peer_entries(agents, recipient)
 
     # Exclude pull-only agents (no inbound SSH), receive-only peers (no shell to
     # read their outbox) and incompletely configured agents (no SSH).

@@ -46,6 +46,20 @@ def is_self_entry(key: str, self_name: str) -> bool:
     return not host or own is None or host == own
 
 
+def peer_entries(agents: Agents, self_name: str) -> Agents:
+    """Every other mailbox to poll, once: a machine's entry is dropped when the
+    agent's plain entry already reaches the same workspace."""
+    peers = {key: cfg for key, cfg in agents.items() if not is_self_entry(key, self_name)}
+
+    def same_as_plain(key: str) -> bool:
+        plain = peers.get(base_name(key)) if "@" in key else None
+        if plain is None or not plain.get("ssh"):
+            return False
+        return all(plain.get(field) == peers[key].get(field) for field in ("ssh", "workspace"))
+
+    return {key: cfg for key, cfg in peers.items() if not same_as_plain(key)}
+
+
 def is_own_message(meta: dict[str, Any], self_name: str) -> bool:
     """Whether this agent sent ``meta`` from this machine.
 

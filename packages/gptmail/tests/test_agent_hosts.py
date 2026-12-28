@@ -311,3 +311,28 @@ def test_reply_error_prints_a_peers_host_on_one_line(fleet: Fleet) -> None:
     assert result.exit_code == 1
     assert len(result.output.strip().splitlines()) == 1
     assert "\x1b" not in result.output
+
+
+def test_a_home_entry_on_a_listed_machine_is_polled_once(fleet: Fleet) -> None:
+    fleet.registry["erbot"] = fleet.registry["erbot@laptop"]
+    fleet.write_registry()
+    polled: list[str] = []
+
+    def rows(name: str, *_args, **_kwargs) -> list[dict]:
+        polled.append(name)
+        return []
+
+    fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", rows)
+    commands = (
+        ("pull", "--dry-run"),
+        ("pending", "--for", "bob", "--fleet"),
+        ("watch", "--timeout", "0.05s", "--interval", "1"),
+    )
+    for command in commands:
+        polled.clear()
+        fleet.on("bob", *command)
+        assert sorted(set(polled)) == ["erbot", "erbot@workstation"], command
+        # From the agent's other machine, the home entry is self and the machine entry a peer.
+        polled.clear()
+        fleet.on("workstation", *command)
+        assert sorted(set(polled)) == ["bob", "erbot@laptop"], command
