@@ -1981,6 +1981,10 @@ def _pulled_binding_error(path: Path, *, peer: str, recipient: str) -> str | Non
     targets = to if isinstance(to, list) else [to]
     if recipient.strip().lower() not in {str(t or "").strip().lower() for t in targets}:
         return f"'to' does not name {recipient!r}"
+    to_host = str(meta.get("to_host") or "").strip().lower()
+    own = current_host()
+    if to_host and own is not None and to_host != own:
+        return f"'to_host' is {to_host!r}, not this machine"
     return None
 
 

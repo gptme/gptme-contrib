@@ -213,6 +213,15 @@ def test_pull_from_own_other_machine_checks_its_host(fleet: Fleet, tmp_path: Pat
     assert "from_host" in str(check(message, peer="erbot@laptop", recipient="erbot"))
 
 
+def test_pulled_file_for_another_machine_is_refused(fleet: Fleet, tmp_path: Path) -> None:
+    message = tmp_path / "m.md"
+    message.write_text("---\nfrom: bob\nto: erbot\nto_host: workstation\nsubject: s\n---\n\nb\n")
+    fleet.monkeypatch.setenv("GPTMAIL_HOST", "laptop")
+    refusal = agent_cli._pulled_binding_error(message, peer="bob", recipient="erbot")
+    assert refusal is not None
+    assert "to_host" in refusal
+
+
 def test_receive_binds_a_key_to_one_machine() -> None:
     raw = "---\nfrom: erbot\nto: bob\nfrom_host: laptop\nsubject: s\n---\n\nbody\n"
     assert validate_message(raw, expected_sender="erbot", expected_host="laptop")
