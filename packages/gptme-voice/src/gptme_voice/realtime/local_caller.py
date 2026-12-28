@@ -2,7 +2,9 @@
 
 import json
 
-_MAX_CLIENT_CONTEXT_CHARS = 1000
+# It travels in the URL, where one character can take 12 bytes and servers stop
+# reading at 8 KB. The client cuts it too, or a long note would block the call.
+MAX_CLIENT_CONTEXT_CHARS = 500
 
 
 def client_context_from(websocket) -> str:
@@ -12,7 +14,7 @@ def client_context_from(websocket) -> str:
     if not isinstance(value, str):
         return ""
     printable = "".join(c if c.isprintable() else " " for c in value)
-    return " ".join(printable.split())[:_MAX_CLIENT_CONTEXT_CHARS].rstrip()
+    return " ".join(printable.split())[:MAX_CLIENT_CONTEXT_CHARS].rstrip()
 
 
 def build_local_call_instructions(context: str) -> str:

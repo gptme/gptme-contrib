@@ -29,11 +29,16 @@ except ImportError:
 import click
 import websockets
 
+from gptme_voice.realtime.local_caller import MAX_CLIENT_CONTEXT_CHARS
+
 
 def _with_context(server_url: str, context: str) -> str:
     """Add a note for the agent to the server URL."""
     parts = urlsplit(server_url)
-    query = [*parse_qsl(parts.query, keep_blank_values=True), ("context", context)]
+    query = [
+        *parse_qsl(parts.query, keep_blank_values=True),
+        ("context", context[:MAX_CLIENT_CONTEXT_CHARS]),
+    ]
     return urlunsplit(parts._replace(query=urlencode(query)))
 
 
