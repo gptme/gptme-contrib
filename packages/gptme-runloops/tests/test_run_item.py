@@ -952,6 +952,7 @@ def test_a_denied_claim_does_not_suppress_an_agent_message(
     """The claim holder never saw the message, so the next cycle must re-send it."""
     types = ["agent_msg_reply", "pr_update"] if mail else ["pr_update"]
     monkeypatch.delenv("PM_SLOT_KEY", raising=False)
+    monkeypatch.delenv("PM_MAX_REDELIVERY_ATTEMPTS", raising=False)
     name = "thread-7" if slot_key else "1234"
     marker = cooldown_dir / f"gptme-gptme-contrib-{name}.event"
     marker.write_text("fingerprint")
