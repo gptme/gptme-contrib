@@ -89,11 +89,24 @@ def _external_bases(
     if key in active:  # inheritance cycle through local classes
         return False
     result = False
-    for base in filter(None, map(_base_name, owner.bases)):
+    for expression in owner.bases:
+        base = _base_name(expression)
+        if not base:
+            continue
         if base == owner.name:
-            # ``class Formatter(logging.Formatter)``: a class cannot subclass itself,
-            # so the base is the external class of the same name.
-            result = True
+            # An unqualified name can refer to an earlier local definition;
+            # a qualified name such as logging.Formatter is not this class.
+            previous = [
+                entry
+                for entry in classes[base]
+                if entry[0] == rel and entry[1].lineno < owner.lineno
+            ]
+            if isinstance(expression, ast.Name) and previous:
+                if len(previous) == 1:
+                    base_rel, base_class = previous[0]
+                    result = _external_bases(base_class, base_rel, classes, cache, active | {key})
+            else:
+                result = True
         elif base in classes:
             matches = classes[base]
             local = [entry for entry in matches if entry[0] == rel]

@@ -228,6 +228,23 @@ def test_same_named_definitions_in_one_file_have_separate_cache_entries(tmp_path
     assert report["skipped"]["external_override"] == 1
 
 
+def test_redefined_class_can_inherit_its_previous_local_definition(tmp_path: Path) -> None:
+    root = _repo(
+        tmp_path,
+        {
+            "a.py": (
+                "class Formatter:\n"
+                "    def dead_base(self): pass\n"
+                "class Formatter(Formatter):\n"
+                "    def dead_sub(self): pass\n"
+            ),
+        },
+    )
+    report = scan(root)
+    assert {c["name"] for c in report["candidates"]} == {"dead_base", "dead_sub"}
+    assert report["skipped"]["external_override"] == 0
+
+
 def test_indirect_plain_and_cyclic_bases_stay_reportable(tmp_path: Path) -> None:
     source = """
 class Plain(object):
