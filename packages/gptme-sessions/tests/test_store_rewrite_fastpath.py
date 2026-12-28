@@ -102,3 +102,25 @@ def test_rewrite_fast_path_sees_escaped_duplicate_session_id_key(tmp_path: Path)
     rows = [json.loads(line) for line in store.path.read_text().splitlines()]
     assert [r["session_id"] for r in rows] == ["target"]
     assert rows[0]["outcome"] == "productive"
+
+
+def test_rewrite_fast_path_persists_id_when_duplicate_session_id_is_falsy(tmp_path: Path) -> None:
+    """A later duplicate ``session_id`` of null/"" makes the row id-less: derive and persist."""
+    import json
+
+    store = SessionStore(sessions_dir=tmp_path, sessions_file="session-records.jsonl")
+    store.append(SessionRecord(session_id="target", harness="claude-code", model="m"))
+    with open(store.path, "a", encoding="utf-8") as f:
+        f.write(
+            '{"session_id": "abc", "session_id": null, "timestamp": "2026-01-01T00:00:00+00:00"}\n'
+        )
+        f.write(
+            '{"session_id": "abd", "session_id": "", "timestamp": "2026-01-02T00:00:00+00:00"}\n'
+        )
+
+    store.rewrite([SessionRecord(session_id="target", harness="claude-code", model="m")])
+
+    rows = [json.loads(line) for line in store.path.read_text().splitlines()]
+    for row in rows[1:]:
+        assert str(row["session_id"]).startswith("noid-")
+        assert row["session_id_derived"] is True
