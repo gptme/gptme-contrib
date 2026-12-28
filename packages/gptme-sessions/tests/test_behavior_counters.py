@@ -23,6 +23,7 @@ from gptme_session_records.behavior_history import (
     BehaviorHistory,
     BehaviorRow,
     backfill,
+    configured_settings,
     count_record,
     harness_version,
     one_per_session,
@@ -359,6 +360,8 @@ def test_an_agent_sets_its_own_phrases_and_can_switch_rows_off(
     assert backfill([record], history) == (1, 0)  # other phrases: counted again, once
     assert history.current()["a"].counters["minutes_left"]["minutes"] == 30
     assert backfill([record], history) == (0, 0)
+    config.write_text("[behavior]\nqueue_pattern = ''\n")  # matches every command
+    assert configured_settings().queue_pattern.pattern == ""
     config.write_text("")
     assert backfill([record], history) == (1, 0)
     assert history.current()["a"].counters["minutes_left"]["minutes"] is None

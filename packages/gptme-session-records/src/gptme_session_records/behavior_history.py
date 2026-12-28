@@ -242,7 +242,7 @@ def configured_settings(config: BehaviorConfig | None = None) -> BehaviorSetting
         "deadline_pattern": config.deadline_pattern,
         "queue_pattern": config.queue_pattern,
     }
-    return BehaviorSettings(**{k: re.compile(v) for k, v in own.items() if v})
+    return BehaviorSettings(**{k: re.compile(v) for k, v in own.items() if v is not None})
 
 
 def count_record(
