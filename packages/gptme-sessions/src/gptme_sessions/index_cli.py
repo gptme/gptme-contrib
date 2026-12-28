@@ -163,6 +163,17 @@ def index_command(
     click.echo(f"Index: {session_index.default_index_path()}")
 
 
+def _note_stale() -> None:
+    """Tell the user an older index answers, until a rebuild replaces it.
+
+    Call it before the query: a rebuild swapped in between then costs a needless
+    note, not a missing one.
+    """
+    note = session_index.stale_index_note()
+    if note:
+        click.echo(note, err=True)
+
+
 @click.command("read")
 @click.argument("ref")
 @click.option("--around", type=click.IntRange(min=0), default=None, help="Turn to center on")
@@ -202,9 +213,16 @@ def read_command(
     REF is a citation (<session_id>:<seq>) as printed by 'search', or a session
     id, id prefix, session-record id or transcript path.
     """
+    _note_stale()
     try:
         session_id, total, turns = session_index.read_turns(
-            ref, around=around, window=window, max_chars=max_chars, offset=offset, find=find
+            ref,
+            around=around,
+            window=window,
+            max_chars=max_chars,
+            offset=offset,
+            find=find,
+            allow_older=True,
         )
     except SessionIndexError as exc:
         raise click.ClickException(_safe(str(exc)))
@@ -277,8 +295,11 @@ def sql_command(query: str, limit: int, max_chars: int, as_json: bool) -> None:
         FROM turns_fts f JOIN turns t ON t.id = f.rowid
         WHERE turns_fts MATCH '"merge queue"' ORDER BY f.rank LIMIT 10
     """
+    _note_stale()
     try:
-        columns, rows, truncated = session_index.run_sql(query, limit=limit, max_chars=max_chars)
+        columns, rows, truncated = session_index.run_sql(
+            query, limit=limit, max_chars=max_chars, allow_older=True
+        )
     except SessionIndexError as exc:
         raise click.ClickException(str(exc))
     printed: list[list[Any]] = []
@@ -307,8 +328,9 @@ def sql_command(query: str, limit: int, max_chars: int, as_json: bool) -> None:
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
 def schema_command(as_json: bool) -> None:
     """Show the index tables, columns, row counts and sample rows."""
+    _note_stale()
     try:
-        tables = session_index.describe()
+        tables = session_index.describe(allow_older=True)
     except SessionIndexError as exc:
         raise click.ClickException(str(exc))
     for table in tables:
@@ -430,10 +452,13 @@ def refs_command(
 
     min_act = min_action.lower() if min_action else None
     since_iso = _parse_since(since)
+    _note_stale()
 
     if session_id is not None:
         try:
-            hits = session_index.refs_of(session_id, min_action=min_act, since=since_iso)
+            hits = session_index.refs_of(
+                session_id, min_action=min_act, since=since_iso, allow_older=True
+            )
         except SessionIndexError as exc:
             raise click.ClickException(_safe(str(exc)))
         if as_json:
@@ -472,6 +497,7 @@ def refs_command(
             head_branch=head_branch,
             kinds=chosen_kinds(kinds),
             subagents=subagents,
+            allow_older=True,
         )
         if use_gh:
             head = _gh_head_branch(parsed.repo, parsed.number)
@@ -485,6 +511,7 @@ def refs_command(
                     head_repo=head_repo,
                     kinds=chosen_kinds(kinds),
                     subagents=subagents,
+                    allow_older=True,
                 )
     except SessionIndexError as exc:
         raise click.ClickException(_safe(str(exc)))

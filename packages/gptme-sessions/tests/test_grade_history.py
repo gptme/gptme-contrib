@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,8 @@ from gptme_sessions.grade_history import (
 )
 from gptme_sessions.record import SessionRecord
 from gptme_sessions.store import SessionStore
+
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def _invoke(args: list[str], tmp_path: Path) -> tuple[int, str]:
@@ -88,12 +91,110 @@ def test_regrade_with_changed_extractor_keeps_old_and_new(tmp_path: Path, monkey
     assert "noop -> productive: 2" in out
 
 
+def test_regrade_keeps_both_transcript_grades_and_the_stored_grade(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _seed(tmp_path, 1)
+    recs = store.load_all()
+    # stored with commit evidence that a re-extraction does not have
+    recs[0].trajectory_grade = 0.65
+    recs[0].grades = {"productivity": 0.65}
+    store.rewrite(recs)
+
+    for version, grade in [("ext-v1", 0.8), ("ext-v2", 0.7), ("ext-v2", 0.7)]:
+        monkeypatch.setattr("gptme_sessions.record.extractor_version", lambda v=version: v)
+        monkeypatch.setattr(
+            "gptme_sessions.cli.extract_from_path",
+            lambda path, g=grade: {**_extract(False)(path), "grade": g},
+        )
+        rc, out = _invoke(["regrade", "--outcome", "all"], tmp_path)
+        assert rc == 0, out
+
+    rows = [e for e in store.grade_history().load() if e.dimension == "transcript_grade"]
+    assert [(e.producer_version, e.value) for e in rows] == [("ext-v1", 0.8), ("ext-v2", 0.7)]
+    [rec] = store.load_all()
+    assert (rec.trajectory_grade, rec.grades) == (0.65, {"productivity": 0.65})
+
+    rc, out = _invoke(
+        ["grades", "diff", "--dimension", "transcript_grade", "--from", "ext-v1", "--to", "ext-v2"],
+        tmp_path,
+    )
+    assert rc == 0, out
+    assert "1 of 1 sessions graded by both changed" in out
+
+
+def test_post_session_keeps_the_transcript_grade_beside_the_adjusted_one(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # importlib: the package exports a function under the module's name
+    module = importlib.import_module("gptme_session_records.post_session")
+
+    traj = tmp_path / "codex.jsonl"
+    traj.write_text("{}\n", encoding="utf-8")
+    sha = "a" * 40
+    signals = {
+        **_extract(True)(traj),
+        "git_commits": [f"docs: journal ({sha})"],
+        "deliverables": [f"docs: journal ({sha})"],
+        "tool_calls": {},
+        "error_count": 0,
+        "retry_count": 0,
+        "grade": 0.91,
+    }
+    monkeypatch.setattr(module, "extract_from_path", lambda path: signals)
+    store = SessionStore(sessions_dir=tmp_path)
+    module.post_session(
+        store=store,
+        harness="codex",
+        model="m",
+        trajectory_path=traj,
+        commit_files={sha: ["journal/a.md"]},
+        bookkeeping_path_prefixes=["journal/"],
+    )
+
+    values = {e.dimension: e.value for e in store.grade_history().load()}
+    assert values["transcript_grade"] == 0.91
+    assert values["productivity"] != 0.91
+    assert [r.trajectory_grade for r in store.load_all()] == [values["productivity"]]
+
+
 def test_regrade_at_same_version_adds_nothing(tmp_path: Path, monkeypatch) -> None:
     store = _seed(tmp_path, 2)
     _regrade_with(monkeypatch, tmp_path, "ext-v1", [True, False])
     before = store.grade_history().path.read_text()
     _regrade_with(monkeypatch, tmp_path, "ext-v1", [True, False])
     assert store.grade_history().path.read_text() == before
+
+
+@pytest.mark.parametrize("stored", ["noop", "unknown"])
+def test_sync_records_the_outcome_it_assigns(tmp_path: Path, monkeypatch, stored: str) -> None:
+    """A resumed or never-graded session must not keep an older row as current."""
+    store = SessionStore(sessions_dir=tmp_path)
+    traj = tmp_path / "pi.jsonl"
+    traj.write_bytes((FIXTURES / "pi" / "productive-codex.jsonl").read_bytes())
+    store.append(
+        SessionRecord(session_id="s0", harness="pi", outcome=stored, trajectory_path=str(traj))
+    )
+    store.grade_history().append(
+        [GradeEvent("s0", "outcome", "noop", "extractor", "ext-v1", at="2026-01-01T00:00:00+00:00")]
+    )
+    monkeypatch.setattr("gptme_sessions.record.extractor_version", lambda: "ext-v2")
+    monkeypatch.setattr("gptme_sessions.discovery.discover_pi_sessions", lambda start, end: [traj])
+    monkeypatch.setattr(
+        "gptme_sessions.cli.extract_from_path", lambda path, **_: _extract(True)(path)
+    )
+
+    for _ in range(2):  # the second sync finds nothing new
+        rc, out = _invoke(["sync", "--harness", "pi", "--signals"], tmp_path)
+        assert rc == 0, out
+
+    assert [r.outcome for r in store.load_all()] == ["productive"]
+    rows = store.grade_history().load()
+    assert [(e.producer_version, e.value) for e in rows] == [
+        ("ext-v1", "noop"),
+        ("ext-v2", "productive"),
+    ]
+    assert current(rows)[("s0", "outcome")].transcript_revision
 
 
 def test_dry_run_regrade_writes_no_history(tmp_path: Path, monkeypatch) -> None:
@@ -140,6 +241,33 @@ def test_pre_history_values_are_marked_unknown_not_guessed() -> None:
         ("outcome", "productive", "unknown"),
         ("productivity", 0.6, "unknown"),
     }
+
+
+@pytest.mark.parametrize("grades", [{}, {"productivity": 0.6}])
+def test_pre_history_productivity_does_not_guess_producer(grades: dict[str, float]) -> None:
+    rec = SessionRecord(session_id="old", harness="gptme", grades=grades, trajectory_grade=0.6)
+    (event,) = [e for e in with_unknown([], [rec]) if e.dimension == "productivity"]
+    assert event.value == 0.6
+    assert event.producer_version == "unknown"
+    assert event.producer_kind == "unknown"
+
+
+def test_first_productivity_regrade_keeps_prior_producer_unknown(tmp_path: Path) -> None:
+    store = SessionStore(sessions_dir=tmp_path)
+    rec = SessionRecord(session_id="old", harness="gptme", grades={"productivity": 0.4})
+    store.append(rec)
+    rec.set_productivity_grade(0.9)
+    store.rewrite([rec])
+
+    prior, computed = store.grade_history().load()
+    assert (prior.value, prior.producer_kind, prior.producer_version) == (
+        0.4,
+        "unknown",
+        "unknown",
+    )
+    assert (computed.value, computed.producer_kind) == (0.9, "extractor")
+    assert computed.producer_version.startswith("signals-")
+    assert with_unknown([prior, computed], store.load_all()) == [prior, computed]
 
 
 def test_mixed_versions_are_named() -> None:

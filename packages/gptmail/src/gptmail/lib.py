@@ -525,6 +525,10 @@ def _part_text(part: EmailMessage) -> str:
         return str(payload or "")
 
 
+class MsmtpUnavailableError(RuntimeError):
+    """msmtp is missing or does not run, so no mail can be sent."""
+
+
 class ReplyStateError(ValueError):
     """The reply tracker could not be read, so no mail can be called handled."""
 
@@ -1453,7 +1457,10 @@ class AgentEmail:
 
             # Validate msmtp is available before trying to send
             if not self._validate_msmtp_config():
-                raise RuntimeError("msmtp is not properly installed or configured")
+                raise MsmtpUnavailableError(
+                    "msmtp is not installed or does not run. gptmail sends mail through it: "
+                    "install msmtp and set up an account in ~/.msmtprc."
+                )
 
             # Detect if body is already HTML (e.g. from a script that
             # generates HTML directly). If so, send as simple text/html

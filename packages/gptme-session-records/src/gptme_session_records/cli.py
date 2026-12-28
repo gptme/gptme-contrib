@@ -17,6 +17,7 @@ from typing import Any, TextIO, cast
 
 import click
 
+from gptme_sessions.compressed import other_form
 from gptme_sessions.discovery import (
     ROOT_ENV_HELP,
     discover_harness_sessions,
@@ -90,6 +91,7 @@ from .store import (
     compute_run_analytics,
     format_run_analytics,
     format_stats,
+    window_start,
 )
 
 logger = logging.getLogger(__name__)
@@ -207,7 +209,9 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
     changed = False
 
     if record.outcome == "unknown" and "outcome" not in record.annotated_fields:
-        record.outcome = "productive" if result.get("productive") else "noop"
+        outcome = "productive" if result.get("productive") else "noop"
+        record.record_outcome(outcome)
+        record.outcome = outcome
         changed = True
     changed |= _assign_extracted_if_missing(
         record, "duration_seconds", int(result.get("session_duration_s") or 0)
@@ -273,6 +277,7 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         and record.outcome in ("unknown", "noop")
     ):
         if record.outcome != "productive":
+            record.record_outcome("productive")
             record.outcome = "productive"
             changed = True
 
@@ -1353,7 +1358,8 @@ def runs(ctx: click.Context, since: str, as_json: bool, non_worthwhile: tuple[st
         # window before pair collapsing: a worker inside the window whose
         # controller started earlier would otherwise be dropped here and its
         # kept controller filtered out, silently omitting the session.
-        rows = load_session_rows_all([*store.archive_paths(), store.path], session_ids=ids)
+        archives = store.archive_paths(window_start(since_days))
+        rows = load_session_rows_all([*archives, store.path], session_ids=ids)
         analytics["class_share"] = class_share(rows, non_worthwhile)
     if as_json:
         click.echo(json.dumps(analytics, indent=2))
@@ -2560,6 +2566,15 @@ def sync(
     # Warn when a large number of new sessions would be imported.
     # This catches accidental wide-window syncs (e.g. --since 90d) that inflate stats.
     discovered_paths = {_normalize_session_path(entry["path"]) for entry in discovered}
+    # Codex compresses a rollout, or writes the plain one again: the same session, so its
+    # record moves. Discovery never returns both forms.
+    moved_paths: set[str] = set()
+    for path_str in discovered_paths - existing_by_path.keys():
+        moved = existing_by_path.get(other_form(path_str))
+        if moved is not None:
+            moved.trajectory_path = path_str
+            existing_by_path[path_str] = moved
+            moved_paths.add(path_str)
     new_count_estimate = len(discovered_paths - existing_by_path.keys())
     if not dry_run and new_count_estimate > 100:
         window_warn = _fmt_since(since_days)
@@ -2590,7 +2605,7 @@ def sync(
                 except TrajectoryIdentityError as exc:
                     click.echo(f"  skipping {existing.session_id}: {exc}", err=True)
                     continue
-            needs_update = False
+            needs_update = path_str in moved_paths
             signal_extraction_failed = False
 
             # Update model if it was previously unknown and we now know it.
@@ -2889,7 +2904,9 @@ def regrade(
 
     Process-level outcomes (``failed``, ``violated_policy``) are never
     overwritten — the extractor cannot reconstruct them from a trajectory.
-    A stored ``trajectory_grade`` is not changed either, despite the name.
+    A stored ``trajectory_grade`` is not changed either, despite the name: it
+    can use evidence the transcript lacks. The new grade from the transcript
+    alone is kept in the grade history as ``transcript_grade``.
     Records whose transcript is missing (including after pruning) are skipped
     without changing their outcome or other stored fields.
 
@@ -2966,6 +2983,8 @@ def regrade(
             # Operator-annotated and process outcomes are not the extractor's
             # verdict, so they are not recorded under its version.
             rec.record_outcome(new_outcome)
+        if not dry_run:
+            rec.record_transcript_grade(result)
 
         if rec.outcome != new_outcome:
             if dry_run:
@@ -4158,7 +4177,9 @@ def _grade_events(ctx: click.Context):
 
 @grades_group.command("show")
 @click.argument("session_id", required=False)
-@click.option("--dimension", default=None, help="outcome, productivity or alignment")
+@click.option(
+    "--dimension", default=None, help="outcome, transcript_grade, productivity or alignment"
+)
 @click.option("--version", default=None, help="Only rows produced by this grader version")
 @click.option("--current", "only_current", is_flag=True, help="Only the current row per session")
 @click.option("--json", "as_json", is_flag=True)
@@ -4214,7 +4235,7 @@ def grades_versions(ctx: click.Context) -> None:
     "--dimension",
     default="outcome",
     show_default=True,
-    help="outcome, productivity or alignment",
+    help="outcome, transcript_grade, productivity or alignment",
 )
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_context

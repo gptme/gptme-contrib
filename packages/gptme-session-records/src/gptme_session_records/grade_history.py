@@ -39,6 +39,11 @@ KIND_UNKNOWN = "unknown"  # a stored value whose producer is not known
 DIM_OUTCOME = "outcome"
 DIM_PRODUCTIVITY = "productivity"
 DIM_ALIGNMENT = "alignment"
+# The extractor's grade from the transcript alone. The stored productivity can
+# also use evidence the transcript lacks (commit ownership, bookkeeping paths),
+# so a later re-extraction is comparable with this, not with that. History
+# only: no record field holds it.
+DIM_TRANSCRIPT_GRADE = "transcript_grade"
 
 # Process-level outcomes that trajectory extraction cannot reconstruct.
 # post_session() sets these from exit_code / policy checks, which outrank
@@ -160,7 +165,9 @@ class GradeHistory:
                     session_id=event.session_id,
                     dimension=event.dimension,
                     value=event.prior,
-                    producer_kind=event.producer_kind,
+                    producer_kind=(
+                        KIND_UNKNOWN if event.dimension == DIM_PRODUCTIVITY else event.producer_kind
+                    ),
                     at="1970-01-01T00:00:00+00:00",
                 )
                 seen.append(before)
@@ -232,7 +239,7 @@ def with_unknown(events: list[GradeEvent], records: Iterable[Any]) -> list[Grade
             (
                 DIM_PRODUCTIVITY,
                 rec.grades.get(DIM_PRODUCTIVITY, rec.trajectory_grade),
-                KIND_EXTRACTOR,
+                KIND_UNKNOWN,
             ),
             (DIM_ALIGNMENT, rec.grades.get(DIM_ALIGNMENT, rec.llm_judge_score), KIND_JUDGE),
         ]
@@ -327,6 +334,28 @@ def mixed_versions_note(events: Iterable[GradeEvent], dimension: str) -> str | N
         return None
     parts = ", ".join(f"{v} ({n})" for v, n in sorted(counts.items()))
     return f"mixes {len(counts)} {dimension} grader versions: {parts}"
+
+
+def averaged_grades_note(
+    events: Iterable[GradeEvent], graded: Iterable[tuple[str, str]]
+) -> str | None:
+    """A one-line warning when an average takes in more than one grader.
+
+    ``graded`` holds the ``(session_id, dimension)`` pair each averaged value
+    came from. The judge's alignment and the extractor's productivity are
+    different measures, so they count as different graders, as do two versions
+    of one grader. ``None`` when every averaged value has the same producer.
+    """
+    held = current(events)
+    counts: dict[str, int] = defaultdict(int)
+    for key in graded:
+        event = held.get(key)
+        version = event.producer_version if event else UNKNOWN_VERSION
+        counts[f"{key[1]} {version}"] += 1
+    if len(counts) <= 1:
+        return None
+    parts = ", ".join(f"{label} ({n})" for label, n in sorted(counts.items()))
+    return f"averages {len(counts)} graders: {parts}"
 
 
 def select_version(events: Iterable[GradeEvent], version: str) -> list[GradeEvent]:

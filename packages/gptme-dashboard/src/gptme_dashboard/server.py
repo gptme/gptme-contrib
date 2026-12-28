@@ -46,6 +46,11 @@ except ImportError:
         _tomllib = None  # type: ignore[assignment]
 
 
+# systemd states of a unit with something running. A oneshot unit, such as a timer's
+# agent session, is "activating" for its whole run.
+_LIVE_STATES = frozenset({"active", "reloading", "activating", "deactivating"})
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Block all HTTP redirects to prevent SSRF via open redirects."""
 
@@ -152,7 +157,10 @@ def _fetch_agent_card(agent: "dict[str, str]") -> "dict[str, Any]":
     if isinstance(services_data, dict):
         svcs = services_data.get("services") or []
         card["running_services"] = [
-            s["name"] for s in svcs if isinstance(s, dict) and s.get("active") and "name" in s
+            s["name"]
+            for s in svcs
+            # /api/services sends systemd's word for the state, e.g. "failed"
+            if isinstance(s, dict) and s.get("active") in _LIVE_STATES and "name" in s
         ]
     else:
         card["running_services"] = None
@@ -161,7 +169,7 @@ def _fetch_agent_card(agent: "dict[str, str]") -> "dict[str, Any]":
         sessions = sessions_data.get("sessions")
         sessions = sessions if isinstance(sessions, list) else []
         first = sessions[0] if sessions else None
-        card["last_session"] = first.get("date") if isinstance(first, dict) else None
+        card["last_session"] = first.get("timestamp") if isinstance(first, dict) else None
     else:
         card["last_session"] = None
 
@@ -242,7 +250,7 @@ def _scan_gptme_logs_basic(ws: Path, days: int = 30) -> list[dict[str, Any]]:
 
         sessions.append(
             {
-                "date": session_dir.name[:10] + "T00:00:00",
+                "date": session_dir.name[:10],  # the folder name has no time
                 "harness": "gptme",
                 "model": "",
                 "category": "",
@@ -374,6 +382,7 @@ def create_app(
         )
 
     from . import generate as _gen_mod
+    from .session_filter import filter_records, session_period
     from .generate import (
         _parse_toml,
         detect_submodules,
@@ -475,7 +484,9 @@ def create_app(
           but the query raised an exception — callers with a secondary fallback
           (e.g. journal scan) should use it rather than returning zeros.
 
-        ``days=None`` means no time filter (load all records).
+        ``days=None`` means no time filter, but archived records are left out:
+        reading every archive of a large store takes many seconds and gigabytes.
+        ``days>0`` reads archives too.
         ``days=0`` is treated as the default window (30 days) to stay consistent
         with the scan_recent_sessions fallback path.
         ``days>0`` filters to the last N days.
@@ -539,6 +550,12 @@ def create_app(
 
     @app.route("/api/sessions/stats")
     def api_session_stats() -> Any:
+        """Session totals.
+
+        ``period`` says what they cover: ``{"days": N}`` for the last N days,
+        ``{"oldest": TIMESTAMP}`` when archived sessions are left out (the time of
+        the oldest session counted), or null for every session.
+        """
         ws = Path(app.config["WORKSPACE"])
         try:
             days = request.args.get("days", type=int)
@@ -547,12 +564,14 @@ def create_app(
             store_result = _load_sessions_from_store(ws, days)
             if store_result is not None and not isinstance(store_result, _StoreBroken):
                 records, store = store_result
-                return jsonify(store.stats(records))
+                period = session_period(days, records, store)
+                return jsonify({**store.stats(records), "period": period})
 
             # Fallback: scan actual session logs
-            scanned = _get_scanned_sessions(ws, days if days and days > 0 else 30)
+            scan_days = days if days and days > 0 else 30
+            scanned = _get_scanned_sessions(ws, scan_days)
             if not scanned:
-                return jsonify({"total": 0})
+                return jsonify({"total": 0, "period": {"days": scan_days}})
 
             total = len(scanned)
 
@@ -587,26 +606,12 @@ def create_app(
                     "success_rate": success_rate,
                     "by_model": by_model,
                     "by_harness": by_harness,
+                    "period": {"days": scan_days},
                 }
             )
         except Exception as e:
             logger.exception("Error computing session stats")
             return jsonify({"error": str(e)}), 500
-
-    def _filter_records(
-        records: list[dict[str, Any]],
-        model: str | None,
-        harness: str | None,
-        outcome: str | None,
-    ) -> list[dict[str, Any]]:
-        """Apply model/harness/outcome filters to session dicts."""
-        if model:
-            records = [r for r in records if (r.get("model") or "").lower() == model.lower()]
-        if harness:
-            records = [r for r in records if (r.get("harness") or "").lower() == harness.lower()]
-        if outcome:
-            records = [r for r in records if (r.get("outcome") or "").lower() == outcome.lower()]
-        return records
 
     @app.route("/api/sessions")
     def api_sessions() -> Any:
@@ -630,7 +635,11 @@ def create_app(
                 records = sorted(records, key=lambda r: r.timestamp, reverse=True)
                 # Convert to dicts for uniform filtering
                 all_dicts = [r.to_dict() for r in records]
-                all_dicts = _filter_records(all_dicts, model_filter, harness_filter, outcome_filter)
+                from gptme_sessions.record import normalize_model
+
+                all_dicts = filter_records(
+                    all_dicts, model_filter, harness_filter, outcome_filter, normalize_model
+                )
                 total = len(all_dicts)
                 page = all_dicts[offset : offset + limit]
                 return jsonify(
@@ -658,7 +667,7 @@ def create_app(
                         "duration_seconds": 0,
                     }
                 )
-            all_dicts = _filter_records(all_dicts, model_filter, harness_filter, outcome_filter)
+            all_dicts = filter_records(all_dicts, model_filter, harness_filter, outcome_filter)
             total = len(all_dicts)
             page = all_dicts[offset : offset + limit]
             return jsonify(
@@ -992,8 +1001,6 @@ def create_app(
 
             health_list: list[dict[str, Any]] = []
             utcnow = datetime.now(timezone.utc)
-            # Hoist out of loop — same frozenset every iteration
-            _active_states = frozenset({"active", "reloading", "activating", "deactivating"})
 
             for unit in relevant:
                 name = unit.get("unit", "")
@@ -1099,7 +1106,7 @@ def create_app(
                 # Classify health
                 # Treat transient systemd states (reloading/activating/deactivating)
                 # as non-unhealthy — they are normal lifecycle transitions, not failures.
-                if active not in _active_states:
+                if active not in _LIVE_STATES:
                     health = "unhealthy"
                 elif recent_errors > 20 or restart_count > 5:
                     health = "degraded"
@@ -1952,7 +1959,9 @@ def create_app(
           } else {
             if (a.active_tasks !== null) body += '<div class="row"><span>Active tasks</span><span>' + a.active_tasks + '</span></div>';
             if (a.running_services !== null) body += '<div class="row"><span>Running services</span><span>' + (a.running_services.length ? a.running_services.map(esc).join(', ') : 'none') + '</span></div>';
-            if (a.last_session) body += '<div class="row"><span>Last session</span><span>' + esc(a.last_session) + '</span></div>';
+            // A bare date has no time zone: new Date() would shift it west of UTC
+            const last = a.last_session && a.last_session.length > 10 ? new Date(a.last_session).toLocaleString() : a.last_session;
+            if (last) body += '<div class="row"><span>Last session</span><span>' + esc(last) + '</span></div>';
           }
           return '<div class="card"><h2>' + dot + apiLink + '</h2>' + body + '</div>';
         }).join('');

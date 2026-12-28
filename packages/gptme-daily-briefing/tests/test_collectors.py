@@ -484,3 +484,51 @@ def test_collect_open_prs_later_failure_keeps_fetched_prs(
     prs = col.collect_open_prs(["o/r"], "alice", limit_per_repo=2, errors=errors)
     assert [p["number"] for p in prs] == [0, 1]
     assert errors == [f"open PRs unavailable (o/r): {reason}"]
+
+
+def test_active_task_comes_before_old_todos(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gptme_daily_briefing import collectors as col
+
+    # `gptodo list --json` sorts by creation date, oldest first.
+    tasks = [{"id": f"old-todo-{i}", "state": "todo"} for i in range(6)]
+    tasks.append({"id": "working-on-this-now", "state": "active"})
+    monkeypatch.setattr(col, "_run", lambda *a, **k: json.dumps({"tasks": tasks}))
+    result = col.collect_active_tasks(tmp_path)
+    assert result[0] == "working-on-this-now"
+    assert result[1:] == [f"old-todo-{i}" for i in range(4)] + ["... and 2 more"]
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [(0, []), (1, ["active-id"]), (2, ["active-id", "todo-id"])],
+)
+def test_collect_active_tasks_small_limits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, limit: int, expected: list[str]
+) -> None:
+    from gptme_daily_briefing import collectors as col
+
+    # The gptodo caller returns oldest-first: the todo precedes the active task.
+    payload = {
+        "tasks": [{"id": "todo-id", "state": "todo"}, {"id": "active-id", "state": "active"}]
+    }
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert cmd == ["uv", "run", "gptodo", "list", "--json"]
+        assert kwargs["cwd"] == str(tmp_path)
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(col.subprocess, "run", fake_run)
+    assert col.collect_active_tasks(tmp_path, limit=limit) == expected
+
+
+def test_collect_active_tasks_marks_truncation_only_when_cut(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gptme_daily_briefing import collectors as col
+
+    tasks = [{"id": f"t{i}", "state": "todo"} for i in range(6)]
+    tasks.append({"id": "done", "state": "done"})
+    monkeypatch.setattr(col, "_run", lambda *a, **k: json.dumps({"tasks": tasks}))
+    assert col.collect_active_tasks(tmp_path) == [f"t{i}" for i in range(6)]

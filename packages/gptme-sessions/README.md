@@ -96,10 +96,22 @@ rate penalties in `grade_signals` can increase, while recovered commits and PRs
 can increase delivery credit. Consumers comparing grades or fitting rewards must
 use one extractor version across the comparison window, or keep the deployment
 of this change as a boundary. The date above describes the semantics change;
-the actual boundary is when the consumer installs the commit. `regrade` cannot
-refresh a historical window for this: it updates the outcome, fills in missing
-deliverables and duration, and leaves a stored `trajectory_grade` as it is. To compare across the
-boundary, grade the transcripts of the whole window again with one version.
+the actual boundary is when the consumer installs the commit. `regrade` does not
+refresh the stored grades of a historical window for this: it updates the outcome,
+fills in missing deliverables and duration, and leaves a stored `trajectory_grade`
+as it is, because that grade can use evidence the transcript lacks.
+
+To compare across the boundary, use the grade from the transcript alone. Each
+recorded session and each `regrade --outcome all` keeps it in the grade history as
+`transcript_grade`, with the extractor version:
+
+```bash
+gptme-sessions grades versions
+gptme-sessions grades diff --dimension transcript_grade --from V1 --to V2
+```
+
+A session from before the history has no `transcript_grade` for the old version
+unless it was regraded while that version was installed.
 
 ## Native gptme child sessions
 
@@ -371,6 +383,15 @@ It also indexes Claude Code subagents and gptme eval runs, which `discover` and 
   is 0600 and is refused inside a git work tree, because it holds full transcript text.
   Existing non-index files are never overwritten, even with `--rebuild`. An unrecognizable
   corrupt index must be moved aside explicitly before rebuilding.
+- **Rebuilds**: a `--rebuild` or an index version change is built in `index.db.new` next to the
+  index and swapped in when complete, so `search`, `read` and `sql` keep answering from the old
+  index meanwhile. They print a note when it is from an older version, because turn numbers can
+  change with the rebuild; an index older than `MIN_READABLE_VERSION` is refused. That needs room for two indexes (three where the disk refuses
+  hard links). A run that stops part-way leaves the
+  file and the next `index` run continues it, or starts over if the old index was changed since
+  (by `prune`, say); `--rebuild` always starts over.
+  Unless you pass `--rebuild`, a rebuild also reads every transcript the old index holds, so `--days`
+  never leaves you with a shorter index.
 - **Citations**: `<session_id>:<seq>`, where `seq` is the turn's position in the normalized
   transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
   only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.
@@ -424,7 +445,8 @@ When a transcript has left the disk but a sealed bundle holds the exact file the
 size, mtime and inode, and the member's sha256 still verifies), `index --archive` keeps the
 session's turns, refs and citations and sets `sessions.archived_at`. `search`, `read` and `sql`
 work on it as before. A session with no such bundle is dropped, as it always was. A transcript that
-reappears on disk is re-read and is no longer archived. An unreadable manifest is an error rather
+reappears on disk is re-read and is no longer archived. The same goes for a sealed Codex rollout
+that Codex later compresses to `.jsonl.zst`, or back when it is resumed: it stays one session. An unreadable manifest is an error rather
 than a silent drop, and when the bundle itself cannot be read or verified (an unmounted drive, a
 damaged file) the rows stay and the next run checks again.
 
@@ -433,9 +455,9 @@ sealed nothing yet) cannot vouch for anything. While any indexed session has no 
 and no mark, `index --archive` (rebuild included) refuses before touching the index and says so;
 nothing is dropped. Drop `--archive` until the first `seal` has written a bundle.
 
-`index --rebuild` and an index version change would normally discard the index, which holds the
-only copy of an archived session's rows. They park the old index, carry every session
-whose transcript is gone across (columns the two versions share), and only then remove it. When `--archive` is given, each
+`index --rebuild` and an index version change replace the index, which holds the only copy of an
+archived session's rows. Every session whose transcript is gone is first copied into the new index
+(columns the two versions share); the old one stays in place until the new one is complete. When `--archive` is given, each
 carried session is then re-read from its bundle (sha256 verified) so a parser change reaches it; a
 session whose bundle no longer verifies keeps its carried rows. Values that came from beside the
 transcript (the model in a gptme session directory, the repo of a bare `gh` command) are kept when

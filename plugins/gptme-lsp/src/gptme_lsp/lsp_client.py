@@ -1225,7 +1225,7 @@ class LSPServer:
 
         return SignatureInfo(
             signatures=signatures,
-            active_signature=result.get("activeSignature", 0),
+            active_signature=result.get("activeSignature") or 0,
             active_parameter=result.get("activeParameter"),
         )
 
@@ -1578,13 +1578,13 @@ class LSPServer:
 
                 # Parse associated diagnostics
                 action_diags = None
-                if "diagnostics" in action:
+                if action.get("diagnostics") is not None:
                     action_diags = [
                         d
                         for d in diagnostics
                         if any(
                             ad.get("message") == d.message
-                            for ad in action.get("diagnostics") or []
+                            for ad in action["diagnostics"]
                         )
                     ]
 

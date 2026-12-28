@@ -661,11 +661,12 @@ def search(
         gptme-sessions search "refactor" --file src/mymodule.py
     """
     from .search import search_sessions, strip_controls
-    from .session_index import IndexMissing, search_index
+    from .session_index import IndexMissing, search_index, stale_index_note
 
     results = None
     needs_index = "--role" if role else "--kind" if kinds else "" if subagents else "--no-subagents"
     if not (scan or case_sensitive):
+        note = stale_index_note()  # before the search: a rebuild may be swapped in
         try:
             found = search_index(
                 query,
@@ -676,6 +677,7 @@ def search(
                 file_path=file_path,
                 kinds=chosen_kinds(kinds),
                 subagents=subagents,
+                allow_older=True,
             )
         except IndexMissing as exc:
             if needs_index:
@@ -683,6 +685,8 @@ def search(
             click.echo(f"{exc} (scanning instead)", err=True)
         else:
             results = found.results
+            if note:
+                click.echo(note, err=True)
             click.echo(
                 f"Searched the index for {query!r} (updated {found.updated_at or 'never'})",
                 err=True,

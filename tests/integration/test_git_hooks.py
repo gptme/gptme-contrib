@@ -232,6 +232,38 @@ class TestMasterMainProtection:
         assert "blocked" in result.stdout.lower() or "error" in result.stdout.lower()
 
     @pytest.mark.parametrize("hook", ["pre-commit", "pre-push"])
+    def test_missing_allowlist_is_quiet_and_still_blocks_master(self, hook_env, hook):
+        """allowed-repos.conf is optional: without it the hook must block master
+        on its own verdict and print no shell error."""
+        (hook_env / ".git" / "allowed-repos.conf").unlink(missing_ok=True)
+        if hook == "pre-push":
+            result = run_pre_push_hook(
+                hook_env,
+                remote_url="https://github.com/random/repo",
+                ref_info="refs/heads/feature abc123 refs/heads/master def456",
+            )
+        else:
+            env = _clean_git_env()
+            env["ALLOW_GIT_IDENTITY"] = "1"
+            for args in (
+                ["git", "checkout", "-q", "-B", "master"],
+                ["git", "remote", "add", "origin", "https://github.com/random/repo"],
+            ):
+                subprocess.run(
+                    args, cwd=hook_env, check=True, capture_output=True, env=env
+                )
+            result = subprocess.run(
+                [str(hook_env / ".git" / "hooks" / "pre-commit")],
+                cwd=hook_env,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "No such file or directory" not in result.stderr
+        assert "master" in result.stdout.lower()
+
+    @pytest.mark.parametrize("hook", ["pre-commit", "pre-push"])
     def test_allowlist_loop_accepts_an_empty_list_on_bash_3(self, hook):
         """macOS ships bash 3.2, where a bare "${A[@]}" on an empty array is an
         unbound variable under `set -u`. Newer bash accepts it, so running the

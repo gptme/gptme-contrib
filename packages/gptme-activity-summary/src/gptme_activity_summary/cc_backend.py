@@ -259,6 +259,7 @@ def call_claude_code(
     max_retries: int = _MAX_RETRIES,
     diagnostic_dir: Path | None = None,
     narrative_key: str | None = None,
+    content_keys: tuple[str, ...] = (),
 ) -> str:
     """
     Call Claude Code CLI with a prompt, retrying on non-zero exit or empty responses.
@@ -280,6 +281,8 @@ def call_claude_code(
             ``narrative_key`` before returning so the caller always finds the
             key it expects; when ``None``, any key from
             ``_SUMMARY_NARRATIVE_KEYS`` is accepted without remapping.
+        content_keys: Caller-specific summary fields accepted in addition to a
+            narrative. Use the same keys as the caller's failed-reply gate.
 
     Returns:
         The response text from Claude Code
@@ -503,8 +506,7 @@ def call_claude_code(
                                 gptme_result[narrative_key] = gptme_result.pop(alt_key)
                                 gptme_response = json.dumps(gptme_result)
                                 break
-                    _keys = (narrative_key,) if narrative_key else _SUMMARY_NARRATIVE_KEYS
-                    if any(_is_nonempty_str(gptme_result.get(key)) for key in _keys):
+                    if _is_summary_reply(gptme_result, narrative_key, content_keys):
                         logger.warning(
                             "Claude subscriptions unavailable; gptme fallback produced a summary"
                         )
@@ -615,6 +617,46 @@ def call_claude_code(
     return ""
 
 
+def _has_text(value: Any) -> bool:
+    if isinstance(value, list):
+        return any(_has_text(item) for item in value)
+    return bool(value.strip() if isinstance(value, str) else value)
+
+
+def _is_summary_reply(
+    result: dict[str, Any],
+    narrative_key: str | None,
+    content_keys: tuple[str, ...] = (),
+) -> bool:
+    """Accept only renderable narrative/structured fields the requesting caller uses."""
+    keys = (narrative_key,) if narrative_key else _SUMMARY_NARRATIVE_KEYS
+    for key in content_keys:
+        if key not in result:
+            continue
+        value = result[key]
+        if key in keys:
+            if not isinstance(value, str):
+                return False
+        else:
+            item_type = dict if key == "projects_active" else str
+            if not isinstance(value, list) or not all(
+                isinstance(item, item_type) for item in value
+            ):
+                return False
+    return any(isinstance(result.get(key), str) and result[key].strip() for key in keys) or any(
+        _has_text(result.get(key)) for key in content_keys if key not in keys
+    )
+
+
+def _flag_failed_reply(result: dict[str, Any], *content_keys: str) -> None:
+    """Mark a reply with no text in the fields that make it a summary.
+
+    That is what an empty reply, prose, or cut-off JSON leaves.
+    """
+    if not _is_summary_reply(result, content_keys[0], content_keys):
+        result["_cc_failed"] = True
+
+
 def extract_json_from_response(response: str) -> dict[str, Any]:
     """
     Extract JSON from Claude Code response.
@@ -626,8 +668,9 @@ def extract_json_from_response(response: str) -> dict[str, Any]:
     json_match = re.search(r"```(?:json)?\s*\n?([\s\S]*?)\n?```", response)
     if json_match:
         try:
-            result: dict[str, Any] = json.loads(json_match.group(1))
-            return result
+            result = json.loads(json_match.group(1))
+            if isinstance(result, dict):
+                return result
         except json.JSONDecodeError:
             pass
 
@@ -739,7 +782,10 @@ Journal Entry:
 
 Return ONLY the JSON, no additional text."""
 
-    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
+    content_keys = ("narrative", "accomplishments")
+    response = call_claude_code(
+        prompt, timeout=timeout, narrative_key="narrative", content_keys=content_keys
+    )
     if not response:
         logger.warning("CC returned empty for journal summary (%s), using defaults", entry_date)
     result = extract_json_from_response(response)
@@ -760,8 +806,7 @@ Return ONLY the JSON, no additional text."""
         if key not in result:
             result[key] = default
 
-    if not response:
-        result["_cc_failed"] = True
+    _flag_failed_reply(result, *content_keys)
 
     return result
 
@@ -857,7 +902,10 @@ Journal Entries ({len(entries)} total):
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
+    content_keys = ("narrative", "accomplishments")
+    response = call_claude_code(
+        prompt, timeout=timeout, narrative_key="narrative", content_keys=content_keys
+    )
     if not response:
         logger.warning("CC returned empty for daily summary (%s), using defaults", target_date)
     result = extract_json_from_response(response)
@@ -879,10 +927,39 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    if not response:
-        result["_cc_failed"] = True
+    _flag_failed_reply(result, *content_keys)
 
     return result
+
+
+def _format_daily_summary(s: dict[str, Any], heading: str = "###") -> str:
+    """Render a daily summary for a prompt, with decisions, blockers and WIP."""
+    return (
+        f"{heading} {s.get('date', 'Unknown date')}\n"
+        f"Accomplishments: {', '.join(s.get('accomplishments', []))}\n"
+        f"Decisions: {json.dumps(s.get('decisions', []))}\n"
+        f"Blockers: {json.dumps(s.get('blockers', []))}\n"
+        f"Work in progress: {', '.join(s.get('work_in_progress', []))}\n"
+        f"Themes: {', '.join(s.get('themes', []))}\n"
+        f"Key insight: {s.get('key_insight') or s.get('narrative') or 'N/A'}"
+    )
+
+
+def _format_weekly_summary(s: dict[str, Any]) -> str:
+    """Render a week for the monthly prompt, from its days if it has no summary yet."""
+    heading = f"### Week {s.get('week', 'Unknown')}"
+    if "daily_summaries" in s:
+        days = [_format_daily_summary(day, "####") for day in s["daily_summaries"]]
+        note = "No weekly summary yet. These are its daily summaries within the month."
+        return "\n\n".join([f"{heading}\n{note}", *days])
+    return (
+        f"{heading}\n"
+        f"Top accomplishments: {', '.join(s.get('top_accomplishments', s.get('milestones', []))[:7])}\n"
+        f"Key decisions: {json.dumps(s.get('key_decisions', []))}\n"
+        f"Themes: {', '.join(s.get('themes', s.get('recurring_themes', [])))}\n"
+        f"Patterns: {', '.join(s.get('patterns', s.get('trends', [])))}\n"
+        f"Narrative: {s.get('narrative') or s.get('weekly_insight') or 'N/A'}"
+    )
 
 
 def summarize_weekly_with_cc(
@@ -912,19 +989,7 @@ def summarize_weekly_with_cc(
             "weekly_insight": "",
         }
 
-    # Format daily summaries with full context (decisions, blockers, WIP — not just accomplishments+themes)
-    summaries_text = "\n\n".join(
-        [
-            f"### {s.get('date', 'Unknown date')}\n"
-            f"Accomplishments: {', '.join(s.get('accomplishments', []))}\n"
-            f"Decisions: {json.dumps(s.get('decisions', []))}\n"
-            f"Blockers: {json.dumps(s.get('blockers', []))}\n"
-            f"Work in progress: {', '.join(s.get('work_in_progress', []))}\n"
-            f"Themes: {', '.join(s.get('themes', []))}\n"
-            f"Key insight: {s.get('key_insight', s.get('narrative', 'N/A'))}"
-            for s in daily_summaries
-        ]
-    )
+    summaries_text = "\n\n".join(_format_daily_summary(s) for s in daily_summaries)
 
     context_section = ""
     if extra_context:
@@ -964,7 +1029,10 @@ Daily Summaries:
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
+    content_keys = ("narrative", "top_accomplishments")
+    response = call_claude_code(
+        prompt, timeout=timeout, narrative_key="narrative", content_keys=content_keys
+    )
     if not response:
         logger.warning("CC returned empty for weekly summary (%s), using defaults", week_id)
     result = extract_json_from_response(response)
@@ -983,8 +1051,7 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    if not response:
-        result["_cc_failed"] = True
+    _flag_failed_reply(result, *content_keys)
 
     return result
 
@@ -1035,7 +1102,10 @@ Guidelines:
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
+    content_keys = ("narrative", "highlights", "projects_active")
+    response = call_claude_code(
+        prompt, timeout=timeout, narrative_key="narrative", content_keys=content_keys
+    )
     if not response:
         logger.warning(
             "CC returned empty for GitHub summary (%s/%s), using defaults", username, period
@@ -1059,8 +1129,9 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    if not response:
-        result["_cc_failed"] = True
+    # Structured fields count too: a reply that carries the projects but no
+    # narrative is a report, and `_run_human_summary` would otherwise abort it.
+    _flag_failed_reply(result, *content_keys)
 
     return result
 
@@ -1103,7 +1174,10 @@ Guidelines:
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
+    content_keys = ("narrative", "highlights", "time_breakdown")
+    response = call_claude_code(
+        prompt, timeout=timeout, narrative_key="narrative", content_keys=content_keys
+    )
     if not response:
         logger.warning(
             "CC returned empty for human day summary (%s/%s), using defaults", username, day
@@ -1121,8 +1195,9 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    if not response:
-        result["_cc_failed"] = True
+    # The time breakdown is the report for a day; do not refuse it for a missing
+    # narrative and lose what `_run_human_summary` would have printed.
+    _flag_failed_reply(result, *content_keys)
 
     return result
 
@@ -1137,7 +1212,8 @@ def summarize_monthly_with_cc(
     Generate a monthly summary from weekly summaries using Claude Code.
 
     Args:
-        weekly_summaries: List of weekly summary dictionaries
+        weekly_summaries: List of weekly summary dictionaries. A week without a
+            summary can be given as ``{"week": ..., "daily_summaries": [...]}``
         month: Month identifier (e.g., "2025-01")
         extra_context: Additional context (GitHub activity, session data) to inject
         timeout: Maximum time to wait for response
@@ -1155,18 +1231,7 @@ def summarize_monthly_with_cc(
             "key_learnings": [],
         }
 
-    # Format weekly summaries with full context (milestones, decisions, trends, patterns)
-    summaries_text = "\n\n".join(
-        [
-            f"### Week {s.get('week', 'Unknown')}\n"
-            f"Top accomplishments: {', '.join(s.get('top_accomplishments', s.get('milestones', []))[:7])}\n"
-            f"Key decisions: {json.dumps(s.get('key_decisions', []))}\n"
-            f"Themes: {', '.join(s.get('themes', s.get('recurring_themes', [])))}\n"
-            f"Patterns: {', '.join(s.get('patterns', s.get('trends', [])))}\n"
-            f"Narrative: {s.get('narrative', s.get('weekly_insight', 'N/A'))}"
-            for s in weekly_summaries
-        ]
-    )
+    summaries_text = "\n\n".join(_format_weekly_summary(s) for s in weekly_summaries)
 
     context_section = ""
     if extra_context:
@@ -1207,7 +1272,10 @@ Weekly Summaries:
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout, narrative_key="month_narrative")
+    content_keys = ("month_narrative", "major_achievements")
+    response = call_claude_code(
+        prompt, timeout=timeout, narrative_key="month_narrative", content_keys=content_keys
+    )
     if not response:
         logger.warning("CC returned empty for monthly summary (%s), using defaults", month)
     result = extract_json_from_response(response)
@@ -1227,7 +1295,6 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    if not response:
-        result["_cc_failed"] = True
+    _flag_failed_reply(result, *content_keys)
 
     return result

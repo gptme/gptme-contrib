@@ -123,9 +123,9 @@ def label_sessions(conn: sqlite3.Connection) -> None:
         if harness == "codex" and parent:
             parent = threads.get(parent[-36:], parent[-36:])
         parents[key] = parent
-        recorded[key] = recorded_kind(harness, path)
-        if archived and recorded[key] is None and source == "recorded":
-            recorded[key] = kind  # its directory may be gone
+        # An archived session's directory may be gone, or hold another session by now.
+        stored = kind if source == "recorded" else None
+        recorded[key] = stored if archived else recorded_kind(harness, path)
         # A recorded kind is final, also for the subagents below.
         starter = parent if reason == "subagent" and not recorded[key] else None
         own_kind = recorded[key] or infer_kind(harness, sid, project)

@@ -2567,6 +2567,18 @@ notification_comment_is_closed_noise() {
     [ "$actor" = "bot" ] || [ "$actor" = "self" ]
 }
 
+# Returns exit 0 when a PR notification classed "self" leaves nothing to do: a
+# repeat bump, or a first sight of a closed/merged PR with every review thread
+# resolved ("self" on first sight means no human ever wrote there). An open PR
+# or an unresolved finding still emits. Fails open on any lookup error.
+notification_self_echo_is_done() {
+    local repo="$1" number="$2" prior="$3" nodes
+    [ -n "$prior" ] && return 0
+    notification_subject_is_closed "$repo" "$number" || return 1
+    nodes=$(_fetch_review_thread_nodes "${repo%%/*}" "${repo#*/}" "$number") || return 1
+    printf '%s' "$nodes" | jq -e 'all(.[]; .isResolved)' >/dev/null 2>&1
+}
+
 # Collect comment/review actors in timestamp order, bounded to a notification
 # snapshot. Shared by noise classification and mention attribution so pagination
 # and post-snapshot edits have the same semantics in both paths.
@@ -2827,7 +2839,8 @@ def notification_priority:
                 # watermark, inspect all human activity rather than blindly emit
                 # a routine coverage report. An earlier human comment or inline
                 # review still wins over a later bot bump. Repeat self-only bumps
-                # are consumed too; first-sight self activity remains eligible.
+                # are consumed too; first-sight self activity remains eligible
+                # unless the PR is closed with no unresolved review thread.
                 # Issues with a prior watermark get the same treatment for
                 # reason=comment; first sight stays eligible because there is no
                 # previously dispatched window to consume. A nightly
@@ -2844,7 +2857,8 @@ def notification_priority:
                     _actor_class=$(notification_latest_actor_class \
                         "$repo" "$number" "$_actor_kind" "$_actor_since" "$notif_updated")
                     if [ "$_actor_class" = "bot" ] \
-                            || { [ -n "$prior" ] && [ "$_actor_class" = "self" ]; }; then
+                            || { [ "$_actor_class" = "self" ] \
+                                && notification_self_echo_is_done "$repo" "$number" "$prior"; }; then
                         printf '%s' "$notif_updated" > "$state_file"
                         printf '%s#%s' "$repo" "$number" > "$map_file"
                         continue
@@ -2945,7 +2959,8 @@ def notification_priority:
                     local _actor_class
                     _actor_class=$(notification_latest_actor_class "$repo" "$number" "$_actor_kind" "$_actor_since" "$notif_updated")
                     if [ "$_actor_class" = "bot" ] \
-                            || { [ -n "$prior" ] && [ "$_actor_class" = "self" ]; }; then
+                            || { [ "$_actor_class" = "self" ] \
+                                && notification_self_echo_is_done "$repo" "$number" "$prior"; }; then
                         continue
                     fi
                 fi

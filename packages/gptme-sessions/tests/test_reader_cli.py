@@ -51,6 +51,7 @@ def _reader_cli_modules() -> set[str]:
                 "archive",
                 "archive_cli",
                 "archived_rows",
+                "index_stage",
                 "prune",
                 "_moved",
             }

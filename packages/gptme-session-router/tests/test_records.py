@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import time
 
 import pytest
@@ -92,11 +91,19 @@ def test_all_records_and_pending_for_handle_null_or_non_numeric_created_at() -> 
 
 @pytest.mark.parametrize(
     "value",
-    [float("nan"), float("inf"), float("-inf"), 10**400],
+    [None, "bad", True, float("nan"), float("inf"), float("-inf"), 10**400],
 )
-def test_created_at_timestamp_non_finite_and_overflow(value: object) -> None:
-    assert records.created_at_timestamp({"created_at": value}) == 0.0
-    assert math.isfinite(records.created_at_timestamp({"created_at": value}))
+def test_created_at_timestamp_invalid_returns_none(value: object) -> None:
+    assert records.created_at_timestamp({"created_at": value}) is None
+
+
+def test_created_at_timestamp_missing_returns_none() -> None:
+    assert records.created_at_timestamp({}) is None
+
+
+def test_created_at_timestamp_valid_returns_float() -> None:
+    assert records.created_at_timestamp({"created_at": 0}) == 0.0
+    assert records.created_at_timestamp({"created_at": 150.5}) == 150.5
 
 
 def test_all_records_handles_non_finite_and_huge_int_created_at() -> None:
@@ -121,8 +128,20 @@ def test_all_records_handles_non_finite_and_huge_int_created_at() -> None:
 
 
 def test_inbox_cmd_handles_invalid_and_out_of_range_created_at() -> None:
-    epoch_hhmm = time.strftime("%H:%M", time.localtime(0))
+    valid_ts = 1_700_000_000.0
+    valid_hhmm = time.strftime("%H:%M", time.localtime(valid_ts))
     for rid, raw in [
+        (
+            "r-valid",
+            json.dumps(
+                {
+                    "id": "r-valid",
+                    "created_at": valid_ts,
+                    "status": "routed",
+                    "text": "ok",
+                }
+            ),
+        ),
         (
             "r-null",
             '{"id": "r-null", "created_at": null, "status": "routed", "text": "a"}',
@@ -130,6 +149,14 @@ def test_inbox_cmd_handles_invalid_and_out_of_range_created_at() -> None:
         (
             "r-str",
             '{"id": "r-str", "created_at": "bad", "status": "routed", "text": "b"}',
+        ),
+        (
+            "r-bool",
+            '{"id": "r-bool", "created_at": true, "status": "routed", "text": "b2"}',
+        ),
+        (
+            "r-missing",
+            '{"id": "r-missing", "status": "routed", "text": "b3"}',
         ),
         (
             "r-nan",
@@ -152,6 +179,15 @@ def test_inbox_cmd_handles_invalid_and_out_of_range_created_at() -> None:
 
     res = CliRunner().invoke(cli, ["inbox"])
     assert res.exit_code == 0, res.output
-    for rid in ("r-null", "r-str", "r-nan", "r-inf", "r-huge"):
-        assert f"{rid}  {epoch_hhmm}" in res.output
-    assert "r-oor  ??:??" in res.output
+    assert f"r-valid  {valid_hhmm}" in res.output
+    for rid in (
+        "r-null",
+        "r-str",
+        "r-bool",
+        "r-missing",
+        "r-nan",
+        "r-inf",
+        "r-huge",
+        "r-oor",
+    ):
+        assert f"{rid}  ??:??" in res.output
