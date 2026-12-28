@@ -33,6 +33,8 @@ PLAIN_BASES = frozenset(
 )
 
 FuncNode = ast.FunctionDef | ast.AsyncFunctionDef
+ClassIndex = dict[str, list[tuple[str, ast.ClassDef]]]
+ClassKey = tuple[str, int]
 
 
 class Candidate(TypedDict):
@@ -74,47 +76,55 @@ def _functions(
 
 
 def _external_bases(
-    name: str,
-    class_bases: dict[str, set[str]],
-    cache: dict[str, bool],
-    active: frozenset[str] = frozenset(),
+    owner: ast.ClassDef,
+    rel: str,
+    classes: ClassIndex,
+    cache: dict[ClassKey, bool],
+    active: frozenset[ClassKey] = frozenset(),
 ) -> bool:
-    """Whether local class ``name`` derives, at any depth, from an unscanned base."""
-    if name in cache:
-        return cache[name]
-    if name in active:  # inheritance cycle through same-named classes
+    """Follow this definition's bases, never a union of same-named classes' bases."""
+    key = (rel, owner.lineno)
+    if key in cache:
+        return cache[key]
+    if key in active:  # inheritance cycle through local classes
         return False
     result = False
-    for base in class_bases.get(name, ()):
-        if base == name:
+    for base in filter(None, map(_base_name, owner.bases)):
+        if base == owner.name:
             # ``class Formatter(logging.Formatter)``: a class cannot subclass itself,
             # so the base is the external class of the same name.
             result = True
-        elif base in class_bases:
-            result = _external_bases(base, class_bases, cache, active | {name})
+        elif base in classes:
+            matches = classes[base]
+            local = [entry for entry in matches if entry[0] == rel]
+            matches = local or matches
+            # Prefer the same file, otherwise follow only a globally unique name.
+            # Ambiguous names stay reportable: this scan does not resolve imports.
+            if len(matches) == 1:
+                base_rel, base_class = matches[0]
+                result = _external_bases(base_class, base_rel, classes, cache, active | {key})
         else:
             result = base not in PLAIN_BASES and not base.endswith("Error")
         if result:
             break
     if not active:  # an answer cut short by the cycle guard is not final
-        cache[name] = result
+        cache[key] = result
     return result
 
 
 def framework_reason(
     func: FuncNode,
     owner: ast.ClassDef | None,
-    class_bases: dict[str, set[str]],
-    cache: dict[str, bool] | None = None,
+    rel: str,
+    classes: ClassIndex,
+    cache: dict[ClassKey, bool] | None = None,
 ) -> str | None:
     """Why a statically unreferenced function is still called by a framework."""
     if func.name.startswith("__") and func.name.endswith("__"):
         return "dunder"
     if func.decorator_list:
         return "decorated"
-    if owner is not None and _external_bases(
-        owner.name, class_bases, {} if cache is None else cache
-    ):
+    if owner is not None and _external_bases(owner, rel, classes, {} if cache is None else cache):
         return "external_override"
     return None
 
@@ -133,7 +143,7 @@ def scan(root: Path, pathspecs: tuple[str, ...] = ()) -> Report:
     analyzer = Vulture()
     checked = 0
     unparsed: list[str] = []
-    class_bases: dict[str, set[str]] = {}
+    classes: ClassIndex = {}
     for rel in sorted(filter(None, listed.split("\0"))):
         path = root / rel
         if path.suffix != ".py" or path.is_symlink():
@@ -146,13 +156,11 @@ def scan(root: Path, pathspecs: tuple[str, ...] = ()) -> Report:
             continue
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
-                class_bases.setdefault(node.name, set()).update(
-                    name for name in map(_base_name, node.bases) if name
-                )
+                classes.setdefault(node.name, []).append((rel, node))
         analyzer.scan(text, filename=rel)
         checked += 1
 
-    external_cache: dict[str, bool] = {}
+    external_cache: dict[ClassKey, bool] = {}
     candidates: list[Candidate] = []
     skipped = {"dunder": 0, "decorated": 0, "external_override": 0}
     defs: dict[str, dict[tuple[int, str], tuple[FuncNode, ast.ClassDef | None]]] = {}
@@ -171,7 +179,7 @@ def scan(root: Path, pathspecs: tuple[str, ...] = ()) -> Report:
                 for func, owner in _functions(tree)
             }
         found = defs[rel].get((item.first_lineno, item.name))
-        reason = framework_reason(*found, class_bases, external_cache) if found else None
+        reason = framework_reason(*found, rel, classes, external_cache) if found else None
         if reason:
             skipped[reason] += 1
             continue
