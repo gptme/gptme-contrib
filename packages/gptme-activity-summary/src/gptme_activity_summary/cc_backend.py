@@ -615,6 +615,12 @@ def call_claude_code(
     return ""
 
 
+def _flag_failed_reply(result: dict[str, Any], defaults: dict[str, Any]) -> None:
+    """Mark a reply that filled in none of the fields: empty, prose, or cut-off JSON."""
+    if all(result[key] == default for key, default in defaults.items()):
+        result["_cc_failed"] = True
+
+
 def extract_json_from_response(response: str) -> dict[str, Any]:
     """
     Extract JSON from Claude Code response.
@@ -626,8 +632,9 @@ def extract_json_from_response(response: str) -> dict[str, Any]:
     json_match = re.search(r"```(?:json)?\s*\n?([\s\S]*?)\n?```", response)
     if json_match:
         try:
-            result: dict[str, Any] = json.loads(json_match.group(1))
-            return result
+            result = json.loads(json_match.group(1))
+            if isinstance(result, dict):
+                return result
         except json.JSONDecodeError:
             pass
 
@@ -760,8 +767,7 @@ Return ONLY the JSON, no additional text."""
         if key not in result:
             result[key] = default
 
-    if not response:
-        result["_cc_failed"] = True
+    _flag_failed_reply(result, defaults)
 
     return result
 
@@ -879,8 +885,7 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    if not response:
-        result["_cc_failed"] = True
+    _flag_failed_reply(result, defaults)
 
     return result
 
@@ -983,8 +988,7 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    if not response:
-        result["_cc_failed"] = True
+    _flag_failed_reply(result, defaults)
 
     return result
 
@@ -1059,8 +1063,7 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    if not response:
-        result["_cc_failed"] = True
+    _flag_failed_reply(result, defaults)
 
     return result
 
@@ -1121,8 +1124,7 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    if not response:
-        result["_cc_failed"] = True
+    _flag_failed_reply(result, defaults)
 
     return result
 
@@ -1227,7 +1229,6 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    if not response:
-        result["_cc_failed"] = True
+    _flag_failed_reply(result, defaults)
 
     return result

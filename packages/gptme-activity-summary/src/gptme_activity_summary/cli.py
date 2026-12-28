@@ -299,6 +299,12 @@ def _load_weekly_summary_dict(weekly_path_base: str) -> dict[str, object] | None
     return None
 
 
+def _require_summary(result: dict, period: str) -> None:
+    """Refuse a failed reply, so that it is not saved over an earlier good summary."""
+    if result.get("_cc_failed"):
+        raise ValueError(f"The model returned no usable summary for {period}; nothing was saved")
+
+
 def generate_daily_with_cc(
     target_date: date,
     verbose: bool = False,
@@ -324,6 +330,7 @@ def generate_daily_with_cc(
 
     # Get summary from Claude Code
     result = summarize_daily_with_cc(entry_contents, str(target_date), extra_context=extra_context)
+    _require_summary(result, str(target_date))
 
     # Build interactions from LLM + GitHub reviews
     interactions = _build_interactions_from_result(result)
@@ -430,6 +437,7 @@ def generate_weekly_summary_cc(
 
     # Call Claude Code backend with full daily context
     cc_result = summarize_weekly_with_cc(daily_summaries, week, extra_context=extra_context)
+    _require_summary(cc_result, week)
 
     # Convert to WeeklySummary schema
     decisions = []
@@ -549,6 +557,7 @@ def generate_monthly_summary_cc(
 
     # Call Claude Code backend with full weekly context
     cc_result = summarize_monthly_with_cc(weekly_summaries, month, extra_context=extra_context)
+    _require_summary(cc_result, month)
 
     # Convert to MonthlySummary schema
     decisions = []
@@ -1142,6 +1151,8 @@ def backfill(
         current += timedelta(days=1)
 
     click.echo(f"\nBackfill complete: {generated} generated, {skipped} skipped, {failed} failed")
+    if failed:
+        ctx.exit(1)
 
 
 @cli.command()
