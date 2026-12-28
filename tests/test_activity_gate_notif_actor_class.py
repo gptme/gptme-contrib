@@ -1181,3 +1181,15 @@ def test_own_reply_on_a_commit_is_consumed_once_seen(
         ],
     )
     assert result.returncode == (0 if emits else 1), result.stderr
+
+
+def test_crashed_scan_is_not_reported_as_no_work(tmp_path: Path) -> None:
+    """Exit 1 means "scanned, nothing found"; a crash must exit 2."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    broken_sort = tmp_path / "sort"  # _run_gate puts tmp_path first on PATH
+    broken_sort.write_text("#!/bin/sh\nexit 1\n")
+    broken_sort.chmod(0o755)
+    result = _run_gate(tmp_path, state_dir)
+    assert result.returncode == 2, result.stderr
+    assert "scan ended early (exit 1)" in result.stderr

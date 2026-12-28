@@ -7,7 +7,7 @@
 # Exit codes:
 #   0 = actionable work found (work items printed to stdout)
 #   1 = no actionable work found (nothing printed)
-#   2 = usage error
+#   2 = usage error, or the scan crashed (nothing printed)
 #
 # Usage:
 #   activity-gate.sh --author AUTHOR [--org ORG] [--repo EXTRA_REPO]... [--state-dir DIR]
@@ -2655,8 +2655,9 @@ notification_activity_json() {
 # class returns "unknown" and the caller keeps today's emit behavior.
 # Args: <owner/repo> <number> [kind] [since] [until]. kind=issue skips PR-only
 # activity; kind=commit takes a SHA; kind=pr-all also reads inline comments.
-# With since, any later human activity wins even if automation commented afterward. With until,
-# activity newer than the notification snapshot is left for the next poll.
+# With since, any later human activity wins even if automation commented
+# afterward. With until, activity newer than the notification snapshot is left
+# for the next poll.
 notification_latest_actor_class() {
     local repo=$1 number=$2 kind="${3:-pr}" since="${4:-}" until="${5:-}"
     local bot="${BOT_USERNAME:-$AUTHOR}"
@@ -2993,6 +2994,19 @@ def notification_priority:
 
 # --- Main ---
 
+# `set -e` ends a crashed scan with the failed command's status, usually 1,
+# which callers read as "no work". Report any unfinished scan as 2.
+_scan_finished=0
+on_exit() {
+    local rc=$?
+    [ -z "${PARALLEL_TMPDIR:-}" ] || rm -rf "$PARALLEL_TMPDIR"
+    if [ "$_scan_finished" -eq 0 ]; then
+        echo "activity-gate: scan ended early (exit $rc)" >&2
+        exit 2
+    fi
+}
+trap on_exit EXIT
+
 # Deduplicate repos (EXTRA_REPOS may overlap with org repos)
 all_repos=$(discover_repos | sort -u)
 all_items=""
@@ -3001,7 +3015,6 @@ all_items=""
 # are repo-prefixed, no cross-repo contention). Collect output via temp files.
 # Cap concurrency at 8 to avoid GitHub API rate limits.
 PARALLEL_TMPDIR=$(mktemp -d)
-trap 'rm -rf "$PARALLEL_TMPDIR"' EXIT
 MAX_PARALLEL=8
 running=0
 
@@ -3107,6 +3120,7 @@ fi
 
 # Trim trailing newlines and check if we found anything
 all_items=$(echo "$all_items" | sed '/^$/d')
+_scan_finished=1
 
 if [ -n "$all_items" ]; then
     if [ "$FORMAT" = "markdown" ]; then
