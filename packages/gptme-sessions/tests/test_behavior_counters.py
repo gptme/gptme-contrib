@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from gptme_session_records.behavior_counters import (
     blocked_waiting,
     count_transcript,
     minutes_left,
+    slow_searches,
 )
 from gptme_session_records.behavior_history import (
     BehaviorHistory,
@@ -95,16 +97,23 @@ def test_backfill_finds_a_moved_transcript(tmp_path: Path) -> None:
     assert found == (1, 0)
 
 
-def test_backfill_recounts_rows_of_an_older_version(tmp_path: Path) -> None:
+@pytest.mark.parametrize("harness", ["claude-code", "codex"])
+@pytest.mark.parametrize("older", [{"slow_searches": "slow-searches-v0"}, {"slow_searches": None}])
+def test_backfill_recounts_rows_of_an_older_version(
+    tmp_path: Path, harness: str, older: dict
+) -> None:
+    """Also when the counter had no value (codex) or did not exist yet."""
     history = BehaviorHistory(tmp_path)
     record = _record("a", CASES / "search-slow.jsonl")
+    record.harness = harness
     backfill([record], history)
     old = history.current()["a"]
-    old.counters["slow_searches"]["version"] = "slow-searches-v0"
+    old.versions = {k: v for k, v in (old.versions | older).items() if v}
     old.at = "2026-01-01T00:00:00+00:00"
     history.path.write_text(json.dumps(old.to_row()) + "\n")
     assert backfill([record], history) == (1, 0)
-    assert history.current()["a"].counters["slow_searches"]["version"] == VERSIONS["slow_searches"]
+    assert history.current()["a"].versions == VERSIONS
+    assert backfill([record], history) == (0, 0)
 
 
 @pytest.mark.parametrize(
@@ -158,6 +167,29 @@ def test_late_queue_look_is_one_of_the_last_calls(calls_after: int, late: bool) 
     commands = ["gptodo status"] + ["ls"] * calls_after
     messages = [_call(c, n, "2026-01-01T00:00:00Z") for n, c in enumerate(commands)]
     assert minutes_left(messages, BehaviorSettings())["queue_checked_late"] is late
+
+
+def test_notice_without_a_time_does_not_end_a_background_search() -> None:
+    def said(role: str, content: str, at: str | None) -> NormalizedMessage:
+        return NormalizedMessage(role=role, content=content, timestamp=at, tool_call_id="c0")
+
+    messages = [
+        _call("find / -name x", 0, "2026-01-01T00:00:00Z"),
+        said("tool_result", "moved to the background (ID: b1)", "2026-01-01T00:00:10Z"),
+        said("user", "b1 is running", None),
+        said("user", "b1 has ended", "2026-01-01T00:01:00Z"),
+    ]
+    assert slow_searches(messages, "claude-code") == {"count": 1, "seconds": 60}
+
+
+@pytest.mark.parametrize(("chars", "blocked"), [("", 10), ("y\n", 0)])
+def test_an_empty_write_stdin_is_a_poll(chars: str, blocked: int) -> None:
+    call = _call("", 0, "2026-01-01T00:00:00Z")
+    call = replace(call, tool_name="write_stdin", tool_input={"session_id": 1, "chars": chars})
+    result = NormalizedMessage(
+        role="tool_result", content="ok", timestamp="2026-01-01T00:00:10Z", tool_call_id="c0"
+    )
+    assert blocked_waiting([call, result])["seconds"] == blocked
 
 
 def test_controller_and_worker_count_once(tmp_path: Path) -> None:

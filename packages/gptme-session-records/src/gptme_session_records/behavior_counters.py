@@ -178,7 +178,12 @@ def slow_searches(
         t = _ts(m.timestamp)
         if t is not None:
             stamps.append(t)
-        if out and (m.role in ("user", "system") or (m.role == "assistant" and m.tool_name)):
+        # A message without a time cannot say when the command ended.
+        if (
+            out
+            and t is not None
+            and (m.role in ("user", "system") or (m.role == "assistant" and m.tool_name))
+        ):
             said = json.dumps(m.tool_input) if m.role == "assistant" else str(m.content)
             for k in [
                 k
@@ -289,6 +294,8 @@ def _wait_kind(m: NormalizedMessage) -> str:
     if n in {"Monitor", "monitor", "schedule", "ScheduleWakeup"}:
         return "monitor"
     if n in _POLL_TOOLS or (n == "ipython" and _JOB.search(s)):
+        return "poll"
+    if n == "write_stdin" and not i.get("chars"):
         return "poll"
     if n == "sleep":
         return "sleep"

@@ -16,7 +16,7 @@ import json
 import logging
 import os
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -41,6 +41,8 @@ class BehaviorRow:
     reasoning_effort: str | None
     counters: dict[str, Any]
     at: str = ""
+    versions: dict[str, str] = field(default_factory=dict)
+    """Every definition the session was counted under, also of counters without a value."""
 
     def __post_init__(self) -> None:
         if not self.at:
@@ -61,6 +63,7 @@ class BehaviorRow:
             model=(record.served_model or record.model),
             reasoning_effort=record.reasoning_effort,
             counters=counters,
+            versions=versions,
         )
 
     def to_row(self) -> dict[str, Any]:
@@ -71,6 +74,7 @@ class BehaviorRow:
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
             "counters": self.counters,
+            "versions": self.versions,
         }
 
     @classmethod
@@ -83,6 +87,7 @@ class BehaviorRow:
                 reasoning_effort=row.get("reasoning_effort"),
                 counters=dict(row["counters"]),
                 at=str(row.get("at") or ""),
+                versions=dict(row.get("versions") or {}),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -124,7 +129,7 @@ class BehaviorHistory:
         lines: list[str] = []
         for row in rows:
             held = have.get(row.session_id)
-            if held is not None and held.counters == row.counters:
+            if held is not None and held.counters == row.counters and held.versions == row.versions:
                 continue
             have[row.session_id] = row
             lines.append(json.dumps(row.to_row(), sort_keys=True))
@@ -191,15 +196,6 @@ def one_per_session(rows: Iterable[BehaviorRow], raw_records: Iterable[dict]) ->
     return [r for r in rows if r.session_id in kept or r.session_id not in known]
 
 
-def _is_current(row: BehaviorRow) -> bool:
-    """Whether every value in the row has today's counter definition."""
-    return all(
-        value is None or value.get("version") == VERSIONS[name]
-        for name, value in row.counters.items()
-        if name in VERSIONS
-    )
-
-
 def backfill(
     records: Iterable[SessionRecord],
     history: BehaviorHistory,
@@ -215,7 +211,7 @@ def backfill(
     missing = 0
     for record in records:
         held = have.get(record.session_id)
-        if held is not None and _is_current(held):
+        if held is not None and held.versions == VERSIONS:
             continue
         row = count_record(record, settings, locate)
         if row is None:
