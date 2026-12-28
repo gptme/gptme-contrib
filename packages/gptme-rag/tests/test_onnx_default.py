@@ -164,7 +164,8 @@ def test_openrouter_without_key_keeps_a_modernbert_index(tmp_path: Path, monkeyp
     """A missing env var must not delete the index built by the old default."""
     persist_dir = tmp_path / "idx"
     _seed_modernbert_collection(persist_dir)
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    for name in ("OPENROUTER_API_KEY", "OPENROUTER_API_KEY_EVAL"):
+        monkeypatch.delenv(name, raising=False)
 
     with pytest.raises(ValueError, match="left unchanged"):
         Indexer(
@@ -246,8 +247,10 @@ def test_progress_counts_a_file_only_after_its_last_chunk(tmp_path: Path, monkey
         yield len(sources) - cut
 
     monkeypatch.setattr(Indexer, "add_documents_progress", stop_inside_a_file)
-    monkeypatch.setattr(cli_mod, "default_persist_dir", tmp_path / "idx")
-    result = CliRunner().invoke(cli_mod.cli, ["index", str(docs)])
+    # Not through default_persist_dir: the option read that when the module was imported.
+    result = CliRunner().invoke(
+        cli_mod.cli, ["index", str(docs), "--persist-dir", str(tmp_path / "idx")]
+    )
     assert result.exit_code == 0, result.output
     assert done
     assert "Indexed 50/60 files (10 files left)" in result.output
