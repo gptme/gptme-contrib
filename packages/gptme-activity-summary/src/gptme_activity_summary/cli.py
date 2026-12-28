@@ -523,11 +523,13 @@ def extract_narrative_from_md(content: str) -> str:
         r"# |\*\d{4}-\d\d-\d\d to \d{4}-\d\d-\d\d\*$|## Model Usage$|\|"
         r"|\*\*(Sessions|Commits|PRs merged|Issues closed|Models|Tokens|Cost)\*\*: "
     )
+    # The first section, also in the older "**Section**:" style that the list parser reads.
+    section = re.compile(r"##+ |\*\*[^*]+\*\*:?\s*$|\*\*Key Insight\*\*")
     prose: list[str] = []
     for line in content.splitlines():
         if not prose and (not line.strip() or header.match(line)):
             continue
-        if line.startswith("## "):
+        if section.match(line):
             break
         prose.append(line)
     return "\n".join(prose).strip()

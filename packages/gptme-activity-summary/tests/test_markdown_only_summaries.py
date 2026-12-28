@@ -48,6 +48,15 @@ def test_headers_and_sections_are_not_prose(metrics, milestones):
     assert cli.extract_narrative_from_md(summary.to_markdown()) == ""
 
 
+@pytest.mark.parametrize("prose", ["", "What the day was."])
+@pytest.mark.parametrize(
+    "section", ["**Accomplishments**:\n- a", "**Themes**\n- a", "**Key Insight**: b", "### More\nc"]
+)
+def test_prose_ends_at_an_older_style_section(prose, section):
+    text = f"# Daily Summary: 2026-12-21\n\n{prose}\n\n{section}\n"
+    assert cli.extract_narrative_from_md(text) == prose
+
+
 def test_markdown_week_reaches_the_monthly_prompt(tmp_path, monkeypatch):
     prompts = []
 
@@ -79,4 +88,4 @@ def test_day_without_a_key_insight_shows_its_prose(tmp_path, suffix):
     (tmp_path / f"2026-12-21{suffix}").write_text(text)
     loaded = cli._load_daily_summary_dict(str(tmp_path / "2026-12-21"))
     assert loaded is not None
-    assert "Key insight: What the day was." in cc_backend._format_daily_summary(loaded)
+    assert cc_backend._format_daily_summary(loaded).endswith("\nKey insight: What the day was.")
