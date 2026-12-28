@@ -114,13 +114,18 @@ harness and tool: commits match by SHA when available, otherwise a unique result
 of the same kind in the same repository within five seconds is required. A
 trailer always wins over shell attribution. Events may wait up to five seconds
 for a tool result from the next poll; unmatched shell evidence is emitted as a
-fallback (including repositories with reflogs disabled). Ambiguous concurrent
+fallback (including repositories with reflogs disabled), except where it adds
+nothing: a commit result without a hash is dropped when the checkout has a HEAD
+reflog, because the reflog either reported that commit already or shows that
+none was made (a refusal hidden by `| tail`). Ambiguous concurrent
 results are not used to guess a session. Pass `--no-git` to rely on shell output
 only.
 
 Without git watching, or for repos that can't be resolved, commits, pushes and
 PRs are reported when the tool **result** shows the command succeeded; a failed
-call becomes `error` instead. PRs always come from the tool result (`gh pr
+call becomes `error` instead. A dry run, `--help` or text that only mentions a command
+does not count. A command that is still running in the background reports
+nothing; with git watching, its commit or push arrives through the reflog. PRs always come from the tool result (`gh pr
 create` output). gptme's markdown tool format has no call ids, so there they
 are reported with the call.
 

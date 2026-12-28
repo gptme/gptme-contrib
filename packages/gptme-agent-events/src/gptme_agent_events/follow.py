@@ -919,12 +919,41 @@ class Follower:
             if self._emitted(common, e):
                 continue  # a duplicate shell report, or the reflog already won
             if now - seen >= hold:
+                if self._adds_nothing(common, e):
+                    continue
                 self._mark_emitted(now, common, e)
                 kept.append(e)
             else:
                 waiting.append((seen, common, e))
         self._git_shell = waiting
         return kept
+
+    def _adds_nothing(self, common: Path, e: AgentEvent) -> bool:
+        """Whether an unpaired shell landing without a hash is no landing of its own.
+
+        A commit in a checkout with a HEAD reflog is always in that reflog. If
+        none was left to pair with, it was reported already (a slow command), or
+        it never happened (a refusal hidden by ``| tail``). A push may go to a
+        URL that has no reflog, so it is dropped only for one matching receipt.
+        """
+        assert self.git is not None
+        if e.detail.get("sha"):
+            return False
+        if e.kind == "commit":
+            directory = e.detail.get("dir")  # without it, the checkout is a guess
+            return isinstance(directory, str) and self.git.has_head_reflog(directory)
+        refs = self._push_refs(e)
+        if not refs and "ref" in e.detail:
+            return False  # an unconfigured URL
+        receipts = [
+            item
+            for item in self._git_emitted
+            if item[1] == common and item[2] == e.kind and item[4] and (not refs or refs & item[5])
+        ]
+        if len(receipts) != 1:
+            return False
+        self._git_emitted.remove(receipts[0])
+        return True
 
     def _same_tip(self, common: Path, e: AgentEvent, shell: AgentEvent) -> bool:
         """Whether a reflog event and a shell event name the same commit."""

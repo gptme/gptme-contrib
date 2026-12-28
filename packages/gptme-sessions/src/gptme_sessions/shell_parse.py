@@ -175,8 +175,15 @@ _TS_ARG_TYPES = frozenset(
 _GIT_VALUE_OPTS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"})
 
 
-def _ts_git_subcommand(cmd_node: Any) -> str | None:
-    """Return git's subcommand — the first positional (non-option) argument.
+def _ts_command_words(cmd_node: Any) -> list[str]:
+    """Arguments of a command node as written, quotes included."""
+    return [
+        str(c.text.decode(errors="replace")) for c in cmd_node.children if c.type in _TS_ARG_TYPES
+    ]
+
+
+def _ts_git_subcommand(cmd_node: Any) -> tuple[str | None, list[str]]:
+    """Return git's subcommand (the first positional argument) and what follows it.
 
     Anchoring on the subcommand avoids false positives that a bare
     ``"commit" in args`` check produces: ``git log commit`` or
@@ -188,9 +195,7 @@ def _ts_git_subcommand(cmd_node: Any) -> str | None:
     # Every argument counts, not just bare words: a quoted option value
     # (`git -C "a b" commit`) is a string node, and dropping it made `-C`
     # consume the subcommand as its value.
-    words = [
-        str(c.text.decode(errors="replace")) for c in cmd_node.children if c.type in _TS_ARG_TYPES
-    ]
+    words = _ts_command_words(cmd_node)
     i = 0
     while i < len(words):
         word = words[i]
@@ -198,8 +203,31 @@ def _ts_git_subcommand(cmd_node: Any) -> str | None:
             # Skip the option, and its value too for value-taking options.
             i += 2 if word in _GIT_VALUE_OPTS else 1
             continue
-        return word
-    return None
+        return word, words[i + 1 :]
+    return None, []
+
+
+# Options of git commit/push whose value is the next word, so that
+# ``git commit -m --help`` is still a commit.
+_COMMIT_VALUE_OPTS = frozenset(
+    {"-m", "--message", "-F", "--file", "-t", "--template", "-C", "-c", "--author", "--date"}
+)
+_PUSH_VALUE_OPTS = frozenset({"-o", "--push-option", "--repo", "--receive-pack", "--exec"})
+
+
+def _lands_nothing(words: list[str], push: bool = False) -> bool:
+    """Whether commit/push arguments only preview or explain: a dry run or help.
+
+    ``-n`` is ``--dry-run`` for ``git push`` but ``--no-verify`` for ``git commit``.
+    """
+    stops = {"--dry-run", "--help", "-h"} | ({"-n"} if push else set())
+    value_opts = _PUSH_VALUE_OPTS if push else _COMMIT_VALUE_OPTS
+    i = 0
+    while i < len(words) and words[i] != "--":
+        if words[i] in stops:
+            return True
+        i += 2 if words[i] in value_opts else 1
+    return False
 
 
 def _ts_has_git_commit(cmd: str) -> bool:
@@ -213,9 +241,12 @@ def _ts_has_git_commit(cmd: str) -> bool:
             continue
         name = name_nodes[0].text.decode()
         if name == "git-safe-commit":
-            return True
-        if name == "git" and _ts_git_subcommand(cmd_node) == "commit":
-            return True
+            if not _lands_nothing(_ts_command_words(cmd_node)):
+                return True
+        elif name == "git":
+            subcommand, rest = _ts_git_subcommand(cmd_node)
+            if subcommand == "commit" and not _lands_nothing(rest):
+                return True
     return False
 
 
@@ -229,7 +260,23 @@ def _ts_has_git_push(cmd: str) -> bool:
         if not name_nodes:
             continue
         name = name_nodes[0].text.decode()
-        if name == "git" and _ts_git_subcommand(cmd_node) == "push":
+        if name != "git":
+            continue
+        subcommand, rest = _ts_git_subcommand(cmd_node)
+        if subcommand == "push" and not _lands_nothing(rest, push=True):
+            return True
+    return False
+
+
+def _ts_has_gh_pr_create(cmd: str) -> bool:
+    """Tree-sitter: True when cmd runs ``gh pr create`` for real."""
+    root = _PARSER.parse(cmd.encode()).root_node
+    for cmd_node in _ts_find_all(root, "command"):
+        name = next((c for c in cmd_node.children if c.type == "command_name"), None)
+        if name is None or name.text.decode() != "gh":
+            continue
+        words = _ts_command_words(cmd_node)
+        if words[:2] == ["pr", "create"] and not {"--dry-run", "--help", "-h"} & set(words[2:]):
             return True
     return False
 
@@ -430,21 +477,45 @@ def bash_heredoc_write_paths(cmd: str) -> list[str]:
 def has_git_commit_command(cmd: str) -> bool:
     """True when *cmd* contains a ``git commit`` or ``git-safe-commit`` call.
 
+    A dry run or ``--help`` commits nothing and does not count.
     Uses tree-sitter-bash when available; falls back to regex otherwise.
     """
     if _TREE_SITTER_AVAILABLE:
         return _ts_has_git_commit(cmd)
-    return bool(_COMMIT_AT_CMD_POS_RE.search(_mask_quoted(cmd)))
+    masked = _mask_quoted(cmd)
+    return any(
+        not _lands_nothing(_words_after(masked, m.end()))
+        for m in _COMMIT_AT_CMD_POS_RE.finditer(masked)
+    )
 
 
 def has_git_push_command(cmd: str) -> bool:
     """True when *cmd* contains a ``git push`` call.
 
+    A dry run or ``--help`` pushes nothing and does not count.
     Uses tree-sitter-bash when available; falls back to regex otherwise.
     """
     if _TREE_SITTER_AVAILABLE:
         return _ts_has_git_push(cmd)
-    return bool(_PUSH_CMD_RE.search(cmd))
+    return any(
+        not _lands_nothing(_words_after(cmd, m.end()), push=True)
+        for m in _PUSH_CMD_RE.finditer(cmd)
+    )
+
+
+def _words_after(cmd: str, start: int) -> list[str]:
+    """Words from ``start`` to the end of that simple command (regex fallback)."""
+    return re.split(r"[;&|\n)]", cmd[start:], maxsplit=1)[0].split()
+
+
+def runs_pr_create(cmd: str) -> bool:
+    """True when *cmd* runs ``gh pr create`` or ``safe-pr-create.sh`` anywhere.
+
+    Unlike :func:`has_pr_create_command` it does not ask whether the output can
+    be trusted to name the new PR, so later steps (``&& gh pr checks``) are fine.
+    Without tree-sitter only the stricter check is available.
+    """
+    return has_pr_create_command(cmd) or (_TREE_SITTER_AVAILABLE and _ts_has_gh_pr_create(cmd))
 
 
 _GIT_C_RE = re.compile(r"""\bgit\s+-C\s+(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s;&|]+))""")
@@ -1059,7 +1130,7 @@ def has_pr_create_command(command: str) -> bool:
                 trimmer_end += 1  # the trimmer's own arguments
             if raw_ok and _trimmer_uses_stdin_only(trimmer, raw[end + 2 : trimmer_end]):
                 rest = tokens[trimmer_end:]
-        if "--dry-run" not in tokens[index:cmd_end] and all(
+        if {"--dry-run", "--help", "-h"}.isdisjoint(tokens[index:cmd_end]) and all(
             not token.strip(";\n") for token in rest
         ):
             return True

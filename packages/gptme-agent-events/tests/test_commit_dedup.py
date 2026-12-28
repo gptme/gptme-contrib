@@ -864,3 +864,176 @@ def test_pending_pushes_resolve_each_sha_once_per_pass(repo, monkeypatch):
     shell_rev = f"{shell.detail['sha']}^{{commit}}"
     assert resolved.count(shell_rev) == 1, "shell tip never compared, or re-resolved"
     assert len(resolved) == len(set(resolved))
+
+
+# -- shell results without a hash -----------------------------------------------
+
+
+def test_late_result_without_a_hash_is_not_a_second_commit(repo):
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    sha = commit(repo, "quiet", None)
+    events = f._with_git([], False)
+    now[0] += 6
+    events += f._with_git([], False)  # released from the reflog alone
+    now[0] += 20
+    shell = AgentEvent(
+        kind="commit",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo)},  # `git commit -q` prints no hash
+    )
+    events += f._with_git([shell], False)
+    now[0] += 6
+    events += f._with_git([], False)
+    assert [e.detail.get("sha") for e in events if e.kind == "commit"] == [sha[:12]]
+
+
+def test_refused_commit_behind_a_pipe_is_not_a_commit(repo):
+    now = [100.0]
+    commit(repo, "earlier", None)
+    w = GitWatcher(clock=lambda: 4e9)  # the earlier commit is history
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    f._with_git([], False)
+    shell = AgentEvent(
+        kind="commit",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo)},
+    )
+    events = f._with_git([shell], False)
+    now[0] += 6
+    events += f._with_git([], False)
+    assert events == []
+
+
+def test_quiet_commit_without_a_reflog_is_still_reported(repo):
+    """core.logAllRefUpdates=false: the shell result is the only evidence."""
+    git("config", "core.logAllRefUpdates", "false", cwd=repo)
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "quiet", None)
+    shell = AgentEvent(
+        kind="commit",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo)},
+    )
+    assert f._with_git([shell], False) == []
+    now[0] += 6
+    assert f._with_git([], False) == [shell]
+
+
+def test_quiet_commit_in_an_unknown_directory_is_still_reported(repo):
+    """`cd "$WT" && git commit -q`: the session cwd's reflog proves nothing."""
+    now = [100.0]
+    commit(repo, "earlier", None)
+    w = GitWatcher(clock=lambda: 4e9)
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    shell = AgentEvent(
+        kind="commit",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"cwd": str(repo)},
+    )
+    assert f._with_git([shell], False) == []
+    now[0] += 6
+    assert f._with_git([], False) == [shell]
+
+
+@pytest.mark.parametrize("detail", [{"ref": "origin/main"}, {}], ids=["new-branch", "quiet"])
+def test_late_push_result_without_a_hash_is_not_a_second_push(repo, detail):
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "c", None)
+    git("push", "-q", "origin", "main", cwd=repo)
+    events = f._with_git([], True)
+    now[0] += 6
+    events += f._with_git([], True)
+    shell = AgentEvent(
+        kind="push",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), **detail},
+    )
+    now[0] += 20
+    events += f._with_git([shell], False)
+    now[0] += 6
+    events += f._with_git([], False)
+    assert [e.detail.get("source") for e in events if e.kind == "push"] == ["git"]
+    # The receipt is used up: a further push without a reflog is a push of its own.
+    f._with_git([shell], False)
+    now[0] += 6
+    assert f._with_git([], False) == [shell]
+
+
+def test_push_to_an_unconfigured_url_does_not_use_up_a_receipt(repo):
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "c", None)
+    git("push", "-q", "origin", "main", cwd=repo)
+    f._with_git([], True)
+    now[0] += 6
+    f._with_git([], True)
+    shell = AgentEvent(
+        kind="push",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), "ref": ""},
+    )
+    f._with_git([shell], False)
+    now[0] += 6
+    assert f._with_git([], False) == [shell]
+
+
+# -- renamed remotes ----------------------------------------------------------
+
+
+def test_remote_rename_does_not_repeat_pushes(repo):
+    w = GitWatcher(slack=120)
+    w.watch(str(repo))
+    w.poll()
+    commit(repo, "c", "s")
+    git("push", "-q", "origin", "main", cwd=repo)
+    assert [e.kind for e in w.poll(rediscover=True)] == ["commit", "push"]
+    git("remote", "rename", "origin", "upstream", cwd=repo)
+    assert w.poll(rediscover=True) == []
+    # Pushes after the rename are reported, once each.
+    commit(repo, "d", "s")
+    git("push", "-q", "upstream", "main", cwd=repo)
+    refs = [e.detail.get("ref") for e in w.poll(rediscover=True) if e.kind == "push"]
+    assert refs == ["upstream/main"]
+
+
+def test_remote_rename_seen_by_a_hot_poll_does_not_repeat_pushes(repo):
+    w = GitWatcher(slack=120)
+    w.watch(str(repo))
+    w.poll()
+    commit(repo, "c", "s")
+    git("push", "-q", "origin", "main", cwd=repo)
+    assert [e.kind for e in w.poll(rediscover=True)] == ["commit", "push"]
+    git("remote", "rename", "origin", "upstream", cwd=repo)
+    assert w.poll() == []
+    assert w.poll(rediscover=True) == []

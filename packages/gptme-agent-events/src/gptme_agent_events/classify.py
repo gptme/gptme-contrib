@@ -1,15 +1,19 @@
 """Map harness tool names to harness-agnostic classes, and spot landing commands.
 
-Commit and push detection reuses gptme-sessions' shell parser (tree-sitter-bash
+Commit, push and PR detection reuses gptme-sessions' shell parser (tree-sitter-bash
 when installed, regex otherwise), so this stream and the session ledger agree
-on what counts as a commit.
+on what counts as one.
 """
 
 from __future__ import annotations
 
 import re
 
-from gptme_sessions.shell_parse import has_git_commit_command, has_git_push_command
+from gptme_sessions.shell_parse import (
+    has_git_commit_command,
+    has_git_push_command,
+    runs_pr_create,
+)
 
 CLAUDE_CODE_TOOLS = {
     "Read": "read",
@@ -77,7 +81,6 @@ _TEST_RE = re.compile(
     r"|cargo\s+(?:test|nextest)|go\s+test"
     r")\b"
 )
-_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b")
 
 
 def classify_tool(harness: str, name: str, command: str | None = None) -> str:
@@ -96,6 +99,6 @@ def landing_kinds(command: str | None) -> list[str]:
         kinds.append("commit")
     if has_git_push_command(command):
         kinds.append("push")
-    if _PR_CREATE_RE.search(command) and "--dry-run" not in command:
+    if runs_pr_create(command):
         kinds.append("pr_open")
     return kinds

@@ -557,3 +557,47 @@ class TestHasPrCreateCommandAfterGitSteps:
         from gptme_sessions.shell_parse import has_pr_create_command
 
         assert has_pr_create_command(cmd) is False
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "command, commits, pushes",
+    [
+        ("git commit --dry-run", False, False),
+        ("git -C /x commit -a --dry-run", False, False),
+        ("git commit --help", False, False),
+        ("git-safe-commit --help", False, False),
+        ("git push --dry-run", False, False),
+        ("git push -n origin master", False, False),
+        ("git commit -n -m x", True, False),  # --no-verify
+        ('git commit -m "support --dry-run"', True, False),
+        ("git commit -m --help", True, False),
+        ("git commit -m x -- --help", True, False),
+        ("git commit --dry-run && git commit -m x", True, False),
+        ("git commit -m x && git push --dry-run", True, False),
+        ("git commit --dry-run; git push", False, True),
+    ],
+)
+def test_previews_and_help_are_not_landings(monkeypatch, tree_sitter, command, commits, pushes):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    assert shell_parse.has_git_commit_command(command) is commits
+    assert shell_parse.has_git_push_command(command) is pushes
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ("gh pr create --fill && gh pr checks --watch", True),
+        ("cat > b.md <<'EOF'\ntext\nEOF\ngh pr create --title t --body-file b.md", True),
+        ("bash scripts/safe-pr-create.sh --title t", True),
+        ("gh pr create --help", False),
+        ("grep -rn 'gh pr create' docs/", False),
+        ("cat > t.sh <<'EOF'\ngh pr create --fill\nEOF", False),
+    ],
+)
+def test_runs_pr_create(command, expected):
+    if not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    assert shell_parse.runs_pr_create(command) is expected

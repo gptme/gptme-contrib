@@ -258,6 +258,11 @@ class Extractor:
         return self._landed(ts, name, kinds, command, cwd, output, **kw)
 
 
+# What Claude Code returns for a command it leaves running: started in the
+# background, or moved there by a timeout or an incoming message.
+_CLAUDE_BACKGROUND_RE = re.compile(r"Command [^\n]{0,90}\bbackground (?:with |\()ID: \w")
+
+
 class ClaudeCodeExtractor(Extractor):
     """Claude Code transcripts: ``~/.claude/projects/<slug>/<session>.jsonl``."""
 
@@ -316,11 +321,15 @@ class ClaudeCodeExtractor(Extractor):
         else:
             for block in blocks:
                 if block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str):
+                    text = result_text(block.get("content"))
+                    if _CLAUDE_BACKGROUND_RE.match(text):
+                        self._pending.pop(block["tool_use_id"], None)
+                        continue  # still running: nothing has landed or failed yet
                     out += self._result(
                         ts,
                         block["tool_use_id"],
                         bool(block.get("is_error")),
-                        result_text(block.get("content")),
+                        text,
                         **sub,
                     )
         return out
@@ -331,7 +340,13 @@ class ClaudeCodeExtractor(Extractor):
 # there keeps a line like "error: ..." printed by a hook during a successful
 # commit from turning the commit into an error.
 _GPTME_FENCED_RE = re.compile(r"^```.*?^```[ \t]*$", re.MULTILINE | re.DOTALL)
-_GPTME_STATUS_RE = re.compile(r"^(?:Return code: -?[1-9]\d*|Process interrupted\b)", re.MULTILINE)
+# A command stopped by the timeout or the output cap has no return code line.
+_GPTME_STATUS_RE = re.compile(
+    r"^(?:Return code: -?[1-9]\d*|Process interrupted\b"
+    r"|Command timed out \(after |Command killed \(output exceeded )",
+    re.MULTILINE,
+)
+_GPTME_BACKGROUND_RE = re.compile(r"(?:Promoted to|Started) background shell job #\d+")
 
 
 def gptme_result_failed(content: str) -> bool:
@@ -353,6 +368,9 @@ class GptmeExtractor(Extractor):
         if role == "system":
             call_id = rec.get("call_id")
             if isinstance(call_id, str):
+                if _GPTME_BACKGROUND_RE.match(content):
+                    self._pending.pop(call_id, None)
+                    return []  # still running: nothing has landed or failed yet
                 failed = gptme_result_failed(content)
                 return self._result(ts, call_id, failed, content)
             return []
@@ -371,7 +389,8 @@ class GptmeExtractor(Extractor):
                 # Markdown and XML results carry no call id to pair with, so
                 # report landings when the call is made.
                 out += self._landed(ts, name, kinds, command, self.cwd, "")
-        if not calls:
+        # `complete` is how an autonomous session says it is done.
+        if not calls or any(name == "complete" for name, *_ in calls):
             out.append(self._ev("turn_end", ts))
         return out
 
