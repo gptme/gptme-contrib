@@ -503,8 +503,7 @@ def call_claude_code(
                                 gptme_result[narrative_key] = gptme_result.pop(alt_key)
                                 gptme_response = json.dumps(gptme_result)
                                 break
-                    _keys = (narrative_key,) if narrative_key else _SUMMARY_NARRATIVE_KEYS
-                    if any(_is_nonempty_str(gptme_result.get(key)) for key in _keys):
+                    if _is_summary_reply(gptme_result, narrative_key):
                         logger.warning(
                             "Claude subscriptions unavailable; gptme fallback produced a summary"
                         )
@@ -619,6 +618,27 @@ def _has_text(value: Any) -> bool:
     if isinstance(value, list):
         return any(_has_text(item) for item in value)
     return bool(value.strip() if isinstance(value, str) else value)
+
+
+#: Fields whose text makes a reply a summary even without a narrative. The gptme
+#: fallback accepted only narrative keys, so on quota days a reply that carried
+#: the report's structured fields was dropped.
+_SUMMARY_CONTENT_KEYS = (
+    "accomplishments",
+    "top_accomplishments",
+    "milestones",
+    "major_achievements",
+    "highlights",
+    "projects_active",
+    "time_breakdown",
+    "themes",
+)
+
+
+def _is_summary_reply(result: dict[str, Any], narrative_key: str | None) -> bool:
+    """Whether a fallback reply carries a summary, with or without a narrative."""
+    keys = (narrative_key,) if narrative_key else _SUMMARY_NARRATIVE_KEYS
+    return any(_has_text(result.get(key)) for key in (*keys, *_SUMMARY_CONTENT_KEYS))
 
 
 def _flag_failed_reply(result: dict[str, Any], *content_keys: str) -> None:
@@ -1153,7 +1173,9 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    _flag_failed_reply(result, "narrative", "highlights")
+    # The time breakdown is the report for a day; do not refuse it for a missing
+    # narrative and lose what `_run_human_summary` would have printed.
+    _flag_failed_reply(result, "narrative", "highlights", "time_breakdown", "themes")
 
     return result
 

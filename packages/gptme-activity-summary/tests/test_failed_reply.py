@@ -101,3 +101,19 @@ def test_github_reply_with_projects_but_no_narrative_is_not_a_failure(monkeypatc
     monkeypatch.setattr(cc_backend, "call_claude_code", lambda *a, **k: reply)
     result = cc_backend.summarize_github_activity_with_cc("ctx", "someone", "a week")
     assert not result.get("_cc_failed")
+
+
+def test_gptme_fallback_accepts_a_reply_with_only_structured_fields():
+    # On quota days the fallback used to keep a reply only for a narrative key,
+    # dropping the same shape the direct path now accepts.
+    assert cc_backend._is_summary_reply(
+        {"projects_active": [{"repo": "o/r", "description": "shipped it"}]}, "narrative"
+    )
+    assert not cc_backend._is_summary_reply({}, "narrative")
+
+
+def test_human_day_reply_with_only_a_time_breakdown_is_not_a_failure(monkeypatch):
+    reply = json.dumps({"time_breakdown": ["Coding: 3h (gptme)"], "themes": ["coding"]})
+    monkeypatch.setattr(cc_backend, "call_claude_code", lambda *a, **k: reply)
+    result = cc_backend.summarize_human_day_with_cc("ctx", "someone", "2026-12-22")
+    assert not result.get("_cc_failed")
