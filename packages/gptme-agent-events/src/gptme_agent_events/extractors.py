@@ -247,6 +247,13 @@ def _quiet_push_refs(directory: str, remote: str, specs: list[str] | None) -> li
                 branch = (
                     head.stdout.strip().removeprefix("refs/heads/") if head.returncode == 0 else ""
                 )
+            elif not dst:
+                # Git also accepts abbreviated sources such as heads/main;
+                # their destination is the resolved branch, not that spelling.
+                source = run([*git, "rev-parse", "--symbolic-full-name", "--verify", src])
+                full = source.stdout.strip()
+                if source.returncode == 0 and full.startswith("refs/heads/"):
+                    branch = full.removeprefix("refs/heads/")
             if not branch or branch.startswith("refs/") or "*" in branch:
                 return None
             branches.append(branch)

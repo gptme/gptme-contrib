@@ -325,7 +325,14 @@ def test_quiet_push_to_a_branch_literally_named_head(tmp_path, monkeypatch, dest
 @pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
 @pytest.mark.parametrize("mode", ["current", "simple", "upstream"])
 @pytest.mark.parametrize(
-    "command", ["git push -q origin", "git push -q", "git push -q origin HEAD"]
+    "command",
+    [
+        "git push -q origin",
+        "git push -q",
+        "git push -q origin HEAD",
+        "git push -q origin heads/main",
+        "git push -q origin refs/heads/main",
+    ],
 )
 def test_quiet_push_when_a_tag_shares_the_branch_name(tmp_path, monkeypatch, mode, command):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
