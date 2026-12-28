@@ -206,6 +206,16 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
             " y = 2",
             '-"""',
         ],
+        # a quote in a comment is not a string end
+        [
+            '-# """',
+            '-"""',
+            " x = 1",
+            '-@click.option("--secret", help="a")',
+            '+@click.option("--secret", help="b")',
+            " y = 2",
+            '-"""',
+        ],
         # one kind of quotes may be text inside the other
         [
             "-'''",
