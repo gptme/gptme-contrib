@@ -484,3 +484,28 @@ def test_collect_open_prs_later_failure_keeps_fetched_prs(
     prs = col.collect_open_prs(["o/r"], "alice", limit_per_repo=2, errors=errors)
     assert [p["number"] for p in prs] == [0, 1]
     assert errors == [f"open PRs unavailable (o/r): {reason}"]
+
+
+def test_active_task_comes_before_old_todos(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gptme_daily_briefing import collectors as col
+
+    # `gptodo list --json` sorts by creation date, oldest first.
+    tasks = [{"id": f"old-todo-{i}", "state": "todo"} for i in range(6)]
+    tasks.append({"id": "working-on-this-now", "state": "active"})
+    monkeypatch.setattr(col, "_run", lambda *a, **k: json.dumps({"tasks": tasks}))
+    result = col.collect_active_tasks(tmp_path)
+    assert result[0] == "working-on-this-now"
+    assert result[1:] == [f"old-todo-{i}" for i in range(5)] + ["... and 1 more"]
+
+
+def test_collect_active_tasks_marks_truncation_only_when_cut(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gptme_daily_briefing import collectors as col
+
+    tasks = [{"id": f"t{i}", "state": "todo"} for i in range(6)]
+    tasks.append({"id": "done", "state": "done"})
+    monkeypatch.setattr(col, "_run", lambda *a, **k: json.dumps({"tasks": tasks}))
+    assert col.collect_active_tasks(tmp_path) == [f"t{i}" for i in range(6)]

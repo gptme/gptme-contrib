@@ -140,7 +140,10 @@ def collect_blockers(repo: str, label: str, limit: int = 6, max_pages: int = 5) 
 
 
 def collect_active_tasks(workspace_root: Path, limit: int = 6) -> list[str]:
-    """Active and todo task ids via `gptodo list --json` (run inside workspace_root).
+    """Active, then todo, task ids via `gptodo list --json` (run inside workspace_root).
+
+    Active tasks always come first; if more than ``limit`` tasks match, the list is
+    cut and ends with a ``"... and N more"`` entry.
 
     A failed fetch is not "no active tasks": a successful call always prints
     ``{"tasks": [...]}``. Anything else returns a single
@@ -161,7 +164,17 @@ def collect_active_tasks(workspace_root: Path, limit: int = 6) -> list[str]:
     tasks = data.get("tasks") if isinstance(data, dict) else None
     if not isinstance(tasks, list) or not all(isinstance(t, dict) for t in tasks):
         return unavailable("unexpected gptodo output")
-    return [t["id"] for t in tasks if t.get("state") in ("active", "todo") and t.get("id")][:limit]
+    # `gptodo list --json` is oldest-first; take every active task before any todo
+    # so old todos can't crowd out the task being worked on, and say so when cut.
+    ids = [
+        t["id"]
+        for state in ("active", "todo")
+        for t in tasks
+        if t.get("state") == state and t.get("id")
+    ]
+    if len(ids) > limit:
+        return [*ids[:limit], f"... and {len(ids) - limit} more"]
+    return ids
 
 
 def collect_waiting_tasks(workspace_root: Path, limit: int = 8) -> list[dict[str, str]]:
