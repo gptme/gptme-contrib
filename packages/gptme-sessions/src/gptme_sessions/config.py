@@ -188,8 +188,3 @@ def configured_roots(harness: str) -> list[Path]:
 def configured_hosts() -> dict[Path, str]:
     """The host named for a root, by its resolved path."""
     return {root.resolve(): host for root, host in _load_or_warn().hosts.items()}
-
-
-def behavior_config() -> BehaviorConfig:
-    """The ``[behavior]`` table, or its defaults."""
-    return _load_or_warn().behavior

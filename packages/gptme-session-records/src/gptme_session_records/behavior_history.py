@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from gptme_sessions.compressed import DecompressorUnavailable, open_session_text
-from gptme_sessions.config import behavior_config
+from gptme_sessions.config import load_config
 from gptme_sessions.transcript import read_transcript
 
 from .behavior_counters import VERSIONS, BehaviorCounts, BehaviorSettings, count_messages
@@ -49,7 +49,8 @@ class BehaviorRow:
     versions: dict[str, str] = field(default_factory=dict)
     """Every definition the session was counted under, also of counters without a value."""
     started_at: str | None = None
-    """When the session began, so that rows can be put on a time axis without the records."""
+    """When the session began, so that rows can be put on a time axis without the records.
+    ``None`` when neither the transcript nor the record says."""
     run_type: str | None = None
     harness_version: str | None = None
 
@@ -80,7 +81,7 @@ class BehaviorRow:
             reasoning_effort=record.reasoning_effort,
             counters=counters,
             versions=versions,
-            started_at=started_at or record.start_time or record.timestamp,
+            started_at=started_at or record.start_time,
             run_type=record.run_type,
             harness_version=harness_version,
         )
@@ -229,7 +230,7 @@ def harness_version(path: Path) -> str | None:
 
 def configured_settings() -> BehaviorSettings:
     """The agent's own deadline phrase and queue commands from the config file."""
-    config = behavior_config()
+    config = load_config().behavior
     own = {
         "deadline_pattern": config.deadline_pattern,
         "queue_pattern": config.queue_pattern,
@@ -304,7 +305,9 @@ def backfill(
             continue
         row = count_record(record, settings, locate)
         if row is None:
-            missing += 1
+            # A row that only lacks a start time stays as it is.
+            if held is None or held.versions != VERSIONS:
+                missing += 1
         else:
             rows.append(row)
     return history.append(rows), missing

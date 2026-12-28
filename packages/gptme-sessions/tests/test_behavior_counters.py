@@ -312,6 +312,22 @@ def test_rows_say_when_and_what_kind_of_run(tmp_path: Path) -> None:
     assert history.current()["a"].started_at == row.started_at
     assert backfill([record], history) == (0, 0)
 
+    history.path.write_text(json.dumps(bare) + "\n")
+    record.trajectory_path = str(tmp_path / "pruned.jsonl")
+    assert backfill([record], history) == (0, 0)  # it has a current row, so not missing
+
+
+def test_the_time_of_the_record_is_not_a_start(tmp_path: Path) -> None:
+    undated = tmp_path / "t.jsonl"
+    undated.write_text(
+        json.dumps({"type": "user", "sessionId": "s", "message": {"role": "user", "content": "x"}})
+        + "\n"
+    )
+    record = _record("a", undated)
+    assert record.timestamp
+    row = count_record(record)
+    assert row is not None and row.started_at is None
+
 
 def test_an_agent_sets_its_own_phrases_and_can_switch_rows_off(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -343,6 +359,7 @@ def test_an_agent_sets_its_own_phrases_and_can_switch_rows_off(
     _write_behavior_row(store, record)
     assert set(store.behavior_history().current()) == {"a"}
     store.behavior_history().path.unlink()
-    config.write_text("[behavior]\nenabled = false\n")
-    _write_behavior_row(store, record)
-    assert not store.behavior_history().path.exists()
+    for text in ("", "[[roots]]\n"):  # also with a mistake elsewhere in the file
+        config.write_text(text + "[behavior]\nenabled = false\n")
+        _write_behavior_row(store, record)
+        assert not store.behavior_history().path.exists()
