@@ -32,9 +32,14 @@ def _org_card(tmp_path, services, sessions):
 
 
 def test_org_card_lists_only_running_services(tmp_path):
-    states = {"ok": "active", "rereading": "reloading", "stopped": "inactive", "crashed": "failed"}
+    states = {
+        "ok": "active",
+        "agent-session": "activating",  # a oneshot unit during its run
+        "stopped": "inactive",
+        "crashed": "failed",
+    }
     services = [{"name": name, "active": state} for name, state in states.items()]
-    assert _org_card(tmp_path, services, [])["running_services"] == ["ok", "rereading"]
+    assert _org_card(tmp_path, services, [])["running_services"] == ["ok", "agent-session"]
 
 
 def test_org_card_shows_last_session(tmp_path):

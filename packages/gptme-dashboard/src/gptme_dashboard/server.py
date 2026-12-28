@@ -46,6 +46,11 @@ except ImportError:
         _tomllib = None  # type: ignore[assignment]
 
 
+# systemd states of a unit with something running. A oneshot unit, such as a timer's
+# agent session, is "activating" for its whole run.
+_LIVE_STATES = frozenset({"active", "reloading", "activating", "deactivating"})
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Block all HTTP redirects to prevent SSRF via open redirects."""
 
@@ -155,7 +160,7 @@ def _fetch_agent_card(agent: "dict[str, str]") -> "dict[str, Any]":
             s["name"]
             for s in svcs
             # /api/services sends systemd's word for the state, e.g. "failed"
-            if isinstance(s, dict) and s.get("active") in ("active", "reloading") and "name" in s
+            if isinstance(s, dict) and s.get("active") in _LIVE_STATES and "name" in s
         ]
     else:
         card["running_services"] = None
@@ -985,8 +990,6 @@ def create_app(
 
             health_list: list[dict[str, Any]] = []
             utcnow = datetime.now(timezone.utc)
-            # Hoist out of loop — same frozenset every iteration
-            _active_states = frozenset({"active", "reloading", "activating", "deactivating"})
 
             for unit in relevant:
                 name = unit.get("unit", "")
@@ -1092,7 +1095,7 @@ def create_app(
                 # Classify health
                 # Treat transient systemd states (reloading/activating/deactivating)
                 # as non-unhealthy — they are normal lifecycle transitions, not failures.
-                if active not in _active_states:
+                if active not in _LIVE_STATES:
                     health = "unhealthy"
                 elif recent_errors > 20 or restart_count > 5:
                     health = "degraded"
