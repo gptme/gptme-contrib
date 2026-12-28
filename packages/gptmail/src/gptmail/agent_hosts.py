@@ -58,10 +58,16 @@ def is_own_message(meta: dict[str, Any], self_name: str) -> bool:
     return not from_host or from_host == current_host()
 
 
-def for_this_host(row: dict[str, Any]) -> bool:
-    """False only for mail addressed to another machine of this agent."""
+def for_this_host(row: dict[str, Any], self_name: str) -> bool:
+    """Whether a message in a peer's outbox is ours to fetch.
+
+    Not if it names another machine, nor if this agent wrote it on another
+    machine without naming ours: that is the other machine's mail to itself.
+    """
     to_host, own = _host(row.get("to_host")), current_host()
-    return not to_host or own is None or to_host == own
+    if not to_host:
+        return str(row.get("from") or "").strip().lower() != self_name
+    return own is None or to_host == own
 
 
 def route(agents: Agents, name: str, host: object) -> tuple[Agents, str | None]:
@@ -100,18 +106,13 @@ def address_host(agents: Agents, address: str) -> str | None:
     return None
 
 
-def refuse_own_host(to: str, host: str | None, self_name: str) -> None:
-    """Refuse mail to this agent on a named host that is, or could be, this machine."""
-    if to != self_name or host is None:
-        return
-    own = current_host()
-    if own is None:
+def require_own_host(to: str, host: str | None, self_name: str) -> None:
+    """Refuse mail to this agent on a named host while this machine has no name."""
+    if to == self_name and host is not None and current_host() is None:
         raise click.ClickException(
-            f"'{to}@{host}' is this agent on another machine; set GPTMAIL_HOST to this "
-            "machine's name so the receiver can tell the two apart."
+            f"'{to}@{host}' is this agent on a named machine; set GPTMAIL_HOST to this "
+            "machine's name so the two can be told apart."
         )
-    if own == host:
-        raise click.ClickException("cannot send a message to yourself.")
 
 
 def broadcast_recipients(agents: Agents, self_name: str) -> list[str]:

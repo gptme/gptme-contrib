@@ -235,8 +235,7 @@ def test_reply_to_a_session_on_this_machine(fleet: Fleet, own_entry: bool) -> No
     (ask,) = (fleet.root / "laptop/messages/mailboxes/session-review/inbox").glob("*.md")
     result = fleet.on("laptop", "reply", ask.name, "done")
     assert result.exit_code == 0, result.output
-    (answer,) = fleet.files("laptop")
-    assert "to_host" not in (meta_of(answer) or {})
+    assert len(fleet.files("laptop")) == 1
 
 
 def test_reply_to_an_unlisted_machine_of_this_agent_is_refused(fleet: Fleet) -> None:
@@ -247,3 +246,38 @@ def test_reply_to_an_unlisted_machine_of_this_agent_is_refused(fleet: Fleet) -> 
     result = fleet.on("workstation", "reply", ask.name, "done")
     assert result.exit_code == 1
     assert "no registry entry 'erbot@laptop'" in result.output
+
+
+def test_session_on_this_machine_with_a_pull_only_home_entry(fleet: Fleet) -> None:
+    # The README layout: the plain entry is pull-only, each machine has its own entry.
+    sent = fleet.on("laptop", "send", "erbot@laptop/review", "Look", "x")
+    assert sent.exit_code == 0, sent.output
+    (ask,) = (fleet.root / "laptop/messages/mailboxes/session-review/inbox").glob("*.md")
+    assert fleet.on("laptop", "reply", ask.name, "done").exit_code == 0
+    assert len(fleet.files("laptop")) == 1
+    # A pull-only entry for this machine would leave the message in our own outbox.
+    fleet.registry["erbot@laptop"] = {"delivery": "pull-only"}
+    fleet.write_registry()
+    refused = fleet.on("laptop", "send", "erbot@laptop/review", "Look again", "x")
+    assert "yourself" in refused.output
+
+
+def test_reply_to_an_old_name_of_this_agent(fleet: Fleet) -> None:
+    fleet.registry["erbot"] = {"ssh": "laptop", "workspace": str(fleet.root / "laptop")}
+    fleet.registry["oldname"] = {"alias_of": "erbot"}
+    fleet.write_registry()
+    (fleet.root / "laptop/messages/inbox/m.md").write_text(
+        "---\nfrom: oldname\nto: erbot\nsubject: s\n---\n\nb\n"
+    )
+    result = fleet.on("laptop", "reply", "m.md", "done")
+    assert result.exit_code == 0, result.output
+
+
+def test_pull_leaves_the_other_machines_own_mail_alone(fleet: Fleet) -> None:
+    rows = [
+        {"file": "own.md", "from": "erbot", "to": "erbot", "from_host": "laptop"},
+        {"file": "mine.md", "from": "erbot", "to": "erbot", "to_host": "workstation"},
+    ]
+    fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **k: rows)
+    pull = ("pull", "--from", "erbot@laptop", "--dry-run", "--json")
+    assert json.loads(fleet.on("workstation", *pull).output)["files"] == ["mine.md"]

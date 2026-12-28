@@ -59,7 +59,7 @@ from gptmail.agent_hosts import (
     for_this_host,
     is_own_message,
     is_self_entry,
-    refuse_own_host,
+    require_own_host,
     route,
 )
 from gptmail.agent_sessions import (
@@ -1319,7 +1319,7 @@ def send(
     agents = _load_agents()
     host = address_host(agents, to)
     to, session = split_session_address(agents, to)
-    refuse_own_host(to, host, _self_name())
+    require_own_host(to, host, _self_name())
     if to == _self_name() and session is None and host is None:
         click.echo("Error: cannot send a message to yourself.", err=True)
         sys.exit(1)
@@ -1327,11 +1327,11 @@ def send(
         click.echo(f"Error: unknown agent '{to}'. Known: {', '.join(agents)}", err=True)
         sys.exit(1)
     to = _resolve_alias(agents, to)
-    refuse_own_host(to, host, _self_name())
+    require_own_host(to, host, _self_name())
     agents, host = route(agents, to, host)
     if (
         to == _self_name()
-        and host is None
+        and host in (None, current_host())
         and (session is None or agents[to].get("delivery") == "pull-only")
     ):
         click.echo("Error: cannot send a message to yourself.", err=True)
@@ -1771,15 +1771,16 @@ def reply(
             sys.exit(1)
         recipient = _resolve_alias(agents, recipient)
         # Back to the machine that asked, when the registry has an entry for it.
-        # Our own send to a session on this machine is answered as a plain reply.
-        own = is_own_message(original, _self_name())
-        agents, host = route(agents, recipient, None if own else original.get("from_host"))
-        if recipient == _self_name() and not own:
+        agents, host = route(agents, recipient, original.get("from_host"))
+        # Mail from this machine (a send to one of our own sessions) needs no entry.
+        if recipient == _self_name() and not is_own_message(
+            {**original, "from": recipient}, recipient
+        ):
             if host is None:
                 raise click.ClickException(
                     f"no registry entry '{recipient}@{original['from_host']}' to reply to."
                 )
-            refuse_own_host(recipient, host, _self_name())
+            require_own_host(recipient, host, _self_name())
         outbound = _transport(
             deliver=_ssh_deliver(agents, mailbox=return_mailbox), mailbox=return_mailbox
         )
@@ -2036,7 +2037,7 @@ def _fetch_from_agent(
     new_files: list[Path] = []
     any_scp_failure = False
     for row in rows:
-        if not for_this_host(row):
+        if not for_this_host(row, self_name):
             continue
         filename = str(row.get("file") or "")
         try:
@@ -2222,7 +2223,7 @@ def pull(
                 continue
             agents_polled.append(agent_name)
             for row in _dry_rows:
-                if not for_this_host(row):
+                if not for_this_host(row, self_name):
                     continue
                 filename = str(row.get("file") or "")
                 try:
@@ -2536,7 +2537,7 @@ def watch(
             **({"timeout": budget} if deadline is not None else {}),
         )
         _budget(20, check_local=True)  # Reject late rows, but retain timely pushes.
-        return None if rows is None else [row for row in rows if for_this_host(row)]
+        return None if rows is None else [row for row in rows if for_this_host(row, recipient)]
 
     def _watched_key(meta: dict) -> str:
         """The watched registry key a local message came from: per host, else plain."""
