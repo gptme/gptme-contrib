@@ -603,6 +603,39 @@ def test_runs_pr_create(command, expected):
     assert shell_parse.runs_pr_create(command) is expected
 
 
+LANDINGS = ("git commit -m x", "git push origin main", "gh pr create --fill")
+
+
+def _landings(command):
+    return (
+        shell_parse.has_git_commit_command(command),
+        shell_parse.has_git_push_command(command),
+        shell_parse.runs_pr_create(command),
+    )
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("shell", ["bash", "sh -s", "sudo bash -e"])
+@pytest.mark.parametrize("landing", LANDINGS)
+def test_a_script_fed_to_a_shell_lands(monkeypatch, tree_sitter, shell, landing):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    command = f"{shell} <<'EOF'\nset -e\n{landing}\nEOF"
+    assert _landings(command) == tuple(landing == each for each in LANDINGS)
+
+
+@pytest.mark.parametrize("landing", LANDINGS)
+def test_a_heredoc_line_that_starts_with_the_delimiter(landing):
+    """tree-sitter-bash ends the heredoc there, so ``Erik`` ends ``<<'E'``."""
+    if not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    after = f"cat > note.md <<'E'\nErik: Safari wasn't built.\nE\n{landing}"
+    assert _landings(after) == tuple(landing == each for each in LANDINGS)
+    in_the_text = f"cat > note.md <<'E'\nEvery fork needs\n{landing}\nE\nls"
+    assert _landings(in_the_text) == (False, False, False)
+
+
 @pytest.mark.parametrize("redirect", ["2>&1 | tail -3", ">/dev/null", "2>&1"])
 def test_push_destination_is_never_a_redirect(monkeypatch, redirect):
     import gptme_sessions.shell_parse as shell_parse

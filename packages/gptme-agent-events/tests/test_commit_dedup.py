@@ -1069,6 +1069,75 @@ def test_quiet_push_in_a_single_branch_clone_is_not_a_late_report_of_another_bra
     assert f._with_git([], False) == [shell]
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["fast", "late"])
+@pytest.mark.parametrize("pushed", [("main", "other"), ("main",)], ids=["both", "one-twice"])
+def test_quiet_push_of_two_branches_is_reported_once_per_branch(repo, late, pushed):
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "c", None)
+    git("branch", "other", cwd=repo)
+    git("push", "-q", "origin", *pushed, cwd=repo)
+    if len(pushed) == 1:  # two receipts, but none for the other branch
+        commit(repo, "d", None)
+        git("push", "-q", "origin", "main", cwd=repo)
+    events = f._with_git([], True)
+    if late:
+        now[0] += 26
+        events += f._with_git([], True)
+    shell = AgentEvent(
+        kind="push",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), "refs": "origin/main origin/other"},
+    )
+    events += f._with_git([shell], False)
+    for _ in range(2):
+        now[0] += 6
+        events += f._with_git([], False)
+    pushes = [e for e in events if e.kind == "push"]
+    assert sorted(e.detail["ref"] for e in pushes if e is not shell) == [
+        f"origin/{b}" for b in (pushed if len(pushed) == 2 else ("main", "main"))
+    ]
+    assert (shell in pushes) is (len(pushed) == 1)
+
+
+@pytest.mark.parametrize("command", ["git push -q origin main", "git push origin main"])
+@pytest.mark.parametrize("late", [False, True], ids=["fast", "late"])
+def test_push_of_another_sessions_tip_is_reported_once(repo, command, late, monkeypatch):
+    """After a rebase the tip's trailer names its author, not the session that pushed (#2372)."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "authored earlier", "sess-A")
+    pushed = subprocess.run(
+        command.split(), cwd=repo, env=ENV, check=True, capture_output=True, text=True
+    )
+    events = f._with_git([], True)
+    if late:
+        now[0] += 26
+        events += f._with_git([], True)
+    shell = AgentEvent(
+        kind="push",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="sess-B",
+        tool="Bash",
+        detail=landing_detail("push", command, str(repo), pushed.stderr),
+    )
+    events += f._with_git([shell], False)
+    for _ in range(2):
+        now[0] += 6
+        events += f._with_git([], False)
+    assert [e.detail.get("source") for e in events if e.kind == "push"] == ["git"]
+
+
 # -- renamed remotes ----------------------------------------------------------
 
 
