@@ -82,9 +82,17 @@ class LocalVoiceTest:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
 
-                # Cancel pending tasks
+                # Stop the other direction and collect both results, so a
+                # closed connection isn't reported as an unhandled exception.
                 for task in pending:
                     task.cancel()
+                results = await asyncio.gather(*done, *pending, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception) and not isinstance(
+                        result, websockets.ConnectionClosedOK
+                    ):
+                        raise result
+                print("Call ended.")
 
         except Exception as e:
             print(f"Error: {e}")
