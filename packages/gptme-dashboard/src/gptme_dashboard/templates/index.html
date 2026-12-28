@@ -310,7 +310,7 @@
     {% for task in tasks %}
       <tr data-state="{{ task.state }}"{% if loop.index > 15 %} class="collapsed-row" style="display:none"{% endif %}>
         <td>
-          <a href="{{ task.page_url }}">{{ task.title }}</a>
+          <a href="{{ task.page_url | urlencode }}">{{ task.title }}</a>
           {% if task.store %}<span class="tag tag-source">{{ task.store }}</span>{% endif %}
           {% if task.state in ('active', 'ready_for_review') and task.next_action %}<span class="task-hint">→ {{ task.next_action }}</span>{% endif %}
           {% if task.state == 'waiting' and task.waiting_for %}<span class="task-hint">⏳ {{ task.waiting_for }}</span>{% endif %}
@@ -385,7 +385,7 @@
     {% for j in journals %}
       <tr{% if loop.index > 10 %} class="collapsed-row" style="display:none"{% endif %}>
         <td class="when">{{ j.date }}</td>
-        <td class="shrink"><a href="{{ j.page_url }}">{{ j.name }}</a></td>
+        <td class="shrink"><a href="{{ j.page_url | urlencode }}">{{ j.name }}</a></td>
         <td class="preview">{{ j.preview }}</td>
       </tr>
     {% endfor %}
@@ -408,7 +408,7 @@
     <tbody>
     {% for s in summaries %}
       <tr{% if loop.index > 10 %} class="collapsed-row" style="display:none"{% endif %}>
-        <td class="shrink"><a href="{{ s.page_url }}">{{ s.period }}</a></td>
+        <td class="shrink"><a href="{{ s.page_url | urlencode }}">{{ s.period }}</a></td>
         <td><span class="tag tag-category">{{ s.type }}</span></td>
         <td class="preview">{{ s.preview }}</td>
       </tr>
@@ -440,7 +440,7 @@
       <tr>
         <td><code>{{ f }}</code></td>
         {% if core_file_excerpts %}<td class="excerpt"{% if core_file_excerpts.get(f) %} title="{{ core_file_excerpts[f] }}"{% endif %}>{{ core_file_excerpts.get(f, "") }}</td>{% endif %}
-        {% if gh_repo_url %}<td><a href="{{ gh_repo_url }}/blob/HEAD/{{ f }}" class="gh-link">src</a></td>{% endif %}
+        {% if gh_repo_url %}<td><a href="{{ gh_repo_url }}/blob/HEAD/{{ f | urlencode }}" class="gh-link">src</a></td>{% endif %}
       </tr>
     {% endfor %}
     </tbody>
@@ -497,7 +497,7 @@
     <tbody>
     {% for item in guidance %}
       <tr data-category="{{ item.category }}" data-kind="{{ item.kind }}" data-source="{{ item.source | default('', true) }}"{% if loop.index > 5 %} class="collapsed-row" style="display:none"{% endif %}>
-        <td>{% if item.page_url %}<a href="{{ item.page_url }}">{{ item.title | default(item.name, true) }}</a>{% else %}{{ item.title | default(item.name, true) }}{% endif %}</td>
+        <td>{% if item.page_url %}<a href="{{ item.page_url | urlencode }}">{{ item.title | default(item.name, true) }}</a>{% else %}{{ item.title | default(item.name, true) }}{% endif %}</td>
         <td><span class="tag tag-kind-{{ item.kind }}">{{ item.kind }}</span></td>
         <td><span class="tag tag-category">{{ item.category }}</span></td>
         <td><span class="tag {% if item.status == 'active' %}tag-active{% elif item.status == 'deprecated' %}tag-deprecated{% endif %}">{{ item.status }}</span></td>
@@ -526,7 +526,7 @@
       <tbody>
       {% for pkg in packages %}
         <tr>
-          <td class="shrink">{% if pkg.body %}<a href="{{ pkg.page_url }}">{{ pkg.name }}</a>{% else %}{{ pkg.name }}{% endif %}</td>
+          <td class="shrink">{% if pkg.body %}<a href="{{ pkg.page_url | urlencode }}">{{ pkg.name }}</a>{% else %}{{ pkg.name }}{% endif %}</td>
           <td class="when">{{ pkg.version }}</td>
           <td>{{ pkg.description | mdplain }}</td>
           {% if gh_repo_url %}<td>{% if pkg.gh_url %}<a href="{{ pkg.gh_url }}" title="View on GitHub" class="gh-link">src</a>{% endif %}</td>{% endif %}
@@ -548,7 +548,7 @@
       <tbody>
       {% for plugin in plugins %}
         <tr>
-          <td class="shrink">{% if plugin.body %}<a href="{{ plugin.page_url }}">{{ plugin.name }}</a>{% else %}{{ plugin.name }}{% endif %}</td>
+          <td class="shrink">{% if plugin.body %}<a href="{{ plugin.page_url | urlencode }}">{{ plugin.name }}</a>{% else %}{{ plugin.name }}{% endif %}</td>
           <td>{{ plugin.description | mdplain }}</td>
           <td>{% if plugin.enabled is defined %}{% if plugin.enabled %}<span class="tag tag-active">enabled</span>{% else %}<span class="tag">available</span>{% endif %}{% endif %}</td>
           {% if gh_repo_url %}<td>{% if plugin.gh_url %}<a href="{{ plugin.gh_url }}" title="View on GitHub" class="gh-link">src</a>{% endif %}</td>{% endif %}
@@ -1471,7 +1471,8 @@ function _renderResults(results, total, q) {
     const badge = '<span class="search-badge">' + esc(r.type) + '</span>';
     const sourceBadge = r.source ? '<span class="search-badge search-badge-source">' + esc(r.source) + '</span>' : '';
     const excerpt = r.excerpt ? '<div class="search-result-excerpt">' + esc(r.excerpt.trim()) + '</div>' : '';
-    const url = safeUrl(r.url);
+    // r.url is a file path: a `#`, `?`, `%` or `:` in a file name is not URL syntax.
+    const url = safeUrl(String(r.url || '').replace(/[%?#:]/g, encodeURIComponent));
     return '<a href="' + esc(url) + '" class="search-result">'
       + '<div class="search-result-top">' + badge + '<span class="search-result-title">' + title + '</span>' + sourceBadge + '</div>'
       + excerpt + '</a>';
