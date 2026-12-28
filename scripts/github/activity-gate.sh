@@ -2994,18 +2994,8 @@ def notification_priority:
 
 # --- Main ---
 
-# `set -e` ends a crashed scan with the failed command's status, usually 1,
-# which callers read as "no work". Report any unfinished scan as 2.
-_scan_finished=0
-on_exit() {
-    local rc=$?
-    [ -z "${PARALLEL_TMPDIR:-}" ] || rm -rf "$PARALLEL_TMPDIR"
-    if [ "$_scan_finished" -eq 0 ]; then
-        echo "activity-gate: scan ended early (exit $rc)" >&2
-        exit 2
-    fi
-}
-trap on_exit EXIT
+# shellcheck source=activity-gate-exit.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-exit.sh"
 
 # Deduplicate repos (EXTRA_REPOS may overlap with org repos)
 all_repos=$(discover_repos | sort -u)
