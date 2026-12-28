@@ -22,7 +22,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from gptme_sessions.codex_results import CodexResult, decode_codex_result
-from gptme_sessions.shell_parse import command_repo_dir
+from gptme_sessions.shell_parse import command_repo_dir, git_push_destination
 from gptme_sessions.transcript import parse_gptme_toolcalls
 from gptme_sessions.transcript_source import gptme_parts
 
@@ -34,6 +34,8 @@ _COMMIT_LINE_RE = re.compile(r"^\[[^\]\n]*?\b([0-9a-f]{7,40})\]", re.MULTILINE)
 # `git push` reports each updated ref as `old..new` (or `old...new` when forced).
 _PUSH_RANGE_RE = re.compile(r"^\s*\+?\s*[0-9a-f]{7,40}\.\.\.?([0-9a-f]{7,40})\s", re.MULTILINE)
 _PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/\d+")
+# `gh pr create` for a branch that has a PR: it opens nothing, and prints that PR's URL.
+_PR_EXISTS_RE = re.compile(r"^a pull request for branch .* already exists:", re.MULTILINE)
 
 
 def github_slug(directory: str) -> str | None:
@@ -123,6 +125,12 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
                 elif refs is not None:
                     # Space-separated: git ref names cannot contain spaces.
                     detail["refs"] = " ".join(refs)
+        elif not updates and directory:
+            # `git push -q URL` prints no section; the command still names the URL.
+            named = git_push_destination(command or "")
+            if named and ("/" in named or ":" in named):
+                if _push_refs(directory, _without_userinfo(named), "") == []:
+                    detail["ref"] = ""
     return detail
 
 
@@ -245,6 +253,7 @@ class Extractor:
         return [
             self._ev(k, ts, tool=name, detail=landing_detail(k, command, cwd, output), **kw)
             for k in kinds
+            if not (k == "pr_open" and _PR_EXISTS_RE.search(output))
         ]
 
     def _result(

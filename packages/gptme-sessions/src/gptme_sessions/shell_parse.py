@@ -250,8 +250,9 @@ def _ts_has_git_commit(cmd: str) -> bool:
     return False
 
 
-def _ts_has_git_push(cmd: str) -> bool:
-    """Tree-sitter: True when cmd contains a git push."""
+def _ts_git_pushes(cmd: str) -> list[list[str]]:
+    """Tree-sitter: the arguments of each real ``git push`` in cmd."""
+    pushes = []
     tree = _PARSER.parse(cmd.encode())
     root = tree.root_node
 
@@ -264,8 +265,8 @@ def _ts_has_git_push(cmd: str) -> bool:
             continue
         subcommand, rest = _ts_git_subcommand(cmd_node)
         if subcommand == "push" and not _lands_nothing(rest, push=True):
-            return True
-    return False
+            pushes.append(rest)
+    return pushes
 
 
 def _ts_has_gh_pr_create(cmd: str) -> bool:
@@ -495,12 +496,31 @@ def has_git_push_command(cmd: str) -> bool:
     A dry run or ``--help`` pushes nothing and does not count.
     Uses tree-sitter-bash when available; falls back to regex otherwise.
     """
+    return bool(_git_pushes(cmd))
+
+
+def git_push_destination(cmd: str) -> str | None:
+    """The remote or URL that the only ``git push`` in *cmd* names.
+
+    None when it names none, when a variable hides it, or with several pushes.
+    """
+    pushes = _git_pushes(cmd)
+    if len(pushes) != 1:
+        return None
+    words = iter(pushes[0])
+    for word in words:
+        if word in _PUSH_VALUE_OPTS:
+            next(words, None)
+        elif not word.startswith("-"):
+            return None if "$" in word or "`" in word else word.strip("\"'")
+    return None
+
+
+def _git_pushes(cmd: str) -> list[list[str]]:
     if _TREE_SITTER_AVAILABLE:
-        return _ts_has_git_push(cmd)
-    return any(
-        not _lands_nothing(_words_after(cmd, m.end()), push=True)
-        for m in _PUSH_CMD_RE.finditer(cmd)
-    )
+        return _ts_git_pushes(cmd)
+    pushes = [_words_after(cmd, m.end()) for m in _PUSH_CMD_RE.finditer(cmd)]
+    return [words for words in pushes if not _lands_nothing(words, push=True)]
 
 
 def _words_after(cmd: str, start: int) -> list[str]:

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
 from gptme_agent_events import ClaudeCodeExtractor, GptmeExtractor
 from gptme_agent_events.classify import landing_kinds
+from gptme_agent_events.extractors import landing_detail
 
 
 @pytest.mark.parametrize(
@@ -108,3 +111,37 @@ def test_printing_a_timeout_line_is_not_a_timeout():
 def test_complete_ends_the_turn(content):
     record = {"role": "assistant", "content": content, "timestamp": "2026-12-28T10:00:00"}
     assert [e.kind for e in GptmeExtractor("s").feed(record)] == ["tool", "turn_end"]
+
+
+def test_pr_that_already_exists_is_not_opened():
+    x = ClaudeCodeExtractor("s")
+    args = {"command": "gh pr create --fill 2>&1 || true"}
+    call = {"type": "tool_use", "id": "t1", "name": "Bash", "input": args}
+    x.feed({"type": "assistant", "message": {"id": "m1", "content": [call]}})
+    result = {"type": "tool_result", "tool_use_id": "t1", "is_error": False}
+    result["content"] = (
+        'a pull request for branch "fix" into branch "master" already exists:\n'
+        "https://github.com/o/r/pull/5"
+    )
+    assert x.feed({"type": "user", "message": {"content": [result]}}) == []
+
+
+def test_quiet_push_to_an_unconfigured_url_says_so(tmp_path):
+    """Otherwise the follower takes it for a late report of someone else's push."""
+    subprocess.run(["git", "init", "-q", tmp_path], check=True)
+    url = "https://example.com/o/r.git"
+    subprocess.run(["git", "-C", tmp_path, "remote", "add", "origin", url], check=True)
+
+    def ref(command):
+        return landing_detail("push", command, str(tmp_path), "").get("ref")
+
+    assert ref("git push -q https://example.com/other.git main") == ""
+    assert ref("git push -q -o ci.skip 'https://u:p@example.com/other.git' main") == ""
+    # These may leave a reflog entry, so nothing is claimed about them.
+    for command in (
+        f"git push -q {url} main",
+        "git push -q origin main",
+        "git push -q",
+        'git push -q "$URL" main',
+    ):
+        assert ref(command) is None, command
