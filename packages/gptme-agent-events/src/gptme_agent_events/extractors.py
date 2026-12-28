@@ -25,6 +25,7 @@ from gptme_sessions.codex_results import CodexResult, decode_codex_result
 from gptme_sessions.shell_parse import (
     command_repo_dir,
     git_push_destination,
+    git_push_refspecs,
     has_pr_create_command,
 )
 from gptme_sessions.transcript import parse_gptme_toolcalls
@@ -134,6 +135,8 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
         elif not updates and directory:
             # `git push -q` prints no section; the command still says where to.
             remote = _push_remote(directory, git_push_destination(command or ""))
+            if remote and not _updates_branches_only(directory, command or ""):
+                remote = None  # tags and deletions leave no reflog entry to pair with
             if remote:
                 detail["remote"] = remote
             elif remote is not None:
@@ -171,6 +174,30 @@ def _push_refs(directory: str, destination: str, branch: str) -> list[str] | Non
         return sorted(f"{remote}/{branch}" for remote in matches)
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _updates_branches_only(directory: str, command: str) -> bool:
+    """Whether the quiet push can only have moved ``refs/remotes`` branches."""
+    specs = git_push_refspecs(command)
+    if specs is None:
+        return False
+
+    def exists(ref: str) -> bool:
+        run = subprocess.run(
+            ["git", "-C", directory, "rev-parse", "-q", "--verify", ref],
+            capture_output=True,
+            timeout=5,
+        )
+        return run.returncode == 0
+
+    try:
+        for spec in specs:
+            src = spec.lstrip("+").split(":", 1)[0]
+            if exists(f"refs/tags/{src}") and not exists(f"refs/heads/{src}"):
+                return False  # a tag push writes no refs/remotes reflog entry
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
 
 
 def _push_remote(directory: str, destination: str | None) -> str | None:

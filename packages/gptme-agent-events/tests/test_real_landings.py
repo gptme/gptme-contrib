@@ -160,6 +160,19 @@ def test_quiet_push_says_where_it_went(tmp_path, monkeypatch):
     git("update-ref", "refs/remotes/origin/main", "HEAD")
     git("branch", "-q", "--set-upstream-to=origin/main")
     assert where("git push -q") == {"remote": "origin"}
+    # Pushes that write no refs/remotes reflog entry must not be paired with
+    # (and so dropped for) an earlier branch push's receipt.
+    git("tag", "v1")
+    for command in (
+        "git push -q origin v1",
+        "git push -q origin --tags",
+        "git push -q origin --delete main",
+        "git push -q origin :main",
+        "git push -q origin HEAD:refs/for/main",
+    ):
+        assert where(command) == {}, command
+    assert where("git push -q origin HEAD:main") == {"remote": "origin"}
+    assert where("git push -q origin +main:main") == {"remote": "origin"}
 
 
 def test_pr_url_with_a_rival_is_not_linked():

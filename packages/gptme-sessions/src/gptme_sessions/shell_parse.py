@@ -532,6 +532,40 @@ def git_push_destination(cmd: str) -> str | None:
     return ""
 
 
+_PUSH_NON_BRANCH_FLAGS = frozenset(
+    {"--tags", "--delete", "-d", "--mirror", "--prune", "--follow-tags", "--all", "--branches"}
+)
+
+
+def git_push_refspecs(cmd: str) -> list[str] | None:
+    """The refspecs the only ``git push`` in *cmd* names after its destination.
+
+    None when it cannot be told, or when the push is no plain branch update:
+    tags, deletions, mirrors and ``refs/...`` targets (Gerrit's ``refs/for``)
+    leave no ``refs/remotes`` reflog entry to pair with.
+    """
+    pushes = _ts_git_pushes(cmd) if _TREE_SITTER_AVAILABLE else []
+    if len(pushes) != 1:
+        return None
+    words = iter(pushes[0])
+    positional: list[str] = []
+    for word in words:
+        if word in _PUSH_NON_BRANCH_FLAGS:
+            return None
+        if word in _PUSH_VALUE_OPTS:
+            next(words, None)
+        elif not word.startswith("-"):
+            positional.append(word.strip("\"'"))
+    specs = positional[1:]  # the first operand is the destination
+    for spec in specs:
+        dst = spec.lstrip("+").split(":", 1)[-1]
+        if not spec.lstrip("+").split(":", 1)[0] or (
+            dst.startswith("refs/") and not dst.startswith("refs/heads/")
+        ):
+            return None  # `:branch` deletes it
+    return specs
+
+
 def _git_pushes(cmd: str) -> list[list[str]]:
     if _TREE_SITTER_AVAILABLE:
         return _ts_git_pushes(cmd)
