@@ -941,7 +941,7 @@ def _format_daily_summary(s: dict[str, Any], heading: str = "###") -> str:
         f"Blockers: {json.dumps(s.get('blockers', []))}\n"
         f"Work in progress: {', '.join(s.get('work_in_progress', []))}\n"
         f"Themes: {', '.join(s.get('themes', []))}\n"
-        f"Key insight: {s.get('key_insight', s.get('narrative', 'N/A'))}"
+        f"Key insight: {s.get('key_insight') or s.get('narrative') or 'N/A'}"
     )
 
 
@@ -958,7 +958,7 @@ def _format_weekly_summary(s: dict[str, Any]) -> str:
         f"Key decisions: {json.dumps(s.get('key_decisions', []))}\n"
         f"Themes: {', '.join(s.get('themes', s.get('recurring_themes', [])))}\n"
         f"Patterns: {', '.join(s.get('patterns', s.get('trends', [])))}\n"
-        f"Narrative: {s.get('narrative', s.get('weekly_insight', 'N/A'))}"
+        f"Narrative: {s.get('narrative') or s.get('weekly_insight') or 'N/A'}"
     )
 
 

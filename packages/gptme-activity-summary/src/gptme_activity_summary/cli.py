@@ -254,6 +254,7 @@ def _load_daily_summary_dict(daily_path_base: str) -> dict[str, object] | None:
         content = md_path.read_text(encoding="utf-8")
         return {
             "date": Path(daily_path_base).stem,
+            "narrative": extract_narrative_from_md(content),
             "accomplishments": extract_list_from_md(content, "Accomplishments"),
             "themes": extract_list_from_md(content, "Themes"),
             "key_insight": extract_single_from_md(content, "Key Insight"),
@@ -307,6 +308,7 @@ def _load_weekly_summary_dict(weekly_path_base: str) -> dict[str, object] | None
             "trends": extract_list_from_md(content, "Observed Trends"),
             "patterns": extract_list_from_md(content, "Observed Trends"),
             "key_decisions": [],
+            "narrative": extract_narrative_from_md(content),
             "weekly_insight": "",
         }
     return None
@@ -510,6 +512,27 @@ def extract_single_from_md(content: str, section: str) -> str:
         if match:
             return match.group(1).strip()
     return ""
+
+
+def extract_narrative_from_md(content: str) -> str:
+    """Extract the prose that ``to_markdown()`` writes between the metrics and the first section."""
+    import re
+
+    # What comes before the prose: title, date range, metrics lines and the model table.
+    header = re.compile(
+        r"# |\*\d{4}-\d\d-\d\d to \d{4}-\d\d-\d\d\*$|## Model Usage$|\|"
+        r"|\*\*(Sessions|Commits|PRs merged|Issues closed|Models|Tokens|Cost)\*\*: "
+    )
+    # The first section, also in the older "**Section**:" style that the list parser reads.
+    section = re.compile(r"##+ |\*\*[^*]+\*\*:?\s*$|\*\*Key Insight\*\*")
+    prose: list[str] = []
+    for line in content.splitlines():
+        if not prose and (not line.strip() or header.match(line)):
+            continue
+        if section.match(line):
+            break
+        prose.append(line)
+    return "\n".join(prose).strip()
 
 
 def generate_monthly_summary_cc(
