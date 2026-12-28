@@ -281,3 +281,16 @@ def test_pull_leaves_the_other_machines_own_mail_alone(fleet: Fleet) -> None:
     fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **k: rows)
     pull = ("pull", "--from", "erbot@laptop", "--dry-run", "--json")
     assert json.loads(fleet.on("workstation", *pull).output)["files"] == ["mine.md"]
+
+
+def test_reply_needs_a_machine_when_the_agent_is_listed_per_host_only(fleet: Fleet) -> None:
+    del fleet.registry["erbot"]
+    fleet.write_registry()
+    assert fleet.on("laptop", "send", "bob", "Question", "?", host=None).exit_code == 0
+    (ask,) = fleet.files("bob")
+    result = fleet.on("bob", "reply", ask.name, "answer")
+    assert result.exit_code == 1
+    assert "erbot@laptop, erbot@workstation" in result.output
+    # Nothing was written, so the ask is still owed.
+    assert not fleet.files("bob", "outbox")
+    assert "1 message(s) awaiting reply" in fleet.on("bob", "pending").output

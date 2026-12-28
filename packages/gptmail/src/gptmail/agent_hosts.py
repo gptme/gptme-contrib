@@ -83,6 +83,16 @@ def route(agents: Agents, name: str, host: object) -> tuple[Agents, str | None]:
     return {**agents, name: agents[key]}, _host(host)
 
 
+def require_known_host(agents: Agents, name: str) -> None:
+    """Refuse a send to an agent listed per host only when no host is known."""
+    keys = sorted(key for key in agents if key.startswith(f"{name}@"))
+    if keys and name not in agents:
+        raise click.ClickException(
+            f"the message doesn't say which machine of '{name}' sent it; send to one of "
+            f"{', '.join(keys)} instead."
+        )
+
+
 def address_host(agents: Agents, address: str) -> str | None:
     """The host in ``agent@host[/session]`` when the registry has an entry for it.
 
