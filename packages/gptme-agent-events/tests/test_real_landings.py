@@ -9,6 +9,7 @@ import pytest
 from gptme_agent_events import ClaudeCodeExtractor, GptmeExtractor
 from gptme_agent_events.classify import landing_kinds
 from gptme_agent_events.extractors import landing_detail
+from gptme_sessions import shell_parse
 
 
 @pytest.mark.parametrize(
@@ -20,9 +21,14 @@ from gptme_agent_events.extractors import landing_detail
         ("gh pr create --title t --body 'supports --dry-run'", ["pr_open"]),
         ("gh pr create --fill", ["pr_open"]),
         ("gh pr create --fill --dry-run", []),
+        ("make test && gh pr create --fill", ["pr_open"]),
+        ("make test && gh pr create --help", []),
     ],
 )
-def test_pr_open_needs_a_real_gh_pr_create(command, expected):
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_pr_open_needs_a_real_gh_pr_create(monkeypatch, tree_sitter, command, expected):
+    if not tree_sitter:  # an optional extra, so a plain install runs without it
+        monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", False)
     assert landing_kinds(command) == expected
 
 
@@ -126,6 +132,7 @@ def test_pr_that_already_exists_is_not_opened():
     assert x.feed({"type": "user", "message": {"content": [result]}}) == []
 
 
+@pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
 def test_quiet_push_says_where_it_went(tmp_path):
     """The follower may only take it for a late report of a push to the same remote."""
     url = "https://example.com/o/r.git"

@@ -269,6 +269,9 @@ def _ts_git_pushes(cmd: str) -> list[list[str]]:
     return pushes
 
 
+_PR_PREVIEW = {"--dry-run", "--help", "-h"}
+
+
 def _ts_has_gh_pr_create(cmd: str) -> bool:
     """Tree-sitter: True when cmd runs ``gh pr create`` for real."""
     root = _PARSER.parse(cmd.encode()).root_node
@@ -277,7 +280,7 @@ def _ts_has_gh_pr_create(cmd: str) -> bool:
         if name is None or name.text.decode() != "gh":
             continue
         words = _ts_command_words(cmd_node)
-        if words[:2] == ["pr", "create"] and not {"--dry-run", "--help", "-h"} & set(words[2:]):
+        if words[:2] == ["pr", "create"] and not _PR_PREVIEW & set(words[2:]):
             return True
     return False
 
@@ -319,12 +322,12 @@ _CMD_WRAPPERS = r"(?:(?:sudo|time|nice|env|command|exec)\s+|timeout\s+(?:-\S+\s+
 # Compound keywords count only at command position themselves (`echo then
 # git commit` is an argument). Match against _mask_quoted(cmd) so separators
 # and keywords inside quoted arguments are not command position.
-_COMMIT_AT_CMD_POS_RE = re.compile(
+_CMD_POS = (
     r"(?:^|[;&|(\n{!])\s*(?:(?:if|while|until|then|do|else|elif)\s+)*"
-    r"""(?:\w+=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)*"""
-    + _CMD_WRAPPERS
-    + rf"(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)"
+    r"""(?:\w+=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)*""" + _CMD_WRAPPERS
 )
+_COMMIT_AT_CMD_POS_RE = re.compile(_CMD_POS + rf"(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)")
+_PR_CREATE_AT_CMD_POS_RE = re.compile(_CMD_POS + r"gh\s+pr\s+create\b")
 
 
 def _mask_quoted(cmd: str) -> str:
@@ -537,9 +540,17 @@ def runs_pr_create(cmd: str) -> bool:
 
     Unlike :func:`has_pr_create_command` it does not ask whether the output can
     be trusted to name the new PR, so later steps (``&& gh pr checks``) are fine.
-    Without tree-sitter only the stricter check is available.
+    Uses tree-sitter-bash when available; falls back to regex otherwise.
     """
-    return has_pr_create_command(cmd) or (_TREE_SITTER_AVAILABLE and _ts_has_gh_pr_create(cmd))
+    if has_pr_create_command(cmd):
+        return True
+    if _TREE_SITTER_AVAILABLE:
+        return _ts_has_gh_pr_create(cmd)
+    masked = _mask_quoted(cmd)
+    return any(
+        not _PR_PREVIEW & set(_words_after(masked, m.end()))
+        for m in _PR_CREATE_AT_CMD_POS_RE.finditer(masked)
+    )
 
 
 _GIT_C_RE = re.compile(r"""\bgit\s+-C\s+(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s;&|]+))""")
