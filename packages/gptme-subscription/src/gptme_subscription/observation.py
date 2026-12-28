@@ -160,7 +160,8 @@ def remaining_until_observed_reset(
         now: Current time. Defaults to UTC now.
 
     Returns:
-        Seconds until reset, or None if no observation exists.
+        Seconds until reset, or None if no observation exists or the window
+        after the last observed reset has already passed.
     """
     current_time = now or datetime.now(timezone.utc)
     reset_str = observation.track_resets.get(metric_key)
@@ -176,7 +177,7 @@ def remaining_until_observed_reset(
         return None
     next_reset = reset_time + timedelta(seconds=window_seconds)
     remaining = (next_reset - current_time).total_seconds()
-    return max(0.0, remaining)
+    return remaining if remaining > 0 else None
 
 
 def pressure_from_observation(
@@ -202,7 +203,7 @@ def pressure_from_observation(
         now: Current time.
 
     Returns:
-        Pressure score 0-1, or None if no observation exists.
+        Pressure score 0-1, or None if no current observation exists.
     """
     remaining = remaining_until_observed_reset(
         observation, metric_key, window_seconds, now=now
