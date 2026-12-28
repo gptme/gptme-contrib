@@ -686,6 +686,12 @@ def issue_coordination_key(
     ``github:REPO#NUM`` key; everything else returns ``None`` (master-CI
     synthetic run ids are excluded by type). An agent message carries a real
     number only when it is about one PR; its usual thread key is not numeric.
+
+    NOTE(divergence): ``agent_msg_reply`` (and ``contributor_ci_failure``) are
+    claimable here but not in the bash ``pm_issue_coordination_key_for_item``.
+    Intentional: a PR-numbered agent message must not run alongside a
+    ``pr_update`` worker on the same PR. The bash path is retired by the
+    step-5 switchover, so the bash side is left as it is.
     """
     if not (
         {
@@ -3958,9 +3964,15 @@ def run_work_file(
                 )
                 if "agent_msg_reply" in item.types:
                     # The claim holder never saw this message. Keep the launch
-                    # stamp from suppressing it until the event TTL ends.
-                    clear_slot_event_markers(
-                        config, resolve_slot_key(config, item, fallback=slot_key)
+                    # stamp from suppressing it until the event TTL ends. A
+                    # claim tool that always fails looks like a denial, so the
+                    # rollback is capped like any failed delivery; past the cap
+                    # the stamp stays and the normal TTL applies.
+                    rollback_failed_delivery(
+                        config,
+                        item.repo,
+                        item.number,
+                        resolve_slot_key(config, item, fallback=slot_key),
                     )
                 continue
 

@@ -969,6 +969,30 @@ def test_a_denied_claim_does_not_suppress_an_agent_message(
     assert marker.exists() is not mail
 
 
+def test_a_claim_tool_that_always_fails_cannot_redeliver_forever(
+    tmp_path, cooldown_dir, monkeypatch
+) -> None:
+    """A broken claim tool reads as a denial; the stamp reset is capped."""
+    monkeypatch.delenv("PM_SLOT_KEY", raising=False)
+    monkeypatch.delenv("PM_MAX_REDELIVERY_ATTEMPTS", raising=False)
+    marker = cooldown_dir / "gptme-gptme-contrib-1234.event"
+    run_cmd = FakeRunCmd()
+    run_cmd.on("work-claim", returncode=1)
+    work_file = _write_work_file(tmp_path, make_item(types=["agent_msg_reply"]))
+    survived = []
+    for _ in range(4):
+        marker.write_text("fingerprint")
+        run_work_file(
+            work_file,
+            make_config(tmp_path),
+            make_hooks(run_cmd=run_cmd, claim_tool=["fake-coordination"]),
+            backend="claude-code",
+        )
+        survived.append(marker.exists())
+    # Two redeliveries are allowed; the third denial keeps the stamp.
+    assert survived[:3] == [False, False, True]
+
+
 def test_run_work_file_unwrapped_runner_env_valueerror_exits_78(
     tmp_path, monkeypatch
 ) -> None:
