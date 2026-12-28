@@ -134,7 +134,7 @@ def _behavior(data: object, path: Path) -> BehaviorConfig:
             continue
         try:
             found = re.compile(value).groups
-        except (re.error, TypeError) as exc:
+        except (re.error, TypeError, OverflowError) as exc:
             raise ConfigError(f"{path}: behavior.{key} is not a pattern: {exc}") from exc
         if found < groups:
             raise ConfigError(f"{path}: behavior.{key} needs {groups} groups: hour and minute")

@@ -235,6 +235,8 @@ def test_configured_archives_reach_index(
         ("[behavior]\nenable = true\n", r"unknown key in \[behavior\]: enable"),
         ("[behavior]\nenabled = 'no'\n", "must be true or false"),
         ("[behavior]\nqueue_pattern = '('\n", "not a pattern"),
+        ("[behavior]\nqueue_pattern = 'a{999999999999999999999}'\n", "not a pattern"),
+        ("[behavior]\ndeadline_pattern = 'a{999999999999999999999}'\n", "not a pattern"),
         ("[behavior]\ndeadline_pattern = 'by (.*)'\n", "hour and minute"),
     ],
 )
@@ -248,14 +250,22 @@ def test_invalid_config_is_an_error(write_config, text: str, message: str) -> No
 
 
 @pytest.mark.usefixtures("empty_defaults")
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("[[root]]\n", "unknown key root"),
+        ("[behavior]\nqueue_pattern = 'a{999999999999999999999}'\n", "not a pattern"),
+        ("[behavior]\ndeadline_pattern = 'a{999999999999999999999}'\n", "not a pattern"),
+    ],
+)
 def test_a_mistake_in_the_file_does_not_break_a_lookup(
-    write_config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+    write_config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog, text: str, message: str
 ) -> None:
     here = _claude(tmp_path / "here" / "projects")
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / "here"))
-    write_config("[[root]]\n")
+    write_config(text)
     assert discovery.find_cc_session_file("s1") == here
-    assert "unknown key root" in caplog.text
+    assert message in caplog.text
 
 
 @pytest.mark.usefixtures("empty_defaults")
