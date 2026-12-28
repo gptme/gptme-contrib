@@ -1137,5 +1137,9 @@ def test_failed_commit_comment_lookup_still_emits(
     monkeypatch.setenv("TEST_FAIL_ENDPOINT", f"/commits/{COMMIT_SHA}/comments")
     state_dir = tmp_path / "state"
     state_dir.mkdir()
-    result = _run_gate(tmp_path, state_dir, subject_type="Commit")
+    # A bot comment, so a lookup that worked would consume the notification.
+    result = _run_gate(
+        tmp_path, state_dir, subject_type="Commit", comments=[_bot_comment()]
+    )
+    assert result.returncode == 0, result.stderr
     assert len(_emitted_notifications(result.stdout)) == 1
