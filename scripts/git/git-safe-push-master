@@ -210,6 +210,8 @@ materialize_local() {
     local before="$1" after="$2"
 if ! python3 - "$before" "$after" <<'PY'
 import atexit
+import contextlib
+import fcntl
 import os
 import signal
 import stat
@@ -267,12 +269,28 @@ def restore_root(after, root, can_restore):
         time.sleep(0.1)
 
 
+def marker_path():
+    return os.path.join(os.fsdecode(git("rev-parse", "--git-common-dir")[:-1]),
+                        "gsc-unreconciled.tsv")
+
+
+@contextlib.contextmanager
+def marker_locked(marker):
+    """Serialize read-modify-write of the marker across worktrees.
+
+    push.lock and commit.lock live in each worktree's own git dir, but the marker is
+    shared by all worktrees of the repository, so it needs a lock of its own.
+    """
+    with open(marker + ".lock", "ab") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def record_marker(entries, before, after):
     """Append root TAB before TAB after lines to the durable marker file."""
-    marker = os.path.join(os.fsdecode(git("rev-parse", "--git-common-dir")[:-1]),
-                          "gsc-unreconciled.tsv")
+    marker = marker_path()
     try:
-        with open(marker, "ab") as handle:
+        with marker_locked(marker), open(marker, "ab") as handle:
             for root in entries:
                 handle.write(root + b"\t" + before.encode() + b"\t" + after.encode() + b"\n")
     except OSError as error:
@@ -285,22 +303,22 @@ def settle_marker(roots, restored, before, after):
     The block is replaced as a whole: a file name may contain a newline, so one row
     can look like the end of another.
     """
-    marker = os.path.join(os.fsdecode(git("rev-parse", "--git-common-dir")[:-1]),
-                          "gsc-unreconciled.tsv")
+    marker = marker_path()
     suffix = b"\t" + before.encode() + b"\t" + after.encode() + b"\n"
     block = b"".join(root + suffix for root in roots)
     left = b"".join(root + suffix for root in roots if root not in restored)
     try:
-        with open(marker, "rb") as handle:
-            head, found, tail = handle.read().rpartition(block)
-        if not found:
-            return
-        if not head + left + tail:
-            os.unlink(marker)
-            return
-        with open(marker + ".tmp", "wb") as handle:
-            handle.write(head + left + tail)
-        os.replace(marker + ".tmp", marker)
+        with marker_locked(marker):
+            with open(marker, "rb") as handle:
+                head, found, tail = handle.read().rpartition(block)
+            if not found:
+                return
+            if not head + left + tail:
+                os.unlink(marker)
+                return
+            with open(marker + ".tmp", "wb") as handle:
+                handle.write(head + left + tail)
+            os.replace(marker + ".tmp", marker)
     except OSError as error:
         print(f"warning: could not clear reconciled paths: {error}", file=sys.stderr)
 

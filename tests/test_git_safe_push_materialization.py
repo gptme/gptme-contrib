@@ -5,11 +5,14 @@ must not resurrect a session's deletion, overwrite a collision, or change its
 index. No mocks, installed hooks, user config, or network remotes are involved.
 """
 
+import fcntl
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -667,6 +670,31 @@ def test_git_restore_inherits_blocked_term_and_hup(sandbox):
     assert (sandbox.local / "subject").read_bytes() == b"upstream\n"
     assert seen.read_text().split() == ["11"] * len(seen.read_text().split())
     assert seen.read_text().strip()
+
+
+def test_marker_is_written_only_under_its_own_lock(sandbox):
+    # Linked worktrees have their own push.lock and commit.lock but share the marker,
+    # so a settle in one must not read-modify-write while another publisher appends.
+    _prepare(sandbox, "subject", "file", "updated")
+    marker = sandbox.local / ".git" / "gsc-unreconciled.tsv"
+    appeared = []
+    with open(str(marker) + ".lock", "ab") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+
+        def release_later() -> None:
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                appeared.append(marker.exists())
+                time.sleep(0.01)
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+        releaser = threading.Thread(target=release_later)
+        releaser.start()
+        sandbox.publish()
+        releaser.join()
+    assert appeared and not any(appeared)
+    assert (sandbox.local / "subject").read_bytes() == b"upstream\n"
+    assert not marker.exists()
 
 
 def test_ctrl_c_clears_the_rows_of_restored_files(sandbox):
