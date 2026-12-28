@@ -2796,7 +2796,7 @@ def notification_priority:
                 _subj_type=$(echo "$item" | jq -r '.subject_type // ""')
                 _notif_reason=$(echo "$item" | jq -r '.detail // ""')
                 if [ "$_subj_type" = "Commit" ] \
-                        && notification_commit_is_bot_only "$repo" \
+                        && notification_commit_is_noise "$repo" \
                             "$(echo "$item" | jq -r '.subject_id // ""')" \
                             "$_notif_reason" "$prior" "$notif_updated"; then
                     printf '%s' "$notif_updated" > "$state_file"
@@ -2945,7 +2945,7 @@ def notification_priority:
                 printf '%s' "$notif_updated" > "$state_file"
                 write_notif_map "$map_file" "$repo" "$number"
                 if [ "$notif_subject_type" = "Commit" ] \
-                        && notification_commit_is_bot_only "$repo" "$notif_subject_id" \
+                        && notification_commit_is_noise "$repo" "$notif_subject_id" \
                             "$notif_reason" "$prior" "$notif_updated"; then
                     continue
                 fi

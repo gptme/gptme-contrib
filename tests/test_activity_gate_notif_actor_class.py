@@ -1143,3 +1143,41 @@ def test_failed_commit_comment_lookup_still_emits(
     )
     assert result.returncode == 0, result.stderr
     assert len(_emitted_notifications(result.stdout)) == 1
+
+
+@pytest.mark.parametrize("output_format", ["jsonl", "markdown"])
+@pytest.mark.parametrize(
+    ("logins", "prior", "emits"),
+    [
+        (["github-actions[bot]", "test-author"], "2026-08-26T16:00:00Z", False),
+        (["ErikBjare", "test-author"], "2026-08-26T16:00:00Z", True),
+        (["github-actions[bot]", "test-author"], None, True),
+    ],
+)
+def test_own_reply_on_a_commit_is_consumed_once_seen(
+    tmp_path: Path,
+    commit_subject: None,
+    output_format: str,
+    logins: list[str],
+    prior: str | None,
+    emits: bool,
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        reason="comment",
+        subject_type="Commit",
+        output_format=output_format,
+        prior_timestamp=prior,
+        comments=[
+            {
+                "user": {"login": login, "type": "Bot" if "[bot]" in login else "User"},
+                "body": "x",
+                "created_at": f"2026-08-26T16:3{index}:00Z",
+            }
+            for index, login in enumerate(logins)
+        ],
+    )
+    assert result.returncode == (0 if emits else 1), result.stderr
