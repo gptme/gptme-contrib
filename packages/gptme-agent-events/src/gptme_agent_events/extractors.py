@@ -79,11 +79,10 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
     """Public-linkable facts about a landed commit/push/PR: repo slug, sha, url."""
     detail: dict[str, str] = {}
     if kind == "pr_open":
-        # Another step may print another PR's URL. Unless gh's output stands
-        # alone, link only a URL that has no rival.
-        urls = {m.group(0) for m in _PR_URL_RE.finditer(output)}
+        # Even a single URL may come from an earlier lookup rather than the
+        # create. Link only output that can be attributed to creation.
         m = _PR_URL_RE.search(output)
-        if m and (len(urls) == 1 or has_pr_create_command(command or "")):
+        if m and has_pr_create_command(command or ""):
             detail = {"repo": m.group(1), "url": m.group(0)}
         return detail
     directory = command_repo_dir(command or "", cwd)

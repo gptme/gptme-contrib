@@ -126,8 +126,12 @@ PRs are reported when the tool **result** shows the command succeeded; a failed
 call becomes `error` instead. A dry run, `--help` or text that only mentions a command
 does not count. A command that is still running in the background reports
 nothing; with git watching, its commit or push arrives through the reflog. PRs always come from the tool result (`gh pr
-create` output). gptme's markdown tool format has no call ids, so there they
-are reported with the call.
+create` output). A PR URL is attached only when that output can be attributed to
+creation: a lookup elsewhere in a compound command may print an existing PR's
+URL, even if it is the only URL. Ambiguous commands can still emit an unlinked
+`pr_open`; success of the whole shell command does not prove that every step
+succeeded. gptme's markdown tool format has no call ids, so there they are
+reported with the call.
 
 Codex results decode structured exit codes and stdout inside `exec` text blocks,
 including legacy shell metadata. A nonzero result is an error, not a landing;

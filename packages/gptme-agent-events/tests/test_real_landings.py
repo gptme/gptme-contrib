@@ -163,4 +163,5 @@ def test_pr_url_with_a_rival_is_not_linked():
     old, new = (f"https://github.com/o/r/pull/{n}" for n in (12, 13))
     command = "gh pr view 12 --json url -q .url && gh pr create --fill"
     assert landing_detail("pr_open", command, None, f"{old}\n{new}\n") == {}
-    assert landing_detail("pr_open", command, None, f"{new}\n")["url"] == new
+    assert landing_detail("pr_open", command, None, f"{new}\n") == {}
+    assert landing_detail("pr_open", "gh pr create --fill", None, f"{new}\n")["url"] == new

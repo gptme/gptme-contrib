@@ -1,0 +1,121 @@
+"""Review regressions use the command payloads that reach the event extractors."""
+
+import pytest
+
+from gptme_agent_events import ClaudeCodeExtractor
+from gptme_sessions import shell_parse
+
+
+@pytest.fixture(params=[True, False], ids=["tree-sitter", "fallback"])
+def parser_mode(request, monkeypatch):
+    if request.param and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", request.param)
+
+
+def shell_result(command, output=""):
+    extractor = ClaudeCodeExtractor("review-regression")
+    extractor.feed(
+        {
+            "type": "assistant",
+            "message": {
+                "id": "m1",
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": command}}
+                ],
+            },
+        }
+    )
+    return extractor.feed(
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "is_error": False,
+                        "content": output,
+                    }
+                ]
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "timeout 300 gh pr create --fill",
+        "env GH_TOKEN=x gh pr create --fill",
+        "/usr/bin/gh pr create --fill",
+        "env GH_TOKEN=x timeout 300 /usr/bin/gh pr create --fill",
+    ],
+)
+def test_wrapped_pr_create(parser_mode, command):
+    assert [event.kind for event in shell_result(command)] == ["pr_open"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat > t.sh <<'EOF'\ngh pr create --fill\nEOF",
+        'cat > t.sh <<"EOF"\ngh pr create --fill\nEOF',
+        "cat > t.sh <<EOF\ngh pr create --fill\nEOF",
+        "cat > t.sh <<-EOF\n\tgh pr create --fill\n\tEOF",
+    ],
+)
+def test_heredoc_data_is_not_a_pr(parser_mode, command):
+    assert shell_result(command) == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr create --title t --body-file - <<'EOF'\nbody\nEOF",
+        "gh pr create --fill && gh pr checks --watch",
+        "cat > t.sh <<'EOF'\ngh pr create --help\nEOF\ngh pr create --fill",
+        "printf '%s' \"$(gh pr create --fill)\"",
+        "timeout 300 gh pr create --title '--help' --body '--dry-run'",
+    ],
+)
+def test_real_pr_around_heredocs_and_substitutions(parser_mode, command):
+    assert [event.kind for event in shell_result(command)] == ["pr_open"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git commit --short",
+        "git commit --porcelain",
+        "git commit --long",
+        "git commit -s",  # --signoff (a real commit), tested separately below
+        "git push -nf origin main",
+        "git push -fn origin main",
+        "git push -qn origin main",
+    ],
+)
+def test_git_preview_options(parser_mode, command):
+    expected = ["commit"] if command == "git commit -s" else []
+    assert [event.kind for event in shell_result(command)] == expected
+
+
+@pytest.mark.parametrize(
+    "command,kind",
+    [
+        ("git commit -am --short", "commit"),  # --short is the message
+        ("git commit -m --porcelain", "commit"),
+        ("git commit -m --long", "commit"),
+        ("git push -o -nf origin main", "push"),  # -nf is a push-option value
+        ("git push -on origin main", "push"),  # attached push-option value
+    ],
+)
+def test_preview_like_values_still_land(parser_mode, command, kind):
+    assert [event.kind for event in shell_result(command)] == [kind]
+
+
+def test_single_foreign_pr_url_is_not_linked(parser_mode):
+    command = "gh pr view 12 --json url -q .url && gh pr create --fill 2>/dev/null || true"
+    events = shell_result(command, "https://github.com/o/r/pull/12\n")
+    assert len(events) == 1
+    assert "url" not in events[0].detail

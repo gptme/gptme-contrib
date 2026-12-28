@@ -220,13 +220,27 @@ def _lands_nothing(words: list[str], push: bool = False) -> bool:
 
     ``-n`` is ``--dry-run`` for ``git push`` but ``--no-verify`` for ``git commit``.
     """
-    stops = {"--dry-run", "--help", "-h"} | ({"-n"} if push else set())
+    stops = {"--dry-run", "--help"} | (set() if push else {"--short", "--porcelain", "--long"})
     value_opts = _PUSH_VALUE_OPTS if push else _COMMIT_VALUE_OPTS
     i = 0
     while i < len(words) and words[i] != "--":
-        if words[i] in stops:
+        word = words[i]
+        if word in stops:
             return True
-        i += 2 if words[i] in value_opts else 1
+        if word.startswith("-") and not word.startswith("--"):
+            for j, flag in enumerate(word[1:], start=1):
+                if flag == "h" or (push and flag == "n"):
+                    return True
+                if "-" + flag in value_opts:
+                    # A trailing value flag consumes the next word; otherwise
+                    # the rest of the cluster is its attached value, not flags.
+                    i += j == len(word) - 1
+                    break
+                if not push and flag == "S":  # optional attached signing key
+                    break
+        elif word in value_opts:
+            i += 1
+        i += 1
     return False
 
 
@@ -276,11 +290,7 @@ def _ts_has_gh_pr_create(cmd: str) -> bool:
     """Tree-sitter: True when cmd runs ``gh pr create`` for real."""
     root = _PARSER.parse(cmd.encode()).root_node
     for cmd_node in _ts_find_all(root, "command"):
-        name = next((c for c in cmd_node.children if c.type == "command_name"), None)
-        if name is None or name.text.decode() != "gh":
-            continue
-        words = _ts_command_words(cmd_node)
-        if words[:2] == ["pr", "create"] and not _PR_PREVIEW & set(words[2:]):
+        if _segment_runs_pr_create(cmd_node.text.decode(errors="replace")):
             return True
     return False
 
@@ -327,7 +337,6 @@ _CMD_POS = (
     r"""(?:\w+=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)*""" + _CMD_WRAPPERS
 )
 _COMMIT_AT_CMD_POS_RE = re.compile(_CMD_POS + rf"(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)")
-_PR_CREATE_AT_CMD_POS_RE = re.compile(_CMD_POS + r"gh\s+pr\s+create\b")
 
 
 def _mask_quoted(cmd: str) -> str:
@@ -546,11 +555,53 @@ def runs_pr_create(cmd: str) -> bool:
         return True
     if _TREE_SITTER_AVAILABLE:
         return _ts_has_gh_pr_create(cmd)
-    masked = _mask_quoted(cmd)
+    stripped = _strip_heredoc_bodies(cmd)
     return any(
-        not _PR_PREVIEW & set(_words_after(masked, m.end()))
-        for m in _PR_CREATE_AT_CMD_POS_RE.finditer(masked)
-    )
+        _segment_runs_pr_create(segment) for segment in _split_shell_segments(stripped)
+    ) or any(runs_pr_create(body) for body in _command_substitutions(stripped))
+
+
+def _segment_runs_pr_create(segment: str) -> bool:
+    # Reuse the shell tokenizer's wrapper/assignment handling in both modes.
+    # Keep interpreters: `python gh pr create` is not a gh invocation.
+    words = _command_words(segment, keep_interpreter=True)
+    if not words or words[0].rsplit("/", 1)[-1] != "gh" or words[1:3] != ["pr", "create"]:
+        return False
+    value_opts = {
+        "-a",
+        "--assignee",
+        "-B",
+        "--base",
+        "-b",
+        "--body",
+        "-F",
+        "--body-file",
+        "-H",
+        "--head",
+        "-l",
+        "--label",
+        "-m",
+        "--milestone",
+        "-p",
+        "--project",
+        "-r",
+        "--reviewer",
+        "-T",
+        "--template",
+        "-t",
+        "--title",
+        "-R",
+        "--repo",
+    }
+    args = iter(words[3:])
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in value_opts:
+            next(args, None)
+        elif arg in _PR_PREVIEW:
+            return False
+    return True
 
 
 _GIT_C_RE = re.compile(r"""\bgit\s+-C\s+(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s;&|]+))""")
