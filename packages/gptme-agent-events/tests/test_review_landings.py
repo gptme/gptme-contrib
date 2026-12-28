@@ -77,6 +77,8 @@ def test_heredoc_data_is_not_a_pr(parser_mode, command):
         "cat > t.sh <<'EOF'\ngh pr create --help\nEOF\ngh pr create --fill",
         "printf '%s' \"$(gh pr create --fill)\"",
         "timeout 300 gh pr create --title '--help' --body '--dry-run'",
+        "cat url.txt && safe-pr-create.sh --title t",
+        "cat url.txt && /tools/safe-pr-create.sh --title t",
     ],
 )
 def test_real_pr_around_heredocs_and_substitutions(parser_mode, command):

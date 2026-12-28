@@ -567,7 +567,14 @@ def _segment_runs_pr_create(segment: str) -> bool:
     # Reuse the shell tokenizer's wrapper/assignment handling in both modes.
     # Keep interpreters: `python gh pr create` is not a gh invocation.
     words = _command_words(segment, keep_interpreter=True)
-    if not words or words[0].rsplit("/", 1)[-1] != "gh" or words[1:3] != ["pr", "create"]:
+    if not words:
+        return False
+    name = words[0].rsplit("/", 1)[-1]
+    if name == "gh" and words[1:3] == ["pr", "create"]:
+        args = iter(words[3:])
+    elif name == _PR_CREATE_WRAPPER:
+        args = iter(words[1:])
+    else:
         return False
     value_opts = {
         "-a",
@@ -595,7 +602,6 @@ def _segment_runs_pr_create(segment: str) -> bool:
         "-R",
         "--repo",
     }
-    args = iter(words[3:])
     for arg in args:
         if arg == "--":
             break
