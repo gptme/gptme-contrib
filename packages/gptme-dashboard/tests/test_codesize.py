@@ -1037,10 +1037,20 @@ def test_diff_attribute_set_counts_a_file_with_a_nul(tmp_path: Path) -> None:
     assert report.total_source_lines == report.history[-1].source_lines == 101
 
 
-def test_submodule_reads_its_own_gitattributes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("global_attribute", [None, "-diff", "binary"])
+def test_submodule_reads_its_own_gitattributes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, global_attribute: str | None
+) -> None:
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    if global_attribute is not None:
+        global_attributes = config_home / "git/attributes"
+        global_attributes.parent.mkdir(parents=True)
+        global_attributes.write_text(f"*.js {global_attribute}\n")
     meta = tmp_path / "meta"
     _init_repo(meta)
-    for name, attributes in (("alpha", "*.js -diff\n"), ("beta", "")):
+    for name, attributes in (("alpha", "*.js -diff\n"), ("beta", "*.js diff\n")):
         source = tmp_path / f"{name}-src"
         _init_repo(source)
         _write(source, "src/mod.py", 5)
