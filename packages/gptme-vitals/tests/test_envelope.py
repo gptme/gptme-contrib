@@ -212,3 +212,41 @@ def test_as_dimension_preserves_computed_fields_on_collision(status_override):
 def test_status_vocabulary_matches_fleet_vitals():
     assert [str(s) for s in RANKABLE_STATUSES] == fv.STATUS_ORDER
     assert {str(s) for s in Status} == set(fv._VALID_STATUS)
+
+
+@pytest.mark.parametrize(
+    ("status", "page_status", "shown"),
+    [
+        ("healthy", None, "healthy"),
+        ("healthy", "healthy", "healthy"),
+        ("healthy", "degraded", "degraded"),
+        ("degraded", "healthy", "degraded"),
+        ("stale", "healthy", "stale"),
+        ("stale", "degraded", "degraded"),
+        ("healthy", "unknown", "unknown"),
+        ("unknown", "healthy", "unknown"),
+        ("unknown", "degraded", "degraded"),
+    ],
+)
+def test_shown_status_is_the_worse_of_the_two(
+    status: str, page_status: str | None, shown: str
+) -> None:
+    env = PageEnvelope(
+        slug="subs",
+        status=Status(status),
+        headline="h",
+        page_status=None if page_status is None else Status(page_status),
+    )
+    assert env.shown_status is Status(shown)
+    # The fleet dimension keeps reading ``status`` alone.
+    assert roll_up_envelopes([env]).status is Status(status)
+
+
+def test_an_unknown_page_status_word_is_refused() -> None:
+    with pytest.raises(ValueError):
+        PageEnvelope(
+            slug="subs",
+            status=Status.HEALTHY,
+            headline="h",
+            page_status="critical",  # type: ignore[arg-type]
+        )
