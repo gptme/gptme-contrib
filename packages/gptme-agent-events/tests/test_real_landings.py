@@ -373,3 +373,47 @@ def test_quiet_push_when_a_tag_shares_the_branch_name(tmp_path, monkeypatch, mod
         "dir": str(tmp_path),
         "ref": expected,
     }
+
+
+@pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
+@pytest.mark.parametrize("source", ["main", "refs/heads/main", "HEAD", "heads/main"])
+@pytest.mark.parametrize(
+    "mapping,destination",
+    [
+        ("refs/heads/main:refs/heads/published", "published"),
+        ("main:published", "published"),
+        ("refs/heads/*:refs/heads/published-*", "published-main"),
+    ],
+)
+@pytest.mark.parametrize("explicit_destination", [False, True])
+def test_quiet_push_source_without_destination_uses_configured_mapping(
+    tmp_path, monkeypatch, source, mapping, destination, explicit_destination
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", tmp_path, *args], check=True, capture_output=True, text=True
+        )
+
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    git("init", "-q", "-b", "main")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x", "--allow-empty")
+    git("remote", "add", "origin", str(remote))
+    git("config", "remote.origin.push", mapping)
+    if explicit_destination:
+        source += ":refs/heads/explicit"
+        destination = "explicit"
+    elif source == "HEAD" or mapping == "main:published":
+        # Git matches the full source ref, not symbolic HEAD or a short config key.
+        destination = "main"
+    command = f"git push -q origin {source}"
+    result = git(*command.split()[1:])
+    actual = git("for-each-ref", "--format=%(refname)", "refs/remotes/origin").stdout.strip()
+    assert actual == f"refs/remotes/origin/{destination}"
+    assert landing_detail("push", command, str(tmp_path), result.stderr) == {
+        "dir": str(tmp_path),
+        "ref": f"origin/{destination}",
+    }

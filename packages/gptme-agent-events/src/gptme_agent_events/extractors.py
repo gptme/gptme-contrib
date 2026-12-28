@@ -218,10 +218,10 @@ def _quiet_push_refs(directory: str, remote: str, specs: list[str] | None) -> li
     git = ["git", "-C", directory]
     run = partial(subprocess.run, capture_output=True, text=True, timeout=5)
     try:
+        configured = run([*git, "config", "--get-all", f"remote.{remote}.push"])
+        if configured.returncode not in (0, 1):
+            return None
         if not specs:
-            configured = run([*git, "config", "--get-all", f"remote.{remote}.push"])
-            if configured.returncode not in (0, 1):
-                return None
             specs = configured.stdout.splitlines()
             if not specs:
                 # @{push} needs an existing tracking ref. Configuration describes
@@ -253,7 +253,8 @@ def _quiet_push_refs(directory: str, remote: str, specs: list[str] | None) -> li
                 source = run([*git, "rev-parse", "--symbolic-full-name", "--verify", src])
                 full = source.stdout.strip()
                 if source.returncode == 0 and full.startswith("refs/heads/"):
-                    branch = full.removeprefix("refs/heads/")
+                    destination = _refspec_destination(configured.stdout.splitlines(), full) or full
+                    branch = destination.removeprefix("refs/heads/")
             if not branch or branch.startswith("refs/") or "*" in branch:
                 return None
             branches.append(branch)
@@ -273,7 +274,13 @@ def _quiet_push_refs(directory: str, remote: str, specs: list[str] | None) -> li
 
 def _tracking_ref(fetch_specs: list[str], head: str) -> str | None:
     """Where the first fetch refspec matching ``head`` stores it, under refs/remotes/."""
-    for spec in fetch_specs:
+    dst = _refspec_destination(fetch_specs, head)
+    return dst.removeprefix("refs/remotes/") if dst and dst.startswith("refs/remotes/") else None
+
+
+def _refspec_destination(specs: list[str], head: str) -> str | None:
+    """The first exact or wildcard refspec destination matching a full ref."""
+    for spec in specs:
         src, _, dst = spec.lstrip("+").partition(":")
         if not dst:
             continue
@@ -286,7 +293,7 @@ def _tracking_ref(fetch_specs: list[str], head: str) -> str | None:
             dst = dst.replace("*", head[len(before) : len(head) - len(after)], 1)
         elif src != head:
             continue
-        return dst.removeprefix("refs/remotes/") if dst.startswith("refs/remotes/") else None
+        return dst
     return None
 
 
