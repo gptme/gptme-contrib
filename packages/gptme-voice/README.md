@@ -129,6 +129,13 @@ uv run --no-sync gptme-voice-server --workspace /path/to/agent-repo
 uv run --no-sync gptme-voice-client
 ```
 
+To give the agent a note before the call starts, use `--context`, for example
+`gptme-voice-client --context "Calling from my laptop, over SSH"`. The client
+decides what to share, and sends nothing without it. The agent is told that the
+note is unverified, and that `/local` callers got in by having access to the
+server's machine, not by an identity check. The note is stored with the call
+record. It is cut at 1,000 characters.
+
 Use headphones. The local client mutes the mic while audio plays to avoid a
 speaker-to-mic feedback loop, so without headphones you can't interrupt the
 agent mid-sentence.

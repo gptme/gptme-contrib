@@ -13,6 +13,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 # Add parent to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -27,6 +28,13 @@ except ImportError:
 
 import click
 import websockets
+
+
+def _with_context(server_url: str, context: str) -> str:
+    """Add a note for the agent to the server URL."""
+    parts = urlsplit(server_url)
+    query = [*parse_qsl(parts.query, keep_blank_values=True), ("context", context)]
+    return urlunsplit(parts._replace(query=urlencode(query)))
 
 
 class LocalVoiceTest:
@@ -203,9 +211,16 @@ class LocalVoiceTest:
 @click.option(
     "--server", default="ws://localhost:8080/local", help="Server WebSocket URL"
 )
-def main(server: str):
+@click.option(
+    "--context",
+    help="A short note for the agent before the call starts, for example where "
+    "you are calling from. Nothing is sent without it.",
+)
+def main(server: str, context: str | None):
     """Local voice interface test client."""
-    test = LocalVoiceTest(server_url=server)
+    test = LocalVoiceTest(
+        server_url=_with_context(server, context) if context else server
+    )
 
     async def _run():
         try:

@@ -61,6 +61,7 @@ from .conversation_link import (  # noqa: F401
 )
 from .latency import latency_trace_from_env
 from .live_client import GPTLiveClient
+from .local_caller import build_local_call_instructions, client_context_from
 from .local_client import (
     _is_local_client,
     _is_loopback_host,
@@ -3647,6 +3648,7 @@ class VoiceServer:
         )
         # A probe must not consume a real caller's pending handoff bootstrap.
         handoff_id = None if probe else self._get_local_handoff_id(websocket)
+        client_context = client_context_from(websocket)
         realtime_client: OpenAIRealtimeClient | None = None
         tool_bridge: GptmeToolBridge | None = None
         vision_bridge: VisionSessionBridge | None = None
@@ -3657,6 +3659,7 @@ class VoiceServer:
                 caller_id=caller_id,
                 handoff_id=handoff_id,
             )
+            instructions += "\n\n" + build_local_call_instructions(client_context)
             body_adapter = self._body_adapter_for_websocket(
                 websocket, transport="local"
             )
@@ -3790,6 +3793,9 @@ class VoiceServer:
                         "caller_id": caller_id,
                         "provider": self.provider,
                         **({"handoff_id": handoff_id} if handoff_id else {}),
+                        **(
+                            {"client_context": client_context} if client_context else {}
+                        ),
                     },
                     tool_bridge=tool_bridge,
                     started_at=started_at,
