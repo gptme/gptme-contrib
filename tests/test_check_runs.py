@@ -614,3 +614,47 @@ def test_latest_checks_does_not_take_a_sibling_matrix_for_this_one() -> None:
 def test_latest_checks_keeps_a_matrix_job_whose_raw_name_says_nothing() -> None:
     shell = _job("${{ matrix.name }}", "CANCELLED", 1)
     assert shell in latest_checks([shell, _job("Detect changes", "SUCCESS", 2)])
+
+
+def test_latest_checks_drops_a_replaced_matrix_job_with_a_default_name() -> None:
+    # ErikBjare/bob#2614: the matrix job has no `name:`, so GitHub adds the values, and
+    # only once the run gets that far. The green rerun has no plain "package-tests".
+    shell = _job("package-tests", "CANCELLED", 52208184744)
+    jobs = [
+        _job("package-tests (platform, context)", "SUCCESS", 52208207757),
+        _job("package-tests (core, metaproductivity)", "FAILURE", 52208207757),
+    ]
+    for runs in ([shell, *jobs], [*jobs, shell]):
+        kept = latest_checks(runs)
+        assert shell not in kept
+        assert all(job in kept for job in jobs)
+
+
+def test_latest_checks_keeps_a_default_name_that_nothing_replaced() -> None:
+    shell = _job("package-tests", "CANCELLED", 2)
+    # An older run, a run without the jobs yet, another workflow, and a job whose
+    # name only starts the same way.
+    for other in (
+        _job("package-tests (core)", "SUCCESS", 1),
+        _job("Detect changes", "SUCCESS", 3),
+        _job("package-tests (core)", "SUCCESS", 3, workflow="Nightly"),
+        _job("package-tests-slow (core)", "SUCCESS", 3),
+        _job("package-tests lint", "SUCCESS", 3),
+    ):
+        assert shell in latest_checks([shell, other])
+    failed = _job("package-tests", "FAILURE", 2)
+    assert failed in latest_checks([failed, _job("package-tests (core)", "SUCCESS", 3)])
+
+
+def test_latest_checks_does_not_take_another_job_for_a_default_name() -> None:
+    # "lint (docs)" is a job of its own, in both runs: "lint" itself never ran.
+    lint = _job("lint", "CANCELLED", 1)
+    docs = [_job("lint (docs)", "CANCELLED", 1), _job("lint (docs)", "SUCCESS", 2)]
+    assert lint in latest_checks([lint, *docs])
+
+    # And "Test (1/4)" belongs to the matrix that spells out its name, not to "Test".
+    test = _job("Test", "CANCELLED", 1)
+    shell = _job("Test (${{ matrix.shard }}/4)", "CANCELLED", 1)
+    kept = latest_checks([test, shell, _job("Test (1/4)", "SUCCESS", 2)])
+    assert test in kept
+    assert shell not in kept

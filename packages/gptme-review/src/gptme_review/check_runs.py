@@ -199,11 +199,14 @@ _EXPRESSION_RE = re.compile(r"\$\{\{.*?\}\}")
 def _matrix_job_names(raw_name: str) -> re.Pattern[str] | None:
     """What a matrix job is called once ``Test (${{ matrix.shard }}/4)`` is filled in.
 
-    ``None`` for a name without an expression, and for one that consists of nothing
-    else: any job of the workflow would fit that.
+    A name without an expression can be a matrix job too: GitHub then adds the values
+    itself, and ``Test`` becomes ``Test (3.12, linux)``. ``None`` for a name that is
+    nothing but an expression: any job of the workflow would fit that.
     """
     parts = _EXPRESSION_RE.split(raw_name)
-    if len(parts) == 1 or not any(char.isalpha() for part in parts for char in part):
+    if len(parts) == 1:
+        return re.compile(re.escape(raw_name) + r" \(.+\)")
+    if not any(char.isalpha() for part in parts for char in part):
         return None
     return re.compile(".+".join(re.escape(part) for part in parts))
 
@@ -235,7 +238,9 @@ def _drop_replaced_matrix_shells(
     cancelled earlier leaves the raw ``Test (${{ matrix.shard }}/4)`` on the head. No
     later run can replace that context, because its own jobs have real names, so the
     head would stay red for good. ``gh pr ready`` does this to every PR whose draft run
-    was still waiting (gptme/gptme#7163).
+    was still waiting (gptme/gptme#7163). A matrix job without a ``name:`` has the same
+    problem: it is plain ``Test`` until its run gets that far, and ``Test (3.12)`` after
+    (ErikBjare/bob#2614).
 
     It stops counting only when a newer run of the same workflow has the jobs that it
     stood for: they are then judged by themselves. Until they exist (they can wait for
@@ -252,7 +257,7 @@ def _drop_replaced_matrix_shells(
 
     def replaced(check: dict[str, Any]) -> bool:
         run = _workflow_run(check)
-        if run is None or not _is_cancelled(check) or "${{" not in str(check["name"]):
+        if run is None or not _is_cancelled(check):
             return False
         workflow = str(check.get("workflowName") or "")
         own = jobs[workflow, run]
