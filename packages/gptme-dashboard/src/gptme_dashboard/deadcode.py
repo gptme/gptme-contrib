@@ -73,24 +73,49 @@ def _functions(
     return found
 
 
+def _external_bases(
+    name: str,
+    class_bases: dict[str, set[str]],
+    cache: dict[str, bool],
+    active: frozenset[str] = frozenset(),
+) -> bool:
+    """Whether local class ``name`` derives, at any depth, from an unscanned base."""
+    if name in cache:
+        return cache[name]
+    if name in active:  # inheritance cycle through same-named classes
+        return False
+    result = False
+    for base in class_bases.get(name, ()):
+        if base == name:
+            # ``class Formatter(logging.Formatter)``: a class cannot subclass itself,
+            # so the base is the external class of the same name.
+            result = True
+        elif base in class_bases:
+            result = _external_bases(base, class_bases, cache, active | {name})
+        else:
+            result = base not in PLAIN_BASES and not base.endswith("Error")
+        if result:
+            break
+    if not active:  # an answer cut short by the cycle guard is not final
+        cache[name] = result
+    return result
+
+
 def framework_reason(
-    func: FuncNode, owner: ast.ClassDef | None, local_classes: set[str]
+    func: FuncNode,
+    owner: ast.ClassDef | None,
+    class_bases: dict[str, set[str]],
+    cache: dict[str, bool] | None = None,
 ) -> str | None:
     """Why a statically unreferenced function is still called by a framework."""
     if func.name.startswith("__") and func.name.endswith("__"):
         return "dunder"
     if func.decorator_list:
         return "decorated"
-    if owner is not None:
-        for base in owner.bases:
-            name = _base_name(base)
-            if (
-                name
-                and name not in local_classes
-                and name not in PLAIN_BASES
-                and not name.endswith("Error")
-            ):
-                return "external_override"
+    if owner is not None and _external_bases(
+        owner.name, class_bases, {} if cache is None else cache
+    ):
+        return "external_override"
     return None
 
 
@@ -108,7 +133,7 @@ def scan(root: Path, pathspecs: tuple[str, ...] = ()) -> Report:
     analyzer = Vulture()
     checked = 0
     unparsed: list[str] = []
-    local_classes: set[str] = set()
+    class_bases: dict[str, set[str]] = {}
     for rel in sorted(filter(None, listed.split("\0"))):
         path = root / rel
         if path.suffix != ".py" or path.is_symlink():
@@ -119,10 +144,15 @@ def scan(root: Path, pathspecs: tuple[str, ...] = ()) -> Report:
         except (OSError, UnicodeError, SyntaxError, ValueError):
             unparsed.append(rel)
             continue
-        local_classes.update(node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                class_bases.setdefault(node.name, set()).update(
+                    name for name in map(_base_name, node.bases) if name
+                )
         analyzer.scan(text, filename=rel)
         checked += 1
 
+    external_cache: dict[str, bool] = {}
     candidates: list[Candidate] = []
     skipped = {"dunder": 0, "decorated": 0, "external_override": 0}
     defs: dict[str, dict[tuple[int, str], tuple[FuncNode, ast.ClassDef | None]]] = {}
@@ -141,7 +171,7 @@ def scan(root: Path, pathspecs: tuple[str, ...] = ()) -> Report:
                 for func, owner in _functions(tree)
             }
         found = defs[rel].get((item.first_lineno, item.name))
-        reason = framework_reason(*found, local_classes) if found else None
+        reason = framework_reason(*found, class_bases, external_cache) if found else None
         if reason:
             skipped[reason] += 1
             continue

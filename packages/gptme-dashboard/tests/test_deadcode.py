@@ -133,3 +133,47 @@ def test_cli_non_git_directory_is_a_clean_error(
     assert isinstance(result.exception, SystemExit), result.exception
     assert "git ls-files failed" in result.output
     assert "not a git repository" in result.output
+
+
+def test_hooks_on_indirect_subclasses_are_not_dead(tmp_path: Path) -> None:
+    source = """
+import logging
+from http.server import BaseHTTPRequestHandler
+
+class Base(BaseHTTPRequestHandler):
+    pass
+
+class Api(Base):
+    def do_GET(self):
+        pass
+
+class Formatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        return ""
+
+print(Api, Formatter)
+"""
+    root = _repo(tmp_path, {"a.py": source})
+    assert [c["name"] for c in scan(root)["candidates"]] == []
+
+
+def test_indirect_plain_and_cyclic_bases_stay_reportable(tmp_path: Path) -> None:
+    source = """
+class Plain(object):
+    pass
+
+class Child(Plain):
+    def dead_child(self):
+        pass
+
+class A(B):
+    def dead_cycle(self):
+        pass
+
+class B(A):
+    pass
+
+print(Child, A, B)
+"""
+    root = _repo(tmp_path, {"a.py": source})
+    assert sorted(c["name"] for c in scan(root)["candidates"]) == ["dead_child", "dead_cycle"]
