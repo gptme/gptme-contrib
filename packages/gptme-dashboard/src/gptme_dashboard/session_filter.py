@@ -1,4 +1,4 @@
-"""Filters for the session list."""
+"""Filters and covered period for the session endpoints."""
 
 from __future__ import annotations
 
@@ -41,3 +41,12 @@ def filter_records(
     if outcome:
         records = [r for r in records if (r.get("outcome") or "").lower() == outcome.lower()]
     return records
+
+
+def session_period(days: int | None, records: list[Any], store: Any) -> dict[str, Any] | None:
+    """The period that the store records loaded for ``days`` cover, or None for all."""
+    if days is not None:
+        return {"days": days if days > 0 else 30}
+    if not store.archive_paths():
+        return None
+    return {"oldest": min((r.timestamp[:10] for r in records if r.timestamp), default="")}
