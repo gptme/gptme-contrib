@@ -382,7 +382,7 @@ def create_app(
         )
 
     from . import generate as _gen_mod
-    from .session_filter import filter_records
+    from .session_filter import filter_records, session_period
     from .generate import (
         _parse_toml,
         detect_submodules,
@@ -484,7 +484,9 @@ def create_app(
           but the query raised an exception — callers with a secondary fallback
           (e.g. journal scan) should use it rather than returning zeros.
 
-        ``days=None`` means no time filter (load all records).
+        ``days=None`` means no time filter, but archived records are left out:
+        reading every archive of a large store takes many seconds and gigabytes.
+        ``days>0`` reads archives too.
         ``days=0`` is treated as the default window (30 days) to stay consistent
         with the scan_recent_sessions fallback path.
         ``days>0`` filters to the last N days.
@@ -548,6 +550,12 @@ def create_app(
 
     @app.route("/api/sessions/stats")
     def api_session_stats() -> Any:
+        """Session totals.
+
+        ``period`` says what they cover: ``{"days": N}`` for the last N days,
+        ``{"oldest": TIMESTAMP}`` when archived sessions are left out (the time of
+        the oldest session counted), or null for every session.
+        """
         ws = Path(app.config["WORKSPACE"])
         try:
             days = request.args.get("days", type=int)
@@ -556,12 +564,14 @@ def create_app(
             store_result = _load_sessions_from_store(ws, days)
             if store_result is not None and not isinstance(store_result, _StoreBroken):
                 records, store = store_result
-                return jsonify(store.stats(records))
+                period = session_period(days, records, store)
+                return jsonify({**store.stats(records), "period": period})
 
             # Fallback: scan actual session logs
-            scanned = _get_scanned_sessions(ws, days if days and days > 0 else 30)
+            scan_days = days if days and days > 0 else 30
+            scanned = _get_scanned_sessions(ws, scan_days)
             if not scanned:
-                return jsonify({"total": 0})
+                return jsonify({"total": 0, "period": {"days": scan_days}})
 
             total = len(scanned)
 
@@ -596,6 +606,7 @@ def create_app(
                     "success_rate": success_rate,
                     "by_model": by_model,
                     "by_harness": by_harness,
+                    "period": {"days": scan_days},
                 }
             )
         except Exception as e:

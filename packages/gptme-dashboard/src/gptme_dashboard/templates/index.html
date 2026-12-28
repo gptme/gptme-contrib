@@ -136,6 +136,7 @@
 <!-- Dynamic: Session Stats (shown when serve API is available) -->
 <section id="session-stats" class="dynamic-panel" style="display:none">
   <h2>Session Stats</h2>
+  <p id="session-stats-period" style="color:var(--text-dim);font-size:var(--fs-sm)"></p>
   <div class="stats" id="session-stats-grid"></div>
   <div id="session-stats-models"></div>
 </section>
@@ -828,6 +829,12 @@ async function loadSessionStats() {
       card(rate, 'Success Rate'),
       card(dur, 'Total Time'),
     ].join('');
+    const period = stats.period || {};
+    document.getElementById('session-stats-period').textContent = period.days
+      ? 'Last ' + period.days + ' days.'
+      : 'oldest' in period ? 'Archived sessions are not included.'
+        + (period.oldest ? ' Oldest session counted: ' + new Date(period.oldest).toLocaleDateString() + '.' : '')
+      : '';
     show('session-stats');
 
     const models = stats.by_model;
