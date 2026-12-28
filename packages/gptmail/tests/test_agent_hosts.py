@@ -359,3 +359,36 @@ def test_a_home_entry_on_a_listed_machine_is_polled_once(fleet: Fleet) -> None:
         polled.clear()
         fleet.on("workstation", *command)
         assert sorted(set(polled)) == ["bob", "erbot@laptop"], command
+
+
+def test_receive_refuses_mail_addressed_to_another_machine(
+    fleet: Fleet, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = "---\nfrom: bob\nto: erbot\nto_host: workstation\nsubject: s\n---\n\nbody\n"
+    assert validate_message(raw, self_host="workstation")
+    assert validate_message(raw)  # no machine name here: cannot tell, as for sends
+    with pytest.raises(ReceiveError, match="addressed to host 'workstation', not 'laptop'"):
+        validate_message(raw, self_host="laptop")
+    # The real entry point: GPTMAIL_HOST names this machine.
+    monkeypatch.setenv("GPTMAIL_HOST", "laptop")
+    monkeypatch.setenv("AGENT_NAME", "erbot")
+    result = CliRunner().invoke(
+        agent, ["receive", "--workspace", str(tmp_path / "laptop")], input=raw
+    )
+    assert result.exit_code != 0
+    assert "not 'laptop'" in result.output
+    assert not fleet.files("laptop")
+
+
+def test_an_answer_to_one_machine_leaves_the_other_machines_ask_pending(fleet: Fleet) -> None:
+    # Two machines of erbot ask bob with the same logical message id.
+    for host in ("laptop", "workstation"):
+        (fleet.root / "bob/messages/inbox" / f"{host}.md").write_text(
+            f"---\nfrom: erbot\nto: bob\nfrom_host: {host}\nmessage_id: task-1\n"
+            f"subject: Q {host}\n---\n\nbody\n"
+        )
+    first = fleet.files("bob")[0]
+    assert fleet.on("bob", "reply", first.name, "answer").exit_code == 0
+    left = fleet.on("bob", "pending").output
+    assert "1 message(s) awaiting reply" in left
+    assert "Q workstation" in left

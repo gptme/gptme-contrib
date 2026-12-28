@@ -704,7 +704,9 @@ def _pending_messages(
     # message_id, so a reply only answers a message from the agent it went to:
     # otherwise carol could name alice's inbox file as her message_id and a
     # reply to carol would clear alice's message.
-    replied_to: set[tuple[str, str]] = set()
+    # The third item is the machine the reply went to ("" when it named none and
+    # answers the message whichever machine sent it).
+    replied_to: set[tuple[str, str, str]] = set()
     my_outbox_ids: set[str] = set()
     if outbox.exists():
         for f in outbox.glob("*.md"):
@@ -714,7 +716,13 @@ def _pending_messages(
                 delivered_ok = m.get("delivered") is not False
                 key = entry_key(agents, recipient.strip().lower(), m.get("to_host"))
                 if delivered_ok or not _is_push_reachable(key, agents):
-                    replied_to.add((recipient.strip().lower(), str(m["in_reply_to"])))
+                    replied_to.add(
+                        (
+                            recipient.strip().lower(),
+                            str(m["in_reply_to"]),
+                            str(m.get("to_host") or "").strip().lower(),
+                        )
+                    )
             my_outbox_ids.add(normalize_message_id(f.name))
             if m and m.get("message_id"):
                 my_outbox_ids.add(normalize_message_id(m["message_id"]))
@@ -737,7 +745,12 @@ def _pending_messages(
         if m.get("replied"):
             continue
         sender = str(m.get("from")).strip().lower()
-        if {(sender, f.name), (sender, str(m.get("message_id") or ""))} & replied_to:
+        sent_from = str(m.get("from_host") or "").strip().lower()
+        if any(
+            (sender, mid, host) in replied_to
+            for mid in (f.name, str(m.get("message_id") or ""))
+            for host in {"", sent_from}
+        ):
             continue
         in_reply_to = m.get("in_reply_to")
         thread_ids = in_reply_to if isinstance(in_reply_to, list) else [in_reply_to]
@@ -1540,6 +1553,7 @@ def receive_cmd(
             expected_sender=bound_sender,
             expected_host=expect_host,
             self_name=_self_name(),
+            self_host=current_host(),
         )
     except ReceiveError as e:
         raise click.ClickException(str(e)) from None

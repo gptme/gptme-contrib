@@ -167,6 +167,7 @@ def validate_message(
     expected_sender: str | None = None,
     expected_host: str | None = None,
     self_name: str | None = None,
+    self_host: str | None = None,
 ) -> dict:
     """Validate one received message and return its frontmatter mapping.
 
@@ -256,6 +257,9 @@ def validate_message(
         )
     if self_name and recipient != self_name.strip().lower():
         raise ReceiveError(f"refused: message is addressed to {recipient!r}, not {self_name!r}")
+    to_host = (meta.get("to_host") or "").lower()
+    if self_host and to_host and to_host != self_host.strip().lower():
+        raise ReceiveError(f"refused: message is addressed to host {to_host!r}, not {self_host!r}")
     return meta
 
 
@@ -282,6 +286,7 @@ def publish_message(
     expected_sender: str | None = None,
     expected_host: str | None = None,
     self_name: str | None = None,
+    self_host: str | None = None,
 ) -> Path:
     """Validate ``raw`` and publish it into ``inbox`` atomically.
 
@@ -292,7 +297,11 @@ def publish_message(
     # storage. Older senders can still deliver CRLF or lone-CR messages safely.
     raw = raw.replace("\r\n", "\n").replace("\r", "\n")
     meta = validate_message(
-        raw, expected_sender=expected_sender, expected_host=expected_host, self_name=self_name
+        raw,
+        expected_sender=expected_sender,
+        expected_host=expected_host,
+        self_name=self_name,
+        self_host=self_host,
     )
     raw_id = meta.get("message_id")
     logical_id = raw_id if isinstance(raw_id, str) and raw_id else None
