@@ -395,7 +395,7 @@ def _write_behavior_row(store: SessionStore, record: SessionRecord) -> None:
     try:
         row = count_record(record)
         if row is not None:
-            store.behavior_history().append([row])
+            store.behavior_history().add([row])
     except Exception as exc:
         logger.warning("behavior counters not written (non-fatal): %s", exc)
 

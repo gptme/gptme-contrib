@@ -85,6 +85,17 @@ def test_history_one_row_per_session_and_idempotent(tmp_path: Path) -> None:
     assert history.append([rows["a"]]) == 0  # an unchanged row is not written again
 
 
+def test_add_does_not_read_the_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every session adds a row, so the cost must not grow with the file."""
+    history = BehaviorHistory(tmp_path)
+    monkeypatch.setattr(history, "load", lambda: pytest.fail("read the history"))
+    row = BehaviorRow("a", "claude-code", "m", "high", {})
+    history.add([row])
+    history.add([row])
+    monkeypatch.undo()
+    assert history.current() == {"a": row}
+
+
 def test_backfill_counts_records_without_transcript(tmp_path: Path) -> None:
     history = BehaviorHistory(tmp_path)
     assert backfill([_record("gone", tmp_path / "missing.jsonl")], history) == (0, 1)

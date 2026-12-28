@@ -126,15 +126,24 @@ class BehaviorHistory:
     def append(self, rows: Iterable[BehaviorRow]) -> int:
         """Append rows; one that repeats the session's newest row is skipped."""
         have = self.current()
-        lines: list[str] = []
+        new: list[BehaviorRow] = []
         for row in rows:
             held = have.get(row.session_id)
             if held is not None and held.counters == row.counters and held.versions == row.versions:
                 continue
             have[row.session_id] = row
-            lines.append(json.dumps(row.to_row(), sort_keys=True))
+            new.append(row)
+        self.add(new)
+        return len(new)
+
+    def add(self, rows: Iterable[BehaviorRow]) -> None:
+        """Append rows without reading the history, which grows with every session.
+
+        A repeated row does no harm: readers take the newest one.
+        """
+        lines = [json.dumps(row.to_row(), sort_keys=True) for row in rows]
         if not lines:
-            return 0
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
@@ -143,7 +152,6 @@ class BehaviorHistory:
             os.fsync(fd)
         finally:
             os.close(fd)
-        return len(lines)
 
 
 def _ends_with_newline(path: Path) -> bool:
