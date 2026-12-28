@@ -684,10 +684,12 @@ def issue_coordination_key(
 
     Only thread-mutating handoffs with a positive all-digits number get a
     ``github:REPO#NUM`` key; everything else returns ``None`` (master-CI
-    synthetic run ids are excluded by type).
+    synthetic run ids are excluded by type). An agent message carries a real
+    number only when it is about one PR; its usual thread key is not numeric.
     """
     if not (
         {
+            "agent_msg_reply",
             "assigned_issue",
             "contributor_ci_failure",
             "contributor_unreviewed",
@@ -1673,7 +1675,8 @@ def plan_item(
     # BOB_AUTONOMOUS_AGENT_ID: a distinct ``-preselect-`` owner made every
     # worker's own claims on this item deny against its parent.
     claim_agent = executor_agent_id()
-    # agent_msg has no github: claim_key, so plan.claim_agent stays None; the
+    # agent_msg has a github: claim_key only when the message is about one PR.
+    # Otherwise plan.claim_agent stays None; the
     # in-prompt claim still needs this supervisor id interpolated now. Leaving
     # ``pm-agent-msg-$$`` for the LLM to expand uses a PID that dies immediately.
     params = replace(params, claim_agent=claim_agent)
