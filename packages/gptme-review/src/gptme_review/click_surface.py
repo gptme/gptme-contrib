@@ -147,7 +147,13 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
     if _renames_a_command(sides["+"], sides["-"]):
         return True
     # A decorator may have left or entered a string, so a removed one is no proof.
-    requoted = any(map(_moves_a_string_end, lines))
+    # That holds for its own run of changed lines, and after a run that leaves a
+    # string open on one side only. With both kinds of quotes, one may be text
+    # inside the other, so counting doesn't tell.
+    changed = [line for line in lines if _moves_a_string_end(line)]
+    both_kinds = any('"""' in x for x in changed) and any("'''" in x for x in changed)
+    string_moved = both_kinds
+    run_string_ends = 0
     removed: list[_Decorator] = []
     added: list[_Decorator] = []
     seen: set[int] = set()
@@ -155,6 +161,7 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
         sign = line[:1]
         if sign not in ("+", "-"):
             # End of a run of changed lines: an edit replaces a decorator here.
+            requoted = string_moved or run_string_ends > 0
             for new in added:
                 old = next(
                     (
@@ -171,7 +178,11 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
                     return True
                 removed.remove(old)
             removed, added = [], []
+            if run_string_ends % 2:
+                string_moved = not string_moved or both_kinds
+            run_string_ends = 0
             continue
+        run_string_ends += _moves_a_string_end(line)
         # A changed argument belongs to the innermost decorator whose call spans
         # it. A commented-out decorator is in no call, so it is no surface.
         start = max(

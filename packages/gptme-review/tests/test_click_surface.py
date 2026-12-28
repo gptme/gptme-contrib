@@ -114,6 +114,34 @@ def _patch(*lines: str) -> str:
             " def run(json):",
             '+    """Run."""',
         ],
+        # a function with a long docstring added above it (gptme/gptme#7596)
+        [
+            "+def parse(value):",
+            '+    """Convert a value.',
+            "+",
+            "+    Lists are JSON.",
+            '+    """',
+            "+    return value",
+            "+",
+            ' @click.command("call")',
+            " @click.option(",
+            '     "--arg",',
+            '-    help="a",',
+            '+    help="b",',
+            " )",
+        ],
+        # a docstring made longer above it
+        [
+            " def a():",
+            '-    """Run."""',
+            '+    """Run.',
+            "+",
+            "+    Twice.",
+            '+    """',
+            "     pass",
+            '-@click.option("--json", help="a")',
+            '+@click.option("--json", help="b")',
+        ],
         # the same class as before
         [
             '-@click.command("stats", cls=X)',
@@ -153,6 +181,24 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
             '+@click.option("--json", help="b")',
             " def run(json):",
             '+    """Run."""',
+        ],
+        # a string that ended below the decorator now ends above it
+        [
+            '-"""',
+            " x = 1",
+            '-@click.option("--json", help="a")',
+            '+@click.option("--json", help="b")',
+            '-"""',
+        ],
+        # one kind of quotes may be text inside the other
+        [
+            "-'''",
+            '-"""',
+            "-'''",
+            '-"""',
+            " x = 1",
+            '-@click.option("--json", help="a")',
+            '+@click.option("--json", help="b")',
         ],
         # one removal accounts for one addition
         ['-@click.option("--json")', '+@click.option("--json")']
