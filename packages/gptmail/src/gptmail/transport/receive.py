@@ -27,7 +27,8 @@ Security properties enforced here (the receiver is the trust boundary):
 - **Per-key sender binding.** ``expected_sender`` (from a forced command such as
   ``command="gptmail agent receive --expect-sender alice"``, or
   ``GPTMAIL_SENDER`` when ``PermitUserEnvironment`` is enabled) must match the
-  message's ``from``.
+  message's ``from``. ``expected_host`` (``--expect-host``) does the same for
+  ``from_host``, for an agent whose machines each have their own key.
 - **Addressed-to-self.** When the recipient knows its own name, a message
   addressed elsewhere is refused rather than silently filed.
 - **Atomic, no-clobber publication.** The message is written to a dot-prefixed
@@ -164,6 +165,7 @@ def validate_message(
     raw: str,
     *,
     expected_sender: str | None = None,
+    expected_host: str | None = None,
     self_name: str | None = None,
 ) -> dict:
     """Validate one received message and return its frontmatter mapping.
@@ -209,6 +211,9 @@ def validate_message(
     parent = meta.get("in_reply_to")
     if parent is not None and not isinstance(parent, str):
         raise ReceiveError("refused: 'in_reply_to' must be a string")
+    for field in ("from_host", "to_host", "receipt_for"):
+        if meta.get(field) is not None and not isinstance(meta[field], str):
+            raise ReceiveError(f"refused: '{field}' must be a string")
     fence = meta.get("reply_fence")
     if fence is not None:
         # bool is an int subclass; YAML ``true`` is not a fence.
@@ -241,6 +246,11 @@ def validate_message(
         raise ReceiveError(
             f"refused: this key is bound to sender {expected_sender!r}, message claims {sender!r}"
         )
+    from_host = (meta.get("from_host") or "").lower()
+    if expected_host and from_host != expected_host.strip().lower():
+        raise ReceiveError(
+            f"refused: this key is bound to host {expected_host!r}, message claims {from_host!r}"
+        )
     if self_name and recipient != self_name.strip().lower():
         raise ReceiveError(f"refused: message is addressed to {recipient!r}, not {self_name!r}")
     return meta
@@ -267,6 +277,7 @@ def publish_message(
     inbox: Path,
     *,
     expected_sender: str | None = None,
+    expected_host: str | None = None,
     self_name: str | None = None,
 ) -> Path:
     """Validate ``raw`` and publish it into ``inbox`` atomically.
@@ -277,7 +288,9 @@ def publish_message(
     # Match readers' universal-newline handling before both validation and
     # storage. Older senders can still deliver CRLF or lone-CR messages safely.
     raw = raw.replace("\r\n", "\n").replace("\r", "\n")
-    meta = validate_message(raw, expected_sender=expected_sender, self_name=self_name)
+    meta = validate_message(
+        raw, expected_sender=expected_sender, expected_host=expected_host, self_name=self_name
+    )
     raw_id = meta.get("message_id")
     logical_id = raw_id if isinstance(raw_id, str) and raw_id else None
     fence = meta.get("reply_fence")

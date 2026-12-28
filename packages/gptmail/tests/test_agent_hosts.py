@@ -1,0 +1,225 @@
+"""One agent on two machines, and status notes that are not answers (gptme-contrib#2796)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+import yaml
+from click.testing import CliRunner, Result
+
+from gptmail import agent_cli
+from gptmail.agent_cli import agent
+from gptmail.transport.agent import AgentTransport, meta_of
+from gptmail.transport.receive import ReceiveError, validate_message
+
+pytestmark = pytest.mark.usefixtures("clean_agent_scanner")
+
+
+class Fleet:
+    """erbot on ``laptop`` and ``workstation`` plus bob, delivering by local copy."""
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.root = root
+        self.monkeypatch = monkeypatch
+        self.registry = {
+            "erbot": {"delivery": "pull-only"},
+            "erbot@laptop": {"ssh": "laptop", "workspace": str(root / "laptop")},
+            "erbot@workstation": {"ssh": "workstation", "workspace": str(root / "workstation")},
+            "bob": {"ssh": "bob", "workspace": str(root / "bob")},
+        }
+        for machine in ("laptop", "workstation", "bob"):
+            for folder in ("inbox", "outbox"):
+                (root / machine / "messages" / folder).mkdir(parents=True)
+        self.write_registry()
+        monkeypatch.setattr(agent_cli, "_ssh_deliver", self._deliver)
+
+    def write_registry(self) -> None:
+        for machine in ("laptop", "workstation", "bob"):
+            (self.root / machine / "messages" / "agents.yaml").write_text(yaml.dump(self.registry))
+
+    @staticmethod
+    def _deliver(agents, *, mailbox="default"):
+        def deliver(local_path: Path, recipient: str) -> bool:
+            entry = agents[recipient]
+            if entry.get("delivery") == "pull-only":
+                return True
+            inbox = AgentTransport.mailbox_dir(Path(entry["workspace"]) / "messages", mailbox)
+            return AgentTransport.local_deliver(inbox / "inbox")(local_path, recipient)
+
+        return deliver
+
+    def on(self, machine: str, *args: str, host: str | None = "") -> Result:
+        name = "bob" if machine == "bob" else "erbot"
+        self.monkeypatch.setenv("AGENT_NAME", name)
+        host = (None if machine == "bob" else machine) if host == "" else host
+        if host is None:
+            self.monkeypatch.delenv("GPTMAIL_HOST", raising=False)
+        else:
+            self.monkeypatch.setenv("GPTMAIL_HOST", host)
+        self.monkeypatch.setattr(agent_cli, "_repo_root", lambda: self.root / machine)
+        return CliRunner().invoke(agent, list(args))
+
+    def files(self, machine: str, folder: str = "inbox") -> list[Path]:
+        return sorted((self.root / machine / "messages" / folder).glob("*.md"))
+
+
+@pytest.fixture
+def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fleet:
+    return Fleet(tmp_path, monkeypatch)
+
+
+def test_handoff_between_two_machines_of_one_agent(fleet: Fleet) -> None:
+    sent = fleet.on("laptop", "send", "erbot@workstation", "Rebase 12", "please")
+    assert sent.exit_code == 0, sent.output
+    assert "Sent to erbot@workstation" in sent.output
+    (ask,) = fleet.files("workstation")
+    meta = meta_of(ask) or {}
+    assert (meta["from"], meta["to"]) == ("erbot", "erbot")
+    assert (meta["from_host"], meta["to_host"]) == ("laptop", "workstation")
+    assert "1 message(s) awaiting reply" in fleet.on("workstation", "pending").output
+
+    started = fleet.on("workstation", "reply", ask.name, "started", "--progress")
+    assert started.exit_code == 0, started.output
+    # Still owed here, still unanswered there.
+    assert "1 message(s) awaiting reply" in fleet.on("workstation", "pending").output
+    (note,) = fleet.files("laptop")
+    note_meta = meta_of(note) or {}
+    assert note_meta["receipt_for"] == meta["message_id"]
+    assert "in_reply_to" not in note_meta
+    assert note_meta["reply_expected"] is False
+    assert not note_meta["subject"].lower().startswith("re:")
+    assert json.loads(fleet.on("laptop", "answers", "--json").output) == []
+    assert "No messages awaiting reply" in fleet.on("laptop", "pending").output
+
+    done = fleet.on("workstation", "reply", ask.name, "done")
+    assert done.exit_code == 0, done.output
+    assert "No messages awaiting reply" in fleet.on("workstation", "pending").output
+    (answer,) = json.loads(fleet.on("laptop", "answers", "--json").output)
+    assert answer["in_reply_to"] == meta["message_id"]
+
+    # A second answer is still refused; a further status note is not.
+    again = fleet.on("workstation", "reply", ask.name, "done again")
+    assert "--progress" in again.output
+    assert len(fleet.files("laptop")) == 2
+    assert fleet.on("workstation", "reply", ask.name, "CI green", "--progress").exit_code == 0
+    assert len(fleet.files("laptop")) == 3
+
+
+def test_watch_waits_for_the_answer_not_the_status_note(fleet: Fleet) -> None:
+    fleet.on("laptop", "send", "erbot@workstation", "Build", "please")
+    (sent,) = fleet.files("laptop", "outbox")
+    (ask,) = fleet.files("workstation")
+    fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **k: [])
+    watch = ("watch", "--thread", sent.name, "--once", "--timeout", "0.05s", "--interval", "1")
+
+    fleet.on("workstation", "reply", ask.name, "started", "--progress")
+    assert fleet.on("laptop", *watch).exit_code == agent_cli.WATCH_TIMEOUT_EXIT
+    fleet.on("workstation", "reply", ask.name, "done")
+    result = fleet.on("laptop", *watch)
+    assert result.exit_code == 0, result.output
+    assert "reply from erbot@workstation" in result.output
+
+
+@pytest.mark.parametrize(
+    ("host", "to", "message"),
+    [
+        ("laptop", "erbot@laptop", "yourself"),
+        ("laptop", "erbot", "yourself"),
+        (None, "erbot@workstation", "set GPTMAIL_HOST"),
+        ("laptop", "erbot@desktop", "Known hosts: laptop, workstation"),
+        ("no spaces", "bob", "invalid GPTMAIL_HOST"),
+    ],
+)
+def test_send_refuses_an_ambiguous_or_own_address(
+    fleet: Fleet, host: str | None, to: str, message: str
+) -> None:
+    result = fleet.on("laptop", "send", to, "Hi", "body", host=host)
+    assert result.exit_code != 0
+    assert message in result.output
+    assert not fleet.files("laptop", "outbox")
+
+
+def test_same_subject_to_two_machines_is_two_messages(fleet: Fleet) -> None:
+    for host in ("laptop", "workstation", "laptop"):
+        assert fleet.on("bob", "send", f"erbot@{host}", "Pull first", "x").exit_code == 0
+    assert len(fleet.files("laptop")) == 1
+    assert len(fleet.files("workstation")) == 1
+
+
+def test_reply_goes_to_the_machine_that_asked(fleet: Fleet) -> None:
+    fleet.on("workstation", "send", "bob", "Question", "?")
+    (ask,) = fleet.files("bob")
+    result = fleet.on("bob", "reply", ask.name, "answer")
+    assert result.exit_code == 0, result.output
+    assert len(fleet.files("workstation")) == 1
+    assert not fleet.files("laptop")
+
+
+def test_failed_status_note_leaves_the_ask_pending(fleet: Fleet) -> None:
+    fleet.on("laptop", "send", "erbot@workstation", "Build", "please")
+    (ask,) = fleet.files("workstation")
+    fleet.monkeypatch.setattr(agent_cli, "_ssh_deliver", lambda *a, **k: lambda *_: False)
+    assert fleet.on("workstation", "reply", ask.name, "started", "--progress").exit_code == 1
+    assert "1 message(s) awaiting reply" in fleet.on("workstation", "pending").output
+
+
+def test_broadcast_reaches_each_other_agent_once(fleet: Fleet) -> None:
+    result = fleet.on("bob", "broadcast", "Notice", "x")
+    assert result.output.count("Sent to") == 1
+    assert "Sent to erbot:" in result.output
+    # Listed per host only: every machine is its own recipient.
+    del fleet.registry["erbot"]
+    fleet.write_registry()
+    result = fleet.on("bob", "broadcast", "Notice 2", "x")
+    assert result.exit_code == 0, result.output
+    assert len(fleet.files("laptop")) == len(fleet.files("workstation")) == 1
+    assert "Sent to bob" in fleet.on("laptop", "broadcast", "Notice 3", "x").output
+
+
+def test_pull_takes_mail_for_this_machine_only(fleet: Fleet) -> None:
+    # Both machines are pull-only, so bob's copies wait in his outbox.
+    for host in ("laptop", "workstation"):
+        fleet.registry[f"erbot@{host}"] = {"delivery": "pull-only"}
+    fleet.write_registry()
+    for to in ("erbot@laptop", "erbot@workstation", "erbot"):
+        assert fleet.on("bob", "send", to, f"For {to}", "x").exit_code == 0
+    rows = json.loads(fleet.on("bob", "pending", "--for", "erbot", "--json").output)
+    assert len(rows) == 3
+
+    def scp(cmd, **_kwargs):
+        shutil.copyfile(cmd[-2].partition(":")[2].strip("'"), cmd[-1])
+
+    fleet.monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **k: rows)
+    fleet.monkeypatch.setattr(agent_cli.subprocess, "run", scp)
+    dry = json.loads(fleet.on("laptop", "pull", "--from", "bob", "--dry-run", "--json").output)
+    assert dry["new_count"] == 2
+    assert fleet.on("laptop", "pull", "--from", "bob").exit_code == 0
+    assert {(meta_of(f) or {}).get("to_host") for f in fleet.files("laptop")} == {None, "laptop"}
+
+
+def test_pull_from_own_other_machine_checks_its_host(fleet: Fleet, tmp_path: Path) -> None:
+    message = tmp_path / "m.md"
+    message.write_text("---\nfrom: erbot\nto: erbot\nfrom_host: desktop\nsubject: s\n---\n\nb\n")
+    check = agent_cli._pulled_binding_error
+    assert check(message, peer="erbot@desktop", recipient="erbot") is None
+    assert "from_host" in str(check(message, peer="erbot@laptop", recipient="erbot"))
+
+
+def test_receive_binds_a_key_to_one_machine() -> None:
+    raw = "---\nfrom: erbot\nto: bob\nfrom_host: laptop\nsubject: s\n---\n\nbody\n"
+    assert validate_message(raw, expected_sender="erbot", expected_host="laptop")
+    with pytest.raises(ReceiveError, match="bound to host 'workstation'"):
+        validate_message(raw, expected_sender="erbot", expected_host="workstation")
+    with pytest.raises(ReceiveError, match="bound to host"):
+        validate_message(raw.replace("from_host: laptop\n", ""), expected_host="laptop")
+    with pytest.raises(ReceiveError, match="'from_host' must be a string"):
+        validate_message(raw.replace("laptop", "[laptop]"))
+
+
+def test_without_a_host_nothing_new_is_written(fleet: Fleet) -> None:
+    fleet.on("bob", "send", "erbot", "Plain", "x")
+    (sent,) = fleet.files("bob", "outbox")
+    assert not {"from_host", "to_host", "receipt_for"} & set(meta_of(sent) or {})

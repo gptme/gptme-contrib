@@ -113,9 +113,11 @@ def split_session_address(
     name = name.strip().lower()
     entry = agents.get(name) or {}
     # Check the agent an ``alias_of`` entry sends to, not the alias itself.
-    target = agents.get(str(entry.get("alias_of") or "").lower()) or entry
+    target_name = str(entry.get("alias_of") or name).lower()
+    per_host = agents.get(f"{target_name}@{host.strip().lower()}")  # its own entry wins
+    target = per_host or agents.get(target_name) or entry
     expected = str(target.get("host") or "").strip().lower()
-    if host and expected and host.strip().lower() != expected:
+    if host and expected and not per_host and host.strip().lower() != expected:
         raise click.BadParameter(
             f"agent '{name}' is on host '{expected}', not '{host.strip()}'.", param_hint="TO"
         )
