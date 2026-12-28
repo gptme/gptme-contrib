@@ -2524,7 +2524,7 @@ def _generate(
             # Filter-control options for the client-side filter/sort toolbar.
             tag_counts=sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0])),
             assignees=sorted(
-                {task["assigned_to"] for task in data["tasks"] if task["assigned_to"]}
+                {name for task in data["tasks"] for name in task["assigned_to"].split(", ") if name}
             ),
             priorities=_priority_options(task["priority"] for task in data["tasks"]),
             stores=sorted({task["store"] for task in data["tasks"] if task.get("store")}),

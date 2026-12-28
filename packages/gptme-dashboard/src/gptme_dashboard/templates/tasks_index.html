@@ -229,7 +229,7 @@
         && (!prios.size || prios.has(r.priority))
         && (!stores.size || stores.has(r.store))
         && (!tag || r.tags.includes(tag))
-        && (!assignee || r.assignee === assignee);
+        && (!assignee || r.assignee === assignee || r.assignee.split(', ').includes(assignee));
       r.li.hidden = !ok;
       if (ok) shown++;
     }

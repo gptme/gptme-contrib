@@ -45,6 +45,16 @@ def test_several_assignees_read_the_same_with_and_without_gptodo(tmp_path: Path)
     assert collect_workspace_data(tmp_path)["tasks"][0]["assigned_to"] == "bob, alice"
 
 
+def test_a_shared_task_is_offered_under_each_assignee(tmp_path: Path):
+    write(tmp_path / "tasks" / "a.md", "---\nstate: active\nassigned_to: [bob, alice]\n---\n# A\n")
+    write(tmp_path / "tasks" / "b.md", "---\nstate: active\nassigned_to: bob\n---\n# B\n")
+    generate(tmp_path, tmp_path / "_site")
+    page = (tmp_path / "_site" / "tasks" / "index.html").read_text(encoding="utf-8")
+    select = page.split('id="tf-assignee"')[1].split("</select>")[0]
+    assert re.findall(r'<option value="([^"]+)"', select) == ["alice", "bob"]
+    assert 'data-assignee="bob, alice"' in page
+
+
 @pytest.mark.parametrize(
     ("kind", "item", "file", "linked"),
     [
@@ -125,6 +135,15 @@ def test_sitemap_and_feed_urls_are_quoted(odd_names: Path):
     page = "https://x.test/journal/2026-12-27/fix-%2399%2050%25%3F.html"
     assert f"<loc>{page}</loc>" in generate_sitemap(data, "https://x.test/")
     assert f'<link href="{page}"/>' in generate_atom_feed(data, "https://x.test/", "Bob")
+
+
+def test_core_file_source_link_is_quoted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    write(tmp_path / "gptme.toml", '[prompt]\nfiles = ["notes/#1.md"]\n')
+    write(tmp_path / "notes" / "#1.md", "# Note\n")
+    monkeypatch.setattr("gptme_dashboard.generate.detect_github_url", lambda path: "https://gh/o/r")
+    generate(tmp_path, tmp_path / "_site")
+    index = (tmp_path / "_site" / "index.html").read_text(encoding="utf-8")
+    assert 'href="https://gh/o/r/blob/HEAD/notes/%231.md"' in index
 
 
 def test_github_source_links_are_quoted():

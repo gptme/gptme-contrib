@@ -440,7 +440,7 @@
       <tr>
         <td><code>{{ f }}</code></td>
         {% if core_file_excerpts %}<td class="excerpt"{% if core_file_excerpts.get(f) %} title="{{ core_file_excerpts[f] }}"{% endif %}>{{ core_file_excerpts.get(f, "") }}</td>{% endif %}
-        {% if gh_repo_url %}<td><a href="{{ gh_repo_url }}/blob/HEAD/{{ f }}" class="gh-link">src</a></td>{% endif %}
+        {% if gh_repo_url %}<td><a href="{{ gh_repo_url }}/blob/HEAD/{{ f | urlencode }}" class="gh-link">src</a></td>{% endif %}
       </tr>
     {% endfor %}
     </tbody>
