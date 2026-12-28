@@ -654,7 +654,7 @@ def _segment_runs_pr_create(segment: str) -> bool:
     if not words:
         return False
     name = words[0].rsplit("/", 1)[-1]
-    if name in ("bash", "sh"):
+    if name in _SHELLS:
         script = _command_words(segment)
         if not script:
             return False

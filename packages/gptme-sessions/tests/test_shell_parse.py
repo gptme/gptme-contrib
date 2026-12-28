@@ -643,3 +643,13 @@ def test_push_destination_is_never_a_redirect(monkeypatch, redirect):
 )
 def test_push_refspecs_only_for_plain_branch_updates(arguments, expected):
     assert shell_parse.git_push_refspecs(f"git push {arguments}") == expected
+
+
+@pytest.mark.parametrize("shell", ["bash", "sh", "zsh", "dash", "/bin/ksh"])
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    assert shell_parse.runs_pr_create(f"{shell} -c 'gh pr create --fill'")
+    assert not shell_parse.runs_pr_create(f"{shell} -c 'gh pr create --help'")
