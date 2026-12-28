@@ -26,8 +26,8 @@ code out of a source file. More than ``--hard-stop``
 lines (default 100) to a file that was already ``--hard-stop-size`` lines
 (default 5,000) at the base always fails. The base is ``--base`` if given, else
 ``origin/$GITHUB_BASE_REF`` on a GitHub pull request. A local commit on a feature
-branch is measured from where the branch left the remote's default branch, as
-the pull request will be, so several small commits cannot add up to a red CI
+branch is measured from where the branch left the default branch (of the nearest
+remote), as the pull request will be, so several small commits cannot add up to a red CI
 run; it fails only if the commit itself grows the file. For a stacked branch, set
 ``FILE_SIZE_RATCHET_BASE`` to the parent branch. Any other local commit is
 measured against ``HEAD``. When the base cannot be resolved (e.g. a shallow checkout)
@@ -250,7 +250,7 @@ def resolve_base(base: str | None) -> str | None:
 
 
 def local_branch_base() -> str | None:
-    """Where a local feature branch left the remote's default branch, else None.
+    """Where a local feature branch left the default branch, else None.
 
     None on the default branch, on a detached HEAD (a rebase), and while a merge
     is being committed: the merged-in growth is not this branch's.
@@ -268,13 +268,19 @@ def local_branch_base() -> str | None:
     branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
     if not branch or git("rev-parse", "--verify", "--quiet", "MERGE_HEAD"):
         return None
-    head = git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
-    for default in dict.fromkeys(filter(None, (head, "origin/master", "origin/main"))):
-        if git("rev-parse", "--verify", "--quiet", f"{default}^{{commit}}"):
-            if branch == default.removeprefix("origin/"):
-                return None
-            return git("merge-base", default, "HEAD") or None
-    return None
+    # Every remote and the local copy: in a fork, "origin" is often far behind the
+    # "upstream" the branch started from. merge-base picks the nearest of them.
+    names = ("heads/master", "heads/main", "remotes/*/master", "remotes/*/main")
+    refs = git(
+        "for-each-ref",
+        "--format=%(refname) %(symref:lstrip=3)",
+        "refs/remotes/*/HEAD",
+        *(f"refs/{name}" for name in names),
+    ).splitlines()
+    defaults = {"master", "main"} | {r.partition(" ")[2] for r in refs}
+    if not refs or branch in defaults:
+        return None
+    return git("merge-base", "HEAD", *(r.partition(" ")[0] for r in refs)) or None
 
 
 def lines_at(rev: str, rel: str) -> int | None:

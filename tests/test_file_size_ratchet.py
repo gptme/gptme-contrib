@@ -588,3 +588,12 @@ def test_budget_measures_other_local_commits_from_head(branch, monkeypatch, stat
         monkeypatch.setenv("GITHUB_ACTIONS", "true")
     assert ratchet.main([*BUDGET, write("big.py", 19)]) == 0
     assert ratchet.main([*BUDGET, write("big.py", 21)]) == 1
+
+
+def test_budget_ignores_growth_a_stale_fork_has_not_synced(branch, capsys):
+    # origin is a fork that still has 15 lines; upstream/trunk already has 17.
+    git("update-ref", "refs/remotes/upstream/trunk", "HEAD")
+    git("symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/trunk")
+    assert ratchet.main([*BUDGET, write("big.py", 19)]) == 0
+    assert "grew by 2 lines (from 17 to 19) on this branch" in capsys.readouterr().out
+    assert ratchet.main([*BUDGET, write("big.py", 21)]) == 1
