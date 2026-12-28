@@ -1,0 +1,91 @@
+"""A failed model reply must not be saved over a good summary."""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+
+import pytest
+from click.testing import CliRunner
+
+from gptme_activity_summary import cc_backend, cli, generator
+
+DAY = date(2026, 12, 22)
+BAD_REPLIES = [
+    "",
+    "Sorry, I can't do that.",
+    '{"narrative": "cut o',
+    # The parser finds the complete object inside the cut-off one.
+    '{"decisions": [{"topic": "t", "decision": "d"}], "narrative": "cut o',
+    '```json\n["a"]\n```',
+    '{"narrative": " ", "month_narrative": null, "accomplishments": null}',
+    # Fields that a weekly or monthly file does not keep, or that are no summary.
+    '{"weekly_insight": "i", "monthly_themes": ["t"], "themes": ["t"], "accomplishments": [""]}',
+]
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    """A day, a week and a month that each have source text and a saved summary."""
+    entry = tmp_path / "entry.md"
+    entry.write_text("# did things")
+    summaries = tmp_path / "summaries"
+    for name in ("daily/2026-12-22", "weekly/2026-W52", "monthly/2026-12"):
+        path = summaries / f"{name}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("GOOD")
+        path.with_suffix(".json").write_text(json.dumps({"narrative": "GOOD"}))
+    for module in (cli, generator):
+        monkeypatch.setattr(module, "SUMMARIES_DIR", summaries)
+    monkeypatch.setattr(cli, "get_journal_entries_for_date", lambda day: [entry])
+    monkeypatch.setattr(cli, "_build_extra_context", lambda *args, **kwargs: "")
+    monkeypatch.setattr(cli, "_fetch_data", fake_fetch)
+    return summaries
+
+
+def fake_fetch(*args, **kwargs):
+    from gptme_activity_summary.github_data import GitHubActivity
+    from gptme_activity_summary.session_data import SessionStats
+
+    return GitHubActivity(start_date=DAY, end_date=DAY), SessionStats(start_date=DAY, end_date=DAY)
+
+
+def saved(summaries):
+    return {p.relative_to(summaries): p.read_text() for p in summaries.rglob("*.*")}
+
+
+@pytest.mark.parametrize("reply", BAD_REPLIES)
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["daily", "--date", "2026-12-22"],
+        ["weekly", "--week", "2026-W52"],
+        ["monthly", "--month", "2026-12"],
+        ["smart", "--date", "2026-12-22"],
+        ["backfill", "--from", "2026-12-22", "--to", "2026-12-22", "--force"],
+    ],
+    ids=lambda args: args[0],
+)
+def test_failed_reply_keeps_the_saved_summary(workspace, monkeypatch, args, reply):
+    monkeypatch.setattr(cc_backend, "call_claude_code", lambda *a, **k: reply)
+    before = saved(workspace)
+    result = CliRunner().invoke(cli.cli, args)
+    assert saved(workspace) == before
+    assert result.exit_code != 0
+    assert "no usable summary" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "field", "name"),
+    [
+        (["daily", "--date", "2026-12-22"], "accomplishments", "daily/2026-12-22"),
+        (["weekly", "--week", "2026-W52"], "top_accomplishments", "weekly/2026-W52"),
+        (["monthly", "--month", "2026-12"], "major_achievements", "monthly/2026-12"),
+    ],
+)
+def test_reply_without_a_narrative_is_still_saved(workspace, monkeypatch, args, field, name):
+    reply = json.dumps({field: ["shipped it"]})
+    monkeypatch.setattr(cc_backend, "call_claude_code", lambda *a, **k: reply)
+    result = CliRunner().invoke(cli.cli, args)
+    assert result.exit_code == 0, result.output
+    assert "shipped it" in (workspace / f"{name}.md").read_text()
