@@ -141,6 +141,22 @@ def _moves_a_string_end(line: str) -> bool:
     return line[:1] in ("+", "-") and quotes % 2 == 1
 
 
+def _quotes_are_unclear(line: str) -> bool:
+    """True for a changed line where an even count of triple quotes tells nothing.
+
+    A line like `s = '<3 quotes>' + <3 quotes>` has two, yet it opens a string:
+    one set is text in a literal.
+    """
+    quotes = line.count('"""') + line.count("'''")
+    rest = line.replace('"""', "").replace("'''", "")
+    return (
+        line[:1] in ("+", "-")
+        and quotes > 0
+        and quotes % 2 == 0
+        and ("'" in rest or '"' in rest)
+    )
+
+
 def _hunk_adds_surface(lines: list[str]) -> bool:
     lines = [line for line in lines if not line.startswith("\\")]
     sides = {"+": _decorators(lines, "-"), "-": _decorators(lines, "+")}
@@ -149,9 +165,12 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
     # A decorator may have left or entered a string, so a removed one is no proof.
     # That holds for its own run of changed lines, and after a run that leaves a
     # string open on one side only. With both kinds of quotes, one may be text
-    # inside the other, so counting doesn't tell.
+    # inside the other, so counting doesn't tell. The same goes for a line whose
+    # quotes may be text in a literal.
     changed = "".join(line for line in lines if line[:1] in ("+", "-"))
-    both_kinds = '"""' in changed and "'''" in changed
+    both_kinds = ('"""' in changed and "'''" in changed) or any(
+        map(_quotes_are_unclear, lines)
+    )
     string_moved = both_kinds
     run_string_ends = 0
     removed: list[_Decorator] = []

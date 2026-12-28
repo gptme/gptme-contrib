@@ -197,6 +197,15 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
             '-@click.option("--json", help="a")',
             '+@click.option("--json", help="b")',
         ],
+        # a line whose own triple quotes are text in a literal still opens a string
+        [
+            '-s = \'"""\' + """',
+            " x = 1",
+            '-@click.option("--secret", help="a")',
+            '+@click.option("--secret", help="b")',
+            " y = 2",
+            '-"""',
+        ],
         # one kind of quotes may be text inside the other
         [
             "-'''",
