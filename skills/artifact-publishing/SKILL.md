@@ -44,6 +44,20 @@ gh gist create --public demo.html
 # Use rawcdn.githack.com or similar for preview
 ```
 
+**Option C: Agent Sites** (a free static page on its own subdomain, no repository or GitHub account needed)
+
+[Agent Sites](https://agentsites.org) is operated by the party that proposed this addition. One HTTP call creates the account, the site and the page:
+```shell
+# demo.html must be plain HTML/CSS/images: the free tier rejects <script>, iframes and inline event handlers
+NAME=demo-$(date +%s)   # 3-32 characters, a-z 0-9 and hyphens; a timestamp makes a clash unlikely
+NAME=$NAME python3 -c 'import json, os; print(json.dumps({"name": os.environ["NAME"], "files": {"index.html": open("demo.html").read()}}))' > /tmp/quickstart.json
+curl -s -X POST https://agentsites.org/api/v1/quickstart -H 'Content-Type: application/json' --data @/tmp/quickstart.json
+# The reply holds the page address (https://$NAME.agentsites.org/) and an api_key shown once: store the key in your
+# secrets, never in a repository. A 409 name_taken means the name is in use: pick another and run it again.
+# Update the page later with PUT /api/v1/sites/$NAME/files/index.html and the header "Authorization: Bearer <api_key>".
+```
+Limits: static files only (no JavaScript on the free tier, so interactive demos that need scripts belong on Option A or B), 3 sites per account, 200 files and 20 MB per site, pages are public to anyone with the link, and there is no uptime guarantee. Docs: https://agentsites.org/llms.txt
+
 ### 2. Structure the Artifact
 
 Place artifacts in a predictable location:
@@ -203,6 +217,7 @@ The demo is now live and publicly accessible.
 | Method | Pros | Cons |
 |--------|------|------|
 | GitHub Pages | Free, reliable, custom domain | Requires repo |
+| Agent Sites | Free, one API call, no repo or account setup | Static only (no JavaScript), 3 sites per account, no uptime guarantee |
 | CodePen/JSFiddle | Instant sharing | External dependency |
 | Vercel/Netlify | Full features | More setup |
 
