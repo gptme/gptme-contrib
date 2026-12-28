@@ -15,13 +15,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .behavior_counters import BehaviorCounts, BehaviorSettings, count_transcript
+from .behavior_counters import VERSIONS, BehaviorCounts, BehaviorSettings, count_transcript
 from .session_rows import dedupe_monitoring_pairs
 
 if TYPE_CHECKING:
@@ -147,14 +147,25 @@ def _ends_with_newline(path: Path) -> bool:
         return f.read(1) == b"\n"
 
 
-def count_record(
-    record: SessionRecord, settings: BehaviorSettings | None = None
-) -> BehaviorRow | None:
-    """Count a record's transcript. ``None`` when it has none to read."""
+def recorded_path(record: SessionRecord) -> Path | None:
+    """The transcript where the record says it is, if it is still there."""
     if not record.trajectory_path:
         return None
     path = Path(record.trajectory_path).expanduser()
-    if not path.is_file():
+    return path if path.is_file() else None
+
+
+def count_record(
+    record: SessionRecord,
+    settings: BehaviorSettings | None = None,
+    locate: Callable[[SessionRecord], Path | None] = recorded_path,
+) -> BehaviorRow | None:
+    """Count a record's transcript. ``None`` when it has none to read.
+
+    An agent that moves old transcripts elsewhere passes its own ``locate``.
+    """
+    path = locate(record)
+    if path is None:
         return None
     try:
         counts = count_transcript(
@@ -180,19 +191,33 @@ def one_per_session(rows: Iterable[BehaviorRow], raw_records: Iterable[dict]) ->
     return [r for r in rows if r.session_id in kept or r.session_id not in known]
 
 
+def _is_current(row: BehaviorRow) -> bool:
+    """Whether every value in the row has today's counter definition."""
+    return all(
+        value is None or value.get("version") == VERSIONS[name]
+        for name, value in row.counters.items()
+        if name in VERSIONS
+    )
+
+
 def backfill(
     records: Iterable[SessionRecord],
     history: BehaviorHistory,
     settings: BehaviorSettings | None = None,
+    locate: Callable[[SessionRecord], Path | None] = recorded_path,
 ) -> tuple[int, int]:
-    """Count every record that has no row yet. Returns ``(written, no_transcript)``."""
+    """Count every record without a row, or with one from an older counter version.
+
+    Returns ``(written, no_transcript)``.
+    """
     have = history.current()
     rows: list[BehaviorRow] = []
     missing = 0
     for record in records:
-        if record.session_id in have:
+        held = have.get(record.session_id)
+        if held is not None and _is_current(held):
             continue
-        row = count_record(record, settings)
+        row = count_record(record, settings, locate)
         if row is None:
             missing += 1
         else:

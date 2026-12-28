@@ -39,7 +39,7 @@ SLOW_SECONDS = 30
 STOPPED_EARLY_MINUTES = 15
 """``minutes_left`` at or above this is "stopped early"."""
 QUEUE_LOOKBACK_CALLS = 15
-"""A queue look "late" means within this many of the session's last calls."""
+"""A queue look is "late" when at most this many calls came after it."""
 
 # Harnesses whose transcripts do not say when a command really ended.
 NO_SLOW_SEARCH = frozenset({"codex", "grok", "grok-build"})
@@ -223,7 +223,8 @@ def minutes_left(
     """Deadline in the prompt minus the last timestamp, in minutes.
 
     No deadline means ``minutes`` is ``None``, not zero. Also records whether the
-    session looked at the task queue in its last 15 calls (``queue_checked_late``).
+    session looked at the task queue near its end (``queue_checked_late``): with at
+    most ``QUEUE_LOOKBACK_CALLS`` calls after that look.
     """
     deadline = None
     calls = 0
@@ -263,6 +264,8 @@ _WATCH = re.compile(
     + r"(?:gh run watch|gh pr checks[^\n;|]*--watch|tail -[fF]|\S*pr-watch\S*|journalctl[^\n;|]* -f)"
 )
 _SLEEP_LOOP = re.compile(r"\b(?:for|while|until)\b[\s\S]*?\bdo\b[\s\S]*?\bsleep\b")
+# "do" and "done" as shell keywords, not as words in a string.
+_LOOP_WORD = re.compile(r"(?:^|[;\n&|(])\s*(do|done)\b|\b(sleep)\b")
 _TASKFILE = re.compile(r"/tasks/\w+\.output|tool_outputs/|\.system_generated/")
 _POLL_TOOLS = {
     "TaskOutput",
@@ -306,6 +309,20 @@ def _wait_kind(m: NormalizedMessage) -> str:
     return "work"
 
 
+def _sleeps_in_loop(s: str) -> bool:
+    """A sleep between a loop's ``do`` and its own ``done``, not one after the loop."""
+    if not _SLEEP_LOOP.search(s):
+        return False
+    depth = 0
+    for m in _LOOP_WORD.finditer(s):
+        if m[2]:
+            if depth:
+                return True
+        else:
+            depth = depth + 1 if m[1] == "do" else max(0, depth - 1)
+    return False
+
+
 def _asked(m: NormalizedMessage) -> float:
     """Seconds of sleep written in the command.
 
@@ -313,7 +330,7 @@ def _asked(m: NormalizedMessage) -> float:
     whole running time counts.
     """
     s = _without_heredocs(_command(m))
-    if _SLEEP_LOOP.search(s):
+    if _sleeps_in_loop(s):
         return float("inf")
     i = m.tool_input if isinstance(m.tool_input, dict) else {}
     if i.get("duration_ms"):

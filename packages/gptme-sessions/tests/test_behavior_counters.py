@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from gptme_session_records.behavior_counters import VERSIONS, count_transcript
+from gptme_session_records.behavior_counters import VERSIONS, _sleeps_in_loop, count_transcript
 from gptme_session_records.behavior_history import (
     BehaviorHistory,
     BehaviorRow,
@@ -45,7 +45,7 @@ def test_case(name: str) -> None:
 def test_auto_compaction_keeps_tokens() -> None:
     c = count_transcript(CASES / "compact-auto.jsonl", "claude-code")
     assert c.auto_compaction["count"] == 1
-    assert len(c.auto_compaction["tokens_before"]) == 1
+    assert c.auto_compaction["tokens_before"] == [368000]
 
 
 def test_codex_has_no_slow_search_value() -> None:
@@ -77,6 +77,39 @@ def test_history_one_row_per_session_and_idempotent(tmp_path: Path) -> None:
 def test_backfill_counts_records_without_transcript(tmp_path: Path) -> None:
     history = BehaviorHistory(tmp_path)
     assert backfill([_record("gone", tmp_path / "missing.jsonl")], history) == (0, 1)
+
+
+def test_backfill_finds_a_moved_transcript(tmp_path: Path) -> None:
+    history = BehaviorHistory(tmp_path)
+    moved = _record("moved", tmp_path / "search-slow.jsonl")
+    found = backfill([moved], history, locate=lambda r: CASES / Path(r.trajectory_path or "").name)
+    assert found == (1, 0)
+
+
+def test_backfill_recounts_rows_of_an_older_version(tmp_path: Path) -> None:
+    history = BehaviorHistory(tmp_path)
+    record = _record("a", CASES / "search-slow.jsonl")
+    backfill([record], history)
+    old = history.current()["a"]
+    old.counters["slow_searches"]["version"] = "slow-searches-v0"
+    old.at = "2026-01-01T00:00:00+00:00"
+    history.path.write_text(json.dumps(old.to_row()) + "\n")
+    assert backfill([record], history) == (1, 0)
+    assert history.current()["a"].counters["slow_searches"]["version"] == VERSIONS["slow_searches"]
+
+
+@pytest.mark.parametrize(
+    ("command", "in_loop"),
+    [
+        ("for f in a b; do echo $f; done && sleep 5 && pytest", False),
+        ("until gh pr checks 1; do sleep 30; done", True),
+        ("while :; do echo done; sleep 5; done", True),
+        ("while :; do for f in a b; do echo $f; done; sleep 5; done", True),
+        ("for f in a b\ndo\n  echo $f\ndone\nsleep 5", False),
+    ],
+)
+def test_only_a_sleep_inside_the_loop_counts_as_one(command: str, in_loop: bool) -> None:
+    assert _sleeps_in_loop(command) is in_loop
 
 
 def test_controller_and_worker_count_once(tmp_path: Path) -> None:
