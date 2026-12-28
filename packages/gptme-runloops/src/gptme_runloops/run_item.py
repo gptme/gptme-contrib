@@ -3956,6 +3956,10 @@ def run_work_file(
                     str(work_file),
                     f"coordination_claim_denied:{item.repo}#{item.number_str}",
                 )
+                if "agent_msg_reply" in item.types:
+                    # The claim holder never saw this message. Keep the launch
+                    # stamp from suppressing it until the event TTL ends.
+                    clear_slot_event_markers(config, resolve_slot_key(config, item))
                 continue
 
             item_outcome = None
