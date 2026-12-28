@@ -55,6 +55,9 @@ class BehaviorRow:
     harness_version: str | None = None
     settings: str | None = None
     """Fingerprint of the agent's own phrases; ``None`` when counted with the defaults."""
+    has_start_field: bool = True
+    """``False`` for a stored row from before ``started_at`` existed: count it again.
+    A row that has the field with ``None`` is finished; its start is unknown. Not stored."""
 
     def __post_init__(self) -> None:
         if not self.at:
@@ -120,6 +123,7 @@ class BehaviorRow:
                 run_type=row.get("run_type"),
                 harness_version=row.get("harness_version"),
                 settings=row.get("settings"),
+                has_start_field="started_at" in row,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -305,7 +309,7 @@ def backfill(
     locate: Callable[[SessionRecord], Path | None] = recorded_path,
 ) -> tuple[int, int]:
     """Count every record without a row, or with one from an older counter version,
-    from other settings or from before rows had a start time.
+    from other settings or from before rows had the start field.
 
     Returns ``(written, no_transcript)``, or ``(0, 0)`` when disabled.
     Invalid configuration raises before any rows are counted or written.
@@ -321,11 +325,11 @@ def backfill(
     for record in records:
         held = have.get(record.session_id)
         current = held is not None and held.versions == VERSIONS and held.settings == counted_with
-        if current and held is not None and held.started_at:
+        if current and held is not None and held.has_start_field:
             continue
         row = count_record(record, settings, locate)
         if row is None:
-            # A row that only lacks a start time stays as it is.
+            # A row that only lacks the start field stays as it is.
             if not current:
                 missing += 1
         else:

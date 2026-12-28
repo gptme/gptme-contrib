@@ -255,7 +255,9 @@ def minutes_left(
                 last_queue = calls
         elif m.role in ("user", "system") and m.content and deadline is None:
             d = settings.deadline_pattern.search(m.content)
-            if d:
+            # An agent's own pattern can capture something other than two numbers:
+            # then the deadline is unknown, and the other counters still count.
+            if d and all((d[i] or "").isdecimal() for i in (1, 2)):
                 deadline = int(d[1]) * 60 + int(d[2])
     end = max(stamps) if len(stamps) > 1 else _ts(fallback_end)
     left = None

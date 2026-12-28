@@ -328,6 +328,13 @@ def test_the_time_of_the_record_is_not_a_start(tmp_path: Path) -> None:
     assert record.timestamp
     row = count_record(record)
     assert row is not None and row.started_at is None
+    history = BehaviorHistory(tmp_path / "sessions")
+    assert backfill([record], history) == (1, 0)
+    assert backfill([record], history) == (0, 0)  # finished, though it has no start
+    old = {k: v for k, v in row.to_row().items() if k != "started_at"}
+    history.path.write_text(json.dumps(old) + "\n")
+    assert backfill([record], history) == (1, 0)  # from before the field
+    assert backfill([record], history) == (0, 0)
 
 
 def test_an_agent_sets_its_own_phrases_and_can_switch_rows_off(
@@ -360,6 +367,10 @@ def test_an_agent_sets_its_own_phrases_and_can_switch_rows_off(
     assert backfill([record], history) == (1, 0)  # other phrases: counted again, once
     assert history.current()["a"].counters["minutes_left"]["minutes"] == 30
     assert backfill([record], history) == (0, 0)
+    for groups in ("(Stop) by (\\d\\d)", "(\\d\\d):|Stop(x)? by"):  # no two numbers
+        config.write_text(f"[behavior]\ndeadline_pattern = '{groups}'\n")
+        row = count_record(record)
+        assert row is not None and row.counters["minutes_left"]["minutes"] is None
     config.write_text("[behavior]\nqueue_pattern = ''\n")  # matches every command
     assert configured_settings().queue_pattern.pattern == ""
     config.write_text("")
