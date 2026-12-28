@@ -239,8 +239,7 @@ def _drop_replaced_matrix_shells(
     later run can replace that context, because its own jobs have real names, so the
     head would stay red for good. ``gh pr ready`` does this to every PR whose draft run
     was still waiting (gptme/gptme#7163). A matrix job without a ``name:`` has the same
-    problem: it is plain ``Test`` until its run gets that far, and ``Test (3.12)`` after
-    (ErikBjare/bob#2614).
+    problem: it is plain ``Test`` until its run gets that far, and ``Test (3.12)`` after.
 
     It stops counting only when a newer run of the same workflow has the jobs that it
     stood for: they are then judged by themselves. Until they exist (they can wait for
