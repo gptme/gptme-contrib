@@ -8,6 +8,7 @@ from typing import Callable
 
 import click
 
+from gptmail.agent_hosts import is_own_message
 from gptmail.transport.agent import meta_of, sanitize_single_line
 
 
@@ -27,10 +28,10 @@ def unread_answers(
     rows = []
     for path in sorted((root / "inbox").glob("*.md")):
         meta = meta_of(path)
-        if not meta or meta.get("read") or meta.get("replied"):
+        if not meta or meta.get("read") or meta.get("replied") or meta.get("receipt_for"):
             continue
         sender = str(meta.get("from") or "").strip().lower()
-        if not sender or sender == self_name or not addressed_to(meta, self_name):
+        if not sender or is_own_message(meta, self_name) or not addressed_to(meta, self_name):
             continue
         raw = meta.get("in_reply_to")
         parents = raw if isinstance(raw, list) else [raw]
