@@ -142,8 +142,8 @@ def collect_blockers(repo: str, label: str, limit: int = 6, max_pages: int = 5) 
 def collect_active_tasks(workspace_root: Path, limit: int = 6) -> list[str]:
     """Active, then todo, task ids via `gptodo list --json` (run inside workspace_root).
 
-    Active tasks always come first; if more than ``limit`` tasks match, the list is
-    cut and ends with a ``"... and N more"`` entry.
+    Active tasks always come first. At most ``limit`` entries: if more tasks match,
+    the last entry is ``"... and N more"``.
 
     A failed fetch is not "no active tasks": a successful call always prints
     ``{"tasks": [...]}``. Anything else returns a single
@@ -173,7 +173,8 @@ def collect_active_tasks(workspace_root: Path, limit: int = 6) -> list[str]:
         if t.get("state") == state and t.get("id")
     ]
     if len(ids) > limit:
-        return [*ids[:limit], f"... and {len(ids) - limit} more"]
+        keep = max(limit - 1, 0)  # the last entry says how many were cut
+        return [*ids[:keep], f"... and {len(ids) - keep} more"]
     return ids
 
 

@@ -497,7 +497,7 @@ def test_active_task_comes_before_old_todos(
     monkeypatch.setattr(col, "_run", lambda *a, **k: json.dumps({"tasks": tasks}))
     result = col.collect_active_tasks(tmp_path)
     assert result[0] == "working-on-this-now"
-    assert result[1:] == [f"old-todo-{i}" for i in range(5)] + ["... and 1 more"]
+    assert result[1:] == [f"old-todo-{i}" for i in range(4)] + ["... and 2 more"]
 
 
 def test_collect_active_tasks_marks_truncation_only_when_cut(
