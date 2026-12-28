@@ -1064,3 +1064,18 @@ def test_submodule_reads_its_own_gitattributes(
 
     assert report.profile == "metarepo"
     assert report.total_source_lines == report.history[-1].source_lines == 5 + 5 + 500
+
+
+@pytest.mark.parametrize("data, expected", [(b"\0\n" * 100, 1), (b"x\n" * 100, 101)])
+def test_named_diff_driver_without_binary_config_keeps_sniffing(
+    tmp_path: Path, data: bytes, expected: int
+) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "src/a.py", 1)
+    (tmp_path / "src/driver.py").write_bytes(data)
+    (tmp_path / ".gitattributes").write_text("src/driver.py diff=custom\n")
+    _commit_all(tmp_path)
+
+    report = build_report(tmp_path, history_weeks=1)
+
+    assert report.total_source_lines == report.history[-1].source_lines == expected
