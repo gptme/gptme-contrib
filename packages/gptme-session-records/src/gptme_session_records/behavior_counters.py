@@ -39,7 +39,7 @@ SLOW_SECONDS = 30
 STOPPED_EARLY_MINUTES = 15
 """``minutes_left`` at or above this is "stopped early"."""
 QUEUE_LOOKBACK_CALLS = 15
-"""A queue look is "late" when at most this many calls came after it."""
+"""A queue look is "late" when it is among this many last calls of the session."""
 
 # Harnesses whose transcripts do not say when a command really ended.
 NO_SLOW_SEARCH = frozenset({"codex", "grok", "grok-build"})
@@ -223,8 +223,8 @@ def minutes_left(
     """Deadline in the prompt minus the last timestamp, in minutes.
 
     No deadline means ``minutes`` is ``None``, not zero. Also records whether the
-    session looked at the task queue near its end (``queue_checked_late``): with at
-    most ``QUEUE_LOOKBACK_CALLS`` calls after that look.
+    session looked at the task queue near its end (``queue_checked_late``): in one of
+    its last ``QUEUE_LOOKBACK_CALLS`` calls.
     """
     deadline = None
     calls = 0
@@ -246,7 +246,7 @@ def minutes_left(
     left = None
     if deadline is not None and end is not None:
         left = round((deadline - (end / 60) % 1440 + 720) % 1440 - 720, 1)
-    late = last_queue is not None and calls - last_queue <= QUEUE_LOOKBACK_CALLS
+    late = last_queue is not None and calls - last_queue < QUEUE_LOOKBACK_CALLS
     return {
         "minutes": left,
         "stopped_early": None if left is None else left >= STOPPED_EARLY_MINUTES,

@@ -7,7 +7,15 @@ from pathlib import Path
 
 import pytest
 
-from gptme_session_records.behavior_counters import VERSIONS, _sleeps_in_loop, count_transcript
+from gptme_session_records.behavior_counters import (
+    QUEUE_LOOKBACK_CALLS,
+    VERSIONS,
+    BehaviorSettings,
+    _sleeps_in_loop,
+    blocked_waiting,
+    count_transcript,
+    minutes_left,
+)
 from gptme_session_records.behavior_history import (
     BehaviorHistory,
     BehaviorRow,
@@ -15,6 +23,7 @@ from gptme_session_records.behavior_history import (
     one_per_session,
 )
 from gptme_sessions.record import SessionRecord
+from gptme_sessions.transcript import NormalizedMessage
 
 CASES = Path(__file__).parent / "fixtures" / "behavior-counters"
 EXPECTED = json.loads((CASES / "expected.json").read_text())
@@ -110,6 +119,45 @@ def test_backfill_recounts_rows_of_an_older_version(tmp_path: Path) -> None:
 )
 def test_only_a_sleep_inside_the_loop_counts_as_one(command: str, in_loop: bool) -> None:
     assert _sleeps_in_loop(command) is in_loop
+
+
+def _call(command: str, n: int, at: str) -> NormalizedMessage:
+    return NormalizedMessage(
+        role="assistant",
+        content="",
+        timestamp=at,
+        tool_name="Bash",
+        tool_input={"command": command},
+        tool_call_id=f"c{n}",
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "end", "blocked"),
+    [
+        ("for f in a b; do echo $f; done; sleep 5; pytest", "2026-01-01T00:10:00Z", 5),
+        (
+            "while true; do for x in a b; do echo $x; done; sleep 30; done",
+            "2026-01-01T00:05:00Z",
+            300,
+        ),
+    ],
+)
+def test_waiting_time_of_a_command_with_a_loop(command: str, end: str, blocked: int) -> None:
+    result = NormalizedMessage(
+        role="tool_result", content="", timestamp=end, tool_result="ok", tool_call_id="c0"
+    )
+    got = blocked_waiting([_call(command, 0, "2026-01-01T00:00:00Z"), result])
+    assert got["seconds"] == blocked
+
+
+@pytest.mark.parametrize(
+    ("calls_after", "late"), [(QUEUE_LOOKBACK_CALLS - 1, True), (QUEUE_LOOKBACK_CALLS, False)]
+)
+def test_late_queue_look_is_one_of_the_last_calls(calls_after: int, late: bool) -> None:
+    commands = ["gptodo status"] + ["ls"] * calls_after
+    messages = [_call(c, n, "2026-01-01T00:00:00Z") for n, c in enumerate(commands)]
+    assert minutes_left(messages, BehaviorSettings())["queue_checked_late"] is late
 
 
 def test_controller_and_worker_count_once(tmp_path: Path) -> None:
