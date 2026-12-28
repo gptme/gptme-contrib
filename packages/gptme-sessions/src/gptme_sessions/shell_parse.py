@@ -502,18 +502,21 @@ def has_git_push_command(cmd: str) -> bool:
 def git_push_destination(cmd: str) -> str | None:
     """The remote or URL that the only ``git push`` in *cmd* names.
 
-    None when it names none, when a variable hides it, or with several pushes.
+    Empty when it names none (git's default applies); None when it cannot be
+    told: hidden by a variable, given as ``--repo``, or with several pushes.
     """
     pushes = _git_pushes(cmd)
     if len(pushes) != 1:
         return None
     words = iter(pushes[0])
     for word in words:
+        if word.startswith("--repo"):
+            return None
         if word in _PUSH_VALUE_OPTS:
             next(words, None)
         elif not word.startswith("-"):
             return None if "$" in word or "`" in word else word.strip("\"'")
-    return None
+    return ""
 
 
 def _git_pushes(cmd: str) -> list[list[str]]:

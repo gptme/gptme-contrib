@@ -934,7 +934,8 @@ class Follower:
         A commit in a checkout with a HEAD reflog is always in that reflog. If
         none was left to pair with, it was reported already (a slow command), or
         it never happened (a refusal hidden by ``| tail``). A push may go to a
-        URL that has no reflog, so it is dropped only for one matching receipt.
+        URL that has no reflog, so it is dropped only for the one receipt of its
+        own ref or remote, and never when neither is known.
         """
         assert self.git is not None
         if e.detail.get("sha"):
@@ -943,12 +944,16 @@ class Follower:
             directory = e.detail.get("dir")  # without it, the checkout is a guess
             return isinstance(directory, str) and self.git.has_head_reflog(directory)
         refs = self._push_refs(e)
-        if not refs and "ref" in e.detail:
-            return False  # an unconfigured URL
+        remote = e.detail.get("remote")
+        if not refs and not remote:
+            return False
         receipts = [
             item
             for item in self._git_emitted
-            if item[1] == common and item[2] == e.kind and item[4] and (not refs or refs & item[5])
+            if item[1] == common
+            and item[2] == e.kind
+            and item[4]
+            and (refs & item[5] if refs else any(r.startswith(f"{remote}/") for r in item[5]))
         ]
         if len(receipts) != 1:
             return False

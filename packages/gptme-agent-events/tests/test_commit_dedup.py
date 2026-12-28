@@ -955,7 +955,9 @@ def test_quiet_commit_in_an_unknown_directory_is_still_reported(repo):
     assert f._with_git([], False) == [shell]
 
 
-@pytest.mark.parametrize("detail", [{"ref": "origin/main"}, {}], ids=["new-branch", "quiet"])
+@pytest.mark.parametrize(
+    "detail", [{"ref": "origin/main"}, {"remote": "origin"}], ids=["new-branch", "quiet"]
+)
 def test_late_push_result_without_a_hash_is_not_a_second_push(repo, detail):
     now = [100.0]
     w = GitWatcher()
@@ -985,7 +987,10 @@ def test_late_push_result_without_a_hash_is_not_a_second_push(repo, detail):
     assert f._with_git([], False) == [shell]
 
 
-def test_push_to_an_unconfigured_url_does_not_use_up_a_receipt(repo):
+@pytest.mark.parametrize(
+    "detail", [{"ref": ""}, {"remote": "mirror"}, {}], ids=["url", "other-remote", "unknown"]
+)
+def test_push_that_went_elsewhere_does_not_use_up_a_receipt(repo, detail):
     now = [100.0]
     w = GitWatcher()
     w.watch(str(repo))
@@ -1001,7 +1006,7 @@ def test_push_to_an_unconfigured_url_does_not_use_up_a_receipt(repo):
         harness="claude-code",
         session="s",
         tool="Bash",
-        detail={"dir": str(repo), "ref": ""},
+        detail={"dir": str(repo), **detail},
     )
     f._with_git([shell], False)
     now[0] += 6

@@ -126,22 +126,34 @@ def test_pr_that_already_exists_is_not_opened():
     assert x.feed({"type": "user", "message": {"content": [result]}}) == []
 
 
-def test_quiet_push_to_an_unconfigured_url_says_so(tmp_path):
-    """Otherwise the follower takes it for a late report of someone else's push."""
-    subprocess.run(["git", "init", "-q", tmp_path], check=True)
+def test_quiet_push_says_where_it_went(tmp_path):
+    """The follower may only take it for a late report of a push to the same remote."""
     url = "https://example.com/o/r.git"
-    subprocess.run(["git", "-C", tmp_path, "remote", "add", "origin", url], check=True)
 
-    def ref(command):
-        return landing_detail("push", command, str(tmp_path), "").get("ref")
+    def git(*args):
+        subprocess.run(["git", "-C", tmp_path, *args], check=True)
 
-    assert ref("git push -q https://example.com/other.git main") == ""
-    assert ref("git push -q -o ci.skip 'https://u:p@example.com/other.git' main") == ""
-    # These may leave a reflog entry, so nothing is claimed about them.
-    for command in (
-        f"git push -q {url} main",
-        "git push -q origin main",
-        "git push -q",
-        'git push -q "$URL" main',
-    ):
-        assert ref(command) is None, command
+    def where(command):
+        detail = landing_detail("push", command, str(tmp_path), "")
+        return {k: v for k, v in detail.items() if k != "dir"}
+
+    subprocess.run(["git", "init", "-q", "-b", "main", tmp_path], check=True)
+    git("remote", "add", "origin", url)
+    assert where("git push -q https://example.com/other.git main") == {"ref": ""}
+    assert where("git push -q -o ci.skip 'https://u:p@example.com/other.git' main") == {"ref": ""}
+    assert where("git push -q origin main") == {"remote": "origin"}
+    assert where(f"git push -q {url} main") == {"remote": "origin"}
+    for unknown in ('git push -q "$URL" main', "git push -q --repo=x", "git push -q"):
+        assert where(unknown) == {}, unknown
+
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("branch", "-q", "--set-upstream-to=origin/main")
+    assert where("git push -q") == {"remote": "origin"}
+
+
+def test_pr_url_with_a_rival_is_not_linked():
+    old, new = (f"https://github.com/o/r/pull/{n}" for n in (12, 13))
+    command = "gh pr view 12 --json url -q .url && gh pr create --fill"
+    assert landing_detail("pr_open", command, None, f"{old}\n{new}\n") == {}
+    assert landing_detail("pr_open", command, None, f"{new}\n")["url"] == new

@@ -17,12 +17,16 @@ import re
 import subprocess
 import sys
 import time
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from gptme_sessions.codex_results import CodexResult, decode_codex_result
-from gptme_sessions.shell_parse import command_repo_dir, git_push_destination
+from gptme_sessions.shell_parse import (
+    command_repo_dir,
+    git_push_destination,
+    has_pr_create_command,
+)
 from gptme_sessions.transcript import parse_gptme_toolcalls
 from gptme_sessions.transcript_source import gptme_parts
 
@@ -75,8 +79,11 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
     """Public-linkable facts about a landed commit/push/PR: repo slug, sha, url."""
     detail: dict[str, str] = {}
     if kind == "pr_open":
+        # Another step may print another PR's URL. Unless gh's output stands
+        # alone, link only a URL that has no rival.
+        urls = {m.group(0) for m in _PR_URL_RE.finditer(output)}
         m = _PR_URL_RE.search(output)
-        if m:
+        if m and (len(urls) == 1 or has_pr_create_command(command or "")):
             detail = {"repo": m.group(1), "url": m.group(0)}
         return detail
     directory = command_repo_dir(command or "", cwd)
@@ -126,11 +133,12 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
                     # Space-separated: git ref names cannot contain spaces.
                     detail["refs"] = " ".join(refs)
         elif not updates and directory:
-            # `git push -q URL` prints no section; the command still names the URL.
-            named = git_push_destination(command or "")
-            if named and ("/" in named or ":" in named):
-                if _push_refs(directory, _without_userinfo(named), "") == []:
-                    detail["ref"] = ""
+            # `git push -q` prints no section; the command still says where to.
+            remote = _push_remote(directory, git_push_destination(command or ""))
+            if remote:
+                detail["remote"] = remote
+            elif remote is not None:
+                detail["ref"] = ""
     return detail
 
 
@@ -164,6 +172,30 @@ def _push_refs(directory: str, destination: str, branch: str) -> list[str] | Non
         return sorted(f"{remote}/{branch}" for remote in matches)
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _push_remote(directory: str, destination: str | None) -> str | None:
+    """The configured remote a push named ("" for git's default) went to.
+
+    Empty when it is a URL or path that no remote pushes to; None when unknown.
+    """
+    if destination is None:
+        return None
+    git = ["git", "-C", directory]
+    try:
+        run = partial(subprocess.run, capture_output=True, text=True, timeout=5, check=True)
+        remotes = run([*git, "remote"]).stdout.split()
+        if destination in remotes:
+            return destination
+        if not destination:
+            ref = run([*git, "rev-parse", "--abbrev-ref", "@{push}"]).stdout.strip()
+            return next((r for r in remotes if ref.startswith(f"{r}/")), None)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    refs = _push_refs(directory, _without_userinfo(destination), "")
+    if refs is None or len(refs) > 1:
+        return None
+    return refs[0].rstrip("/") if refs else ""
 
 
 def _without_userinfo(url: str) -> str:
