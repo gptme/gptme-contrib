@@ -69,7 +69,7 @@
     {% for task in group.tasks %}
     <li data-state="{{ task.state }}" data-priority="{{ task.priority }}" data-store="{{ task.store or '' }}" data-tags='{{ task.tags | tojson }}' data-assignee="{{ task.assigned_to }}" data-created="{{ task.created or '' }}" data-title="{{ task.title }}">
       <div class="task-line">
-        <a href="{{ root_prefix }}{{ task.page_url }}">{{ task.title }}</a>
+        <a href="{{ root_prefix }}{{ task.page_url | urlencode }}">{{ task.title }}</a>
         {% if task.store %}<span class="tag tag-source">{{ task.store }}</span>{% endif %}
         <span class="tag state-label">{{ task.state }}</span>
         {% if task.priority %}<span class="tag {% if task.priority == 'high' %}tag-active{% endif %}">{{ task.priority }}</span>{% endif %}
