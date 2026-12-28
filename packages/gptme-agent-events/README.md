@@ -121,7 +121,10 @@ none was made (a refusal hidden by `| tail`). This can lose a real quiet commit
 when its result first reveals the checkout more than two minutes after the
 commit: that entry predates the watcher's registration window. Ambiguous concurrent
 results are not used to guess a session. Pass `--no-git` to rely on shell output
-only.
+only. Deduplication also has a bounded ordering window: if a quiet push result
+is emitted after the five-second wait and its reflog is discovered only later,
+the push can be reported twice. Without a printed SHA, that earlier shell result
+has no durable identity with which to suppress a later reflog event safely.
 
 Without git watching, or for repos that can't be resolved, commits, pushes and
 PRs are reported when the tool **result** shows the command succeeded; a failed

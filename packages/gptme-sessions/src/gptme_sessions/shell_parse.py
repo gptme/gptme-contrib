@@ -572,7 +572,12 @@ def _segment_runs_pr_create(segment: str) -> bool:
     name = words[0].rsplit("/", 1)[-1]
     if name in ("bash", "sh"):
         script = _command_words(segment)
-        if not script or script[0].rsplit("/", 1)[-1] != _PR_CREATE_WRAPPER:
+        if not script:
+            return False
+        prefix = words[1 : len(words) - len(script)]
+        if any(opt.startswith("-") and not opt.startswith("--") and "c" in opt for opt in prefix):
+            return runs_pr_create(script[0])  # the literal script supplied to -c
+        if script[0].rsplit("/", 1)[-1] != _PR_CREATE_WRAPPER:
             return False
         words, name = script, _PR_CREATE_WRAPPER
     if name == "gh" and words[1:3] == ["pr", "create"]:
@@ -1197,7 +1202,7 @@ def has_pr_create_command(command: str) -> bool:
     raw = _raw_tokens(command)
     raw_ok = len(raw) == len(tokens)
     for pos in range(len(tokens)):
-        if tokens[pos : pos + 3] == ["gh", "pr", "create"]:
+        if tokens[pos].rsplit("/", 1)[-1] == "gh" and tokens[pos + 1 : pos + 3] == ["pr", "create"]:
             index, width = pos, 3
         elif tokens[pos].rsplit("/", 1)[-1] == _PR_CREATE_WRAPPER:
             # ``bash /path/safe-pr-create.sh`` starts at the interpreter.
@@ -1217,7 +1222,22 @@ def has_pr_create_command(command: str) -> bool:
         ):
             start -= 1
         if not _only_silent_steps(tokens[:start]):
-            continue
+            # Silent command prefixes such as `env` and `timeout` are part of
+            # this invocation, not earlier commands that could print a URL.
+            boundary = index
+            while boundary and tokens[boundary - 1].strip("\n") not in _CMD_BOUNDARIES:
+                boundary -= 1
+            invoked = _command_words(
+                shlex.join(tokens[boundary : index + width]), keep_interpreter=True
+            )
+            if (
+                not invoked
+                or invoked[0].rsplit("/", 1)[-1] != "gh"
+                or invoked[1:] != ["pr", "create"]
+                or any(_has_substitution(token) for token in tokens[boundary:index])
+                or not _only_silent_steps(tokens[:boundary])
+            ):
+                continue
         end = index + width
         while end < len(tokens) and (
             _is_redirect_amp(tokens, end) or tokens[end].strip("\n") not in _CMD_BOUNDARIES

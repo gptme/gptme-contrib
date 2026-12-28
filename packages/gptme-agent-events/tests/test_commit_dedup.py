@@ -869,12 +869,23 @@ def test_pending_pushes_resolve_each_sha_once_per_pass(repo, monkeypatch):
 # -- shell results without a hash -----------------------------------------------
 
 
-def test_late_result_without_a_hash_is_not_a_second_commit(repo):
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("subdirectory", [False, True])
+def test_late_result_without_a_hash_is_not_a_second_commit(repo, tmp_path, linked, subdirectory):
+    if linked:
+        commit(repo, "base")
+        checkout = tmp_path / "linked"
+        git("worktree", "add", "-b", "linked", str(checkout), cwd=repo)
+        repo = checkout
+    directory = repo / "subdir" if subdirectory else repo
+    directory.mkdir(exist_ok=True)
     now = [100.0]
     w = GitWatcher()
-    w.watch(str(repo))
+    w.watch(str(directory))
+    w.poll()  # Drain the base commit needed to create a linked worktree.
     f = Follower([], git=w, clock=lambda: now[0])
     sha = commit(repo, "quiet", None)
+    assert w.has_head_reflog(str(directory))
     events = f._with_git([], False)
     now[0] += 6
     events += f._with_git([], False)  # released from the reflog alone
@@ -885,7 +896,7 @@ def test_late_result_without_a_hash_is_not_a_second_commit(repo):
         harness="claude-code",
         session="s",
         tool="Bash",
-        detail={"dir": str(repo)},  # `git commit -q` prints no hash
+        detail={"dir": str(directory)},  # `git commit -q` prints no hash
     )
     events += f._with_git([shell], False)
     now[0] += 6
