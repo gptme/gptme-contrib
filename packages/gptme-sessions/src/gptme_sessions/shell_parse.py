@@ -215,21 +215,24 @@ _COMMIT_VALUE_OPTS = frozenset(
 _PUSH_VALUE_OPTS = frozenset({"-o", "--push-option", "--repo", "--receive-pack", "--exec"})
 
 
-def _lands_nothing(words: list[str], push: bool = False) -> bool:
-    """Whether commit/push arguments only preview or explain: a dry run or help.
-
-    ``-n`` is ``--dry-run`` for ``git push`` but ``--no-verify`` for ``git commit``.
-    """
-    # Tree-sitter retains quotes and escapes in each argument. Compare the
-    # literal shell word Git receives, not its source spelling.
-    normalized = []
+def _literal_words(words: list[str]) -> list[str]:
+    """The words as the command receives them: tree-sitter keeps quotes and escapes."""
+    literal = []
     for word in words:
         try:
             parts = shlex.split(word)
         except ValueError:
             parts = []
-        normalized.append(parts[0] if len(parts) == 1 else word)
-    words = normalized
+        literal.append(parts[0] if len(parts) == 1 else word)
+    return literal
+
+
+def _lands_nothing(words: list[str], push: bool = False) -> bool:
+    """Whether commit/push arguments only preview or explain: a dry run or help.
+
+    ``-n`` is ``--dry-run`` for ``git push`` but ``--no-verify`` for ``git commit``.
+    """
+    words = _literal_words(words)
     stops = {"--dry-run", "--help"} | (set() if push else {"--short", "--porcelain", "--long"})
     value_opts = _PUSH_VALUE_OPTS if push else _COMMIT_VALUE_OPTS
     i = 0
@@ -531,20 +534,44 @@ def git_push_destination(cmd: str) -> str | None:
     pushes = _ts_git_pushes(cmd) if _TREE_SITTER_AVAILABLE else []
     if len(pushes) != 1:
         return None
-    words = iter(pushes[0])
+    words = iter(_literal_words(pushes[0]))
     for word in words:
         if word.startswith("--repo"):
             return None
         if word in _PUSH_VALUE_OPTS:
             next(words, None)
         elif not word.startswith("-"):
-            return None if "$" in word or "`" in word else word.strip("\"'")
+            return None if "$" in word or "`" in word else word
     return ""
 
 
-_PUSH_NON_BRANCH_FLAGS = frozenset(
-    {"--tags", "--delete", "-d", "--mirror", "--prune", "--follow-tags", "--all", "--branches"}
+# Flags that leave a push a plain branch update. Any other flag (``--tags``,
+# ``-d``, an abbreviation such as ``--del``) may push something else.
+_PUSH_BRANCH_FLAGS = frozenset(
+    {
+        "--quiet",
+        "--verbose",
+        "--progress",
+        "--no-progress",
+        "--porcelain",
+        "--force",
+        "--force-with-lease",
+        "--force-if-includes",
+        "--set-upstream",
+        "--verify",
+        "--no-verify",
+        "--thin",
+        "--no-thin",
+        "--atomic",
+        "--no-atomic",
+        "--signed",
+        "--no-signed",
+        "--no-follow-tags",
+        "--ipv4",
+        "--ipv6",
+    }
 )
+_PUSH_BRANCH_SHORT_FLAGS = frozenset("qvfu46")
 
 
 def git_push_refspecs(cmd: str) -> list[str] | None:
@@ -557,15 +584,25 @@ def git_push_refspecs(cmd: str) -> list[str] | None:
     pushes = _ts_git_pushes(cmd) if _TREE_SITTER_AVAILABLE else []
     if len(pushes) != 1:
         return None
-    words = iter(pushes[0])
+    words = iter(_literal_words(pushes[0]))
     positional: list[str] = []
     for word in words:
-        if word in _PUSH_NON_BRANCH_FLAGS:
-            return None
-        if word in _PUSH_VALUE_OPTS:
+        name, has_value, _ = word.partition("=")
+        if word == "--":
+            positional.extend(words)
+        elif word in _PUSH_VALUE_OPTS:
             next(words, None)
         elif not word.startswith("-"):
-            positional.append(word.strip("\"'"))
+            positional.append(word)
+        elif word.startswith("--"):
+            if name not in _PUSH_BRANCH_FLAGS and not (has_value and name in _PUSH_VALUE_OPTS):
+                return None
+        else:
+            flags, option, value = word[1:].partition("o")  # -o takes a value
+            if not _PUSH_BRANCH_SHORT_FLAGS.issuperset(flags):
+                return None
+            if option and not value:
+                next(words, None)
     specs = positional[1:]  # the first operand is the destination
     for spec in specs:
         dst = spec.lstrip("+").split(":", 1)[-1]

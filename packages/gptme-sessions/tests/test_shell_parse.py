@@ -612,3 +612,34 @@ def test_push_destination_is_never_a_redirect(monkeypatch, redirect):
         assert shell_parse.git_push_destination(f"git push -q origin main {redirect}") == "origin"
     monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", False)
     assert shell_parse.git_push_destination(f"git push -q {redirect}") is None
+
+
+@pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
+@pytest.mark.parametrize(
+    "arguments, expected",
+    [
+        ("", []),
+        ("-q origin main", ["main"]),
+        ("-qu 'origin' \"main\"", ["main"]),
+        ("-fq --force-with-lease=main origin HEAD:main", ["HEAD:main"]),
+        ("-q -o ci.skip origin main", ["main"]),
+        ("-qo ci.skip origin main", ["main"]),
+        ("-qoci.skip origin main", ["main"]),
+        ("-q '--push-option' ci.skip origin main", ["main"]),
+        ("-q --push-option=ci.skip origin main", ["main"]),
+        ("-q -- origin main", ["main"]),
+        # Not a plain branch update, however it is written.
+        ("-q origin --tags", None),
+        ("-q origin '--tags'", None),
+        ('-q origin "--tags"', None),
+        ("-q origin \\--tags", None),
+        ("-q origin --tag", None),
+        ("-q origin '--delete' main", None),
+        ("-qd origin main", None),
+        ("-q origin '-d' main", None),
+        ("-q --mirror origin", None),
+        ("-q origin ':main'", None),
+    ],
+)
+def test_push_refspecs_only_for_plain_branch_updates(arguments, expected):
+    assert shell_parse.git_push_refspecs(f"git push {arguments}") == expected

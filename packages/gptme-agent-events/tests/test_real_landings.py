@@ -169,6 +169,11 @@ def test_quiet_push_says_where_it_went(tmp_path, monkeypatch):
         "git push -q origin --delete main",
         "git push -q origin :main",
         "git push -q origin HEAD:refs/for/main",
+        "git push -q origin '--tags'",
+        "git push -q origin \\--tags",
+        "git push -qd origin main",
+        "git push -q origin --del main",
+        "git push -q origin 'HEAD:refs/for/main'",
     ):
         assert where(command) == {}, command
     assert where("git push -q origin HEAD:main") == {"remote": "origin"}
