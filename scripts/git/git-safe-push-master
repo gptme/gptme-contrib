@@ -204,6 +204,7 @@ materialize_local() {
     local before="$1" after="$2"
 if ! python3 - "$before" "$after" <<'PY'
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -263,6 +264,25 @@ def record_marker(entries, before, after):
                 handle.write(root + b"\t" + before.encode() + b"\t" + after.encode() + b"\n")
     except OSError as error:
         print(f"warning: could not record unreconciled paths: {error}", file=sys.stderr)
+
+
+def drop_marker_rows(roots, before, after):
+    """Remove this run's rows for roots that no longer need reconciling."""
+    marker = os.path.join(os.fsdecode(git("rev-parse", "--git-common-dir")[:-1]),
+                          "gsc-unreconciled.tsv")
+    suffix = b"\t" + before.encode() + b"\t" + after.encode() + b"\n"
+    done = {root + suffix for root in roots}
+    try:
+        with open(marker, "rb") as handle:
+            keep = [row for row in handle if row not in done]
+        if not keep:
+            os.unlink(marker)
+            return
+        with open(marker + ".tmp", "wb") as handle:
+            handle.writelines(keep)
+        os.replace(marker + ".tmp", marker)
+    except OSError as error:
+        print(f"warning: could not clear reconciled paths: {error}", file=sys.stderr)
 
 
 def phantom_deletions(old, new):
@@ -332,8 +352,15 @@ def main():
             return False
         return all(disk_matches(path + b"/" + child, expected) for child in children)
 
+    # The ref has already moved, so stopping here leaves old files under a new HEAD,
+    # and a commit based on one of them reverts upstream. Finish despite the TERM/HUP
+    # a closing session sends (git children inherit this), and record every root up
+    # front so that even a SIGKILL leaves the rows the commit guard reads.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, signal.SIG_IGN)
+    record_marker(sorted(roots), before, after)
+    restored = []
     materialized = skipped = failed = 0
-    unreconciled = []
     for root in sorted(roots):
         expected = {path: entry for path, entry in old.items() if within(path, root)}
         expected_index = {path: [(mode, oid, b"0")]
@@ -372,26 +399,22 @@ def main():
             # checkout, restore also handles paths deleted from the source tree.
             if restore_root(after, root, can_restore):
                 materialized += 1
+                restored.append(root)
             else:
+                # Keeps its marker row: the pre-update base is still on disk, and
+                # committing that file would publish a revert of what upstream just
+                # landed (the journal line alone never reaches the editing session).
                 skipped += 1
-                unreconciled.append(root)
         except (OSError, subprocess.CalledProcessError) as error:
             failed += 1
             detail = (getattr(error, "stderr", b"") or b"").decode(errors="replace").strip()
             print(f"warning: materialization failed/potentially partial for "
                   f"{os.fsdecode(root)!r}: {error} {detail}; stopping further restores",
                   file=sys.stderr)
-            # Stderr dies with the calling session; leave a durable record of the
-            # failed root and every root left unattempted.
-            record_marker([root] + [r for r in sorted(roots) if r > root], before, after)
             break
     unattempted = len(roots) - materialized - skipped - failed
-    if unreconciled:
-        # A skipped path keeps the pre-update base on disk. Leave a marker the
-        # editing session's next commit can read: committing that file would
-        # publish a revert of what upstream just landed (the journal line alone
-        # never reaches that session). Format: root TAB before TAB after.
-        record_marker(unreconciled, before, after)
+    # Skipped, failed and unattempted roots keep the rows written before the loop.
+    drop_marker_rows(restored, before, after)
     phantoms = phantom_deletions(old, new)
     if phantoms:
         print(f"ERROR: {len(phantoms)} file(s) published to HEAD are missing from both the "
