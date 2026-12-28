@@ -795,8 +795,8 @@ class AgentTransport:
             # No scan ran, so this is a missing dependency, not a secret finding.
             raise ValueError(
                 "Outbound agent message not sent: the required secret scanner is "
-                "unavailable because the 'redact' package is not installed in this "
-                "environment"
+                "unavailable because the 'gptme-redact' package is not installed in this "
+                "environment (install gptmail with its scanner: gptmail[secrets])"
             ) from None
         except Exception:
             # Scanner/collector exceptions may embed the outbound secret.

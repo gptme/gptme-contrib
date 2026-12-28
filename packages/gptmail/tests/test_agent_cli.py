@@ -1740,7 +1740,7 @@ def test_forbidden_cli_output_never_delivered_or_marked_replied(
     result = CliRunner().invoke(agent, args)
     assert result.exit_code != 0
     assert secret not in result.output
-    assert isinstance(result.exception, ValueError)
+    assert isinstance(result.exception, SystemExit)  # one error line, no traceback
     assert secret not in str(result.exception)
     assert not list((workspace / "messages" / "outbox").glob("*.md"))
     assert not list((workspace / "bob" / "messages" / "inbox").glob("*.md"))
