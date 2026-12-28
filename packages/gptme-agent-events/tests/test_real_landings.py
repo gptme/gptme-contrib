@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 
 import pytest
@@ -133,8 +134,10 @@ def test_pr_that_already_exists_is_not_opened():
 
 
 @pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
-def test_quiet_push_says_where_it_went(tmp_path):
+def test_quiet_push_says_where_it_went(tmp_path, monkeypatch):
     """The follower may only take it for a late report of a push to the same remote."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     url = "https://example.com/o/r.git"
 
     def git(*args):

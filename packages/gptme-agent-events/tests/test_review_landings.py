@@ -79,6 +79,10 @@ def test_heredoc_data_is_not_a_pr(parser_mode, command):
         "timeout 300 gh pr create --title '--help' --body '--dry-run'",
         "cat url.txt && safe-pr-create.sh --title t",
         "cat url.txt && /tools/safe-pr-create.sh --title t",
+        "make test && bash scripts/safe-pr-create.sh --title t",
+        "cat url.txt && bash /h/safe-pr-create.sh --title t",
+        "cat url.txt && sh /h/safe-pr-create.sh --title t",
+        "cat url.txt && /bin/bash -e /h/safe-pr-create.sh --title t",
     ],
 )
 def test_real_pr_around_heredocs_and_substitutions(parser_mode, command):
@@ -125,6 +129,28 @@ def test_preview_like_values_still_land(parser_mode, command, kind):
 )
 def test_preview_flags_in_comments_are_not_options(parser_mode, command, kind):
     assert [event.kind for event in shell_result(command)] == [kind]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat url.txt && bash -n /h/safe-pr-create.sh --title t",
+        "cat url.txt && bash -o noexec /h/safe-pr-create.sh --title t",
+        "cat url.txt && python /h/safe-pr-create.sh --title t",
+        "cat url.txt && bash gh pr create --fill",
+        "cat url.txt && echo 'bash /h/safe-pr-create.sh --title t'",
+    ],
+)
+def test_nonexecuting_wrapper_mentions_do_not_land(parser_mode, command):
+    assert shell_result(command) == []
+
+
+def test_pr_url_with_preview_like_values_is_linked(parser_mode):
+    url = "https://github.com/o/r/pull/13"
+    command = "gh pr create --title '--help' --body '--dry-run'"
+    events = shell_result(command, url)
+    assert [event.kind for event in events] == ["pr_open"]
+    assert events[0].detail["url"] == url
 
 
 def test_single_foreign_pr_url_is_not_linked(parser_mode):

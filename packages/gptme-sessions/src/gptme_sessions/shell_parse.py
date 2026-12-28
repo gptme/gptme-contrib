@@ -570,12 +570,21 @@ def _segment_runs_pr_create(segment: str) -> bool:
     if not words:
         return False
     name = words[0].rsplit("/", 1)[-1]
+    if name in ("bash", "sh"):
+        script = _command_words(segment)
+        if not script or script[0].rsplit("/", 1)[-1] != _PR_CREATE_WRAPPER:
+            return False
+        words, name = script, _PR_CREATE_WRAPPER
     if name == "gh" and words[1:3] == ["pr", "create"]:
-        args = iter(words[3:])
-    elif name == _PR_CREATE_WRAPPER:
-        args = iter(words[1:])
-    else:
-        return False
+        return _pr_create_lands(words[3:])
+    if name == _PR_CREATE_WRAPPER:
+        return _pr_create_lands(words[1:])
+    return False
+
+
+def _pr_create_lands(words: list[str]) -> bool:
+    """Reject preview flags, but not preview-looking option values."""
+    args = iter(words)
     value_opts = {
         "-a",
         "--assignee",
@@ -1224,7 +1233,7 @@ def has_pr_create_command(command: str) -> bool:
                 trimmer_end += 1  # the trimmer's own arguments
             if raw_ok and _trimmer_uses_stdin_only(trimmer, raw[end + 2 : trimmer_end]):
                 rest = tokens[trimmer_end:]
-        if {"--dry-run", "--help", "-h"}.isdisjoint(tokens[index:cmd_end]) and all(
+        if _pr_create_lands(tokens[index + width : cmd_end]) and all(
             not token.strip(";\n") for token in rest
         ):
             return True
