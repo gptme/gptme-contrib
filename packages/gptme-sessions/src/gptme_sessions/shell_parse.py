@@ -535,7 +535,7 @@ def git_push_destination(cmd: str) -> str | None:
 def _git_pushes(cmd: str) -> list[list[str]]:
     if _TREE_SITTER_AVAILABLE:
         return _ts_git_pushes(cmd)
-    pushes = [_words_after(cmd, m.end()) for m in _PUSH_CMD_RE.finditer(cmd)]
+    pushes = [_words_after(cmd, m.end()) for m in _PUSH_CMD_RE.finditer(_mask_quoted(cmd))]
     return [words for words in pushes if not _lands_nothing(words, push=True)]
 
 

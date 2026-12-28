@@ -100,6 +100,18 @@ def test_real_pr_around_heredocs_and_substitutions(parser_mode, command):
 @pytest.mark.parametrize(
     "command",
     [
+        'echo "git push origin main"',
+        "printf '%s' 'git push origin main'",
+        "grep 'git push' script.sh",
+    ],
+)
+def test_push_mentions_do_not_land(parser_mode, command):
+    assert shell_result(command) == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "git commit --short",
         "git commit --porcelain",
         "git commit --long",
