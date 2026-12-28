@@ -518,7 +518,7 @@ def generate_monthly_summary_cc(
     repos: list[str] | None = None,
 ):
     """Generate monthly summary using Claude Code backend."""
-    from .cc_backend import summarize_monthly_with_cc
+    from .cc_backend import _has_text, summarize_monthly_with_cc
     from .schemas import Decision, Metrics
 
     # Parse month to get weeks
@@ -537,7 +537,11 @@ def generate_monthly_summary_cc(
         week = current.strftime("%G-W%V")
         week_end = min(current + timedelta(days=6 - current.weekday()), last_day)
         summary_dict = _load_weekly_summary_dict(str(SUMMARIES_DIR / "weekly" / week))
-        if summary_dict:
+        # A saved file that says nothing is not a summary: the pre-fix path wrote
+        # exactly those when the model failed, and they must not hide their days.
+        if summary_dict and _has_text(
+            [summary_dict.get(key) for key in ("narrative", "top_accomplishments", "milestones")]
+        ):
             summary_dict.setdefault("week", week)
             weekly_summaries.append(summary_dict)
         elif days := _load_daily_summaries(current, week_end):

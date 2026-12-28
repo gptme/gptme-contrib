@@ -89,3 +89,15 @@ def test_reply_without_a_narrative_is_still_saved(workspace, monkeypatch, args, 
     result = CliRunner().invoke(cli.cli, args)
     assert result.exit_code == 0, result.output
     assert "shipped it" in (workspace / f"{name}.md").read_text()
+
+
+def test_github_reply_with_projects_but_no_narrative_is_not_a_failure(monkeypatch):
+    reply = json.dumps(
+        {
+            "projects_active": [{"repo": "o/r", "description": "shipped it", "prs": 2}],
+            "stats": {"total_prs": 2},
+        }
+    )
+    monkeypatch.setattr(cc_backend, "call_claude_code", lambda *a, **k: reply)
+    result = cc_backend.summarize_github_activity_with_cc("ctx", "someone", "a week")
+    assert not result.get("_cc_failed")

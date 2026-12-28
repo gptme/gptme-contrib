@@ -1090,7 +1090,9 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    _flag_failed_reply(result, "narrative", "highlights")
+    # Structured fields count too: a reply that carries the projects but no
+    # narrative is a report, and `_run_human_summary` would otherwise abort it.
+    _flag_failed_reply(result, "narrative", "highlights", "projects_active", "themes")
 
     return result
 

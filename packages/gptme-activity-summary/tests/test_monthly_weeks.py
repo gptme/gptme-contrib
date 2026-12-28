@@ -30,11 +30,15 @@ def monthly_prompt(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cc_backend, "call_claude_code", fake_claude)
 
-    def run(month, weeks, days):
+    def run(month, weeks, days, empty_weeks=()):
         for level, key, names in (("weekly", "week", weeks), ("daily", "date", days)):
             (tmp_path / level).mkdir()
             for name in names:
-                data = {key: name, "narrative": f"work of {name}."}
+                if level == "weekly" and name in empty_weeks:
+                    # What the pre-fix path wrote when the model failed.
+                    data = {"week": name, "narrative": "", "top_accomplishments": []}
+                else:
+                    data = {key: name, "narrative": f"work of {name}."}
                 (tmp_path / level / f"{name}.json").write_text(json.dumps(data))
         cli.generate_monthly_summary_cc(month, repos=[])
         return prompts[0]
@@ -68,6 +72,15 @@ def test_month_that_starts_midweek_leaves_out_the_month_before(monthly_prompt):
     assert "work of 2026-09-30." not in prompt
     assert "work of 2026-10-01." in prompt
     assert "work of 2026-10-04." in prompt
+
+
+def test_week_with_an_empty_saved_summary_still_reads_its_days(monthly_prompt):
+    # W53 has a file from the old failed-reply path: it exists but says nothing.
+    weeks = [f"2026-W{week}" for week in range(49, 54)]
+    days = ["2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31"]
+    prompt = monthly_prompt("2026-12", weeks, days, empty_weeks=["2026-W53"])
+    for name in days:
+        assert f"work of {name}." in prompt
 
 
 def test_month_without_any_summary_is_an_error(monthly_prompt):
