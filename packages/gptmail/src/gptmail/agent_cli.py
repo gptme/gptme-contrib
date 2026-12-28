@@ -1475,7 +1475,11 @@ def broadcast(subject: str, content: str | None, mailbox: str, no_reply: bool) -
 @click.option(
     "--expect-host",
     default=None,
-    help="Refuse a message whose from_host is not this machine. Bind it like --expect-sender.",
+    metavar="HOST",
+    help=(
+        "Refuse a message whose from_host (the sending machine) is not HOST. "
+        "Bind it per key, like --expect-sender."
+    ),
 )
 @click.option(
     "--max-bytes",
@@ -1767,8 +1771,10 @@ def reply(
             sys.exit(1)
         recipient = _resolve_alias(agents, recipient)
         # Back to the machine that asked, when the registry has an entry for it.
-        agents, host = route(agents, recipient, original.get("from_host"))
-        if recipient == _self_name() and original.get("from_host"):
+        # Our own send to a session on this machine is answered as a plain reply.
+        own = is_own_message(original, _self_name())
+        agents, host = route(agents, recipient, None if own else original.get("from_host"))
+        if recipient == _self_name() and not own:
             if host is None:
                 raise click.ClickException(
                     f"no registry entry '{recipient}@{original['from_host']}' to reply to."

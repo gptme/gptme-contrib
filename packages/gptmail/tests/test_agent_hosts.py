@@ -223,3 +223,27 @@ def test_without_a_host_nothing_new_is_written(fleet: Fleet) -> None:
     fleet.on("bob", "send", "erbot", "Plain", "x")
     (sent,) = fleet.files("bob", "outbox")
     assert not {"from_host", "to_host", "receipt_for"} & set(meta_of(sent) or {})
+
+
+@pytest.mark.parametrize("own_entry", [True, False])
+def test_reply_to_a_session_on_this_machine(fleet: Fleet, own_entry: bool) -> None:
+    fleet.registry["erbot"] = {"ssh": "laptop", "workspace": str(fleet.root / "laptop")}
+    if not own_entry:
+        del fleet.registry["erbot@laptop"]
+    fleet.write_registry()
+    assert fleet.on("laptop", "send", "erbot/review", "Look", "x").exit_code == 0
+    (ask,) = (fleet.root / "laptop/messages/mailboxes/session-review/inbox").glob("*.md")
+    result = fleet.on("laptop", "reply", ask.name, "done")
+    assert result.exit_code == 0, result.output
+    (answer,) = fleet.files("laptop")
+    assert "to_host" not in (meta_of(answer) or {})
+
+
+def test_reply_to_an_unlisted_machine_of_this_agent_is_refused(fleet: Fleet) -> None:
+    fleet.on("laptop", "send", "erbot@workstation", "Build", "x")
+    (ask,) = fleet.files("workstation")
+    del fleet.registry["erbot@laptop"]
+    fleet.write_registry()
+    result = fleet.on("workstation", "reply", ask.name, "done")
+    assert result.exit_code == 1
+    assert "no registry entry 'erbot@laptop'" in result.output
