@@ -207,6 +207,23 @@ def test_an_empty_write_stdin_is_a_poll(chars: str, blocked: int) -> None:
     assert blocked_waiting([call, result])["seconds"] == blocked
 
 
+def test_parallel_waits_count_once() -> None:
+    def result(n: int, at: str) -> NormalizedMessage:
+        return NormalizedMessage(
+            role="tool_result", content="ok", timestamp=at, tool_call_id=f"c{n}"
+        )
+
+    messages = [
+        _call("sleep 30", 0, "2026-01-01T00:00:00Z"),
+        _call("sleep 40", 1, "2026-01-01T00:00:00Z"),
+        result(0, "2026-01-01T00:00:30Z"),
+        result(1, "2026-01-01T00:00:40Z"),
+        _call("sleep 5", 2, "2026-01-01T00:01:00Z"),
+        result(2, "2026-01-01T00:01:05Z"),
+    ]
+    assert blocked_waiting(messages)["seconds"] == 45
+
+
 def test_a_search_for_write_stdin_is_not_a_poll() -> None:
     result = NormalizedMessage(
         role="tool_result", content="ok", timestamp="2026-01-01T00:00:40Z", tool_call_id="c0"

@@ -352,9 +352,12 @@ def _asked(m: NormalizedMessage) -> float:
 
 
 def blocked_waiting(messages: list[NormalizedMessage]) -> dict[str, Any]:
-    """Seconds in foreground sleeps, watches and polls, and their share of the session."""
+    """Seconds in foreground sleeps, watches and polls, and their share of the session.
+
+    Time in which several calls wait at once counts once.
+    """
     started: dict[str, tuple[float | None, str, float]] = {}
-    blocked = 0.0
+    waits: list[tuple[float, float]] = []
     stamps: list[float] = []
     for m in messages:
         t = _ts(m.timestamp)
@@ -367,9 +370,14 @@ def blocked_waiting(messages: list[NormalizedMessage]) -> dict[str, Any]:
             if x and x[0] is not None and t is not None and t >= x[0]:
                 d = t - x[0]
                 if x[1] in ("watch", "poll"):
-                    blocked += d
+                    waits.append((x[0], t))
                 elif x[1] == "sleep":
-                    blocked += min(d, x[2])
+                    waits.append((x[0], x[0] + min(d, x[2])))
+    blocked = 0.0
+    until = float("-inf")
+    for start, end in sorted(waits):
+        blocked += max(0.0, end - max(start, until))
+        until = max(until, end)
     span = (max(stamps) - min(stamps)) if len(stamps) > 1 else None
     return {
         "seconds": round(blocked),
