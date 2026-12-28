@@ -23,3 +23,12 @@ def isolate_user_config(
     """Never add the archive roots in a host's own gptme-sessions config file."""
     missing = tmp_path_factory.getbasetemp() / "no-config" / "config.toml"
     monkeypatch.setenv("GPTME_SESSIONS_CONFIG", str(missing))
+
+
+@pytest.fixture(autouse=True)
+def isolate_session_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Never load the host's own session records; tests that need some set this."""
+    empty = tmp_path_factory.getbasetemp() / "no-session-records"
+    monkeypatch.setenv("GPTME_SESSIONS_DIR", str(empty))
