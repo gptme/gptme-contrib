@@ -388,6 +388,18 @@ class PostSessionResult:
     cache_creation_1h_tokens: int | None = None
 
 
+def _write_behavior_row(store: SessionStore, record: SessionRecord) -> None:
+    """One row of behavior counters for the session; never fails the hook."""
+    from .behavior_history import count_record
+
+    try:
+        row = count_record(record)
+        if row is not None:
+            store.behavior_history().append([row])
+    except Exception as exc:
+        logger.warning("behavior counters not written (non-fatal): %s", exc)
+
+
 def post_session(
     *,
     store: SessionStore,
@@ -1622,6 +1634,7 @@ def post_session(
         except Exception as e:
             logger.warning("Duplicate journal_path check failed (non-fatal): %s", e)
     store.append(record)
+    _write_behavior_row(store, record)
 
     return PostSessionResult(
         record=record,
