@@ -333,6 +333,7 @@ def load_envelope(route: DashboardRoute, root: str | Path) -> PageEnvelope | Non
             generated_at=stamp if isinstance(stamp, str) else "",
             lines=tuple(lines),
             core=core,
+            page_status=data.get("page_status"),
         )
     except (KeyError, TypeError, ValueError):
         return None
