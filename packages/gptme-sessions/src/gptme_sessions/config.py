@@ -1,4 +1,4 @@
-"""User configuration: extra log roots and bundle directories.
+"""User configuration: extra log roots, bundle directories and behavior counters.
 
 Read from ``$GPTME_SESSIONS_CONFIG``, else ``gptme-sessions/config.toml`` in the
 XDG config dir. Without a file nothing changes. Configured roots are scanned in
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,18 @@ class ConfigError(ValueError):
 
 
 @dataclass(frozen=True)
+class BehaviorConfig:
+    """``[behavior]``: whether a session gets a row of behavior counters, and an
+    agent's own phrases. A pattern that is not set keeps the default."""
+
+    enabled: bool = True
+    # Two groups: hour and minute (UTC) the session should end by.
+    deadline_pattern: str | None = None
+    # A command that looks at the agent's task queue.
+    queue_pattern: str | None = None
+
+
+@dataclass(frozen=True)
 class Config:
     roots: dict[str, list[Path]] = field(default_factory=dict)
     # The machine that the sessions in a root came from, where the file says so.
@@ -38,6 +51,7 @@ class Config:
     archives: list[Path] = field(default_factory=list)
     # Configured directories that are not available now, such as an unmounted disk.
     missing: list[Path] = field(default_factory=list)
+    behavior: BehaviorConfig = field(default_factory=BehaviorConfig)
 
 
 def config_path() -> Path:
@@ -70,9 +84,9 @@ def load_config() -> Config:
 
 def _parse(data: dict[str, Any], path: Path) -> Config:
     # A misspelled key would silently leave a host's sessions out.
-    if unknown := sorted(data.keys() - {"roots", "archives"}):
+    if unknown := sorted(data.keys() - {"roots", "archives", "behavior"}):
         raise ConfigError(f"{path}: unknown key {', '.join(unknown)}")
-    config = Config()
+    config = Config(behavior=_behavior(data.get("behavior", {}), path))
     entries = data.get("roots", [])
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         raise ConfigError(f"{path}: roots must be written as [[roots]] tables")
@@ -106,6 +120,25 @@ def _parse(data: dict[str, Any], path: Path) -> Config:
         directory = _directory(value, path)
         (config.archives if _is_dir(directory) else config.missing).append(directory)
     return config
+
+
+def _behavior(data: object, path: Path) -> BehaviorConfig:
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: behavior must be written as a [behavior] table")
+    if unknown := sorted(data.keys() - {"enabled", "deadline_pattern", "queue_pattern"}):
+        raise ConfigError(f"{path}: unknown key in [behavior]: {', '.join(unknown)}")
+    if not isinstance(data.get("enabled", True), bool):
+        raise ConfigError(f"{path}: behavior.enabled must be true or false")
+    for key, groups in (("deadline_pattern", 2), ("queue_pattern", 0)):
+        if (value := data.get(key)) is None:
+            continue
+        try:
+            found = re.compile(value).groups
+        except (re.error, TypeError) as exc:
+            raise ConfigError(f"{path}: behavior.{key} is not a pattern: {exc}") from exc
+        if found < groups:
+            raise ConfigError(f"{path}: behavior.{key} needs {groups} groups: hour and minute")
+    return BehaviorConfig(**data)
 
 
 def _is_dir(directory: Path) -> bool:
@@ -155,3 +188,8 @@ def configured_roots(harness: str) -> list[Path]:
 def configured_hosts() -> dict[Path, str]:
     """The host named for a root, by its resolved path."""
     return {root.resolve(): host for root, host in _load_or_warn().hosts.items()}
+
+
+def behavior_config() -> BehaviorConfig:
+    """The ``[behavior]`` table, or its defaults."""
+    return _load_or_warn().behavior

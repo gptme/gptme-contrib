@@ -15,13 +15,18 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .behavior_counters import VERSIONS, BehaviorCounts, BehaviorSettings, count_transcript
+from gptme_sessions.compressed import DecompressorUnavailable, open_session_text
+from gptme_sessions.config import behavior_config
+from gptme_sessions.transcript import read_transcript
+
+from .behavior_counters import VERSIONS, BehaviorCounts, BehaviorSettings, count_messages
 from .session_rows import dedupe_monitoring_pairs
 
 if TYPE_CHECKING:
@@ -43,13 +48,24 @@ class BehaviorRow:
     at: str = ""
     versions: dict[str, str] = field(default_factory=dict)
     """Every definition the session was counted under, also of counters without a value."""
+    started_at: str | None = None
+    """When the session began, so that rows can be put on a time axis without the records."""
+    run_type: str | None = None
+    harness_version: str | None = None
 
     def __post_init__(self) -> None:
         if not self.at:
             self.at = datetime.now(timezone.utc).isoformat()
 
     @classmethod
-    def build(cls, record: SessionRecord, counts: BehaviorCounts) -> BehaviorRow:
+    def build(
+        cls,
+        record: SessionRecord,
+        counts: BehaviorCounts,
+        *,
+        started_at: str | None = None,
+        harness_version: str | None = None,
+    ) -> BehaviorRow:
         """A row whose every counter value names its own version."""
         body = counts.to_dict()
         versions = body.pop("versions")
@@ -64,6 +80,9 @@ class BehaviorRow:
             reasoning_effort=record.reasoning_effort,
             counters=counters,
             versions=versions,
+            started_at=started_at or record.start_time or record.timestamp,
+            run_type=record.run_type,
+            harness_version=harness_version,
         )
 
     def to_row(self) -> dict[str, Any]:
@@ -75,6 +94,9 @@ class BehaviorRow:
             "reasoning_effort": self.reasoning_effort,
             "counters": self.counters,
             "versions": self.versions,
+            "started_at": self.started_at,
+            "run_type": self.run_type,
+            "harness_version": self.harness_version,
         }
 
     @classmethod
@@ -88,6 +110,9 @@ class BehaviorRow:
                 counters=dict(row["counters"]),
                 at=str(row.get("at") or ""),
                 versions=dict(row.get("versions") or {}),
+                started_at=row.get("started_at"),
+                run_type=row.get("run_type"),
+                harness_version=row.get("harness_version"),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -129,7 +154,7 @@ class BehaviorHistory:
         new: list[BehaviorRow] = []
         for row in rows:
             held = have.get(row.session_id)
-            if held is not None and held.counters == row.counters and held.versions == row.versions:
+            if held is not None and replace(held, at=row.at) == row:
                 continue
             have[row.session_id] = row
             new.append(row)
@@ -168,6 +193,50 @@ def recorded_path(record: SessionRecord) -> Path | None:
     return path if path.is_file() else None
 
 
+_GPTME_VERSION = re.compile(r"\bagent running in gptme v([\w.+-]+\w)")
+_VERSION_LINES = 50  # the harness names itself near the start
+
+
+def harness_version(path: Path) -> str | None:
+    """The version of the harness that wrote this transcript, where it says so.
+
+    Claude Code puts it on its rows, Codex in the session header and gptme in the
+    system prompt. The other formats don't record it.
+    """
+    try:
+        with open_session_text(path) as f:
+            for _, line in zip(range(_VERSION_LINES), f):
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                payload = row.get("payload")
+                if row.get("type") == "session_meta" and isinstance(payload, dict):
+                    found = payload.get("cli_version")
+                elif row.get("role") == "system" and isinstance(row.get("content"), str):
+                    m = _GPTME_VERSION.search(row["content"][:2000])
+                    found = m[1] if m else None
+                else:
+                    found = row.get("version") if "sessionId" in row else None
+                if isinstance(found, str) and found:
+                    return found
+    except (OSError, ValueError, DecompressorUnavailable):
+        pass
+    return None
+
+
+def configured_settings() -> BehaviorSettings:
+    """The agent's own deadline phrase and queue commands from the config file."""
+    config = behavior_config()
+    own = {
+        "deadline_pattern": config.deadline_pattern,
+        "queue_pattern": config.queue_pattern,
+    }
+    return BehaviorSettings(**{k: re.compile(v) for k, v in own.items() if v})
+
+
 def count_record(
     record: SessionRecord,
     settings: BehaviorSettings | None = None,
@@ -176,18 +245,29 @@ def count_record(
     """Count a record's transcript. ``None`` when it has none to read.
 
     An agent that moves old transcripts elsewhere passes its own ``locate``.
+    Without ``settings``, those of the config file apply.
     """
     path = locate(record)
     if path is None:
         return None
     try:
-        counts = count_transcript(
-            path, record.harness or "unknown", settings=settings, fallback_end=record.end_time
+        transcript = read_transcript(path)
+        counts = count_messages(
+            transcript.messages,
+            record.harness or "unknown",
+            path=path,
+            settings=settings or configured_settings(),
+            fallback_end=record.end_time,
         )
     except Exception as exc:  # a broken transcript must not fail the session hook
         logger.warning("behavior counters not written for %s: %s", record.session_id, exc)
         return None
-    return BehaviorRow.build(record, counts)
+    return BehaviorRow.build(
+        record,
+        counts,
+        started_at=transcript.started_at,
+        harness_version=harness_version(path),
+    )
 
 
 def one_per_session(rows: Iterable[BehaviorRow], raw_records: Iterable[dict]) -> list[BehaviorRow]:
@@ -210,7 +290,8 @@ def backfill(
     settings: BehaviorSettings | None = None,
     locate: Callable[[SessionRecord], Path | None] = recorded_path,
 ) -> tuple[int, int]:
-    """Count every record without a row, or with one from an older counter version.
+    """Count every record without a row, or with one from an older counter version
+    or from before rows had a start time.
 
     Returns ``(written, no_transcript)``.
     """
@@ -219,7 +300,7 @@ def backfill(
     missing = 0
     for record in records:
         held = have.get(record.session_id)
-        if held is not None and held.versions == VERSIONS:
+        if held is not None and held.versions == VERSIONS and held.started_at:
             continue
         row = count_record(record, settings, locate)
         if row is None:

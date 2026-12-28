@@ -390,9 +390,13 @@ class PostSessionResult:
 
 def _write_behavior_row(store: SessionStore, record: SessionRecord) -> None:
     """One row of behavior counters for the session; never fails the hook."""
+    from gptme_sessions.config import behavior_config
+
     from .behavior_history import count_record
 
     try:
+        if not behavior_config().enabled:
+            return
         row = count_record(record)
         if row is not None:
             store.behavior_history().add([row])

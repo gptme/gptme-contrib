@@ -232,6 +232,10 @@ def test_configured_archives_reach_index(
         ("[[roots]]\nharness = 'codex'\npath = '/x'\nhost = 3\n", "host must be a name"),
         ("[[roots]]\nharness = 'codex'\npath = 'sessions'\n", "absolute path"),
         ("archives = '/x'\n", "list of directories"),
+        ("[behavior]\nenable = true\n", r"unknown key in \[behavior\]: enable"),
+        ("[behavior]\nenabled = 'no'\n", "must be true or false"),
+        ("[behavior]\nqueue_pattern = '('\n", "not a pattern"),
+        ("[behavior]\ndeadline_pattern = 'by (.*)'\n", "hour and minute"),
     ],
 )
 def test_invalid_config_is_an_error(write_config, text: str, message: str) -> None:
@@ -240,7 +244,7 @@ def test_invalid_config_is_an_error(write_config, text: str, message: str) -> No
         load_config()
     result = CliRunner().invoke(cli, ["index"])
     assert result.exit_code == 1
-    assert message in result.output
+    assert message.replace("\\", "") in result.output
 
 
 @pytest.mark.usefixtures("empty_defaults")
