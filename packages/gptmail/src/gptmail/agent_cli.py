@@ -2076,6 +2076,8 @@ def _fetch_from_agent(
             already_received = any(
                 meta.get("message_id") == filename
                 and str(meta.get("from", "")).lower() == base_name(agent_name.lower())
+                and str(meta.get("from_host") or "").strip().lower()
+                == str(row.get("from_host") or "").strip().lower()
                 for path in dest.parent.glob("*.md")
                 if (meta := meta_of(path))
             )
@@ -2622,6 +2624,7 @@ def watch(
                 and not meta.get("receipt_for")
                 and (from_agents is None or sender in watch_agents)
                 and _addressed_to(meta, recipient)
+                and for_this_host(meta, recipient)
             ):
                 candidates.append((key, meta, sender, True))
         for agent_name, rows in remote.items():

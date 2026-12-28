@@ -392,3 +392,29 @@ def test_an_answer_to_one_machine_leaves_the_other_machines_ask_pending(fleet: F
     left = fleet.on("bob", "pending").output
     assert "1 message(s) awaiting reply" in left
     assert "Q workstation" in left
+
+
+def test_the_same_message_id_from_two_machines_is_two_messages(fleet: Fleet) -> None:
+    from gptmail.transport.receive import publish_message
+
+    inbox = fleet.root / "bob/messages/inbox"
+    for host in ("laptop", "workstation", "laptop"):
+        raw = (
+            f"---\nfrom: erbot\nto: bob\nfrom_host: {host}\nmessage_id: task-1\n"
+            f"subject: Q\n---\n\nbody\n"
+        )
+        publish_message(raw, inbox)
+    assert sorted(str(meta_of(f)["from_host"]) for f in fleet.files("bob")) == [
+        "laptop",
+        "workstation",
+    ]
+
+
+def test_a_local_thread_candidate_for_another_machine_is_not_ours(fleet: Fleet) -> None:
+    """The filter ``watch --thread`` now applies to local inbox files, as to remote rows."""
+    from gptmail.agent_hosts import for_this_host
+
+    fleet.monkeypatch.setenv("GPTMAIL_HOST", "laptop")
+    answer = {"from": "bob", "to": "erbot", "to_host": "workstation", "in_reply_to": "x"}
+    assert not for_this_host(answer, "erbot")
+    assert for_this_host({**answer, "to_host": "laptop"}, "erbot")

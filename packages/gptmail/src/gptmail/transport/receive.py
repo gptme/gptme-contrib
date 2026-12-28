@@ -314,7 +314,7 @@ def publish_message(
     # miss each other in the scan and both publish (the second as ``-2.md``).
     with _inbox_publish_lock(inbox):
         if logical_id is not None:
-            existing = _find_delivered(inbox, logical_id, meta["from"])
+            existing = _find_delivered(inbox, logical_id, meta["from"], meta.get("from_host"))
             if existing is not None:
                 # A legacy pull or previous push already delivered this logical
                 # message. Keep its local read/replied stamps; do not republish.
@@ -327,8 +327,15 @@ def publish_message(
         return _stage_and_link(raw, inbox, meta)
 
 
-def _find_delivered(inbox: Path, logical_id: str, sender: str) -> Path | None:
-    """Return the inbox file already holding ``logical_id`` from ``sender``."""
+def _find_delivered(
+    inbox: Path, logical_id: str, sender: str, from_host: object = None
+) -> Path | None:
+    """Return the inbox file already holding ``logical_id`` from ``sender``.
+
+    The same agent on another machine is another sender: its ``from_host`` has to
+    match too, and an absent one only matches an absent one.
+    """
+    host = str(from_host or "").strip().lower()
     for existing in sorted(inbox.glob("*.md")):
         prior = meta_of(existing) or {}
         prior_sender = prior.get("from")
@@ -336,6 +343,7 @@ def _find_delivered(inbox: Path, logical_id: str, sender: str) -> Path | None:
             prior.get("message_id", existing.name) == logical_id
             and isinstance(prior_sender, str)
             and prior_sender.lower() == sender.lower()
+            and str(prior.get("from_host") or "").strip().lower() == host
         ):
             return existing
     return None
