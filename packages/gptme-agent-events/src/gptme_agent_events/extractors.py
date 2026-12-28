@@ -246,7 +246,7 @@ def _quiet_push_refs(directory: str, remote: str, specs: list[str] | None) -> li
         for spec in specs:
             src, _, dst = spec.lstrip("+").partition(":")
             branch = (dst or src).removeprefix("refs/heads/")
-            if branch == "HEAD":
+            if src == "HEAD" and not dst:
                 head = run([*git, "symbolic-ref", "-q", "--short", "HEAD"])
                 branch = head.stdout.strip() if head.returncode == 0 else ""
             if not branch or branch.startswith("refs/") or "*" in branch:

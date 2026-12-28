@@ -294,3 +294,29 @@ def test_quiet_default_push_uses_the_selected_remote_and_destination(
         "dir": str(tmp_path),
         "ref": f"publish/{destination}",
     }
+
+
+@pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
+@pytest.mark.parametrize("destination", ["HEAD", "refs/heads/HEAD"])
+def test_quiet_push_to_a_branch_literally_named_head(tmp_path, monkeypatch, destination):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", tmp_path, *args], check=True, capture_output=True, text=True
+        )
+
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    git("init", "-q", "-b", "main")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x", "--allow-empty")
+    git("remote", "add", "origin", str(remote))
+    command = f"git push -q origin main:{destination}"
+    result = git(*command.split()[1:])
+    assert result.stderr == ""
+    assert git("rev-parse", "refs/remotes/origin/HEAD").stdout == git("rev-parse", "main").stdout
+    assert landing_detail("push", command, str(tmp_path), result.stderr) == {
+        "dir": str(tmp_path),
+        "ref": "origin/HEAD",
+    }
