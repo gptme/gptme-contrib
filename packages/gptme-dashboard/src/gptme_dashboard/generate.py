@@ -1024,6 +1024,11 @@ def _period_sort_key(period: str) -> str:
         return period
 
 
+def _summary_files(type_dir: Path) -> list[Path]:
+    """The summaries in a folder: every markdown file except its README."""
+    return [p for p in type_dir.glob("*.md") if p.stem.lower() != "readme"]
+
+
 def scan_summaries(workspace: Path, limit: int = 20, period_type: str = "") -> list[dict]:
     """Scan knowledge/summaries for daily, weekly, and monthly summary files.
 
@@ -1051,7 +1056,7 @@ def scan_summaries(workspace: Path, limit: int = 20, period_type: str = "") -> l
         type_dir = summaries_dir / pt
         if not type_dir.is_dir():
             continue
-        for md_file in type_dir.glob("*.md"):
+        for md_file in _summary_files(type_dir):
             try:
                 text = md_file.read_text(errors="replace", encoding="utf-8")
             except OSError:
@@ -2139,7 +2144,7 @@ def collect_workspace_data(
             summary["gh_url"] = github_blob_url(gh_repo_url, summary["path"])
     summaries_dir = workspace / "knowledge" / "summaries"
     total_summaries_count = sum(
-        len(list((summaries_dir / pt).glob("*.md")))
+        len(_summary_files(summaries_dir / pt))
         for pt in ("daily", "weekly", "monthly")
         if (summaries_dir / pt).is_dir()
     )

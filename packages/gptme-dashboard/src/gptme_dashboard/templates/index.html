@@ -895,7 +895,8 @@ async function loadRecentSessions(offset) {
     }
 
     tbody.innerHTML = sessions.map(s => {
-      const time = s.timestamp ? new Date(s.timestamp).toLocaleString() : '';
+      // A bare date has no time zone: new Date() would shift it west of UTC
+      const time = s.timestamp && s.timestamp.length > 10 ? new Date(s.timestamp).toLocaleString() : (s.timestamp || '');
       const dur = s.duration_seconds > 0 ? Math.round(s.duration_seconds / 60) + 'm' : '';
       const cls = s.outcome === 'productive' ? 'tag-active' : s.outcome === 'noop' ? 'tag-deprecated' : '';
       return '<tr>'
