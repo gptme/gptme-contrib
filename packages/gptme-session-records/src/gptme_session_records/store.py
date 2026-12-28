@@ -288,6 +288,13 @@ def _line_digest(line: str) -> str:
     return hashlib.sha256(line.encode("utf-8", "surrogateescape")).hexdigest()
 
 
+# A row may skip parsing in ``rewrite()`` only if its *first* key is a non-empty
+# string ``session_id`` (how the store itself writes rows). Anything else, such
+# as a nested ``session_id``, a falsy non-string id, or a different key order,
+# takes the parse path so an id-less row still gets its derived id persisted.
+_FAST_ROW_ID_RE = re.compile(r'\s*\{\s*"session_id"\s*:\s*"[^"\\]+"')
+
+
 def _row_json(record: SessionRecord) -> str:
     """Serialize a record for the store, omitting a store-invented timestamp.
 
@@ -669,12 +676,8 @@ class SessionStore:
                     for raw in f:
                         if (
                             fast_target_ids
-                            and '"session_id"' in raw
+                            and _FAST_ROW_ID_RE.match(raw)
                             and '"noid-' not in raw
-                            and '"session_id": ""' not in raw
-                            and '"session_id":""' not in raw
-                            and '"session_id": null' not in raw
-                            and '"session_id":null' not in raw
                             and not any(tid in raw for tid in fast_target_ids)
                         ):
                             if not raw.strip():

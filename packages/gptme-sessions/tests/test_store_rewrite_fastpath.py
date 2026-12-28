@@ -50,3 +50,33 @@ def test_rewrite_single_record_skips_parsing_untouched_rows(
     assert [r.session_id for r in reloaded] == [f"sess-{i:04d}" for i in range(10)]
     assert reloaded[-1].outcome == "noop"
     assert all(r.outcome == "productive" for r in reloaded[:-1])
+
+
+def test_rewrite_fast_path_still_persists_ids_for_idless_rows(tmp_path: Path) -> None:
+    """Rows without a top-level non-empty string session_id take the parse path.
+
+    A nested ``session_id`` key or a falsy non-string id (0/false) must still get
+    a derived ``noid-`` id persisted, as the slow path does (#2338).
+    """
+    import json
+
+    store = SessionStore(sessions_dir=tmp_path, sessions_file="session-records.jsonl")
+    target = SessionRecord(session_id="target", harness="claude-code", model="m")
+    store.append(target)
+    rows = [
+        {"timestamp": "2026-01-01T00:00:00+00:00", "dispatch_cause": {"session_id": "abc"}},
+        {"session_id": 0, "timestamp": "2026-01-02T00:00:00+00:00"},
+        {"session_id": False, "timestamp": "2026-01-03T00:00:00+00:00"},
+    ]
+    with open(store.path, "a", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row) + "\n")
+
+    store.rewrite([SessionRecord.from_dict(target.to_dict())])
+
+    persisted = [json.loads(line) for line in store.path.read_text().splitlines()]
+    idless = persisted[1:]
+    assert len(idless) == 3
+    for row in idless:
+        assert str(row["session_id"]).startswith("noid-")
+        assert row["session_id_derived"] is True
