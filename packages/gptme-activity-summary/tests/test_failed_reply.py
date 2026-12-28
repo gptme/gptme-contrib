@@ -18,6 +18,7 @@ BAD_REPLIES = [
     # The parser finds the complete object inside the cut-off one.
     '{"decisions": [{"topic": "t", "decision": "d"}], "narrative": "cut o',
     '```json\n["a"]\n```',
+    '{"narrative": " ", "month_narrative": null, "accomplishments": null}',
 ]
 
 

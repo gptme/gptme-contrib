@@ -617,8 +617,11 @@ def call_claude_code(
 
 def _flag_failed_reply(result: dict[str, Any], defaults: dict[str, Any]) -> None:
     """Mark a reply that filled in none of the fields: empty, prose, or cut-off JSON."""
-    if all(result[key] == default for key, default in defaults.items()):
-        result["_cc_failed"] = True
+    for key, default in defaults.items():
+        value = result[key]
+        if (value.strip() if isinstance(value, str) else value) not in (default, None):
+            return
+    result["_cc_failed"] = True
 
 
 def extract_json_from_response(response: str) -> dict[str, Any]:
