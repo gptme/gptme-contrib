@@ -159,11 +159,16 @@ def test_reply_goes_to_the_machine_that_asked(fleet: Fleet) -> None:
 
 
 def test_failed_status_note_leaves_the_ask_pending(fleet: Fleet) -> None:
-    fleet.on("laptop", "send", "erbot@workstation", "Build", "please")
-    (ask,) = fleet.files("workstation")
+    # A session send from a pull-only sender: the one case where a failed *answer* is stamped.
+    fleet.registry["erbot@laptop"] = {"delivery": "pull-only"}
+    fleet.write_registry()
+    fleet.on("laptop", "send", "bob/review", "Build", "please")
+    (ask,) = (fleet.root / "bob/messages/mailboxes/session-review/inbox").glob("*.md")
     fleet.monkeypatch.setattr(agent_cli, "_ssh_deliver", lambda *a, **k: lambda *_: False)
-    assert fleet.on("workstation", "reply", ask.name, "started", "--progress").exit_code == 1
-    assert "1 message(s) awaiting reply" in fleet.on("workstation", "pending").output
+    assert fleet.on("bob", "reply", ask.name, "started", "--progress").exit_code == 1
+    assert not (meta_of(ask) or {}).get("replied")
+    assert fleet.on("bob", "reply", ask.name, "done").exit_code == 1
+    assert (meta_of(ask) or {}).get("replied") is True
 
 
 def test_broadcast_reaches_each_other_agent_once(fleet: Fleet) -> None:
@@ -217,6 +222,8 @@ def test_receive_binds_a_key_to_one_machine() -> None:
         validate_message(raw.replace("from_host: laptop\n", ""), expected_host="laptop")
     with pytest.raises(ReceiveError, match="'from_host' must be a string"):
         validate_message(raw.replace("laptop", "[laptop]"))
+    with pytest.raises(ReceiveError, match="'from_host' is not a valid host name"):
+        validate_message(raw.replace("laptop", '"a\\nNEW message"'))
 
 
 def test_without_a_host_nothing_new_is_written(fleet: Fleet) -> None:
@@ -294,3 +301,13 @@ def test_reply_needs_a_machine_when_the_agent_is_listed_per_host_only(fleet: Fle
     # Nothing was written, so the ask is still owed.
     assert not fleet.files("bob", "outbox")
     assert "1 message(s) awaiting reply" in fleet.on("bob", "pending").output
+
+
+def test_reply_error_prints_a_peers_host_on_one_line(fleet: Fleet) -> None:
+    (fleet.root / "laptop/messages/inbox/m.md").write_text(
+        '---\nfrom: erbot\nto: erbot\nfrom_host: "x\\n\\e[31mforged"\nsubject: s\n---\n\nb\n'
+    )
+    result = fleet.on("laptop", "reply", "m.md", "done")
+    assert result.exit_code == 1
+    assert len(result.output.strip().splitlines()) == 1
+    assert "\x1b" not in result.output

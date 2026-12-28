@@ -63,7 +63,7 @@ from pathlib import Path
 import yaml
 
 from gptmail.communication_utils.private_io import ensure_private_dir
-from gptmail.transport.agent import _FM_DELIM, meta_of, split_frontmatter
+from gptmail.transport.agent import _FM_DELIM, HOST_NAME, meta_of, split_frontmatter
 
 #: A single message, not a bulk import. Guards the receiver against a stream.
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
@@ -214,6 +214,9 @@ def validate_message(
     for field in ("from_host", "to_host", "receipt_for"):
         if meta.get(field) is not None and not isinstance(meta[field], str):
             raise ReceiveError(f"refused: '{field}' must be a string")
+    for field in ("from_host", "to_host"):
+        if meta.get(field) and not HOST_NAME.fullmatch(meta[field].lower()):
+            raise ReceiveError(f"refused: '{field}' is not a valid host name")
     fence = meta.get("reply_fence")
     if fence is not None:
         # bool is an int subclass; YAML ``true`` is not a fence.

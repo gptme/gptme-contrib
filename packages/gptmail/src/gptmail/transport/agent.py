@@ -100,7 +100,7 @@ def current_session_id() -> str | None:
     return None
 
 
-_HOST_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+HOST_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
 def current_host() -> str | None:
@@ -112,7 +112,7 @@ def current_host() -> str | None:
     host = os.environ.get("GPTMAIL_HOST", "").strip().lower()
     if not host:
         return None
-    if not _HOST_NAME.fullmatch(host):
+    if not HOST_NAME.fullmatch(host):
         raise ValueError(
             f"invalid GPTMAIL_HOST {host!r}: use lowercase letters, digits, '.', '-' or '_'"
         )

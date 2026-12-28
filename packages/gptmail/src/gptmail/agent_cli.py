@@ -1780,7 +1780,8 @@ def reply(
         ):
             if host is None:
                 raise click.ClickException(
-                    f"no registry entry '{recipient}@{original['from_host']}' to reply to."
+                    f"no registry entry '{recipient}@{sanitize_single_line(original['from_host'])}' "
+                    "to reply to."
                 )
             require_own_host(recipient, host, _self_name())
         outbound = _transport(
