@@ -24,7 +24,7 @@ import importlib.metadata
 import click
 
 from gptmail.communication_utils.state.tracking import MessageState
-from gptmail.lib import AgentEmail, ReplyStateError, UnrepliedEmail
+from gptmail.lib import AgentEmail, MsmtpUnavailableError, ReplyStateError, UnrepliedEmail
 from gptmail.message_ids import bare_message_id
 
 
@@ -308,7 +308,18 @@ def send(message_id: str, force: bool) -> None:
     """Send draft email."""
     workspace_dir = get_workspace_dir()
     email = AgentEmail(workspace_dir)
-    _value_errors_as_cli_errors(email.send, message_id, force=force)
+    try:
+        _value_errors_as_cli_errors(email.send, message_id, force=force)
+    except MsmtpUnavailableError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except subprocess.CalledProcessError as exc:
+        # email.send has already printed what msmtp said.
+        raise click.ClickException("msmtp did not send the message. The draft is kept.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise click.ClickException(
+            "msmtp did not finish in time, so the message may or may not have gone out. "
+            "The draft is kept."
+        ) from exc
 
 
 @cli.command(name="list")

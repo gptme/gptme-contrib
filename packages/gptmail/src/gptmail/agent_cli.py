@@ -45,6 +45,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import click
 import yaml
@@ -559,6 +560,16 @@ def _delivery_failed(message_id: str, *, mailbox: str = "default") -> bool:
     return len(parts) >= 3 and any(
         line.strip() == "delivered: false" for line in parts[1].splitlines()
     )
+
+
+def _send_or_fail(
+    transport: AgentTransport, to: str, subject: str, body: str, **kwargs: Any
+) -> str:
+    """Send, and report a refused message (secret found, no scanner) without a traceback."""
+    try:
+        return transport.send(to, subject, body, **kwargs)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 def _track_sent(
@@ -1303,8 +1314,8 @@ def send(
             None if force else _recent_outbox_duplicate(transport, recipient, subject, session)
         )
         if not duplicate:
-            message_id = transport.send(
-                to, subject, body, reply_expected=not no_reply, to_session=session
+            message_id = _send_or_fail(
+                transport, to, subject, body, reply_expected=not no_reply, to_session=session
             )
     if duplicate:
         click.echo(
@@ -1387,7 +1398,7 @@ def broadcast(subject: str, content: str | None, mailbox: str, no_reply: bool) -
     failures = []
     subject = sanitize_single_line(subject)
     for name in recipients:
-        message_id = transport.send(name, subject, body, reply_expected=not no_reply)
+        message_id = _send_or_fail(transport, name, subject, body, reply_expected=not no_reply)
         _track_sent(transport, message_id, reply_to=None)
         if _delivery_failed(message_id, mailbox=mailbox):
             click.echo(f"Delivery to {name} FAILED (delivered: false).", err=True)
@@ -1487,17 +1498,15 @@ def doctor() -> None:
     ``agent send`` scans outbound text with ``require_scanner=True`` and refuses
     to deliver without the scanner, so a missing ``redact`` package blocks every
     send. Report it here instead of at the first blocked message: a plain
-    reinstall of the CLI drops the extra requirement (gptme-contrib#2051).
+    reinstall of the CLI without its ``secrets`` extra drops the scanner
+    (gptme-contrib#2051).
     """
     if not _scanner_available():
         raise click.ClickException(
             "Outbound secret scanner unavailable: the `redact` package is missing "
             "or incompatible, so `gptmail agent send` refuses to deliver.\n"
-            "Install it alongside the CLI, e.g.\n"
-            '  uv tool install --force "git+https://github.com/gptme/gptme-contrib'
-            '#subdirectory=packages/gptmail" \\\n'
-            '    --with "gptme-redact @ git+https://github.com/gptme/gptme-contrib'
-            '.git#subdirectory=packages/gptme-redact"\n'
+            "Install the CLI together with it (needs Python 3.11 or newer), e.g.\n"
+            '  uv tool install --force "gptmail[secrets]"\n'
             "PyPI `redact` is an unrelated project; the scanner's distribution is "
             "`gptme-redact`."
         )
@@ -1697,7 +1706,9 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
         # The inbox filename is local; receive-only peers retain the sender's
         # original ID in frontmatter for reply links across the wire.
         parent_id = str(original.get("message_id") or local_id)
-        reply_id = outbound.send(recipient, subject, body, reply_to=parent_id, reply_fence=fence)
+        reply_id = _send_or_fail(
+            outbound, recipient, subject, body, reply_to=parent_id, reply_fence=fence
+        )
         if _delivery_failed(reply_id, mailbox=return_mailbox):
             if return_mailbox != mailbox_name and not _is_push_reachable(recipient, agents):
                 try:

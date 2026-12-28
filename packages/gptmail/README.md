@@ -70,10 +70,13 @@ The package name is `gptmail`. It installs one console script, `gptmail`, and
 requires Python 3.10 or newer.
 
 ```bash
-# As a standalone CLI tool, from the git repo subdirectory
-uv tool install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptmail"
+# From PyPI, with the secret scanner that `gptmail agent send` needs (Python 3.11 or newer)
+uv tool install "gptmail[secrets]"
 # or
-pipx install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptmail"
+pipx install "gptmail[secrets]"
+
+# The unreleased version from git
+uv tool install "gptmail[secrets] @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptmail"
 
 # Inside a gptme-contrib checkout (gptmail is a uv workspace member)
 uv sync
@@ -88,17 +91,8 @@ does not.
 
 **Outbound secret scanner (needed by `gptmail agent send`).** Inter-agent sends run
 the scanner and fail closed when it is missing — nothing is delivered. The scanner
-is the `gptme-redact` distribution (import name `redact`), exposed as
-`gptmail[secrets]`. Until `gptme-redact` is on PyPI, install it from git alongside
-the CLI:
-
-```bash
-uv tool install --force \
-  "gptmail @ git+https://github.com/gptme/gptme-contrib.git#subdirectory=packages/gptmail" \
-  --with "gptme-redact @ git+https://github.com/gptme/gptme-contrib.git#subdirectory=packages/gptme-redact"
-```
-
-A later `uv tool install`/`uv tool upgrade` without that `--with` drops it again.
+is the `gptme-redact` distribution (import name `redact`), installed by
+`gptmail[secrets]`. A plain `gptmail` install does not include it.
 `gptmail agent doctor` reports whether the scanner is importable, so the failure
 shows up as a check rather than as a mysteriously blocked send.
 
@@ -106,7 +100,8 @@ shows up as a check rather than as a mysteriously blocked send.
 > config-template renderer (Feng Zhou): installing it would satisfy the name and
 > then fail the import.
 
-**External tools.** Email delivery shells out to `msmtp`. Fetching mail is done by
+**External tools.** Email delivery shells out to `msmtp`, which needs an account in
+`~/.msmtprc` (see [Credentials](#credentials)). Fetching mail is done by
 `mbsync` (isync), which writes a local Maildir that `gptmail sync-maildir` imports.
 `gptmail agent` needs `git`, `ssh` and `scp`.
 
