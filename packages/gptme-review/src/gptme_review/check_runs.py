@@ -211,6 +211,17 @@ def _matrix_job_names(raw_name: str) -> re.Pattern[str] | None:
     return re.compile(".+".join(re.escape(part) for part in parts))
 
 
+def _fixed_text(raw_name: str) -> tuple[int, bool]:
+    """How much of a filled-in name a raw one spells out, to pick the best fit.
+
+    A default name is followed by `` (…)``, which counts. When ``Test`` and
+    ``Test (${{ matrix.py }})`` fit equally well, the one that says so is meant.
+    """
+    explicit = "${{" in raw_name
+    text = _EXPRESSION_RE.sub("", raw_name) if explicit else f"{raw_name} ()"
+    return len(text), explicit
+
+
 def _started_matrix_jobs(raw_names: set[str], names: set[str]) -> set[str]:
     """Which of these raw matrix names have a job among ``names``.
 
@@ -225,7 +236,7 @@ def _started_matrix_jobs(raw_names: set[str], names: set[str]) -> set[str]:
             if (pattern := _matrix_job_names(raw)) and pattern.fullmatch(name)
         ]
         if fits and "${{" not in name:
-            started.add(max(fits, key=lambda raw: len(_EXPRESSION_RE.sub("", raw))))
+            started.add(max(fits, key=_fixed_text))
     return started
 
 

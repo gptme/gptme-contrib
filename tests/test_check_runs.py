@@ -658,3 +658,22 @@ def test_latest_checks_does_not_take_another_job_for_a_default_name() -> None:
     kept = latest_checks([test, shell, _job("Test (1/4)", "SUCCESS", 2)])
     assert test in kept
     assert shell not in kept
+
+
+def test_latest_checks_tells_a_default_name_from_a_spelled_out_one() -> None:
+    # "Test (3.12, linux)" also fits "Test ${{ matrix.python }}", but the parentheses
+    # are what GitHub adds to the job called "Test".
+    test = _job("Test", "CANCELLED", 1)
+    loose = _job("Test ${{ matrix.python }}", "CANCELLED", 1)
+    runs = [test, loose, _job("Test (3.12, linux)", "SUCCESS", 2)]
+    kept = latest_checks(runs)
+    assert test not in kept
+    assert loose in kept
+    assert loose not in latest_checks([*runs, _job("Test 3.12", "SUCCESS", 2)])
+
+    # Here both fit equally well: the name that has the parentheses itself is meant.
+    exact = _job("Test (${{ matrix.python }})", "CANCELLED", 1)
+    for order in ([test, exact], [exact, test]):
+        kept = latest_checks([*order, _job("Test (3.12)", "SUCCESS", 2)])
+        assert test in kept
+        assert exact not in kept
