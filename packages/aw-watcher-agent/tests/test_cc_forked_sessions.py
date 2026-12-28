@@ -56,12 +56,12 @@ class _Tailer:
         monkeypatch.setattr(cc_tailer, "datetime", _Clock)
         monkeypatch.setattr(cli, "AWClient", lambda *args, **kwargs: self.client)
 
-    def write(self, session: str, *rows: tuple[str, str | None]) -> Path:
+    def write(self, session: str, *rows: tuple[str, object]) -> Path:
         """Write ``(clock, uuid)`` rows, all carrying the transcript's own session id."""
         path = self._tmp_path / f"{session}.jsonl"
         lines = []
         for clock, uuid in rows:
-            row = {
+            row: dict[str, object] = {
                 "type": "user",
                 "timestamp": _dt(clock).isoformat(),
                 "sessionId": session,
@@ -235,6 +235,32 @@ def test_fork_first_seen_before_its_rows_are_written(tailer):
 
     fork = tailer.write("fork", *SHARED, ("12:00", "g"))
     assert tailer.scan(original, fork) == [("fork", "12:00", 0)]
+
+
+def test_overlapping_first_scan_does_not_post_shared_rows_twice(tailer, monkeypatch):
+    original = tailer.write("original", *SHARED)
+    fork = tailer.write("fork", *SHARED, ("12:00", "g"))
+    write_emitted = cc_tailer._write_emitted
+    overlapping = []
+
+    def write_after_another_scan(*args, **kwargs):
+        # The original is locked and has no cursor yet when the other scan starts.
+        monkeypatch.setattr(cc_tailer, "_write_emitted", write_emitted)
+        overlapping.append(tailer.scan(original, fork))
+        write_emitted(*args, **kwargs)
+
+    monkeypatch.setattr(cc_tailer, "_write_emitted", write_after_another_scan)
+    tailer.scan(original, fork)
+    assert overlapping == [[]]
+    assert [event.duration / 60 for event in tailer.client.posted] == [10, 5, 0]
+
+
+@pytest.mark.parametrize("uuid", [["a"], {"a": 1}])
+def test_row_with_an_unusable_uuid_does_not_stop_the_scan(tailer, uuid):
+    odd = tailer.write("odd", ("09:00", uuid))
+    good = tailer.write("good", ("10:00", "b"))
+    assert tailer.scan(odd, good) == [("odd", "09:00", 0), ("good", "10:00", 0)]
+    assert tailer.tail_file(odd) == []
 
 
 def test_unverifiable_cursor_still_claims_its_rows(tailer, capsys):

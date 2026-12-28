@@ -29,6 +29,8 @@ import hashlib
 import json
 import os
 import sqlite3
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -99,9 +101,14 @@ def _parse_ts(ts: Any) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def _row_uuid(row: dict[str, Any]) -> str | None:
+    uuid = row.get("uuid")
+    return uuid if isinstance(uuid, str) and uuid else None
+
+
 def _row_uuids(rows: Iterable[dict[str, Any]]) -> set[str]:
-    uuids = (row.get("uuid") for row in rows if row.get("type") in _ROW_TYPES)
-    return {uuid for uuid in uuids if isinstance(uuid, str) and uuid}
+    uuids = (_row_uuid(row) for row in rows if row.get("type") in _ROW_TYPES)
+    return {uuid for uuid in uuids if uuid is not None}
 
 
 def _rows_to_blocks(
@@ -160,6 +167,35 @@ def _cursor_path(transcript: Path, server: str = "", hostname: str = "") -> Path
     identity = json.dumps([str(transcript.resolve()), server.rstrip("/"), hostname])
     digest = hashlib.sha256(identity.encode()).hexdigest()
     return core.state_dir() / f"cc-cursor-{digest}.json"
+
+
+@contextmanager
+def _process_lock(lock_path: Path) -> Iterator[bool]:
+    """Hold ``lock_path`` for the block, or yield False if another process has it."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    # SQLite provides a cross-platform process lock, released even on a crash.
+    # Keep this separate from the JSON cursor and never unlink the lock file.
+    lock = sqlite3.connect(lock_path, timeout=0)
+    try:
+        acquired = True
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "database is locked":
+                raise
+            acquired = False
+        yield acquired
+    finally:
+        lock.close()
+
+
+def _lock_path(path: Path, client: AWClient, hostname: str) -> Path:
+    return _cursor_path(path, client.server, hostname).with_suffix(".lock.sqlite3")
+
+
+def scan_lock(client: AWClient, hostname: str) -> AbstractContextManager[bool]:
+    """Let one scan at a time decide which transcript each copied row belongs to."""
+    return _process_lock(_lock_path(default_projects_dir(), client, hostname))
 
 
 def scan_order(client: AWClient, hostname: str, paths: Iterable[Path]) -> list[Path]:
@@ -272,25 +308,14 @@ def emit_file(
     recorded in its cursor so that later runs skip the same rows even if the
     original is gone. Leave it ``None`` to process the transcript on its own.
     """
-    lock_path = _cursor_path(path, client.server, hostname).with_suffix(".lock.sqlite3")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    # SQLite provides a cross-platform process lock, released even on a crash.
-    # Keep this separate from the JSON cursor and never unlink the lock file.
-    lock = sqlite3.connect(lock_path, timeout=0)
-    try:
-        try:
-            lock.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as exc:
-            if str(exc) == "database is locked":
-                if claimed is not None and _cursor_path(path, client.server, hostname).exists():
-                    claimed |= _row_uuids(read_transcript_source(path, owner=owner).rows)
-                return 0
-            raise
+    with _process_lock(_lock_path(path, client, hostname)) as acquired:
+        if not acquired:
+            if claimed is not None and _cursor_path(path, client.server, hostname).exists():
+                claimed |= _row_uuids(read_transcript_source(path, owner=owner).rows)
+            return 0
         return _emit_file_locked(
             client, hostname, path, gap_s=gap_s, now=now, owner=owner, claimed=claimed
         )
-    finally:
-        lock.close()
 
 
 def _claim_rows(
@@ -337,7 +362,7 @@ def _emit_file_locked(
     copied: set[str] = set()
     if claimed is not None:
         copied = _claim_rows(client, hostname, path, source.rows, gap_s=gap_s, claimed=claimed)
-    rows = [row for row in source.rows if row.get("uuid") not in copied]
+    rows = [row for row in source.rows if _row_uuid(row) not in copied]
     blocks = _rows_to_blocks(rows, gap_s=gap_s, owner=owner)
     # A partially written row may extend the last parsed block. Earlier blocks
     # already have a complete successor establishing their idle boundary.

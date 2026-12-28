@@ -365,6 +365,7 @@ def test_changed_checkpointed_prefix_rejected_before_posting(tmp_path, monkeypat
 def test_scan_continues_after_transcript_failure(tmp_path, monkeypatch, capsys, strict, error):
     from aw_watcher_agent import cli
 
+    monkeypatch.setattr(core, "state_dir", lambda: tmp_path / "state")
     first = tmp_path / "bad.jsonl"
     second = tmp_path / "good.jsonl"
     monkeypatch.setattr(cc_tailer, "transcripts", lambda: [first, second])
