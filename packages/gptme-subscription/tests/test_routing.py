@@ -227,3 +227,16 @@ class TestCapacityAwareFallbackOrder:
         assert (
             result[0] == "bob"
         ), "bob (unknown=0.5) < alice (~0.71); should sort first"
+
+    @pytest.mark.parametrize("order", [["alice", "bob"], ["bob", "alice"]])
+    def test_lapsed_observation_ranks_like_no_observation(
+        self, tmp_path: Path, order: list[str]
+    ) -> None:
+        """A 30-day-old reset says nothing about now, so alice ties with bob,
+        who has no observation, and the input order is kept."""
+        now = datetime(2026, 7, 9, 12, 0, 0, tzinfo=timezone.utc)
+        _write_obs(
+            tmp_path, "alice", "seven_day", (now - timedelta(days=30)).isoformat()
+        )
+
+        assert capacity_aware_fallback_order(order, tmp_path, now=now) == order

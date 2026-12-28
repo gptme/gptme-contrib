@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 from gptme_subscription.observation import (
+    SubscriptionObservation,
     format_duration,
     is_subscription_blocked,
     load_sub_observations,
+    pressure_from_observation,
     record_sub_reset_time,
+    remaining_until_observed_reset,
     subscription_pressure_from_usage,
 )
 
@@ -180,6 +185,31 @@ class TestSubscriptionPressureFromUsage:
         usage = {"seven_day_sonnet": {"utilization": 0.75}}
         score = subscription_pressure_from_usage(usage, sonnet_weekly_exhausted=0.75)
         assert score == 1.0
+
+
+class TestLapsedObservation:
+    """Once the window after the last seen reset has passed, nothing is known."""
+
+    WEEK = 7 * 24 * 3600
+    NOW = datetime(2026, 11, 24, 12, tzinfo=timezone.utc)
+
+    def _obs(self, age: timedelta) -> SubscriptionObservation:
+        return SubscriptionObservation(
+            track_resets={"seven_day": (self.NOW - age).isoformat()}
+        )
+
+    def test_current_window_has_remaining_time(self) -> None:
+        obs = self._obs(timedelta(days=6, hours=23))
+        assert remaining_until_observed_reset(
+            obs, "seven_day", self.WEEK, now=self.NOW
+        ) == pytest.approx(3600)
+
+    @pytest.mark.parametrize("days", [7, 30])
+    def test_lapsed_window_is_unknown(self, days: int) -> None:
+        obs = self._obs(timedelta(days=days))
+        args = (obs, "seven_day", self.WEEK)
+        assert remaining_until_observed_reset(*args, now=self.NOW) is None
+        assert pressure_from_observation(*args, now=self.NOW) is None
 
 
 class TestLoadSubObservations:
