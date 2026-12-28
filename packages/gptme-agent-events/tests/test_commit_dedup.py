@@ -1072,6 +1072,26 @@ def test_quiet_push_in_a_single_branch_clone_is_not_a_late_report_of_another_bra
 # -- renamed remotes ----------------------------------------------------------
 
 
+def test_first_sight_of_many_remote_branches_compares_namesakes_only(tmp_path, monkeypatch):
+    """Comparing every new reflog with every known one took 11 s for 1,000 branches."""
+    watcher = GitWatcher()
+    root = watcher._remote_root = tmp_path / "logs" / "refs" / "remotes"
+    (root / "origin").mkdir(parents=True)
+    compared = []
+    is_relative_to = Path.is_relative_to
+
+    def counted(self, *other):
+        compared.append(self)
+        return is_relative_to(self, *other)
+
+    monkeypatch.setattr(Path, "is_relative_to", counted)
+    for i in range(50):
+        log = root / "origin" / f"b{i}"
+        log.write_text(f"{0:040x} {i:040x} A <a@b> 2000000000 +0000\tupdate by push\n")
+        assert len(watcher._new_lines(log, 0.0)) == 1
+    assert len(compared) <= 100  # was 50 * 50 / 2
+
+
 def test_remote_rename_does_not_repeat_pushes(repo):
     w = GitWatcher(slack=120)
     w.watch(str(repo))

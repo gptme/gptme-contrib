@@ -78,6 +78,8 @@ class GitWatcher:
         self._reported: dict[Path, tuple[int, set[str]]] = {}  # epoch + lines at that second
         # Guards of reflogs removed in the current sweep, for a renamed remote to adopt.
         self._pruned: dict[Path, tuple[int, set[str]]] = {}
+        # File name -> logs with a guard, so a new log is compared with its namesakes only.
+        self._guarded: dict[str, dict[Path, None]] = {}
         self._log_lists: dict[Path, list[Path]] = {}  # common -> HEAD/worktree reflogs
         self._worktrees_sig: dict[
             Path, tuple[tuple[str, int], ...] | None
@@ -353,8 +355,12 @@ class GitWatcher:
                 last_epoch, reported = epoch, set()
             if epoch == last_epoch:
                 reported.add(identity)
-        self._reported[log] = (last_epoch, reported)
+        self._guard(log, last_epoch, reported)
         return kept
+
+    def _guard(self, log: Path, epoch: int, seen: set[str]) -> None:
+        self._reported[log] = (epoch, seen)
+        self._guarded.setdefault(log.name, {})[log] = None
 
     def _adopt_renamed(self, log: Path) -> None:
         """Carry the replay guard over when ``git remote rename`` moved a reflog.
@@ -366,11 +372,15 @@ class GitWatcher:
         if root is None or not log.is_relative_to(root) or log in self._reported:
             return
         branch = log.relative_to(root).parts[1:]
-        for old, (epoch, seen) in [*self._reported.items(), *self._pruned.items()]:
+        for old in tuple(self._guarded.get(log.name, ())):
+            guard = self._reported.get(old) or self._pruned.get(old)
+            if guard is None:
+                continue
+            epoch, seen = guard
             if not old.is_relative_to(root) or old.relative_to(root).parts[1:] != branch:
                 continue
             if epoch >= self._reported.get(log, (0, set()))[0] and not old.exists():
-                self._reported[log] = (epoch, set(seen))
+                self._guard(log, epoch, set(seen))
 
     def _session_of(self, common: Path, sha: str) -> str:
         out = _git(
@@ -479,5 +489,8 @@ class GitWatcher:
                         )
                     )
         self._remote_root = None
+        for log in self._pruned:
+            if log not in self._reported:
+                self._guarded[log.name].pop(log, None)
         self._pruned = {}
         return events
