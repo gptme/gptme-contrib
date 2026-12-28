@@ -603,7 +603,10 @@ async function _fetchRows(table) {
       note.setAttribute('role', 'alert');
       table.after(note);
     }
-    note.textContent = 'Could not load the other rows. Try again.';
+    // Browsers refuse fetch() on file://, so there a second try cannot help.
+    note.textContent = location.protocol === 'file:'
+      ? 'The other rows only load from a web server, not from a file on disk. Run gptme-dashboard serve.'
+      : 'Could not load the other rows. Try again.';
     return false;
   }
 }

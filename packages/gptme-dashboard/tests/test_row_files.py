@@ -115,6 +115,10 @@ def test_rows_load_when_the_reader_asks(tmp_path: Path):
             page.click("#guidance-show-more")
             assert lessons.count() == 5
             assert len([u for u in asked if u.endswith("guidance-rows.html")]) == 1
+
+            page.goto((out / "index.html").as_uri())
+            page.click("#guidance-show-more")
+            page.locator("#guidance-table-error", has_text="gptme-dashboard serve").wait_for()
             browser.close()
     finally:
         server.shutdown()

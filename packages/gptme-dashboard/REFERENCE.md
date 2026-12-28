@@ -183,7 +183,7 @@ receives every top-level key of the JSON dump — `workspace_name`, `gh_repo_url
 `feed_url`. `deferred_rows` names the tables (`tasks`, `guidance`) with more than 100 rows. The
 bundled `index.html` opens those with their first rows and loads all of them from
 `tasks-rows.html` / `guidance-rows.html` (from `_tasks_rows.html` / `_guidance_rows.html`) when the
-reader expands or filters the table; a template without `data-rows-src` gets no such file.
+reader expands or filters the table, which needs a web server (`serve`), not `file://`; a template without `data-rows-src` gets no such file.
 A host that filters rows out of `index.html` must filter these files too. Run `generate --json` to see the exact shape for your workspace.
 
 ## `codesize` — where code is hard to review
