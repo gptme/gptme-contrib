@@ -32,7 +32,7 @@ import math
 import re
 import subprocess
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -390,12 +390,43 @@ def _looks_binary(data: bytes) -> bool:
     return b"\x00" in data[:8000]
 
 
-def _count_lines(path: Path) -> int:
+def _diff_attribute_verdicts(root: Path, paths: list[str]) -> dict[str, bool]:
+    """Paths whose ``diff`` attribute settles whether git treats them as binary.
+
+    ``git grep -I`` (the trend) skips a file marked ``-diff`` or ``binary`` and reads
+    one marked ``diff`` as text, whatever bytes it holds; the NUL sniff only decides
+    when the attribute is silent or names a driver. True means binary, False text.
+    """
+    paths = [p for p in paths if p]
+    if not paths:
+        return {}
+    pinned = [arg for setting in PINNED_CONFIG for arg in ("-c", setting)]
+    proc = subprocess.run(
+        ["git", *pinned, "-C", str(root), "check-attr", "-z", "--stdin", "diff"],
+        input=b"\0".join(p.encode("utf-8", errors="surrogateescape") for p in paths) + b"\0",
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {}
+    verdicts: dict[str, bool] = {}
+    fields = proc.stdout.decode("utf-8", errors="surrogateescape").split("\0")
+    # -z output is: path NUL attribute NUL value NUL
+    for path, _attr, value in zip(fields[0::3], fields[1::3], fields[2::3], strict=False):
+        if value == "unset":
+            verdicts[path] = True
+        elif value == "set":
+            verdicts[path] = False
+    return verdicts
+
+
+def _count_lines(path: Path, binary: bool | None = None) -> int:
+    """Lines in a file; 0 for a binary one. ``binary`` overrides the NUL sniff."""
     try:
         data = path.read_bytes()
     except OSError:
         return 0
-    if not data or _looks_binary(data):
+    if not data or (_looks_binary(data) if binary is None else binary):
         return 0
     return data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
 
@@ -427,28 +458,43 @@ def _is_source_path(path: str, code_only: bool = False) -> bool:
     )
 
 
-def iter_source_files(root: Path, submodules: list[str] | None = None, *, code_only: bool = False):
-    """Yield (relative path, absolute path) for source files.
+def iter_source_files(
+    root: Path, submodules: list[str] | None = None, *, code_only: bool = False
+) -> Iterator[tuple[str, Path, bool | None]]:
+    """Yield (relative path, absolute path, binary) for source files.
+
+    ``binary`` is what the ``diff`` attribute says (True for ``-diff``/``binary``,
+    False for ``diff``), or None when the file's bytes decide; always None outside git.
 
     In a git repository these are the tracked files of ``root`` and of each listed
     submodule; elsewhere every file.
     """
-    if _is_git_repo(root):
-        # Ask each repo in turn: `ls-files --recurse-submodules` silently skips
-        # a submodule that is checked out but not active.
-        # dict.fromkeys: an unmerged path is listed once per index stage.
-        candidates = [
-            (root / base / p, p)
-            for base in ("", *(submodules or []))
-            for p in dict.fromkeys(_git(root / base, "ls-files", "-z").split("\0"))
-        ]
-    else:
-        candidates = [(p, p.relative_to(root).as_posix()) for p in root.rglob("*")]
-    for path, own_path in candidates:
+
+    def reportable(path: Path, own_path: str) -> bool:
         # a symlink would count its target a second time
-        if not _is_source_path(own_path, code_only) or path.is_symlink() or not path.is_file():
-            continue
-        yield path.relative_to(root).as_posix(), path
+        return _is_source_path(own_path, code_only) and not path.is_symlink() and path.is_file()
+
+    if not _is_git_repo(root):
+        for path in root.rglob("*"):
+            rel = path.relative_to(root).as_posix()
+            if reportable(path, rel):
+                yield rel, path, None
+        return
+    # Ask each repo in turn: `ls-files --recurse-submodules` silently skips
+    # a submodule that is checked out but not active. Each repo reads its own
+    # .gitattributes, as the trend's `git grep` does.
+    for base in ("", *(submodules or [])):
+        repo_root = root / base
+        # dict.fromkeys: an unmerged path is listed once per index stage.
+        own_paths = [
+            p
+            for p in dict.fromkeys(_git(repo_root, "ls-files", "-z").split("\0"))
+            if p and reportable(repo_root / p, p)
+        ]
+        verdicts = _diff_attribute_verdicts(repo_root, own_paths)
+        for own_path in own_paths:
+            path = repo_root / own_path
+            yield path.relative_to(root).as_posix(), path, verdicts.get(own_path)
 
 
 def build_report(
@@ -497,8 +543,8 @@ def build_report(
             for path, count in _change_counts(root / sub, hotspot_window).items():
                 change_counts[f"{sub}/{path}"] = count
 
-    for rel, path in iter_source_files(root, submodules, code_only=code_only):
-        lines = _count_lines(path)
+    for rel, file_path, binary in iter_source_files(root, submodules, code_only=code_only):
+        lines = _count_lines(file_path, binary)
         if lines == 0:
             continue
         group, group_path = assign_group(rel, profile, overrides, submodules, shadowed)

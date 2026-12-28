@@ -999,3 +999,58 @@ def test_load_dependent_counts_rejects_more_dependents_than_workspaces(
     counts.write_text('{"repos_scanned": 1, "counts": {"gptmail": 5}}')
     with pytest.raises(ValueError, match="workspace"):
         load_dependent_counts(counts)
+
+
+def test_minus_diff_attribute_is_not_growth(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "src/a.py", 1)
+    _write(tmp_path, "src/bundle.js", 1000)
+    (tmp_path / ".gitattributes").write_text("*.js -diff\n")
+    _commit_all(tmp_path)
+
+    report = build_report(tmp_path, history_weeks=1)
+
+    assert report.total_source_lines == report.history[-1].source_lines == 1
+
+
+def test_binary_macro_attribute_is_not_growth(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "src/a.py", 1)
+    _write(tmp_path, "src/bundle.js", 1000)
+    (tmp_path / ".gitattributes").write_text("src/bundle.js binary\n")
+    _commit_all(tmp_path)
+
+    report = build_report(tmp_path, history_weeks=1)
+
+    assert report.total_source_lines == report.history[-1].source_lines == 1
+
+
+def test_diff_attribute_set_counts_a_file_with_a_nul(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "src/a.py", 1)
+    (tmp_path / "src/nul.py").write_bytes(b"\x00\n" * 100)
+    (tmp_path / ".gitattributes").write_text("src/nul.py diff\n")
+    _commit_all(tmp_path)
+
+    report = build_report(tmp_path, history_weeks=1)
+
+    assert report.total_source_lines == report.history[-1].source_lines == 101
+
+
+def test_submodule_reads_its_own_gitattributes(tmp_path: Path) -> None:
+    meta = tmp_path / "meta"
+    _init_repo(meta)
+    for name, attributes in (("alpha", "*.js -diff\n"), ("beta", "")):
+        source = tmp_path / f"{name}-src"
+        _init_repo(source)
+        _write(source, "src/mod.py", 5)
+        _write(source, "src/lib.js", 500)
+        (source / ".gitattributes").write_text(attributes)
+        _commit_all(source)
+        _add_submodule(meta, source, f"modules/{name}")
+    _commit_all(meta)
+
+    report = build_report(meta, history_weeks=1)
+
+    assert report.profile == "metarepo"
+    assert report.total_source_lines == report.history[-1].source_lines == 5 + 5 + 500
