@@ -91,6 +91,7 @@ from .store import (
     compute_run_analytics,
     format_run_analytics,
     format_stats,
+    window_start,
 )
 
 logger = logging.getLogger(__name__)
@@ -1357,7 +1358,8 @@ def runs(ctx: click.Context, since: str, as_json: bool, non_worthwhile: tuple[st
         # window before pair collapsing: a worker inside the window whose
         # controller started earlier would otherwise be dropped here and its
         # kept controller filtered out, silently omitting the session.
-        rows = load_session_rows_all([*store.archive_paths(), store.path], session_ids=ids)
+        archives = store.archive_paths(window_start(since_days))
+        rows = load_session_rows_all([*archives, store.path], session_ids=ids)
         analytics["class_share"] = class_share(rows, non_worthwhile)
     if as_json:
         click.echo(json.dumps(analytics, indent=2))
