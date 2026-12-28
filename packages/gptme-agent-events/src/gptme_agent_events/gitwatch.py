@@ -76,6 +76,10 @@ class GitWatcher:
         self._repos: dict[Path, tuple[str | None, float]] = {}  # common -> (slug, since)
         self._logs: dict[Path, tuple[int, int]] = {}  # reflog -> (offset, inode)
         self._reported: dict[Path, tuple[int, set[str]]] = {}  # epoch + lines at that second
+        # Guards of reflogs removed in the current sweep, for a renamed remote to adopt.
+        self._pruned: dict[Path, tuple[int, set[str]]] = {}
+        # File name -> logs with a guard, so a new log is compared with its namesakes only.
+        self._guarded: dict[str, dict[Path, None]] = {}
         self._log_lists: dict[Path, list[Path]] = {}  # common -> HEAD/worktree reflogs
         self._worktrees_sig: dict[
             Path, tuple[tuple[str, int], ...] | None
@@ -113,6 +117,11 @@ class GitWatcher:
                 # freshly added worktree whose HEAD reflog wasn't in _log_lists yet.
                 self._log_lists.pop(common, None)
         return common
+
+    def has_head_reflog(self, directory: str) -> bool:
+        """Whether git records commits of the checkout at ``directory``."""
+        log = _git(["-C", directory, "rev-parse", "--git-path", "logs/HEAD"])
+        return bool(log) and os.path.isfile(os.path.join(directory, log or ""))
 
     def watches(self, directory: str) -> bool:
         common = self.common_dir(directory)
@@ -304,6 +313,8 @@ class GitWatcher:
             self._read_error(error, log)
             return []
         known = self._logs.get(log)
+        if known is None:
+            self._adopt_renamed(log)
         if known is None or known[1] != st.st_ino or st.st_size < known[0]:
             # First sight or rewritten (reflog expire): read the tail, keep only
             # entries from around registration onward.
@@ -344,8 +355,32 @@ class GitWatcher:
                 last_epoch, reported = epoch, set()
             if epoch == last_epoch:
                 reported.add(identity)
-        self._reported[log] = (last_epoch, reported)
+        self._guard(log, last_epoch, reported)
         return kept
+
+    def _guard(self, log: Path, epoch: int, seen: set[str]) -> None:
+        self._reported[log] = (epoch, seen)
+        self._guarded.setdefault(log.name, {})[log] = None
+
+    def _adopt_renamed(self, log: Path) -> None:
+        """Carry the replay guard over when ``git remote rename`` moved a reflog.
+
+        The entries keep their old timestamps, so without the guard every push
+        since registration would be reported again under the new remote name.
+        """
+        root = self._remote_root
+        if root is None or not log.is_relative_to(root) or log in self._reported:
+            return
+        branch = log.relative_to(root).parts[1:]
+        for old in tuple(self._guarded.get(log.name, ())):
+            guard = self._reported.get(old) or self._pruned.get(old)
+            if guard is None:
+                continue
+            epoch, seen = guard
+            if not old.is_relative_to(root) or old.relative_to(root).parts[1:] != branch:
+                continue
+            if epoch >= self._reported.get(log, (0, set()))[0] and not old.exists():
+                self._guard(log, epoch, set(seen))
 
     def _session_of(self, common: Path, sha: str) -> str:
         out = _git(
@@ -398,7 +433,8 @@ class GitWatcher:
                     continue  # retain cursors when temporarily unreadable, not removed
                 if not exists:
                     del self._logs[log]
-                    self._reported.pop(log, None)
+                    if log in self._reported:
+                        self._pruned[log] = self._reported.pop(log)
             for common in tuple(self._repos):
                 if not common.is_dir():
                     del self._repos[common]
@@ -453,4 +489,8 @@ class GitWatcher:
                         )
                     )
         self._remote_root = None
+        for log in self._pruned:
+            if log not in self._reported:
+                self._guarded[log.name].pop(log, None)
+        self._pruned = {}
         return events

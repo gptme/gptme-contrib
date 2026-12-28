@@ -557,3 +557,112 @@ class TestHasPrCreateCommandAfterGitSteps:
         from gptme_sessions.shell_parse import has_pr_create_command
 
         assert has_pr_create_command(cmd) is False
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "command, commits, pushes",
+    [
+        ("git commit --dry-run", False, False),
+        ("git -C /x commit -a --dry-run", False, False),
+        ("git commit --help", False, False),
+        ("git-safe-commit --help", False, False),
+        ("git push --dry-run", False, False),
+        ("git push -n origin master", False, False),
+        ("git commit -n -m x", True, False),  # --no-verify
+        ('git commit -m "support --dry-run"', True, False),
+        ("git commit -m --help", True, False),
+        ("git commit -m x -- --help", True, False),
+        ("git commit --dry-run && git commit -m x", True, False),
+        ("git commit -m x && git push --dry-run", True, False),
+        ("git commit --dry-run; git push", False, True),
+    ],
+)
+def test_previews_and_help_are_not_landings(monkeypatch, tree_sitter, command, commits, pushes):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    assert shell_parse.has_git_commit_command(command) is commits
+    assert shell_parse.has_git_push_command(command) is pushes
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ("gh pr create --fill && gh pr checks --watch", True),
+        ("cat > b.md <<'EOF'\ntext\nEOF\ngh pr create --title t --body-file b.md", True),
+        ("bash scripts/safe-pr-create.sh --title t", True),
+        ("gh pr create --help", False),
+        ("grep -rn 'gh pr create' docs/", False),
+        ("cat > t.sh <<'EOF'\ngh pr create --fill\nEOF", False),
+    ],
+)
+def test_runs_pr_create(command, expected):
+    if not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    assert shell_parse.runs_pr_create(command) is expected
+
+
+@pytest.mark.parametrize("redirect", ["2>&1 | tail -3", ">/dev/null", "2>&1"])
+def test_push_destination_is_never_a_redirect(monkeypatch, redirect):
+    import gptme_sessions.shell_parse as shell_parse
+
+    if shell_parse._TREE_SITTER_AVAILABLE:
+        assert shell_parse.git_push_destination(f"git push -q {redirect}") == ""
+        assert shell_parse.git_push_destination(f"git push -q origin main {redirect}") == "origin"
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", False)
+    assert shell_parse.git_push_destination(f"git push -q {redirect}") is None
+
+
+@pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
+@pytest.mark.parametrize(
+    "arguments, expected",
+    [
+        ("", []),
+        ("-q origin main", ["main"]),
+        ("-qu 'origin' \"main\"", ["main"]),
+        ("-fq --force-with-lease=main origin HEAD:main", ["HEAD:main"]),
+        ("-q -o ci.skip origin main", ["main"]),
+        ("-qo ci.skip origin main", ["main"]),
+        ("-qoci.skip origin main", ["main"]),
+        ("-q '--push-option' ci.skip origin main", ["main"]),
+        ("-q --push-option=ci.skip origin main", ["main"]),
+        ("-q -- origin main", ["main"]),
+        # Not a plain branch update, however it is written.
+        ("-q origin --tags", None),
+        ("-q origin '--tags'", None),
+        ('-q origin "--tags"', None),
+        ("-q origin \\--tags", None),
+        ("-q origin --tag", None),
+        ("-q origin '--delete' main", None),
+        ("-qd origin main", None),
+        ("-q origin '-d' main", None),
+        ("-q --mirror origin", None),
+        ("-q origin ':main'", None),
+    ],
+)
+def test_push_refspecs_only_for_plain_branch_updates(arguments, expected):
+    command = f"git push {arguments}"
+    assert shell_parse.git_push_refspecs(command) == expected
+    assert shell_parse.git_push_destination(command) == ("origin" if arguments else "")
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_abbreviated_preview_flags_land_nothing(monkeypatch, tree_sitter):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    assert not has_git_push_command("git push --dry origin main")
+    assert not has_git_commit_command("git commit --dry-r")
+    assert has_git_commit_command("git commit -m --dry")
+    assert has_git_push_command("git push --del origin old")
+
+
+@pytest.mark.parametrize("shell", ["bash", "sh", "zsh", "dash", "/bin/ksh"])
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    assert shell_parse.runs_pr_create(f"{shell} -c 'gh pr create --fill'")
+    assert not shell_parse.runs_pr_create(f"{shell} -c 'gh pr create --help'")
