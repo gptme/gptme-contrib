@@ -95,6 +95,11 @@ CACHEABLE_STATES = {"already-reviewed", "awaiting-initial-review"}
 # review that repo, so the PR stays "awaiting-initial-review" and every run would ask
 # again, ~0.3 CPU-s each, for the same refusal. Anything else, or any failure, is
 # never remembered.
+# ``BACKOFF:`` is safe here only because the memo is recorded solely for
+# ``awaiting-initial-review`` PRs: the helper's initial-review path (lifetime cap,
+# trigger already attempted, or in flight and then attempted) never lifts by waiting.
+# Its re-review ``BACKOFF:`` (cap since the last review) can lift with time, but that
+# path serves ``needs-re-review``/``stale`` PRs, which are never memoised.
 TRIGGER_NOOP_MARKERS = ("Not triggering again", "BACKOFF:")
 # Bound how long a cached answer can stand in for the helper, whatever the PR does.
 STATUS_CACHE_TTL_SECONDS = 6 * 3600
