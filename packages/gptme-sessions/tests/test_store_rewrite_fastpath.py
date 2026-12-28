@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 import gptme_session_records.store as store_mod
 from gptme_sessions.record import SessionRecord
@@ -50,6 +54,49 @@ def test_rewrite_single_record_skips_parsing_untouched_rows(
     assert [r.session_id for r in reloaded] == [f"sess-{i:04d}" for i in range(10)]
     assert reloaded[-1].outcome == "noop"
     assert all(r.outcome == "productive" for r in reloaded[:-1])
+
+
+@pytest.mark.parametrize("session_id", [123, True, 1.5])
+def test_rewrite_loaded_non_string_id(tmp_path: Path, session_id: Any) -> None:
+    """Legacy truthy non-string IDs decline the optimization, not the rewrite."""
+    store = SessionStore(sessions_dir=tmp_path, sessions_file="session-records.jsonl")
+    store.path.write_text(json.dumps({"session_id": session_id, "outcome": "stale"}) + "\n")
+
+    records = store.load_all()
+    assert records[0].session_id == session_id
+    records[0].outcome = "productive"
+    store.rewrite(records)
+
+    rows = [json.loads(line) for line in store.path.read_text().splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["session_id"] == session_id
+    assert rows[0]["outcome"] == "productive"
+
+
+@pytest.mark.parametrize("fast_path", [False, True])
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        b'{"session_id":"other","outcome":}\n',
+        b'  {"session_id":"other","outcome":}\r\n',
+        b'{"session_id":"other","outcome":"truncated',
+        b'{"session_id":"other","outcome":"bad\xff"}\n',
+    ],
+)
+def test_rewrite_preserves_malformed_rows_in_both_paths(
+    tmp_path: Path, monkeypatch: Any, fast_path: bool, malformed: bytes
+) -> None:
+    """Malformed rows are retained verbatim on both paths, not repaired or dropped."""
+    if not fast_path:
+        monkeypatch.setattr(store_mod, "_FAST_ROW_ID_RE", re.compile(r"(?!)"))
+    store = SessionStore(sessions_dir=tmp_path, sessions_file="session-records.jsonl")
+    store.path.write_bytes(b'{"session_id":"target","outcome":"stale"}\n' + malformed)
+
+    store.rewrite([SessionRecord(session_id="target", outcome="productive")])
+
+    first, rest = store.path.read_bytes().split(b"\n", 1)
+    assert json.loads(first)["outcome"] == "productive"
+    assert rest == (malformed if malformed.endswith(b"\n") else malformed + b"\n")
 
 
 def test_rewrite_fast_path_still_persists_ids_for_idless_rows(tmp_path: Path) -> None:

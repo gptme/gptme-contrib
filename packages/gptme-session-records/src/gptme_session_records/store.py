@@ -658,9 +658,12 @@ class SessionStore:
             # Fast path for small upserts (e.g. single-record grade updates):
             # untouched rows that cannot match any target session_id and are
             # not id-less pass through verbatim without JSON decode/encode.
+            # This is not JSON validation: the fallback below also preserves
+            # malformed/undecodable rows verbatim rather than dropping them.
             fast_target_ids: tuple[str, ...] = ()
             if 0 < len(by_id) <= 64 and all(
-                tid
+                isinstance(tid, str)
+                and tid
                 and tid.isascii()
                 and '"' not in tid
                 and "\\" not in tid
