@@ -13,7 +13,9 @@ import pytest
 
 
 from gptme_agent_events import Follower
+from gptme_sessions import shell_parse
 from gptme_agent_events.event import AgentEvent
+from gptme_agent_events.extractors import landing_detail
 from gptme_agent_events.gitwatch import GitWatcher
 
 NOW = 1_794_484_800.0  # 2026-11-12T12:00:00Z
@@ -1019,6 +1021,40 @@ def test_push_that_went_elsewhere_does_not_use_up_a_receipt(repo, detail):
         tool="Bash",
         detail={"dir": str(repo), **detail},
     )
+    f._with_git([shell], False)
+    now[0] += 6
+    assert f._with_git([], False) == [shell]
+
+
+@pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
+def test_quiet_push_in_a_single_branch_clone_is_not_a_late_report_of_another_branch(repo):
+    """`git push -q origin feature` leaves no receipt, so it must not use up main's."""
+    now = [100.0]
+    git(
+        "config",
+        "--replace-all",
+        "remote.origin.fetch",
+        "+refs/heads/main:refs/remotes/origin/main",
+        cwd=repo,
+    )
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "c", None)
+    git("push", "-q", "origin", "main", cwd=repo)
+    f._with_git([], True)
+    now[0] += 6
+    f._with_git([], True)
+    git("checkout", "-q", "-b", "feature", cwd=repo)
+    shell = AgentEvent(
+        kind="push",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail=landing_detail("push", "git push -q origin feature", str(repo), ""),
+    )
+    assert shell.detail["ref"] == ""
     f._with_git([shell], False)
     now[0] += 6
     assert f._with_git([], False) == [shell]

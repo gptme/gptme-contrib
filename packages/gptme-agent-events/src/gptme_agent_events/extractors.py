@@ -138,7 +138,15 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
             if remote and not _updates_branches_only(directory, command or ""):
                 remote = None  # tags and deletions leave no reflog entry to pair with
             if remote:
-                detail["remote"] = remote
+                refs = _quiet_push_refs(directory, remote, git_push_refspecs(command or ""))
+                if refs is None:
+                    detail["remote"] = remote  # branch unknown: pair by remote
+                elif len(refs) == 1:
+                    detail["ref"] = refs[0]
+                elif refs:
+                    detail["refs"] = " ".join(refs)
+                else:
+                    detail["ref"] = ""  # no tracking ref moves, so no reflog to pair with
             elif remote is not None:
                 detail["ref"] = ""
     return detail
@@ -198,6 +206,66 @@ def _updates_branches_only(directory: str, command: str) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return True
+
+
+def _quiet_push_refs(directory: str, remote: str, specs: list[str] | None) -> list[str] | None:
+    """The remote-tracking refs a quiet push to ``remote`` moves.
+
+    Only a ref that the remote's fetch refspec maps gets updated (and logged):
+    a single-branch clone tracks one branch, so pushing another leaves no
+    receipt and the result is empty. None when the branches cannot be told.
+    """
+    git = ["git", "-C", directory]
+    run = partial(subprocess.run, capture_output=True, text=True, timeout=5)
+    try:
+        if not specs:
+            # git's default: the upstream's tracking ref, which exists only when tracked.
+            push = run([*git, "rev-parse", "--abbrev-ref", "@{push}"])
+            upstream = push.stdout.strip()
+            return (
+                [upstream] if push.returncode == 0 and upstream.startswith(f"{remote}/") else None
+            )
+        branches = []
+        for spec in specs:
+            src, _, dst = spec.lstrip("+").partition(":")
+            branch = (dst or src).removeprefix("refs/heads/")
+            if branch == "HEAD":
+                head = run([*git, "symbolic-ref", "-q", "--short", "HEAD"])
+                branch = head.stdout.strip() if head.returncode == 0 else ""
+            if not branch or branch.startswith("refs/"):
+                return None
+            branches.append(branch)
+        # Exit 1 is "no such key": a remote without fetch refspecs tracks nothing.
+        fetch = run([*git, "config", "--get-all", f"remote.{remote}.fetch"])
+        if fetch.returncode not in (0, 1):
+            return None
+        refs = {
+            ref
+            for branch in branches
+            if (ref := _tracking_ref(fetch.stdout.splitlines(), f"refs/heads/{branch}"))
+        }
+        return sorted(refs)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _tracking_ref(fetch_specs: list[str], head: str) -> str | None:
+    """Where the first fetch refspec matching ``head`` stores it, under refs/remotes/."""
+    for spec in fetch_specs:
+        src, _, dst = spec.lstrip("+").partition(":")
+        if not dst:
+            continue
+        before, star, after = src.partition("*")
+        if star:
+            if not (head.startswith(before) and head.endswith(after)):
+                continue
+            if len(head) < len(before) + len(after):
+                continue
+            dst = dst.replace("*", head[len(before) : len(head) - len(after)], 1)
+        elif src != head:
+            continue
+        return dst.removeprefix("refs/remotes/") if dst.startswith("refs/remotes/") else None
+    return None
 
 
 def _push_remote(directory: str, destination: str | None) -> str | None:

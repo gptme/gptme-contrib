@@ -151,15 +151,15 @@ def test_quiet_push_says_where_it_went(tmp_path, monkeypatch):
     git("remote", "add", "origin", url)
     assert where("git push -q https://example.com/other.git main") == {"ref": ""}
     assert where("git push -q -o ci.skip 'https://u:p@example.com/other.git' main") == {"ref": ""}
-    assert where("git push -q origin main") == {"remote": "origin"}
-    assert where(f"git push -q {url} main") == {"remote": "origin"}
+    assert where("git push -q origin main") == {"ref": "origin/main"}
+    assert where(f"git push -q {url} main") == {"ref": "origin/main"}
     for unknown in ('git push -q "$URL" main', "git push -q --repo=x", "git push -q"):
         assert where(unknown) == {}, unknown
 
     git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
     git("update-ref", "refs/remotes/origin/main", "HEAD")
     git("branch", "-q", "--set-upstream-to=origin/main")
-    assert where("git push -q") == {"remote": "origin"}
+    assert where("git push -q") == {"ref": "origin/main"}
     # Pushes that write no refs/remotes reflog entry must not be paired with
     # (and so dropped for) an earlier branch push's receipt.
     git("tag", "v1")
@@ -171,8 +171,39 @@ def test_quiet_push_says_where_it_went(tmp_path, monkeypatch):
         "git push -q origin HEAD:refs/for/main",
     ):
         assert where(command) == {}, command
-    assert where("git push -q origin HEAD:main") == {"remote": "origin"}
-    assert where("git push -q origin +main:main") == {"remote": "origin"}
+    assert where("git push -q origin HEAD:main") == {"ref": "origin/main"}
+    assert where("git push -q origin +main:main") == {"ref": "origin/main"}
+    assert where("git push -q origin HEAD") == {"ref": "origin/main"}
+    assert where("git push -q origin main other") == {"refs": "origin/main origin/other"}
+
+
+@pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
+def test_quiet_push_of_an_untracked_branch_leaves_no_receipt(tmp_path, monkeypatch):
+    """A single-branch clone updates no refs/remotes entry for any other branch."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(*args):
+        subprocess.run(["git", "-C", tmp_path, *args], check=True)
+
+    def where(command):
+        detail = landing_detail("push", command, str(tmp_path), "")
+        return {k: v for k, v in detail.items() if k != "dir"}
+
+    subprocess.run(["git", "init", "-q", "-b", "main", tmp_path], check=True)
+    git("remote", "add", "-t", "main", "origin", "https://example.com/o/r.git")
+    git("checkout", "-q", "-b", "feature")
+    assert where("git push -q origin feature") == {"ref": ""}
+    assert where("git push -q origin HEAD") == {"ref": ""}
+    assert where("git push -q origin feature:feature2") == {"ref": ""}
+    assert where("git push -q origin feature:main") == {"ref": "origin/main"}
+    assert where("git push -q origin main feature") == {"ref": "origin/main"}
+    # Wildcard and renamed tracking namespaces map the branch where git stores it.
+    git("config", "--replace-all", "remote.origin.fetch", "+refs/heads/rel/*:refs/remotes/o/r-*")
+    assert where("git push -q origin rel/1") == {"ref": "o/r-1"}
+    assert where("git push -q origin feature") == {"ref": ""}
+    git("config", "--unset-all", "remote.origin.fetch")
+    assert where("git push -q origin feature") == {"ref": ""}
 
 
 def test_pr_url_with_a_rival_is_not_linked():
