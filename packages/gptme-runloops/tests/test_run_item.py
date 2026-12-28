@@ -945,12 +945,15 @@ def test_run_work_file_claim_denied_skips_and_exits_zero(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("mail", [True, False])
+@pytest.mark.parametrize("slot_key", ["", "gptme/gptme-contrib#thread-7"])
 def test_a_denied_claim_does_not_suppress_an_agent_message(
-    tmp_path, cooldown_dir, mail
+    tmp_path, cooldown_dir, monkeypatch, slot_key, mail
 ) -> None:
     """The claim holder never saw the message, so the next cycle must re-send it."""
     types = ["agent_msg_reply", "pr_update"] if mail else ["pr_update"]
-    marker = cooldown_dir / "gptme-gptme-contrib-1234.event"
+    monkeypatch.delenv("PM_SLOT_KEY", raising=False)
+    name = "thread-7" if slot_key else "1234"
+    marker = cooldown_dir / f"gptme-gptme-contrib-{name}.event"
     marker.write_text("fingerprint")
     run_cmd = FakeRunCmd()
     run_cmd.on("work-claim", returncode=1)
@@ -959,6 +962,7 @@ def test_a_denied_claim_does_not_suppress_an_agent_message(
         make_config(tmp_path),
         make_hooks(run_cmd=run_cmd, claim_tool=["fake-coordination"]),
         backend="claude-code",
+        slot_key=slot_key,
     )
     assert rc == 0
     assert run_cmd.find("/fake/run.sh") == []

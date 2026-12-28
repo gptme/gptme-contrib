@@ -3959,7 +3959,9 @@ def run_work_file(
                 if "agent_msg_reply" in item.types:
                     # The claim holder never saw this message. Keep the launch
                     # stamp from suppressing it until the event TTL ends.
-                    clear_slot_event_markers(config, resolve_slot_key(config, item))
+                    clear_slot_event_markers(
+                        config, resolve_slot_key(config, item, fallback=slot_key)
+                    )
                 continue
 
             item_outcome = None
