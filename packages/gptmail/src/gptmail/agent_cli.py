@@ -253,7 +253,12 @@ def _read_body(content: str | None) -> str:
 
 
 def _load_agents(*, warn_missing: bool = True) -> dict[str, dict[str, str]]:
-    """Load the agent registry from ``messages/agents.yaml`` ({} if absent or invalid)."""
+    """Load the agent registry from ``messages/agents.yaml`` ({} if absent or empty).
+
+    Exits 1 when the file is there but unusable: ``{}`` would let ``pull`` report
+    "no new mail" and ``broadcast`` report success. An entry that is not a mapping
+    keeps its name with empty settings, so sending to it is a failed delivery.
+    """
     config_path = _messages_dir() / "agents.yaml"
     try:
         raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
@@ -266,15 +271,13 @@ def _load_agents(*, warn_missing: bool = True) -> dict[str, dict[str, str]]:
             )
         return {}
     except (OSError, yaml.YAMLError, ValueError) as exc:
-        click.echo(f"Warning: invalid agent registry at {config_path}: {exc}", err=True)
-        return {}
+        raise click.ClickException(f"invalid agent registry at {config_path}: {exc}") from exc
     if raw is None:
         return {}
     if not isinstance(raw, dict):
-        click.echo(
-            f"Warning: invalid agent registry at {config_path}: expected a YAML mapping.", err=True
+        raise click.ClickException(
+            f"invalid agent registry at {config_path}: expected a YAML mapping."
         )
-        return {}
     # Normalise keys to lowercase so lookups (which use ``to.lower()``) match
     # registries that use mixed-case agent names like ``Bob``.
     agents: dict[str, dict[str, str]] = {}
@@ -282,10 +285,10 @@ def _load_agents(*, warn_missing: bool = True) -> dict[str, dict[str, str]]:
         if not isinstance(k, str) or not k.strip():
             click.echo(f"Warning: ignoring invalid agent key {k!r} in {config_path}.", err=True)
             continue
-        if not isinstance(v, dict):
-            click.echo(f"Warning: ignoring non-mapping agent {k!r} in {config_path}.", err=True)
-            continue
-        agents[k.strip().lower()] = v
+        if v is not None and not isinstance(v, dict):
+            click.echo(f"Warning: agent {k!r} in {config_path} is not a mapping.", err=True)
+            v = None
+        agents[k.strip().lower()] = v or {}
     return agents
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -15,28 +16,32 @@ from gptmail.transport.agent import AgentTransport
 pytestmark = pytest.mark.usefixtures("clean_agent_scanner")
 
 
+# Files that are there but can't be used as a registry at all.
+BROKEN_FILES = ["peer1: [unclosed\n", "- peer1\n- peer2\n"]
+
+
 @pytest.fixture
 def registry_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Temp workspace with ``messages/`` and no SSH side effects."""
+    """Temp workspace with ``messages/``."""
     messages = tmp_path / "messages"
     (messages / "inbox").mkdir(parents=True)
     (messages / "outbox").mkdir(parents=True)
-    peer_inbox = tmp_path / "peer1" / "messages" / "inbox"
-    peer_inbox.mkdir(parents=True)
-
     monkeypatch.setenv("AGENT_NAME", "selfagent")
     monkeypatch.setattr(agent_cli, "_repo_root", lambda: tmp_path)
+    return tmp_path
+
+
+@pytest.fixture
+def peer_inbox(registry_workspace: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Deliver to a local directory instead of over SSH."""
+    inbox = registry_workspace / "peer1" / "messages" / "inbox"
+    inbox.mkdir(parents=True)
 
     def _local_deliver(_agents: dict[str, dict[str, str]], *, mailbox: str = "default"):
-        def _deliver(local_path: Path, recipient: str) -> bool:
-            if recipient not in _agents:
-                return False
-            return bool(AgentTransport.local_deliver(peer_inbox)(local_path, recipient))
-
-        return _deliver
+        return AgentTransport.local_deliver(inbox)
 
     monkeypatch.setattr(agent_cli, "_ssh_deliver", _local_deliver)
-    return tmp_path
+    return inbox
 
 
 def _write_registry(workspace: Path, content: str) -> Path:
@@ -53,33 +58,32 @@ def _write_registry(workspace: Path, content: str) -> Path:
         "peer1:\n  updated: 2026-02-30\n",
     ],
 )
-def test_load_agents_malformed_yaml_returns_empty_with_warning(
-    registry_workspace: Path, capsys: pytest.CaptureFixture[str], content: str
+def test_load_agents_malformed_yaml_fails_with_message(
+    registry_workspace: Path, content: str
 ) -> None:
-    _write_registry(registry_workspace, content)
+    path = _write_registry(registry_workspace, content)
 
-    assert agent_cli._load_agents() == {}
-    err = capsys.readouterr().err
-    assert "Warning:" in err
-    assert "agents.yaml" in err
+    with pytest.raises(click.ClickException) as excinfo:
+        agent_cli._load_agents()
+    assert excinfo.value.exit_code == 1
+    assert f"invalid agent registry at {path}: " in excinfo.value.message
 
 
-def test_load_agents_invalid_utf8_returns_empty_with_warning(
-    registry_workspace: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_load_agents_invalid_utf8_fails_with_message(registry_workspace: Path) -> None:
     (registry_workspace / "messages" / "agents.yaml").write_bytes(b"\xff\xfe\x00")
 
-    assert agent_cli._load_agents() == {}
-    assert "Warning:" in capsys.readouterr().err
+    with pytest.raises(click.ClickException, match="invalid agent registry"):
+        agent_cli._load_agents()
 
 
-def test_load_agents_unreadable_directory_returns_empty_with_warning(
-    registry_workspace: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("warn_missing", [True, False])
+def test_load_agents_unreadable_path_fails_with_message(
+    registry_workspace: Path, warn_missing: bool
 ) -> None:
     (registry_workspace / "messages" / "agents.yaml").mkdir()
 
-    assert agent_cli._load_agents() == {}
-    assert "Warning:" in capsys.readouterr().err
+    with pytest.raises(click.ClickException, match="invalid agent registry"):
+        agent_cli._load_agents(warn_missing=warn_missing)
 
 
 @pytest.mark.parametrize(
@@ -94,15 +98,14 @@ def test_load_agents_unreadable_directory_returns_empty_with_warning(
         "false\n",
     ],
 )
-def test_load_agents_non_mapping_root_returns_empty_with_warning(
-    registry_workspace: Path, capsys: pytest.CaptureFixture[str], content: str
+def test_load_agents_non_mapping_root_fails_with_message(
+    registry_workspace: Path, content: str
 ) -> None:
     _write_registry(registry_workspace, content)
 
-    assert agent_cli._load_agents() == {}
-    err = capsys.readouterr().err
-    assert "Warning:" in err
-    assert "expected a YAML mapping" in err
+    with pytest.raises(click.ClickException, match="expected a YAML mapping") as excinfo:
+        agent_cli._load_agents()
+    assert excinfo.value.exit_code == 1
 
 
 @pytest.mark.parametrize("content", ["", "# comment only\n", "null\n", "{}\n"])
@@ -137,7 +140,7 @@ def test_load_agents_skips_non_string_and_blank_keys_keeping_valid_entries(
     assert "ignoring invalid agent key" in err
 
 
-def test_load_agents_skips_non_mapping_entries_keeping_valid_entries(
+def test_load_agents_keeps_non_mapping_entries_with_empty_settings(
     registry_workspace: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _write_registry(
@@ -145,16 +148,25 @@ def test_load_agents_skips_non_mapping_entries_keeping_valid_entries(
         (
             "bad_str: ssh://bad\n"
             "bad_list:\n  - a\n  - b\n"
-            "bad_null:\n"
-            "bad_int: 42\n"
+            "bad_false: false\n"
+            "no_settings:\n"
+            "empty_mapping: {}\n"
             "peer1:\n  ssh: peer1@host\n  workspace: /peer1\n"
         ),
     )
 
-    loaded = agent_cli._load_agents()
-    assert loaded == {"peer1": {"ssh": "peer1@host", "workspace": "/peer1"}}
+    assert agent_cli._load_agents() == {
+        "bad_str": {},
+        "bad_list": {},
+        "bad_false": {},
+        "no_settings": {},
+        "empty_mapping": {},
+        "peer1": {"ssh": "peer1@host", "workspace": "/peer1"},
+    }
     err = capsys.readouterr().err
-    assert "ignoring non-mapping agent" in err
+    assert err.count("is not a mapping") == 3
+    for name in ("bad_str", "bad_list", "bad_false"):
+        assert f"Warning: agent '{name}' in " in err
 
 
 def test_load_agents_missing_file_honors_warn_missing(
@@ -167,50 +179,86 @@ def test_load_agents_missing_file_honors_warn_missing(
     assert "no agent registry" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("content", BROKEN_FILES)
 @pytest.mark.parametrize(
-    "content",
+    "args",
     [
-        "peer1: [unclosed\n",
-        "- peer1\n- peer2\n",
-        "123:\n  ssh: num@host\n",
-        "peer1: not-a-mapping\n",
+        ["send", "peer1", "Hello", "body"],
+        ["broadcast", "Hi", "body"],
+        ["pull", "--json"],
+        ["pending"],
+        ["pending", "--for", "peer2", "--fleet", "--json"],
+        ["status"],
+        ["watch", "--once"],
     ],
+    ids=" ".join,
 )
-def test_cli_status_does_not_crash_on_invalid_registry(
-    registry_workspace: Path, content: str
+def test_cli_exits_1_on_broken_registry_file(
+    registry_workspace: Path, args: list[str], content: str
 ) -> None:
+    """A broken file must not read as "no new mail" or as a completed broadcast."""
     _write_registry(registry_workspace, content)
 
-    result = CliRunner().invoke(agent, ["status"])
-    assert result.exit_code == 0, result.output
-    assert result.exception is None
-    assert "Registry: (none)" in result.stdout
-    assert "Warning:" in result.stderr
-
-
-@pytest.mark.parametrize(
-    "content",
-    [
-        "peer1: [unclosed\n",
-        "- peer1\n- peer2\n",
-        "123:\n  ssh: num@host\n",
-        "peer1: not-a-mapping\n",
-    ],
-)
-def test_cli_send_reports_clean_error_on_invalid_registry(
-    registry_workspace: Path, content: str
-) -> None:
-    _write_registry(registry_workspace, content)
-
-    result = CliRunner().invoke(agent, ["send", "peer1", "Hello", "body"])
+    result = CliRunner().invoke(agent, args)
     assert result.exit_code == 1
     assert isinstance(result.exception, SystemExit)
-    assert "unknown agent 'peer1'" in result.stderr
-    assert "Warning:" in result.stderr
+    assert "Error: invalid agent registry at " in result.stderr
+    assert result.stdout == ""
+    assert list((registry_workspace / "messages" / "outbox").iterdir()) == []
+
+
+def test_cli_reply_exits_1_on_broken_registry_file(registry_workspace: Path) -> None:
+    _write_registry(registry_workspace, BROKEN_FILES[0])
+    msg = registry_workspace / "messages" / "inbox" / "20260101-000000-peer1-q.md"
+    msg.write_text(
+        "---\nfrom: peer1\nto: selfagent\ntimestamp: 2026-01-01T00:00:00Z\nsubject: Q\n---\n\nhi\n",
+        encoding="utf-8",
+    )
+    before = msg.read_text(encoding="utf-8")
+
+    result = CliRunner().invoke(agent, ["reply", msg.name, "answer"])
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "Error: invalid agent registry at " in result.stderr
+    # Not stamped as replied, so it is still pending once the file is fixed.
+    assert msg.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize("content", ["peer1:\n", "peer1: not-a-mapping\n"])
+def test_cli_send_and_broadcast_report_failed_delivery_to_peer_without_settings(
+    registry_workspace: Path, content: str
+) -> None:
+    _write_registry(registry_workspace, content)
+
+    send_res = CliRunner().invoke(agent, ["send", "peer1", "Hello", "body"])
+    assert send_res.exit_code == 1
+    assert isinstance(send_res.exception, SystemExit)
+    assert "Sent to" not in send_res.stdout
+
+    broadcast_res = CliRunner().invoke(agent, ["broadcast", "Hi", "body"])
+    assert broadcast_res.exit_code == 1
+    assert isinstance(broadcast_res.exception, SystemExit)
+    assert "Delivery to peer1 FAILED" in broadcast_res.stderr
+    assert "Sent to" not in broadcast_res.stdout
+
+
+@pytest.mark.parametrize("content", ["peer1:\n", "peer1: not-a-mapping\n"])
+def test_cli_pull_and_pending_json_skip_peer_without_settings(
+    registry_workspace: Path, content: str
+) -> None:
+    _write_registry(registry_workspace, content)
+
+    pull_res = CliRunner().invoke(agent, ["pull", "--json"])
+    assert pull_res.exit_code == 0, pull_res.output
+    assert json.loads(pull_res.stdout)["agents_polled"] == []
+
+    pending_res = CliRunner().invoke(agent, ["pending", "--for", "peer2", "--fleet", "--json"])
+    assert pending_res.exit_code == 0, pending_res.output
+    assert json.loads(pending_res.stdout) == []
 
 
 def test_cli_send_succeeds_for_valid_peer_alongside_invalid_entries(
-    registry_workspace: Path,
+    registry_workspace: Path, peer_inbox: Path
 ) -> None:
     _write_registry(
         registry_workspace,
@@ -225,63 +273,4 @@ def test_cli_send_succeeds_for_valid_peer_alongside_invalid_entries(
     assert result.exit_code == 0, result.output
     assert "Sent to peer1: Hello" in result.stdout
     assert "Warning:" in result.stderr
-    assert len(list((registry_workspace / "peer1" / "messages" / "inbox").glob("*.md"))) == 1
-
-
-def test_cli_reply_reports_clean_failure_on_malformed_registry(
-    registry_workspace: Path,
-) -> None:
-    _write_registry(registry_workspace, "peer1: [unclosed\n")
-    msg_name = "20260101-000000-peer1-q.md"
-    (registry_workspace / "messages" / "inbox" / msg_name).write_text(
-        "---\nfrom: peer1\nto: selfagent\ntimestamp: 2026-01-01T00:00:00Z\nsubject: Q\n---\n\nhi\n",
-        encoding="utf-8",
-    )
-
-    result = CliRunner().invoke(agent, ["reply", msg_name, "answer"])
-    assert result.exit_code == 1
-    assert isinstance(result.exception, SystemExit)
-    assert "Warning:" in result.stderr
-
-
-@pytest.mark.parametrize(
-    "content",
-    [
-        "peer1: [unclosed\n",
-        "peer1: not-a-mapping\n",
-        "peer1:\n",
-    ],
-)
-def test_cli_pending_and_pull_keep_json_stdout_clean_on_invalid_registry(
-    registry_workspace: Path, content: str
-) -> None:
-    _write_registry(registry_workspace, content)
-
-    pending_res = CliRunner().invoke(agent, ["pending", "--for", "peer2", "--fleet", "--json"])
-    assert pending_res.exit_code == 0, pending_res.output
-    assert json.loads(pending_res.stdout) == []
-    assert "Warning:" in pending_res.stderr
-
-    pull_res = CliRunner().invoke(agent, ["pull", "--json"])
-    assert pull_res.exit_code == 0, pull_res.output
-    payload = json.loads(pull_res.stdout)
-    assert payload["new_count"] == 0
-    assert payload["agents_polled"] == []
-    assert "Warning:" in pull_res.stderr
-
-
-def test_cli_broadcast_and_watch_do_not_crash_on_malformed_registry(
-    registry_workspace: Path,
-) -> None:
-    _write_registry(registry_workspace, "peer1: [unclosed\n")
-
-    broadcast_res = CliRunner().invoke(agent, ["broadcast", "Hi", "body"])
-    assert broadcast_res.exit_code == 0, broadcast_res.output
-    assert "No other agents in registry." in broadcast_res.stderr
-    assert "Warning:" in broadcast_res.stderr
-
-    watch_res = CliRunner().invoke(agent, ["watch"])
-    assert watch_res.exit_code == 1
-    assert isinstance(watch_res.exception, SystemExit)
-    assert "No SSH-reachable agents to watch." in watch_res.stderr
-    assert "Warning:" in watch_res.stderr
+    assert len(list(peer_inbox.glob("*.md"))) == 1
