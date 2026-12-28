@@ -259,6 +259,7 @@ def call_claude_code(
     max_retries: int = _MAX_RETRIES,
     diagnostic_dir: Path | None = None,
     narrative_key: str | None = None,
+    content_keys: tuple[str, ...] = (),
 ) -> str:
     """
     Call Claude Code CLI with a prompt, retrying on non-zero exit or empty responses.
@@ -280,6 +281,8 @@ def call_claude_code(
             ``narrative_key`` before returning so the caller always finds the
             key it expects; when ``None``, any key from
             ``_SUMMARY_NARRATIVE_KEYS`` is accepted without remapping.
+        content_keys: Caller-specific summary fields accepted in addition to a
+            narrative. Use the same keys as the caller's failed-reply gate.
 
     Returns:
         The response text from Claude Code
@@ -503,7 +506,7 @@ def call_claude_code(
                                 gptme_result[narrative_key] = gptme_result.pop(alt_key)
                                 gptme_response = json.dumps(gptme_result)
                                 break
-                    if _is_summary_reply(gptme_result, narrative_key):
+                    if _is_summary_reply(gptme_result, narrative_key, content_keys):
                         logger.warning(
                             "Claude subscriptions unavailable; gptme fallback produced a summary"
                         )
@@ -620,25 +623,16 @@ def _has_text(value: Any) -> bool:
     return bool(value.strip() if isinstance(value, str) else value)
 
 
-#: Fields whose text makes a reply a summary even without a narrative. The gptme
-#: fallback accepted only narrative keys, so on quota days a reply that carried
-#: the report's structured fields was dropped.
-_SUMMARY_CONTENT_KEYS = (
-    "accomplishments",
-    "top_accomplishments",
-    "milestones",
-    "major_achievements",
-    "highlights",
-    "projects_active",
-    "time_breakdown",
-    "themes",
-)
-
-
-def _is_summary_reply(result: dict[str, Any], narrative_key: str | None) -> bool:
-    """Whether a fallback reply carries a summary, with or without a narrative."""
+def _is_summary_reply(
+    result: dict[str, Any],
+    narrative_key: str | None,
+    content_keys: tuple[str, ...] = (),
+) -> bool:
+    """Accept only a narrative or structured fields the requesting caller uses."""
     keys = (narrative_key,) if narrative_key else _SUMMARY_NARRATIVE_KEYS
-    return any(_has_text(result.get(key)) for key in (*keys, *_SUMMARY_CONTENT_KEYS))
+    return any(isinstance(result.get(key), str) and result[key].strip() for key in keys) or any(
+        _has_text(result.get(key)) for key in content_keys if key not in keys
+    )
 
 
 def _flag_failed_reply(result: dict[str, Any], *content_keys: str) -> None:
@@ -775,7 +769,10 @@ Journal Entry:
 
 Return ONLY the JSON, no additional text."""
 
-    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
+    content_keys = ("narrative", "accomplishments")
+    response = call_claude_code(
+        prompt, timeout=timeout, narrative_key="narrative", content_keys=content_keys
+    )
     if not response:
         logger.warning("CC returned empty for journal summary (%s), using defaults", entry_date)
     result = extract_json_from_response(response)
@@ -796,7 +793,7 @@ Return ONLY the JSON, no additional text."""
         if key not in result:
             result[key] = default
 
-    _flag_failed_reply(result, "narrative", "accomplishments")
+    _flag_failed_reply(result, *content_keys)
 
     return result
 
@@ -892,7 +889,10 @@ Journal Entries ({len(entries)} total):
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
+    content_keys = ("narrative", "accomplishments")
+    response = call_claude_code(
+        prompt, timeout=timeout, narrative_key="narrative", content_keys=content_keys
+    )
     if not response:
         logger.warning("CC returned empty for daily summary (%s), using defaults", target_date)
     result = extract_json_from_response(response)
@@ -914,7 +914,7 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    _flag_failed_reply(result, "narrative", "accomplishments")
+    _flag_failed_reply(result, *content_keys)
 
     return result
 
@@ -1016,7 +1016,10 @@ Daily Summaries:
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
+    content_keys = ("narrative", "top_accomplishments")
+    response = call_claude_code(
+        prompt, timeout=timeout, narrative_key="narrative", content_keys=content_keys
+    )
     if not response:
         logger.warning("CC returned empty for weekly summary (%s), using defaults", week_id)
     result = extract_json_from_response(response)
@@ -1035,7 +1038,7 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    _flag_failed_reply(result, "narrative", "top_accomplishments")
+    _flag_failed_reply(result, *content_keys)
 
     return result
 
@@ -1086,7 +1089,10 @@ Guidelines:
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
+    content_keys = ("narrative", "highlights", "projects_active")
+    response = call_claude_code(
+        prompt, timeout=timeout, narrative_key="narrative", content_keys=content_keys
+    )
     if not response:
         logger.warning(
             "CC returned empty for GitHub summary (%s/%s), using defaults", username, period
@@ -1112,7 +1118,7 @@ Return ONLY the JSON."""
 
     # Structured fields count too: a reply that carries the projects but no
     # narrative is a report, and `_run_human_summary` would otherwise abort it.
-    _flag_failed_reply(result, "narrative", "highlights", "projects_active", "themes")
+    _flag_failed_reply(result, *content_keys)
 
     return result
 
@@ -1155,7 +1161,10 @@ Guidelines:
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
+    content_keys = ("narrative", "highlights", "time_breakdown")
+    response = call_claude_code(
+        prompt, timeout=timeout, narrative_key="narrative", content_keys=content_keys
+    )
     if not response:
         logger.warning(
             "CC returned empty for human day summary (%s/%s), using defaults", username, day
@@ -1175,7 +1184,7 @@ Return ONLY the JSON."""
 
     # The time breakdown is the report for a day; do not refuse it for a missing
     # narrative and lose what `_run_human_summary` would have printed.
-    _flag_failed_reply(result, "narrative", "highlights", "time_breakdown", "themes")
+    _flag_failed_reply(result, *content_keys)
 
     return result
 
@@ -1250,7 +1259,10 @@ Weekly Summaries:
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout, narrative_key="month_narrative")
+    content_keys = ("month_narrative", "major_achievements")
+    response = call_claude_code(
+        prompt, timeout=timeout, narrative_key="month_narrative", content_keys=content_keys
+    )
     if not response:
         logger.warning("CC returned empty for monthly summary (%s), using defaults", month)
     result = extract_json_from_response(response)
@@ -1270,6 +1282,6 @@ Return ONLY the JSON."""
         if key not in result:
             result[key] = default
 
-    _flag_failed_reply(result, "month_narrative", "major_achievements")
+    _flag_failed_reply(result, *content_keys)
 
     return result

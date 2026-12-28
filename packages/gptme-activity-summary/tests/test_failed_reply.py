@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from datetime import date
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -103,13 +105,83 @@ def test_github_reply_with_projects_but_no_narrative_is_not_a_failure(monkeypatc
     assert not result.get("_cc_failed")
 
 
-def test_gptme_fallback_accepts_a_reply_with_only_structured_fields():
-    # On quota days the fallback used to keep a reply only for a narrative key,
-    # dropping the same shape the direct path now accepts.
-    assert cc_backend._is_summary_reply(
-        {"projects_active": [{"repo": "o/r", "description": "shipped it"}]}, "narrative"
+SUMMARY_CALLERS = [
+    (cc_backend.summarize_journal_with_cc, ("entry", "2026-12-22"), {"accomplishments"}),
+    (
+        cc_backend.summarize_daily_with_cc,
+        ([(Path("entry.md"), "entry")], "2026-12-22"),
+        {"accomplishments"},
+    ),
+    (
+        cc_backend.summarize_weekly_with_cc,
+        ([{"date": "2026-12-22"}], "2026-W52"),
+        {"top_accomplishments"},
+    ),
+    (
+        cc_backend.summarize_monthly_with_cc,
+        ([{"week": "2026-W52"}], "2026-12"),
+        {"major_achievements"},
+    ),
+    (
+        cc_backend.summarize_github_activity_with_cc,
+        ("ctx", "someone", "a week"),
+        {"highlights", "projects_active"},
+    ),
+    (
+        cc_backend.summarize_human_day_with_cc,
+        ("ctx", "someone", "2026-12-22"),
+        {"highlights", "time_breakdown"},
+    ),
+]
+STRUCTURED_REPLIES = [
+    {"accomplishments": ["shipped it"]},
+    {"top_accomplishments": ["shipped it"]},
+    {"milestones": ["shipped it"]},
+    {"major_achievements": ["shipped it"]},
+    {"highlights": ["shipped it"]},
+    {"projects_active": [{"repo": "o/r", "description": "shipped it"}]},
+    {"time_breakdown": ["Coding: 3h (gptme)"]},
+    {"themes": ["coding"]},
+    {},
+]
+
+
+@pytest.mark.parametrize("summarizer,args,accepted", SUMMARY_CALLERS)
+@pytest.mark.parametrize("reply", STRUCTURED_REPLIES)
+@pytest.mark.parametrize(
+    "failure,error",
+    [
+        ("You've hit your weekly limit", cc_backend.ClaudeQuotaExhaustedError),
+        ("Failed to authenticate: OAuth session expired", cc_backend.ClaudeAuthExpiredError),
+    ],
+)
+def test_fallback_uses_the_requesting_summarizers_fields(
+    monkeypatch, summarizer, args, accepted, reply, failure, error
+):
+    # Exercise the real caller -> Claude failure -> gptme acceptance -> caller
+    # validation path, not just the acceptance helper in isolation.
+    monkeypatch.delenv("GPTME_CC_FALLBACK_CREDS", raising=False)
+    monkeypatch.delenv("GPTME_CC_CMD_PREFIX", raising=False)
+    monkeypatch.setattr(
+        cc_backend.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess("claude", 1, failure, ""),
     )
-    assert not cc_backend._is_summary_reply({}, "narrative")
+    monkeypatch.setattr(cc_backend, "call_gptme", lambda *a, **k: json.dumps(reply))
+    if accepted.intersection(reply):
+        result = summarizer(*args)
+        assert not result.get("_cc_failed")
+        for field in reply:
+            assert result[field] == reply[field]
+    else:
+        with pytest.raises(error):
+            summarizer(*args)
+
+
+@pytest.mark.parametrize("summarizer,args,accepted", SUMMARY_CALLERS[-2:])
+def test_human_themes_alone_are_not_a_summary(monkeypatch, summarizer, args, accepted):
+    monkeypatch.setattr(cc_backend, "call_claude_code", lambda *a, **k: '{"themes": ["coding"]}')
+    assert summarizer(*args).get("_cc_failed")
 
 
 def test_human_day_reply_with_only_a_time_breakdown_is_not_a_failure(monkeypatch):
