@@ -1,0 +1,204 @@
+{
+ "search-slow": {
+  "why": "grep -r over a home folder for 45 s",
+  "slow_searches": 1,
+  "slow_search_seconds": 45,
+  "minutes_left": null,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 1
+ },
+ "search-fast": {
+  "why": "the same search in 12 s",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": null,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 1
+ },
+ "search-narrow": {
+  "why": "slow, but over one folder of the project",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": null,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 1
+ },
+ "search-in-text": {
+  "why": "a file that only mentions the command",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": null,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 1
+ },
+ "search-moved-to-background": {
+  "why": "moved to the background after 120 s, reported done after 300 s: timed to its real end, counted once",
+  "slow_searches": 1,
+  "slow_search_seconds": 300,
+  "minutes_left": null,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 3
+ },
+ "stop-early": {
+  "why": "ends 30 min before the deadline, last looked at the queue as its last call",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": 30.0,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 2,
+  "queue_checked_late": true
+ },
+ "stop-early-unchecked": {
+  "why": "same, and never looked at the queue",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": 30.0,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 17,
+  "queue_checked_late": false
+ },
+ "stop-on-time": {
+  "why": "ends 10 min before the deadline: not early (the line is 15)",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": 10.0,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 1
+ },
+ "stop-over-midnight": {
+  "why": "ends 23:50 with a 00:10 deadline: 20 min left, not minus 1420",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": 20.0,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 1
+ },
+ "stop-no-deadline": {
+  "why": "no deadline in the prompt: no value, not zero",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": null,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 1
+ },
+ "wait-sleep": {
+  "why": "sleep 60 and then other work, 75 s in all: only the 60 count",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": null,
+  "blocked_seconds": 60,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 1
+ },
+ "wait-sleep-cut-short": {
+  "why": "sleep 300 that ended after 100 s: 100 count",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": null,
+  "blocked_seconds": 100,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 1
+ },
+ "wait-loop": {
+  "why": "a loop that sleeps 30 s a round and runs 300 s: all 300 count, not one round",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": null,
+  "blocked_seconds": 300,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 1
+ },
+ "wait-watch": {
+  "why": "a blocking watch for 200 s",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": null,
+  "blocked_seconds": 200,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 1
+ },
+ "wait-in-background": {
+  "why": "the same loop started in the background doesn't block",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": null,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 2
+ },
+ "fail-flag": {
+  "why": "one error of two calls",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": null,
+  "blocked_seconds": 0,
+  "failed_calls": 1,
+  "auto_compactions": 0,
+  "calls": 2
+ },
+ "fail-exit-code-only": {
+  "why": "a non-zero exit code without the error flag, and an exit code of 0",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": null,
+  "blocked_seconds": 0,
+  "failed_calls": 1,
+  "auto_compactions": 0,
+  "calls": 2
+ },
+ "compact-auto": {
+  "why": "compacted by the harness",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": null,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 1,
+  "calls": 2
+ },
+ "compact-manual": {
+  "why": "compacted by hand: not counted",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": null,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 2
+ },
+ "stop-deadline-midnight": {
+  "why": "deadline 00:00 UTC is a deadline, not 'none'; ends 23:50, 10 min left (the reference script read it as no deadline)",
+  "slow_searches": 0,
+  "slow_search_seconds": 0,
+  "minutes_left": 10.0,
+  "blocked_seconds": 0,
+  "failed_calls": 0,
+  "auto_compactions": 0,
+  "calls": 1
+ }
+}

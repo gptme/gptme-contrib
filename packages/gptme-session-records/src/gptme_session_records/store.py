@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import BinaryIO, TextIO
 
+from .behavior_history import BehaviorHistory
 from .grade_history import GradeHistory
 from .record import ATTEMPT_KINDS, SessionRecord
 
@@ -458,6 +459,10 @@ class SessionStore:
     def grade_history(self) -> GradeHistory:
         """The append-only grade history that sits beside the records file."""
         return GradeHistory(self.sessions_dir)
+
+    def behavior_history(self) -> BehaviorHistory:
+        """The per-session behavior counters that sit beside the records file."""
+        return BehaviorHistory(self.sessions_dir)
 
     def _flush_grade_events(self, records: list[SessionRecord]) -> None:
         """Move queued grades from ``records`` into the grade history."""
