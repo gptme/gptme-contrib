@@ -587,8 +587,8 @@ def test_squash_reports_phantom_deletions_when_the_lock_never_clears(sandbox):
     assert not (sandbox.local / "subject").exists()
 
 
-def _signal_after_first_restore(box: Sandbox, signame: str) -> None:
-    """Signal the materializer right after its first successful restore."""
+def _signal_during_restore(box: Sandbox, signame: str, nth: int = 1) -> None:
+    """Signal the materializer once its nth restore has written the file."""
     real_git = shutil.which("git", path=box.env["PATH"])
     assert real_git is not None
     wrapper_dir = box.root / "git-wrapper"
@@ -599,9 +599,11 @@ def _signal_after_first_restore(box: Sandbox, signame: str) -> None:
         "import os, pathlib, signal, subprocess, sys\n"
         f"rc = subprocess.run([{real_git!r}, *sys.argv[1:]]).returncode\n"
         f"sent = pathlib.Path({str(box.root / 'signal-sent')!r})\n"
-        "if sys.argv[1:2] == ['restore'] and not sent.exists():\n"
-        "    sent.touch()\n"
-        f"    os.kill(os.getppid(), signal.{signame})\n"
+        "if sys.argv[1:2] == ['restore']:\n"
+        "    count = len(sent.read_text()) + 1 if sent.exists() else 1\n"
+        "    sent.write_text('x' * count)\n"
+        f"    if count == {nth}:\n"
+        f"        os.kill(os.getppid(), signal.{signame})\n"
         "sys.exit(rc)\n"
     )
     wrapper.chmod(0o755)
@@ -615,7 +617,7 @@ def test_killed_materialization_leaves_marker_rows(sandbox):
     no marker, and the next commit of one of them reverted the merge.
     """
     _prepare(sandbox, "subject", "file", "updated")
-    _signal_after_first_restore(sandbox, "SIGKILL")
+    _signal_during_restore(sandbox, "SIGKILL")
     sandbox.publish()
     assert (sandbox.root / "signal-sent").exists()
     # "clean-control" sorts first and was restored; "subject" was never reached.
@@ -628,7 +630,7 @@ def test_killed_materialization_leaves_marker_rows(sandbox):
 @pytest.mark.parametrize("signame", ["SIGTERM", "SIGHUP"])
 def test_materialization_finishes_when_the_session_closes(sandbox, signame):
     _prepare(sandbox, "subject", "file", "updated")
-    _signal_after_first_restore(sandbox, signame)
+    _signal_during_restore(sandbox, signame)
     sandbox.publish()
     assert (sandbox.root / "signal-sent").exists()
     assert (sandbox.local / "subject").read_bytes() == b"upstream\n"
@@ -636,8 +638,19 @@ def test_materialization_finishes_when_the_session_closes(sandbox, signame):
     assert not (sandbox.local / ".git" / "gsc-unreconciled.tsv").exists()
 
 
-def test_clean_run_keeps_older_marker_rows(sandbox):
+def test_ctrl_c_clears_the_rows_of_restored_files(sandbox):
     _prepare(sandbox, "subject", "file", "updated")
+    # The file being restored when the signal lands keeps its row; the one before
+    # it ("clean-control") must not.
+    _signal_during_restore(sandbox, "SIGINT", nth=2)
+    sandbox.publish()
+    marker = (sandbox.local / ".git" / "gsc-unreconciled.tsv").read_text()
+    assert [line.split("\t")[0] for line in marker.splitlines()] == ["subject"]
+
+
+@pytest.mark.parametrize("name", ["subject", "subject\nwith newline.txt"])
+def test_clean_run_keeps_only_older_marker_rows(sandbox, name):
+    _prepare(sandbox, name, "file", "updated")
     marker = sandbox.local / ".git" / "gsc-unreconciled.tsv"
     marker.write_text("elsewhere\told\tnew\n")
     sandbox.publish()

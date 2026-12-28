@@ -203,6 +203,7 @@ fetch_trunk_once() {
 materialize_local() {
     local before="$1" after="$2"
 if ! python3 - "$before" "$after" <<'PY'
+import atexit
 import os
 import signal
 import stat
@@ -271,15 +272,18 @@ def drop_marker_rows(roots, before, after):
     marker = os.path.join(os.fsdecode(git("rev-parse", "--git-common-dir")[:-1]),
                           "gsc-unreconciled.tsv")
     suffix = b"\t" + before.encode() + b"\t" + after.encode() + b"\n"
-    done = {root + suffix for root in roots}
     try:
         with open(marker, "rb") as handle:
-            keep = [row for row in handle if row not in done]
-        if not keep:
+            keep = b"\n" + handle.read()
+        # Not line by line: a file name may itself contain a newline.
+        for root in roots:
+            while b"\n" + root + suffix in keep:
+                keep = keep.replace(b"\n" + root + suffix, b"\n")
+        if keep == b"\n":
             os.unlink(marker)
             return
         with open(marker + ".tmp", "wb") as handle:
-            handle.writelines(keep)
+            handle.write(keep[1:])
         os.replace(marker + ".tmp", marker)
     except OSError as error:
         print(f"warning: could not clear reconciled paths: {error}", file=sys.stderr)
@@ -359,7 +363,10 @@ def main():
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, signal.SIG_IGN)
     record_marker(sorted(roots), before, after)
+    # Skipped, failed and unattempted roots keep their rows. At exit, so that Ctrl-C
+    # also clears the rows of the roots it did finish.
     restored = []
+    atexit.register(drop_marker_rows, restored, before, after)
     materialized = skipped = failed = 0
     for root in sorted(roots):
         expected = {path: entry for path, entry in old.items() if within(path, root)}
@@ -413,8 +420,6 @@ def main():
                   file=sys.stderr)
             break
     unattempted = len(roots) - materialized - skipped - failed
-    # Skipped, failed and unattempted roots keep the rows written before the loop.
-    drop_marker_rows(restored, before, after)
     phantoms = phantom_deletions(old, new)
     if phantoms:
         print(f"ERROR: {len(phantoms)} file(s) published to HEAD are missing from both the "
