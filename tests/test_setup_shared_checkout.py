@@ -314,6 +314,7 @@ def test_shared_core_worktree_is_refused_without_mutation(
     assert "Do not restore" in result.stderr
     assert "--no-verify" in result.stderr
     assert "--unset-all core.worktree" in result.stderr
+    assert "uv older than 0.11.8" in result.stderr
     assert config.read_bytes() == before
     assert "ok:" not in result.stdout
 
