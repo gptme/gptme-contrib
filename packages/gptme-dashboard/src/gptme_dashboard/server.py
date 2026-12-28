@@ -245,7 +245,7 @@ def _scan_gptme_logs_basic(ws: Path, days: int = 30) -> list[dict[str, Any]]:
 
         sessions.append(
             {
-                "date": session_dir.name[:10] + "T00:00:00",
+                "date": session_dir.name[:10],  # the folder name has no time
                 "harness": "gptme",
                 "model": "",
                 "category": "",

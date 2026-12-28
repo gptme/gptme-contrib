@@ -92,8 +92,9 @@ def test_readme_is_not_a_summary(tmp_path):
 @pytest.mark.parametrize(
     "timestamp,shown",
     [
-        ("2026-12-28", "2026-12-28"),
-        ("2026-12-28T12:00:00+00:00", "12/28/2026, 7:00:00 AM"),
+        ("2026-12-28", r"2026-12-28"),
+        # The order and separators depend on Node's locale data
+        ("2026-12-28T12:00:00+00:00", r"(?=.*28).*\b0?7:00:00.*"),
         ("", ""),
     ],
 )
@@ -112,4 +113,16 @@ def test_session_time_west_of_utc(timestamp, shown):
         text=True,
         check=True,
     ).stdout
-    assert out.replace("\u202f", " ").strip() == shown
+    assert re.fullmatch(shown, out.strip()), out
+
+
+def test_log_scan_does_not_make_up_a_time(tmp_path):
+    """A gptme log folder's name has only a date."""
+    from gptme_dashboard.server import _scan_gptme_logs_basic
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    session = tmp_path / "logs" / f"{today}-brave-fox"
+    session.mkdir(parents=True)
+    (session / "conversation.jsonl").write_text("{}\n")
+    with patch("gptme_dashboard.server._gptme_logs_dir", return_value=tmp_path / "logs"):
+        assert [s["date"] for s in _scan_gptme_logs_basic(tmp_path)] == [today]
