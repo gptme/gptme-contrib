@@ -81,7 +81,7 @@ def test_doctor_fails_loudly_without_scanner(monkeypatch: pytest.MonkeyPatch) ->
     result = CliRunner().invoke(agent, ["doctor"])
     assert result.exit_code != 0
     assert "redact" in result.output
-    assert "--with" in result.output
+    assert "gptmail[secrets]" in result.output
 
 
 def test_doctor_explains_incompatible_scanner(monkeypatch: pytest.MonkeyPatch) -> None:

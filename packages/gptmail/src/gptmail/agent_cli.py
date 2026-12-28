@@ -1498,17 +1498,15 @@ def doctor() -> None:
     ``agent send`` scans outbound text with ``require_scanner=True`` and refuses
     to deliver without the scanner, so a missing ``redact`` package blocks every
     send. Report it here instead of at the first blocked message: a plain
-    reinstall of the CLI drops the extra requirement (gptme-contrib#2051).
+    reinstall of the CLI without its ``secrets`` extra drops the scanner
+    (gptme-contrib#2051).
     """
     if not _scanner_available():
         raise click.ClickException(
             "Outbound secret scanner unavailable: the `redact` package is missing "
             "or incompatible, so `gptmail agent send` refuses to deliver.\n"
-            "Install it alongside the CLI, e.g.\n"
-            '  uv tool install --force "git+https://github.com/gptme/gptme-contrib'
-            '#subdirectory=packages/gptmail" \\\n'
-            '    --with "gptme-redact @ git+https://github.com/gptme/gptme-contrib'
-            '.git#subdirectory=packages/gptme-redact"\n'
+            "Install the CLI together with it (needs Python 3.11 or newer), e.g.\n"
+            '  uv tool install --force "gptmail[secrets]"\n'
             "PyPI `redact` is an unrelated project; the scanner's distribution is "
             "`gptme-redact`."
         )
