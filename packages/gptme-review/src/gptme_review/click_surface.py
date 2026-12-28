@@ -150,8 +150,8 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
     # That holds for its own run of changed lines, and after a run that leaves a
     # string open on one side only. With both kinds of quotes, one may be text
     # inside the other, so counting doesn't tell.
-    changed = [line for line in lines if _moves_a_string_end(line)]
-    both_kinds = any('"""' in x for x in changed) and any("'''" in x for x in changed)
+    changed = "".join(line for line in lines if line[:1] in ("+", "-"))
+    both_kinds = '"""' in changed and "'''" in changed
     string_moved = both_kinds
     run_string_ends = 0
     removed: list[_Decorator] = []

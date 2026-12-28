@@ -182,13 +182,20 @@ def test_an_edited_or_removed_decorator_is_not_new(lines: list[str]) -> None:
             " def run(json):",
             '+    """Run."""',
         ],
-        # a string that ended below the decorator now ends above it
+        # a string that began in an earlier run of changed lines is gone
         [
             '-"""',
             " x = 1",
             '-@click.option("--json", help="a")',
             '+@click.option("--json", help="b")',
+            " x = 2",
             '-"""',
+        ],
+        [
+            "-'''\"\"\"",
+            " x = 1",
+            '-@click.option("--json", help="a")',
+            '+@click.option("--json", help="b")',
         ],
         # one kind of quotes may be text inside the other
         [
