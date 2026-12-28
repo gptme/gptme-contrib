@@ -1,6 +1,6 @@
 [project]
 name = "gptme-redact"
-version = "0.1.4"
+version = "0.1.5"
 description = "Secret-safe export redactor — layered fail-closed redaction for derived agent content"
 readme = "README.md"
 license = "MIT"
