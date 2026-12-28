@@ -80,3 +80,25 @@ def test_rewrite_fast_path_still_persists_ids_for_idless_rows(tmp_path: Path) ->
     for row in idless:
         assert str(row["session_id"]).startswith("noid-")
         assert row["session_id_derived"] is True
+
+
+def test_rewrite_fast_path_sees_escaped_duplicate_session_id_key(tmp_path: Path) -> None:
+    """A duplicate ``session_id`` key with an escaped target value is still the target.
+
+    ``json.loads`` keeps the last duplicate key, so this row's effective id is
+    ``target``; the raw text never contains that literal, so the substring check
+    alone would keep the stale row next to the upserted one.
+    """
+    import json
+
+    store = SessionStore(sessions_dir=tmp_path, sessions_file="session-records.jsonl")
+    with open(store.path, "w", encoding="utf-8") as f:
+        f.write('{"session_id": "other", "session_id": "tar\\u0067et", "outcome": "stale"}\n')
+
+    updated = SessionRecord(session_id="target", harness="claude-code", model="m")
+    updated.outcome = "productive"
+    store.rewrite([updated])
+
+    rows = [json.loads(line) for line in store.path.read_text().splitlines()]
+    assert [r["session_id"] for r in rows] == ["target"]
+    assert rows[0]["outcome"] == "productive"

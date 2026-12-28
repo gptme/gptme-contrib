@@ -292,6 +292,9 @@ def _line_digest(line: str) -> str:
 # string ``session_id`` (how the store itself writes rows). Anything else, such
 # as a nested ``session_id``, a falsy non-string id, or a different key order,
 # takes the parse path so an id-less row still gets its derived id persisted.
+# A backslash anywhere also takes the parse path: a duplicate ``session_id`` key
+# whose value is JSON-escaped (``"tar\\u0067et"``) decodes to a target id that the
+# substring check cannot see, and the last duplicate key wins in ``json.loads``.
 _FAST_ROW_ID_RE = re.compile(r'\s*\{\s*"session_id"\s*:\s*"[^"\\]+"')
 
 
@@ -677,6 +680,7 @@ class SessionStore:
                         if (
                             fast_target_ids
                             and _FAST_ROW_ID_RE.match(raw)
+                            and "\\" not in raw
                             and '"noid-' not in raw
                             and not any(tid in raw for tid in fast_target_ids)
                         ):
