@@ -832,7 +832,9 @@ async function loadSessionStats() {
     const period = stats.period || {};
     document.getElementById('session-stats-period').textContent = period.days
       ? 'Last ' + period.days + ' days.'
-      : period.oldest ? 'Archived sessions are not included. Oldest session counted: ' + period.oldest + '.' : '';
+      : 'oldest' in period ? 'Archived sessions are not included.'
+        + (period.oldest ? ' Oldest session counted: ' + new Date(period.oldest).toLocaleDateString() + '.' : '')
+      : '';
     show('session-stats');
 
     const models = stats.by_model;

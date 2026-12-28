@@ -38,7 +38,18 @@ def test_totals_without_archives_cover_everything(stats):
 def test_totals_that_leave_out_archives_say_so(store, stats):
     store.rotate(keep_days=30)
     assert stats()["total"] == 2
-    assert stats()["period"] == {"oldest": store.load_all()[0].timestamp[:10]}
+    assert stats()["period"] == {"oldest": store.load_all()[0].timestamp}
+
+
+def test_oldest_session_is_the_earliest_instant(store, stats):
+    from gptme_sessions.record import SessionRecord
+
+    store.rotate(keep_days=30)
+    # Both dates read 2026-12-08, but in UTC the second was on the 7th.
+    for n, when in enumerate(["2026-12-08T01:00:00Z", "2026-12-08T03:00:00+09:00", "bad"]):
+        store.append(SessionRecord(session_id=f"t{n}", model="opus", timestamp=when))
+    with patch.object(type(store), "load_all", return_value=store.load_all()[-3:]):
+        assert stats()["period"] == {"oldest": "2026-12-08T03:00:00+09:00"}
 
 
 def test_day_filter_reads_archives_and_is_named(store, stats):

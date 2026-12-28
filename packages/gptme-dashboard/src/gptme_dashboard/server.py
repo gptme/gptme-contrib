@@ -553,8 +553,8 @@ def create_app(
         """Session totals.
 
         ``period`` says what they cover: ``{"days": N}`` for the last N days,
-        ``{"oldest": "YYYY-MM-DD"}`` when archived sessions are left out (the day
-        of the oldest session counted), or null for every session.
+        ``{"oldest": TIMESTAMP}`` when archived sessions are left out (the time of
+        the oldest session counted), or null for every session.
         """
         ws = Path(app.config["WORKSPACE"])
         try:

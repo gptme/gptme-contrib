@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any
 
 
@@ -49,4 +50,11 @@ def session_period(days: int | None, records: list[Any], store: Any) -> dict[str
         return {"days": days if days > 0 else 30}
     if not store.archive_paths():
         return None
-    return {"oldest": min((r.timestamp[:10] for r in records if r.timestamp), default="")}
+    times = []
+    for record in records:
+        try:
+            time = datetime.fromisoformat(str(record.timestamp).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        times.append(time if time.tzinfo else time.replace(tzinfo=timezone.utc))
+    return {"oldest": min(times).isoformat() if times else None}
