@@ -894,6 +894,8 @@ deadline_pattern = 'Stop by (\d\d):(\d\d) UTC'   # hour and minute; without a ma
 queue_pattern = 'gptodo (?:next|ready|status)'
 ```
 
+After you change a phrase, the next `backfill` counts the older sessions again.
+
 ## Records and storage
 
 Records are append-only JSONL (`session-records.jsonl`, one object per line); `rotate` moves old

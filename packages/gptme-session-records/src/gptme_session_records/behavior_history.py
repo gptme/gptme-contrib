@@ -53,6 +53,8 @@ class BehaviorRow:
     ``None`` when neither the transcript nor the record says."""
     run_type: str | None = None
     harness_version: str | None = None
+    settings: str | None = None
+    """Fingerprint of the agent's own phrases; ``None`` when counted with the defaults."""
 
     def __post_init__(self) -> None:
         if not self.at:
@@ -66,6 +68,7 @@ class BehaviorRow:
         *,
         started_at: str | None = None,
         harness_version: str | None = None,
+        settings: BehaviorSettings | None = None,
     ) -> BehaviorRow:
         """A row whose every counter value names its own version."""
         body = counts.to_dict()
@@ -84,6 +87,7 @@ class BehaviorRow:
             started_at=started_at or record.start_time,
             run_type=record.run_type,
             harness_version=harness_version,
+            settings=settings.fingerprint() if settings else None,
         )
 
     def to_row(self) -> dict[str, Any]:
@@ -98,6 +102,7 @@ class BehaviorRow:
             "started_at": self.started_at,
             "run_type": self.run_type,
             "harness_version": self.harness_version,
+            "settings": self.settings,
         }
 
     @classmethod
@@ -114,6 +119,7 @@ class BehaviorRow:
                 started_at=row.get("started_at"),
                 run_type=row.get("run_type"),
                 harness_version=row.get("harness_version"),
+                settings=row.get("settings"),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -274,6 +280,7 @@ def count_record(
         counts,
         started_at=transcript.started_at,
         harness_version=harness_version(path),
+        settings=settings,
     )
 
 
@@ -297,8 +304,8 @@ def backfill(
     settings: BehaviorSettings | None = None,
     locate: Callable[[SessionRecord], Path | None] = recorded_path,
 ) -> tuple[int, int]:
-    """Count every record without a row, or with one from an older counter version
-    or from before rows had a start time.
+    """Count every record without a row, or with one from an older counter version,
+    from other settings or from before rows had a start time.
 
     Returns ``(written, no_transcript)``, or ``(0, 0)`` when disabled.
     Invalid configuration raises before any rows are counted or written.
@@ -307,17 +314,19 @@ def backfill(
     if not config.enabled:
         return 0, 0
     settings = settings or configured_settings(config)
+    counted_with = settings.fingerprint()
     have = history.current()
     rows: list[BehaviorRow] = []
     missing = 0
     for record in records:
         held = have.get(record.session_id)
-        if held is not None and held.versions == VERSIONS and held.started_at:
+        current = held is not None and held.versions == VERSIONS and held.settings == counted_with
+        if current and held is not None and held.started_at:
             continue
         row = count_record(record, settings, locate)
         if row is None:
             # A row that only lacks a start time stays as it is.
-            if held is None or held.versions != VERSIONS:
+            if not current:
                 missing += 1
         else:
             rows.append(row)

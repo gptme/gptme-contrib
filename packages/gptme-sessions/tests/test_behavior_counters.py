@@ -351,9 +351,17 @@ def test_an_agent_sets_its_own_phrases_and_can_switch_rows_off(
     record = _record("a", transcript)
     row = count_record(record)
     assert row is not None and row.counters["minutes_left"]["minutes"] is None
+    history = BehaviorHistory(tmp_path)
+    assert backfill([record], history) == (1, 0)
     config.write_text("[behavior]\ndeadline_pattern = 'Stop by (\\d\\d)\\.(\\d\\d)Z'\n")
     row = count_record(record)
     assert row is not None and row.counters["minutes_left"]["minutes"] == 30
+    assert backfill([record], history) == (1, 0)  # other phrases: counted again, once
+    assert history.current()["a"].counters["minutes_left"]["minutes"] == 30
+    assert backfill([record], history) == (0, 0)
+    config.write_text("")
+    assert backfill([record], history) == (1, 0)
+    assert history.current()["a"].counters["minutes_left"]["minutes"] is None
 
     store = SessionStore(sessions_dir=tmp_path / "sessions")
     _write_behavior_row(store, record)
