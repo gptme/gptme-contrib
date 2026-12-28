@@ -128,6 +128,7 @@ _OUTLIVED = {
     "claude-code": re.compile(r"moved to the background \(ID: (\w+)\)"),
     "agy": re.compile(r"running as a background task with task id: (\S+)"),
 }
+_ENDED = re.compile(r"(?i)complet|finish|exit|fail|stopp|kill|done")
 _NOTE = re.compile(r"<task-id>(\w+)</task-id>")
 
 
@@ -192,7 +193,7 @@ def slow_searches(
                 if re.search(r"(?<!\w)" + re.escape(k.split("/")[-1]) + r"(?!\w)", said)
             ]:
                 if (
-                    m.role != "assistant"
+                    (m.role != "assistant" and _ENDED.search(said))
                     or "stop" in str(m.tool_name).lower()
                     or "kill" in str(m.tool_name).lower()
                 ):
@@ -306,7 +307,9 @@ def _wait_kind(m: NormalizedMessage) -> str:
         return "poll"
     if i.get("run_in_background") is True or i.get("background") is True:
         return "background"
-    if "write_stdin" in s and (re.search(r'chars:\s*""|chars\\?":\s*\\?""', s) or "chars" not in s):
+    if re.search(r"write_stdin\s*\(", s) and (
+        re.search(r'chars:\s*""|chars\\?":\s*\\?""', s) or "chars" not in s
+    ):
         return "poll"
     if _SLEEP.search(s1):
         return "sleep"
@@ -378,7 +381,21 @@ def blocked_waiting(messages: list[NormalizedMessage]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 4. failed tool calls
 
-_BAD_EXIT = re.compile(r"(?i)(?:exit(?:ed with)? code:? |Exit code )([1-9]\d*)")
+# The harness's own status: a whole line that is nothing but the exit code. Output
+# that quotes one, such as a CI log or a commit title, is not a failed call.
+_BAD_EXIT = re.compile(r"(?i)(?:(?:command |process )?exit(?:ed with)? code:? )[1-9]\d*\.?")
+_BAD_JOB = re.compile(r"(?m)^\*\*Job #\d+\*\* - Finished \(exit code: [1-9]\d*\)")
+
+
+def _reports_failure(body: str) -> bool:
+    lines = body.strip().splitlines()
+    return bool(
+        lines
+        and (
+            any(_BAD_EXIT.fullmatch(line.strip()) for line in (lines[0], lines[-1]))
+            or _BAD_JOB.search(body[:1500])
+        )
+    )
 
 
 def failed_calls(messages: list[NormalizedMessage]) -> dict[str, Any]:
@@ -392,8 +409,7 @@ def failed_calls(messages: list[NormalizedMessage]) -> dict[str, Any]:
         if m.role == "assistant" and m.tool_name:
             calls += 1
         elif m.role == "tool_result":
-            body = str(m.tool_result or m.content or "")
-            failed += bool(m.is_error or _BAD_EXIT.search(body[:1500] + body[-300:]))
+            failed += m.is_error or _reports_failure(str(m.tool_result or m.content or ""))
     return {
         "calls": calls,
         "failed": failed,

@@ -15,6 +15,7 @@ from gptme_session_records.behavior_counters import (
     _sleeps_in_loop,
     blocked_waiting,
     count_transcript,
+    failed_calls,
     minutes_left,
     slow_searches,
 )
@@ -182,15 +183,16 @@ def test_late_queue_look_is_one_of_the_last_calls(calls_after: int, late: bool) 
     assert minutes_left(messages, BehaviorSettings())["queue_checked_late"] is late
 
 
-def test_notice_without_a_time_does_not_end_a_background_search() -> None:
+def test_only_a_timed_completion_ends_a_background_search() -> None:
     def said(role: str, content: str, at: str | None) -> NormalizedMessage:
         return NormalizedMessage(role=role, content=content, timestamp=at, tool_call_id="c0")
 
     messages = [
         _call("find / -name x", 0, "2026-01-01T00:00:00Z"),
         said("tool_result", "moved to the background (ID: b1)", "2026-01-01T00:00:10Z"),
-        said("user", "b1 is running", None),
-        said("user", "b1 has ended", "2026-01-01T00:01:00Z"),
+        said("user", "b1 completed", None),
+        said("user", "b1 is still running", "2026-01-01T00:00:20Z"),
+        said("user", "b1 completed", "2026-01-01T00:01:00Z"),
     ]
     assert slow_searches(messages, "claude-code") == {"count": 1, "seconds": 60}
 
@@ -203,6 +205,32 @@ def test_an_empty_write_stdin_is_a_poll(chars: str, blocked: int) -> None:
         role="tool_result", content="ok", timestamp="2026-01-01T00:00:10Z", tool_call_id="c0"
     )
     assert blocked_waiting([call, result])["seconds"] == blocked
+
+
+def test_a_search_for_write_stdin_is_not_a_poll() -> None:
+    result = NormalizedMessage(
+        role="tool_result", content="ok", timestamp="2026-01-01T00:00:40Z", tool_call_id="c0"
+    )
+    call = _call("grep -rn write_stdin packages/", 0, "2026-01-01T00:00:00Z")
+    assert blocked_waiting([call, result])["seconds"] == 0
+
+
+@pytest.mark.parametrize(
+    ("body", "failed"),
+    [
+        ("Command exited with code 2.\n\nCommand output:\nusage: x", 1),
+        ("Executed code block.\n\n**Job #9** - Finished (exit code: 1) (3.3s)", 1),
+        ("some output\nExit code: 1", 1),
+        ("Command exited with code 0.", 0),
+        ("abc123 fix: handle exit code 2\ndef456 docs: x", 0),
+        ("mypy....Failed\n- hook id: mypy\n- exit code: 1\n\nerror", 0),
+        ("##[error]Process completed with exit code 1.", 0),
+    ],
+)
+def test_only_the_harness_status_marks_a_failed_call(body: str, failed: int) -> None:
+    result = NormalizedMessage(role="tool_result", content=body, timestamp=None, tool_call_id="c0")
+    got = failed_calls([_call("x", 0, "2026-01-01T00:00:00Z"), result])
+    assert got["failed"] == failed
 
 
 def test_controller_and_worker_count_once(tmp_path: Path) -> None:
