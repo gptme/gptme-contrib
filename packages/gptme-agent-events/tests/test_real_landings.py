@@ -152,7 +152,9 @@ def test_quiet_push_says_where_it_went(tmp_path, monkeypatch):
     assert where("git push -q https://example.com/other.git main") == {"ref": ""}
     assert where("git push -q -o ci.skip 'https://u:p@example.com/other.git' main") == {"ref": ""}
     assert where("git push -q origin main") == {"ref": "origin/main"}
-    assert where(f"git push -q {url} main") == {"ref": "origin/main"}
+    # A URL names an anonymous remote: no fetch refspecs, so no refs/remotes entry,
+    # even when a configured remote has the same URL.
+    assert where(f"git push -q {url} main") == {"ref": ""}
     for unknown in ('git push -q "$URL" main', "git push -q --repo=x", "git push -q"):
         assert where(unknown) == {}, unknown
 
@@ -215,7 +217,7 @@ def test_pr_url_with_a_rival_is_not_linked():
 
 
 @pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
-@pytest.mark.parametrize("mode", ["current", "simple", "upstream"])
+@pytest.mark.parametrize("mode", ["current", "simple", "upstream", "tracking"])
 @pytest.mark.parametrize("tracked", [False, True])
 @pytest.mark.parametrize("command", ["git push -q origin", "git push -q"])
 def test_quiet_default_push_without_an_existing_tracking_ref(
@@ -416,4 +418,33 @@ def test_quiet_push_source_without_destination_uses_configured_mapping(
     assert landing_detail("push", command, str(tmp_path), result.stderr) == {
         "dir": str(tmp_path),
         "ref": f"origin/{destination}",
+    }
+
+
+@pytest.mark.skipif(not shell_parse._TREE_SITTER_AVAILABLE, reason="unknown without tree-sitter")
+def test_quiet_push_to_a_remotes_url_moves_no_tracking_ref(tmp_path, monkeypatch):
+    """Git pushes to a URL through an anonymous remote, even if origin has that URL."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", tmp_path, *args], check=True, capture_output=True, text=True
+        )
+
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    git("init", "-q", "-b", "main")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x", "--allow-empty")
+    git("remote", "add", "origin", str(remote))
+    git("push", "-q", "origin", "main")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "y", "--allow-empty")
+    before = git("rev-parse", "refs/remotes/origin/main").stdout
+    command = f"git push -q {remote} main"
+    result = git(*command.split()[1:])
+    assert result.stderr == ""
+    assert git("rev-parse", "refs/remotes/origin/main").stdout == before  # nothing moved
+    assert landing_detail("push", command, str(tmp_path), result.stderr) == {
+        "dir": str(tmp_path),
+        "ref": "",
     }

@@ -229,11 +229,17 @@ def _quiet_push_refs(directory: str, remote: str, specs: list[str] | None) -> li
                 current = run([*git, "symbolic-ref", "-q", "HEAD"])
                 name = current.stdout.strip().removeprefix("refs/heads/")
                 mode = _push_config(directory, "push.default") or "simple"
-                if current.returncode or not name or mode not in ("current", "simple", "upstream"):
+                if (
+                    current.returncode
+                    or not name
+                    or mode not in ("current", "simple", "upstream", "tracking")
+                ):
                     return None
                 upstream_remote = _push_config(directory, f"branch.{name}.remote")
                 destination = name
-                if mode == "upstream" or (mode == "simple" and upstream_remote == remote):
+                if mode in ("upstream", "tracking") or (
+                    mode == "simple" and upstream_remote == remote
+                ):
                     destination = _push_config(directory, f"branch.{name}.merge")
                     if not destination:
                         return None
@@ -312,7 +318,8 @@ def _push_config(directory: str, key: str) -> str:
 def _push_remote(directory: str, destination: str | None) -> str | None:
     """The configured remote a push named ("" for git's default) went to.
 
-    Empty when it is a URL or path that no remote pushes to; None when unknown.
+    Empty when it is a URL or path (git treats it as an anonymous remote, even if
+    a configured remote has the same URL); None when unknown.
     """
     if destination is None:
         return None
@@ -339,10 +346,9 @@ def _push_remote(directory: str, destination: str | None) -> str | None:
             return target if target in remotes else None
     except (OSError, subprocess.SubprocessError):
         return None
-    refs = _push_refs(directory, _without_userinfo(destination), "")
-    if refs is None or len(refs) > 1:
-        return None
-    return refs[0].rstrip("/") if refs else ""
+    # A URL or path builds an anonymous remote with no fetch refspecs, even when
+    # a configured remote has the same URL: such a push moves no refs/remotes ref.
+    return ""
 
 
 def _without_userinfo(url: str) -> str:
