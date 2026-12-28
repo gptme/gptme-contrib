@@ -303,6 +303,20 @@ def test_reply_needs_a_machine_when_the_agent_is_listed_per_host_only(fleet: Fle
     assert "1 message(s) awaiting reply" in fleet.on("bob", "pending").output
 
 
+def test_reply_names_the_missing_machine_entry(fleet: Fleet) -> None:
+    del fleet.registry["erbot"]
+    fleet.write_registry()
+    (fleet.root / "bob/messages/inbox/m.md").write_text(
+        "---\nfrom: erbot\nto: bob\nfrom_host: desktop\nsubject: s\n---\n\nb\n"
+    )
+    result = fleet.on("bob", "reply", "m.md", "answer")
+    assert result.exit_code == 1
+    assert "erbot@desktop" in result.output
+    assert "doesn't say which machine" not in result.output
+    assert not fleet.files("bob", "outbox")
+    assert "1 message(s) awaiting reply" in fleet.on("bob", "pending").output
+
+
 def test_reply_error_prints_a_peers_host_on_one_line(fleet: Fleet) -> None:
     (fleet.root / "laptop/messages/inbox/m.md").write_text(
         '---\nfrom: erbot\nto: erbot\nfrom_host: "x\\n\\e[31mforged"\nsubject: s\n---\n\nb\n'

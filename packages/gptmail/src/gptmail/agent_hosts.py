@@ -13,7 +13,7 @@ from typing import Any
 
 import click
 
-from gptmail.transport.agent import current_host
+from gptmail.transport.agent import current_host, sanitize_single_line
 
 Agents = dict[str, dict[str, str]]
 
@@ -97,14 +97,20 @@ def route(agents: Agents, name: str, host: object) -> tuple[Agents, str | None]:
     return {**agents, name: agents[key]}, _host(host)
 
 
-def require_known_host(agents: Agents, name: str) -> None:
-    """Refuse a send to an agent listed per host only when no host is known."""
+def require_known_host(agents: Agents, name: str, host: object = None) -> None:
+    """Refuse a send to an agent listed per host only when no known host is given."""
     keys = sorted(key for key in agents if key.startswith(f"{name}@"))
-    if keys and name not in agents:
+    if not (keys and name not in agents):
+        return
+    named = sanitize_single_line(_host(host))
+    if named:
         raise click.ClickException(
-            f"the message doesn't say which machine of '{name}' sent it; send to one of "
-            f"{', '.join(keys)} instead."
+            f"no registry entry '{name}@{named}' to reply to. Known hosts: " f"{', '.join(keys)}."
         )
+    raise click.ClickException(
+        f"the message doesn't say which machine of '{name}' sent it; send to one of "
+        f"{', '.join(keys)} instead."
+    )
 
 
 def address_host(agents: Agents, address: str) -> str | None:

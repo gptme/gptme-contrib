@@ -1771,7 +1771,7 @@ def reply(
         recipient = _resolve_alias(agents, recipient)
         # Back to the machine that asked, when the registry has an entry for it.
         agents, host = route(agents, recipient, original.get("from_host"))
-        require_known_host(agents, recipient)
+        require_known_host(agents, recipient, original.get("from_host"))
         # Mail from this machine (a send to one of our own sessions) needs no entry.
         if recipient == _self_name() and not is_own_message(
             {**original, "from": recipient}, recipient
