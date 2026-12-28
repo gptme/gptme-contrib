@@ -899,6 +899,36 @@ Return ONLY the JSON."""
     return result
 
 
+def _format_daily_summary(s: dict[str, Any], heading: str = "###") -> str:
+    """Render a daily summary for a prompt, with decisions, blockers and WIP."""
+    return (
+        f"{heading} {s.get('date', 'Unknown date')}\n"
+        f"Accomplishments: {', '.join(s.get('accomplishments', []))}\n"
+        f"Decisions: {json.dumps(s.get('decisions', []))}\n"
+        f"Blockers: {json.dumps(s.get('blockers', []))}\n"
+        f"Work in progress: {', '.join(s.get('work_in_progress', []))}\n"
+        f"Themes: {', '.join(s.get('themes', []))}\n"
+        f"Key insight: {s.get('key_insight', s.get('narrative', 'N/A'))}"
+    )
+
+
+def _format_weekly_summary(s: dict[str, Any]) -> str:
+    """Render a week for the monthly prompt, from its days if it has no summary yet."""
+    heading = f"### Week {s.get('week', 'Unknown')}"
+    if "daily_summaries" in s:
+        days = [_format_daily_summary(day, "####") for day in s["daily_summaries"]]
+        note = "No weekly summary yet. These are its daily summaries within the month."
+        return "\n\n".join([f"{heading}\n{note}", *days])
+    return (
+        f"{heading}\n"
+        f"Top accomplishments: {', '.join(s.get('top_accomplishments', s.get('milestones', []))[:7])}\n"
+        f"Key decisions: {json.dumps(s.get('key_decisions', []))}\n"
+        f"Themes: {', '.join(s.get('themes', s.get('recurring_themes', [])))}\n"
+        f"Patterns: {', '.join(s.get('patterns', s.get('trends', [])))}\n"
+        f"Narrative: {s.get('narrative', s.get('weekly_insight', 'N/A'))}"
+    )
+
+
 def summarize_weekly_with_cc(
     daily_summaries: list[dict[str, Any]],
     week_id: str,
@@ -926,19 +956,7 @@ def summarize_weekly_with_cc(
             "weekly_insight": "",
         }
 
-    # Format daily summaries with full context (decisions, blockers, WIP — not just accomplishments+themes)
-    summaries_text = "\n\n".join(
-        [
-            f"### {s.get('date', 'Unknown date')}\n"
-            f"Accomplishments: {', '.join(s.get('accomplishments', []))}\n"
-            f"Decisions: {json.dumps(s.get('decisions', []))}\n"
-            f"Blockers: {json.dumps(s.get('blockers', []))}\n"
-            f"Work in progress: {', '.join(s.get('work_in_progress', []))}\n"
-            f"Themes: {', '.join(s.get('themes', []))}\n"
-            f"Key insight: {s.get('key_insight', s.get('narrative', 'N/A'))}"
-            for s in daily_summaries
-        ]
-    )
+    summaries_text = "\n\n".join(_format_daily_summary(s) for s in daily_summaries)
 
     context_section = ""
     if extra_context:
@@ -1148,7 +1166,8 @@ def summarize_monthly_with_cc(
     Generate a monthly summary from weekly summaries using Claude Code.
 
     Args:
-        weekly_summaries: List of weekly summary dictionaries
+        weekly_summaries: List of weekly summary dictionaries. A week without a
+            summary can be given as ``{"week": ..., "daily_summaries": [...]}``
         month: Month identifier (e.g., "2025-01")
         extra_context: Additional context (GitHub activity, session data) to inject
         timeout: Maximum time to wait for response
@@ -1166,18 +1185,7 @@ def summarize_monthly_with_cc(
             "key_learnings": [],
         }
 
-    # Format weekly summaries with full context (milestones, decisions, trends, patterns)
-    summaries_text = "\n\n".join(
-        [
-            f"### Week {s.get('week', 'Unknown')}\n"
-            f"Top accomplishments: {', '.join(s.get('top_accomplishments', s.get('milestones', []))[:7])}\n"
-            f"Key decisions: {json.dumps(s.get('key_decisions', []))}\n"
-            f"Themes: {', '.join(s.get('themes', s.get('recurring_themes', [])))}\n"
-            f"Patterns: {', '.join(s.get('patterns', s.get('trends', [])))}\n"
-            f"Narrative: {s.get('narrative', s.get('weekly_insight', 'N/A'))}"
-            for s in weekly_summaries
-        ]
-    )
+    summaries_text = "\n\n".join(_format_weekly_summary(s) for s in weekly_summaries)
 
     context_section = ""
     if extra_context:
