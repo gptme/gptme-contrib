@@ -7,6 +7,7 @@ import pytest
 import websockets
 from gptme_voice.realtime import client as client_module
 from gptme_voice.realtime.client import LocalVoiceTest
+from gptme_voice.realtime.local_caller import MAX_CLIENT_CONTEXT_CHARS
 
 
 @pytest.fixture
@@ -50,6 +51,10 @@ def test_server_hangup_ends_the_call_quietly(local_client, capsys):
     assert "Call ended." in out
     assert "Error" not in out
     assert local_client.audio.open.return_value.close.call_count == 2
+
+
+def test_client_and_server_cut_the_note_at_the_same_length():
+    assert client_module.MAX_CLIENT_CONTEXT_CHARS == MAX_CLIENT_CONTEXT_CHARS
 
 
 def test_a_very_long_note_does_not_block_the_call(local_client, capsys):

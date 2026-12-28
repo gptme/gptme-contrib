@@ -29,7 +29,8 @@ except ImportError:
 import click
 import websockets
 
-from gptme_voice.realtime.local_caller import MAX_CLIENT_CONTEXT_CHARS
+# Same as in local_caller.py, not imported: this file also runs as a plain script.
+MAX_CLIENT_CONTEXT_CHARS = 500
 
 
 def _with_context(server_url: str, context: str) -> str:
