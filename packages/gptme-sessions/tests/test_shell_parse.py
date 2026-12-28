@@ -601,3 +601,14 @@ def test_runs_pr_create(command, expected):
     if not shell_parse._TREE_SITTER_AVAILABLE:
         pytest.skip("tree-sitter is not installed")
     assert shell_parse.runs_pr_create(command) is expected
+
+
+@pytest.mark.parametrize("redirect", ["2>&1 | tail -3", ">/dev/null", "2>&1"])
+def test_push_destination_is_never_a_redirect(monkeypatch, redirect):
+    import gptme_sessions.shell_parse as shell_parse
+
+    if shell_parse._TREE_SITTER_AVAILABLE:
+        assert shell_parse.git_push_destination(f"git push -q {redirect}") == ""
+        assert shell_parse.git_push_destination(f"git push -q origin main {redirect}") == "origin"
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", False)
+    assert shell_parse.git_push_destination(f"git push -q {redirect}") is None

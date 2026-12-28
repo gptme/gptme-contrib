@@ -503,9 +503,10 @@ def git_push_destination(cmd: str) -> str | None:
     """The remote or URL that the only ``git push`` in *cmd* names.
 
     Empty when it names none (git's default applies); None when it cannot be
-    told: hidden by a variable, given as ``--repo``, or with several pushes.
+    told: hidden by a variable, given as ``--repo``, with several pushes, or
+    without tree-sitter (the regex fallback takes ``2>&1`` for an argument).
     """
-    pushes = _git_pushes(cmd)
+    pushes = _ts_git_pushes(cmd) if _TREE_SITTER_AVAILABLE else []
     if len(pushes) != 1:
         return None
     words = iter(pushes[0])
