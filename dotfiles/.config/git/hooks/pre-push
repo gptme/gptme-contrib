@@ -18,6 +18,9 @@ _read_hook_conf() {
     # `exit` in a hand-edited conf cannot terminate this hook and skip the
     # guards below it (see pre-commit for the full note).
     local name="$1" var="$2"
+    # A machine without the optional file is normal; don't let `source` print
+    # "No such file or directory" on every run. Other read errors stay visible.
+    [ -e "$HOOK_CONF_DIR/$name" ] || return 1
     local _serialized
     _serialized="$(
         set +e
