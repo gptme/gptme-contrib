@@ -31,6 +31,14 @@ def default_initial_grace(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pr_greptile_trigger, "INITIAL_REVIEW_GRACE_MINUTES", 45)
 
 
+@pytest.fixture(autouse=True)
+def status_cache_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Keep every test off the real cache under the user's home."""
+    path = tmp_path / "status-cache.json"
+    monkeypatch.setenv("GREPTILE_STATUS_CACHE", str(path))
+    return path
+
+
 def test_review_state_for_pr_timeout_returns_error() -> None:
     mock_helper = MagicMock(spec=Path)
     mock_helper.exists.return_value = True
@@ -541,3 +549,196 @@ def test_main_triggers_stale_initial_review(monkeypatch: pytest.MonkeyPatch) -> 
     args = pr_greptile_trigger._parse_args(["--execute"])
     assert pr_greptile_trigger._run(args) == 0
     assert triggered == [2262]
+
+
+# --- status cache ---
+
+
+def _raw_pr(number: int, updated: str = "t1", head: str = "h1") -> dict[str, object]:
+    return {
+        "number": number,
+        "title": "t",
+        "url": "u",
+        "createdAt": None,
+        "updatedAt": updated,
+        "headRefOid": head,
+    }
+
+
+def _run_status(
+    monkeypatch: pytest.MonkeyPatch,
+    prs: list[dict[str, object]],
+    states: dict[int, str],
+    repo: str = "o/r",
+) -> list[int]:
+    """Run --status once; return the PR numbers the helper was asked about."""
+    asked: list[int] = []
+
+    def _state(_repo: str, num: int) -> str:
+        asked.append(num)
+        return states[num]
+
+    monkeypatch.setattr(pr_greptile_trigger, "fetch_prs", lambda r, a: prs)
+    monkeypatch.setattr(pr_greptile_trigger, "review_state_for_pr", _state)
+    args = pr_greptile_trigger._parse_args(
+        ["--status", "--author", "bot", "--repo", repo]
+    )
+    assert pr_greptile_trigger._run(args) == 0
+    return asked
+
+
+def test_settled_unchanged_prs_are_not_asked_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prs = [_raw_pr(1), _raw_pr(2), _raw_pr(3)]
+    states = {1: "already-reviewed", 2: "awaiting-initial-review", 3: "in-progress"}
+    assert _run_status(monkeypatch, prs, states) == [1, 2, 3]
+    # in-progress depends on time and reactions, so it is always re-asked.
+    assert _run_status(monkeypatch, prs, states) == [3]
+
+
+@pytest.mark.parametrize(
+    "changed", [{"updated": "t2"}, {"head": "h2"}], ids=["updated", "head"]
+)
+def test_changed_pr_is_asked_again(
+    monkeypatch: pytest.MonkeyPatch, changed: dict[str, str]
+) -> None:
+    states = {1: "already-reviewed"}
+    assert _run_status(monkeypatch, [_raw_pr(1)], states) == [1]
+    assert _run_status(monkeypatch, [_raw_pr(1, **changed)], states) == [1]
+
+
+@pytest.mark.parametrize("state", ["backoff", "needs-re-review", "stale", "error"])
+def test_time_dependent_states_are_never_cached(
+    monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    states = {1: state}
+    assert _run_status(monkeypatch, [_raw_pr(1)], states) == [1]
+    assert _run_status(monkeypatch, [_raw_pr(1)], states) == [1]
+
+
+def test_cached_answer_expires(
+    monkeypatch: pytest.MonkeyPatch, status_cache_file: Path
+) -> None:
+    states = {1: "already-reviewed"}
+    _run_status(monkeypatch, [_raw_pr(1)], states)
+    data = json.loads(status_cache_file.read_text())
+    data["o/r#1"]["checked_at"] -= pr_greptile_trigger.STATUS_CACHE_TTL_SECONDS + 1
+    status_cache_file.write_text(json.dumps(data))
+    assert _run_status(monkeypatch, [_raw_pr(1)], states) == [1]
+
+
+def test_pr_without_updated_at_or_head_is_not_cached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bare = {"number": 1, "title": "t", "url": "u", "createdAt": None}
+    states = {1: "already-reviewed"}
+    assert _run_status(monkeypatch, [bare], states) == [1]
+    assert _run_status(monkeypatch, [bare], states) == [1]
+
+
+def test_corrupt_cache_reads_as_empty(
+    monkeypatch: pytest.MonkeyPatch, status_cache_file: Path
+) -> None:
+    status_cache_file.write_text("{not json")
+    assert _run_status(monkeypatch, [_raw_pr(1)], {1: "already-reviewed"}) == [1]
+    assert json.loads(status_cache_file.read_text())["o/r#1"]["state"] == (
+        "already-reviewed"
+    )
+
+
+def test_cache_off_asks_every_time(
+    monkeypatch: pytest.MonkeyPatch, status_cache_file: Path
+) -> None:
+    monkeypatch.setenv("GREPTILE_STATUS_CACHE", "off")
+    states = {1: "already-reviewed"}
+    assert _run_status(monkeypatch, [_raw_pr(1)], states) == [1]
+    assert _run_status(monkeypatch, [_raw_pr(1)], states) == [1]
+    assert not status_cache_file.exists()
+
+
+def test_closed_prs_drop_out_and_other_repos_are_kept(
+    monkeypatch: pytest.MonkeyPatch, status_cache_file: Path
+) -> None:
+    states = {1: "already-reviewed", 2: "already-reviewed"}
+    _run_status(monkeypatch, [_raw_pr(1), _raw_pr(2)], states, repo="o/r")
+    _run_status(monkeypatch, [_raw_pr(7)], {7: "already-reviewed"}, repo="o/other")
+    assert set(json.loads(status_cache_file.read_text())) == {
+        "o/r#1",
+        "o/r#2",
+        "o/other#7",
+    }
+    _run_status(monkeypatch, [_raw_pr(2)], states, repo="o/r")
+    assert set(json.loads(status_cache_file.read_text())) == {"o/r#2", "o/other#7"}
+
+
+def test_failed_fetch_keeps_that_repos_entries(
+    monkeypatch: pytest.MonkeyPatch, status_cache_file: Path
+) -> None:
+    _run_status(monkeypatch, [_raw_pr(1)], {1: "already-reviewed"})
+    monkeypatch.setattr(pr_greptile_trigger, "fetch_prs", lambda r, a: None)
+    args = pr_greptile_trigger._parse_args(["--author", "bot", "--repo", "o/r"])
+    assert pr_greptile_trigger._run(args) == 2
+    assert "o/r#1" in json.loads(status_cache_file.read_text())
+
+
+# --- remembered initial-review refusals ---
+
+
+def _execute_once(
+    monkeypatch: pytest.MonkeyPatch,
+    raw: dict[str, object],
+    detail: str,
+    success: bool = True,
+) -> MagicMock:
+    """Run --execute for one old, unreviewed PR; return the trigger mock."""
+    monkeypatch.setattr(pr_greptile_trigger.time, "sleep", lambda s: None)
+    old = dict(raw, createdAt="2026-01-01T00:00:00Z")
+    monkeypatch.setattr(pr_greptile_trigger, "fetch_prs", lambda r, a: [old])
+    monkeypatch.setattr(
+        pr_greptile_trigger,
+        "review_state_for_pr",
+        lambda r, n: "awaiting-initial-review",
+    )
+    trigger = MagicMock(return_value=(success, detail))
+    monkeypatch.setattr(pr_greptile_trigger, "trigger_greptile", trigger)
+    args = pr_greptile_trigger._parse_args(
+        ["--execute", "--author", "bot", "--repo", "o/r"]
+    )
+    pr_greptile_trigger._run(args)
+    return trigger
+
+
+REFUSAL = (
+    "[greptile] Initial-review trigger already attempted on o/r#1. Not triggering again"
+)
+
+
+def test_refused_initial_review_is_not_requested_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _execute_once(monkeypatch, _raw_pr(1), REFUSAL).call_count == 1
+    assert _execute_once(monkeypatch, _raw_pr(1), REFUSAL).call_count == 0
+
+
+def test_refusal_is_forgotten_when_the_pr_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _execute_once(monkeypatch, _raw_pr(1), REFUSAL)
+    assert _execute_once(monkeypatch, _raw_pr(1, updated="t2"), REFUSAL).call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("detail", "success"),
+    [
+        ("[greptile] Initial review triggered.", True),
+        ("[greptile] Could not read PR head. Not triggering.", False),
+        ("", False),
+    ],
+    ids=["posted", "failed", "silent"],
+)
+def test_other_outcomes_are_requested_again(
+    monkeypatch: pytest.MonkeyPatch, detail: str, success: bool
+) -> None:
+    _execute_once(monkeypatch, _raw_pr(1), detail, success)
+    assert _execute_once(monkeypatch, _raw_pr(1), detail, success).call_count == 1
