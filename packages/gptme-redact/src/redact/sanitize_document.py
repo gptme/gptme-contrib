@@ -54,6 +54,8 @@ _FORMULA_REGEX = re.compile(
     + "|".join(re.escape(t) for t in _FORMULA_TRIGGERS)
     + r")"
     + r"(?P<gap>(?:(?<==)[^\S\n]*)?)"
+    # A cell made only of these operators is a decorative rule, not an expression.
+    + r"(?![=+-]+[^\S\n]*(?:\||$))"
     + _FORMULA_TAIL,
     re.MULTILINE,
 )
