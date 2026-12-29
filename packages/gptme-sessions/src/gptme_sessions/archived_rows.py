@@ -47,6 +47,13 @@ UNVERIFIED = "unverified:"
 _LIVE_SUFFIX = "archived_prefix > 0 AND archived_prefix < turn_count AND prune_prefix IS NULL"
 
 
+def is_archived(conn: sqlite3.Connection, path: Path) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sessions WHERE path = ? AND archived_at IS NOT NULL", (str(path),)
+    ).fetchone()
+    return row is not None
+
+
 def _gone(paths: Iterable[str]) -> list[str]:
     return [p for p in paths if not os.path.lexists(p)]
 
@@ -373,11 +380,7 @@ def archive_gone(
     # unchanged, so no re-read would clear the mark. A file that differs from
     # the one indexed keeps the mark: the re-read decides whether it is the same
     # session, and an unrelated one at the same path must not take the rows.
-    # So does one whose read failed: its fingerprint was stored, its session was not.
-    marked = conn.execute(
-        "SELECT path FROM sessions WHERE archived_at IS NOT NULL"
-        " AND path NOT IN (SELECT path FROM files WHERE error IS NOT NULL)"
-    ).fetchall()
+    marked = conn.execute("SELECT path FROM sessions WHERE archived_at IS NOT NULL").fetchall()
     back = [row for row in marked if os.path.lexists(row[0]) and _is_indexed_file(row[0], known)]
     conn.executemany(
         "UPDATE sessions SET archived_at = NULL WHERE path = ? AND archived_prefix = 0", back

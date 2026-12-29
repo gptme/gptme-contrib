@@ -2,10 +2,9 @@
 
 A rebuild beside the live index needs the disk space of two and reads every
 transcript, though most versions change how one harness is read. When every step
-between the two versions says which harnesses it touches
-(:data:`.session_index.INDEX_UPGRADES`), only those sessions are read again, in
-the live index. A run that stops part-way, or a further version deployed
-meanwhile, keeps the sessions already done.
+between the two versions says which harnesses it touches (:data:`UPGRADES`),
+only those sessions are read again, in the live index. A run that stops part-way,
+or a further version deployed meanwhile, keeps the sessions already done.
 
 The stored version stays the old one until the last session is read, so readers
 treat the index as they do any index that waits for a rebuild.
@@ -22,6 +21,10 @@ from pathlib import Path
 from . import archived_rows, session_index
 
 EVERY_HARNESS = "*"
+# Which harnesses' sessions each index version reads again: ``("copilot",)`` names
+# them, ``("*",)`` is all of them. None is a rebuild, for a version that changes a
+# table, or what is stored for harnesses you cannot name.
+UPGRADES: dict[int, tuple[str, ...] | None] = {19: None}
 _TARGET = "upgrading_to"  # meta key: sessions due for this version are listed in upgrade_due
 
 
@@ -38,7 +41,7 @@ def _steps(version: int | None, target: int | None) -> set[str] | None:
         return None
     due: set[str] = set()
     for step in range(version + 1, current + 1):
-        harnesses = session_index.INDEX_UPGRADES.get(step)
+        harnesses = UPGRADES.get(step)
         if harnesses is None:
             return None
         if step > (target or 0):
@@ -57,6 +60,19 @@ def needs_rebuild(path: Path) -> bool:
             return True
 
 
+def _touched(harnesses: Collection[str]) -> tuple[str, tuple[object, ...]]:
+    """SQL condition on ``files f LEFT JOIN sessions s`` for what *harnesses* make due."""
+    if not harnesses:
+        return "0", ()
+    # A file that failed may have no harness, and the new parser may read it.
+    marks = ",".join("?" * len(harnesses))
+    return (
+        "(? OR s.key IS NULL OR f.error IS NOT NULL OR f.refs_error IS NOT NULL"
+        f" OR s.harness IN ({marks}))",
+        (EVERY_HARNESS in harnesses, *harnesses),
+    )
+
+
 def due_share(path: Path) -> float | None:
     """How much of the index at *path* the next ``index`` run reads again for a new
     version, from 0 to 1 by turns. None if it builds a second index instead.
@@ -68,13 +84,16 @@ def due_share(path: Path) -> float | None:
         return None
     with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
         harnesses = _steps(session_index._stored_version(conn), _target(conn)) or set()
+        where, params = _touched(harnesses)
         left = due(conn)
         total = again = 0
-        for source, harness, turns in conn.execute(
-            "SELECT path, harness, turn_count FROM sessions"
+        for source, turns, touched in conn.execute(
+            f"SELECT s.path, s.turn_count, {where}"  # noqa: S608
+            " FROM sessions s LEFT JOIN files f ON f.path = s.path",
+            params,
         ):
             total += turns
-            if EVERY_HARNESS in harnesses or harness in harnesses or source in left:
+            if touched or source in left:
                 again += turns
     return again / total if total else 0.0
 
@@ -89,14 +108,11 @@ def begin(conn: sqlite3.Connection) -> None:
     harnesses = _steps(version, target)
     assert harnesses is not None, "the caller checked needs_rebuild()"
     conn.execute("CREATE TABLE IF NOT EXISTS upgrade_due (path TEXT PRIMARY KEY)")
-    # A file that failed has no harness, and the new parser may read it.
-    marks = ",".join("?" * len(harnesses))
+    where, params = _touched(harnesses)
     conn.execute(
         "INSERT OR IGNORE INTO upgrade_due SELECT f.path FROM files f"  # noqa: S608
-        " LEFT JOIN sessions s ON s.path = f.path"
-        " WHERE ? OR s.key IS NULL OR f.error IS NOT NULL OR f.refs_error IS NOT NULL"
-        f" OR s.harness IN ({marks})",
-        (EVERY_HARNESS in harnesses, *harnesses),
+        f" LEFT JOIN sessions s ON s.path = f.path WHERE {where}",
+        params,
     )
     conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (_TARGET, str(current)))
     conn.commit()

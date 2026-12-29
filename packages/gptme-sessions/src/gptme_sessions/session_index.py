@@ -102,12 +102,7 @@ class IndexRecord(Protocol):
 # 19: retain the archived prefix when a pruned UUID session continues.
 # 20: refs of commands with a heredoc body, and no shell variable stored as a repo.
 INDEX_VERSION = 20
-# Which harnesses' sessions each version reads again, so that an older index is
-# upgraded in place (:mod:`.index_upgrade`) instead of rebuilt, which takes hours
-# and the disk space of a second index. ``("copilot",)`` names them, ``("*",)`` is
-# all of them. None is a rebuild: the version changes a table, or what is stored
-# for harnesses you cannot name. Add an entry with every bump.
-INDEX_UPGRADES: dict[int, tuple[str, ...] | None] = {19: None, 20: None}
+# Add an entry to index_upgrade.UPGRADES with every bump.
 # Oldest version the read commands (search, read, sql, schema, refs) still serve
 # while a rebuild is due or running. They select the columns that 14 added. 15
 # and 16 renumbered turns, so a call scoped to ``sources``, whose caller compares ``seq``
@@ -786,13 +781,7 @@ def _index_file(
             continued_rows.prepare(conn, path, transcript, rendered) if data is None else None
         )
         joined = _carried_join(conn, path, transcript, verified=same_file or data is not None)
-        if (
-            continued is None
-            and joined is None
-            and conn.execute(
-                "SELECT 1 FROM sessions WHERE path = ? AND archived_at IS NOT NULL", (str(path),)
-            ).fetchone()
-        ):
+        if continued is None and joined is None and archived_rows.is_archived(conn, path):
             # An unrelated session now sits at the path of an archived one. The
             # rows may be the only index of a transcript that left the disk, and
             # the path cannot hold both: keep them, and leave this file unread.
@@ -863,6 +852,8 @@ def _index_file(
                     for r in refs
                 ],
             )
+    if error and archived_rows.is_archived(conn, path):
+        return False  # the stored fingerprint is what finds the archived session's bundle
     # Failures are remembered too, so a broken file is retried only when it changes
     # (see _RETRY_PREFIX for the ones that are always retried).
     conn.execute(

@@ -73,7 +73,7 @@ class Env:
     def deploy(self, version: int, *harnesses: str) -> None:
         """Release *version*, whose parser writes its number into every turn."""
         self.monkeypatch.setattr(session_index, "INDEX_VERSION", version)
-        self.monkeypatch.setitem(session_index.INDEX_UPGRADES, version, harnesses or None)
+        self.monkeypatch.setitem(index_upgrade.UPGRADES, version, harnesses or None)
         self.monkeypatch.setattr(
             session_index, "render_turn", lambda m: f"v{version} {self.render(m)}"
         )
@@ -202,7 +202,13 @@ def test_due_share_is_what_the_next_run_reads_again(env: Env) -> None:
     assert index_upgrade.due_share(env.index) == 0
     env.deploy(V + 1, "claude-code")
     assert index_upgrade.due_share(env.index) == 0.5
+    refs_error = "UPDATE files SET refs_error = ? WHERE path = ?"
     with closing(sqlite3.connect(env.index)) as conn:
+        conn.execute(refs_error, ("no such repo", str(env.gptme[0])))
+        conn.commit()
+        assert index_upgrade.due_share(env.index) == 0.75  # tried again too
+        conn.execute(refs_error, (None, str(env.gptme[0])))
+        conn.commit()
         index_upgrade.begin(conn)
         index_upgrade.done(conn, str(env.cc[0]))
         conn.commit()
@@ -237,7 +243,7 @@ def test_a_file_that_failed_is_tried_again_whatever_the_harness(env: Env) -> Non
 
 
 def test_every_version_says_how_older_indexes_reach_it() -> None:
-    assert session_index.INDEX_VERSION in session_index.INDEX_UPGRADES
+    assert session_index.INDEX_VERSION in index_upgrade.UPGRADES
 
 
 def test_unrelated_file_that_failed_at_an_archived_path_does_not_take_its_rows(env: Env) -> None:
@@ -260,4 +266,5 @@ def test_unrelated_file_that_failed_at_an_archived_path_does_not_take_its_rows(e
     env.deploy(V + 1, "gptme")
     env.build(archives=[env.bundles])
 
-    assert any("find the gnu" in t for t in env.texts())
+    assert f"v{V + 1} find the gnu" in env.texts()  # read again from the bundle
+    assert env.build(archives=[env.bundles]).reparsed == 0  # and not on every run
