@@ -1,0 +1,90 @@
+"""repo-status.sh without arguments: which repos it checks, and with which quota."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "github" / "repo-status.sh"
+
+FAKE_GH = """#!/usr/bin/env bash
+case "$1 $2" in
+    "repo list")
+        if [ -n "$GRAPHQL_SPENT" ]; then
+            echo "GraphQL: API rate limit already exceeded" >&2
+            exit 1
+        fi
+        echo '[{"nameWithOwner": "bob/from-graphql", "pushedAt": "2026-01-01T00:00:00Z"}]'
+        exit ;;
+    "run list") echo '[]'; exit ;;
+    "workflow list") echo '[]'; exit ;;
+esac
+filter=.
+for ((i = 1; i <= $#; i++)); do
+    [ "${!i}" = "--jq" ] && { next=$((i + 1)); filter="${!next}"; }
+done
+case "$*" in
+    *orgs/gptme/repos*) jq -r "$filter" "$FIXTURES/org.json" ;;
+    *user/repos*) jq -r "$filter" "$FIXTURES/user.json" ;;
+    *) echo master ;;
+esac
+"""
+
+
+def _repo(name: str, **extra: object) -> dict[str, object]:
+    return {
+        "full_name": name,
+        "owner": {"login": name.split("/")[0]},
+        "archived": False,
+        "fork": False,
+        "pushed_at": "2026-01-01T00:00:00Z",
+        **extra,
+    }
+
+
+ORG = [
+    _repo("gptme/gptme"),
+    _repo("gptme/old", archived=True),
+    _repo("gptme/gptme-ghsa-24qw-3m8f-c6w6"),
+]
+USER = [
+    _repo("Bob/private-one", private=True),
+    _repo("Bob/a-fork", fork=True),
+    _repo("Bob/archived", archived=True),
+    _repo("someone/shared-with-bob"),
+]
+
+
+@pytest.mark.parametrize(
+    ("spent", "personal"), [("", "bob/from-graphql"), ("1", "Bob/private-one")]
+)
+def test_lists_repos_whether_or_not_graphql_has_quota(
+    tmp_path: Path, spent: str, personal: str
+) -> None:
+    gh = tmp_path / "bin" / "gh"
+    gh.parent.mkdir()
+    gh.write_text(FAKE_GH)
+    gh.chmod(0o755)
+    (tmp_path / "org.json").write_text(json.dumps(ORG))
+    (tmp_path / "user.json").write_text(json.dumps(USER))
+    result = subprocess.run(
+        ["bash", str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={
+            "PATH": f"{gh.parent}:{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "XDG_CACHE_HOME": str(tmp_path / "cache"),
+            "GH_USER": "bob",
+            "FIXTURES": str(tmp_path),
+            "GRAPHQL_SPENT": spent,
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    checked = {line.split()[1].rstrip(":") for line in result.stdout.splitlines()[2:]}
+    assert checked == {"gptme/gptme", personal}
