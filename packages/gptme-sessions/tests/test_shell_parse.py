@@ -699,3 +699,35 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
     monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
     assert shell_parse.runs_pr_create(f"{shell} -c 'gh pr create --fill'")
     assert not shell_parse.runs_pr_create(f"{shell} -c 'gh pr create --help'")
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("command", "written"),
+    [
+        # A reply that starts by quoting the reviewer (gptme/gptme-contrib#4161).
+        (
+            "gh pr comment 12 --body \"$(cat <<'EOF'\n> Should this be a list?\n\nYes.\nEOF\n)\"",
+            [],
+        ),
+        ("cat <<'EOF'\n> quoted\nEOF", []),
+        # A write inside text or a script that is only being written.
+        ("cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
+        ("cat > a.md <<EOF\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
+        ("python3 - <<'PY'\ncmd = '''cat > b.md <<X\nhi\nX'''\nPY", []),
+        # A line that only starts with the delimiter does not end the body.
+        ("cat > a.sh <<'E'\nEcho=1\ncat > b.md <<X\nhi\nX\nE", ["a.sh"]),
+        # These do run.
+        ("bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("cat > a.md <<EOF\n$(tee b.md <<X\nhi\nX\n)\nEOF", ["a.md", "b.md"]),
+        ("cat > a.md <<'A'\nx\nA\ncat > b.md <<'B'\ny\nB", ["a.md", "b.md"]),
+        ("cat <<A > a.md; cat <<B > b.md\nx\nA\ny\nB", ["a.md", "b.md"]),
+        # No closing line: not taken for a here-document.
+        ("echo '1 << n'\ncat > b.md <<X\nhi\nX", ["b.md"]),
+    ],
+)
+def test_only_heredocs_that_run_write_files(monkeypatch, tree_sitter, command, written):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    assert sorted(bash_heredoc_write_paths(command)) == written

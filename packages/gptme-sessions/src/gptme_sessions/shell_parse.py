@@ -338,14 +338,14 @@ def _ts_has_gh_pr_create(cmd: str) -> bool:
 # expansions like $(date +%Y-%m-%d) which contain spaces.
 _HEREDOC_WRITE_RES = (
     # cat >> path << or cat > path <<  (unquoted paths without spaces)
-    re.compile(r"\bcat\s*>>?\s*(['\"]?)([^\s'\"<>|;&]+)\1\s*<<"),
+    re.compile(r"\bcat[ \t]*>>?[ \t]*(['\"]?)([^\s'\"<>|;&]+)\1[ \t]*<<"),
     # cat > "quoted path with spaces" << (double or single quoted paths)
-    re.compile(r'\bcat\s*>>?\s*(["\'])([^"\']*?)\1\s*<<'),
+    re.compile(r'\bcat[ \t]*>>?[ \t]*(["\'])([^"\']*?)\1[ \t]*<<'),
     # cat >> "path with $(date) expansion" << (paths ending with known ext)
-    re.compile(r"\bcat\s*>>?\s*(.*?\.(?:md|txt|py|sh|json|yaml|toml))\s+<<"),
+    re.compile(r"\bcat[ \t]*>>?[ \t]*(.*?\.(?:md|txt|py|sh|json|yaml|toml))[ \t]+<<"),
     # cat << 'EOF' >> path  (heredoc then redirect)
-    re.compile(r"\bcat\s+<<-?\s*['\"]?\w+['\"]?\s*>>?\s*(['\"]?)([^\s'\"<>|;&]+)\1"),
-    re.compile(r"\btee\s+(?:-a\s+)?(['\"]?)([^\s'\"<>|;&-][^\s'\"<>|;&]*)\1\s*<<"),
+    re.compile(r"\bcat[ \t]+<<-?[ \t]*['\"]?\w+['\"]?[ \t]*>>?[ \t]*(['\"]?)([^\s'\"<>|;&]+)\1"),
+    re.compile(r"\btee[ \t]+(?:-a[ \t]+)?(['\"]?)([^\s'\"<>|;&-][^\s'\"<>|;&]*)\1[ \t]*<<"),
 )
 
 # Optional git global options before the subcommand. Value-taking options
@@ -459,6 +459,47 @@ def _mask_quoted(cmd: str) -> str:
     return _mask_quoted_with_status(cmd)[0]
 
 
+def _drop_unrun_heredoc_bodies(cmd: str) -> str:
+    """Drop the lines of here-documents that are data, keeping ``<<EOF`` and ``EOF``.
+
+    A comment or a script that is only being written can contain a line such as
+    ``cat > notes.md <<X``, which writes nothing. A body fed to a shell runs, and
+    so do the substitutions in an unquoted one, so those are kept.
+
+    Unlike ``_strip_heredoc_bodies`` this looks inside double quotes, where
+    ``--body "$(cat <<'EOF'`` has its body. A ``<<word`` without a closing line
+    is taken for text.
+    """
+    lines = cmd.split("\n")
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        for m in _HEREDOC_OP_RE.finditer(line):
+            if line[: m.start()].endswith("<"):  # <<< is a here-string
+                continue
+            word = next(g for g in (m.group(2), m.group(3), m.group(5)) if g is not None)
+            end = i
+            while end < len(lines):
+                if (lines[end].lstrip("\t") if m.group(1) else lines[end]) == word:
+                    break
+                end += 1
+            else:
+                continue
+            body = "\n".join(lines[i:end])
+            before = _split_shell_segments(line[: m.start()])[-1]
+            after = _HEREDOC_OP_RE.sub(" ", line[m.end() :])
+            if _shell_reads_stdin(_split_shell_segments(f"{before} {after}")[0]):
+                out.append(_drop_unrun_heredoc_bodies(body))
+            elif m.group(5) is not None and not m.group(4):
+                out.extend(f"$({sub})" for sub in _command_substitutions(body, heredoc=True))
+            out.append(lines[end])
+            i = end + 1
+    return "\n".join(out)
+
+
 def _re_heredoc_write_paths(cmd: str) -> list[str]:
     """Regex fallback: paths written via heredoc."""
     paths: list[str] = []
@@ -543,6 +584,7 @@ def bash_heredoc_write_paths(cmd: str) -> list[str]:
     Excludes /dev/* and /proc/*. All other paths are returned; callers apply
     further filtering (e.g. skip /tmp/ scratch, route /journal/ separately).
     """
+    cmd = _drop_unrun_heredoc_bodies(cmd)
     if _TREE_SITTER_AVAILABLE:
         raw = _ts_heredoc_write_paths(cmd)
         # Supplement with regex: tree-sitter may truncate paths that contain
