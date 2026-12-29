@@ -234,6 +234,8 @@ def test_cli_send_and_broadcast_report_failed_delivery_to_peer_without_settings(
     assert send_res.exit_code == 1
     assert isinstance(send_res.exception, SystemExit)
     assert "Sent to" not in send_res.stdout
+    assert "unknown agent" not in send_res.stderr
+    assert "agent 'peer1' config missing required key(s): ssh" in send_res.stderr
 
     broadcast_res = CliRunner().invoke(agent, ["broadcast", "Hi", "body"])
     assert broadcast_res.exit_code == 1

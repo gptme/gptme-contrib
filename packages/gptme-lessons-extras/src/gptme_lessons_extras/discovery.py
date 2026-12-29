@@ -211,7 +211,8 @@ class LessonDiscovery:
                 if metrics is None:
                     metrics = data.get("lessons", {})
                 return dict(metrics) if isinstance(metrics, dict) else {}
-        except (json.JSONDecodeError, KeyError, OSError):
+        except (ValueError, RecursionError, OSError):
+            # ValueError covers both broken JSON and bytes that are not UTF-8.
             return {}
 
     def _get_lesson_activity_timestamp(
@@ -283,8 +284,8 @@ class LessonDiscovery:
 
         success_rate = _parse_finite_float(lesson_metrics.get("success_rate"), 0.5)
 
-        # Normalize to 0.0-1.0 (success_rate is already 0-1)
-        return success_rate
+        # A value outside 0-1 (a percentage, say) must not outweigh the other scores.
+        return min(1.0, max(0.0, success_rate))
 
     def score_adoption(self, lesson_id: str, metrics: Dict) -> float:
         """Score lesson based on adoption count.
