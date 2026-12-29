@@ -244,16 +244,22 @@ def tree(revision):
     return entries
 
 
-def restore_root(after, root, can_restore):
+def restore_root(after, root, can_restore, interrupted=lambda: False):
     """git restore one root, waiting out sibling index.lock holders.
 
     A sibling `git status`/`git add` holds .git/index.lock for short windows. One
     unretried attempt used to abort the whole materialization and leave every
     upstream-added file staged-deleted (2026-11-24 15:23Z, 7 task files).
+
+    INTERRUPTED reports a deferred Ctrl-C. Nothing of ROOT is restored before an
+    attempt succeeds, so it is honored before each attempt instead of waiting out
+    the whole retry budget under sustained index.lock contention.
     """
     deadline = time.monotonic() + float(
         os.environ.get("GIT_SAFE_PUSH_MATERIALIZE_BUDGET_SECONDS", "60"))
     while True:
+        if interrupted():
+            raise KeyboardInterrupt
         # A sibling may edit/stage this root while holding index.lock. Never
         # reuse the preservation decision from before the failed attempt.
         if not can_restore():
@@ -336,7 +342,9 @@ def finish_root_before_interrupt():
 
     Git children still receive SIGINT normally. If git itself is interrupted,
     restore_root fails and its row stays pending; if it succeeds, we must append
-    to restored before KeyboardInterrupt can run the atexit settlement.
+    to restored before KeyboardInterrupt can run the atexit settlement. Yields a
+    callable that reports a deferred Ctrl-C, so restore_root can stop between
+    failed attempts.
     """
     interrupted = False
 
@@ -346,7 +354,7 @@ def finish_root_before_interrupt():
 
     previous = signal.signal(signal.SIGINT, defer)
     try:
-        yield
+        yield lambda: interrupted
     finally:
         signal.signal(signal.SIGINT, previous)
         if interrupted:
@@ -462,10 +470,10 @@ def main():
                         or not ancestors_clean or not disk_matches(root, expected))
 
         try:
-            with finish_root_before_interrupt():
+            with finish_root_before_interrupt() as interrupted:
                 # Literal root includes all leaves of a type transition. Unlike
                 # checkout, restore also handles paths deleted from the source tree.
-                if restore_root(after, root, can_restore):
+                if restore_root(after, root, can_restore, interrupted):
                     materialized += 1
                     restored.append(root)
                 else:

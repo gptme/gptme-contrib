@@ -742,6 +742,47 @@ def test_ctrl_c_clears_the_rows_of_restored_files(sandbox, nth):
         assert (sandbox.local / "subject").read_bytes() == b"upstream\n"
 
 
+def test_ctrl_c_stops_between_failed_index_lock_retries(sandbox):
+    """A deferred Ctrl-C must not wait out the retry budget of a failed restore.
+
+    gptme/gptme-contrib#4115: the deferral that records a successful restore before
+    honoring SIGINT enclosed the whole retry loop, so under sustained index.lock
+    contention Ctrl-C waited for GIT_SAFE_PUSH_MATERIALIZE_BUDGET_SECONDS.
+    """
+    _prepare(sandbox, "subject", "file", "updated")
+    # Signal the publisher after its first restore, which fails on the held lock.
+    _signal_parent(sandbox, "SIGINT", nth=1)
+    lock = sandbox.local / ".git" / "index.lock"
+    lock.write_bytes(b"")
+    env = {**sandbox.env, "GIT_SAFE_PUSH_MATERIALIZE_BUDGET_SECONDS": "120"}
+    started = time.monotonic()
+    try:
+        result = subprocess.run(
+            [str(SAFE_PUSH)],
+            cwd=sandbox.local,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    finally:
+        lock.unlink(missing_ok=True)
+    elapsed = time.monotonic() - started
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic  # publication itself succeeded
+    assert elapsed < 30, f"took {elapsed:.1f}s\n{diagnostic}"
+    assert "KeyboardInterrupt" in result.stderr, diagnostic
+    # Stopped before a second attempt; it did not retry until the deadline.
+    assert (sandbox.root / "signal-sent").read_text() == "x", diagnostic
+    # Neither root was restored, so both keep their unreconciled rows.
+    marker = (sandbox.local / ".git" / "gsc-unreconciled.tsv").read_text()
+    assert sorted(line.split("\t")[0] for line in marker.splitlines()) == [
+        "clean-control",
+        "subject",
+    ]
+    assert (sandbox.local / "subject").read_bytes() == b"base\n"
+
+
 @pytest.mark.parametrize("name", ["subject", "subject\nwith newline.txt"])
 def test_clean_run_keeps_only_older_marker_rows(sandbox, name):
     _prepare(sandbox, name, "file", "updated")
