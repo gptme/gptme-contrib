@@ -642,3 +642,35 @@ def test_attached_read_array_destination_invalidates_a_repo(read: str) -> None:
 @pytest.mark.parametrize("executable", ["/usr/bin/gh", "./gh", "command /usr/bin/gh"])
 def test_located_gh_preserves_a_known_repo(executable: str) -> None:
     assert refs(f'R=o/r; {executable} pr view 12 -R "$R"') == [("o/r", 12, "viewed", None)]
+
+
+@pytest.mark.parametrize("substitution", ["$(printf 2)", "`printf 2`", "$(cat suffix.txt)"])
+@pytest.mark.parametrize("quoted", [False, True])
+def test_substituted_assignment_is_not_a_literal_repository(
+    substitution: str, quoted: bool
+) -> None:
+    value = f'"o/r{substitution}"' if quoted else f"o/r{substitution}"
+    assert refs(f'R={value}; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]
+
+
+@pytest.mark.parametrize("value", ["o/rSUBST", "'o/rSUBST'", '"o/rSUBST"'])
+def test_literal_subst_in_a_repository_name_is_preserved(value: str) -> None:
+    assert refs(f'R={value}; gh pr view 12 -R "$R"') == [("o/rsubst", 12, "viewed", None)]
+
+
+def test_dynamic_assignment_does_not_invalidate_an_independent_literal_assignment() -> None:
+    assert refs('R=o/r OUT=$(printf 2); gh pr view 12 -R "$R"') == [("o/r", 12, "viewed", None)]
+
+
+@pytest.mark.parametrize(
+    "builtin", ["mapfile -t", "readarray -t", "mapfile", "readarray", "command mapfile -t"]
+)
+def test_implicit_mapfile_destination_invalidates_a_repository(builtin: str) -> None:
+    assert refs(f'MAPFILE=o/r; {builtin} <<< x/y; gh pr view 12 -R "$MAPFILE"') == [
+        (None, 12, "viewed", None)
+    ]
+
+
+@pytest.mark.parametrize("builtin", ["mapfile -t", "readarray -t"])
+def test_implicit_mapfile_write_preserves_an_unrelated_repository(builtin: str) -> None:
+    assert refs(f'R=o/r; {builtin} <<< x/y; gh pr view 12 -R "$R"') == [("o/r", 12, "viewed", None)]

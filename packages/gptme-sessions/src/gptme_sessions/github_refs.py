@@ -373,10 +373,13 @@ def _times_set(cmd: str, name: str) -> int:
             # matching argument conservatively rather than interpret all options.
             if any(re.fullmatch(rf"{re.escape(name)}(?:\[.*\])?", word) for word in words[1:]):
                 return 2
-    # With no destination read writes REPLY. Conservatively invalidate it for
-    # any read rather than interpreting every builtin option and its argument.
-    if name == "REPLY" and any(
-        _command_words(segment)[:1] == ["read"] for segment in _split_shell_segments(cmd)
+    # With no destination, read writes REPLY and mapfile/readarray write MAPFILE.
+    # Conservatively invalidate those defaults for every call of their builtin.
+    implicit_writers = {"REPLY": {"read"}, "MAPFILE": {"mapfile", "readarray"}}
+    if name in implicit_writers and any(
+        words[0] in implicit_writers[name]
+        for segment in _split_shell_segments(cmd)
+        if (words := _command_words(segment))
     ):
         return 2
     if re.search(
@@ -418,7 +421,9 @@ def _certain_repos(segments: list[str], cmd: str) -> list[dict[str, str]]:
     found: list[dict[str, str]] = []
     compound = False
     for i, segment in enumerate(segments):
-        tokens = _shell_tokens(_mask_substitutions(segment))
+        # A substitution result is unknown, not the literal repository suffix
+        # SUBST. Use a placeholder that cannot pass repository validation.
+        tokens = _shell_tokens(_mask_substitutions(segment, placeholder="$SUBST"))
         compound = compound or not _COMPOUND_WORDS.isdisjoint(tokens)
         # Even ``cd && R=o/r`` may be skipped; a command after a later
         # semicolon/newline can still read the inherited value of R.

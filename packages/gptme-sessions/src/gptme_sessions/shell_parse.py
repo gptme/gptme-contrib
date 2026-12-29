@@ -1359,7 +1359,7 @@ def _shell_tokens(segment: str) -> list[str]:
         return segment.split()
 
 
-def _mask_substitutions(segment: str) -> str:
+def _mask_substitutions(segment: str, *, placeholder: str = "SUBST") -> str:
     """Replace each substitution in the raw segment with one opaque word.
 
     Process substitution (``<(...)``/``>(...)``), command substitution
@@ -1382,7 +1382,7 @@ def _mask_substitutions(segment: str) -> str:
         if quote != "'" and (
             c == "`" or (c in "$<>" and segment[i + 1 : i + 2] == "(" and (c == "$" or not quote))
         ):
-            out.append("/dev/fd/63" if c in "<>" else "SUBST")
+            out.append("/dev/fd/63" if c in "<>" else placeholder)
             i = _subst_end(segment, i)
             continue
         if quote:
