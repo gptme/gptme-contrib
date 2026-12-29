@@ -120,6 +120,54 @@ def _cat_sources(words: list[str]) -> list[str]:
     return [stdin if word == "-" else word for word in sources or ["-"]]
 
 
+def _cat_numbering(words: list[str]) -> str | None:
+    """Line numbering of a cat invocation: ``""`` none, ``"n"`` all lines, ``"b"`` non-blank.
+
+    None for any other option that changes the output (squeezed, ``$``-marked,
+    tab or non-printing display): such output is not modelled.
+    """
+    numbered = non_blank = False
+    for i, word in enumerate(words[1:], 1):
+        if word == "--":
+            break
+        if set(words[i - 1]) <= set("<>|&"):
+            continue  # The operand of a redirect or here-document: ``<<-EOF`` has ``-EOF``.
+        if word.startswith("--"):
+            if word == "--number":
+                numbered = True
+            elif word.startswith("--number-"):
+                non_blank = True
+            else:
+                return None
+        elif word.startswith("-") and word != "-":
+            for flag in word[1:]:
+                if flag == "n":
+                    numbered = True
+                elif flag == "b":
+                    non_blank = True
+                elif flag != "u":
+                    return None
+    return "b" if non_blank else "n" if numbered else ""
+
+
+def number_lines(content: bytes, mode: str) -> bytes:
+    """What ``cat -n`` (mode ``n``) or ``cat -b`` (mode ``b``) prints for one input."""
+    lines = content.split(b"\n")
+    last = lines.pop()
+    terminated = not last
+    if last:
+        lines.append(last)
+    out: list[bytes] = []
+    count = 0
+    for line in lines:
+        if mode == "b" and not line:
+            out.append(line)
+            continue
+        count += 1
+        out.append(b"%6d\t" % count + line)
+    return b"\n".join(out) + (b"\n" if terminated and lines else b"")
+
+
 def reader_sources(words: list[str]) -> list[str]:
     """Inputs of a cat or a bounded head; empty for a head form that is not understood."""
     if words[0].rsplit("/", 1)[-1] == "cat":
@@ -154,8 +202,13 @@ def reader_content(
     args = None if is_cat else _head_args(words)
     if not is_cat and args is None:
         return None
-    if is_cat and any(re.fullmatch(r"-[a-zA-Z]*s[a-zA-Z]*|--s.*", word) for word in words[1:]):
-        return None  # Squeezed blank lines: a later head keeps other lines of the script.
+    numbering = _cat_numbering(words) if is_cat else ""
+    if numbering is None:
+        # Squeezed blank lines, ``$`` marks or shown tabs: a later head keeps other
+        # lines or bytes of the script.
+        return None
+    if numbering and len(reader_sources(words)) != 1:
+        return None  # Numbers go on across inputs, so they are not those of the script's lines.
     content = b""
     for word in reader_sources(words):
         path = os.path.normpath(word)
@@ -169,6 +222,10 @@ def reader_content(
             break
         if len(content) > _MAX_CONTENT:
             return None
+    if numbering:
+        if UNKNOWN in content:
+            return None  # Unknown text has unknown lines, so unknown numbers.
+        content = number_lines(content, numbering)
     return _head_content(args, content) if args else content
 
 
@@ -223,6 +280,28 @@ def track_copies(
         for dest in dests - sources:
             contents.pop(dest, None)
         contents.update(copied_contents(words, contents, sources))
+def invalidate_overwritten(
+    words: list[str], contents: dict[str, bytes], paths: Collection[str]
+) -> None:
+    """Forget what a copy held when cp/mv may overwrite it from a file that is not a known copy.
+
+    Any of the script may then run. The destination can be a directory, so it need
+    not be named: ``cp alias.sh dir`` replaces ``dir/alias.sh``.
+    """
+    operands = [word for word in words[1:] if not word.startswith("-")]
+    known = {os.path.normpath(word) for word in operands[:-1]} & set(paths)
+    for dest in {
+        os.path.normpath(os.path.join(operand, os.path.basename(word)))
+        for operand in operands
+        for word in operands
+    } | {os.path.normpath(word) for word in operands}:
+        if dest not in known:
+            contents.pop(dest, None)
+
+
+def writes_files(masked: str) -> bool:
+    """Whether a segment (quoted text masked) has a redirect, tee, cp or mv."""
+    return bool(re.search(r">|\b(?:tee|cp|mv)\b", masked))
 
 
 def tee_content(words: list[str], known: Mapping[str, bytes], stdin: bytes | None) -> bytes | None:
@@ -231,18 +310,53 @@ def tee_content(words: list[str], known: Mapping[str, bytes], stdin: bytes | Non
     return stdin if input_path == "-" else known.get(os.path.normpath(input_path))
 
 
-def script_prefix_length(content: bytes | None, source: bytes) -> int:
-    """Length of the longest prefix of *source* in *content*; None may hold all of it."""
-    if content is None:
-        return len(source)
-    low, high = 0, len(source)
+def _common_prefix_length(content: bytes, text: bytes) -> int:
+    """Length of the longest prefix of *text* that occurs in *content*."""
+    low, high = 0, len(text)
     while low < high:
         middle = (low + high + 1) // 2
-        if source[:middle] in content:
+        if text[:middle] in content:
             low = middle
         else:
             high = middle - 1
     return low
+
+
+def _unnumbered_length(source: bytes, mode: str, length: int) -> int:
+    """How much of *source* is in the first *length* bytes of its numbered form."""
+    used = consumed = count = 0
+    pieces = source.split(b"\n")
+    for index, line in enumerate(pieces):
+        newline = 1 if index < len(pieces) - 1 else 0
+        if not line and not newline:
+            break
+        number = b"" if mode == "b" and not line else b"%6d\t" % (count + 1)
+        count += bool(number)
+        size = len(number) + len(line) + newline
+        if consumed + size > length:
+            return used + max(0, min(length - consumed - len(number), len(line)))
+        consumed += size
+        used += len(line) + newline
+    return used
+
+
+def script_prefix_length(content: bytes | None, source: bytes) -> int:
+    """Length of the longest prefix of *source* in *content*; None may hold all of it.
+
+    A ``cat -n``/``cat -b`` copy holds the script's lines behind line numbers: the
+    numbered form counts, and a cut inside it keeps the text it contains.
+    """
+    if content is None:
+        return len(source)
+    return max(
+        _common_prefix_length(content, source),
+        *(
+            _unnumbered_length(
+                source, mode, _common_prefix_length(content, number_lines(source, mode))
+            )
+            for mode in ("n", "b")
+        ),
+    )
 
 
 def executed_text(source: bytes, length: int) -> str:
@@ -295,3 +409,18 @@ def reader_copy_paths(
             and words[i - 1] not in ("<", ">", ">>", "<<", "<<-")
         )
     return paths
+
+
+def unclosed_cmd_sub_index(masked: str) -> int | None:
+    """Return the index of the innermost unclosed ``$(`` in *masked*, or None."""
+    stack: list[int] = []
+    i = 0
+    while i < len(masked):
+        if masked.startswith("$(", i):
+            stack.append(i)
+            i += 2
+            continue
+        if masked[i] == ")" and stack:
+            stack.pop()
+        i += 1
+    return stack[-1] if stack else None

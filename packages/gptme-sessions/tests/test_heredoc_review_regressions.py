@@ -552,3 +552,124 @@ def test_head_only_reports_real_heredocs_without_normalizing_paths(
     tmp_path, monkeypatch, tree_sitter, command, written
 ):
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, written)
+
+
+_SCRIPT = "cat > a.sh <<'EOF'\n{}\nEOF\n"
+_WRITES_B = "cat > b.md <<X\nhi\nX"
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("setup", "body", "later", "written"),
+    [
+        # Overwriting a bounded copy from a file that is not a known copy: any of it may run.
+        (
+            "ln -s a.sh alias.sh\n",
+            "# first\n" + _WRITES_B,
+            "head -n 1 a.sh > run.sh; cp alias.sh run.sh; bash run.sh",
+            ["a.sh", "b.md"],
+        ),
+        (
+            "ln -s a.sh alias.sh\n",
+            "# first\n" + _WRITES_B,
+            "head -n 1 a.sh > run.sh; mv alias.sh run.sh; bash run.sh",
+            ["a.sh", "b.md"],
+        ),
+        (
+            "ln -s a.sh alias.sh\nmkdir d\n",
+            "# first\n" + _WRITES_B,
+            "head -n 1 a.sh > d/alias.sh; cp alias.sh d; bash d/alias.sh",
+            ["a.sh", "b.md"],
+        ),
+        (
+            "ln -s a.sh alias.sh\nmkdir d\n",
+            "# first\n" + _WRITES_B,
+            "head -n 1 a.sh > d/alias.sh; cp -t d alias.sh; bash d/alias.sh",
+            ["a.sh", "b.md"],
+        ),
+        # Without the overwrite the bounded copy stays bounded.
+        (
+            "ln -s a.sh alias.sh\n",
+            "# first\n" + _WRITES_B,
+            "head -n 1 a.sh > run.sh; cp alias.sh other.sh; bash run.sh",
+            ["a.sh"],
+        ),
+        (
+            "",
+            "# first\n" + _WRITES_B,
+            "head -n 1 a.sh > run.sh; cp a.sh other.sh; bash run.sh",
+            ["a.sh"],
+        ),
+        # Numbered output is not the script's bytes: a cut can end inside the number.
+        ("", _WRITES_B, "cat -n a.sh | head -c 16 | bash; true", ["a.sh"]),
+        ("", _WRITES_B, "cat -b a.sh | head -c 16 | bash; true", ["a.sh"]),
+        ("", _WRITES_B, "cat -nb a.sh | head -c 16 | bash; true", ["a.sh"]),
+        ("", _WRITES_B, "cat --number a.sh | head -c 16 | bash; true", ["a.sh"]),
+        ("", _WRITES_B, "cat --number-nonblank a.sh | head -c 16 | bash; true", ["a.sh"]),
+        # The numbered line is complete, so its redirect runs (as the command ``1``).
+        ("", _WRITES_B, "cat -n a.sh | head -c 25 | bash; true", ["a.sh", "b.md"]),
+        ("", _WRITES_B, "cat -n a.sh | bash; true", ["a.sh", "b.md"]),
+        ("", "# c\n\n" + _WRITES_B, "cat -b a.sh | head -c 20 | bash; true", ["a.sh"]),
+        # A later reader of a numbered copy.
+        ("", _WRITES_B, "cat -n a.sh > n.sh; head -c 16 n.sh | bash; true", ["a.sh"]),
+        ("", _WRITES_B, "cat -n a.sh > n.sh; bash n.sh; true", ["a.sh", "b.md"]),
+        (
+            "",
+            _WRITES_B,
+            "cat -n a.sh > n.sh; head -n 1 n.sh > m.sh; bash m.sh; true",
+            ["a.sh", "b.md"],
+        ),
+        # Other transformations are not modelled: the whole script may run.
+        ("", _WRITES_B, "cat -E a.sh | head -c 16 | bash; true", ["a.sh", "b.md"]),
+    ],
+)
+def test_copy_overwrites_and_numbered_readers(
+    tmp_path, monkeypatch, tree_sitter, setup, body, later, written
+):
+    command = setup + _SCRIPT.format(body) + later
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, written)
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("later", "written"),
+    [
+        # An unrelated redirect after ``&&`` consumes nothing.
+        ("cat a.sh && echo done > log.txt", ["a.sh"]),
+        ("cat a.sh || echo done > log.txt", ["a.sh"]),
+        ("cat a.sh && echo done | tee log.txt", ["a.sh"]),
+        ("touch log.txt; cat a.sh && cp log.txt other.txt", ["a.sh"]),
+        # A conditional write that mentions the script or a copy of it keeps the whole script.
+        ("cat a.sh > run.sh; false && head -n 1 a.sh > run.sh; bash run.sh", ["a.sh", "b.md"]),
+        (
+            "cat a.sh > r1.sh; cat a.sh > r2.sh; false && head -n 1 r1.sh > r2.sh; bash r2.sh",
+            ["a.sh", "b.md"],
+        ),
+        ("cat a.sh && cat a.sh > run.sh; bash run.sh", ["a.sh", "b.md"]),
+        ("cat a.sh > run.sh && echo done > log.txt; bash run.sh", ["a.sh", "b.md"]),
+    ],
+)
+def test_conditional_write_needs_a_script_consumer(
+    tmp_path, monkeypatch, tree_sitter, later, written
+):
+    command = _SCRIPT.format(_WRITES_B) + later
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, written)
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "later",
+    [
+        # Numbers go on across inputs and the unmodelled options change the bytes: any of
+        # the script may run, which keeps a write that Bash does not make (cheaper than a lost one).
+        "cat -n a.sh a.sh | head -c 16 | bash; true",
+        "cat -n -s a.sh | head -c 16 | bash; true",
+        "cat -T a.sh | head -c 16 | bash; true",
+    ],
+)
+def test_unmodelled_cat_output_keeps_the_write(monkeypatch, tree_sitter, later):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    command = _SCRIPT.format(_WRITES_B) + later
+    assert sorted(shell_parse.bash_heredoc_write_paths(command)) == ["a.sh", "b.md"]

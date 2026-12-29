@@ -35,11 +35,11 @@ from typing import Any
 from .gh_api_args import _gh_api_endpoint as _gh_api_endpoint
 from .gh_api_args import _gh_api_parse as _gh_api_parse
 from .gh_api_args import _gh_api_writes as _gh_api_writes
-from .shell_readers import _shell_tokens as _shell_tokens
 from .shell_readers import (
     UNKNOWN,
     executed_text,
     heredoc_contents,
+    invalidate_overwritten,
     is_syntax_only_shell,
     reader_content,
     reader_copy_paths,
@@ -48,7 +48,10 @@ from .shell_readers import (
     script_prefix_length,
     tee_content,
     track_copies,
+    unclosed_cmd_sub_index,
+    writes_files,
 )
+from .shell_readers import _shell_tokens as _shell_tokens
 
 # ---------------------------------------------------------------------------
 # Optional tree-sitter-bash parser
@@ -564,21 +567,6 @@ _DATA_FILE_READERS = frozenset(
 )
 
 
-def _unclosed_cmd_sub_index(masked: str) -> int | None:
-    """Return the index of the innermost unclosed ``$(`` in *masked*, or None."""
-    stack: list[int] = []
-    i = 0
-    while i < len(masked):
-        if masked.startswith("$(", i):
-            stack.append(i)
-            i += 2
-            continue
-        if masked[i] == ")" and stack:
-            stack.pop()
-        i += 1
-    return stack[-1] if stack else None
-
-
 def _literal_python_body(body: str) -> bool:
     """Only a literal-only Python program is clearly data, never arbitrary code."""
     try:
@@ -637,7 +625,7 @@ def _is_clearly_data_consumer(before: str, pipeline: str, body: str) -> bool:
     masked_before = _mask_quoted(before)
     if "`" in masked_before:
         return False
-    sub_idx = _unclosed_cmd_sub_index(masked_before)
+    sub_idx = unclosed_cmd_sub_index(masked_before)
     if sub_idx is not None:
         outer = before[:sub_idx]
         inner = before[sub_idx + 2 :]
@@ -771,8 +759,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
     later = _strip_heredoc_bodies(later)
     if not paths or not _segment_mentions_path(later, paths):
         return 0
-    if re.search(r"(?:&&|\|\|)[\s\S]*?(?:>|\b(?:tee|cp|mv)\b)", later):
-        return len(source)
+    conditional = False  # A write after ``&&``/``||`` may not happen: copies can't be told.
     executed = max(
         (
             _written_script_prefix(header, sub, body, literal=literal)
@@ -788,6 +775,11 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         piped, fed = fed, None
         piped_content, fed_content = fed_content, None
         masked = _mask_quoted(segment)
+        if conditional and writes_files(masked) and _segment_mentions_path(segment, paths):
+            return len(source)
+        conditional = conditional or separator in ("&&", "||")
+        if name in ("cp", "mv"):
+            invalidate_overwritten(words, contents, paths)
         copies = reader_copy_paths(segment, masked, words)
         truncated = reader_copy_paths(segment, masked, words, truncating_only=True)
         # What an append adds to; a truncated copy starts empty.
