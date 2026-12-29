@@ -45,7 +45,7 @@ in prose is denied too (documented false positive).
 
 Wire it in ``~/.claude/settings.json``::
 
-    {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
+    {"hooks": {"PreToolUse": [{"matcher": "Bash|Monitor", "hooks": [{"type": "command",
       "command": "python3 /path/to/gptme-contrib/scripts/claude-code-hooks/gh-body-quoting-guard.py"}]}]}}
 """
 
