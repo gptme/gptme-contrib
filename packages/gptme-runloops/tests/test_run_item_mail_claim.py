@@ -196,3 +196,65 @@ def test_a_denied_claim_leaves_the_prs_pending_notification_state(
         owns_number_state=False,
     )
     assert not (config.state_dir / "notif-9.map").exists()
+
+
+@pytest.mark.parametrize(
+    "types", [["agent_msg_reply"], ["agent_msg_reply", "pr_update"]]
+)
+def test_a_denied_claim_does_not_spend_the_claim_holders_retry_budget(
+    tmp_path: Path, cooldown_dir: Path, monkeypatch: pytest.MonkeyPatch, types
+) -> None:
+    """The holder of the claim owns the plain counter, also for a grouped item."""
+    monkeypatch.delenv("PM_SLOT_KEY", raising=False)
+    monkeypatch.delenv("PM_MAX_REDELIVERY_ATTEMPTS", raising=False)
+    work_file = _write_work_file(tmp_path, make_item(types=types))
+    counters = "redeliver-gptme-gptme-contrib-1234*.attempts"
+
+    def dispatch(claim_rc: int) -> None:
+        run_cmd = FakeRunCmd()
+        run_cmd.on("work-claim", returncode=claim_rc)
+        run_work_file(
+            work_file,
+            make_config(tmp_path),
+            make_hooks(run_cmd=run_cmd, claim_tool=["fake-coordination"]),
+            backend="claude-code",
+        )
+
+    dispatch(1)
+    assert [p.name for p in cooldown_dir.glob(counters)] == [
+        "redeliver-gptme-gptme-contrib-1234-claim-denied.attempts"
+    ]
+    # A granted claim ends the run of denials.
+    dispatch(0)
+    assert not list(cooldown_dir.glob("*-claim-denied.attempts"))
+
+
+@pytest.mark.parametrize(
+    "types", [["agent_msg_reply"], ["agent_msg_reply", "pr_update"]]
+)
+def test_a_deferred_mail_leaves_the_prs_pending_notification_state(
+    tmp_path: Path, cooldown_dir: Path, monkeypatch: pytest.MonkeyPatch, types
+) -> None:
+    """A mail alone owns no notification of the PR; a grouped item does.
+
+    Purging it for the mail makes the gate emit the PR's notification again
+    although the PR's own worker handled it.
+    """
+    monkeypatch.delenv("PM_SLOT_KEY", raising=False)
+    config = make_config(tmp_path)
+    pending = config.pending_state_dir
+    pending.mkdir(parents=True, exist_ok=True)
+    (pending / "notif-9.map").write_text("gptme/gptme-contrib#1234")
+    (pending / "notif-9.state").write_text("seen")
+    marker = cooldown_dir / "gptme-gptme-contrib-1234.event"
+    marker.write_text("fingerprint")
+    run_cmd = FakeRunCmd()
+    run_cmd.on("/fake/run.sh", returncode=75)
+    run_work_file(
+        _write_work_file(tmp_path, make_item(types=types)),
+        config,
+        make_hooks(run_cmd=run_cmd),
+        backend="claude-code",
+    )
+    assert not marker.exists()  # deferred, so it comes back
+    assert (pending / "notif-9.state").exists() is (types == ["agent_msg_reply"])

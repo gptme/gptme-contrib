@@ -26,7 +26,18 @@ if TYPE_CHECKING:
         def types(self) -> Collection[str]: ...
 
         @property
+        def repo(self) -> str: ...
+
+        @property
+        def number(self) -> int | str | None: ...
+
+        @property
         def number_str(self) -> str: ...
+
+
+# Counter for an agent mail whose claim was denied. The holder of the claim owns
+# the plain counter of that repo#number, so a denial must not spend it.
+CLAIM_DENIED_KIND = "claim-denied"
 
 
 def resolve_cooldown_dir(config: RunItemConfigLike) -> Path | None:
@@ -84,6 +95,20 @@ def redelivery_attempts_kind(item: RunItemLike) -> str | None:
     if s.isascii() and s.isdigit() and int(s) > 0:
         return "agent-mail"
     return None
+
+
+def reset_claim_denials(config: RunItemConfigLike, item: RunItemLike) -> None:
+    """A granted claim ends the run of denials, so the next one starts at zero."""
+    if "agent_msg_reply" not in item.types:
+        return
+    denials = redelivery_attempts_file(
+        config, item.repo, item.number, CLAIM_DENIED_KIND
+    )
+    if denials is not None:
+        try:
+            denials.unlink()
+        except OSError:
+            pass
 
 
 def purge_pending_notif_state(

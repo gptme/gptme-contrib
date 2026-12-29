@@ -156,10 +156,12 @@ from .assigned_issue_ack import cleanup_then_release as _cleanup_then_release
 from .assigned_issue_ack import release_late_ack_cleanup as _release_late_ack_cleanup
 from .assigned_issue_ack import run_assigned_issue_ack as _run_assigned_issue_ack
 from .redelivery import (
+    CLAIM_DENIED_KIND,
     max_redelivery_attempts,
     purge_pending_notif_state,
     redelivery_attempts_file,
     redelivery_attempts_kind,
+    reset_claim_denials,
     resolve_cooldown_dir,
 )
 
@@ -3941,18 +3943,19 @@ def run_work_file(
                     # claim tool that always fails looks like a denial, so the
                     # rollback is capped like any failed delivery; past the cap
                     # the stamp stays and the normal TTL applies.
-                    mail_kind = redelivery_attempts_kind(item)
                     rollback_failed_delivery(
                         config,
                         item.repo,
                         item.number,
                         resolve_slot_key(config, item, fallback=slot_key),
-                        attempts_kind=mail_kind,
-                        # Denied means another worker owns this repo#number,
-                        # grouped item included: only our own stamp may move.
+                        attempts_kind=CLAIM_DENIED_KIND,
+                        # Denied means another worker owns this repo#number and
+                        # its counter, grouped item included: only our own
+                        # stamp and denial counter may move.
                         owns_number_state=False,
                     )
                 continue
+            reset_claim_denials(config, item)
 
             item_outcome = None
             try:
@@ -3995,7 +3998,8 @@ def run_work_file(
                     clear_slot_event_markers(
                         config, resolve_slot_key(config, item, fallback=slot_key)
                     )
-                    purge_pending_notif_state(config, item.repo, item.number)
+                    if redelivery_attempts_kind(item) is None:
+                        purge_pending_notif_state(config, item.repo, item.number)
                     # Arc update is advisory and must still run: skipping the
                     # rest of post-session is what preserves retry, but the
                     # lock-busy hint is the stated fix of this change.
