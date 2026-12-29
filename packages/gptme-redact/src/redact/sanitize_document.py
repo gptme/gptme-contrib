@@ -60,9 +60,10 @@ _FORMULA_REGEX = re.compile(
 # also ordinary Markdown text: signed deltas (``| -5ms |``, ``| +12 |``) and
 # ``@username`` mentions. A spreadsheet evaluates those to a number or a
 # ``#NAME?`` error; neither executes anything. Those three triggers therefore
-# only count when the cell also carries an executable payload: a function call
-# (``+HYPERLINK(...)``, ``@SUM(...)``) or a DDE reference
-# (``-2+3+cmd|' /C calc'!A0``).
+# only count when the cell also carries a payload: a function call
+# (``+HYPERLINK(...)``, ``@SUM(...)``), a DDE reference
+# (``-2+3+cmd|' /C calc'!A0``) or a reference to another workbook
+# (``+0+'\\\\host\\share\\[b.xlsx]S'!A1``), which is fetched on open.
 _PAYLOAD_REQUIRED_TRIGGERS = frozenset({"+", "-", "@"})
 # Formula syntax puts ``(`` directly after the function name, and the first
 # call in a formula follows the trigger, an operator or ``(``. That keeps prose
@@ -76,8 +77,9 @@ _PAYLOAD_REQUIRED_TRIGGERS = frozenset({"+", "-", "@"})
 # but only for a function that reaches outside the sheet, so prose like
 # ``@user foo (bar)`` or ``-count (old)`` stays out. Those names also count as
 # an argument, so a spaced harmless wrapper (``+IF (1,WEBSERVICE (A1))``) does
-# not hide one. Whether LibreOffice Calc and Google Sheets run the spaced form
-# on import or paste was not tested; it is blocked as if they do.
+# not hide one, and without the space they count anywhere in the cell. Whether
+# LibreOffice Calc and Google Sheets run the spaced form on import or paste was
+# not tested; it is blocked as if they do.
 _EXTERNAL_FUNCTIONS = (
     "DDE",
     "GOOGLEFINANCE",
@@ -96,12 +98,12 @@ _EXTERNAL_FUNCTIONS = (
     "STOCKHISTORY",
     "WEBSERVICE",
 )
+_EXTERNAL_NAMES = "|".join(re.escape(name) for name in _EXTERNAL_FUNCTIONS)
 _FUNCTION_CALL_REGEX = re.compile(
     r"[-+*/^&=<>(@][^\S\n]*[A-Za-z_][\w.]*\("
     # ``_xlfn.`` is the prefix Excel stores newer functions under.
-    r"|[-+*/^&=<>(@,;{][^\S\n]*(?:_xl\w+\.)*(?i:"
-    + "|".join(re.escape(name) for name in _EXTERNAL_FUNCTIONS)
-    + r")[^\S\n]*\("
+    rf"|[-+*/^&=<>(@,;:{{][^\S\n]*(?:_xl\w+\.)*(?i:{_EXTERNAL_NAMES})[^\S\n]*\("
+    rf"|(?<![A-Za-z0-9])(?i:{_EXTERNAL_NAMES})\("
 )
 # DDE is ``app|topic!item``. In a Markdown table the ``|`` also ends the cell,
 # so the app name is the last token before a pipe (optionally pipe-escaped,
@@ -114,9 +116,13 @@ _FUNCTION_CALL_REGEX = re.compile(
 # closed.
 _DDE_APP_PIPE_REGEX = re.compile(r"(?<![\w.])[A-Za-z][\w.]*[^\S\n]*\\?\|")
 _DDE_ITEM_REGEX = re.compile(r"![^\s|=\[]")
+# A quoted sheet name (``''`` is an apostrophe in it), followed by ``!`` or, in
+# LibreOffice, ``#``. With a path or a ``[book]`` in it, it names another file.
+_QUOTED_SHEET = r"(?<!')'(?:[^'\n]|'')*'[!#]"
+_WORKBOOK_REGEX = re.compile(_QUOTED_SHEET + r"|\[[^\[\]|\n]+\][\w.]*![\w$#']")
 # What decides where a cell ends: pipes, string quotes, and quoted sheet names,
 # whose own ``"`` or ``|`` (``'a"b'!A1``) is not a quote or a separator.
-_CELL_TOKEN_REGEX = re.compile(r"\"|\||'[^'\n]*'!")
+_CELL_TOKEN_REGEX = re.compile(r"\"|\||" + _QUOTED_SHEET)
 
 
 def _cell_ends(
@@ -148,15 +154,23 @@ def _cell_ends(
 def _formula_matches(text: str) -> list[re.Match[str]]:
     """Formula-trigger matches whose cell can execute when re-imported.
 
-    Function calls and DDE parts are located by bisecting position lists
-    computed once, and each line's cell ends are computed once, so the scan
-    stays linear in ``len(text)``.
+    Calls, workbook references and DDE parts are located by bisecting position
+    lists computed once, and each line's cell ends are computed once, so the
+    scan stays linear in ``len(text)``.
     """
     matches: list[re.Match[str]] = []
     candidates = list(_FORMULA_REGEX.finditer(text))
     if all(m.group("trigger") not in _PAYLOAD_REQUIRED_TRIGGERS for m in candidates):
         return candidates
-    calls = [m.start() for m in _FUNCTION_CALL_REGEX.finditer(text)]
+    # Calls and references to another workbook: both count by where they start.
+    payloads = sorted(
+        [m.start() for m in _FUNCTION_CALL_REGEX.finditer(text)]
+        + [
+            m.start()
+            for m in _WORKBOOK_REGEX.finditer(text)
+            if any(c in m.group() for c in "\\/[")
+        ]
+    )
     dde_apps = list(_DDE_APP_PIPE_REGEX.finditer(text))
     dde_app_starts = [m.start() for m in dde_apps]
     dde_items = [m.start() for m in _DDE_ITEM_REGEX.finditer(text)]
@@ -176,8 +190,8 @@ def _formula_matches(text: str) -> list[re.Match[str]]:
                 line_end = len(text)
             positions, ends = _cell_ends(text, line_start, line_end)
         cell_end = ends[bisect_right(positions, start)]
-        i = bisect_left(calls, start)
-        if i < len(calls) and calls[i] < cell_end:
+        i = bisect_left(payloads, start)
+        if i < len(payloads) and payloads[i] < cell_end:
             matches.append(match)
             continue
         # Any pipe up to the cell end can be the DDE one, quoted or not.

