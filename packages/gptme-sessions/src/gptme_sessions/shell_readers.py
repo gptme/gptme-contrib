@@ -361,8 +361,13 @@ class CompoundTracker:
         skipped = any(skip for _, skip, _ in self._open)
         at_command = True  # Only there are words like ``if`` and ``done`` keywords.
         function_name = False
-        for token in re.findall(r"[^\s()]*\(\s*\)|[^\s()]*\(|\)|[^\s()]+", masked):
-            if token[-1] == ")" and len(token) > 1:  # ``name()``, or an empty ``a=()``/``$()``.
+        # Separators are still there inside a substitution, which stays in one segment.
+        for token in re.findall(
+            r"[;&|]|(?<!\\)\n|[^\s();&|]*\(\s*\)|[^\s();&|]*\(|\)|[^\s();&|]+", masked
+        ):
+            if token in ";&|\n":
+                at_command = True
+            elif token[-1] == ")" and len(token) > 1:  # ``name()``, or an empty ``a=()``/``$()``.
                 self._function = at_command = not re.search("[$=<>]", token)
             elif token[-1] == "(":  # A subshell; with text before it a substitution or array.
                 skip = conditional or self._function

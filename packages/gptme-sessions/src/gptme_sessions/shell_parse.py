@@ -763,6 +763,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
     conditional = False
     compounds = CompoundTracker()
     unsure = False  # The previous segment's write may not have happened.
+    repeated = False  # Such a write is in a compound's body.
     executed = max(
         (
             _written_script_prefix(header, sub, body, literal=literal)
@@ -772,19 +773,23 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
     )
     fed: str | None = None
     fed_content: bytes | None = None  # None: can't be told, so assume the whole script.
-    for segment, separator in _split_shell_segments_with_separators(later):
+    segments = _split_shell_segments_with_separators(later)
+    for segment, separator in segments:
         words = _command_words(segment, keep_interpreter=True)
         name = words[0].rsplit("/", 1)[-1] if words else ""
         piped, fed = fed, None
         piped_content, fed_content = fed_content, None
         masked = _mask_quoted(segment)
-        if unsure:
+        if unsure or repeated:
             contents.clear()
         unsure = writes_files(masked) and _segment_mentions_path(segment, paths)
         if compounds.may_skip(masked, conditional):
-            if unsure:  # A loop or function can also run its body after later segments.
-                return len(source)
             conditional = True
+            if unsure and not repeated:
+                # A loop or function can run its body again after later segments, so go
+                # through all of them once more, with every copy unknown from here on.
+                repeated = True
+                segments.extend(segments)
         unsure = unsure and conditional
         if segment.strip():  # Empty lines after &&/|| continue the same conditional list.
             conditional = separator in ("&&", "||") or (conditional and separator == "|")

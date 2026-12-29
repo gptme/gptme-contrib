@@ -887,6 +887,11 @@ def test_finished_compound_keeps_the_short_bound(tmp_path, monkeypatch, tree_sit
         "cat a.sh && wc -l a.sh > count.txt",
         "cat a.sh && head -n 1 a.sh > first.txt; cat first.txt",
         "true && cp a.sh copy.sh; cat copy.sh",
+        "if true; then cp a.sh backup.sh; fi",
+        "for i in 1 2; do cat a.sh > /dev/null; done",
+        "true && { cat a.sh > copy.sh; wc -l copy.sh; }",
+        f"v=$(if true; then echo y; fi); {_CUT}; bash run.sh",
+        f"v=$(for i in 1; do\necho y\ndone); {_CUT}; bash run.sh",
         f"opts=(); {{ {_CUT}; }}; bash run.sh",
         f"echo $(); {{ {_CUT}; }}; bash run.sh",
     ],
@@ -914,7 +919,9 @@ def test_script_that_is_not_run_in_full_has_no_nested_write(
         "cp a.sh ')'; bash ')'",
         # Bodies that run after a later segment, or again after their own first segments.
         f"{_CUT}; for i in 1 2; do bash run.sh; cp a.sh run.sh; done",
+        "for i in 1 2; do test -f run.sh && bash run.sh; cp a.sh run.sh; done",
         f"f() {{ cp a.sh run.sh; }}; {_CUT}; f; bash run.sh",
+        f"cat a.sh > run.sh; if false; then echo x 2>&1; {_CUT}; fi; bash run.sh",
     ],
 )
 def test_possible_write_keeps_what_a_later_run_executes(tmp_path, monkeypatch, tree_sitter, later):
