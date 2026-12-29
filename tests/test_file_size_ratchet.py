@@ -555,7 +555,35 @@ def branch(repo, monkeypatch):
 
 
 def git(*args: str) -> None:
-    subprocess.run(["git", *args], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", *args],
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("checkout", "-qb", "another"),
+        ("branch", "-M", "renamed"),
+        ("update-ref", "refs/remotes/upstream/trunk", "HEAD"),
+        ("symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/trunk"),
+    ],
+)
+def test_branch_git_helper_ignores_global_hooks(branch, repo, monkeypatch, args):
+    hooks = repo / "global-hooks"
+    hooks.mkdir()
+    marker = repo / "hook-ran"
+    for name in ("post-checkout", "reference-transaction"):
+        hook = hooks / name
+        hook.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+    config = repo / "global-gitconfig"
+    config.write_text(f"[core]\n\thooksPath = {hooks}\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    git(*args)
+    assert not marker.exists()
 
 
 def test_budget_counts_earlier_commits_of_a_local_branch(branch, capsys):
@@ -597,3 +625,36 @@ def test_budget_ignores_growth_a_stale_fork_has_not_synced(branch, capsys):
     assert ratchet.main([*BUDGET, write("big.py", 19)]) == 0
     assert "grew by 2 lines (from 17 to 19) on this branch" in capsys.readouterr().out
     assert ratchet.main([*BUDGET, write("big.py", 21)]) == 1
+
+
+@pytest.mark.parametrize("override", ["env", "cli", "remote-head"])
+def test_budget_unknown_remote_default_needs_metadata_or_override(
+    branch, repo, monkeypatch, override
+):
+    # Reproduce `remote add upstream ... && fetch upstream`, not a hand-made HEAD.
+    upstream = repo.parent / f"upstream-{override}.git"
+    git("clone", "--bare", "--quiet", ".", str(upstream))
+    git(f"--git-dir={upstream}", "branch", "-m", "feature", "trunk")
+    git("remote", "add", "upstream", str(upstream))
+    git("fetch", "--quiet", "upstream")
+    missing = subprocess.run(
+        ["git", "symbolic-ref", "--quiet", "refs/remotes/upstream/HEAD"],
+        capture_output=True,
+    )
+    assert missing.returncode == 1
+    write("big.py", 19)
+    command = [sys.executable, str(Path(ratchet.__file__).resolve()), *BUDGET, "big.py"]
+    # Accepted limitation: no metadata says trunk is the remote default. The hook
+    # stays offline instead of treating arbitrary feature refs as default branches.
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "grew by 4 lines" in result.stderr
+    if override == "env":
+        monkeypatch.setenv("FILE_SIZE_RATCHET_BASE", "upstream/trunk")
+    elif override == "cli":
+        command.append("--base=upstream/trunk")
+    else:
+        git("remote", "set-head", "upstream", "-a")
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "grew by 2 lines" in result.stdout

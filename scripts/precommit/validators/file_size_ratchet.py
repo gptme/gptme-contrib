@@ -26,9 +26,14 @@ code out of a source file. More than ``--hard-stop``
 lines (default 100) to a file that was already ``--hard-stop-size`` lines
 (default 5,000) at the base always fails. The base is ``--base`` if given, else
 ``origin/$GITHUB_BASE_REF`` on a GitHub pull request. A local commit on a feature
-branch is measured from where the branch left the default branch (of the nearest
-remote), as the pull request will be, so several small commits cannot add up to a red CI
-run; it fails only if the commit itself grows the file. For a stacked branch, set
+branch is measured from where the branch left the nearest known default branch,
+so several small commits cannot add up to a red CI run; it fails only if the
+commit itself grows the file. Known defaults are local/remote ``master`` and
+``main`` refs and remote ``HEAD`` symrefs. Fetching a newly added remote does not
+always create its ``HEAD``: for another default name, set it once with
+``git remote set-head upstream -a`` or set ``FILE_SIZE_RATCHET_BASE=upstream/trunk``
+(replace the remote and branch names). The hook does not contact remotes or
+guess defaults from feature branches. For a stacked branch, set
 ``FILE_SIZE_RATCHET_BASE`` to the parent branch. Any other local commit is
 measured against ``HEAD``. When the base cannot be resolved (e.g. a shallow checkout)
 a listed file that grows above its baseline entry fails instead of passing
@@ -268,8 +273,9 @@ def local_branch_base() -> str | None:
     branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
     if not branch or git("rev-parse", "--verify", "--quiet", "MERGE_HEAD"):
         return None
-    # Every remote and the local copy: in a fork, "origin" is often far behind the
-    # "upstream" the branch started from. merge-base picks the nearest of them.
+    # Known defaults on every remote and the local copy: in a fork, "origin"
+    # is often far behind "upstream". An arbitrary default name needs the
+    # remote's HEAD symref or FILE_SIZE_RATCHET_BASE; keep the hook offline.
     names = ("heads/master", "heads/main", "remotes/*/master", "remotes/*/main")
     refs = git(
         "for-each-ref",
