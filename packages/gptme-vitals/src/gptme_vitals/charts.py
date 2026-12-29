@@ -525,13 +525,17 @@ def line_chart(
             f'<text x="{W - R}" y="{by - 4:.1f}" text-anchor="end">{escape(baseline_label)}</text>'
         )
     for si, (name, _) in enumerate(series):
-        d, pen = "", "M"
-        for i, point in enumerate(goals.get(name, ())):
+        d, points = "", goals.get(name, [])
+        for i, point in enumerate(points):
             if point is None:
-                pen = "M"
                 continue
-            d += f"{pen}{xs[i]:.1f},{y(float(point[0])):.1f}"
-            pen = "L"
+            at = f"{xs[i]:.1f},{y(float(point[0])):.1f}"
+            if i and points[i - 1] is not None:
+                d += f"L{at}"
+            elif i + 1 < len(points) and points[i + 1] is not None:
+                d += f"M{at}"
+            else:  # on its own: a short dash, since a bare move draws nothing
+                d += f"M{at}m-3,0h6"
         if d:
             parts.append(
                 f'<path class="viz-target" d="{d}" fill="none" stroke="{_color(si)}" '

@@ -401,6 +401,7 @@ def test_line_chart_draws_targets_dashed_under_the_lines() -> None:
     assert "stroke-dasharray" in target.group(0)
     assert 'stroke="var(--s2)"' in target.group(0)  # the colour of "two"
     assert target.group(1).count("M") == 2  # a gap, not a line across it
+    assert target.group(1).endswith("m-3,0h6")  # a lone point is still visible
     ys = [float(v) for v in re.findall(r",(-?\d+\.\d)", target.group(1))]
     assert min(ys) >= 0  # the axis covers the target as well
     assert target.start() < html.index('stroke-width="2"')  # drawn first
