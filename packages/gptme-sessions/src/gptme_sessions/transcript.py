@@ -995,6 +995,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
             is_reasoning=is_reasoning,
             usage=pending_usage,
             usage_only=True,
+            # ATIF keeps known replies in separate steps (gptme-contrib#4206).
+            reply_id=msg_id,
         )
         annotate_models([placeholder], [(0, model_by_msg_id.get(msg_id))])
         placeholders.setdefault(insert_idx, []).append((msg_id, placeholder))
