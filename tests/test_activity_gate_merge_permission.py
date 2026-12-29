@@ -1014,3 +1014,22 @@ def test_failed_permission_check_does_not_arm_cooldown(tmp_path: Path) -> None:
         assert result.returncode in (0, 1), result.stderr
         assert "merge_ready" not in result.stdout
     assert marker.read_text().startswith("patch:9001\n")
+
+
+def test_note_that_only_mentions_the_maintainer_gets_the_marker(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    note = _gate_note(HEAD_A) | {"body": "CI green, ready to merge @maintainer"}
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=[note],
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    log = marker.read_text()
+    assert log.startswith("patch:9001\nCI green, ready to merge"), log
+    assert f"bob-pm-human-merge-required head={HEAD_B}" in log, log

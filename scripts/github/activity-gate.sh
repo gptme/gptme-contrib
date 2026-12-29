@@ -2321,7 +2321,8 @@ pr_has_unresolved_human_thread() {
     return 0
 }
 
-# Return 0 if the bot account has merge permission on $repo, 1 if it does not.
+# Print whether the bot account lacks merge permission on $repo: "0" (it can
+# merge), "1" (it cannot) or "unknown" (the call failed). Always exits 0.
 #
 # A bot contributing to an external/upstream repo via a fork typically has
 # pull-only access — it can open PRs but can NEVER self-merge. Dispatching a
@@ -2329,12 +2330,12 @@ pr_has_unresolved_human_thread() {
 # session can't merge and has nothing else to do), so merge_ready should be
 # suppressed there and handed to a maintainer instead.
 #
-# FAIL-OPEN: on an API error the caller assumes the bot can merge, so an API
-# failure doesn't silently suppress a genuinely mergeable PR. Stderr is swallowed intentionally — API blips are transient, and noise on
-# every cycle is worse than a missed permission downgrade (the next cycle retries).
+# FAIL-OPEN: the caller emits on "unknown", so an API failure doesn't silently
+# suppress a genuinely mergeable PR. It must not take it as proof that a handoff
+# note needs no refresh. Stderr is swallowed intentionally — API blips are
+# transient, and noise on every cycle is worse than a missed permission downgrade
+# (the next cycle retries).
 # Cost: one bounded gh call per repo per cycle (cached by the caller).
-# Prints "0" (can merge), "1" (cannot) or "unknown" (the call failed). "unknown"
-# still emits, but it is no evidence that a handoff note needs no refresh.
 bot_lacks_merge_permission() {
     local repo=$1
     local can

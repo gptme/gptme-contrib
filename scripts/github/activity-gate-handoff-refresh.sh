@@ -28,6 +28,7 @@ refresh_maintainer_waiting_comment_marker() {
                     or ($low | contains("waiting only on a maintainer merge click"))
                     or ($low | contains("ready to merge when convenient"))
                     or ($low | contains("blocked by missing mergepullrequest permission"))
+                    or ($low | test("ready (to|for) merge @[a-z0-9_-]+"))
                     or ($low | contains($m | ascii_downcase)));
             def is_human($b; $a):
                 ((.user.type // "") == "User")
