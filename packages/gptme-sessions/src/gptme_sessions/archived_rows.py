@@ -434,10 +434,12 @@ def fall_back_to_sealed(
         if (
             not found
             or sealed_as(path, known[path], sealed)
+            # Retry unknown identities only at the same path. An unverified
+            # compressed row may hold newer turns than the sealed plain one.
             or not conn.execute(
                 "SELECT 1 FROM sessions WHERE path = ?"
-                " AND (archived_at IS NULL OR archived_at LIKE ?)",
-                (path, UNVERIFIED + "%"),
+                " AND (archived_at IS NULL OR (path = ? AND archived_at LIKE ?))",
+                (path, target, UNVERIFIED + "%"),
             ).fetchone()
         ):
             paths.append(path)
