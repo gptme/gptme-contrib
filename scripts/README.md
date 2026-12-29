@@ -15,9 +15,9 @@ for details.
 | [discord/](./discord/) | Discord bot integration |
 | [git/](./git/) | Git workflow helpers (`git-safe-commit`, mass-delete guard, auto-stage hook) |
 | [github/](./github/) | GitHub context generation, notifications, repo status |
-| [github_actions_common/](./github_actions_common/) | Shared helpers for the GitHub Actions orchestrators (hygiene, resolver) |
+| [github_actions_common/](./github_actions_common/) | Shared helpers for the issue-hygiene GitHub Action |
 | [github_hygiene/](./github_hygiene/) | Repo hygiene automation (labels, stale issues, etc.) |
-| [github_resolver/](./github_resolver/) | Resolve GitHub issues/PRs to actionable context |
+| [github_isolated_resolver/](./github_isolated_resolver/) | Resolve a labeled issue into a draft PR: sandboxed agent, separate publisher |
 | [linear/](./linear/) | Linear issue tracking integration |
 | [precommit/](./precommit/) | Pre-commit hook helpers |
 | [runs/](./runs/) | Run/session management helpers |

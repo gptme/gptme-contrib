@@ -1,7 +1,8 @@
-"""The template's 'open or update the PR' step, run as written with a fake gh."""
+"""The workflows' 'open or update the PR' step, run as written with a fake gh."""
 
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -12,16 +13,73 @@ import pytest
 import yaml
 
 TEMPLATE = Path(__file__).parent / "resolve-workflow.template.yml"
+DEPLOYED = Path(__file__).parents[2] / ".github/workflows/issue-resolver.yml"
 
-pytestmark = pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
+needs_jq = pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
 
 
-def step_script() -> str:
-    wf = yaml.safe_load(TEMPLATE.read_text())
-    for step in wf["jobs"]["publish"]["steps"]:
-        if step.get("name", "").startswith("Open or update the PR"):
-            return str(step["run"])
+def step(workflow: Path, job: str, name: str) -> dict:
+    for item in yaml.safe_load(workflow.read_text())["jobs"][job]["steps"]:
+        if item.get("name", "").startswith(name):
+            return dict(item)
     raise AssertionError("step not found")
+
+
+def test_deployed_publish_job_is_the_template_at_a_pinned_commit():
+    template = yaml.safe_load(TEMPLATE.read_text())["jobs"]["publish"]
+    deployed = yaml.safe_load(DEPLOYED.read_text())["jobs"]["publish"]
+    pin = step(DEPLOYED, "publish", "Check out the trusted tools")["with"]["ref"]
+    assert re.fullmatch(r"[0-9a-f]{40}", pin)
+    assert (
+        step(DEPLOYED, "generate", "Check out the trusted tools")["with"]["ref"] == pin
+    )
+    assert json.loads(json.dumps(template).replace("PIN-TOOLS-SHA", pin)) == deployed
+
+
+def test_deployed_generate_job_gets_no_github_token():
+    wf = yaml.safe_load(DEPLOYED.read_text())
+    assert wf["permissions"] == {}
+    generate = wf["jobs"]["generate"]
+    assert generate["permissions"] == {"contents": "read"}
+    text = json.dumps(generate)
+    assert "github.token" not in text and "GITHUB_TOKEN" not in text
+    checkouts = [s for s in generate["steps"] if "checkout@" in s.get("uses", "")]
+    assert len(checkouts) == 2
+    assert all(s["with"]["persist-credentials"] is False for s in checkouts)
+
+
+@pytest.mark.parametrize(
+    ("key", "model", "expected"),
+    [
+        ("sk-or-x", "", "openrouter.ai /api deepseek/deepseek-v4-flash"),
+        ("sk-or-x", "openrouter/a/b", "openrouter.ai /api a/b"),
+        ("sk-ant-x", "", "api.anthropic.com  claude-sonnet-4-6"),
+        ("sk-ant-x", "anthropic/claude-x", "api.anthropic.com  claude-x"),
+        ("sk-other", "", None),
+        ("", "", None),
+    ],
+)
+def test_deployed_generate_routes_by_key(tmp_path, key, model, expected):
+    out = tmp_path / "out"
+    fake = tmp_path / "python3"
+    fake.write_text(
+        '#!/bin/sh\necho "$ISOLATED_RESOLVER_UPSTREAM_HOST'
+        " $ISOLATED_RESOLVER_UPSTREAM_PATH_PREFIX"
+        f' $ISOLATED_RESOLVER_MODELS" > {shlex.quote(str(out))}\n'
+    )
+    fake.chmod(0o755)
+    proc = subprocess.run(
+        ["bash", "-e", "-c", step(DEPLOYED, "generate", "Generate")["run"]],
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "GITHUB_SHA": "0" * 40,
+            "ISOLATED_RESOLVER_UPSTREAM_KEY": key,
+            "MODEL": model,
+        },
+        capture_output=True,
+    )
+    assert (out.read_text().strip() if out.exists() else None) == expected
+    assert (proc.returncode == 0) is (expected is not None)
 
 
 def run_step(tmp_path: Path, listed: list[dict], *, list_exit: int = 0) -> list[str]:
@@ -51,7 +109,7 @@ def run_step(tmp_path: Path, listed: list[dict], *, list_exit: int = 0) -> list[
         )
     )
     subprocess.run(
-        ["bash", "-e", "-c", step_script()],
+        ["bash", "-e", "-c", step(TEMPLATE, "publish", "Open or update the PR")["run"]],
         cwd=tmp_path,
         check=True,
         env={
@@ -66,20 +124,24 @@ def run_step(tmp_path: Path, listed: list[dict], *, list_exit: int = 0) -> list[
     return calls.read_text().splitlines() if calls.exists() else []
 
 
+@needs_jq
 def test_fork_pr_with_same_branch_name_does_not_block_ours(tmp_path):
     fork_pr = {"number": 9, "headRepositoryOwner": {"login": "outsider"}}
     assert len(run_step(tmp_path, [fork_pr])) == 1
 
 
+@needs_jq
 def test_our_own_open_pr_is_updated_not_duplicated(tmp_path):
     own_pr = {"number": 9, "headRepositoryOwner": {"login": "gptme"}}
     assert run_step(tmp_path, [own_pr]) == []
 
 
+@needs_jq
 def test_no_pr_creates_one(tmp_path):
     assert len(run_step(tmp_path, [])) == 1
 
 
+@needs_jq
 def test_step_uses_jq_from_the_callers_path(tmp_path, monkeypatch):
     real_jq = shutil.which("jq")
     custom_bin = tmp_path / "custom-bin"
@@ -99,6 +161,7 @@ def test_step_uses_jq_from_the_callers_path(tmp_path, monkeypatch):
     assert marker.exists()
 
 
+@needs_jq
 def test_pr_list_failure_fails_step_without_creating_pr(tmp_path):
     with pytest.raises(subprocess.CalledProcessError) as exc:
         run_step(tmp_path, [], list_exit=17)
