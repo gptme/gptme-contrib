@@ -727,6 +727,15 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
             ["a.sh", "b.md"],
         ),
         ("bash -c \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", ["b.md"]),
+        ("result=$(bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)", ["b.md"]),
+        (
+            "gh pr comment 12 --body \"$(bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"",
+            ["b.md"],
+        ),
+        (
+            "bash <<EOF\ncat > doc.md <<'DOC'\n$(tee b.md <<X\nhi\nX\n)\nDOC\nEOF",
+            ["b.md", "doc.md"],
+        ),
         ('timeout 9 bash -e -lc "$(cat <<EOF\ncat > b.md <<X\nhi\nX\nEOF\n)"', ["b.md"]),
         ("eval \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", ["b.md"]),
         ("git commit -c \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", []),

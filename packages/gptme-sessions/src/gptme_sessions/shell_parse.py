@@ -459,43 +459,144 @@ def _mask_quoted(cmd: str) -> str:
     return _mask_quoted_with_status(cmd)[0]
 
 
-def _may_run_body(command: str) -> bool:
-    """Find shell commands, not shell names in arguments or redirect targets."""
-    for segment in _split_shell_segments(command):
+# Commands that consume a here-document as data rather than executing it as a
+# shell script. Any command not in this set (and not a syntax-only shell like
+# ``bash -n``) keeps its body so unlisted execution forms never lose a write.
+_DATA_HEREDOC_COMMANDS = frozenset(
+    {
+        "cat",
+        "tee",
+        "gh",
+        "git",
+        "python",
+        "python3",
+        "wc",
+        "sort",
+        "grep",
+        "rg",
+        "jq",
+        "sed",
+        "awk",
+        "head",
+        "tail",
+        "tr",
+        "cut",
+        "diff",
+        "patch",
+        "base64",
+        "md5sum",
+        "sha256sum",
+    }
+)
+
+# Commands that only inspect or manage a written file without executing it.
+_DATA_FILE_READERS = frozenset(
+    {
+        "cat",
+        "wc",
+        "head",
+        "tail",
+        "grep",
+        "rg",
+        "chmod",
+        "git",
+        "echo",
+        "printf",
+        "ls",
+        "stat",
+        "file",
+        "diff",
+        "sort",
+        "uniq",
+        "sed",
+        "awk",
+        "tr",
+        "cut",
+        "tee",
+        "mv",
+        "cp",
+        "rm",
+    }
+)
+
+
+def _is_syntax_only_shell(words: list[str]) -> bool:
+    """True when *words* is a shell invoked with ``-n`` or ``-o noexec``."""
+    if not words:
+        return False
+    name = words[0].rsplit("/", 1)[-1]
+    if name not in _SHELLS:
+        return False
+    options: list[str] = []
+    for word in words[1:]:
+        if not word.startswith("-") or word == "--":
+            break
+        options.append(word)
+    if any(not opt.startswith("--") and "n" in opt[1:] for opt in options):
+        return True
+    return any(words[i : i + 2] == ["-o", "noexec"] for i in range(len(words)))
+
+
+def _unclosed_cmd_sub_index(masked: str) -> int | None:
+    """Return the index of the innermost unclosed ``$(`` in *masked*, or None."""
+    stack: list[int] = []
+    i = 0
+    while i < len(masked):
+        if masked.startswith("$(", i):
+            stack.append(i)
+            i += 2
+            continue
+        if masked[i] == ")" and stack:
+            stack.pop()
+        i += 1
+    return stack[-1] if stack else None
+
+
+def _all_segments_are_data(command: str) -> bool:
+    """True when every non-empty segment in *command* is a known data command."""
+    segments = [seg for seg in _split_shell_segments(command) if seg.strip()]
+    if not segments:
+        return False
+    for segment in segments:
         words = _command_words(segment, keep_interpreter=True)
         if not words:
-            continue
+            return False
         name = words[0].rsplit("/", 1)[-1]
-        if name in {"docker", "podman"} and words[1:2] == ["exec"]:
-            i = 2
-            while i < len(words) and words[i].startswith("-"):
-                i += 2 if words[i] in {"-e", "--env", "-u", "--user", "-w", "--workdir"} else 1
-            words = words[i + 1 :]  # Skip the container, then inspect its command.
-            if not words:
-                continue
-            name = words[0].rsplit("/", 1)[-1]
-        if name == "eval":
-            return True
-        if name not in _SHELLS:
+        if name in _DATA_HEREDOC_COMMANDS:
             continue
-        options: list[str] = []
-        for word in words[1:]:
-            if not word.startswith("-") or word == "--":
-                break
-            options.append(word)
-        syntax_only = any(not opt.startswith("--") and "n" in opt[1:] for opt in options)
-        syntax_only |= any(words[i : i + 2] == ["-o", "noexec"] for i in range(len(words)))
-        if not syntax_only:
-            return True
-    return False
+        if _is_syntax_only_shell(words):
+            continue
+        return False
+    return True
+
+
+def _is_clearly_data_consumer(before: str, pipeline: str) -> bool:
+    """True only when the command taking the heredoc is clearly a data consumer.
+
+    Inverts the default: instead of trying to enumerate every way a shell can
+    run a heredoc body, we drop a body only when every command in the pipeline
+    (and any enclosing command substitution) is a known data reader/writer or a
+    syntax-only shell. Unrecognized forms keep their body.
+    """
+    masked_before = _mask_quoted(before)
+    if "`" in masked_before:
+        return False
+    sub_idx = _unclosed_cmd_sub_index(masked_before)
+    if sub_idx is not None:
+        outer = before[:sub_idx]
+        inner = before[sub_idx + 2 :]
+        return _all_segments_are_data(outer) and _all_segments_are_data(f"{inner} {pipeline}")
+    return _all_segments_are_data(f"{before} {pipeline}")
 
 
 def _drop_unrun_heredoc_bodies(cmd: str) -> str:
-    """Drop the lines of here-documents that are data, keeping ``<<EOF`` and ``EOF``.
+    """Drop the lines of here-documents that are clearly data, keeping ``<<EOF`` and ``EOF``.
 
     A comment or a script that is only being written can contain a line such as
-    ``cat > notes.md <<X``, which writes nothing. A body next to a shell may run,
-    and the substitutions in an unquoted one do, so those are kept.
+    ``cat > notes.md <<X``, which writes nothing. Only bodies whose consumer is
+    clearly a data command (and whose written path is not executed later) are
+    dropped; everything else is kept so unlisted execution forms never lose a
+    write.
 
     Unlike ``_strip_heredoc_bodies`` this looks inside double quotes, where
     ``--body "$(cat <<'EOF'`` has its body. A ``<<word`` in quotes or a
@@ -553,54 +654,81 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
                 + m.group()
                 + suffix[: stop.start() if stop else len(suffix)]
             )
-            if _may_run_body(f"{before} {pipeline}") or _written_script_runs(header, later):
-                out.append(_drop_unrun_heredoc_bodies(body))
-            elif m.group(5) is not None and not m.group(4):
+            unquoted = m.group(5) is not None and not m.group(4)
+            if not _is_clearly_data_consumer(before, pipeline) or _written_script_may_run(
+                header, later
+            ):
+                if unquoted:
+                    # An unquoted outer heredoc expands ``$(...)`` before the
+                    # consumer runs, even inside inner quoted heredocs. Keep the
+                    # body verbatim so nested substitutions are not stripped.
+                    out.append(body)
+                else:
+                    out.append(_drop_unrun_heredoc_bodies(body))
+            elif unquoted:
                 out.extend(f"$({sub})" for sub in _command_substitutions(body, heredoc=True))
             out.append(lines[end])
             i = end + 1
     return "\n".join(out)
 
 
-def _written_script_runs(header: str, later: str) -> bool:
-    """Keep a written script's body when this command subsequently executes it."""
+def _segment_mentions_path(segment: str, paths: set[str]) -> bool:
+    """True if any token or redirect target in *segment* normalizes to *paths*."""
+    for tok in re.findall(r"[^\s<>&|;()'\"`]+", segment):
+        if os.path.normpath(tok) in paths:
+            return True
+    return False
+
+
+def _written_script_may_run(header: str, later: str) -> bool:
+    """Keep a written script's body unless later references are clearly read-only."""
     paths = {os.path.normpath(path) for path in _re_heredoc_write_paths(header)}
     if not paths:
         return False
     # Text in another here-document is not a later invocation of this script.
     later = _strip_heredoc_bodies(later)
-    if any(_written_script_runs(header, sub) for sub in _command_substitutions(later)):
+    if not _segment_mentions_path(later, paths):
+        return False
+    if any(_written_script_may_run(header, sub) for sub in _command_substitutions(later)):
         return True
     fed: str | None = None  # What `cat FILE |` hands to the next command
     for segment in _split_shell_segments(later):
         words = _command_words(segment, keep_interpreter=True)
         piped, fed = fed, words[1] if words[:1] == ["cat"] and len(words) == 2 else None
-        if _shell_reads_stdin(segment):
-            redirect = re.search(r"(?<![<\d])0?<\s*([^\s<>&|;()]+)", segment)
-            script = redirect.group(1).strip("'\"") if redirect else piped
-            if script and os.path.normpath(script) in paths:
+        if piped and os.path.normpath(piped) in paths:
+            # A piped script is safe only if the consumer is a known reader or
+            # syntax-only shell.
+            name = words[0].rsplit("/", 1)[-1] if words else ""
+            if name not in _DATA_FILE_READERS and not _is_syntax_only_shell(words):
                 return True
-        if not words:
+        if not _segment_mentions_path(segment, paths):
             continue
+        if not words:
+            return True
         name = words[0].rsplit("/", 1)[-1]
+        if name in _DATA_FILE_READERS:
+            continue
+        if _is_syntax_only_shell(words):
+            continue
         if name in _SHELLS:
             script_words = _command_words(segment)
             options = words[1 : len(words) - len(script_words)]
-            words = script_words
-            if words and any(
+            if script_words and any(
                 opt.startswith("-") and not opt.startswith("--") and "c" in opt for opt in options
-            ):  # The literal script supplied to -c
-                if _written_script_runs(header, words[0]):
+            ):
+                if _written_script_may_run(header, script_words[0]):
                     return True
                 continue
-        elif name == "eval":
-            if _written_script_runs(header, " ".join(words[1:])):
-                return True
-            continue
-        elif name in {".", "source"}:
-            words = words[1:]
-        if words and os.path.normpath(words[0]) in paths:
+            # Shell with a different script operand (e.g. ``bash c.sh < a.sh``)
+            # does not execute ``a.sh``; ``bash < a.sh`` reads stdin and does.
+            if (
+                not _shell_reads_stdin(segment)
+                and script_words
+                and os.path.normpath(script_words[0]) not in paths
+            ):
+                continue
             return True
+        return True
     return False
 
 
