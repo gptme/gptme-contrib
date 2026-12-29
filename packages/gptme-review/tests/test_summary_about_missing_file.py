@@ -17,6 +17,10 @@ from gptme_review.core import summary_disclaims_coverage
         "The diff covers the case where a token is not fully provided.",
         "The diff logs which fields are missing.",
         "The command exits 0 when the diff is empty.",
+        "The script exits early when the git diff is empty.",
+        "Posts nothing if the PR's diff is missing.",
+        "The diff collapses the output when context lines are elided.",
+        "Prints a marker so readers know which hunks were elided.",
     ],
 )
 def test_summary_about_missing_input_in_the_code_is_accepted(summary):
@@ -27,6 +31,9 @@ def test_summary_about_missing_input_in_the_code_is_accepted(summary):
     "summary",
     [
         "The diff is missing.",
+        "Exits early when the diff is empty. The supplied diff is missing.",
+        "When I opened the prompt, the diff was missing.",
+        "All hunks and lines of the change are elided.",
         "No findings are reported because the diff is not available.",
         "The diff for this PR was not included in the prompt.",
         "The hunks in the diff are elided.",

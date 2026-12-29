@@ -6490,22 +6490,20 @@ def drop_self_disclaiming_findings(
     return kept, dropped
 
 
-#: "load() returns {} if the file contents are not available" describes the code
-#: under review; a condition says nothing about the reviewer's own input.
-_NOT_CONDITIONAL = "".join(
-    rf"(?<!\b{word} {det})"
-    for word in ("if", "when", "whenever", "where", "while", "unless", "once")
-    for det in ("", "the ", "a ", "an ", "its ", "any ")
+#: What may stand between the reviewer's input and the verb that says it is
+#: missing: anything but a conjunction, which starts a clause with a subject of
+#: its own. "The diff makes load() return {} when the file is missing" does not
+#: say that the diff is missing. Everything else still matches, because a missed
+#: disclaimer scores a false 5/5.
+_SAME_CLAUSE = (
+    r"\b(?:(?!\b(?:if|when|whenever|where|while|unless|once|until|so|because|since"
+    r"|although|though|whether|which|whose)\b)[^.;]){0,48}\b(?<!\bthat )"
 )
-#: The reviewer's input as the subject of the verb that follows. A conjunction in
-#: between starts a clause with a subject of its own: "the diff makes load()
-#: return {} when the file is missing" does not say that the diff is missing.
-#: Anything else may stand there, because a missed disclaimer scores a false 5/5.
-_INPUT_SUBJECT = (
-    _NOT_CONDITIONAL
-    + r"(?:diff|hunks?|excerpts?|file contents?|post-change[^.]{0,20})\b"
-    + r"(?:(?!\b(?:if|when|whenever|where|while|unless|once|until|so|because|since"
-    + r"|although|though|whether|which|whose)\b)[^.;]){0,48}\b(?<!\bthat )"
+#: "exits early when the staged diff is empty" is about the code, too.
+_CONDITION_BEFORE_RE = re.compile(
+    r"\b(?:if|when|whenever|where|while|unless|once|until|whether|which)"
+    r"(?:\s+[\w'’-]+){0,3}\s+$",
+    re.I,
 )
 
 #: Summary-level non-coverage assertions. `self_disclaims` catches a *finding*
@@ -6527,10 +6525,14 @@ SUMMARY_NON_COVERAGE_PHRASES = (
     r"\bdiff (?:cannot|can not|can't) be reviewed\b",
     r"cannot be reviewed",
     r"(?:unable|can\s*not|can't) to review (?:the|this|its|any|the supplied|the provided)?\s*(?:diff|change|pr|patch)",
-    r"(?:hunks?|lines?)\b[^.]{0,48}\b(?:is|are|was|were|has been|have been) elided",
-    _INPUT_SUBJECT
+    r"(?:hunks?|lines?)"
+    + _SAME_CLAUSE
+    + r"(?:is|are|was|were|has been|have been) elided",
+    r"(?:diff|hunks?|excerpts?|file contents?|post-change[^.]{0,20})"
+    + _SAME_CLAUSE
     + r"(?:is|are|was|were|has been|have been) (?:elided|missing|absent|omitted)",
-    _INPUT_SUBJECT
+    r"(?:diff|hunks?|excerpts?|file contents?|post-change[^.]{0,20})"
+    + _SAME_CLAUSE
     + r"(?:is|are|was|were) (?:never|not) (?:shown|included|provided|present|available)",
     r"\bno \+\s*/\s*- lines\b",
     r"\bno @@ hunks?\b",
@@ -6541,9 +6543,8 @@ SUMMARY_NON_COVERAGE_PHRASES = (
     r"\btruncated with\b[^.]{0,24}\bmarkers?\b",
     r"\bno content to review\b",
     r"\bnothing (?:here )?to review\b",
-    _NOT_CONDITIONAL + r"\bdiff (?:is|was|appears) empty\b",
-    _NOT_CONDITIONAL
-    + r"\bno diff (?:was |is )?(?:provided|supplied|available|present|shown)\b",
+    r"\bdiff (?:is|was|appears) empty\b",
+    r"\bno diff (?:was |is )?(?:provided|supplied|available|present|shown)\b",
     r"\btreat (?:this|it) as unreviewable\b",
     # "not fully provided/included/…" variants: an adverb ("fully",
     # "entirely", "completely") between the negation and the participle
@@ -6551,9 +6552,11 @@ SUMMARY_NON_COVERAGE_PHRASES = (
     # gptme/gptme-cloud#1086 (2026-10-01): "The diff was not fully provided
     # in the prompt … No findings are reported" returned 0 findings and still
     # scored a false 5/5. Kept anchored to the reviewer's own input nouns.
-    _INPUT_SUBJECT
+    r"(?:diff|hunks?|excerpts?|file contents?|post-change[^.]{0,20})"
+    + _SAME_CLAUSE
     + r"(?:was|were|is|are) not (?:fully|entirely|completely) (?:provided|supplied|included|shown|available|present)",
-    _INPUT_SUBJECT
+    r"(?:diff|hunks?|excerpts?|file contents?|post-change[^.]{0,20})"
+    + _SAME_CLAUSE
     + r"partial(?:ly)? (?:provided|supplied|included|shown|available|present)",
     # "a/only a partial diff was provided" — require the copula+participle so
     # a summary describing a "partial diff renderer" is not misread.
@@ -6577,8 +6580,11 @@ def summary_disclaims_coverage(summary: str) -> str:
     """
     if not summary:
         return ""
-    m = _SUMMARY_NON_COVERAGE_RE.search(_finding_prose(summary))
-    return m.group(0) if m else ""
+    prose = _finding_prose(summary)
+    for m in _SUMMARY_NON_COVERAGE_RE.finditer(prose):
+        if not _CONDITION_BEFORE_RE.search(prose[: m.start()]):
+            return m.group(0)
+    return ""
 
 
 #: Characters of normalised prose treated as the finding's *claim*, not the
