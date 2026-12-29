@@ -316,6 +316,46 @@ def test_a_backslash_newline_in_a_heredoc_is_not_a_literal_link(source: str, quo
     )
 
 
+@pytest.mark.parametrize("quote", ["", '"'])
+@pytest.mark.parametrize("flag", ["--body", "-b", "--body="])
+@pytest.mark.parametrize("nested", [False, True])
+def test_cat_heredoc_links_require_a_quoted_substitution(
+    quote: str, flag: str, nested: bool
+) -> None:
+    separator = "" if flag.endswith("=") else " "
+    command = (
+        f"gh pr comment 5 -R o/r {flag}{separator}{quote}$(cat <<'EOF'\nCloses #12\nEOF\n){quote}"
+    )
+    if nested:
+        command = f"({command})"
+    rows = refs(command, "")
+    assert [r for r in rows if r[2] == "linked"] == (
+        [("o/r", 12, "linked", None if nested else 1)] if quote else []
+    )
+
+
+@pytest.mark.parametrize(
+    "builtin",
+    [
+        "read <<< x/y",
+        "read -r <<< x/y",
+        "read -p prompt < f",
+        "read -u 3",
+        "read -t 1",
+        "command read <<< x/y",
+    ],
+)
+@pytest.mark.parametrize("nested", [False, True])
+def test_read_invalidates_the_implicit_reply_repo(builtin: str, nested: bool) -> None:
+    use = f'{builtin}; gh pr view 12 -R "$REPLY"'
+    command = f"REPLY=o/r; ({use})" if nested else f"REPLY=o/r; {use}"
+    assert refs(command) == [(None, 12, "viewed", None)]
+
+
+def test_read_does_not_invalidate_an_unrelated_repo() -> None:
+    assert refs('R=o/r; read <<< x/y; gh pr view 12 -R "$R"') == [("o/r", 12, "viewed", None)]
+
+
 @pytest.mark.parametrize("builtin", ["readarray -t R < repos.txt", "getopts ab R -a"])
 def test_builtin_writes_invalidate_a_repo_variable(builtin: str) -> None:
     assert refs(f'R=o/r; {builtin}; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]

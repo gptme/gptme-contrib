@@ -24,6 +24,7 @@ from .shell_parse import (
     _gh_api_endpoint,
     _gh_api_writes,
     _mask_quoted,
+    _mask_quoted_with_status,
     _mask_substitutions,
     _shell_tokens,
     _split_shell_segments,
@@ -355,6 +356,12 @@ def _repo_flag_slug(value: str) -> str | None:
 
 def _times_set(cmd: str, name: str) -> int:
     """How often *cmd* sets a variable; a loop, ``read`` or ``unset`` counts as many times."""
+    # With no destination read writes REPLY. Conservatively invalidate it for
+    # any read rather than interpreting every builtin option and its argument.
+    if name == "REPLY" and any(
+        _command_words(segment)[:1] == ["read"] for segment in _split_shell_segments(cmd)
+    ):
+        return 2
     if re.search(
         rf"\b(?:(?:for|select)\s+|(?:read|readarray|mapfile|printf|unset|getopts)\b[^;|&\n]*\s){name}\b",
         cmd,
@@ -473,8 +480,12 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
             # Unquoted heredocs expand parameters/arithmetic and remove escaped
             # newlines. Keep the argument opaque, without trusting raw links.
             text = ""
+        # Only a quoted substitution preserves the text as one body argument.
+        # An unquoted result undergoes field splitting and globbing; retain the
+        # opaque argument but do not claim its complete text as a literal body.
+        quoted = _mask_quoted_with_status("".join(out))[1]
         marker = f"__REFS_HEREDOC_{len(texts)}__"
-        texts[marker] = text
+        texts[marker] = text if quoted else ""
         out.append(marker)
         pos = end.end()
     return "".join(out) + cmd[pos:]
