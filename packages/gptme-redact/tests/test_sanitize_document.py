@@ -64,6 +64,47 @@ class TestFormulaInjection:
     @pytest.mark.parametrize(
         "text",
         [
+            '="x"&SUM(1)',
+            "='a'!A1&SUM(1)",
+            "=-SUM(1)",
+            "= SUM(1)",
+            "=+SUM(1)",
+            "=_xlfn.SUM(1)",
+            "={1}&SUM(1)",
+            "| =@SUM(1) |",
+            '+"x"&SUM(1)',
+            "--SUM(1)",
+        ],
+    )
+    def test_detects_formula_with_non_alphanumeric_start(self, text):
+        r = scan_document(text)
+        assert r.blocked
+        assert [f.category for f in r.findings] == ["formula_injection"]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "== heading ==",
+            "=====",
+            "--- | ---",
+            "-- signature",
+            "+-5",
+            "- parse_args()",
+            "+ parse_args()",
+            "| = | =    |",
+            "= 65536 tokens",
+            "= required asset names and signatures",
+            "= trial completed",
+        ],
+    )
+    def test_does_not_trigger_on_markdown_punctuation(self, text):
+        r = scan_document(text)
+        assert r.findings == []
+        assert not r.blocked
+
+    @pytest.mark.parametrize(
+        "text",
+        [
             "| -2+3+cmd|' /C calc'!A0 | x |",
             "| -cmd\\|'/c calc'!A0 |",
             "| -cmd |' /C calc'!A0 |",

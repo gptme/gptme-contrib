@@ -38,12 +38,13 @@ from . import Finding, Severity, redact
 # table pipe (``|``) followed by optional whitespace -- Markdown tables are
 # the #1 surface firecrawl / anydoc produces from Excel/CSV exports.
 #
-# We deliberately require a word character (or ``(`` / ``$``) immediately
-# after the trigger so that benign arithmetic like ``- 5 + 3`` or a Markdown
-# list ``- foo`` does NOT trigger. ``$`` covers ``=$cmd|...`` style; ``(``
-# covers ``=cmd(...)`` style.
+# Formulas can begin with a string, sheet name, sign, implicit intersection,
+# identifier or array, as well as a letter, digit or parenthesis. Leave ``=``
+# out of the tail so Markdown headings and underlines stay out. Only ``=``
+# may skip whitespace before its expression; signed Markdown list items stay
+# out, and signed candidates still need the payload check below.
 _FORMULA_TRIGGERS = ("=", "@", "+", "-")
-_FORMULA_TAIL = r"[A-Za-z0-9($\\]"  # what must follow a trigger to count as injection
+_FORMULA_TAIL = r"""[A-Za-z0-9($\\'"@+_{-]"""
 
 # Build one regex that matches any of the four triggers at line-start OR
 # after a table pipe. re.MULTILINE makes ``^`` match per line; we keep the
@@ -52,12 +53,15 @@ _FORMULA_REGEX = re.compile(
     r"(?:^|\|)[^\S\n]*(?P<trigger>"
     + "|".join(re.escape(t) for t in _FORMULA_TRIGGERS)
     + r")"
+    + r"(?P<gap>(?:(?<==)[^\S\n]*)?)"
     + _FORMULA_TAIL,
     re.MULTILINE,
 )
 
-# ``=`` at a cell start is unambiguously a formula. ``+``, ``-`` and ``@`` are
-# also ordinary Markdown text: signed deltas (``| -5ms |``, ``| +12 |``) and
+# ``=`` immediately followed by an expression is a formula. A spaced ``=``
+# also occurs in prose, so it needs the same payload check as signed text.
+# ``+``, ``-`` and ``@`` are also ordinary Markdown text: signed deltas
+# (``| -5ms |``, ``| +12 |``) and
 # ``@username`` mentions. A spreadsheet evaluates those to a number or a
 # ``#NAME?`` error; neither executes anything. Those three triggers therefore
 # only count when the cell also carries a payload: a function call
@@ -160,7 +164,10 @@ def _formula_matches(text: str) -> list[re.Match[str]]:
     """
     matches: list[re.Match[str]] = []
     candidates = list(_FORMULA_REGEX.finditer(text))
-    if all(m.group("trigger") not in _PAYLOAD_REQUIRED_TRIGGERS for m in candidates):
+    if not any(
+        m.group("trigger") in _PAYLOAD_REQUIRED_TRIGGERS or m.group("gap")
+        for m in candidates
+    ):
         return candidates
     # Calls and references to another workbook: both count by where they start.
     payloads = sorted(
@@ -178,7 +185,9 @@ def _formula_matches(text: str) -> list[re.Match[str]]:
     positions: list[int] = []
     ends: list[int] = []
     for match in candidates:
-        if match.group("trigger") not in _PAYLOAD_REQUIRED_TRIGGERS:
+        if not (
+            match.group("trigger") in _PAYLOAD_REQUIRED_TRIGGERS or match.group("gap")
+        ):
             matches.append(match)
             continue
         start = match.start("trigger")
