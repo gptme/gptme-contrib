@@ -678,7 +678,16 @@ def test_unmodelled_cat_output_keeps_the_write(monkeypatch, tree_sitter, later):
 @pytest.mark.parametrize("tree_sitter", [True, False])
 @pytest.mark.parametrize("copier", ["cp", "mv"])
 @pytest.mark.parametrize(
-    "option", ["--target-directory=d", "--target-directory d", "-td", "-ftd", "-t d"]
+    "option",
+    [
+        "--target-directory=d",
+        "--target-directory d",
+        "--target d",
+        "--t=d",
+        "-td",
+        "-ftd",
+        "-t d",
+    ],
 )
 @pytest.mark.parametrize("after_source", [False, True])
 def test_target_directory_option_invalidates_short_copy(
@@ -804,11 +813,66 @@ def test_skipped_replacement_in_a_target_directory(
 
 
 @pytest.mark.parametrize("tree_sitter", [True, False])
-@pytest.mark.parametrize("option", ["-f", "-Snew", "--suffix -n", "--suffix=-u", "--"])
+@pytest.mark.parametrize("option", ["-f", "-Snew", "--suffix -n", "--suf -n", "--suffix=-u", "--"])
 def test_certain_replacement_keeps_the_short_bound(tmp_path, monkeypatch, tree_sitter, option):
     command = (
         _SCRIPT.format("# first\n" + _WRITES_B)
         + "cat a.sh > run.sh; head -n 1 a.sh > short.sh; "
         + f"cp {option} short.sh run.sh; bash run.sh"
     )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
+_CUT = "head -n 1 a.sh > run.sh"
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "compound",
+    [
+        f"false && {{ echo x; {_CUT}; }}",
+        f"true || ( cd .; {_CUT} )",
+        f"true || {{\necho x\n{_CUT}\n}}",
+        f"false && {{ (echo x); {_CUT}; }}",
+        f"false && {{ echo x; }} | {_CUT}",
+        f"if false; then {_CUT}; fi",
+        f"if true; then echo done; else {_CUT}; fi",
+        f"if false; then echo fi; {_CUT}; fi",
+        f"if false; then echo $(echo x) fi; {_CUT}; fi",
+        f"if false; then if true; then echo x; fi; {_CUT}; fi",
+        f"while false; do echo x; {_CUT}; done",
+        f"until true; do {_CUT}; done",
+        f"for f in; do echo x; {_CUT}; done",
+        f"case x in y) echo q; {_CUT};; esac",
+        f"case x in (y) echo q; {_CUT};; esac",
+        f"f() {{ echo q; {_CUT}; }}",
+        f"f()\n{{\necho q\n{_CUT}\n}}",
+        f"function f {{ echo q; {_CUT}; }}",
+    ],
+)
+def test_skipped_compound_keeps_the_old_script(tmp_path, monkeypatch, tree_sitter, compound):
+    command = (
+        _SCRIPT.format("# first\n" + _WRITES_B) + f"cat a.sh > run.sh; {compound}; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "before",
+    [
+        "cd . && (echo y)",
+        "true && { echo x; }",
+        "true && { if true; then echo x; fi }",
+        "for i in 1; do echo x; done",
+        "if true; then echo x; fi",
+        "case x in x) echo y;; esac",
+        "f() { echo x; }",
+        "true && echo ${HOME} $(echo y) if for",
+        "{ echo x",
+    ],
+)
+def test_finished_compound_keeps_the_short_bound(tmp_path, monkeypatch, tree_sitter, before):
+    end = "; }" if before == "{ echo x" else ""
+    command = _SCRIPT.format("# first\n" + _WRITES_B) + f"{before}; {_CUT}{end}; bash run.sh"
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])

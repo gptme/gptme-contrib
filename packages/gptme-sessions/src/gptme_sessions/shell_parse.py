@@ -36,6 +36,7 @@ from .gh_api_args import _gh_api_endpoint as _gh_api_endpoint
 from .gh_api_args import _gh_api_parse as _gh_api_parse
 from .gh_api_args import _gh_api_writes as _gh_api_writes
 from .shell_readers import (
+    CompoundTracker,
     UNKNOWN,
     executed_text,
     heredoc_contents,
@@ -758,7 +759,9 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
     later = _strip_heredoc_bodies(later)
     if not paths or not _segment_mentions_path(later, paths):
         return 0
-    conditional = False  # A write after ``&&``/``||`` may not happen: copies can't be told.
+    # A write after ``&&``/``||`` or in a compound may not happen: copies can't be told.
+    conditional = False
+    compounds = CompoundTracker()
     executed = max(
         (
             _written_script_prefix(header, sub, body, literal=literal)
@@ -774,6 +777,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         piped, fed = fed, None
         piped_content, fed_content = fed_content, None
         masked = _mask_quoted(segment)
+        conditional = compounds.may_skip(masked, conditional) or conditional
         if conditional and writes_files(masked) and _segment_mentions_path(segment, paths):
             return len(source)
         if segment.strip():  # Empty lines after &&/|| continue the same conditional list.

@@ -307,11 +307,11 @@ def _copy_words(words: list[str]) -> tuple[list[str], bool, bool]:
     for word in args:
         if options and word == "--":
             options = False
-        elif options and word == "--target-directory":
+        elif options and re.fullmatch("--t[a-z-]*", word):  # GNU accepts shortened names.
             target_directory = next(args, "")
-        elif options and word.startswith("--target-directory="):
+        elif options and re.match("--t[a-z-]*=", word):
             target_directory = word.split("=", 1)[1]
-        elif options and word == "--suffix":
+        elif options and re.fullmatch("--su[fix]*", word):
             next(args, "")  # The backup suffix is not an input file.
         elif options and word.startswith("-") and not word.startswith("--"):
             # -t and -S consume the rest of a cluster or the next word. A 't'
@@ -321,13 +321,73 @@ def _copy_words(words: list[str]) -> tuple[list[str], bool, bool]:
                 value = word[match.end() + 1 :] or next(args, "")
                 if match[0] == "t":
                     target_directory = value
-        elif options and re.match("--(?:no-c|i|u)", word):  # GNU accepts shortened names.
+        elif options and re.match("--(?:no-c|i|u)", word):
             may_skip = True
         elif not options or not word.startswith("-"):
             operands.append(word)
     if target_directory is not None:
         operands.append(target_directory)
     return [words[0], *operands], target_directory is not None, may_skip
+
+
+_COMPOUND_ENDS = {
+    "{": "}",
+    "if": "fi",
+    "while": "done",
+    "until": "done",
+    "for": "done",
+    "select": "done",
+    "case": "esac",
+}
+
+
+class CompoundTracker:
+    """Which ``if``, loop, ``case``, group and function bodies are open between segments."""
+
+    def __init__(self) -> None:
+        # (closing token, may be skipped, whether a command can start after it)
+        self._open: list[tuple[str, bool, bool]] = []
+        self._function = False  # A function's body follows; it runs only when called.
+
+    def may_skip(self, masked: str, conditional: bool) -> bool:
+        """Whether any of a segment is in a body that may not run.
+
+        *masked* has quoted text masked. *conditional* says that the segment follows
+        ``&&``/``||``, so a group that it opens may be skipped as a whole.
+        """
+        skipped = any(skip for _, skip, _ in self._open)
+        at_command = True  # Only there are words like ``if`` and ``done`` keywords.
+        function_name = False
+        for token in re.findall(r"[^\s()]*\(\s*\)|[^\s()]*\(|\)|[^\s()]+", masked):
+            if token[-1] == ")" and len(token) > 1:  # ``name()``
+                self._function = at_command = True
+            elif token[-1] == "(":  # A subshell; with text before it a substitution or array.
+                skip = conditional or self._function
+                self._function = False
+                self._open.append((")", skip, token == "("))
+                skipped |= skip
+                at_command = True
+            elif token == ")":  # Without an open parenthesis it ends a ``case`` pattern.
+                at_command = True
+                if self._open and self._open[-1][0] == ")":
+                    at_command = self._open.pop()[2]
+            elif function_name:
+                self._function, function_name = True, False
+            elif not at_command:
+                continue
+            elif token in _COMPOUND_ENDS:
+                skip = conditional or self._function or token != "{"
+                self._function = False
+                self._open.append((_COMPOUND_ENDS[token], skip, True))
+                skipped |= skip
+                at_command = token not in ("for", "select", "case")
+            elif self._open and token == self._open[-1][0]:
+                self._open.pop()
+            elif token == "function":
+                function_name = True
+            else:
+                at_command = token in ("then", "do", "else", "elif", "!", "time")
+        return skipped
 
 
 def writes_files(masked: str) -> bool:
