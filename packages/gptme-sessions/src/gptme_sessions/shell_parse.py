@@ -485,6 +485,10 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             continue
         # Quoted text and comments are masked, going by all the lines so far.
         masked = _mask_quoted("\n".join(out))[-len(line) :]
+        first = len(out) - 1
+        while first and out[first - 1].endswith("\\"):
+            first -= 1
+        continued = " ".join(part[:-1] for part in out[first:-1])
         for m in _HEREDOC_OP_RE.finditer(line):
             if masked[m.start()] != "<" or line[: m.start()].endswith("<"):  # <<< is a here-string
                 continue
@@ -500,7 +504,7 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             else:
                 continue
             body = "\n".join(lines[i:end])
-            before = _split_shell_segments(line[: m.start()])[-1]
+            before = _split_shell_segments(f"{continued} {line[: m.start()]}")[-1]
             after = _HEREDOC_OP_RE.sub(" ", line[m.end() :])
             # Any shell in the pipeline counts, whatever its options and wrappers:
             # a body kept for nothing is only searched, a dropped one is lost.
