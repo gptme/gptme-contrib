@@ -125,7 +125,7 @@ _WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
 }
 _KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "{"})
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_BREAKS = ";&|()`"  # what ends a simple command
+_BREAKS = ";&|()"  # what ends a simple command
 _REDIRECT_RE = re.compile(r"^\d*(?:>>?|<)")
 _HEREDOC_RE = re.compile(
     r"^(?P<before>.*)(?<!<)<<(?!<)-?\s*\\?(?P<q>['\"]?)(?P<end>[\w.+/-]+)(?P=q)"
@@ -138,7 +138,7 @@ _QUOTED = (
 )
 _INNER_RE = re.compile(
     r"\$\x04(\d+)\x04"
-)  # with its number: where a quoted "$(...)" or "`...`" was
+)  # with its number: where a $(...), `...` or <(...) was
 _SECONDS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
@@ -164,7 +164,7 @@ def _plain(text: str, bodies: list[str]) -> str:
     """*text* so that ``shlex`` can split it into commands.
 
     Line ends become ``;`` and comments go. Quoted text that would read as an
-    operator or redirection is marked. A ``$(...)`` or backticks in double quotes move to *bodies*.
+    operator or redirection is marked. What is in ``$(...)``, backticks and ``<(...)`` moves to *bodies*.
     """
     out: list[str] = []
     i = 0
@@ -202,8 +202,12 @@ def _plain(text: str, bodies: list[str]) -> str:
             i = text.find("\n", i) if "\n" in text[i:] else len(text)
         elif c == "\n":
             out.append(" ; ")
-        elif c in "<>" and text[i : i + 1] == "(":
-            out.append(" /dev/fd/63 ; ")  # the output of a command, as a file
+        elif c == "`" or (c in "<>$" and text[i : i + 1] == "("):
+            i += c != "`"
+            end = _close(text, i, "`" if c == "`" else ")")
+            bodies.append(text[i:end])
+            out.append(f"$\x04{len(bodies) - 1}\x04")
+            i = end + 1
         else:
             out.append(c)
     return "".join(out)
@@ -243,11 +247,8 @@ def _simple_commands(
             if ch == "(":
                 opened += 1
                 shell += (opened,)
-            elif ch == ")" or (ch == "`" and shell and shell[-1] < 0):
+            elif ch == ")":
                 shell = shell[:-1]
-            elif ch == "`":  # negative: the next one closes it
-                opened += 1
-                shell += (-opened,)
     if words:
         commands.append((shell, piped, words))
     return commands
@@ -429,17 +430,16 @@ def _find_wide(
             for n in range(len(shell), -1, -1)
             if shell[:n] in folders
         )
-        for word in words:  # "$(find / ...)" inside a quoted word
+        for word in words:  # what $(...) and the like run
             for n in _INNER_RE.findall(word):
                 inner = bodies[int(n)]
                 if hit := _find_wide(inner, cwd, home, bodies, outer, level + 1):
                     return hit
-        args, limit = _unwrap(words)
-        limit = min((x for x in (limit, outer) if x is not None), default=None)
-        own = [bodies[int(a[len(_BODY) :])] for a in args if a.startswith(_BODY)]
+        own = [bodies[int(w[len(_BODY) :])] for w in words if w.startswith(_BODY)]
         fed = own[-1] if own else fed if piped else None
-        piped = piped or any(re.match(r"0?<", a) for a in args)
-        args = _without_redirects(args)
+        piped = piped or any(re.match(r"0?<", w) for w in words)
+        args, limit = _unwrap(_without_redirects(words))
+        limit = min((x for x in (limit, outer) if x is not None), default=None)
         if not args:
             continue
         head = posixpath.basename(args[0])
