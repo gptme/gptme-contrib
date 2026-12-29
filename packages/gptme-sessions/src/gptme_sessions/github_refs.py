@@ -85,6 +85,15 @@ _REMOTE_SLUG_RE = re.compile(
     r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
     re.IGNORECASE,
 )
+_REPO_FLAG_RE = re.compile(
+    r"(?:(?:https?://)?(?:www\.)?github\.com/)?([a-z0-9_.-]+/[a-z0-9_.-]+?)(?:\.git)?/?",
+    re.IGNORECASE,
+)
+_REPO_ASSIGNMENT_RE = re.compile(r"\w=['\"]?[\w.:/-]+/[\w.-]+")
+# Groups: ``-`` of ``<<-``, the quoting of the delimiter, the delimiter.
+_CAT_HEREDOC_RE = re.compile(
+    r"\$\(\s*cat[ \t]*<<(-?)[ \t]*(['\"\\]?)([A-Za-z0-9_.-]+)['\"]?[ \t]*\n"
+)
 _CHECKOUT_BRANCH_RE = re.compile(r"Switched to (?:a new )?branch '([^']+)'")
 
 # Flags whose values are free-form text (bodies, titles, commit messages) that
@@ -330,6 +339,85 @@ def _extract_linked_refs(text: str, default_repo: str | None) -> list[tuple[str 
     return out
 
 
+def _repo_flag_slug(value: str) -> str | None:
+    """``owner/repo`` named by a ``-R`` value, or ``None`` when it does not say.
+
+    ``gh`` also takes ``github.com/owner/repo`` and a URL. A shell variable
+    (``-R "$REPO"``) or another host is unresolved, never a repo of that name.
+    """
+    m = _REPO_FLAG_RE.fullmatch(value)
+    return m.group(1).lower() if m else None
+
+
+def _literal_repos(cmd: str) -> dict[str, str]:
+    """Variables that *cmd* sets once, to a plain ``owner/repo``.
+
+    A name that is set twice, or by a loop or ``read``, has no single value.
+    """
+    repos: dict[str, str] = {}
+    if not _REPO_ASSIGNMENT_RE.search(cmd):
+        return repos
+    for seg in _split_shell_segments(cmd):
+        if _command_words(seg):
+            continue  # `R=o/r gh ...` sets R for that command only
+        for token in _shell_tokens(seg):
+            name, eq, value = token.partition("=")
+            if not eq or not name.isidentifier() or not _repo_flag_slug(value):
+                continue
+            sets = re.findall(rf"(?<![\w$-]){name}\+?=", cmd)
+            others = re.search(
+                rf"\b(?:(?:for|select)\s+|(?:read|mapfile|printf)\b[^;|&\n]*\s){name}\b", cmd
+            )
+            if len(sets) == 1 and not others:
+                repos[name] = value
+    return repos
+
+
+def _expand_repos(text: str, repos: dict[str, str]) -> str:
+    return re.sub(
+        r"\$(?:\{(\w+)\}|(\w+))", lambda m: repos.get(m[1] or m[2], m[0]), text, flags=re.ASCII
+    )
+
+
+def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
+    """Replace each ``$(cat <<'EOF' ... )`` with one opaque word, its text kept in *texts*.
+
+    This is how agents pass a body. The text is data, but its quotes and
+    parentheses would mislead the shell parsing below. A body in which bash
+    would still run a substitution stays as it is.
+    """
+    out: list[str] = []
+    pos = 0
+    while m := _CAT_HEREDOC_RE.search(cmd, pos):
+        out.append(cmd[pos : m.start()])
+        pos = m.end()
+        tabs = r"\t*" if m.group(1) else ""
+        delimiter = re.compile(rf"^{tabs}{re.escape(m.group(3))}\n\s*\)", re.MULTILINE)
+        end = delimiter.search(cmd, pos)
+        text = cmd[pos : end.start()] if end else ""
+        if end is None or (not m.group(2) and _command_substitutions(text, heredoc=True)):
+            out.append(m.group(0))
+            continue
+        marker = f"__REFS_HEREDOC_{len(texts)}__"
+        texts[marker] = text
+        out.append(marker)
+        pos = end.end()
+    return "".join(out) + cmd[pos:]
+
+
+def _is_plain_cat(substitution: str) -> bool:
+    """Whether a substitution is only ``cat`` of files.
+
+    Its output becomes an argument, so nothing of it can be mistaken for the
+    output of the command around it. A redirect (``cat x >&2``) could be.
+    """
+    segments = [s for s in _split_shell_segments(substitution) if s.strip()]
+    if len(segments) != 1 or _command_substitutions(segments[0]):
+        return False
+    words = _shell_tokens(segments[0])
+    return words[:1] == ["cat"] and not any(set(w) <= set("();<>|&") for w in words)
+
+
 def _parse_gh_flags(args: list[str]) -> tuple[str | None, str | None, list[str], list[str]]:
     """Parse common ``gh pr/issue`` flags.
 
@@ -384,11 +472,11 @@ def _parse_gh_flags(args: list[str]) -> tuple[str | None, str | None, list[str],
             positionals.extend(args[i + 1 :])
             break
         if tok in ("-R", "--repo") and i + 1 < n:
-            repo_flag = args[i + 1].strip().lower()
+            repo_flag = args[i + 1].strip()
             i += 2
             continue
         if tok.startswith("--repo="):
-            repo_flag = tok.split("=", 1)[1].strip().lower()
+            repo_flag = tok.split("=", 1)[1].strip()
             i += 1
             continue
         if tok in ("-H", "--head") and i + 1 < n:
@@ -422,6 +510,14 @@ def _parse_gh_flags(args: list[str]) -> tuple[str | None, str | None, list[str],
         positionals.append(tok)
         i += 1
     return repo_flag, head_flag, bodies, positionals
+
+
+def _reads_body_from_stdin(args: list[str]) -> bool:
+    return any(
+        arg in ("--body-file=-", "-F-")
+        or (arg in ("-F", "--body-file") and args[i + 1 : i + 2] == ["-"])
+        for i, arg in enumerate(args)
+    )
 
 
 def _parse_git_push(tokens: list[str]) -> tuple[str | None, str | None] | None:
@@ -513,10 +609,15 @@ def _extract_from_shell(
     repo_cache: dict[str, str | None],
     last_pushed_branch: dict[str, str],
     shell_depth: int = 0,
+    heredocs: dict[str, str] | None = None,
+    repos: dict[str, str] | None = None,
 ) -> list[RefEvent]:
     """Extract RefEvents from one shell tool call."""
     # Preserve raw heredoc text only for linked-issue extraction on create/comment/edit.
-    stripped = _strip_heredoc_bodies(cmd)
+    stdin_texts: list[tuple[str, str]] = []
+    heredocs = {} if heredocs is None else heredocs
+    stripped = _strip_heredoc_bodies(_lift_cat_heredocs(cmd, heredocs), stdin_texts)
+    repos = {**(repos or {}), **_literal_repos(stripped)}
     # Keep parenthesized shell groups intact so their cwd/branch changes cannot
     # escape into later commands. Nested groups are handled by recursion.
     spans = _subshell_spans(stripped)
@@ -536,7 +637,12 @@ def _extract_from_shell(
 
     # Combined output has no per-command provenance. Do not recover creation
     # URLs (or checkout branches) from a result shared by multiple commands.
-    if len(segments) > 1 or subshells or _command_substitutions(stripped):
+    # `--body "$(cat body.md)"` only builds an argument and prints nothing.
+    if (
+        len(segments) > 1
+        or subshells
+        or not all(_is_plain_cat(sub) for sub in _command_substitutions(stripped))
+    ):
         paired_result = None
 
     # A multi-command shell call has only one final exit status, so individual
@@ -573,6 +679,8 @@ def _extract_from_shell(
                         repo_cache=repo_cache,
                         last_pushed_branch=last_pushed_branch.copy(),
                         shell_depth=shell_depth + 1,
+                        heredocs=heredocs,
+                        repos=repos,
                     )
                 )
             continue
@@ -591,6 +699,8 @@ def _extract_from_shell(
                         repo_cache=repo_cache,
                         last_pushed_branch=last_pushed_branch.copy(),
                         shell_depth=shell_depth + 1,
+                        heredocs=heredocs,
+                        repos=repos,
                     )
                 )
 
@@ -619,6 +729,7 @@ def _extract_from_shell(
                             repo_cache=repo_cache,
                             last_pushed_branch=last_pushed_branch,
                             shell_depth=shell_depth + 1,
+                            heredocs=heredocs,
                         )
                     )
                     break
@@ -666,6 +777,7 @@ def _extract_from_shell(
         if api_args is not None:
             endpoint = _gh_api_endpoint(api_args)
             if endpoint:
+                endpoint = _expand_repos(endpoint, repos)
                 m = _GH_API_PATH_RE.match(endpoint)
                 if m:
                     repo = m.group(1).lower()
@@ -714,7 +826,17 @@ def _extract_from_shell(
                 kind = "pr" if group == "pr" else "issue"
                 rest = command_words[3:]
                 repo_flag, head_flag, bodies, positionals = _parse_gh_flags(rest)
-                default_repo = repo_flag or resolve_repo_from_dir(cur_cwd, repo_cache)
+                default_repo = (
+                    _repo_flag_slug(_expand_repos(repo_flag, repos))
+                    if repo_flag
+                    else resolve_repo_from_dir(cur_cwd, repo_cache)
+                )
+                if _reads_body_from_stdin(rest):
+                    bodies += [t for reader, t in stdin_texts if reader.strip() == seg.strip()]
+                bodies = [
+                    re.sub(r"__REFS_HEREDOC_\d+__", lambda m: heredocs.get(m[0], m[0]), body)
+                    for body in bodies
+                ]
 
                 if action == "created":
                     # Recover created ref from paired result URL. Without a paired

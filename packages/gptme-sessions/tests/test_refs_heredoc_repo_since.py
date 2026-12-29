@@ -1,0 +1,182 @@
+"""``refs`` finds a PR opened with a heredoc body, and never answers a wrong "no"."""
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from gptme_sessions import session_index
+from gptme_sessions.github_refs import RefEvent, extract_refs
+from gptme_sessions.index_cli import _parse_since, refs_command
+from gptme_sessions.transcript import NormalizedMessage
+
+URL = "https://github.com/o/r/pull/102"
+TEXT = """## Summary
+It's "done" with `code`, (parens) and $5; see https://github.com/x/y/pull/9
+Closes #12
+"""
+
+
+def refs(command: str, output: str = URL) -> list[tuple[str | None, int | None, str, int | None]]:
+    call = NormalizedMessage(
+        role="assistant",
+        content="",
+        tool_name="Bash",
+        tool_input={"command": command},
+        tool_call_id="t",
+    )
+    result = NormalizedMessage(
+        role="tool_result", content=output, tool_result=output, tool_call_id="t"
+    )
+    events: list[RefEvent] = extract_refs([call, result])
+    return [(e.repo, e.number, e.action, e.ok) for e in events]
+
+
+CREATED = ("o/r", 102, "created", 1)
+LINKED = ("o/r", 12, "linked", 1)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"gh pr create -R o/r --title x --body \"$(cat <<'EOF'\n{TEXT}EOF\n)\"",
+        f"gh pr create -R o/r --body \"$(cat <<'EOF'\n{TEXT}EOF\n)\" --title x --draft",
+        f"gh pr create -R o/r --title x --body-file - <<'EOF'\n{TEXT}EOF",
+        f"gh pr create -R o/r --title x -F - <<'EOF'\n{TEXT}EOF\n",
+        'gh pr create -R o/r --title x --body "$(cat <<EOF\nCloses #12\nEOF\n)"',
+    ],
+)
+def test_pr_with_a_heredoc_body_is_credited(command: str) -> None:
+    assert refs(command) == [CREATED, LINKED]
+
+
+def test_heredoc_body_after_a_push_still_links() -> None:
+    command = (
+        "git push -u origin fix && gh pr create -R o/r --title 'fixes #3' "
+        f"--body \"$(cat <<'EOF'\n{TEXT}EOF\n)\""
+    )
+    assert ("o/r", 12, "linked", None) in refs(command)
+    assert not [r for r in refs(command) if r[1] in (3, 9)]
+
+
+def test_heredoc_body_in_a_shell_script_argument_links() -> None:
+    command = f"(gh pr create -R o/r --title x --body \"$(cat <<'EOF'\n{TEXT}EOF\n)\")"
+    assert refs(command) == [("o/r", 12, "linked", None)]
+
+
+def test_commands_named_in_a_heredoc_body_are_not_actions() -> None:
+    body = "It's ready:\n1) then run\ngh pr merge 5 -R o/r\n"
+    command = f"gh pr comment 102 -R o/r --body \"$(cat <<'EOF'\n{body}EOF\n)\""
+    assert refs(command, "") == [("o/r", 102, "commented", 1)]
+
+
+def test_body_read_from_a_file_does_not_hide_the_pr() -> None:
+    assert refs('gh pr create -R o/r --title x --body "$(cat body.md)"') == [CREATED]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "$(cat body.md >&2)",
+        "$(cat body.md; gh pr view 102 -R o/r)",
+        "$(./make-body.sh)",
+        "$(cat <<EOF\n$(./make-body.sh)\nEOF\n)",
+    ],
+)
+def test_other_substitutions_still_leave_the_output_unclaimed(body: str) -> None:
+    rows = refs(f'gh pr create -R o/r --title x --body "{body}"')
+    assert not [r for r in rows if r[2] == "created"]
+
+
+def test_heredoc_of_another_command_links_nothing() -> None:
+    rows = refs(
+        "cat > notes.md <<'EOF'\nCloses #7\nEOF\n"
+        "gh pr create -R o/r --title x --body-file - <<'EOF'\nCloses #12\nEOF"
+    )
+    assert rows == [("o/r", 12, "linked", None)]
+
+
+@pytest.mark.parametrize(
+    "flag, repo",
+    [
+        ('-R "$REPO"', None),
+        ("--repo=$REPO", None),
+        ('-R "${OWNER}/r"', None),
+        ('-R "$(cat repo.txt)"', None),
+        ("-R ghe.example.com/o/r", None),
+        ("-R O/R", "o/r"),
+        ("-R github.com/o/r", "o/r"),
+        ("-R https://github.com/o/r.git", "o/r"),
+    ],
+)
+def test_only_a_named_repo_is_stored(flag: str, repo: str | None) -> None:
+    assert refs(f"gh pr comment 12 {flag} -b done", "ok") == [(repo, 12, "commented", 1)]
+
+
+def test_a_variable_repo_is_not_replaced_by_the_checkout(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/here/checkout.git\n'
+    )
+    command = f'cd {tmp_path} && gh pr view 12 -R "$REPO"'
+    assert [r[0] for r in refs(command)] == [None]
+
+
+@pytest.mark.parametrize(
+    "command, repo",
+    [
+        ('REPO=O/R; gh pr view 12 -R "$REPO"', "o/r"),
+        ("cd /x && R='o/r'\ngh pr view 12 --repo ${R}", "o/r"),
+        ('R=o/r N=12; gh api "repos/$R/pulls/12"', "o/r"),
+        ("R=o/r; (gh pr view 12 -R $R)", "o/r"),
+        ("R=o/r; echo $(gh pr view 12 -R $R)", "o/r"),
+        ("R=o/r\nfor n in 1 2; do gh pr view 12 -R $R; done # for all of R", "o/r"),
+        ("R=o/r; R=x/y; gh pr view 12 -R $R", None),
+        ("R=o/r; for R in a/b c/d; do gh pr view 12 -R $R; done", None),
+        ("R=o/r; read -r R < f; gh pr view 12 -R $R", None),
+        ("R=o/r gh pr view 12 -R $R", None),
+        ("(R=o/r); gh pr view 12 -R $R", None),
+        ("R=$1; gh pr view 12 -R $R", None),
+        ("OR=o/r; gh pr view 12 -R $R", None),
+    ],
+)
+def test_a_repo_variable_set_once_in_the_command_is_resolved(
+    command: str, repo: str | None
+) -> None:
+    assert [(r[0], r[2]) for r in refs(command) if r[1] == 12] == [(repo, "viewed")]
+
+
+@pytest.mark.parametrize(
+    "since, age",
+    [
+        ("2 days ago", timedelta(days=2)),
+        ("1.5d", timedelta(days=1.5)),
+        ("30min", timedelta(minutes=30)),
+        ("2weeks", timedelta(weeks=2)),
+        ("2h", timedelta(hours=2)),
+    ],
+)
+def test_since_takes_what_discover_takes(since: str, age: timedelta) -> None:
+    start = datetime.fromisoformat(_parse_since(since) or "")
+    assert abs(datetime.now(timezone.utc) - age - start) < timedelta(seconds=30)
+
+
+def test_since_takes_a_time_and_all() -> None:
+    assert _parse_since("2026-08-24T10:00:00Z") == "2026-08-24T10:00:00+00:00"
+    assert _parse_since("2026-08-24 10:00:00+02:00") == "2026-08-24T10:00:00+02:00"
+    assert _parse_since("all") is None
+    assert _parse_since(None) is None
+
+
+@pytest.mark.parametrize("since", ["yesterday", "2026-13-45T00:00", "99999999999d"])
+def test_since_refuses_what_it_cannot_read(
+    since: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(session_index.INDEX_ENV, str(tmp_path / "none.sqlite"))
+    out = CliRunner().invoke(refs_command, ["o/r#12", "--since", since, "--json"])
+    assert out.exit_code == 2
+    assert "--since" in out.output
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(out.output)

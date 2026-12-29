@@ -1652,7 +1652,7 @@ def _shell_reads_stdin(segment: str) -> bool:
 _HEREDOC_OP_RE = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|(\\?)([A-Za-z0-9_.@%+-]+))")
 
 
-def _strip_heredoc_bodies(cmd: str) -> str:
+def _strip_heredoc_bodies(cmd: str, stdin: list[tuple[str, str]] | None = None) -> str:
     """Drop here-document bodies, which bash feeds as data, not commands.
 
     A body line such as ``gh api ... -f body=x`` inside ``cat > doc.md <<'EOF'``
@@ -1662,6 +1662,9 @@ def _strip_heredoc_bodies(cmd: str) -> str:
     substitutions are kept, one per line. ``<<-`` strips leading tabs before
     matching the terminator; ``<<<`` (here-string) is not a heredoc. Bodies
     supplied as a shell's stdin script are retained for recursive matching.
+
+    *stdin*, if given, receives ``(command, body)`` for every body dropped here,
+    where *command* is the segment that reads it.
     """
     out: list[str] = []
     pending: list[tuple[str, bool, bool, int]] = []  # delimiter, quoted, strip_tabs, header_start
@@ -1714,7 +1717,8 @@ def _strip_heredoc_bodies(cmd: str) -> str:
             out.append(c)
             i += 1
             for word, quoted, strip_tabs, start in pending:
-                script = _shell_reads_stdin(_split_shell_segments(header[start:])[0])
+                reader = _split_shell_segments(header[start:])[0]
+                script = _shell_reads_stdin(reader)
                 body: list[str] = []
                 while i < n:
                     end = cmd.find("\n", i)
@@ -1724,6 +1728,8 @@ def _strip_heredoc_bodies(cmd: str) -> str:
                     if (line.lstrip("\t") if strip_tabs else line) == word:
                         break
                     body.append(line.lstrip("\t") if strip_tabs else line)
+                if stdin is not None:
+                    stdin.append((reader, "\n".join(body)))
                 if script:
                     script_body = "\n".join(body)
                     out.append(f"$({script_body})\n")

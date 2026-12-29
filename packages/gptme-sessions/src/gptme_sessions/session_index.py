@@ -100,7 +100,8 @@ class IndexRecord(Protocol):
 # 16: Copilot messages have their text, so its prompts and replies are turns.
 # 18: an image in a Claude Code tool result is named, not stored as base64 (17: #4174).
 # 19: retain the archived prefix when a pruned UUID session continues.
-INDEX_VERSION = 19
+# 20: refs of commands with a heredoc body, and no shell variable stored as a repo.
+INDEX_VERSION = 20
 # Oldest version the read commands (search, read, sql, schema, refs) still serve
 # while a rebuild is due or running. They select the columns that 14 added. 15
 # and 16 renumbered turns, so a call scoped to ``sources``, whose caller compares ``seq``
