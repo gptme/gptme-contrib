@@ -241,3 +241,82 @@ def test_own_tmux_socket_in_fallback_path() -> None:
 
 def test_non_dict_tool_input_is_ignored() -> None:
     assert guard.check({"tool_name": "Bash", "tool_input": "tmux"}) is None
+
+
+def test_main_delegates_to_gptme_util_when_exit_zero(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "gptme-util"
+    fake_bin.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "guard" ] && [ "$2" = "check" ] && [ "$3" = "--format" ] '
+        '&& [ "$4" = "claude" ] && [ "$5" = "--only" ] && [ "$6" = "tmux-server" ]; then\n'
+        '  printf \'{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"from-gptme-util"}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 2\n"
+    )
+    fake_bin.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+    payload = json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": "tmux -L safe kill-server"}}
+    )
+    proc = subprocess.run(
+        [sys.executable, str(_GUARD_PATH)],
+        input=payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    out = json.loads(proc.stdout)
+    assert out["hookSpecificOutput"]["permissionDecisionReason"] == "from-gptme-util"
+
+
+@pytest.mark.parametrize("exit_code", [1, 2])
+def test_main_falls_back_on_nonzero_gptme_util_exit(
+    tmp_path: Path, exit_code: int
+) -> None:
+    fake_bin = tmp_path / "gptme-util"
+    fake_bin.write_text(f"#!/bin/sh\nexit {exit_code}\n")
+    fake_bin.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+    deny_payload = json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": "tmux kill-server"}}
+    )
+    proc = subprocess.run(
+        [sys.executable, str(_GUARD_PATH)],
+        input=deny_payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    allow_payload = json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": "tmux -L test kill-server"}}
+    )
+    proc = subprocess.run(
+        [sys.executable, str(_GUARD_PATH)],
+        input=allow_payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert proc.stdout == ""
+
+
+def test_main_falls_back_when_gptme_util_missing(tmp_path: Path) -> None:
+    env = {"PATH": str(tmp_path)}
+    payload = json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": "tmux kill-server"}}
+    )
+    proc = subprocess.run(
+        [sys.executable, str(_GUARD_PATH)],
+        input=payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
