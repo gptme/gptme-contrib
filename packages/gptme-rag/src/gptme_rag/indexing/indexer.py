@@ -5,18 +5,19 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from functools import lru_cache
 from logging import Filter
 from pathlib import Path
 from threading import RLock, local
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import chromadb
 from chromadb import Collection
 from chromadb.api import ClientAPI
+from chromadb.api.types import QueryResult
 from chromadb.config import Settings
 from chromadb.errors import NotFoundError
 from pathspec import GitIgnoreSpec
@@ -29,6 +30,7 @@ from ..embeddings import (
     ONNXMiniLMEmbedding,
     OpenRouterEmbedding,
     onnx_chunks,
+    require_same_model,
     stored_model_error,
 )
 from .document import Document, PathEscapedRootsError
@@ -249,6 +251,8 @@ for logger_name in [
 
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 # Patterns always ignored when falling back to .gitignore in a non-git directory.
 # Kept separate from the global/ancestor rules so no negation can re-include them.
@@ -1073,13 +1077,29 @@ class Indexer:
         Use this to recover from a stale Collection object after chromadb
         internally recreated the collection (e.g. during a reset_collection
         call on a concurrent path).  Unlike reset_collection, this never
-        deletes documents — it only refreshes the cached reference.
+        deletes documents — it only refreshes the cached reference. Cached
+        search results came from the old collection, so they are dropped.
         """
-        self.collection = self.client.get_collection(
-            name=self.collection_name,
-            embedding_function=self.embedding_function,
-        )
+        rebuilt = self.client.get_collection(name=self.collection_name)
+        require_same_model(self.collection, rebuilt)
+        if self.embedding_function is not None and not self._bind_embedding_function(rebuilt):
+            raise RuntimeError("Cannot bind the embedding model to the rebuilt index. Restart.")
+        self.collection = rebuilt
+        self._invalidate_search_cache()
         logger.debug(f"Refreshed collection handle: {self.collection_name}")
+
+    def _with_collection_refresh(self, op_name: str, fn: Callable[[], _T]) -> _T:
+        """Run a collection operation, refreshing the handle and retrying once on NotFoundError.
+
+        ``fn`` must read ``self.collection`` when called. A paged read goes in as a
+        whole, so a retry starts again at the first page.
+        """
+        try:
+            return fn()
+        except NotFoundError:
+            logger.debug(f"Collection handle stale on {op_name}; refreshing and retrying")
+            self._refresh_collection()
+            return fn()
 
     def _model_not_loaded(self, problem: str) -> RuntimeError:
         name = self._stored_model_name or ""
@@ -1094,13 +1114,17 @@ class Indexer:
             raise self._model_not_loaded("Cannot add documents")
         document = self._generate_doc_id(document)
         assert document.doc_id is not None
+        doc_id = document.doc_id
 
         try:
             with self._index_writer_lock():
-                self.collection.add(
-                    documents=[document.content],
-                    metadatas=[document.metadata],
-                    ids=[document.doc_id],
+                self._with_collection_refresh(
+                    "add",
+                    lambda: self.collection.add(
+                        documents=[document.content],
+                        metadatas=[document.metadata],
+                        ids=[doc_id],
+                    ),
                 )
             logger.debug(f"Added document with ID: {document.doc_id}")
         except Exception as e:
@@ -1122,25 +1146,8 @@ class Indexer:
     def _delete_documents_where(self, where: dict) -> None:
         try:
             with self._index_writer_lock():
-                self.collection.delete(where=where)
+                self._with_collection_refresh("delete", lambda: self.collection.delete(where=where))
             logger.debug(f"Deleted documents matching: {where}")
-        except NotFoundError:
-            # The cached Collection object is stale (collection was recreated).
-            # Re-bind and retry once — never wipe the index to recover from this.
-            logger.debug("Collection handle stale on delete; refreshing and retrying")
-            try:
-                self._refresh_collection()
-                with self._index_writer_lock():
-                    self.collection.delete(where=where)
-                logger.debug(f"Deleted documents matching: {where} (after refresh)")
-            except NotFoundError as retry_err:
-                # Collection still missing after refresh (race condition).
-                # Surface the error to the caller instead.
-                logger.error(
-                    f"Error deleting documents (stale handle, recovery failed): {retry_err}",
-                    exc_info=True,
-                )
-                raise
         except Exception as e:
             # A failed delete must not escalate into deleting the whole
             # collection. Surface the error to the caller instead.
@@ -1192,7 +1199,14 @@ class Indexer:
             # recency boost) instead of skipping or rejecting the existing id.
             try:
                 with self._index_writer_lock():
-                    self.collection.upsert(documents=contents, metadatas=metadatas, ids=ids)  # type: ignore[arg-type]
+                    self._with_collection_refresh(
+                        "upsert",
+                        lambda: self.collection.upsert(
+                            documents=contents,
+                            metadatas=metadatas,  # type: ignore[arg-type]
+                            ids=ids,
+                        ),
+                    )
             finally:
                 self._invalidate_search_cache()
         except Exception as e:
@@ -1763,78 +1777,57 @@ class Indexer:
         # Get more results than needed to allow for filtering
         query_n_results = n_results * 3 if group_chunks else n_results
 
-        # Prepare where clause
-        search_where = where.copy() if where else {}
+        def query_collection() -> QueryResult | None:
+            # Prepare the filter and query together: after a rebuild the old
+            # collection's matching sources must not constrain the new query.
+            search_where = where.copy() if where else {}
 
-        # Pre-filter documents based on all paths and patterns, so the top-k
-        # query runs inside them instead of losing their documents to
-        # higher-ranked ones outside.
-        if path_filters or paths:
-            logger.debug(f"Filtering with paths {paths} and patterns {path_filters}")
-            # Like list_documents(), bound each read to avoid SQLite's variable
-            # limit. Only metadata is needed, not the indexed document contents.
-            page_size = 1000
-            offset = 0
-            matching_sources = set()
-            while True:
-                page = self.collection.get(limit=page_size, offset=offset, include=["metadatas"])
-                for meta in page["metadatas"] or []:
-                    if not meta or "source" not in meta:
-                        continue
+            # Pre-filter documents based on all paths and patterns, so the top-k
+            # query runs inside them instead of losing their documents to
+            # higher-ranked ones outside.
+            if path_filters or paths:
+                logger.debug(f"Filtering with paths {paths} and patterns {path_filters}")
+                matching_sources = self._sources_matching(paths, path_filters)
+                if matching_sources:
+                    logger.debug(f"Found {len(matching_sources)} matching files")
+                    source_clause = {"source": {"$in": list(matching_sources)}}
+                    search_where = (
+                        {"$and": [search_where, source_clause]} if search_where else source_clause
+                    )
+                else:
+                    logger.debug("No files matched the filter patterns")
+                    return None
 
-                    # Create a dummy document for path matching
-                    doc = Document(content="", metadata=dict(meta), doc_id="temp")
-
-                    # Chroma compares exact strings; retain the stored spelling
-                    # even though _matches_paths normalizes it through Path.
-                    if self._matches_paths(doc, paths=paths, path_filters=path_filters):
-                        matching_sources.add(str(meta["source"]))
-
-                page_count = len(page["ids"] or [])
-                if page_count < page_size:
-                    break
-                offset += page_count
-
-            if matching_sources:
-                logger.debug(f"Found {len(matching_sources)} matching files")
-                source_clause = {"source": {"$in": list(matching_sources)}}
-                search_where = (
-                    {"$and": [search_where, source_clause]} if search_where else source_clause
-                )
+            # Query the collection.
+            # Always embed via self.embedding_function when available so the query
+            # dimension matches the stored vectors even when the collection handle
+            # was loaded without an embedding function (e.g. the auto-detect path
+            # loads via get_collection() with no ef to avoid chromadb conflicts;
+            # falling back to query_texts in that case lets chromadb use its default
+            # 384-dim MiniLM, which mismatches 768-dim ModernBERT stored vectors).
+            #
+            # When _stored_model_name is set, embedding_function is None because the
+            # stored model could not be re-loaded (missing API key / weights).  In
+            # that case we must NOT fall through to query_texts: ChromaDB would embed
+            # with its default MiniLM (384-dim) against stored vectors of a different
+            # dimension (e.g. 3072 for OpenRouter or 768 for sentence-transformers),
+            # producing a cryptic dimension-mismatch error.  Raise early with a clear
+            # message instead.
+            if self.embedding_function is not None:
+                query_input: dict[str, Any] = {"query_embeddings": self.embedding_function([query])}
+            elif self._stored_model_name is not None:
+                raise self._model_not_loaded("Cannot search")
             else:
-                logger.debug("No files matched the filter patterns")
-                return [], [], [] if explain else None
+                query_input = {"query_texts": [query]}
+            return self.collection.query(
+                **query_input,
+                n_results=query_n_results,
+                where=search_where or None,  # chromadb 1.x rejects empty dict
+            )
 
-        # Query the collection.
-        # Always embed via self.embedding_function when available so the query
-        # dimension matches the stored vectors even when the collection handle
-        # was loaded without an embedding function (e.g. the auto-detect path
-        # loads via get_collection() with no ef to avoid chromadb conflicts;
-        # falling back to query_texts in that case lets chromadb use its default
-        # 384-dim MiniLM, which mismatches 768-dim ModernBERT stored vectors).
-        #
-        # When _stored_model_name is set, embedding_function is None because the
-        # stored model could not be re-loaded (missing API key / weights).  In
-        # that case we must NOT fall through to query_texts: ChromaDB would embed
-        # with its default MiniLM (384-dim) against stored vectors of a different
-        # dimension (e.g. 3072 for OpenRouter or 768 for sentence-transformers),
-        # producing a cryptic dimension-mismatch error.  Raise early with a clear
-        # message instead.
-        if self.embedding_function is not None:
-            query_embeddings = cast(QueryEmbeddings, self.embedding_function([query]))
-            results = self.collection.query(
-                query_embeddings=query_embeddings,
-                n_results=query_n_results,
-                where=search_where or None,  # chromadb 1.x rejects empty dict
-            )
-        elif self._stored_model_name is not None:
-            raise self._model_not_loaded("Cannot search")
-        else:
-            results = self.collection.query(
-                query_texts=[query],
-                n_results=query_n_results,
-                where=search_where or None,  # chromadb 1.x rejects empty dict
-            )
+        results = self._with_collection_refresh("query", query_collection)
+        if results is None:
+            return [], [], [] if explain else None
 
         result_ids = results["ids"] or [[]]
         result_docs = results["documents"] or [[]]
@@ -1942,6 +1935,34 @@ class Indexer:
 
         return documents, distances, explanations
 
+    def _sources_matching(
+        self, paths: list[Path] | None, path_filters: tuple[str, ...] | None
+    ) -> set[str]:
+        """Stored source paths that match ``paths`` and ``path_filters``."""
+        # Like list_documents(), bound each read to avoid SQLite's variable
+        # limit. Only metadata is needed, not the indexed document contents.
+        page_size = 1000
+        offset = 0
+        matching_sources = set()
+        while True:
+            page = self.collection.get(limit=page_size, offset=offset, include=["metadatas"])
+            for meta in page["metadatas"] or []:
+                if not meta or "source" not in meta:
+                    continue
+
+                # Create a dummy document for path matching
+                doc = Document(content="", metadata=dict(meta), doc_id="temp")
+
+                # Chroma compares exact strings; retain the stored spelling
+                # even though _matches_paths normalizes it through Path.
+                if self._matches_paths(doc, paths=paths, path_filters=path_filters):
+                    matching_sources.add(str(meta["source"]))
+
+            page_count = len(page["ids"] or [])
+            if page_count < page_size:
+                return matching_sources
+            offset += page_count
+
     def list_documents(self, group_by_source: bool = True) -> list[Document]:
         """List all documents in the index.
 
@@ -1951,6 +1972,9 @@ class Indexer:
         Returns:
             List of documents
         """
+        return self._with_collection_refresh("list", lambda: self._list_documents(group_by_source))
+
+    def _list_documents(self, group_by_source: bool) -> list[Document]:
         # Chroma's unbounded get() can exceed SQLite's variable limit on large
         # collections. Read bounded pages instead; callers still receive the
         # complete list.
@@ -2017,6 +2041,11 @@ class Indexer:
         Returns:
             List of document chunks, ordered by chunk index
         """
+        return self._with_collection_refresh(
+            "chunk read", lambda: self._get_document_chunks(base_doc_id)
+        )
+
+    def _get_document_chunks(self, base_doc_id: str) -> list[Document]:
         # Hold the lock across the id scan and the reads, so a concurrent write
         # cannot shift the scan offsets or delete a chunk in between — either
         # would make reconstruct_document return truncated content.
@@ -2229,7 +2258,7 @@ class Indexer:
                 - config: Basic configuration information
         """
         # Get all documents to analyze
-        results = self.collection.get()
+        results = self._with_collection_refresh("status", lambda: self.collection.get())
         result_ids = results["ids"] or []
         result_metas = results["metadatas"] or []
 
