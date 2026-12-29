@@ -846,7 +846,9 @@ class SessionRecord:
                 transcript_revision=transcript_revision,
             )
 
-    def set_productivity_grade(self, score: float) -> None:
+    def set_productivity_grade(
+        self, score: float, *, transcript_revision: str | None = None
+    ) -> None:
         """Store the productivity dimension alongside the legacy scalar field."""
         self.record_grade(
             DIM_PRODUCTIVITY,
@@ -854,6 +856,7 @@ class SessionRecord:
             producer_kind=KIND_EXTRACTOR,
             producer_version=extractor_version(),
             prior=self.grades.get(DIM_PRODUCTIVITY, self.trajectory_grade),
+            transcript_revision=transcript_revision,
         )
         self.grades["productivity"] = score
         self.trajectory_grade = score

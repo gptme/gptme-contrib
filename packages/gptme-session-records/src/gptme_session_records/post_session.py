@@ -701,11 +701,13 @@ def post_session(
     # --- Extract signals from trajectory ---
     if trajectory_path is not None and trajectory_path.is_file():
         try:
+            # Read before the extract and stamped after it succeeds, like
+            # gptme-sessions sync: later syncs skip an unchanged file, but not
+            # lines the session wrote while this one was being extracted.
+            source_revision = trajectory_revision_for(trajectory_path)
             result = extract_from_path(trajectory_path)
             signals = result
-            # Stamp after a successful extract so later syncs can skip
-            # unchanged files. Same contract as gptme-sessions sync.
-            trajectory_revision = trajectory_revision_for(trajectory_path)
+            trajectory_revision = source_revision
             grade = result.get("grade")
             traj_productive = result.get("productive")
             usage = result.get("usage")
@@ -1606,9 +1608,9 @@ def post_session(
             record.cost_usd = estimated
             cost_usd = estimated
     if signals is not None:
-        record.record_transcript_grade(signals)
+        record.record_transcript_grade(signals, transcript_revision=trajectory_revision)
     if grade is not None:
-        record.set_productivity_grade(grade)
+        record.set_productivity_grade(grade, transcript_revision=trajectory_revision)
         if bookkeeping_reclassified:
             record.grade_reasons["productivity"] = (
                 f"bookkeeping_commits_as_writes:n={bookkeeping_reclassified}"

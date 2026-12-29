@@ -566,3 +566,32 @@ def test_history_names_the_transcript_that_was_graded(
 
     rows = [e for e in store.grade_history().load() if e.at > "2000"]
     assert rows and {e.transcript_revision for e in rows} == {graded}
+
+
+def test_post_session_stamps_the_transcript_it_read(tmp_path: Path, monkeypatch) -> None:
+    """A later stamp would make sync skip the lines written during extraction."""
+    from gptme_sessions.record import trajectory_revision_for
+
+    module = importlib.import_module("gptme_session_records.post_session")
+    traj = tmp_path / "codex.jsonl"
+    traj.write_text("{}\n", encoding="utf-8")
+    read = trajectory_revision_for(traj)
+
+    def _extract_then_session_writes(path):
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("{}\n")
+        return {
+            **_extract(True)(path),
+            "tool_calls": {},
+            "error_count": 0,
+            "retry_count": 0,
+            "grade": 0.5,
+        }
+
+    monkeypatch.setattr(module, "extract_from_path", _extract_then_session_writes)
+    store = SessionStore(sessions_dir=tmp_path)
+    module.post_session(store=store, harness="codex", model="m", trajectory_path=traj)
+
+    assert [r.trajectory_revision for r in store.load_all()] == [read]
+    rows = {e.dimension: e.transcript_revision for e in store.grade_history().load()}
+    assert rows["transcript_grade"] == rows["productivity"] == read
