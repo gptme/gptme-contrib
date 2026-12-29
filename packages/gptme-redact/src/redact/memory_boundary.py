@@ -112,7 +112,9 @@ def _safe_metadata(value: str) -> str:
         or redact(view, block_severity=Severity.HIGH).blocked
         for view in dict.fromkeys((value, visible))
     ):
-        digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(
+            value.encode("utf-8", errors="surrogateescape")
+        ).hexdigest()
         return f"[REDACTED:sha256:{digest}]"
     return value
 
@@ -750,24 +752,27 @@ def main(argv: list[str] | None = None) -> int:
 
     result = audit_workspace(args.root)
 
+    def _safe_print(text: str) -> None:
+        print(text.encode("utf-8", errors="replace").decode("utf-8"))
+
     if args.json:
-        print(json.dumps(result.to_dict(), indent=2))
+        _safe_print(json.dumps(result.to_dict(), indent=2))
         return 0
 
     for verdict in result.verdicts:
         action = verdict.migration_preview["action"]
-        print(
+        _safe_print(
             f"{verdict.classification:<24} {verdict.confidence:.2f}  "
             f"{verdict.path}  -> {action}"
         )
     for conflict in result.conflicts:
-        print(
+        _safe_print(
             f"CONFLICT name={conflict['name']} layers={conflict['layers']} "
             f"-> nearest root {conflict['resolved_layer']}"
         )
     below = result.to_dict()["summary"]["below_confidence_floor"]
     if below:
-        print(f"surfaced to operator (confidence < {CONFIDENCE_FLOOR}): {below}")
+        _safe_print(f"surfaced to operator (confidence < {CONFIDENCE_FLOOR}): {below}")
     return 0
 
 

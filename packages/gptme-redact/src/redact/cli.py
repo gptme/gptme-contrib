@@ -97,7 +97,19 @@ def _read_input(file: str) -> str | None:
         if file == "-":
             buf = getattr(sys.stdin, "buffer", None)
             if buf is not None:
-                text = bytes(buf.read()).decode(sys.stdin.encoding or "utf-8")
+                raw = bytes(buf.read())
+                enc = sys.stdin.encoding or "utf-8"
+                try:
+                    text = raw.decode(enc)
+                except UnicodeDecodeError:
+                    if enc.lower().replace("_", "-") in (
+                        "ascii",
+                        "us-ascii",
+                        "ansi-x3.4-1968",
+                    ):
+                        text = raw.decode("utf-8")
+                    else:
+                        raise
             else:
                 # A replaced stdin (tests) has no buffer; round-trip the text back
                 # through the bytes surrogateescape produced.
@@ -240,7 +252,12 @@ def _main_redact(argv: list[str] | None = None) -> int:
                 print(f"error: cannot write {args.out}: {exc}", file=sys.stderr)
                 return 2
         else:
-            sys.stdout.write(out)
+            out_buf = getattr(sys.stdout, "buffer", None)
+            if out_buf is not None:
+                out_buf.write(out.encode("utf-8"))
+                out_buf.flush()
+            else:
+                sys.stdout.write(out)
 
     return 2 if result.blocked else 0
 
@@ -254,12 +271,23 @@ def _stream_fd(path: Path) -> int | None:
     > report``) overwrites or orphans what we wrote. Writing to the inherited
     fd keeps one shared offset and never truncates.
     """
-    raw = os.fspath(path)
     fixed = {"/dev/stdin": 0, "/dev/stdout": 1, "/dev/stderr": 2}
-    if raw in fixed:
-        return fixed[raw]
-    match = re.fullmatch(r"/(?:dev|proc/self)/fd/(\d+)", raw)
-    return int(match.group(1)) if match else None
+    current = os.fspath(path)
+    for _ in range(40):
+        if current in fixed:
+            return fixed[current]
+        match = re.fullmatch(r"/(?:dev|proc/self)/fd/(\d+)", current)
+        if match:
+            return int(match.group(1))
+        try:
+            target = os.readlink(current)
+        except OSError:
+            return None
+        if os.path.isabs(target):
+            current = target
+        else:
+            current = os.path.normpath(os.path.join(os.path.dirname(current), target))
+    return None
 
 
 def _write_in_place(path: Path, data: bytes) -> None:
@@ -270,8 +298,8 @@ def _write_in_place(path: Path, data: bytes) -> None:
     a later write error would destroy the original; keep a copy and restore it.
     """
     try:
-        original = path.read_bytes()
-    except FileNotFoundError:
+        original: bytes | None = path.read_bytes()
+    except (FileNotFoundError, PermissionError):
         original = None
     try:
         with open(path, "wb") as fh:

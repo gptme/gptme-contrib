@@ -1709,20 +1709,20 @@ def trufflehog_scan(text: str) -> list[Finding]:
         return []
 
     findings: list[Finding] = []
-    with tempfile.TemporaryDirectory(prefix="redact-trufflehog-") as tmpdir:
-        tmpfile = Path(tmpdir) / "input.txt"
-        tmpfile.write_text(text, encoding="utf-8")
-        try:
+    try:
+        with tempfile.TemporaryDirectory(prefix="redact-trufflehog-") as tmpdir:
+            tmpfile = Path(tmpdir) / "input.txt"
+            tmpfile.write_text(text, encoding="utf-8")
             result = subprocess.run(
                 [binary, "filesystem", "--directory", tmpdir, "--json"],
                 capture_output=True,
                 text=True,
                 timeout=60,
             )
-        except (subprocess.TimeoutExpired, OSError):
-            # Do not echo exceptions/stdout/stderr: scanner diagnostics may
-            # contain the input secrets we are trying to protect.
-            raise RuntimeError("TruffleHog scan could not complete") from None
+    except (subprocess.TimeoutExpired, OSError, UnicodeDecodeError):
+        # Do not echo exceptions/stdout/stderr: scanner diagnostics may
+        # contain the input secrets we are trying to protect.
+        raise RuntimeError("TruffleHog scan could not complete") from None
 
     if result.returncode != 0:
         raise RuntimeError(f"TruffleHog scan failed (exit {result.returncode})")
@@ -1926,7 +1926,7 @@ def scan_prompt_injection(text: str, *, canonicalize: bool = False) -> list[Find
                     category=pat.category,
                     severity=upgraded,
                     count=len(matches),
-                    preview=_mask_preview(pat.category, sample, pat.severity),
+                    preview=_mask_preview(pat.category, sample, upgraded),
                 )
 
     return sorted(findings.values(), key=lambda f: (-int(f.severity), f.category))
