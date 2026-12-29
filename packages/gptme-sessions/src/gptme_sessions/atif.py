@@ -230,6 +230,8 @@ def session_transcript_to_atif(
                 pending["message"] = (
                     f"{pending['message']}\n\n{msg.content}" if pending["message"] else msg.content
                 )
+            # This flag describes reasoning-only steps, not mixed replies.
+            pending.get("extra", {}).pop("is_reasoning", None)
             identifier = msg.tool_call_id
             if not identifier:
                 suffix = len(pending.get("tool_calls", [])) + 1
@@ -258,6 +260,7 @@ def session_transcript_to_atif(
 
         # ---- Plain text assistant message -------------------------------
         if role == "assistant":
+            previous_pending = pending
             if pending is not None and same_reply:
                 # A continuing reply can emit text/reasoning after a tool result.
                 pending["message"] = (pending["message"] + "\n" + msg.content).strip()
@@ -293,8 +296,10 @@ def session_transcript_to_atif(
                     update_implicit=implicit_target is None
                     or not implicit_target.get("tool_calls"),
                 )
-            if msg.is_reasoning:
+            if msg.is_reasoning and pending is not previous_pending:
                 pending.setdefault("extra", {})["is_reasoning"] = True
+            elif not msg.is_reasoning:
+                pending.get("extra", {}).pop("is_reasoning", None)
             if msg.usage:
                 _accumulate_metrics(pending, msg.usage)
             if msg.model:

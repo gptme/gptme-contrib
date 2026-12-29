@@ -585,6 +585,37 @@ def test_v2_claude_reply_split_by_its_results_is_one_step():
     assert (steps[0].metrics.input_tokens, steps[0].metrics.output_tokens) == (10, 5)
 
 
+@pytest.mark.parametrize(
+    "block_types,reasoning_only",
+    [
+        (["thinking", "thinking"], True),
+        (["thinking", "text"], False),
+        (["text", "thinking"], False),
+        (["thinking", "tool_use"], False),
+    ],
+)
+def test_claude_v1_reasoning_flag_describes_whole_step(block_types, reasoning_only):
+    from gptme_sessions.transcript import _normalize_cc
+
+    records = []
+    for index, block_type in enumerate(block_types):
+        block = (
+            {"type": "tool_use", "id": "a", "name": "Read", "input": {}}
+            if block_type == "tool_use"
+            else {"type": block_type, block_type: f"fragment {index}"}
+        )
+        records.append({"type": "assistant", "message": {"id": "msg_1", "content": [block]}})
+    transcript = _make_transcript(
+        _normalize_cc(records, include_reasoning=True), harness="claude-code"
+    )
+    steps = session_transcript_to_atif(transcript)["steps"]
+    assert len(steps) == 1
+    assert bool(steps[0].get("extra", {}).get("is_reasoning")) is reasoning_only
+    for index, block_type in enumerate(block_types):
+        if block_type != "tool_use":
+            assert f"fragment {index}" in steps[0]["message"]
+
+
 @pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("fragment_type", ["text", "thinking", "thinking-and-text"])
 @pytest.mark.parametrize("same_reply", [False, True])
@@ -634,6 +665,8 @@ def test_claude_text_fragment_after_result_keeps_reply_group(version, fragment_t
         steps = session_transcript_to_atif(transcript)["steps"]
         groups = [[c["tool_call_id"] for c in s.get("tool_calls", [])] for s in steps]
         tokens = [s["metrics"]["prompt_tokens"] for s in steps]
+        # A mixed reply is not a reasoning-only step: hiding it would hide calls.
+        assert all(not s.get("extra", {}).get("is_reasoning") for s in steps)
         assert "Also checking b." in steps[-1]["message"]
         if fragment_type == "thinking-and-text":
             assert "Reasoning about b." in steps[-1]["message"]
