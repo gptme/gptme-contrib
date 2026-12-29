@@ -584,7 +584,19 @@ def _written_script_runs(header: str, later: str) -> bool:
             continue
         name = words[0].rsplit("/", 1)[-1]
         if name in _SHELLS:
-            words = _command_words(segment)
+            script_words = _command_words(segment)
+            options = words[1 : len(words) - len(script_words)]
+            words = script_words
+            if words and any(
+                opt.startswith("-") and not opt.startswith("--") and "c" in opt for opt in options
+            ):  # The literal script supplied to -c
+                if _written_script_runs(header, words[0]):
+                    return True
+                continue
+        elif name == "eval":
+            if _written_script_runs(header, " ".join(words[1:])):
+                return True
+            continue
         elif name in {".", "source"}:
             words = words[1:]
         if words and os.path.normpath(words[0]) in paths:
