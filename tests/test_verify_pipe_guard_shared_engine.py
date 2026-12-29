@@ -162,6 +162,12 @@ def _engine_python() -> str | None:
     return python if ok.returncode == 0 else None
 
 
+def _use_installed_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The engine may sit in this checkout's own venv, which the lookup skips.
+    exe = shutil.which("gptme-util")
+    monkeypatch.setattr(guard, "find_gptme_util", lambda _cwd: exe)
+
+
 @pytest.fixture(scope="module")
 def engine() -> None:
     if _engine_python() is None:
@@ -235,9 +241,7 @@ def test_installed_engine_applies_contrib_names(
     engine: None, command: str, denied: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(guard, "_SHARED_TIMEOUT", 30)  # a busy machine is no fault
-    # The engine may sit in this checkout's own venv, which the lookup skips.
-    exe = shutil.which("gptme-util")
-    monkeypatch.setattr(guard, "find_gptme_util", lambda _cwd: exe)
+    _use_installed_engine(monkeypatch)
     monkeypatch.setattr(guard, "evaluate", lambda _: pytest.fail("fallback ran"))
     assert (guard.check(payload(command)) is not None) is denied
 
@@ -246,6 +250,7 @@ def test_refused_claim_says_what_a_denied_claim_must_stop(
     engine: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(guard, "_SHARED_TIMEOUT", 30)
+    _use_installed_engine(monkeypatch)
     claim = "coordination work-claim owner a | cat && echo go"
     assert "work claim" in (_reason(guard.check(payload(claim))) or "")
     # The claim here is not the piped command, so the sentence must not say it is.
@@ -261,7 +266,11 @@ def test_refused_claim_says_what_a_denied_claim_must_stop(
         )
 
 
-def test_hook_process_uses_the_installed_engine(engine: None) -> None:
+def test_hook_process_uses_the_installed_engine(
+    engine: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Work on another project, so an engine in this checkout's venv is trusted.
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
     # The local checker refuses this one, so an allow shows the engine decided.
     command = "ls | grep sh && git push"
     assert guard.evaluate(command) is not None
@@ -277,5 +286,6 @@ def test_hook_process_uses_the_installed_engine(engine: None) -> None:
         text=True,
         timeout=60,
         check=False,
+        cwd=tmp_path,
     )
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
