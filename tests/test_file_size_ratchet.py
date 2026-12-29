@@ -609,7 +609,9 @@ def test_budget_measures_other_local_commits_from_head(branch, monkeypatch, stat
     elif state == "detached":
         git("checkout", "-q", "--detach")
     elif state == "merging":
-        git("update-ref", "MERGE_HEAD", "HEAD")
+        # A plain file, as `git merge` leaves it: newer git's update-ref refuses it.
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True)
+        Path(".git/MERGE_HEAD").write_text(head, encoding="utf-8")
     elif state == "stacked":
         monkeypatch.setenv("FILE_SIZE_RATCHET_BASE", "HEAD")
     else:
@@ -658,10 +660,13 @@ def test_budget_unknown_remote_default_needs_metadata_or_override(
     branch, repo, monkeypatch, override
 ):
     # Reproduce `remote add upstream ... && fetch upstream`, not a hand-made HEAD.
+    # Git 2.48+ records the remote's HEAD on fetch unless told not to; older git
+    # ignores the setting and never records it.
     upstream = repo.parent / f"upstream-{override}.git"
     git("clone", "--bare", "--quiet", ".", str(upstream))
     git(f"--git-dir={upstream}", "branch", "-m", "feature", "trunk")
     git("remote", "add", "upstream", str(upstream))
+    git("config", "remote.upstream.followRemoteHEAD", "never")
     git("fetch", "--quiet", "upstream")
     missing = subprocess.run(
         ["git", "symbolic-ref", "--quiet", "refs/remotes/upstream/HEAD"],
