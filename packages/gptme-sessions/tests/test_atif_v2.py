@@ -806,6 +806,83 @@ def test_claude_late_reply_fragment_does_not_join_a_different_reply(version):
     assert [group for group in groups if group] == [["a"], ["c"], ["b"]]
 
 
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("first_block_type", ["tool_use", "text", "thinking"])
+@pytest.mark.parametrize(
+    "reply_ids, expected_tokens",
+    [
+        (["msg_1", "msg_1", "msg_1"], [10]),
+        (["msg_1", "msg_2", "msg_2"], [10, 20]),
+        (["msg_1", "msg_2", "msg_1"], [10, 20, 0]),
+    ],
+    ids=["same-reply", "different-reply", "late-fragment"],
+)
+def test_claude_reply_boundary_before_tool_results(
+    version, first_block_type, reply_ids, expected_tokens
+):
+    from gptme_sessions.transcript import _normalize_cc
+
+    def call(call_id):
+        return {"type": "tool_use", "id": call_id, "name": "Read", "input": {}}
+
+    first_block = {
+        "tool_use": call("a"),
+        "text": {"type": "text", "text": "First reply."},
+        "thinking": {"type": "thinking", "thinking": "First thought."},
+    }[first_block_type]
+    records = [
+        {
+            "type": "assistant",
+            "message": {
+                "id": reply_id,
+                "content": [block],
+                "usage": {"input_tokens": 10 if reply_id == "msg_1" else 20},
+            },
+        }
+        for reply_id, block in zip(reply_ids, [first_block, call("b"), call("c")])
+    ]
+    call_ids = (["a"] if first_block_type == "tool_use" else []) + ["b", "c"]
+    # All results arrive after all calls, in reverse order. IDs retain ownership.
+    records += [
+        {
+            "type": "user",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": call_id, "content": call_id}]
+            },
+        }
+        for call_id in reversed(call_ids)
+    ]
+    transcript = _make_transcript(
+        _normalize_cc(records, include_reasoning=True), harness="claude-code"
+    )
+    first_calls = call_ids[:-2]
+    expected_groups = {
+        1: [call_ids],
+        2: [first_calls, ["b", "c"]],
+        3: [first_calls, ["b"], ["c"]],
+    }[len(expected_tokens)]
+    if version == 1:
+        steps = session_transcript_to_atif(transcript)["steps"]
+        groups = [[c["tool_call_id"] for c in s.get("tool_calls", [])] for s in steps]
+        tokens = [s.get("metrics", {}).get("prompt_tokens", 0) for s in steps]
+        for step in steps:
+            assert sorted(
+                r["content"] for r in step.get("observation", {}).get("results", [])
+            ) == sorted(c["tool_call_id"] for c in step.get("tool_calls", []))
+    else:
+        doc = session_transcript_to_atif_v2(transcript)
+        assert atif.validate_document(doc) == []
+        steps = doc.trajectories[0].steps
+        groups = [[a.action_id for a in s.actions] for s in steps]
+        tokens = [s.metrics.input_tokens if s.metrics else 0 for s in steps]
+        assert all(a.output[0].text == a.action_id for s in steps for a in s.actions)
+    assert groups == expected_groups
+    if first_block_type == "thinking" and len(expected_tokens) == 3:
+        # The reader moves usage from reasoning to that reply's first visible call.
+        expected_tokens = [0, 20, 10]
+    assert tokens == expected_tokens
+
+
 @pytest.mark.parametrize(
     "content",
     ["```shell\nls -la\n```", '@shell(c1): {"command": "ls -la"}'],

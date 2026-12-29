@@ -175,6 +175,7 @@ def session_transcript_to_atif(
     for msg in transcript.messages:
         role = msg.role
         same_reply = msg.reply_id is not None and msg.reply_id == last_reply_id
+        reply_changed = msg.reply_id is not None and last_reply_id is not None and not same_reply
         if role == "assistant":
             last_reply_id = msg.reply_id
         elif role != "tool_result":
@@ -182,10 +183,14 @@ def session_transcript_to_atif(
         if (
             role == "assistant"
             and pending
-            and _changes_model(
-                pending.get("model_name"), msg.model, bool(pending.get("tool_calls"))
+            and (
+                reply_changed
+                or _changes_model(
+                    pending.get("model_name"), msg.model, bool(pending.get("tool_calls"))
+                )
             )
         ):
+            # Known replies stay separate even before either call has a result.
             _flush_pending()
 
         # ---- Tool result -----------------------------------------------
@@ -563,6 +568,7 @@ def session_transcript_to_atif_v2(
     for msg in transcript.messages:
         role = msg.role
         same_reply = msg.reply_id is not None and msg.reply_id == last_reply_id
+        reply_changed = msg.reply_id is not None and last_reply_id is not None and not same_reply
         if role == "assistant":
             last_reply_id = msg.reply_id
         elif role != "tool_result":
@@ -582,8 +588,12 @@ def session_transcript_to_atif_v2(
         if (
             role == "assistant"
             and pending
-            and _changes_model(pending.get("model"), msg.model, bool(pending["actions"]))
+            and (
+                reply_changed
+                or _changes_model(pending.get("model"), msg.model, bool(pending["actions"]))
+            )
         ):
+            # Known replies stay separate even before either call has a result.
             _flush_pending()
 
         # ---- Tool result -----------------------------------------------
