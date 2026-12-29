@@ -45,6 +45,7 @@ from gptme_sessions.reader_cli import (
     transcript,  # noqa: F401
 )
 from .grade_history import (
+    DIM_OUTCOME,
     PROCESS_OUTCOMES,
     current as _current_grades,
     diff_versions,
@@ -204,13 +205,15 @@ def _assign_extracted_if_missing(record: SessionRecord, field: str, value: objec
     return _assign_if_missing(record, field, value)
 
 
-def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool:
+def _apply_extract_result_to_record(
+    record: SessionRecord, result: dict, *, revision: str | None = None
+) -> bool:
     """Backfill missing fields on an existing record from ``extract_from_path`` output."""
     changed = False
 
     if record.outcome == "unknown" and "outcome" not in record.annotated_fields:
         outcome = "productive" if result.get("productive") else "noop"
-        record.record_outcome(outcome)
+        record.record_outcome(outcome, transcript_revision=revision)
         record.outcome = outcome
         changed = True
     changed |= _assign_extracted_if_missing(
@@ -249,14 +252,16 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
     return changed
 
 
-def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bool:
+def _refresh_resumable_extract_result(
+    record: SessionRecord, result: dict, *, revision: str | None = None
+) -> bool:
     """Monotonically refresh source-derived fields on a resumed session.
 
     A file whose latest assistant turn stopped normally can be resumed later.
     Preserve caller/manual annotations, while promoting trajectory outcomes,
     counters, and discovered deliverables as the append-only history grows.
     """
-    changed = _apply_extract_result_to_record(record, result)
+    changed = _apply_extract_result_to_record(record, result, revision=revision)
 
     usage = result.get("usage")
     # Older extraction semantics coerced absent cost to 0.0. If the current
@@ -277,7 +282,7 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         and record.outcome in ("unknown", "noop")
     ):
         if record.outcome != "productive":
-            record.record_outcome("productive")
+            record.record_outcome("productive", transcript_revision=revision)
             record.outcome = "productive"
             changed = True
 
@@ -338,7 +343,9 @@ def _merge_concurrent_record_updates(
     Sync intentionally extracts outside the store lock because trajectory
     parsing can be slow. Before rewriting, compare the final locked re-read
     with the original snapshot: fields changed by another writer win, while
-    fields untouched on disk retain sync's extracted values.
+    fields untouched on disk retain sync's extracted values. An outcome that
+    loses here also loses its queued grade-history row, or the newest row would
+    name a value the record does not hold.
     """
     latest_by_id = {record.session_id: record for record in latest_records}
     for record in records:
@@ -365,6 +372,12 @@ def _merge_concurrent_record_updates(
                 continue
             if hasattr(record, field):
                 setattr(record, field, latest_value)
+                if field == "outcome":
+                    record._grade_events[:] = [
+                        event
+                        for event in record._grade_events
+                        if event.dimension != DIM_OUTCOME or event.value == latest_value
+                    ]
             else:
                 record._legacy_fields[field] = latest_value
 
@@ -2686,7 +2699,9 @@ def sync(
                     try:
                         result = extract_from_path(traj_path, **extract_options)
                         if existing.harness in {"pi", "agy"}:
-                            needs_update |= _refresh_resumable_extract_result(existing, result)
+                            needs_update |= _refresh_resumable_extract_result(
+                                existing, result, revision=source_revision
+                            )
                             # Persist the revision captured before extraction.
                             # If the source appends concurrently, the next sync sees a
                             # different revision and re-extracts the unseen tail.
@@ -2702,9 +2717,13 @@ def sync(
                                 needs_update = True
                         else:
                             if resumable_source_changed:
-                                needs_update |= _refresh_resumable_extract_result(existing, result)
+                                needs_update |= _refresh_resumable_extract_result(
+                                    existing, result, revision=source_revision
+                                )
                             else:
-                                needs_update |= _apply_extract_result_to_record(existing, result)
+                                needs_update |= _apply_extract_result_to_record(
+                                    existing, result, revision=source_revision
+                                )
                             if "trajectory_revision" not in existing.annotated_fields:
                                 needs_update |= existing.trajectory_revision != source_revision
                                 existing.trajectory_revision = source_revision
@@ -2958,6 +2977,8 @@ def regrade(
         try:
             if rec.harness == "claude-code":
                 validate_claude_trajectory(traj, rec.cc_session_uuid)
+            # Before extraction, so a row never names content the grader did not read.
+            revision = _trajectory_revision(traj)
             result = extract_from_path(traj)
         except Exception as exc:
             click.echo(
@@ -2982,9 +3003,9 @@ def regrade(
             # with the old one is what a version comparison needs to see.
             # Operator-annotated and process outcomes are not the extractor's
             # verdict, so they are not recorded under its version.
-            rec.record_outcome(new_outcome)
+            rec.record_outcome(new_outcome, transcript_revision=revision)
         if not dry_run:
-            rec.record_transcript_grade(result)
+            rec.record_transcript_grade(result, transcript_revision=revision)
 
         if rec.outcome != new_outcome:
             if dry_run:
@@ -3005,7 +3026,7 @@ def regrade(
             # Backfill deliverables/duration that the old extractor missed.
             # _apply_extract_result_to_record skips outcome when != "unknown",
             # so it is safe to call after we've already set the new outcome.
-            if _apply_extract_result_to_record(rec, result):
+            if _apply_extract_result_to_record(rec, result, revision=revision):
                 record_changed = True
             if record_changed:
                 mutated.append(rec)
@@ -3032,6 +3053,9 @@ def regrade(
         rewritten = {id(rec) for rec in mutated}
         unchanged_recs = [rec for rec in candidates if id(rec) not in rewritten]
         with store.lock():
+            if any(rec._grade_events for rec in unchanged_recs):
+                # Another writer may have changed an outcome since the first read.
+                _merge_concurrent_record_updates(unchanged_recs, store.load_all(), original_records)
             # The records are stored already: a history failure is reported,
             # like in rewrite(), and does not fail the command.
             try:
