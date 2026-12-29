@@ -10,6 +10,7 @@ import ast
 import re
 from dataclasses import dataclass
 
+_TRIPLE_RE = re.compile(r"\"{3}|'{3}")
 _DECORATOR_RE = re.compile(r"\s*@click\.(?:command|option)\b")
 # Keywords that can add an option, an alias or an environment variable, or show
 # a hidden one, while the names stay the same. A class can add parameters.
@@ -158,10 +159,72 @@ def _quotes_are_unclear(line: str) -> bool:
     return any(c in before for c in "'\"#\\")
 
 
+def _in_string(lines: list[str], quotes: str) -> list[bool] | None:
+    """Whether each line starts inside a triple-quoted string.
+
+    `quotes` is the string that is open above the first line, if any. None when
+    the lines can't be read that way: a plain string never ends on its line.
+    """
+    starts = []
+    for line in lines:
+        starts.append(len(quotes) == 3)
+        i = 0
+        while i < len(line):
+            if quotes:
+                if line[i] == "\\":
+                    i += 2
+                elif line.startswith(quotes, i):
+                    i += len(quotes)
+                    quotes = ""
+                else:
+                    i += 1
+            elif line[i] == "#":
+                break
+            elif line[i] in "'\"":
+                quotes = line[i] * (3 if line.startswith(line[i] * 3, i) else 1)
+                i += len(quotes)
+            else:
+                i += 1
+        if len(quotes) == 1 and not line.endswith("\\"):
+            return None
+    return starts
+
+
+def _moves_a_decorator_across_quotes(lines: list[str]) -> bool:
+    """True when an unchanged decorator is in a string on one side only.
+
+    The quotes around it changed, so neither side's changed lines show it.
+    """
+    if not any(line[:1] in ("+", "-") and _TRIPLE_RE.search(line) for line in lines):
+        return False
+    old = [i for i, line in enumerate(lines) if not line.startswith("+")]
+    new = [i for i, line in enumerate(lines) if not line.startswith("-")]
+    # The hunk may begin inside a string, and more than one reading can work: any
+    # that moves a decorator counts.
+    readable = False
+    for quotes in ("", '"""', "'''"):
+        before = _in_string([lines[i][1:] for i in old], quotes)
+        after = _in_string([lines[i][1:] for i in new], quotes)
+        if before is None or after is None:
+            continue
+        readable = True
+        was, now = dict(zip(old, before)), dict(zip(new, after))
+        if any(
+            was[i] != now[i] and _DECORATOR_RE.match(lines[i][1:])
+            for i in was.keys() & now.keys()
+        ):
+            return True
+    return not readable and any(
+        line.startswith(" ") and _DECORATOR_RE.match(line[1:]) for line in lines
+    )
+
+
 def _hunk_adds_surface(lines: list[str]) -> bool:
     lines = [line for line in lines if not line.startswith("\\")]
     sides = {"+": _decorators(lines, "-"), "-": _decorators(lines, "+")}
     if _renames_a_command(sides["+"], sides["-"]):
+        return True
+    if _moves_a_decorator_across_quotes(lines):
         return True
     # A decorator may have left or entered a string, so a removed one is no proof.
     # That holds for its own run of changed lines, and after a run that leaves a

@@ -427,6 +427,135 @@ def test_context_quotes_alone_do_not_make_a_help_edit_new() -> None:
     assert not adds_click_surface(patch)
 
 
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # Deleting the quotes around a commented-out command makes it live; the
+        # command itself is only context.
+        [" x = 1", '-"""', ' @click.command("stats")', " def stats(): pass", '-"""'],
+        # The same with a co-edited option before or after the quote runs.
+        [
+            '-@click.option("--days", help="a")',
+            '+@click.option("--days", help="b")',
+            " def days(): pass",
+            '-"""',
+            ' @click.command("hidden")',
+            " def hidden(): pass",
+            '-"""',
+        ],
+        [
+            '-"""',
+            ' @click.option("--secret", help="a")',
+            " def hidden(): pass",
+            '-"""',
+            " x = 1",
+            '-@click.option("--days", help="a")',
+            '+@click.option("--days", help="b")',
+        ],
+        # A hunk that cuts a string off at its end moved one whose mate is outside.
+        ['-"""', ' @click.option("--secret", help="a")', " def hidden(): pass"],
+        # Single quotes work the same way.
+        ["-'''", ' @click.command("stats")', " def stats(): pass", "-'''"],
+        # Even triple-quote counts on unclear changed lines can still unquote a command.
+        [
+            '-s = \'"""\' + """',
+            ' @click.command("stats")',
+            " def stats(): pass",
+            '-""" + \'"""\'',
+        ],
+        # Both quote kinds on a changed line can also open/close with even total count.
+        [
+            "-\"\"\" '''",
+            ' @click.command("stats")',
+            " def stats(): pass",
+            "-\"\"\" '''",
+        ],
+    ],
+)
+def test_unquoting_a_context_decorator_is_new(lines: list[str]) -> None:
+    assert adds_click_surface(_patch(*lines))
+
+
+def test_unquoting_text_with_no_decorator_in_it_is_not_new() -> None:
+    patch = _patch(
+        '-"""',
+        " text",
+        '-"""',
+        " def stats(): pass",
+    )
+    assert not adds_click_surface(patch)
+
+
+def test_a_docstring_added_near_a_decorator_in_a_mixed_quote_hunk_is_not_new() -> None:
+    # Both quote kinds in the hunk make its quotes unclear, but no string moved.
+    patch = _patch(
+        " # \"\"\" and ''' are examples",
+        ' @click.option("--x")',
+        " def f(x):",
+        '+    """Doc."""',
+    )
+    assert not adds_click_surface(patch)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # A triple-quoted value that opens and closes on its own line.
+        [
+            ' @click.command("run")',
+            " def run():",
+            '-    x = {"k": 1}',
+            '+    x = {"k": """v"""}',
+        ],
+        # Text in a docstring that would look like a string or a comment in code.
+        [
+            '-    """Don\'t run."""',
+            '+    """See #12."""',
+            " ",
+            ' @click.command("run")',
+            " def run(): pass",
+        ],
+        # The same when the hunk begins inside a string.
+        [
+            " It doesn't matter.",
+            ' """',
+            "-X = 1",
+            '+X = """v"""',
+            ' @click.command("run")',
+            " def run(): pass",
+        ],
+    ],
+)
+def test_strings_that_end_before_a_context_decorator_expose_nothing(
+    lines: list[str],
+) -> None:
+    assert not adds_click_surface(_patch(*lines))
+
+
+def test_moving_the_end_of_a_string_that_began_above_exposes_a_decorator() -> None:
+    patch = _patch(
+        " It doesn't matter.",
+        '+"""',
+        ' @click.command("run")',
+        " def run(): pass",
+        '-"""',
+    )
+    assert adds_click_surface(patch)
+
+
+def test_every_possible_start_of_the_hunk_is_tried() -> None:
+    # Read as code, the first line opens a string that hides the change. The hunk
+    # really begins inside a double-quoted one, which now ends above the command.
+    patch = _patch(
+        " '''",
+        '+"""',
+        ' @click.command("run")',
+        " def run(): pass",
+        '-"""',
+    )
+    assert adds_click_surface(patch)
+
+
 def test_hunks_are_separate() -> None:
     patch = _patch('-@click.option("--a")') + "\n" + _patch('+@click.option("--a")')
     assert adds_click_surface(patch)
