@@ -123,6 +123,50 @@ def test_renamed_undated_mail_stays_one_mail(
     assert _sync(agent) == first
 
 
+def _forget_delivery(agent: AgentEmail) -> None:
+    """Make the stored mail look like one from before the delivery was recorded."""
+    for path in (agent.email_dir / "inbox").glob("*.md"):
+        lines = path.read_text().split("\n")
+        path.write_text("\n".join(x for x in lines if not x.startswith("X-Gptmail-Delivery")))
+
+
+def test_undated_mail_missing_from_the_sync_state_stays_one_mail(agent: AgentEmail) -> None:
+    """A sync that was stopped has stored the mail but not saved its state."""
+    _drop(agent, "0", f"From: alice@example.com\n{HEAD}{DATE}Subject: other\n\nx\n")
+    _sync(agent)
+    state = agent.email_dir / ".sync_state_inbox.json"
+    before = state.read_text()
+    _drop(agent, "1704103200.1.host", UNDATED)
+    both = _sync(agent)
+    state.write_text(before)
+    assert _sync(agent) == both
+
+
+def test_sync_state_is_saved_when_one_file_replaces_another(agent: AgentEmail) -> None:
+    _drop(agent, "0", f"From: alice@example.com\n{HEAD}{DATE}Subject: other\n\nx\n")
+    _drop(agent, "keep", f"From: alice@example.com\n{HEAD}{DATE}Subject: keep\n\nx\n")
+    _sync(agent)
+    (agent.external_maildir_inbox / "new" / "0").unlink()
+    _drop(agent, "1704103200.1.host", UNDATED)
+    _sync(agent)
+    assert "1704103200.1.host" in (agent.email_dir / ".sync_state_inbox.json").read_text()
+
+
+@pytest.mark.parametrize(("lost_state", "mails"), [(False, 2), (True, 1)])
+def test_undated_mail_stored_by_an_older_version(
+    agent: AgentEmail, lost_state: bool, mails: int
+) -> None:
+    _drop(agent, "1704103200.1.host", UNDATED)
+    first = _sync(agent)
+    _forget_delivery(agent)
+    if lost_state:
+        (agent.email_dir / ".sync_state_inbox.json").unlink()
+        assert _sync(agent) == first
+        (agent.email_dir / ".sync_state_inbox.json").unlink()
+    _drop(agent, "1704103260.2.host", UNDATED)
+    assert len(_sync(agent)) == mails
+
+
 def test_undated_mail_keeps_the_id_it_was_stored_under(agent: AgentEmail) -> None:
     """Reply state is kept by ID: a new one would have the mail answered again."""
     _drop(agent, "1704103200.1.host", UNDATED)

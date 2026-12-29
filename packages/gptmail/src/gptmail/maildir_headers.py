@@ -3,10 +3,15 @@
 import hashlib
 import re
 import unicodedata
+from collections.abc import Collection, Iterable
 from email.errors import InvalidHeaderDefect, ObsoleteHeaderDefect, UndecodableBytesDefect
 from email.message import EmailMessage, Message
 from email.policy import EmailPolicy, default
+from pathlib import Path
 from typing import Any, cast
+
+# Set at import on a mail with nothing else to tell two deliveries of it apart.
+DELIVERY_HEADER = "X-Gptmail-Delivery"
 
 
 class _UnparsedHeader(str):
@@ -55,12 +60,35 @@ def has_delivery_time(message: Message) -> bool:
     return any(k.lower() in ("received", "date") and v.strip() for k, v in message.raw_items())
 
 
-def maildir_unique_name(name: str) -> str:
-    """The part of a maildir filename that stays when flags or mbsync's UID change.
+def delivery_key(filename: str) -> str:
+    """Names one delivery to a maildir, whatever its flags or mbsync UID are now.
 
     ``;`` and ``!`` replace ``:`` before the flags where filenames cannot have it.
     """
-    return re.split(r"[:;!]2,|,U=", name, maxsplit=1)[0]
+    unique = re.split(r"[:;!]2,|,U=", filename, maxsplit=1)[0]
+    return hashlib.sha256(unique.encode("utf-8", errors="surrogateescape")).hexdigest()[:16]
+
+
+def without_delivery(header_lines: Iterable[str]) -> list[str]:
+    return [line for line in header_lines if not line.startswith(f"{DELIVERY_HEADER}: ")]
+
+
+def is_repeat_delivery(stored: Iterable[Path], delivery: str, processed: Collection[str]) -> bool:
+    """Whether an undated mail with this text is stored from another delivery.
+
+    ``stored`` are the places where the mail may be, ``processed`` the maildir
+    filenames in the sync state. The state decides for mail stored before the
+    delivery was recorded; if that is lost too, assume the same mail.
+    """
+    for path in stored:
+        if path.is_file():
+            head = path.read_text(encoding="utf-8").partition("\n\n")[0]
+            for line in head.split("\n"):
+                if line.startswith(f"{DELIVERY_HEADER}: "):
+                    return line.partition(": ")[2].strip() != delivery
+            known = {delivery_key(name) for name in processed}
+            return bool(known) and delivery not in known
+    return False
 
 
 def _is_harmless(defect: Exception) -> bool:

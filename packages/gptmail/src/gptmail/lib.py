@@ -82,11 +82,14 @@ from gptmail.dedup import (
 )
 from gptmail.from_header import single_sender
 from gptmail.maildir_headers import (
+    DELIVERY_HEADER,
     IMPORT_POLICY,
+    delivery_key,
     generated_message_id,
     has_delivery_time,
     imported_from_headers,
-    maildir_unique_name,
+    is_repeat_delivery,
+    without_delivery,
 )
 from gptmail.message_ids import bare_message_id, header_message_ids
 
@@ -205,7 +208,8 @@ def _same_stored_message(stored: str, incoming: str) -> bool:
     present = {line.partition(":")[0].lower() for line in stored_head.split("\n")}
     absent = {name.lower() for name in _LATE_SYNC_HEADERS} - present
     kept = [line for line in head.split("\n") if line.partition(":")[0].lower() not in absent]
-    return "\n".join(kept) == stored_head
+    # Two folders hold the same mail as two deliveries.
+    return without_delivery(kept) == without_delivery(stored_head.split("\n"))
 
 
 _AUTH_RESULT_RE = re.compile(r"^\s*(spf|dkim|dmarc)\s*=\s*([a-z]+)(?=\s|$)", re.IGNORECASE)
@@ -2675,9 +2679,7 @@ class AgentEmail:
 
         # OPTIMIZATION 1: Load sync state to skip already-processed files
         processed_files = self._load_sync_state(folder)
-        initial_processed_count = len(processed_files)
-        known_deliveries = {maildir_unique_name(name) for name in processed_files}
-        imported_now: set[str] = set()
+        processed_before = frozenset(processed_files)
 
         # OPTIMIZATION 2: Pre-load existing markdown filenames into a set
         # This avoids N filesystem existence checks (O(1) set lookup instead)
@@ -2716,26 +2718,16 @@ class AgentEmail:
                     # Get Message-ID
                     raw_message_id = email_msg["Message-ID"]
                     message_id = _single_line_header(raw_message_id) if raw_message_id else ""
+                    delivery = ""
                     if not message_id:
                         # Common from devices, scripts and web forms.
                         message_id = generated_message_id(email_msg, msg_bytes)
-                        stored_name = self._format_filename(message_id).replace("/", "_")
-                        delivery = maildir_unique_name(msg_path.name)
-                        # The same text again, with nothing in it to tell the two
-                        # apart. It is a second mail if we know this file is new;
-                        # after a lost sync state we do not, and keep one copy.
-                        if (
-                            not has_delivery_time(email_msg)
-                            and (
-                                stored_name in existing_files
-                                or (self.email_dir / "archive" / stored_name).is_file()
-                            )
-                            and (
-                                stored_name in imported_now
-                                or (known_deliveries and delivery not in known_deliveries)
-                            )
-                        ):
-                            message_id = generated_message_id(email_msg, msg_bytes, delivery)
+                        if not has_delivery_time(email_msg):
+                            delivery = delivery_key(msg_path.name)
+                            name = self._format_filename(message_id).replace("/", "_")
+                            stored = [save_dir / name, self.email_dir / "archive" / name]
+                            if is_repeat_delivery(stored, delivery, processed_before):
+                                message_id = generated_message_id(email_msg, msg_bytes, delivery)
                         del email_msg["Message-ID"]
                         email_msg["Message-ID"] = message_id
 
@@ -2782,6 +2774,8 @@ class AgentEmail:
                     # Locally computed, never copied from an incoming header.
                     if digest := mime_digest(email_msg):
                         headers.append(f"X-Gptmail-Mime-Digest: {digest}")
+                    if delivery:
+                        headers.append(f"{DELIVERY_HEADER}: {delivery}")
                     # Handle multipart messages
                     if email_msg.is_multipart():
                         multipart_body = _body_text(email_msg)
@@ -2833,7 +2827,6 @@ class AgentEmail:
                     # Track successful sync for incremental optimization
                     processed_files.add(maildir_filename)
                     existing_files.add(filename)
-                    imported_now.add(filename)
 
                     # Store flags for future use
                     if flags:
@@ -2867,7 +2860,7 @@ class AgentEmail:
 
         # Prune stale entries and save sync state for incremental optimization
         processed_files = self._prune_sync_state(folder, processed_files, maildir_folder)
-        if len(processed_files) != initial_processed_count:
+        if processed_files != processed_before:
             self._save_sync_state(folder, processed_files)
 
         # Report results with optimization stats
