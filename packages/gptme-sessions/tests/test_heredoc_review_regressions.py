@@ -1,0 +1,82 @@
+"""Review regressions checked against real Bash, through the signals caller."""
+
+import shutil
+import subprocess
+
+import pytest
+
+from gptme_sessions import shell_parse
+from gptme_sessions.signals import extract_signals_cc
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("command", "written"),
+    [
+        (
+            'python3 - <<\'PY\'\nimport os\nos.system("""cat > tracked.md <<X\nhi\nX\n""")\nPY',
+            ["tracked.md"],
+        ),
+        (
+            'python - <<\'PY\'\nimport subprocess\nsubprocess.run("""cat > tracked.md <<X\nhi\nX\n""", shell=True, check=True)\nPY',
+            ["tracked.md"],
+        ),
+        ("python3 - <<'PY'\ncmd = '''cat > b.md <<X\nhi\nX'''\nPY", []),
+        ("BODY=$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)", []),
+        ("BODY=\"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", []),
+        ('echo "$(cat <<EOF\ncat > b.md <<X\nhi\nX\nEOF\n)"', []),
+        ("printf '%s' \"$(cat <<EOF\ncat > b.md <<X\nhi\nX\nEOF\n)\"", []),
+        ("bash -c \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", ["b.md"]),
+    ],
+)
+def test_heredoc_consumers_match_execution(tmp_path, monkeypatch, tree_sitter, command, written):
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, written)
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("later", "runs"),
+    [
+        ("cat a.sh > run.sh && bash run.sh", True),
+        ('cat "a.sh" > "run.sh" && bash run.sh', True),
+        ("cat < a.sh > run.sh && bash run.sh", True),
+        ("cat a.sh 1> run.sh && bash run.sh", True),
+        ("cat a.sh >> run.sh && bash run.sh", True),
+        ("tee run.sh < a.sh; bash run.sh", True),
+        ("cat a.sh | tee run.sh; bash run.sh", True),
+        ("cat a.sh | tee run.sh | tee other.sh; bash other.sh", True),
+        ("cat a.sh | tee run.sh; echo copied; bash run.sh", True),
+        ("cat a.sh > run.sh; cat run.sh", False),
+        ("tee run.sh < a.sh; cat run.sh", False),
+        ("cat a.sh | tee run.sh; cat run.sh", False),
+    ],
+)
+def test_redirected_script_copies(tmp_path, monkeypatch, tree_sitter, later, runs):
+    command = "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n" + later
+    _check_execution(
+        tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"] if runs else ["a.sh"]
+    )
+
+
+def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written):
+    if not shutil.which("bash"):
+        pytest.skip("Bash is required for the execution oracle")
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    subprocess.run(["bash", "-c", command], cwd=tmp_path, check=True, capture_output=True)
+    # Copy destinations are not heredoc writes. Check the nested write against
+    # execution separately, then the parser and the actual transcript caller.
+    nested = "tracked.md" if "tracked.md" in command else "b.md"
+    assert (tmp_path / nested).exists() is (nested in written)
+    assert sorted(shell_parse.bash_heredoc_write_paths(command)) == written
+    messages = [
+        {
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "name": "Bash", "input": {"command": command}}],
+            },
+        }
+    ]
+    assert sorted(extract_signals_cc(messages)["file_writes"]) == written

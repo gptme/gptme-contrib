@@ -26,6 +26,7 @@ has_git_push_command(cmd) -> bool
 
 from __future__ import annotations
 
+import ast
 import os.path
 import re
 import shlex
@@ -472,8 +473,8 @@ _DATA_HEREDOC_COMMANDS = frozenset(
         "tee",
         "gh",
         "git",
-        "python",
-        "python3",
+        "echo",
+        "printf",
         "wc",
         "sort",
         "grep",
@@ -556,7 +557,25 @@ def _unclosed_cmd_sub_index(masked: str) -> int | None:
     return stack[-1] if stack else None
 
 
-def _all_segments_are_data(command: str) -> bool:
+def _literal_python_body(body: str) -> bool:
+    """Only a literal-only Python program is clearly data, never arbitrary code."""
+    try:
+        for statement in ast.parse(body).body:
+            if isinstance(statement, ast.Assign):
+                if not all(isinstance(target, ast.Name) for target in statement.targets):
+                    return False
+                value = statement.value
+            elif isinstance(statement, ast.Expr):
+                value = statement.value
+            else:
+                return False
+            ast.literal_eval(value)
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return False
+    return True
+
+
+def _all_segments_are_data(command: str, body: str | None = None) -> bool:
     """True when every non-empty segment in *command* is a known data command."""
     segments = [seg for seg in _split_shell_segments(command) if seg.strip()]
     if not segments:
@@ -564,8 +583,19 @@ def _all_segments_are_data(command: str) -> bool:
     for segment in segments:
         words = _command_words(segment, keep_interpreter=True)
         if not words:
+            # Before an open substitution, BODY= (or BODY=") only captures data.
+            tokens = _shell_tokens(segment)
+            if tokens and all(re.match(r"^\w+=", token) for token in tokens):
+                continue
             return False
         name = words[0].rsplit("/", 1)[-1]
+        if (
+            name in ("python", "python3")
+            and words[1:] in ([], ["-"])
+            and body is not None
+            and _literal_python_body(body)
+        ):
+            continue
         if name in _DATA_HEREDOC_COMMANDS:
             continue
         if _is_syntax_only_shell(words):
@@ -574,7 +604,7 @@ def _all_segments_are_data(command: str) -> bool:
     return True
 
 
-def _is_clearly_data_consumer(before: str, pipeline: str) -> bool:
+def _is_clearly_data_consumer(before: str, pipeline: str, body: str) -> bool:
     """True only when the command taking the heredoc is clearly a data consumer.
 
     Inverts the default: instead of trying to enumerate every way a shell can
@@ -589,8 +619,8 @@ def _is_clearly_data_consumer(before: str, pipeline: str) -> bool:
     if sub_idx is not None:
         outer = before[:sub_idx]
         inner = before[sub_idx + 2 :]
-        return _all_segments_are_data(outer) and _all_segments_are_data(f"{inner} {pipeline}")
-    return _all_segments_are_data(f"{before} {pipeline}")
+        return _all_segments_are_data(outer) and _all_segments_are_data(f"{inner} {pipeline}", body)
+    return _all_segments_are_data(f"{before} {pipeline}", body)
 
 
 def _drop_unrun_heredoc_bodies(cmd: str) -> str:
@@ -659,7 +689,7 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
                 + suffix[: stop.start() if stop else len(suffix)]
             )
             unquoted = m.group(5) is not None and not m.group(4)
-            if not _is_clearly_data_consumer(before, pipeline) or _written_script_may_run(
+            if not _is_clearly_data_consumer(before, pipeline, body) or _written_script_may_run(
                 header, later
             ):
                 if unquoted:
@@ -684,6 +714,28 @@ def _segment_mentions_path(segment: str, paths: set[str]) -> bool:
     return False
 
 
+def _reader_copy_paths(segment: str, words: list[str]) -> set[str]:
+    """Destinations of a cat/tee reading a known script (including redirects)."""
+    if words[0].rsplit("/", 1)[-1] not in ("cat", "tee"):
+        return set()
+    paths: set[str] = set()
+    # Match stdout operators on masked text, but read their quoted targets
+    # from the original segment at the same offsets.
+    for redirect in re.finditer(r"(?<![<>\d])(?:1)?>>?(?![>&])", _mask_quoted(segment)):
+        targets = _shell_tokens(segment[redirect.end() :])
+        if targets:
+            paths.add(os.path.normpath(targets[0]))
+    if words[0].rsplit("/", 1)[-1] == "tee":
+        paths.update(
+            os.path.normpath(word)
+            for i, word in enumerate(words[1:], 1)
+            if not word.startswith("-")
+            and word not in ("<", ">", ">>")
+            and words[i - 1] not in ("<", ">", ">>")
+        )
+    return paths
+
+
 def _written_script_may_run(header: str, later: str) -> bool:
     """Keep a written script's body unless later references are clearly read-only."""
     paths = {os.path.normpath(path) for path in _re_heredoc_write_paths(header)}
@@ -705,6 +757,7 @@ def _written_script_may_run(header: str, later: str) -> bool:
             name = words[0].rsplit("/", 1)[-1] if words else ""
             if name not in _DATA_FILE_READERS and not _is_syntax_only_shell(words):
                 return True
+            paths |= _reader_copy_paths(segment, words)
             if name == "tee":
                 fed = piped
         if not _segment_mentions_path(segment, paths):
@@ -713,6 +766,7 @@ def _written_script_may_run(header: str, later: str) -> bool:
             return True
         name = words[0].rsplit("/", 1)[-1]
         if name in _DATA_FILE_READERS:
+            paths |= _reader_copy_paths(segment, words)
             sources = {os.path.normpath(word) for word in words[1:-1]} & paths
             if name in ("cp", "mv") and sources:  # The copy may run instead.
                 paths.add(os.path.normpath(words[-1]))
