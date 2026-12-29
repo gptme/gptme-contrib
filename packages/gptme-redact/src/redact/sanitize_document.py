@@ -67,9 +67,10 @@ _PAYLOAD_REQUIRED_TRIGGERS = frozenset({"+", "-", "@"})
 # Formula syntax puts ``(`` directly after the function name, and the first
 # call in a formula follows the trigger, an operator or ``(``. That keeps prose
 # like ``@alice please check parse_args()`` and a unit suffix like ``5ms(``
-# out. The call is looked for on the rest of the line, not only up to the next
-# ``|``: a pipe inside a string literal (``+0&"|"&WEBSERVICE(...)``) would
-# otherwise end the scan before the call.
+# out. The call only counts inside the trigger's own cell: a call in a later
+# cell of the row (``| -5ms | see git-log(1) |``) is prose, not part of the
+# signed formula. The cell end is pipe-aware, so a pipe inside a string
+# literal (``+0&"|"&WEBSERVICE(...)``) does not cut the cell short.
 _FUNCTION_CALL_REGEX = re.compile(r"[-+*/^&=<>(@][^\S\n]*[A-Za-z_][\w.]*\(")
 # DDE is ``app|topic!item``. In a Markdown table the ``|`` also ends the cell,
 # so the app name is the cell's last token (optionally pipe-escaped, optionally
@@ -83,34 +84,71 @@ _DDE_APP_BEFORE_PIPE_REGEX = re.compile(r"(?<![\w.])[A-Za-z][\w.]*[^\S\n]*\\?\Z"
 _DDE_ITEM_REGEX = re.compile(r"![^\s|=\[]")
 
 
+def _string_end(text: str, start: int, line_end: int) -> int:
+    """Index of the ``"`` closing a literal opened at ``start``, or ``-1``."""
+    i = start + 1
+    while i < line_end:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            return i
+        i += 1
+    return -1
+
+
+def _cell_ends(text: str, line_start: int, line_end: int) -> list[int]:
+    """Cell-end positions on one line, with ``line_end`` as the last entry.
+
+    A ``|`` inside an Excel string literal does not end the cell, so it is
+    skipped. A quote with no closing quote on the line is prose, not a literal.
+    """
+    ends: list[int] = []
+    i = line_start
+    while i < line_end:
+        ch = text[i]
+        if ch == "|":
+            ends.append(i)
+        elif ch == '"':
+            close = _string_end(text, i, line_end)
+            if close != -1:
+                i = close + 1
+                continue
+        i += 1
+    ends.append(line_end)
+    return ends
+
+
 def _formula_matches(text: str) -> list[re.Match[str]]:
     """Formula-trigger matches whose cell can execute when re-imported.
 
     Function calls and DDE items are located by bisecting position lists
-    computed once, and each line's end is found once, so the scan stays
-    linear in ``len(text)``.
+    computed once, and each line's cell ends are computed once, so the scan
+    stays linear in ``len(text)``.
     """
     calls: list[int] | None = None
     dde_items: list[int] | None = None
     matches: list[re.Match[str]] = []
     line_end = -1
+    cell_ends: list[int] = []
     for match in _FORMULA_REGEX.finditer(text):
         if match.group("trigger") not in _PAYLOAD_REQUIRED_TRIGGERS:
             matches.append(match)
             continue
         start = match.start("trigger")
-        # Matches arrive in order: find each line's end once, not per cell.
+        # Matches arrive in order: find each line's cells once, not per cell.
         if start > line_end:
+            line_start = text.rfind("\n", 0, start) + 1
             line_end = text.find("\n", start)
             if line_end == -1:
                 line_end = len(text)
-        cell_end = text.find("|", start, line_end)
-        if cell_end == -1:
-            cell_end = line_end
+            cell_ends = _cell_ends(text, line_start, line_end)
+        cell_end = cell_ends[bisect_right(cell_ends, start)]
         if calls is None:
             calls = [m.start() for m in _FUNCTION_CALL_REGEX.finditer(text)]
         i = bisect_left(calls, start)
-        if i < len(calls) and calls[i] < line_end:
+        if i < len(calls) and calls[i] < cell_end:
             matches.append(match)
             continue
         if cell_end == line_end or not _DDE_APP_BEFORE_PIPE_REGEX.search(

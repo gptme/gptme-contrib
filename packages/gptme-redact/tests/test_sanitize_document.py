@@ -99,6 +99,10 @@ class TestFormulaInjection:
             "| -foo | a != b |",
             "@alice please check parse_args() before merging",
             "| Latency | -5ms | see parse() |",
+            # A call in a later cell of the row is not part of the signed cell.
+            "| Latency | -5ms | see git-log(1) |",
+            "| Perf | +12% | O(n*log(n)) |",
+            "| -3 | docs/setup(old) |",
             "| -logo | ![logo](logo.png) |",
             # Pure arithmetic evaluates to a number; nothing executes.
             "+1+1\n-2+3\n",
