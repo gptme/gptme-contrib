@@ -153,7 +153,9 @@ def _redraft(base: str, number: str) -> None:
     if ok:
         print(
             f"{base}#{number} is a draft again, so this push starts no test suite. "
-            "Once its review is clean and the affected tests pass here: "
+            "Once its review is clean and the affected tests pass here, use the "
+            "workspace's draft-readiness runner (e.g. scripts/github/ready-own-drafts.py). "
+            "On machines without a draft-readiness runner: "
             f"gh pr ready {number} --repo {base}",
             file=sys.stderr,
         )
