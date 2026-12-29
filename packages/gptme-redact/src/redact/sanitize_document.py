@@ -44,7 +44,7 @@ from . import Finding, Severity, redact
 # may skip whitespace before its expression; signed Markdown list items stay
 # out, and signed candidates still need the payload check below.
 _FORMULA_TRIGGERS = ("=", "@", "+", "-")
-_FORMULA_TAIL = r"""[A-Za-z0-9($\\'"@+_{-]"""
+_FORMULA_TAIL = r"""[A-Za-z0-9($\\'"@+_{\[-]"""
 
 # Build one regex that matches any of the four triggers at line-start OR
 # after a table pipe. re.MULTILINE makes ``^`` match per line; we keep the
