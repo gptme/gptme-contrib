@@ -229,27 +229,46 @@ _SELF_RELEASING_LABELS = ("live_event:", "task_dependency:", "time_gate:")
 _PR_STATE_FIELDS = {"state", "mergedAt"}
 
 
+_SHELL_OPERATORS = ";&|()\n"
+
+
 def _extract_shell_commands(probe: str) -> list[list[str]] | None:
-    """Split a shell probe into simple command token lists, including inside $(...)."""
-    commands: list[list[str]] = []
-    for raw_seg in re.split(r"&&|\|\||[;|\n]", probe):
-        seg = raw_seg.strip()
-        if not seg:
-            continue
-        try:
-            tokens = shlex.split(seg)
-        except ValueError:
-            return None
-        commands.append(tokens)
-        for tok in tokens:
-            if tok.startswith("$(") and tok.endswith(")"):
-                nested = _extract_shell_commands(tok[2:-1])
-                if nested is None:
-                    return None
-                commands.extend(nested)
-            elif "$(" in tok or "`" in tok:
+    """Split a shell probe into simple command token lists, including inside $(...).
+
+    None if in doubt: an open quote, a backtick, a background job, or a quoted or
+    escaped operator, which looks the same as a real one once it is a token.
+    """
+    if re.search(rf"(['\"])[{_SHELL_OPERATORS}]+\1|\\[{_SHELL_OPERATORS}]", probe):
+        return None
+    lexer = shlex.shlex(probe, posix=True, punctuation_chars=_SHELL_OPERATORS)
+    lexer.whitespace = " \t"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    commands: list[list[str]] = [[]]
+    for i, tok in enumerate(tokens):
+        if tok == "&":
+            # ``2>&1`` and ``&>file`` belong to the command, a lone ``&`` ends it.
+            if not (tokens[i - 1 : i] and tokens[i - 1].endswith(">")) and not (
+                tokens[i + 1 : i + 2] and tokens[i + 1].startswith(">")
+            ):
                 return None
-    return commands
+        elif tok and not tok.strip(_SHELL_OPERATORS):
+            commands.append([])
+        elif tok.startswith("$(") and tok.endswith(")"):
+            nested = _extract_shell_commands(tok[2:-1])
+            if nested is None:
+                return None
+            commands[-1].append(tok)
+            commands[:0] = nested
+        elif "$(" in tok or "`" in tok or re.search(r"\bgh\s", tok):
+            return None
+        else:
+            commands[-1].append(tok)
+    return [command for command in commands if command]
 
 
 def _reads_only_pr_state(probe: str) -> bool:
@@ -259,9 +278,9 @@ def _reads_only_pr_state(probe: str) -> bool:
         return False
     gh_invocations = 0
     for tokens in commands:
-        if "gh" not in tokens:
+        idx = next((i for i, t in enumerate(tokens) if t.split("/")[-1] == "gh"), None)
+        if idx is None:
             continue
-        idx = tokens.index("gh")
         args = tokens[idx + 1 :]
         if len(args) < 2 or args[0] != "pr" or args[1] != "view":
             return False
