@@ -748,6 +748,20 @@ def test_gptme_shell_exit_code_overrides_text(tmp_path: Path) -> None:
         ("````stdout\n```python\nprint()\n```\nReturn code: 1\n````\n", None),
         ("```stdout\nok\u2028```\u2028Return code: 1\n```\n", None),
         ("```stdout\nok\v```\vReturn code: 1\n```\nReturn code: 2\n", 2),
+        # Unbalanced markdown in the output must not hide gptme's own trailer
+        # (gptme-contrib#4203): a truncated cat leaves a tagged fence open.
+        ("```stdout\n```python\nprint()\n```\n\nReturn code: 1\n", 1),
+        ("```stderr\n```python\nprint()\n```\n\nReturn code: 1\n", 1),
+        ("```stdout\n```python\n```\n\n```stderr\n```diff\n```\n\nReturn code: 4\n", 4),
+        (
+            "```stdout\n```python\nprint()\n```\n\nReturn code: 5\n"
+            "Redacted secret values on 2 output lines\n",
+            5,
+        ),
+        ("```stderr\n```python\nprint()\n```\n\nExit code: 6\n", 6),
+        # ...nor make a line the command printed count as gptme's.
+        ("```stdout\n````\nReturn code: 1\n```\n\n", None),
+        ("```stdout\n```python\nReturn code: 1\n```\n\n", None),
     ],
     ids=[
         "failed",
@@ -764,6 +778,13 @@ def test_gptme_shell_exit_code_overrides_text(tmp_path: Path) -> None:
         "nested-in-long-fence",
         "unicode-separator-in-output",
         "vertical-tab-then-failed",
+        "unbalanced-stdout-then-failed",
+        "unbalanced-stderr-then-failed",
+        "unbalanced-stdout-and-stderr-then-failed",
+        "unbalanced-then-failed-before-redaction-note",
+        "unbalanced-then-legacy-failed",
+        "printed-after-unbalanced-long-fence",
+        "printed-in-unbalanced-tagged-fence",
     ],
 )
 def test_gptme_shell_return_code_line(tmp_path: Path, output: str, exit_code: int | None) -> None:
@@ -776,6 +797,25 @@ def test_gptme_shell_return_code_line(tmp_path: Path, output: str, exit_code: in
 
     assert spans[0].exit_code == exit_code
     assert spans[0].success is (exit_code is None)
+
+
+def test_gptme_unbalanced_output_failure_counts_in_aggregates(tmp_path: Path) -> None:
+    """A failed command whose output leaves a fence open is an error span (gptme-contrib#4203)."""
+    unbalanced = "Ran command:\n```bash\nx\n```\n\n```stdout\n```python\nprint()\n```\n\n"
+    records = [
+        _gptme_assistant("shell", "aa-0", {"command": "x"}, "2026-04-21T10:00:00"),
+        _gptme_result(unbalanced + "Return code: 1\n", "2026-04-21T10:00:01"),
+        _gptme_assistant("shell", "bb-1", {"command": "x"}, "2026-04-21T10:00:02"),
+        _gptme_result(unbalanced, "2026-04-21T10:00:03"),
+    ]
+    p = _write_gptme_session(tmp_path, records, "sess")
+    spans = extract_spans_from_gptme_jsonl(p)
+
+    assert [(s.exit_code, s.success) for s in spans] == [(1, False), (None, True)]
+    agg = SpanAggregates.from_spans(spans)
+    assert agg.error_spans == 1
+    assert agg.error_rate == 0.5
+    assert agg.retry_depth == 1
 
 
 def test_gptme_noise_skipped_lessons_warnings(tmp_path: Path) -> None:
