@@ -41,13 +41,16 @@ _CONDITION_BEFORE_RE = re.compile(
 #: The reviewer, in the first person, saying it could not check something. A
 #: condition after it ("I could not verify this when the diff was not provided")
 #: describes the reviewer's input, not the code, so it is never skipped. Said
-#: after the phrase in the same sentence it counts the same.
+#: after the phrase in the same sentence it counts the same. An assertion of
+#: no findings in that sentence is equally ambiguous, regardless of voice
+#: ("No findings were produced when the diff was not provided").
 _INABILITY_BEFORE_RE = re.compile(
     r"\b(?:(?:I|we)\s+(?:could\s*not|couldn['’]t|cannot|can\s*not|can['’]t"
     r"|(?:was|were|am)\s+(?:not\s+able|unable)\s+to"
     r"|(?:did|do|have)\s*not|(?:did|do|have)n['’]t)"
     r"|(?:unable|not\s+able)\s+to)\s+(?:\w+\s+){0,3}?"
-    r"(?:verify|review|check|assess|confirm|evaluate|validate|judge|inspect)\b",
+    r"(?:verify|review|check|assess|confirm|evaluate|validate|judge|inspect)\b"
+    r"|\b(?:no|zero)\s+findings?\b",
     re.I,
 )
 

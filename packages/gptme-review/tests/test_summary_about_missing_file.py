@@ -100,10 +100,12 @@ def test_summary_that_could_not_read_its_input_is_still_caught(summary):
         "Two files, where the excerpts were not provided, were skipped",
         "The attachment for which the post-change file contents were not provided is absent.",
         "The message where the diff is missing contains no code.",
+        "No findings were produced when the diff was not provided in the prompt.",
+        "No findings are reported when the diff is missing.",
     ],
 )
 @pytest.mark.parametrize("policy", ["suppress", "informational"])
-def test_relative_input_disclaimer_cannot_finalize_as_clean(summary, policy):
+def test_input_disclaimer_cannot_finalize_as_clean(summary, policy):
     with pytest.raises(ReviewError, match="could not read the input"):
         finalize_review(
             [],
