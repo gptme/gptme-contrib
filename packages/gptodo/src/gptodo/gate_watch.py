@@ -151,7 +151,12 @@ def _stem_index(tasks_dir: Path) -> dict[str, Path]:
             continue
         signature.append((root, mtime))
         for entry in entries:
-            if entry.is_dir(follow_symlinks=False):
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:  # no d_type and lstat refused: skip it, like rglob
+                skipped = True
+                continue
+            if is_dir:
                 pending.append(entry.path)
             elif entry.name.endswith(".md"):
                 path = Path(entry.path)
