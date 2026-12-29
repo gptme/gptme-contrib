@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Claude Code PreToolUse hook: deny Bash reads that print credential values.
 
+Delegate to the shared secret-path compatibility policy when available. The
+local implementation remains as a fallback for one supporting gptme release;
+missing/failed/unsupported or invalid delegates preserve the local checker.
+
 Tool output goes straight into the conversation and to its provider, so a
 printed key is exposed even when nothing else reads it. This hook tokenizes the
 command (see ``shell_tokens.py``) and denies a *known printing reader*
@@ -82,6 +86,8 @@ import json
 import os
 import re
 import shlex
+import shutil
+import subprocess
 import sys
 import time
 from collections.abc import Mapping
@@ -801,6 +807,54 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
     return None
 
 
+def _delegate_to_gptme_util(payload: Any) -> tuple[bool, dict[str, Any] | None]:
+    """Use the shared compatibility policy, retaining the local checker on error.
+
+    Empty stdout is a successful allow. Unsupported CLI/policy, nonzero exits,
+    invalid output and unavailable/stalled delegates use the retained fallback.
+    """
+    exe = shutil.which("gptme-util")
+    if exe is None:
+        return False, None
+    try:
+        proc = subprocess.run(
+            [
+                exe,
+                "guard",
+                "check",
+                "--format",
+                "claude",
+                "--only",
+                "secret-path",
+                "--secret-policy",
+                "contrib",
+            ],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False, None
+        if not proc.stdout.strip():
+            return True, None
+        result = json.loads(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError, TypeError, ValueError):
+        return False, None
+    if not isinstance(result, dict):
+        return False, None
+    output = result.get("hookSpecificOutput")
+    if not isinstance(output, dict) or (
+        output.get("hookEventName") != "PreToolUse"
+        or output.get("permissionDecision") != "deny"
+        or not isinstance(output.get("permissionDecisionReason"), str)
+        or not output["permissionDecisionReason"]
+    ):
+        return False, None
+    return True, result
+
+
 def check(payload: Any) -> dict[str, Any] | None:
     """Evaluate one Claude Code PreToolUse payload; return a deny JSON or None."""
     if not isinstance(payload, Mapping) or payload.get("tool_name") != "Bash":
@@ -811,6 +865,9 @@ def check(payload: Any) -> dict[str, Any] | None:
     command = tool_input.get("command")
     if not isinstance(command, str):
         return None
+    delegated, result = _delegate_to_gptme_util(payload)
+    if delegated:
+        return result
     cwd = payload.get("cwd")
     reason = evaluate(command, cwd if isinstance(cwd, str) else None)
     if reason is None:
