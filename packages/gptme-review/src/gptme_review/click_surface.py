@@ -145,13 +145,17 @@ def _quotes_are_unclear(line: str) -> bool:
     """True for a diff line where the count of triple quotes tells nothing.
 
     A line like `s = '<3 quotes>' + <3 quotes>` has two, yet it opens a string:
-    one set is text in a literal. A comment or an escape on the line says as little.
+    one set is text in a literal. A comment or an escape before the first set says
+    as little. Text after it is the string's own body, where an apostrophe or a
+    quote is just text and changes nothing about the count.
     """
-    quotes = line.count('"""') + line.count("'''")
-    rest = line.replace('"""', "").replace("'''", "")
-    return (
-        line[:1] in ("+", "-", " ") and quotes > 0 and any(c in rest for c in "'\"#\\")
-    )
+    if line[:1] not in ("+", "-", " "):
+        return False
+    firsts = [i for i in (line.find('"""'), line.find("'''")) if i >= 0]
+    if not firsts:
+        return False
+    before = line[: min(firsts)]
+    return any(c in before for c in "'\"#\\")
 
 
 def _hunk_adds_surface(lines: list[str]) -> bool:

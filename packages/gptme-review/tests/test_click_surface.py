@@ -130,6 +130,22 @@ def _patch(*lines: str) -> str:
             '+    help="b",',
             " )",
         ],
+        # an apostrophe inside that docstring is no quote edit either
+        [
+            "+def parse(value):",
+            '+    """Convert the user\'s value.',
+            "+",
+            "+    Lists are JSON.",
+            '+    """',
+            "+    return value",
+            "+",
+            ' @click.command("call")',
+            " @click.option(",
+            '     "--arg",',
+            '-    help="a",',
+            '+    help="b",',
+            " )",
+        ],
         # a docstring made longer above it
         [
             " def a():",
