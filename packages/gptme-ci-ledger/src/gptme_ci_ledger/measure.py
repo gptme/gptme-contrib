@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import statistics
+from bisect import bisect_left, insort
 from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any
@@ -213,6 +214,14 @@ def missed_faults(
     }
 
 
+def _sorted_median(values: list[float]) -> float:
+    n = len(values)
+    mid = n // 2
+    if n & 1:
+        return values[mid]
+    return (values[mid - 1] + values[mid]) / 2.0
+
+
 def slower_tests(
     db: sqlite3.Connection, repo: Repo, now: datetime
 ) -> dict[str, Any] | None:
@@ -224,47 +233,78 @@ def slower_tests(
     """
     if not repo.junit_artifacts:
         return None
+    since_full = iso(now - FORTNIGHT - timedelta(days=3))
+    recent_cutoff = iso(now - timedelta(days=3))
     full = db.execute(
         "SELECT id, pr, created, workflow FROM runs WHERE repo = ? AND tests_read = 1 "
         "AND created >= ? ORDER BY created",
-        (repo.name, iso(now - FORTNIGHT - timedelta(days=3))),
+        (repo.name, since_full),
     ).fetchall()
+    if not full:
+        return {"value": 0.0, "prs": {}, "runs": 0}
     modules: dict[int, dict[str, float]] = defaultdict(dict)
-    slow: dict[int, dict[str, float]] = defaultdict(dict)
     for row in db.execute(
-        "SELECT run, name, seconds FROM test_times WHERE repo = ?", (repo.name,)
+        "SELECT t.run, t.name, t.seconds "
+        "FROM runs r "
+        "JOIN test_times t ON t.repo = r.repo AND t.run = r.id "
+        "WHERE r.repo = ? AND r.tests_read = 1 AND r.created >= ? "
+        "AND instr(t.name, '::') = 0",
+        (repo.name, since_full),
     ):
-        kind = slow if "::" in row["name"] else modules
-        kind[row["run"]][row["name"]] = row["seconds"]
+        modules[row["run"]][row["name"]] = row["seconds"]
     full = [run for run in full if modules[run["id"]]]
+    by_workflow: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    for run in full:
+        by_workflow[run["workflow"]].append(run)
+    wf_idx: dict[str, int] = defaultdict(int)
+    wf_left: dict[str, int] = defaultdict(int)
+    wf_window: dict[str, dict[str, list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     added: dict[int, dict[str, Any]] = {}
     for run in full:
-        same = [r for r in full if r["workflow"] == run["workflow"]]
-        i = same.index(run)
+        wf = run["workflow"]
+        same = by_workflow[wf]
+        i = wf_idx[wf]
+        wf_idx[wf] = i + 1
+        window = wf_window[wf]
+        if i > 0:
+            for name, seconds in modules[same[i - 1]["id"]].items():
+                insort(window[name], seconds)
         if i < MIN_HISTORY or i + 2 >= len(same):
             continue
-        if run["pr"] is None or run["created"] < iso(now - timedelta(days=3)):
+        if run["pr"] is None or run["created"] < recent_cutoff:
             continue
         oldest = iso(parse_time(run["created"]) - FORTNIGHT)
-        history = [modules[r["id"]] for r in same[:i] if r["created"] >= oldest]
-        if len(history) < MIN_HISTORY:
+        left = wf_left[wf]
+        while left < i and same[left]["created"] < oldest:
+            for name, seconds in modules[same[left]["id"]].items():
+                vals = window[name]
+                del vals[bisect_left(vals, seconds)]
+                if not vals:
+                    del window[name]
+            left += 1
+        wf_left[wf] = left
+        if i - left < MIN_HISTORY:
             continue
-        usual = {
-            name: statistics.median(h[name] for h in history if name in h)
-            for name in {name for h in history for name in h}
-        }
-        after = [modules[r["id"]] for r in same[i : i + 3]]
+        a0 = modules[same[i]["id"]]
+        a1 = modules[same[i + 1]["id"]]
+        a2 = modules[same[i + 2]["id"]]
         before = modules[same[i - 1]["id"]]
-        ratios = [
-            min(a[name] for a in after) / seconds
-            for name, seconds in usual.items()
-            if seconds >= 1 and all(name in a for a in after)
-        ]
+        common = a0.keys() & a1.keys() & a2.keys()
+        ratios = []
+        candidates = []
+        for name in common:
+            min_after = min(a0[name], a1[name], a2[name])
+            hist_vals = window.get(name)
+            base = _sorted_median(hist_vals) if hist_vals else 0.0
+            if base >= 1:
+                ratios.append(min_after / base)
+            candidates.append((name, min_after, base))
         speed = max(1.0, statistics.median(ratios)) if ratios else 1.0
         growth = {}
-        for name in set.intersection(*(set(a) for a in after)):
-            level = min(a[name] for a in after) / speed
-            base = usual.get(name, 0.0)
+        for name, min_after, base in candidates:
+            level = min_after / speed
             if level - base >= 1 and before.get(name, 0.0) < (level + base) / 2:
                 growth[name] = level - base
         if total := sum(growth.values()):
@@ -275,9 +315,17 @@ def slower_tests(
             row["seconds"] += total
             for name in worst:
                 row["modules"][name] = row["modules"].get(name, 0.0) + growth[name]
+            slow_tests = {
+                r["name"]: r["seconds"]
+                for r in db.execute(
+                    "SELECT name, seconds FROM test_times "
+                    "WHERE repo = ? AND run = ? AND instr(name, '::') > 0",
+                    (repo.name, run["id"]),
+                )
+            }
             for test in sorted(
-                (t for t in slow[run["id"]] if module_of(t) in worst),
-                key=lambda t: -slow[run["id"]][t],
+                (t for t in slow_tests if module_of(t) in worst),
+                key=lambda t: -slow_tests[t],
             )[:5]:
                 if test not in row["tests"]:
                     row["tests"].append(test)

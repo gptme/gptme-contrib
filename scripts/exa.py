@@ -23,6 +23,7 @@ from dotenv import load_dotenv
 from exa_py import Exa
 from rich.console import Console
 from rich.live import Live
+from rich.markup import escape
 from rich.spinner import Spinner
 
 load_dotenv()
@@ -217,20 +218,22 @@ def search(query: str, results: int, full: bool, raw: bool) -> None:
             )
         else:
             # Print answer as plain text
-            console.print(result.answer)
+            console.print(result.answer, markup=False)
 
             # Print sources if available
             if result.sources:
                 console.print("\nSources:", style="bold")
                 for i, source in enumerate(result.sources, 1):
-                    console.print(f"{i}. {source['title']}", style="bold")
-                    console.print(f"   {source['url']}", style="italic blue")
+                    console.print(f"{i}. {source['title']}", style="bold", markup=False)
+                    console.print(
+                        f"   {source['url']}", style="italic blue", markup=False
+                    )
     except Exception as e:
-        console.print(f"[bold red]Error:[/bold red] {e}")
+        console.print(f"[bold red]Error:[/bold red] {escape(str(e))}")
         if logging.getLogger().level == logging.DEBUG:
             import traceback
 
-            console.print(traceback.format_exc())
+            console.print(traceback.format_exc(), markup=False)
         sys.exit(1)
 
 
@@ -260,9 +263,9 @@ def answer(query: str, results: int, raw_response: bool) -> None:
 
         # Extract and print answer text
         answer_text = exa._extract_answer_text(response)
-        console.print(answer_text)
+        console.print(answer_text, markup=False)
     except Exception as e:
-        console.print(f"[bold red]Error:[/bold red] {e}")
+        console.print(f"[bold red]Error:[/bold red] {escape(str(e))}")
         sys.exit(1)
 
 

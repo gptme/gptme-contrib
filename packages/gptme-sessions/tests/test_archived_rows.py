@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import time
 from contextlib import closing
 from pathlib import Path
@@ -547,6 +549,355 @@ def test_reappearing_transcript_wins_over_the_archived_row(env: dict) -> None:
 
     assert stats.indexed == 1
     assert _rows(index, "SELECT count(*) FROM sessions WHERE archived_at IS NOT NULL") == [(0,)]
+
+
+@pytest.mark.parametrize("same_text", [True, False])
+def test_restored_copy_that_is_deleted_again_stays_searchable(env: dict, same_text: bool) -> None:
+    """The copy has its own inode and mtime, so no sealed member matches it exactly."""
+    index, victim = env["index"], env["paths"][0]
+    original = victim.read_text()
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    victim.unlink()
+    build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    victim.write_text(original if same_text else original.replace("zebra", "okapi"))
+    build_index(index, paths=env["paths"], archives=[env["bundles"]])
+    assert bool(_citations(index, "zebra")) is same_text
+
+    victim.unlink()
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert (stats.archived, stats.removed) == (1, 0)
+    assert _citations(index, "zebra")  # what the bundle holds, also after an edit
+    assert not _citations(index, "okapi")
+    build_index(index, paths=env["paths"][1:])  # the mark holds without --archive
+    assert _citations(index, "zebra")
+
+
+@pytest.mark.parametrize("copy", ["restored", "unrelated", "bundle_damaged"])
+def test_restored_agy_pair_that_is_deleted_again(tmp_path: Path, copy: str) -> None:
+    """Its row has the size of both files, which no single sealed member has."""
+    logs = tmp_path / "brain" / "abc" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    line = {
+        "step_index": 0,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-03-01T10:00:00Z",
+        "content": "zebra plan",
+    }
+    text = json.dumps(line) + "\n"
+    pair = [logs / "transcript.jsonl", logs / "transcript_full.jsonl"]
+    old = time.time() - 30 * DAY
+    for path in pair:
+        path.write_text(text)
+        os.utime(path, (old, old))
+    bundles, index = tmp_path / "bundles", tmp_path / "sessions.db"
+    assert archive.seal(pair[:1], bundles, older_than_days=7).sealed == 2
+    if copy == "unrelated":
+        text = text.replace("zebra", "llama").replace("2026-03-01", "2026-06-01")
+    for path in pair:
+        path.unlink()
+        path.write_text(text)
+    build_index(index, paths=pair[:1])
+    for path in pair:
+        path.unlink()
+    (bundle,) = bundles.glob(f"*{archive.BUNDLE_SUFFIX}")
+    good = bundle.read_bytes()
+    if copy == "bundle_damaged":
+        bundle.unlink()
+        bundle.write_bytes(b"not an xz stream")
+        stats = build_index(index, paths=[], archives=[bundles])
+        assert (stats.unverified, stats.removed) == (1, 0)
+        assert _citations(index, "zebra")
+        bundle.write_bytes(good)
+
+    stats = build_index(index, paths=[], archives=[bundles])
+
+    kept = copy != "unrelated"
+    assert (stats.archived, stats.removed) == (int(kept), int(not kept))
+    assert bool(_citations(index, "zebra")) is kept
+    assert not _citations(index, "llama")
+    build_index(index, paths=[])
+    assert bool(_citations(index, "zebra")) is kept
+
+
+@pytest.mark.parametrize("edited", ["compact", "companion"])
+@pytest.mark.parametrize("damaged", ["none", "bundle", "companion"])
+def test_restored_edited_agy_pair_uses_sealed_text(
+    tmp_path: Path, edited: str, damaged: str
+) -> None:
+    """The real index caller must re-read both members, not retain equal-size edits."""
+    logs = tmp_path / "brain" / "abc" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    compact = logs / "transcript.jsonl"
+    companion = logs / "transcript_full.jsonl"
+    row = {
+        "step_index": 0,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-03-01T10:00:00Z",
+        "content": "zebra plan",
+    }
+    full = json.dumps(row) + "\n"
+    if edited == "companion":
+        row.update(content="zebra...", truncated_fields=["content"])
+    short = json.dumps(row) + "\n"
+    old = time.time() - 30 * DAY
+    for path, text in ((compact, short), (companion, full)):
+        path.write_text(text)
+        os.utime(path, (old, old))
+    bundles, index = tmp_path / "bundles", tmp_path / "sessions.db"
+    assert archive.seal([compact], bundles, older_than_days=7).sealed == 2
+    for path, text in ((compact, short), (companion, full)):
+        path.unlink()
+        path.write_text(
+            text.replace("zebra", "okapi")
+            if (
+                (edited == "compact" and path == compact)
+                or (edited == "companion" and path == companion)
+            )
+            else text
+        )
+    build_index(index, paths=[compact])
+    assert _citations(index, "okapi")
+    fingerprint = _rows(index, "SELECT size, mtime_ns, file_id FROM files")
+    compact.unlink()
+    companion.unlink()
+    (bundle,) = bundles.glob(f"*{archive.BUNDLE_SUFFIX}")
+    good = bundle.read_bytes()
+    if damaged != "none":
+        bundle.unlink()
+        if damaged == "companion":
+            # The compact member still verifies, but the full companion does not.
+            with tarfile.open(fileobj=io.BytesIO(good), mode="r:xz") as src:
+                with tarfile.open(bundle, mode="w:xz") as dst:
+                    for member in src:
+                        stream = src.extractfile(member)
+                        assert stream is not None
+                        data = stream.read()
+                        if member.name.endswith("transcript_full.jsonl"):
+                            data = data.replace(b"zebra", b"llama")
+                        dst.addfile(member, io.BytesIO(data))
+        else:
+            bundle.write_bytes(b"not an xz stream")
+        stats = build_index(index, paths=[], archives=[bundles])
+        assert (stats.unverified, stats.removed) == (1, 0)
+        assert _citations(index, "okapi")
+        assert _rows(index, "SELECT size, mtime_ns, file_id FROM files") == fingerprint
+        build_index(index, paths=[], archives=[bundles], rebuild=True)
+        assert _citations(index, "okapi")
+        assert _rows(index, "SELECT size, mtime_ns, file_id FROM files") == fingerprint
+        bundle.write_bytes(good)
+    stats = build_index(index, paths=[], archives=[bundles])
+    assert (stats.archived, stats.removed) == (1, 0)
+    assert _citations(index, "zebra")
+    assert not _citations(index, "okapi")
+    build_index(index, paths=[])
+    assert _citations(index, "zebra")
+    assert not _citations(index, "okapi")
+
+
+def test_restored_agy_pair_does_not_mix_sealings(tmp_path: Path) -> None:
+    logs = tmp_path / "brain" / "abc" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    compact, full = logs / "transcript.jsonl", logs / "transcript_full.jsonl"
+    row = {
+        "step_index": 0,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-03-01T10:00:00Z",
+        "content": "zebra plan",
+    }
+    bundles, index = tmp_path / "bundles", tmp_path / "sessions.db"
+    for word, compact_days, full_days in (("zebra", 30, 30), ("okapi", 20, 40)):
+        row["content"] = word + " plan"
+        full.write_text(json.dumps(row) + "\n")
+        compact.write_text(
+            json.dumps(dict(row, content=word + "...", truncated_fields=["content"])) + "\n"
+        )
+        for path, days in ((compact, compact_days), (full, full_days)):
+            old = time.time() - days * DAY
+            os.utime(path, (old, old))
+        assert archive.seal([compact], bundles, older_than_days=7).sealed == 2
+    for path in (compact, full):
+        data = path.read_bytes()
+        path.unlink()
+        path.write_bytes(data)
+    build_index(index, paths=[compact])
+    assert _citations(index, "okapi")
+    compact.unlink()
+    full.unlink()
+    stats = build_index(index, paths=[], archives=[bundles])
+    assert (stats.archived, stats.removed) == (1, 0)
+    assert _citations(index, "okapi")
+    assert not _citations(index, "zebra")
+
+
+def test_unrelated_transcript_of_the_same_size_does_not_pass_for_the_sealed_one(env: dict) -> None:
+    """gptme reuses a path; the size alone must not mix two sessions into one row."""
+    index, victim = env["index"], env["paths"][0]
+    build_index(index, paths=env["paths"])
+    original = victim.read_text()
+    victim.unlink()
+    build_index(index, paths=env["paths"][1:])  # not archived: the row is gone
+    victim.write_text(original.replace("zebra", "llama").replace("2026-03-01", "2026-06-01"))
+    assert victim.stat().st_size == len(original.encode())
+    build_index(index, paths=env["paths"])
+    victim.unlink()
+
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+
+    assert (stats.archived, stats.removed) == (0, 1)
+    assert not _citations(index, "llama") and not _citations(index, "zebra")
+
+
+@pytest.mark.parametrize("damage", ["none", "matching", "unrelated", "both"])
+def test_restored_copy_checks_older_sealed_identities(env: dict, damage: str) -> None:
+    """The newest member at a reused path need not hold the restored session."""
+    index, victim, bundles = env["index"], env["paths"][0], env["bundles"]
+    original = victim.read_text()
+    (older,) = bundles.glob(f"*{archive.BUNDLE_SUFFIX}")
+    victim.unlink()
+    victim.write_text(original.replace("zebra", "llama").replace("2026-03-01", "2026-06-01"))
+    old = time.time() - 20 * DAY
+    os.utime(victim, (old, old))
+    assert archive.seal([victim], bundles, older_than_days=7).sealed == 1
+    (newer,) = set(bundles.glob(f"*{archive.BUNDLE_SUFFIX}")) - {older}
+    victim.unlink()
+    victim.write_text(original)
+    build_index(index, paths=env["paths"])
+    fingerprint = _rows(index, "SELECT size, mtime_ns, file_id FROM files ORDER BY path")
+    victim.unlink()
+    good = {bundle: bundle.read_bytes() for bundle in (older, newer)}
+    for bundle, label in ((older, "matching"), (newer, "unrelated")):
+        if damage in (label, "both"):
+            bundle.unlink()
+            bundle.write_bytes(b"not an xz stream")
+
+    stats = build_index(index, paths=env["paths"][1:], archives=[bundles])
+
+    unknown = damage in ("matching", "both")
+    assert (stats.archived, stats.unverified, stats.removed) == (
+        (0, 1, 0) if unknown else (1, 0, 0)
+    )
+    assert _citations(index, "zebra") and not _citations(index, "llama")
+    if unknown:
+        assert (
+            _rows(index, "SELECT size, mtime_ns, file_id FROM files ORDER BY path") == fingerprint
+        )
+    for bundle, data in good.items():
+        bundle.chmod(0o644)
+        bundle.write_bytes(data)
+    stats = build_index(index, paths=env["paths"][1:], archives=[bundles])
+    assert (stats.archived, stats.unverified, stats.removed) == (int(unknown), 0, 0)
+    assert _citations(index, "zebra") and not _citations(index, "llama")
+
+
+@pytest.mark.parametrize("related", [True, False])
+@pytest.mark.parametrize("damage", ["missing", "garbage", "truncated", "parse"])
+def test_restored_copy_identity_is_retried_after_bundle_recovery(
+    env: dict, related: bool, damage: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index, victim = env["index"], env["paths"][0]
+    original = victim.read_text()
+    victim.unlink()
+    copy = (
+        original
+        if related
+        else original.replace("zebra", "llama").replace("2026-03-01", "2026-06-01")
+    )
+    victim.write_text(copy)
+    build_index(index, paths=env["paths"])
+    fingerprint = _rows(index, "SELECT size, mtime_ns, file_id FROM files ORDER BY path")
+    victim.unlink()
+    (bundle,) = env["bundles"].glob(f"*{archive.BUNDLE_SUFFIX}")
+    good = bundle.read_bytes()
+    bundle.unlink()
+    if damage == "parse":
+        bundle.write_bytes(good)
+
+        def fail_parse(*args: object, **kwargs: object) -> None:
+            raise ValueError("unreadable transcript")
+
+        monkeypatch.setattr(archived_rows, "read_transcript", fail_parse)
+    elif damage != "missing":
+        bundle.write_bytes(b"not an xz stream" if damage == "garbage" else good[: len(good) // 2])
+
+    for rebuild in (False, True):
+        stats = build_index(
+            index, paths=env["paths"][1:], archives=[env["bundles"]], rebuild=rebuild
+        )
+        assert (stats.unverified, stats.removed) == (1, 0)
+        assert _citations(index, "zebra" if related else "llama")
+        assert (
+            _rows(index, "SELECT size, mtime_ns, file_id FROM files ORDER BY path") == fingerprint
+        )
+    build_index(index, paths=env["paths"][1:])  # no bundle still keeps the only readable rows
+    assert _citations(index, "zebra" if related else "llama")
+
+    monkeypatch.undo()
+    bundle.write_bytes(good)
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    assert (stats.archived, stats.removed) == ((1, 0) if related else (0, 1))
+    assert bool(_citations(index, "zebra")) is related
+    assert not _citations(index, "llama")
+
+
+def test_unread_bundle_is_not_forgotten_when_another_directory_is_named(
+    env: dict, tmp_path: Path
+) -> None:
+    """Only the bundle that could not be read can say whose session the rows are;
+    an unrelated chat of the same size in another directory can't."""
+    index, victim, bundles = env["index"], env["paths"][0], env["bundles"]
+    original = victim.read_text()
+    victim.unlink()
+    victim.write_text(original.replace("zebra", "llama").replace("2026-03-01", "2026-06-01"))
+    old = time.time() - 20 * DAY
+    os.utime(victim, (old, old))
+    other = tmp_path / "other-bundles"
+    assert archive.seal([victim], other, older_than_days=7).sealed == 1
+    victim.unlink()
+    victim.write_text(original)
+    build_index(index, paths=env["paths"])
+    victim.unlink()
+    (bundle,) = bundles.glob(f"*{archive.BUNDLE_SUFFIX}")
+    good = bundle.read_bytes()
+    bundle.unlink()
+
+    for archives in ([bundles], [other], [bundles, other], [other]):
+        stats = build_index(index, paths=env["paths"][1:], archives=archives)
+        assert (stats.archived, stats.unverified, stats.removed) == (0, 1, 0)
+        assert _citations(index, "zebra") and not _citations(index, "llama")
+
+    bundle.write_bytes(good)
+    stats = build_index(index, paths=env["paths"][1:], archives=[bundles])
+    assert (stats.archived, stats.unverified, stats.removed) == (1, 0, 0)
+    assert _citations(index, "zebra") and not _citations(index, "llama")
+
+
+def test_restored_copy_stays_while_the_bundle_cannot_be_read(env: dict) -> None:
+    index, victim = env["index"], env["paths"][0]
+    original = victim.read_bytes()
+    (bundle,) = env["bundles"].glob(f"*{archive.BUNDLE_SUFFIX}")
+    good = bundle.read_bytes()
+    victim.unlink()
+    victim.write_bytes(original)
+    build_index(index, paths=env["paths"])
+    victim.unlink()
+    bundle.unlink()  # sealed read-only
+    bundle.write_bytes(b"not an xz stream")
+
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    assert (stats.unverified, stats.removed) == (1, 0)
+    assert _citations(index, "zebra")
+
+    bundle.write_bytes(good)
+    stats = build_index(index, paths=env["paths"][1:], archives=[env["bundles"]])
+    assert (stats.archived, stats.removed) == (1, 0)
+    assert _citations(index, "zebra")
 
 
 def test_unrelated_transcript_at_an_archived_path_does_not_take_its_rows(env: dict) -> None:

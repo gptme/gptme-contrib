@@ -226,6 +226,8 @@ def test_own_ready_pr_goes_back_to_draft(tmp_path: Path) -> None:
     result = _run(_redraft_env(tmp_path))
     assert result.returncode == 0, result.stderr
     assert _calls(tmp_path)[-1] == REDRAFT
+    assert "scripts/github/ready-own-drafts.py" in result.stderr
+    assert "On machines without a draft-readiness runner:" in result.stderr
     assert "gh pr ready 42 --repo gptme/gptme" in result.stderr
 
 

@@ -63,6 +63,19 @@ def test_heredoc_consumers_match_execution(tmp_path, monkeypatch, tree_sitter, c
         ("cat -- a.sh | bash", True),
         ("/bin/cat a.sh | bash", True),
         ("cat a.sh | cat | bash", True),
+        ("bash a.sh -o noexec", True),
+        ("bash a.sh -n", True),
+        ("bash -- a.sh -o noexec", True),
+        ("bash -o noexec a.sh", False),
+        ("bash -o pipefail -n a.sh", False),
+        ("cat a.sh | head -n 100 | bash", True),
+        ("cat a.sh | head | bash", True),
+        ("cat a.sh | head -c 100 | bash", True),
+        ("cat a.sh | head -n 100 | tee run.sh; bash run.sh", True),
+        ("cat a.sh | head -n 0 | bash", False),
+        ("cat a.sh | head -c 0 | bash", False),
+        ("cat a.sh | head -n 100 | wc -l | bash -n", False),
+        ("cat a.sh | tail -n 1 | bash -n", False),
         ("cat a.sh | cat > run.sh; bash run.sh", True),
         ("cat a.sh > run.sh | bash", False),
         ("cat a.sh | bash -c true", False),
@@ -103,7 +116,276 @@ def test_quoted_script_path(tmp_path, monkeypatch, tree_sitter, header, later):
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a b.sh", "b.md"])
 
 
-def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written):
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("quoted", [True, False])
+def test_data_heredoc_in_expanding_substitution(tmp_path, monkeypatch, tree_sitter, quoted):
+    delimiter = "'TEXT'" if quoted else "TEXT"
+    command = "cat > a.md <<EOF\n$(cat <<" + delimiter + "\ncat > b.md <<X\nhi\nX\nTEXT\n)\nEOF"
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("count", [1, 3])
+def test_head_retained_prefix_can_execute(tmp_path, monkeypatch, tree_sitter, count):
+    command = (
+        "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\n# trailing comment\nEOF\n"
+        f"cat a.sh | head -n {count} | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("prefix_lines", [1, 5])
+@pytest.mark.parametrize("how", ["append", "concatenate"])
+def test_head_after_text_of_unknown_length_keeps_the_write(
+    tmp_path, monkeypatch, tree_sitter, prefix_lines, how
+):
+    # How long the earlier text is can't be told from the command. With one earlier
+    # line Bash runs the script's write; with five it does not. The write is reported
+    # for both, as a lost write is worse than a false one.
+    setup = f"printf '# prefix\\n%.0s' {{1..{prefix_lines}}} > x.sh\n"
+    script = "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n"
+    if how == "append":
+        command = setup.replace("x.sh", "a.sh") + script.replace("> a.sh", ">> a.sh")
+        command += "cat a.sh | head -n 4 | bash"
+    else:
+        command = setup + script + "cat x.sh a.sh | head -n 4 | bash"
+    _check_execution(
+        tmp_path,
+        monkeypatch,
+        tree_sitter,
+        command,
+        ["a.sh", "b.md"],
+        executed=prefix_lines == 1,
+    )
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_head_of_exact_copy_preserves_prefix_provenance(tmp_path, monkeypatch, tree_sitter):
+    command = (
+        "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\n# trailing comment\nEOF\n"
+        "cat a.sh > run.sh\n"
+        "cat run.sh | head -n 3 | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("delimiter", ["'E'", "E"])
+@pytest.mark.parametrize(
+    "later", ["bash s.sh", "cat s.sh | bash", "cat s.sh > run.sh; bash run.sh"]
+)
+def test_substitution_script_runs_after_outer_heredoc(
+    tmp_path, monkeypatch, tree_sitter, delimiter, later
+):
+    command = (
+        "cat > a.md <<EOF\n$(cat > s.sh <<"
+        + delimiter
+        + "\ncat > b.md <<X\nhi\nX\nE\n)\nEOF\n"
+        + later
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.md", "b.md", "s.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("reader", "runs"),
+    [
+        ("head -c 3 | bash", False),
+        ("head -c 3 | tee run.sh; bash run.sh", False),
+        ("head -c 3 | cat > run.sh; bash run.sh", False),
+        ("head -c 3 | tee run.sh; cp run.sh copy.sh; bash copy.sh", False),
+        ("head -c 3 | cat > run.sh; cat run.sh | head -n 100 | bash", False),
+        ("head -c 0 | bash", False),
+        ("head -n 0 | bash", False),
+        ("head -c 3 | head -n 100 | bash", False),
+        ("head -n 100 | head -c 3 | bash", False),
+        ("head -c 17 | bash", True),
+        ("head -c 3 | bash; bash a.sh", True),
+    ],
+)
+def test_head_executes_only_retained_bytes(tmp_path, monkeypatch, tree_sitter, reader, runs):
+    command = "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\ncat a.sh | " + reader
+    _check_execution(
+        tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"] if runs else ["a.sh"]
+    )
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_head_does_not_execute_later_commands(tmp_path, monkeypatch, tree_sitter):
+    command = (
+        "cat > a.sh <<'EOF'\n# first line\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("reader", ["head -n 1", "head -c 11", "head -c 12"])
+def test_head_counts_script_bytes_after_tab_stripping(tmp_path, monkeypatch, tree_sitter, reader):
+    command = (
+        "cat > a.sh <<-'EOF'\n\t# café\n\tcat > b.md <<X\n\thi\n\tX\nEOF\n"
+        "cat a.sh | " + reader + " | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "append", ["cat a.sh >> run.sh", "cat a.sh | tee -a run.sh", "cat a.sh | tee --append run.sh"]
+)
+def test_appending_invalidates_a_short_copy_bound(tmp_path, monkeypatch, tree_sitter, append):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 | tee run.sh; " + append + "; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("later", "runs"),
+    [
+        ("cat short.sh a.sh > run.sh; bash run.sh", True),
+        ("cat short.sh a.sh | bash", True),
+        ("cat short.sh a.sh | tee run.sh; bash run.sh", True),
+        ("cat short.sh x.sh a.sh > run.sh; bash run.sh", True),
+        ("cat short.sh - < a.sh > run.sh; bash run.sh", True),
+        ("cat short.sh | cat - a.sh > run.sh; bash run.sh", True),
+        ("cat short.sh | cat - a.sh | bash", True),
+        ("cat a.sh | cat short.sh - | bash", True),
+        ("cat short.sh | cat - x.sh 1> run.sh; bash run.sh", False),
+        ("cat short.sh a.sh > run.sh; cat run.sh | head -n 5 | bash", True),
+        ("cat short.sh a.sh > run.sh; cat run.sh | head -n 2 | bash", False),
+        ("cat short.sh a.sh > run.sh; cp run.sh copy.sh; bash copy.sh", True),
+        ("cat short.sh x.sh > run.sh; bash run.sh", False),
+        ("cat short.sh short.sh > run.sh; bash run.sh", False),
+        ("cat short.sh | cat x.sh > run.sh; bash run.sh", False),
+        ("cat short.sh | cat 1> run.sh; bash run.sh", False),
+        ("cat a.sh | cat 1> run.sh; bash run.sh", True),
+        ("cat a.sh x.sh a.sh > run.sh; cat run.sh | head -n 4 | bash", True),
+        ("cat a.sh | head -n 6 > run.sh; bash run.sh", True),
+        ("cat a.sh | head -n 1 > run.sh; bash run.sh", False),
+        ("cat a.sh | head -n 6 >> run.sh; bash run.sh", True),
+        ("head -n 6 a.sh > run.sh; bash run.sh", True),
+        ("head -6 < a.sh | bash", True),
+        ("head -c 8 a.sh > run.sh; bash run.sh", False),
+        ("head -n 1 a.sh | bash", False),
+        ("head -n -1 a.sh > run.sh; bash run.sh", True),
+        ("cat short.sh >> run.sh; bash run.sh", False),
+        ("cat short.sh > run.sh; cat a.sh >> run.sh; bash run.sh", True),
+        ("cat x.sh short.sh > run.sh; bash run.sh", False),
+        ("cat short.sh | cat x.sh - | bash", False),
+        ("cat a.sh | cat x.sh - | bash", True),
+        ("cat a.sh | head -n -1 | bash", True),
+        ("cat - < a.sh | head -n 2 | bash", True),
+        ("cat - < a.sh | head -n 1 | bash", False),
+        ("cat short.sh < a.sh | bash", False),
+        ("cat a.sh | cat < short.sh | bash", False),
+        ("cat a.sh | head -c 21 | bash; true", False),
+        ("cat a.sh | head -c 22 | bash", True),
+        ("head -n -1 a.sh | bash", True),
+        ("head -n -1 a.sh > full.sh; cp short.sh run.sh; cp full.sh run.sh; bash run.sh", True),
+        ("head -n -1 a.sh > full.sh; cp short.sh run.sh; mv full.sh run.sh; bash run.sh", True),
+        ("cp short.sh run.sh; sed s/first/1/ a.sh > run.sh; bash run.sh", True),
+        ("cp short.sh run.sh; { cat x.sh; cat a.sh; } > run.sh; bash run.sh", True),
+    ],
+)
+def test_concatenated_copy_after_a_short_prefix(tmp_path, monkeypatch, tree_sitter, later, runs):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "echo true > x.sh; cat a.sh | head -n 1 | tee short.sh; " + later
+    )
+    # The reader tracker does not interpret echo's output. An untracked input
+    # concatenated with a short copy may alias a.sh, so these keep a possible write.
+    may_alias = later in {
+        "cat short.sh | cat - x.sh 1> run.sh; bash run.sh",
+        "cat short.sh x.sh > run.sh; bash run.sh",
+        "cat x.sh short.sh > run.sh; bash run.sh",
+        "cat short.sh | cat x.sh - | bash",
+    }
+    _check_execution(
+        tmp_path,
+        monkeypatch,
+        tree_sitter,
+        command,
+        ["a.sh", "b.md"] if runs or may_alias else ["a.sh"],
+        executed=runs,
+    )
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    "operand",
+    ['"$PWD/a.sh"', '"${PWD}/a.sh"', "a.s?", "a.[s]h", '"$(pwd)/a.sh"', '"`pwd`/a.sh"', "absolute"],
+)
+def test_concatenated_alias_after_a_short_prefix(tmp_path, monkeypatch, tree_sitter, operand):
+    if operand == "absolute":
+        operand = f"'{tmp_path}/a.sh'"
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 | tee short.sh; "
+        f"cat short.sh {operand} > run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_concatenated_symlink_after_a_short_prefix(tmp_path, monkeypatch, tree_sitter):
+    (tmp_path / "alias.sh").symlink_to("a.sh")
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 | tee short.sh; "
+        "cat short.sh alias.sh > run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("redirect", ["< a.sh", "0< a.sh", "< ./a.sh"])
+@pytest.mark.parametrize("consumer", ["tee run.sh", "tee -a run.sh", "tee > run.sh"])
+@pytest.mark.parametrize("producer", ["cat short.sh", "cat a.sh | head -n 1"])
+def test_tee_redirect_replaces_a_short_pipe(
+    tmp_path, monkeypatch, tree_sitter, redirect, consumer, producer
+):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 | tee short.sh; "
+        f"{producer} | {consumer} {redirect}; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_tee_short_redirect_replaces_a_full_pipe(tmp_path, monkeypatch, tree_sitter):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 | tee short.sh; "
+        "cat a.sh | tee run.sh < short.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("option", ["-s", "-us", "--squeeze-blank"])
+def test_head_after_squeezed_blank_lines(tmp_path, monkeypatch, tree_sitter, option):
+    command = (
+        "cat > a.sh <<'EOF'\n\n\n\n\ncat > b.md <<X\nhi\nX\nEOF\n"
+        f"cat {option} a.sh | head -n 2 | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_head_retains_only_first_write(tmp_path, monkeypatch, tree_sitter):
+    command = (
+        "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\ncat > c.md <<Y\nbye\nY\nEOF\n"
+        "cat a.sh | head -n 3 | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written, *, executed=None):
     if not shutil.which("bash"):
         pytest.skip("Bash is required for the execution oracle")
     program = command.split()[0]
@@ -122,8 +404,7 @@ def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written):
     # Copy destinations are not heredoc writes. Check the nested write against
     # execution separately, then the parser and the actual transcript caller.
     nested = "tracked.md" if "tracked.md" in command else "b.md"
-    assert (tmp_path / nested).exists() is (nested in written)
-    assert sorted(shell_parse.bash_heredoc_write_paths(command)) == written
+    assert (tmp_path / nested).exists() is (nested in written if executed is None else executed)
     messages = [
         {
             "type": "assistant",
@@ -134,3 +415,140 @@ def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written):
         }
     ]
     assert sorted(extract_signals_cc(messages)["file_writes"]) == written
+    assert sorted(shell_parse.bash_heredoc_write_paths(command)) == written
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("copier", ["cp", "mv"])
+def test_multi_source_copy_keeps_each_prefix(tmp_path, monkeypatch, tree_sitter, copier):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "head -n 2 a.sh > short.sh; head -n 1 a.sh > comment.sh; "
+        "cat comment.sh a.sh > long.sh; mkdir copies; "
+        f"{copier} short.sh long.sh copies; head -n 2 copies/short.sh | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("operand", ["'>'", '"<"', r"\>"])
+def test_quoted_redirect_operand_keeps_following_script(
+    tmp_path, monkeypatch, tree_sitter, operand
+):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "head -n 1 a.sh > short.sh; "
+        f"cat short.sh {operand} a.sh > run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("reader", ["head -n 1", "head -c 8", "head -n 4"])
+def test_head_header_tracks_only_its_output(tmp_path, monkeypatch, tree_sitter, reader):
+    command = f"{reader} > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\nbash a.sh"
+    _check_execution(
+        tmp_path,
+        monkeypatch,
+        tree_sitter,
+        command,
+        ["a.sh", "b.md"] if reader == "head -n 4" else ["a.sh"],
+    )
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("guard", ["false &&", "true ||"])
+def test_skipped_reader_does_not_replace_a_full_copy(tmp_path, monkeypatch, tree_sitter, guard):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        f"cat a.sh > run.sh; {guard} head -n 1 a.sh > run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("reader", ["cat short.sh 1", "cat short.sh | head -n 4 1"])
+def test_numeric_filename_before_a_redirect_is_an_operand(
+    tmp_path, monkeypatch, tree_sitter, reader
+):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        f"cp a.sh 1; head -n 1 a.sh > short.sh; {reader} > run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("option", ["-n", "-b"])
+def test_numbered_cat_still_performs_output_redirection(tmp_path, monkeypatch, tree_sitter, option):
+    command = "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n" f"cat {option} a.sh | bash; true"
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+    assert (tmp_path / "b.md").read_bytes() == b""
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("copier", ["cp", "mv"])
+@pytest.mark.parametrize("source", ['"$PWD/a.sh"', "alias.sh"])
+def test_untracked_copy_overwrites_a_short_prefix(
+    tmp_path, monkeypatch, tree_sitter, copier, source
+):
+    (tmp_path / "alias.sh").symlink_to("a.sh")
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 > run.sh; "
+        f"{copier} {source} run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("copier", ["cp", "mv"])
+@pytest.mark.parametrize("extra_source", ["", "short.sh "])
+@pytest.mark.parametrize("redirect", ["", "2>/dev/null", ">/dev/null", "< /dev/null", "2>&1"])
+def test_untracked_directory_copy_overwrites_a_short_prefix(
+    tmp_path, monkeypatch, tree_sitter, copier, extra_source, redirect
+):
+    (tmp_path / "inputs").mkdir()
+    (tmp_path / "copies").mkdir()
+    (tmp_path / "inputs" / "run.sh").symlink_to("../a.sh")
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "head -n 1 a.sh > short.sh; head -n 1 a.sh > copies/run.sh; "
+        f"{copier} {extra_source}inputs/run.sh copies {redirect}; bash copies/run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("copier", ["cp", "mv"])
+@pytest.mark.parametrize(("source", "dest"), [("alias.sh", "1"), ("'>'", "run.sh")])
+def test_copy_with_ambiguous_operator_or_numeric_operand(
+    tmp_path, monkeypatch, tree_sitter, copier, source, dest
+):
+    (tmp_path / "alias.sh").symlink_to("a.sh")
+    (tmp_path / ">").symlink_to("a.sh")
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        f"head -n 1 a.sh > {dest}; {copier} {source} {dest} > /dev/null; bash {dest}"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("command", "written"),
+    [
+        ("head -c $((1<<20)) /dev/null > sample.txt", []),
+        ("head -c $(((1+1)<<2)) /dev/null > sample.txt", []),
+        ('head > out.md <<< "$x"', []),
+        ("head > out.md <<< 'hi'", []),
+        ("head /dev/null > out.md # <<EOF", []),
+        ("head -n 1 > ./notes.md <<'EOF'\nhi\nEOF", ["./notes.md"]),
+        ('head -n 1 > ./notes.md <<"EOF"\nhi\nEOF', ["./notes.md"]),
+        ("head -n 1 > ./notes.md <<EOF\nhi\nEOF", ["./notes.md"]),
+    ],
+)
+def test_head_only_reports_real_heredocs_without_normalizing_paths(
+    tmp_path, monkeypatch, tree_sitter, command, written
+):
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, written)
