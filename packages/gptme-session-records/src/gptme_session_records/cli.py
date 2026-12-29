@@ -344,8 +344,9 @@ def _merge_concurrent_record_updates(
     parsing can be slow. Before rewriting, compare the final locked re-read
     with the original snapshot: fields changed by another writer win, while
     fields untouched on disk retain sync's extracted values. An outcome that
-    loses here also loses its queued grade-history row, or the newest row would
-    name a value the record does not hold.
+    loses here to another grader also loses its queued grade-history row, or the
+    newest row would name a value the record does not hold. An operator's
+    annotation is no grader's verdict, so the row (and its ``prior``) stays.
     """
     latest_by_id = {record.session_id: record for record in latest_records}
     for record in records:
@@ -372,7 +373,7 @@ def _merge_concurrent_record_updates(
                 continue
             if hasattr(record, field):
                 setattr(record, field, latest_value)
-                if field == "outcome":
+                if field == "outcome" and field not in latest.annotated_fields:
                     record._grade_events[:] = [
                         event
                         for event in record._grade_events

@@ -599,3 +599,21 @@ def test_post_session_stamps_the_transcript_it_read(tmp_path: Path, monkeypatch)
     assert [r.trajectory_revision for r in store.load_all()] == [read]
     rows = {e.dimension: e.transcript_revision for e in store.grade_history().load()}
     assert rows["transcript_grade"] == rows["productivity"] == read
+
+
+def test_an_annotation_during_regrade_keeps_the_graders_row(tmp_path: Path, monkeypatch) -> None:
+    """An operator's outcome wins on the record but is not a grader's verdict."""
+    store = _seed(tmp_path, 1)
+
+    def _extract_while_operator_annotates(path):
+        rc, out = _invoke(["annotate", "s0", "--outcome", "failed"], tmp_path)
+        assert rc == 0, out
+        return _extract(True)(path)
+
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _extract_while_operator_annotates)
+    rc, out = _invoke(["regrade", "--harness", "codex", "--outcome", "all"], tmp_path)
+    assert rc == 0, out
+
+    assert [r.outcome for r in store.load_all()] == ["failed"]
+    rows = [e for e in store.grade_history().load() if e.dimension == "outcome"]
+    assert [e.value for e in rows] == ["noop", "productive"]  # the prior value, then the verdict
