@@ -899,9 +899,9 @@ def run_reviewer(
                 reviewer, prompt, timeout - elapsed if unreadable else timeout
             )
             for name, count in used.items():
-                # A transport reports None for a count it does not know.
-                known = tokens.get(name)
-                tokens[name] = known if count is None else (known or 0) + count
+                # None is a count the transport does not know; so is the sum.
+                known = tokens.get(name, 0)
+                tokens[name] = None if known is None or count is None else known + count
             call_cost = (
                 reported_cost
                 if reported_cost is not None

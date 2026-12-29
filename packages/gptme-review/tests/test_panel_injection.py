@@ -168,6 +168,18 @@ def test_unknown_token_counts_do_not_lose_the_review():
     assert result.tokens == {"input_tokens": None, "output_tokens": 100}
 
 
+@pytest.mark.parametrize("counts", [(None, 30000), (30000, None)])
+def test_a_count_unknown_in_one_call_stays_unknown(counts):
+    answers = iter(zip([NO_FINDINGS_KEY, review_text()], counts, strict=True))
+
+    def transport(reviewer, prompt, timeout):
+        text, count = next(answers)
+        return text, {"input_tokens": count}, None
+
+    result = panel.run_reviewer(FIRST, "P", transports={"host": transport})
+    assert result.ok and result.tokens == {"input_tokens": None}
+
+
 @pytest.mark.parametrize(
     ("second", "reported"),
     [
