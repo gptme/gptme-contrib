@@ -20,12 +20,12 @@ import re
 _CONJ = r"(?:if|when|whenever|where|whereas|while|unless|so|although|though|whether|because)"
 SAME_CLAUSE = (
     r"\b(?:\s+where\b)?(?:,\s*(?:even\s+)?" + _CONJ + r"\b[^.;,]{0,40},"
-    r"|\s*\([^()]{0,60}\)"
-    r"|(?:\s*[–—]\s*|\s+-{1,2}\s+)(?:even\s+)?"
+    r"|\([^()]{0,60}\)"
+    r"|(?:[–—]\s*|(?<=\s)-{1,2}\s+)(?:even\s+)?"
     + _CONJ
     + r"\b[^.;–—]{0,40}?(?:\s*[–—]|\s+-{1,2}(?=\s))"
     r"|(?!\b(?:if|when|whenever|where|while|unless|so(?! far)"
-    r"|although|though|whether|because(?! of))\b)[^.;]){0,48}\b(?<!\bthat )"
+    r"|although|though|whether|because(?! of))\b|\([^()]{0,60}\))[^.;]){0,48}\b(?<!\bthat )"
 )
 
 #: "when the git diff is empty" is about the code; "once again the diff is empty" is not.
@@ -45,7 +45,8 @@ _OWN_INPUT_RELATIVE_RE = re.compile(
 
 #: The reviewer, in the first person, saying it could not check something. A
 #: condition after it ("I could not verify this when the diff was not provided")
-#: describes the reviewer's input, not the code, so it is never skipped.
+#: describes the reviewer's input, not the code, so it is never skipped. Said
+#: after the phrase in the same sentence it counts the same.
 _INABILITY_BEFORE_RE = re.compile(
     r"\b(?:(?:I|we)\s+(?:could\s*not|couldn['’]t|cannot|can\s*not|can['’]t"
     r"|(?:was|were|am)\s+(?:not\s+able|unable)\s+to"
@@ -76,4 +77,9 @@ def describes_code_condition(prose: str, m: re.Match[str]) -> bool:
         "which",
     ) and _OWN_INPUT_RELATIVE_RE.search(before_condition):
         return False
-    return not _INABILITY_BEFORE_RE.search(re.split(r"[.;!?]", before_condition)[-1])
+    sentence = (
+        re.split(r"[.;!?]", before_condition)[-1]
+        + " "
+        + re.split(r"[.;!?]", prose[m.end() :])[0]
+    )
+    return not _INABILITY_BEFORE_RE.search(sentence)

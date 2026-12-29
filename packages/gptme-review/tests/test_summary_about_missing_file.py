@@ -78,6 +78,7 @@ def test_summary_about_missing_input_in_the_code_is_accepted(summary):
         "The excerpts, whether complete or not, were not available.",
         "I could not verify this when the diff was not provided.",
         "I did not review the changes when the diff was not provided.",
+        "When the diff was missing, I did not review the changes.",
         "We didn't check anything when the diff was missing.",
         "I read the prompt, in which the diff was not included.",
         "This is a PR where the file contents were not provided.",
@@ -102,4 +103,17 @@ def test_summary_that_could_not_read_its_input_is_still_caught(summary):
     ],
 )
 def test_asides_and_relative_clauses_about_the_code_are_still_accepted(summary):
+    assert summary_disclaims_coverage(summary) == ""
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "The diff " + "(x)" * 25 + " changes behavior.",
+        "The diff " + "(x) " * 25 + "changes behavior.",
+        "The diff " + " - x " * 25 + "changes behavior.",
+        "The diff " + "\u2014x" * 25 + " changes behavior.",
+    ],
+)
+def test_chained_asides_do_not_stall_the_match(summary):
     assert summary_disclaims_coverage(summary) == ""
