@@ -44,32 +44,34 @@ def is_syntax_only_shell(words: list[str], shells: Collection[str]) -> bool:
     return False
 
 
-def _without_redirects(words: list[str]) -> list[str]:
-    """Drop output redirects and here-documents; a ``<`` input file stays as an operand."""
+def _without_redirects(words: list[str]) -> tuple[list[str], str]:
+    """Words without redirects, and what stdin reads: a ``<`` file or ``-`` for the pipe."""
     kept: list[str] = []
+    stdin = "-"
     i = 0
     while i < len(words):
         word = words[i]
         if word == "<":
-            i += 1
+            stdin = "".join(words[i + 1 : i + 2]) or stdin
+            i += 2
         elif word[:1] in ("<", ">", "&") and set(word) <= set("<>|&"):
             i += 2
         elif (
             word.isdigit()
             and words[i + 1 : i + 2]
             and words[i + 1][0] == ">"
-            and words[i - 1] not in ("-n", "-c")  # The count in ``head -n 1 > run.sh``.
+            and words[max(i - 1, 0)] not in ("-n", "-c")  # The count in ``head -n 1 > run.sh``.
         ):
             i += 1  # A file descriptor: ``1> run.sh``.
         else:
             kept.append(word)
             i += 1
-    return kept
+    return kept, stdin
 
 
 def _head_args(words: list[str]) -> tuple[str, int, str] | None:
     """Unit, count and input (``-`` is stdin) of a bounded head; None for other forms."""
-    args = _without_redirects(words)[1:]
+    args, stdin = _without_redirects(words[1:])
     unit, count = "n", 10
     if args and (match := re.fullmatch(r"-([nc]?)(\d+)", args[0])):
         unit, count = match.group(1) or "n", int(match.group(2))
@@ -81,7 +83,7 @@ def _head_args(words: list[str]) -> tuple[str, int, str] | None:
         args = args[2:]
     if len(args) > 1 or (args and args[0].startswith("-") and args[0] != "-"):
         return None
-    return unit, count, args[0] if args else "-"
+    return unit, count, args[0] if args and args[0] != "-" else stdin
 
 
 def _head_content(args: tuple[str, int, str], body: bytes) -> bytes:
@@ -107,12 +109,13 @@ _MAX_CONTENT = 1 << 20
 
 def _cat_sources(words: list[str]) -> list[str]:
     """Input files of a cat invocation in order; ``-`` is stdin, also when it has no operand."""
-    args = _without_redirects(words)[1:]
+    args, stdin = _without_redirects(words[1:])
     sources: list[str] = []
     if "--" in args:
         split = args.index("--")
         args, sources = args[:split], args[split + 1 :]
-    return [word for word in args if word == "-" or not word.startswith("-")] + sources or ["-"]
+    sources = [word for word in args if word == "-" or not word.startswith("-")] + sources
+    return [stdin if word == "-" else word for word in sources or ["-"]]
 
 
 def reader_sources(words: list[str]) -> list[str]:
@@ -157,8 +160,10 @@ def reader_content(
     return _head_content(args, content) if args else content
 
 
-def script_prefix_length(content: bytes, source: bytes) -> int:
-    """Length of the longest prefix of *source* found in *content*."""
+def script_prefix_length(content: bytes | None, source: bytes) -> int:
+    """Length of the longest prefix of *source* in *content*; None may hold all of it."""
+    if content is None:
+        return len(source)
     low, high = 0, len(source)
     while low < high:
         middle = (low + high + 1) // 2
@@ -167,6 +172,12 @@ def script_prefix_length(content: bytes, source: bytes) -> int:
         else:
             high = middle - 1
     return low
+
+
+def executed_text(source: bytes, length: int) -> str:
+    """The first *length* bytes of a script, without a last line that is cut inside ``<<word``."""
+    text = source[:length].decode(errors="replace")
+    return re.sub(r"[^\n]*<<-?[ \t]*(?:'[^'\n]*|\"[^\"\n]*)?\Z", "", text)
 
 
 def tee_appends(words: list[str]) -> bool:

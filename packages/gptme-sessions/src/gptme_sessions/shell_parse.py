@@ -38,6 +38,7 @@ from .gh_api_args import _gh_api_writes as _gh_api_writes
 from .shell_readers import _shell_tokens as _shell_tokens
 from .shell_readers import (
     UNKNOWN,
+    executed_text,
     is_syntax_only_shell,
     reader_content,
     reader_copy_paths,
@@ -716,7 +717,7 @@ def _drop_unrun_heredoc_bodies(cmd: str, later_context: str = "") -> str:
                 else _written_script_prefix(header, later, literal_body, literal=not unquoted)
             )
             if executed:
-                body = (literal_body + "\n").encode()[:executed].decode(errors="replace")
+                body = executed_text((literal_body + "\n").encode(), executed)
                 if unquoted:
                     # An unquoted outer heredoc expands ``$(...)`` before the
                     # consumer runs, even inside inner quoted heredocs. Keep the
@@ -818,8 +819,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
             if (name in _SHELLS and _shell_reads_stdin(segment)) or (
                 name not in _SHELLS and name not in _DATA_FILE_READERS
             ):
-                ran = source if content is None else content
-                executed = max(executed, script_prefix_length(ran, source))
+                executed = max(executed, script_prefix_length(content, source))
             paths |= copies
             contents.update(held)
             if separator == "|" and name == "tee":
@@ -874,7 +874,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         executed = max(
             executed,
             max(
-                (script_prefix_length(contents.get(path, source), source) for path in mentioned),
+                (script_prefix_length(contents.get(path), source) for path in mentioned),
                 default=0,
             ),
         )
