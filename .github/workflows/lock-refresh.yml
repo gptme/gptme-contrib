@@ -76,14 +76,16 @@ jobs:
           # check has a run that is no longer held; a failed API call is retried.
           head=$(git rev-parse HEAD)
           runs="repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$head&event=pull_request&per_page=50"
+          # A fork can open a PR with this same commit; never approve its runs.
+          own=".workflow_runs[] | select(.head_repository.full_name == \"$GITHUB_REPOSITORY\" and .head_branch == \"$BRANCH\")"
           missing="pre-commit test-packages test-plugins test-integration"
           for _ in $(seq 12); do
             sleep 10
-            for id in $(gh api "$runs" --jq '.workflow_runs[] | select(.conclusion == "action_required") | .id'); do
+            for id in $(gh api "$runs" --jq "$own | select(.conclusion == \"action_required\") | .id"); do
               gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/approve" > /dev/null \
                 || echo "::warning::could not approve run $id"
             done
-            started=$(gh api "$runs" --jq '.workflow_runs[] | select(.conclusion != "action_required") | .path') || true
+            started=$(gh api "$runs" --jq "$own | select(.conclusion != \"action_required\") | .path") || true
             still=""
             for workflow in $missing; do
               grep -qF "/$workflow.yml" <<< "$started" || still="$still $workflow"
