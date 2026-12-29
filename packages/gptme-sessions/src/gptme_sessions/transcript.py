@@ -1742,7 +1742,7 @@ def normalize_letta(
             if content:
                 messages.append(NormalizedMessage(role=role, content=content, timestamp=ts))
 
-    return SessionTranscript(
+    transcript = SessionTranscript(
         schema_version=TRANSCRIPT_SCHEMA_VERSION,
         session_id=session_id or "letta-ingest",
         harness=harness,
@@ -1754,6 +1754,7 @@ def normalize_letta(
         capabilities=["view_transcript"] if messages else [],
         messages=messages,
     )
+    return _with_clean_text(transcript)
 
 
 # ---------------------------------------------------------------------------
@@ -1774,6 +1775,16 @@ def _encodable(value: Any) -> Any:
     if isinstance(value, list):
         return [_encodable(v) for v in value]
     return value
+
+
+def _with_clean_text(transcript: SessionTranscript) -> SessionTranscript:
+    """*transcript* with every text in it and its messages made ``_encodable``."""
+    for part in (transcript, *transcript.messages):
+        for name, value in vars(part).items():
+            # The ID and the path come from the file's name and must keep matching it.
+            if value and name not in ("session_id", "trajectory_path", "messages"):
+                setattr(part, name, _encodable(value))
+    return transcript
 
 
 def read_transcript(
@@ -1840,11 +1851,6 @@ def read_transcript(
         norm_msgs = normalize_cursor(msgs)
     else:
         norm_msgs = _normalize_gptme(msgs, include_reasoning=include_reasoning)
-
-    for nm in norm_msgs:
-        nm.content = _encodable(nm.content)
-        nm.tool_result = _encodable(nm.tool_result)
-        nm.tool_input = _encodable(nm.tool_input)
 
     # Extract timestamps for started_at / last_activity
     timestamps: list[datetime] = []
@@ -1921,7 +1927,7 @@ def read_transcript(
 
     parent_session_id, parent_reason = parent_session(fmt, msgs, path)
 
-    return SessionTranscript(
+    transcript = SessionTranscript(
         schema_version=TRANSCRIPT_SCHEMA_VERSION,
         session_id=session_id,
         harness=harness,
@@ -1945,6 +1951,7 @@ def read_transcript(
         **(cc_session_metadata(msgs) if fmt == "claude_code" else {}),
         **(cursor_title(msgs) if fmt == "cursor" else {}),
     )
+    return _with_clean_text(transcript)
 
 
 # ---------------------------------------------------------------------------

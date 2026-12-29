@@ -57,6 +57,13 @@ def test_half_an_emoji_does_not_crash(tmp_path: Path, command: str) -> None:
     assert "zebra cut ?" in out.stdout
 
 
+def test_half_an_emoji_in_the_title_is_replaced(tmp_path: Path) -> None:
+    log = cc_log(tmp_path, "x", "out")
+    with log.open("a") as f:
+        f.write(json.dumps({"type": "ai-title", "aiTitle": "Ship \ud83d", "sessionId": SID}) + "\n")
+    assert read_transcript(log).title == "Ship ?"
+
+
 def test_whole_emoji_and_other_text_stay(tmp_path: Path) -> None:
     assert result_text(cc_log(tmp_path, "x", "café 👍 \x1b[1m")) == "café 👍 \x1b[1m"
 
