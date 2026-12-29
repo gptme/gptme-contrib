@@ -221,9 +221,8 @@ def test_bad_overlap_is_not_swallowed_into_one_chunk(overlap):
         list(processor.process_text("hello world " * 20))
 
 
-@pytest.mark.parametrize("size", [0, 10])
-def test_negative_overlap_is_rejected(size):
-    processor = DocumentProcessor(chunk_size=size, chunk_overlap=-1, max_chunks=3)
+def test_negative_overlap_is_rejected():
+    processor = DocumentProcessor(chunk_size=10, chunk_overlap=-1)
     with pytest.raises(ValueError, match="must not be negative"):
         list(processor.process_text("hello world " * 20))
 

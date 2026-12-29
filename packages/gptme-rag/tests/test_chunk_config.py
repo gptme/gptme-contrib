@@ -37,6 +37,13 @@ def test_default_overlap_gives_way_to_a_small_chunk_size(tmp_path, embedding_fun
     assert (indexer.processor.chunk_size, indexer.processor.chunk_overlap) == (20, 4)
 
 
+@pytest.mark.parametrize("chunk_size", [0, -10])
+def test_bad_chunk_size_is_named_in_the_error(tmp_path, chunk_size):
+    """Not the overlap, which the caller never gave."""
+    with pytest.raises(ValueError, match=rf"Chunk size must be positive \(got {chunk_size}\)"):
+        Indexer(persist_directory=tmp_path, enable_persist=True, chunk_size=chunk_size)
+
+
 def test_document_with_special_token_is_rebuilt_from_its_chunks(tmp_path):
     source = tmp_path / "tokens.md"
     text = "The stop token is <|endoftext|> here. " + " ".join(f"word{i}" for i in range(200))

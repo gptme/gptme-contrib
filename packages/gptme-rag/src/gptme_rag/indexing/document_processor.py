@@ -12,8 +12,10 @@ logger = logging.getLogger(__name__)
 def check_chunk_config(chunk_size: int, chunk_overlap: int) -> None:
     """Raise ValueError unless ``0 <= chunk_overlap < chunk_size``.
 
-    A negative overlap skips text between chunks, and never ends for size 0.
+    A negative overlap would skip text between chunks.
     """
+    if chunk_size <= 0:
+        raise ValueError(f"Chunk size must be positive (got {chunk_size})")
     if chunk_overlap < 0:
         raise ValueError(f"Chunk overlap must not be negative (got {chunk_overlap})")
     if chunk_overlap >= chunk_size:
