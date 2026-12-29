@@ -497,6 +497,52 @@ def test_a_docstring_added_near_a_decorator_in_a_mixed_quote_hunk_is_not_new() -
     assert not adds_click_surface(patch)
 
 
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # A triple-quoted value that opens and closes on its own line.
+        [
+            ' @click.command("run")',
+            " def run():",
+            '-    x = {"k": 1}',
+            '+    x = {"k": """v"""}',
+        ],
+        # Text in a docstring that would look like a string or a comment in code.
+        [
+            '-    """Don\'t run."""',
+            '+    """See #12."""',
+            " ",
+            ' @click.command("run")',
+            " def run(): pass",
+        ],
+        # The same when the hunk begins inside a string.
+        [
+            " It doesn't matter.",
+            ' """',
+            "-X = 1",
+            '+X = """v"""',
+            ' @click.command("run")',
+            " def run(): pass",
+        ],
+    ],
+)
+def test_strings_that_end_before_a_context_decorator_expose_nothing(
+    lines: list[str],
+) -> None:
+    assert not adds_click_surface(_patch(*lines))
+
+
+def test_moving_the_end_of_a_string_that_began_above_exposes_a_decorator() -> None:
+    patch = _patch(
+        " It doesn't matter.",
+        '+"""',
+        ' @click.command("run")',
+        " def run(): pass",
+        '-"""',
+    )
+    assert adds_click_surface(patch)
+
+
 def test_hunks_are_separate() -> None:
     patch = _patch('-@click.option("--a")') + "\n" + _patch('+@click.option("--a")')
     assert adds_click_surface(patch)
