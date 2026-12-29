@@ -149,7 +149,12 @@ def test_validate_single_feed_with_closing_tag_in_error_does_not_crash() -> None
     ):
         result = runner.invoke(
             rss_reader.main,
-            ["https://example.com/[/usr]", "--validate", "--validate-verbose"],
+            [
+                "https://example.com/[/usr]",
+                "--validate",
+                "--validate-verbose",
+                "--no-cache",
+            ],
         )
 
     assert result.exit_code == 1
@@ -233,7 +238,8 @@ def test_validate_all_prints_source_names_as_written(tmp_path: Path) -> None:
         patch.object(rss_reader, "validate_feed", return_value=val_result),
     ):
         result = CliRunner().invoke(
-            rss_reader.main, ["--config", str(config), "--validate-all"]
+            rss_reader.main,
+            ["--config", str(config), "--validate-all", "--no-cache"],
         )
 
     assert result.exception is None or isinstance(result.exception, SystemExit)
