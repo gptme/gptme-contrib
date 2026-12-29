@@ -1178,6 +1178,21 @@ def _strip_trailing_json_commas(raw: str) -> str:
     return "".join(out)
 
 
+# What can follow the closing quote of a string, by the container the string is
+# in: an object goes on with a key, an array with any value. A comma before a
+# closer is accepted because `_strip_trailing_json_commas` repairs it separately.
+_JSON_AFTER_STRING = {
+    "{": re.compile(
+        r'[ \t\r\n]*(?:[:}]|\Z|,[ \t\r\n]*(?:\}|"(?:[^"\\]|\\.)*"[ \t\r\n]*:))',
+        re.DOTALL,
+    ),
+    "[": re.compile(
+        r'[ \t\r\n]*(?:\]|\Z|,[ \t\r\n]*(?:["\[{\]]|-?\d|(?:true|false|null)\b))'
+    ),
+    "": re.compile(r"[ \t\r\n]*(?:[,\]}:]|\Z)"),
+}
+
+
 def repair_json_text(raw: str) -> str:
     """Re-escape a near-JSON string so ``json.loads`` can read it.
 
@@ -1213,28 +1228,30 @@ def repair_json_text(raw: str) -> str:
     out: list[str] = []
     i, n = 0, len(raw)
     in_string = False
+    containers: list[str] = []
     while i < n:
         ch = raw[i]
         if not in_string:
             out.append(ch)
             if ch == '"':
                 in_string = True
+            elif ch in "{[":
+                containers.append(ch)
+            elif ch in "}]" and containers:
+                containers.pop()
             i += 1
             continue
         if ch == '"':
-            # A `"` is a *closing delimiter* only if the next non-whitespace
-            # character is a JSON structural terminator (`,`, `]`, `}`, `:`)
-            # or end of input.  Otherwise it is a bare content quote the model
-            # forgot to escape — e.g. quoting a shell command `search "foo"` —
-            # and treating it as a delimiter would cut the string short and
-            # leave the whole review unparseable.  In strictly-valid JSON a
-            # string's closing quote is always followed by one of `,]}:` (or
-            # the end), so escaping here never changes the reading of a valid
+            # A `"` is a *closing delimiter* only if what follows can come next
+            # in the object or array the string is in.  Otherwise it is a bare
+            # content quote the model forgot to escape — e.g. a shell command
+            # `search "foo"` or a call `f("x", ...)` — and treating it as a
+            # delimiter would cut the string short and leave the whole review
+            # unparseable.  In strictly-valid JSON the closing quote always
+            # passes, so escaping here never changes the reading of a valid
             # payload — it only rescues text that was already broken.
-            j = i + 1
-            while j < n and raw[j] in " \t\r\n":
-                j += 1
-            if j < n and raw[j] not in ",]}:":
+            container = containers[-1] if containers else ""
+            if not _JSON_AFTER_STRING[container].match(raw, i + 1):
                 out.append('\\"')
                 i += 1
                 continue
