@@ -5,14 +5,16 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from functools import lru_cache
 from logging import Filter
 from pathlib import Path
 from threading import RLock, local
-from typing import Any, cast
+from typing import Any, TypeVar, cast
+
+_T = TypeVar("_T")
 
 import chromadb
 from chromadb import Collection
@@ -1074,6 +1076,15 @@ class Indexer:
         )
         logger.debug(f"Refreshed collection handle: {self.collection_name}")
 
+    def _with_collection_refresh(self, op_name: str, fn: Callable[[], _T]) -> _T:
+        """Run a collection operation, refreshing the handle and retrying once on NotFoundError."""
+        try:
+            return fn()
+        except NotFoundError:
+            logger.debug(f"Collection handle stale on {op_name}; refreshing and retrying")
+            self._refresh_collection()
+            return fn()
+
     def _model_not_loaded(self, problem: str) -> RuntimeError:
         name = self._stored_model_name or ""
         backend = (self.collection.metadata or {}).get("embedding_backend")
@@ -1087,13 +1098,17 @@ class Indexer:
             raise self._model_not_loaded("Cannot add documents")
         document = self._generate_doc_id(document)
         assert document.doc_id is not None
+        doc_id = document.doc_id
 
         try:
             with self._index_writer_lock():
-                self.collection.add(
-                    documents=[document.content],
-                    metadatas=[document.metadata],
-                    ids=[document.doc_id],
+                self._with_collection_refresh(
+                    "add",
+                    lambda: self.collection.add(
+                        documents=[document.content],
+                        metadatas=[document.metadata],
+                        ids=[doc_id],
+                    ),
                 )
             logger.debug(f"Added document with ID: {document.doc_id}")
         except Exception as e:
@@ -1115,25 +1130,8 @@ class Indexer:
     def _delete_documents_where(self, where: dict) -> None:
         try:
             with self._index_writer_lock():
-                self.collection.delete(where=where)
+                self._with_collection_refresh("delete", lambda: self.collection.delete(where=where))
             logger.debug(f"Deleted documents matching: {where}")
-        except NotFoundError:
-            # The cached Collection object is stale (collection was recreated).
-            # Re-bind and retry once — never wipe the index to recover from this.
-            logger.debug("Collection handle stale on delete; refreshing and retrying")
-            try:
-                self._refresh_collection()
-                with self._index_writer_lock():
-                    self.collection.delete(where=where)
-                logger.debug(f"Deleted documents matching: {where} (after refresh)")
-            except NotFoundError as retry_err:
-                # Collection still missing after refresh (race condition).
-                # Surface the error to the caller instead.
-                logger.error(
-                    f"Error deleting documents (stale handle, recovery failed): {retry_err}",
-                    exc_info=True,
-                )
-                raise
         except Exception as e:
             # A failed delete must not escalate into deleting the whole
             # collection. Surface the error to the caller instead.
@@ -1185,7 +1183,14 @@ class Indexer:
             # recency boost) instead of skipping or rejecting the existing id.
             try:
                 with self._index_writer_lock():
-                    self.collection.upsert(documents=contents, metadatas=metadatas, ids=ids)  # type: ignore[arg-type]
+                    self._with_collection_refresh(
+                        "upsert",
+                        lambda: self.collection.upsert(
+                            documents=contents,
+                            metadatas=metadatas,  # type: ignore[arg-type]
+                            ids=ids,
+                        ),
+                    )
             finally:
                 self._invalidate_search_cache()
         except Exception as e:
@@ -1768,9 +1773,22 @@ class Indexer:
             # limit. Only metadata is needed, not the indexed document contents.
             page_size = 1000
             offset = 0
-            matching_sources = set()
+            matching_sources: set[str] = set()
+            refreshed_for_filter = False
             while True:
-                page = self.collection.get(limit=page_size, offset=offset, include=["metadatas"])
+                try:
+                    page = self.collection.get(
+                        limit=page_size, offset=offset, include=["metadatas"]
+                    )
+                except NotFoundError:
+                    if refreshed_for_filter:
+                        raise
+                    logger.debug("Collection handle stale on path filter; refreshing and retrying")
+                    self._refresh_collection()
+                    refreshed_for_filter = True
+                    offset = 0
+                    matching_sources.clear()
+                    continue
                 for meta in page["metadatas"] or []:
                     if not meta or "source" not in meta:
                         continue
@@ -1815,18 +1833,24 @@ class Indexer:
         # message instead.
         if self.embedding_function is not None:
             query_embeddings = cast(QueryEmbeddings, self.embedding_function([query]))
-            results = self.collection.query(
-                query_embeddings=query_embeddings,
-                n_results=query_n_results,
-                where=search_where or None,  # chromadb 1.x rejects empty dict
+            results = self._with_collection_refresh(
+                "query",
+                lambda: self.collection.query(
+                    query_embeddings=query_embeddings,
+                    n_results=query_n_results,
+                    where=search_where or None,  # chromadb 1.x rejects empty dict
+                ),
             )
         elif self._stored_model_name is not None:
             raise self._model_not_loaded("Cannot search")
         else:
-            results = self.collection.query(
-                query_texts=[query],
-                n_results=query_n_results,
-                where=search_where or None,  # chromadb 1.x rejects empty dict
+            results = self._with_collection_refresh(
+                "query",
+                lambda: self.collection.query(
+                    query_texts=[query],
+                    n_results=query_n_results,
+                    where=search_where or None,  # chromadb 1.x rejects empty dict
+                ),
             )
 
         result_ids = results["ids"] or [[]]
