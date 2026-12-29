@@ -3,7 +3,7 @@
 import hashlib
 import re
 import unicodedata
-from collections.abc import Collection, Iterable
+from collections.abc import Iterable
 from email.errors import InvalidHeaderDefect, ObsoleteHeaderDefect, UndecodableBytesDefect
 from email.message import EmailMessage, Message
 from email.policy import EmailPolicy, default
@@ -73,12 +73,12 @@ def without_delivery(header_lines: Iterable[str]) -> list[str]:
     return [line for line in header_lines if not line.startswith(f"{DELIVERY_HEADER}: ")]
 
 
-def is_repeat_delivery(stored: Iterable[Path], delivery: str, processed: Collection[str]) -> bool:
+def is_repeat_delivery(stored: Iterable[Path], delivery: str) -> bool:
     """Whether an undated mail with this text is stored from another delivery.
 
-    ``stored`` are the places where the mail may be, ``processed`` the maildir
-    filenames in the sync state. The state decides for mail stored before the
-    delivery was recorded; if that is lost too, assume the same mail.
+    ``stored`` are the places where the mail may be. Mail stored before the
+    delivery was recorded counts as the same: importing it again would have an
+    answered mail answered twice.
     """
     for path in stored:
         if path.is_file():
@@ -86,8 +86,7 @@ def is_repeat_delivery(stored: Iterable[Path], delivery: str, processed: Collect
             for line in head.split("\n"):
                 if line.startswith(f"{DELIVERY_HEADER}: "):
                     return line.partition(": ")[2].strip() != delivery
-            known = {delivery_key(name) for name in processed}
-            return bool(known) and delivery not in known
+            return False
     return False
 
 

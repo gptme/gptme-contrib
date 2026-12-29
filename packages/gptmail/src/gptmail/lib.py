@@ -2726,7 +2726,7 @@ class AgentEmail:
                             delivery = delivery_key(msg_path.name)
                             name = self._format_filename(message_id).replace("/", "_")
                             stored = [save_dir / name, self.email_dir / "archive" / name]
-                            if is_repeat_delivery(stored, delivery, processed_before):
+                            if is_repeat_delivery(stored, delivery):
                                 message_id = generated_message_id(email_msg, msg_bytes, delivery)
                         del email_msg["Message-ID"]
                         email_msg["Message-ID"] = message_id

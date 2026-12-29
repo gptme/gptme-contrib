@@ -152,19 +152,22 @@ def test_sync_state_is_saved_when_one_file_replaces_another(agent: AgentEmail) -
     assert "1704103200.1.host" in (agent.email_dir / ".sync_state_inbox.json").read_text()
 
 
-@pytest.mark.parametrize(("lost_state", "mails"), [(False, 2), (True, 1)])
-def test_undated_mail_stored_by_an_older_version(
-    agent: AgentEmail, lost_state: bool, mails: int
+@pytest.mark.parametrize("state", ["complete", "without it", "lost"])
+def test_undated_mail_stored_by_an_older_version_stays_one_mail(
+    agent: AgentEmail, state: str
 ) -> None:
+    _drop(agent, "0", f"From: alice@example.com\n{HEAD}{DATE}Subject: other\n\nx\n")
+    _sync(agent)
+    path = agent.email_dir / ".sync_state_inbox.json"
+    before = path.read_text()
     _drop(agent, "1704103200.1.host", UNDATED)
-    first = _sync(agent)
+    both = _sync(agent)
     _forget_delivery(agent)
-    if lost_state:
-        (agent.email_dir / ".sync_state_inbox.json").unlink()
-        assert _sync(agent) == first
-        (agent.email_dir / ".sync_state_inbox.json").unlink()
-    _drop(agent, "1704103260.2.host", UNDATED)
-    assert len(_sync(agent)) == mails
+    if state == "without it":
+        path.write_text(before)
+    elif state == "lost":
+        path.unlink()
+    assert _sync(agent) == both
 
 
 def test_undated_mail_keeps_the_id_it_was_stored_under(agent: AgentEmail) -> None:
