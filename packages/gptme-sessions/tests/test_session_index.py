@@ -169,6 +169,27 @@ def test_unreadable_transcript_does_not_stop_the_build(corpus: list[Path], tmp_p
     assert build_index(paths=[bad, *corpus]).indexed == 0
 
 
+def test_transcript_that_becomes_readable_is_indexed(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """chmod and chown change neither size nor mtime, so the retry must not need them to."""
+    real = session_index.read_transcript
+
+    def _refused(path: Path, **kwargs: object) -> object:
+        if path == corpus[0]:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(session_index, "read_transcript", _refused)
+    assert build_index(paths=corpus).failed == 1
+    assert build_index(paths=corpus).failed == 1  # still reported, not "unchanged"
+
+    monkeypatch.setattr(session_index, "read_transcript", real)
+    stats = build_index(paths=corpus)
+    assert (stats.indexed, stats.failed) == (1, 0)
+    assert build_index(paths=corpus).unchanged == len(corpus)
+
+
 def test_refs_extractor_failure_keeps_transcript_searchable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
