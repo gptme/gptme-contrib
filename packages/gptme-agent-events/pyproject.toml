@@ -18,7 +18,8 @@ classifiers = [
 ]
 dependencies = [
     "click>=8.0",
-    "gptme-sessions",
+    # Without the shell parser, text such as "git commit" in a heredoc counts as a commit.
+    "gptme-sessions[shell-parse]",
 ]
 
 [project.urls]

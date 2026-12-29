@@ -322,3 +322,82 @@ def test_full_sweep_reports_untracked_packed_reflog_with_old_mtime(repo, tmp_pat
     # pin the exact result rather than hiding the replay in a membership check.
     assert pushes == ([("push", "s1"), ("push", "s2")] if lost_cursor else [("push", "s1")])
     assert w.poll(rediscover=True) == []
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs file permissions")
+def test_unreadable_repository_is_still_watched_once_it_can_be_read(repo):
+    commit(repo, "c1", "s1")
+    w = GitWatcher(slack=120)
+    common = w.watch(str(repo))
+    assert common is not None
+    w.poll()
+    commit(repo, "c2", "s2")
+    mode = repo.stat().st_mode
+    repo.chmod(0)
+    try:
+        assert w.poll(rediscover=True) == []
+        assert w.poll() == []
+    finally:
+        repo.chmod(mode)
+    assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [("commit", "s2")]
+    assert w.poll(rediscover=True) == []
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs file permissions")
+@pytest.mark.parametrize("unreadable", [".", ".git/refs/remotes/origin"])
+def test_unreadable_directory_does_not_make_cold_branches_tracked(repo, tmp_path, unreadable):
+    remote = tmp_path / "remote.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    git("remote", "set-url", "origin", str(remote), cwd=repo)
+    commit(repo, "c1", "s1")
+    git("push", "-q", "origin", "main:cold/branch", cwd=repo)
+    refs = repo / ".git" / "refs" / "remotes"
+    for d in (refs, refs / "origin", refs / "origin" / "cold"):
+        os.utime(d, (1, 1))  # untouched since long before the watch began
+    w = GitWatcher(slack=0, clock=lambda: time.time() + 100)
+    assert w.watch(str(repo)) is not None
+    w.poll()
+    cold = repo / ".git" / "logs" / "refs" / "remotes" / "origin" / "cold" / "branch"
+    assert cold.exists() and cold not in w._logs
+    blocked = repo / unreadable
+    mode = blocked.stat().st_mode
+    blocked.chmod(0)
+    try:
+        w.poll(rediscover=True)
+        w.poll()
+    finally:
+        blocked.chmod(mode)
+    os.utime(refs)  # another remote appeared
+    w.poll()
+    assert cold not in w._logs
+
+
+def test_directory_replaced_by_a_file_is_forgotten(repo):
+    commit(repo, "c1", "s1")
+    sub = repo / "sub"
+    sub.mkdir()
+    w = GitWatcher()
+    assert w.watch(str(sub)) is not None
+    sub.rmdir()
+    sub.write_text("a file now")
+    w.poll(rediscover=True)
+    assert not w.watches(str(sub))
+
+
+def test_branch_namespace_replaced_by_a_branch_is_forgotten(repo, tmp_path):
+    remote = tmp_path / "remote.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    git("remote", "set-url", "origin", str(remote), cwd=repo)
+    commit(repo, "c1", "s1")
+    git("push", "-q", "origin", "main:foo/bar", cwd=repo)
+    w = GitWatcher(slack=120)
+    common = w.watch(str(repo))
+    assert common is not None
+    w.poll()
+    foo = common / "refs" / "remotes" / "origin" / "foo"
+    assert foo in w._ref_dirs[common]
+    git("push", "-q", "origin", ":foo/bar", cwd=repo)
+    git("push", "-q", "origin", "main:foo", cwd=repo)
+    assert foo.is_file()
+    w.poll(rediscover=True)
+    assert foo not in w._ref_dirs[common]

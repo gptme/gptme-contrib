@@ -3,6 +3,7 @@
 from pathlib import Path
 
 
+import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 
@@ -17,6 +18,12 @@ from gptodo.utils import load_tasks
 
 from gptodo.frontmatter_compat import frontmatter
 from gptodo.utils import update_task_state
+
+# From Python 3.14 on, Linux no longer forks by default, and a fresh interpreter
+# cannot import this test module.
+MP_CTX = multiprocessing.get_context(
+    "fork" if "fork" in multiprocessing.get_all_start_methods() else "spawn"
+)
 
 
 def test_library_completion_cleans_metadata(tmp_path: Path) -> None:
@@ -314,7 +321,7 @@ def _increment(path):
 
 def test_concurrent_same_state_metadata_and_body_no_lost_updates(tmp_path):
     path = write_task(tmp_path)
-    with ProcessPoolExecutor(max_workers=4) as pool:
+    with ProcessPoolExecutor(max_workers=4, mp_context=MP_CTX) as pool:
         list(pool.map(_increment, [str(path)] * 4))
     post = frontmatter.load(path)
     assert post.metadata["count"] == 40
@@ -337,7 +344,7 @@ def test_concurrent_writers_with_different_tmpdirs_lose_no_updates(tmp_path):
         tmpdir = tmp_path / f"tmp{i}"
         tmpdir.mkdir()
         jobs.append((str(path), str(tmpdir)))
-    with ProcessPoolExecutor(max_workers=4) as pool:
+    with ProcessPoolExecutor(max_workers=4, mp_context=MP_CTX) as pool:
         list(pool.map(_increment_with_tmpdir, jobs))
     assert frontmatter.load(path).metadata["count"] == 40
 
@@ -666,7 +673,7 @@ def _atomic_writer(path):
 
 def test_unlocked_readers_never_observe_partial_yaml(tmp_path):
     path = write_task(tmp_path, counter=-1, payload="initial")
-    with ProcessPoolExecutor(max_workers=1) as pool:
+    with ProcessPoolExecutor(max_workers=1, mp_context=MP_CTX) as pool:
         writer = pool.submit(_atomic_writer, str(path))
         observations = 0
         while not writer.done():

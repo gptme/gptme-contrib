@@ -127,16 +127,20 @@ def test_oversized_json_integer_is_usage_error_before_writes(
 
 @pytest.mark.parametrize("command", ["threads", "sessions", "tasks", "vitals"])
 def test_deeply_nested_json_is_usage_error_before_writes(
-    tmp_path: Path, command: str, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    command: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import sys
+    # How deep the decoder can go depends on the C stack from Python 3.15 on, so
+    # no nesting depth is sure to overflow it. Raise what it raises instead.
+    def loads(s: str, *args: object, **kwargs: object) -> object:
+        raise RecursionError("maximum recursion depth exceeded")
 
-    depth = max(10000, sys.getrecursionlimit() * 10)
+    monkeypatch.setattr(json, "loads", loads)
     source = tmp_path / "export.json"
     private, public = tmp_path / "private", tmp_path / "public"
-    source.write_text(
-        '{"sessions": [], "ignored": ' + "[" * depth + "0" + "]" * depth + "}"
-    )
+    source.write_text('{"sessions": []}')
     assert (
         main(
             [
@@ -152,7 +156,7 @@ def test_deeply_nested_json_is_usage_error_before_writes(
         == 2
     )
     captured = capsys.readouterr()
-    assert "gptme-vitals:" in captured.err
+    assert "gptme-vitals: maximum recursion depth" in captured.err
     assert "Traceback" not in captured.err
     assert not captured.out
     assert not private.exists()

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -57,6 +58,22 @@ def _reflog_ts(epoch: str, tz_h: str, tz_m: str) -> str:
     offset = timedelta(hours=abs(int(tz_h)), minutes=int(tz_m)) * sign
     dt = datetime.fromtimestamp(int(epoch), timezone(offset))
     return normalize_ts(dt.isoformat())
+
+
+def _is_gone(path: str | Path, directory: bool = False) -> bool:
+    """True if ``path`` was removed, not if it only cannot be read right now.
+
+    ``Path.exists()`` and ``is_dir()`` cannot tell the two apart from Python 3.14
+    on: they answer ``False`` for every ``OSError``. Before that they raise.
+    With ``directory``, something else in its place counts as removed too.
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return directory and not stat.S_ISDIR(mode)
 
 
 class GitWatcher:
@@ -177,12 +194,22 @@ class GitWatcher:
             # The first pass reads only loose-ref dirs, so packed refs pushed
             # since registration are left for the next sweep: floor it at since.
             self._swept[common] = since if first else self.clock()
+            known = dirs or {}
             dirs = self._ref_dirs[common] = {}
             for root, _subdirs, _files in os.walk(refs_root):
                 try:
                     dirs[Path(root)] = Path(root).stat().st_mtime_ns
                 except OSError:
                     continue
+            # Keep what is only unreadable for now. A forgotten directory would
+            # look new to a later hot poll, and so would all of its logs.
+            dirs.update(
+                {
+                    d: m
+                    for d, m in known.items()
+                    if d not in dirs and not _is_gone(d, directory=True)
+                }
+            )
             if first:
                 changed = [d for d, m in dirs.items() if m >= (since - self.slack) * 1e9]
             else:
@@ -237,13 +264,14 @@ class GitWatcher:
                 return recent
         else:
             changed = []
-            if refs_root not in dirs and refs_root.is_dir():
+            if refs_root not in dirs and os.path.isdir(refs_root):
                 dirs[refs_root] = 0  # appeared with the first fetch or push
             for d, old in list(dirs.items()):
                 try:
                     mtime = d.stat().st_mtime_ns
                 except OSError:
-                    del dirs[d]
+                    if _is_gone(d):
+                        del dirs[d]
                     continue
                 if mtime == old:
                     continue
@@ -379,7 +407,7 @@ class GitWatcher:
             epoch, seen = guard
             if not old.is_relative_to(root) or old.relative_to(root).parts[1:] != branch:
                 continue
-            if epoch >= self._reported.get(log, (0, set()))[0] and not old.exists():
+            if epoch >= self._reported.get(log, (0, set()))[0] and _is_gone(old):
                 self._guard(log, epoch, set(seen))
 
     def _session_of(self, common: Path, sha: str) -> str:
@@ -427,16 +455,12 @@ class GitWatcher:
             # Drop offsets and replay guards for removed reflogs on the full
             # scan. The hot poll still reads only the changed remote refs.
             for log in tuple(self._logs):
-                try:
-                    exists = log.exists()
-                except OSError:
-                    continue  # retain cursors when temporarily unreadable, not removed
-                if not exists:
+                if _is_gone(log):  # retain cursors when temporarily unreadable
                     del self._logs[log]
                     if log in self._reported:
                         self._pruned[log] = self._reported.pop(log)
             for common in tuple(self._repos):
-                if not common.is_dir():
+                if _is_gone(common, directory=True):
                     del self._repos[common]
                     self._log_lists.pop(common, None)
                     self._worktrees_sig.pop(common, None)
@@ -444,7 +468,7 @@ class GitWatcher:
                     self._swept.pop(common, None)
                     self._retry = {p for p in self._retry if not p.is_relative_to(common)}
             for directory, common in tuple(self._common.items()):
-                if not os.path.isdir(directory) or not common.is_dir():
+                if _is_gone(directory, directory=True) or _is_gone(common, directory=True):
                     del self._common[directory]
 
         events: list[AgentEvent] = []
