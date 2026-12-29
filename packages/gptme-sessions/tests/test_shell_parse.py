@@ -732,6 +732,13 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
         ("time nohup /bin/bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
         ("docker exec -i box sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
         ("sudo bash \\\n  -e \\\n  -u <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        # A shell that is only mentioned runs nothing.
+        (
+            'gh pr comment 1 --title "Fix bash completion" --body "$(cat <<\'EOF\'\n'
+            'cat > b.md <<X\nhi\nX\nEOF\n)"',
+            [],
+        ),
+        ("cat > a.md <<'EOF'  # for zsh users\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
         # The shell after `&&` or `;` does not read the body.
         ("cat > a.sh <<'EOF' && bash a.sh\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
         ("cat > a.sh <<'EOF'; echo ls | bash\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),

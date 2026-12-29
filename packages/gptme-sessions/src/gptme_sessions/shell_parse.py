@@ -504,12 +504,12 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             else:
                 continue
             body = "\n".join(lines[i:end])
-            before = _split_shell_segments(f"{continued} {line[: m.start()]}")[-1]
+            before = _split_shell_segments(f"{continued} {masked[: m.start()]}")[-1]
             after = _HEREDOC_OP_RE.sub(" ", line[m.end() :])
             # Any shell in the pipeline counts, whatever its options and wrappers:
             # a body kept for nothing is only searched, a dropped one is lost.
             pipeline = re.split(r";|&&|\|\|", _mask_quoted(after))[0]
-            if _MAY_RUN_BODY_RE.search(f"{before} {after[: len(pipeline)]}"):
+            if _MAY_RUN_BODY_RE.search(f"{before} {pipeline}"):
                 out.append(_drop_unrun_heredoc_bodies(body))
             elif m.group(5) is not None and not m.group(4):
                 out.extend(f"$({sub})" for sub in _command_substitutions(body, heredoc=True))
