@@ -27,6 +27,26 @@ def _load() -> Any:
 
 find_gptme_util = _load().find_gptme_util
 
+HOOK_COMMANDS = [
+    ("tmux-server-guard.py", "tmux kill-server"),
+    ("gh-body-quoting-guard.py", 'gh pr comment 1 --body "$5"'),
+    ("credential-value-read-guard.py", "cat .env"),
+    ("verify-pipe-before-commit-guard.py", "pytest -q | tail -1; git push"),
+]
+
+
+def _run(hook: str, command: str, cwd: str) -> dict[str, Any]:
+    payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd}
+    proc = subprocess.run(
+        [sys.executable, str(_HOOK_DIR / hook)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    output: dict[str, Any] = json.loads(proc.stdout)["hookSpecificOutput"]
+    return output
+
 
 def _tool(directory: Path, body: str = "exit 0") -> str:
     directory.mkdir(parents=True, exist_ok=True)
@@ -124,6 +144,17 @@ def test_unusable_cwd_is_ignored(
     assert find_gptme_util(cwd) == installed
 
 
+@pytest.mark.parametrize("cwd", ["/tmp\0x", "/x" * 3000])
+@pytest.mark.parametrize(("hook", "command"), HOOK_COMMANDS)
+def test_refused_path_keeps_the_local_checkers(
+    cwd: str, hook: str, command: str, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _tool(home / ".local/bin")
+    _path(monkeypatch, home / ".local/bin", "/usr/bin", "/bin")
+    assert find_gptme_util(cwd) is None
+    assert _run(hook, command, cwd)["permissionDecision"] == "deny"
+
+
 @pytest.mark.parametrize("entry", ["bin", "./bin", ""])
 def test_relative_path_entry_is_not_searched(
     entry: str, home: Path, monkeypatch: pytest.MonkeyPatch
@@ -134,15 +165,7 @@ def test_relative_path_entry_is_not_searched(
     assert find_gptme_util("/") is None
 
 
-@pytest.mark.parametrize(
-    ("hook", "command"),
-    [
-        ("tmux-server-guard.py", "tmux kill-server"),
-        ("gh-body-quoting-guard.py", 'gh pr comment 1 --body "$5"'),
-        ("credential-value-read-guard.py", "cat .env"),
-        ("verify-pipe-before-commit-guard.py", "pytest -q | tail -1; git push"),
-    ],
-)
+@pytest.mark.parametrize(("hook", "command"), HOOK_COMMANDS)
 def test_every_hook_ignores_a_project_gptme(
     hook: str, command: str, home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -155,19 +178,5 @@ def test_every_hook_ignores_a_project_gptme(
     python.chmod(0o755)
     (project / ".env").write_text("FIXTURE=stand-in\n")
     _path(monkeypatch, project / ".venv/bin", "/usr/bin", "/bin")
-    proc = subprocess.run(
-        [sys.executable, str(_HOOK_DIR / hook)],
-        input=json.dumps(
-            {
-                "tool_name": "Bash",
-                "tool_input": {"command": command},
-                "cwd": str(project),
-            }
-        ),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    output = json.loads(proc.stdout)["hookSpecificOutput"]
-    assert output["permissionDecision"] == "deny"
+    assert _run(hook, command, str(project))["permissionDecision"] == "deny"
     assert not marker.exists()

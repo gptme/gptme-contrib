@@ -39,8 +39,16 @@ def _project_roots(cwd: object) -> set[Path]:
 def find_gptme_util(cwd: object = None) -> str | None:
     """Return the first ``gptme-util`` on ``PATH`` outside the current project.
 
-    *cwd* is the hook payload's working directory, whatever type it has.
+    *cwd* is the hook payload's working directory, whatever it holds. A path the
+    system refuses (a NUL byte, too long) means none: the local checkers decide.
     """
+    try:
+        return _first_outside_project(cwd)
+    except (OSError, ValueError):
+        return None
+
+
+def _first_outside_project(cwd: object) -> str | None:
     roots: set[Path] | None = None
     for entry in os.environ.get("PATH", os.defpath).split(os.pathsep):
         if not os.path.isabs(entry):
