@@ -15,8 +15,8 @@ refresh_maintainer_waiting_comment_marker() {
     local marker_tag="<!-- ${PM_HUMAN_MERGE_MARKER} head=${head_sha} -->"
 
     local comments_json reviews_json match_json
-    comments_json=$(fetch_issue_comments_json "$repo" "$number") || return 0
-    reviews_json=$(fetch_pr_reviews_json "$repo" "$number") || return 0
+    comments_json=$(fetch_issue_comments_json "$repo" "$number") || return 1
+    reviews_json=$(fetch_pr_reviews_json "$repo" "$number") || return 1
     match_json=$(printf '%s\n' "$comments_json" "$reviews_json" | jq -sc \
         --arg bot "$bot" --arg author "$author" --arg marker "$PM_HUMAN_MERGE_MARKER" '
             def is_self($b; $a):
@@ -30,7 +30,7 @@ refresh_maintainer_waiting_comment_marker() {
                     or ($low | contains("blocked by missing mergepullrequest permission"))
                     or ($low | contains($m | ascii_downcase)));
             def is_human($b; $a):
-                ((.user.type // "") != "Bot")
+                ((.user.type // "") == "User")
                 and (is_self($b; $a) | not)
                 and (((.user.login // "" | ascii_downcase) | endswith("[bot]")) | not);
             .[0] as $all | .[1] as $reviews
@@ -48,14 +48,14 @@ refresh_maintainer_waiting_comment_marker() {
                   else {id: $all[$idx].id, body: ($all[$idx].body // "")}
                   end
               end
-        ' 2>/dev/null) || return 0
+        ' 2>/dev/null) || return 1
 
     [ -n "$match_json" ] || return 0
 
     local comment_id old_body
-    comment_id=$(printf '%s' "$match_json" | jq -r '.id // empty' 2>/dev/null) || return 0
+    comment_id=$(printf '%s' "$match_json" | jq -r '.id // empty' 2>/dev/null) || return 1
     [ -n "$comment_id" ] || return 0
-    old_body=$(printf '%s' "$match_json" | jq -r '.body // ""' 2>/dev/null) || return 0
+    old_body=$(printf '%s' "$match_json" | jq -r '.body // ""' 2>/dev/null) || return 1
 
     # Already stamped for this head — nothing to edit.
     case "$old_body" in
@@ -71,5 +71,5 @@ refresh_maintainer_waiting_comment_marker() {
 ${marker_tag}"
     fi
 
-    gh api -X PATCH "repos/$repo/issues/comments/$comment_id" -f "body=$new_body" >/dev/null 2>&1 || true
+    gh api -X PATCH "repos/$repo/issues/comments/$comment_id" -f "body=$new_body" >/dev/null 2>&1 || return 1
 }

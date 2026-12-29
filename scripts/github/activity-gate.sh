@@ -2531,11 +2531,17 @@ check_merge_ready() {
                     if bot_can_merge "$repo"; then bot_lacks_merge="0"; else bot_lacks_merge="1"; fi
                 fi
                 if [ "$bot_lacks_merge" = "1" ]; then
-                    refresh_maintainer_waiting_comment_marker "$repo" "$pr_number" "$head_sha"
+                    # Only arm cooldown once the marker is current or refresh was
+                    # intentionally skipped; a transient API/PATCH failure retries
+                    # on the next cycle instead of locking out for 12 hours.
+                    if refresh_maintainer_waiting_comment_marker "$repo" "$pr_number" "$head_sha"; then
+                        echo "${head_sha}:${now}" > "$state_file"
+                    fi
+                else
+                    # A preview must not consume the dispatch pass's opportunity
+                    # to refresh the head-scoped marker.
+                    echo "${head_sha}:${now}" > "$state_file"
                 fi
-                # A preview must not consume the dispatch pass's opportunity
-                # to refresh the head-scoped marker.
-                echo "${head_sha}:${now}" > "$state_file"
             fi
             continue
         fi

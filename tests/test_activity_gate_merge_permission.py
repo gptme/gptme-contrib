@@ -82,6 +82,8 @@ if argv[0] == "api" and len(argv) > 1 and argv[1] == "notifications":
 
 if argv[0] == "api" and len(argv) > 1:
     if "-X" in argv and argv[argv.index("-X") + 1] == "PATCH":
+        if os.environ.get("TEST_FAIL_PATCH") == "1":
+            sys.exit(1)
         # `gh api -X PATCH repos/<repo>/issues/comments/<id> -f body=...`
         patch_path = next((a for a in argv[1:] if a.startswith("repos/")), "")
         body = ""
@@ -149,6 +151,7 @@ def _run_gate(
     rollup: list[dict] | None = None,
     head_sha: str = TEST_HEAD_SHA,
     merge_state: str = "CLEAN",
+    fail_patch: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     fake_gh = tmp / "gh"
     fake_gh.write_text(FAKE_GH)
@@ -174,6 +177,10 @@ def _run_gate(
         env["TEST_UPDATED_AT"] = updated_at
     if rollup is not None:
         env["TEST_ROLLUP_JSON"] = json.dumps(rollup)
+    if fail_patch:
+        env["TEST_FAIL_PATCH"] = "1"
+    else:
+        env.pop("TEST_FAIL_PATCH", None)
     env["PATH"] = f"{tmp}:{env['PATH']}"
 
     return subprocess.run(
@@ -859,6 +866,93 @@ def test_large_review_history_does_not_exceed_jq_argument_limit(tmp_path: Path) 
         head_sha=HEAD_B,
     )
     assert result.returncode in (0, 1), result.stderr
+    log = marker.read_text()
+    assert log.startswith("patch:9001\n"), log
+    assert f"<!-- bob-pm-human-merge-required head={HEAD_B} -->" in log, log
+
+
+@pytest.mark.parametrize(
+    "actor",
+    [
+        None,
+        {"login": "ghost-mannequin", "type": "Mannequin"},
+        {"login": "some-org", "type": "Organization"},
+    ],
+)
+def test_refresh_ignores_non_user_actors_after_handoff(
+    tmp_path: Path, actor: dict | None
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=[
+            {
+                "id": 9001,
+                "user": {"login": "test-author", "type": "User"},
+                "created_at": "2026-12-29T01:00:00Z",
+                "body": (
+                    "CI-green and mergeable — waiting only on a maintainer click.\n\n"
+                    f"<!-- bob-pm-human-merge-required head={HEAD_A} -->"
+                ),
+            },
+            {
+                "id": 9002,
+                "user": actor,
+                "created_at": "2026-12-29T02:00:00Z",
+                "body": "automated or deleted-account note",
+            },
+        ],
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    log = marker.read_text()
+    assert log.startswith("patch:9001\n"), log
+    assert f"<!-- bob-pm-human-merge-required head={HEAD_B} -->" in log, log
+
+
+def test_failed_refresh_does_not_arm_cooldown(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    comments = [
+        {
+            "id": 9001,
+            "user": {"login": "test-author", "type": "User"},
+            "created_at": "2026-12-29T01:00:00Z",
+            "body": (
+                "CI-green and mergeable — waiting only on a maintainer click.\n\n"
+                f"<!-- bob-pm-human-merge-required head={HEAD_A} -->"
+            ),
+        }
+    ]
+    failed = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=comments,
+        head_sha=HEAD_B,
+        fail_patch=True,
+    )
+    assert failed.returncode in (0, 1), failed.stderr
+    assert not marker.exists()
+
+    # Next cycle retries immediately because cooldown was not armed on failure.
+    retried = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=comments,
+        head_sha=HEAD_B,
+        fail_patch=False,
+    )
+    assert retried.returncode in (0, 1), retried.stderr
     log = marker.read_text()
     assert log.startswith("patch:9001\n"), log
     assert f"<!-- bob-pm-human-merge-required head={HEAD_B} -->" in log, log
