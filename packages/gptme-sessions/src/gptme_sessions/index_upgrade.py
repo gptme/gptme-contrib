@@ -1,0 +1,143 @@
+"""Bring an index of an older version up to date without building a second one.
+
+A rebuild beside the live index needs the disk space of two and reads every
+transcript, though most versions change how one harness is read. When every step
+between the two versions says which harnesses it touches
+(:data:`.session_index.INDEX_UPGRADES`), only those sessions are read again, in
+the live index. A run that stops part-way, or a further version deployed
+meanwhile, keeps the sessions already done.
+
+The stored version stays the old one until the last session is read, so readers
+treat the index as they do any index that waits for a rebuild.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from collections.abc import Collection
+from contextlib import closing
+from pathlib import Path
+
+from . import archived_rows, session_index
+
+EVERY_HARNESS = "*"
+_TARGET = "upgrading_to"  # meta key: sessions due for this version are listed in upgrade_due
+
+
+def _target(conn: sqlite3.Connection) -> int | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (_TARGET,)).fetchone()
+    return int(row[0]) if row else None
+
+
+def _steps(version: int | None, target: int | None) -> set[str] | None:
+    """Harnesses still to be marked as due, or None if the index must be rebuilt."""
+    current = session_index.INDEX_VERSION
+    # Sessions already read by a newer parser cannot be told from the others.
+    if version is None or version > current or (target or 0) > current:
+        return None
+    due: set[str] = set()
+    for step in range(version + 1, current + 1):
+        harnesses = session_index.INDEX_UPGRADES.get(step)
+        if harnesses is None:
+            return None
+        if step > (target or 0):
+            due.update(harnesses)
+    return due
+
+
+def needs_rebuild(path: Path) -> bool:
+    """Whether the next ``index`` run builds a second index beside the one at *path*."""
+    if not path.exists():
+        return False
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        try:
+            return _steps(session_index._stored_version(conn), _target(conn)) is None
+        except (sqlite3.DatabaseError, ValueError):
+            return True
+
+
+def due_share(path: Path) -> float | None:
+    """How much of the index at *path* the next ``index`` run reads again for a new
+    version, from 0 to 1 by turns. None if it builds a second index instead.
+
+    An upgrade in place grows the file too, until SQLite has reused the space of the
+    replaced rows: by a quarter to a third when every session is read again.
+    """
+    if needs_rebuild(path):
+        return None
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        harnesses = _steps(session_index._stored_version(conn), _target(conn)) or set()
+        left = due(conn)
+        total = again = 0
+        for source, harness, turns in conn.execute(
+            "SELECT path, harness, turn_count FROM sessions"
+        ):
+            total += turns
+            if EVERY_HARNESS in harnesses or harness in harnesses or source in left:
+                again += turns
+    return again / total if total else 0.0
+
+
+def begin(conn: sqlite3.Connection) -> None:
+    """List the sessions that the steps up to the current version ask to read again."""
+    current = session_index.INDEX_VERSION
+    target = _target(conn)
+    version = session_index._stored_version(conn)
+    if version == current or target == current:
+        return
+    harnesses = _steps(version, target)
+    assert harnesses is not None, "the caller checked needs_rebuild()"
+    conn.execute("CREATE TABLE IF NOT EXISTS upgrade_due (path TEXT PRIMARY KEY)")
+    # A file that failed has no harness, and the new parser may read it.
+    marks = ",".join("?" * len(harnesses))
+    conn.execute(
+        "INSERT OR IGNORE INTO upgrade_due SELECT f.path FROM files f"  # noqa: S608
+        " LEFT JOIN sessions s ON s.path = f.path"
+        " WHERE ? OR s.key IS NULL OR f.error IS NOT NULL OR f.refs_error IS NOT NULL"
+        f" OR s.harness IN ({marks})",
+        (EVERY_HARNESS in harnesses, *harnesses),
+    )
+    conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (_TARGET, str(current)))
+    conn.commit()
+
+
+def due(conn: sqlite3.Connection) -> set[str]:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'upgrade_due'").fetchone():
+        return set()
+    return {path for (path,) in conn.execute("SELECT path FROM upgrade_due")}
+
+
+def done(conn: sqlite3.Connection, path: str) -> None:
+    conn.execute("DELETE FROM upgrade_due WHERE path = ?", (path,))
+
+
+def hand_to_reparse(conn: sqlite3.Connection, paths: Collection[str]) -> set[str]:
+    """Leave the due sessions that are archived to the re-read from their bundles.
+
+    Returns the ones to read from disk: an archived session can be there too, when
+    it was resumed or another one took its path. Run it after the gone sessions
+    were archived or dropped. The caller commits.
+    """
+    if not paths:
+        return set()
+    archived = {
+        path
+        for (path,) in conn.execute("SELECT path FROM sessions WHERE archived_at IS NOT NULL")
+        if path in paths
+    }
+    if archived:
+        pending, only = archived_rows.take_reparse_pending(conn)
+        everything = pending and only is None
+        archived_rows.mark_reparse_pending(conn, None if everything else archived.union(only or ()))
+    gone = {p for p in paths if not os.path.lexists(p)}
+    conn.executemany("DELETE FROM upgrade_due WHERE path = ?", [(p,) for p in gone])
+    return set(paths) - gone
+
+
+def finish(conn: sqlite3.Connection) -> None:
+    """Record that the index is of the current version. The caller commits."""
+    conn.execute(
+        "UPDATE meta SET value = ? WHERE key = 'version'", (str(session_index.INDEX_VERSION),)
+    )
+    conn.execute("DELETE FROM meta WHERE key = ?", (_TARGET,))

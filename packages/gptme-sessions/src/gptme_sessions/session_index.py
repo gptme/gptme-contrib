@@ -36,7 +36,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import archived_rows, continued_rows, index_stage, lineage
+from . import archived_rows, continued_rows, index_stage, index_upgrade, lineage
 from .archive import ArchiveError, empty_dirs, load_sealed
 from .compressed import DecompressorUnavailable, other_form
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
@@ -102,6 +102,12 @@ class IndexRecord(Protocol):
 # 19: retain the archived prefix when a pruned UUID session continues.
 # 20: refs of commands with a heredoc body, and no shell variable stored as a repo.
 INDEX_VERSION = 20
+# Which harnesses' sessions each version reads again, so that an older index is
+# upgraded in place (:mod:`.index_upgrade`) instead of rebuilt, which takes hours
+# and the disk space of a second index. ``("copilot",)`` names them, ``("*",)`` is
+# all of them. None is a rebuild: the version changes a table, or what is stored
+# for harnesses you cannot name. Add an entry with every bump.
+INDEX_UPGRADES: dict[int, tuple[str, ...] | None] = {19: None, 20: None}
 # Oldest version the read commands (search, read, sql, schema, refs) still serve
 # while a rebuild is due or running. They select the columns that 14 added. 15
 # and 16 renumbered turns, so a call scoped to ``sources``, whose caller compares ``seq``
@@ -738,13 +744,15 @@ def _index_file(
     *,
     data: bytes | None = None,
     data_mtime_ns: int | None = None,
+    same_file: bool = False,
 ) -> bool:
     """(Re)index one trajectory. Returns False when it could not be parsed.
 
     ``file_id`` comes from :func:`_source_identity`, taken by the caller before
     the read along with (size, mtime_ns), so a rewrite during the read shows up
     as a change on the next build. ``data`` is the sealed copy of the bytes the
-    row at ``path`` was read from, checked by the caller.
+    row at ``path`` was read from, checked by the caller. ``same_file`` says the
+    file is still the one the row was read from, so only the parser changed.
     """
     error = None
     refs_error = None
@@ -777,7 +785,7 @@ def _index_file(
         continued = (
             continued_rows.prepare(conn, path, transcript, rendered) if data is None else None
         )
-        joined = _carried_join(conn, path, transcript, verified=data is not None)
+        joined = _carried_join(conn, path, transcript, verified=same_file or data is not None)
         if (
             continued is None
             and joined is None
@@ -990,13 +998,8 @@ def build_index(
             row[0]: (row[1], row[2], row[3])
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
-        retry = {
-            row[0]
-            for row in conn.execute(
-                "SELECT path FROM files WHERE substr(error, 1, ?) = ?",
-                (len(_RETRY_PREFIX), _RETRY_PREFIX),
-            )
-        }
+        errors = dict(conn.execute("SELECT path, error FROM files WHERE error IS NOT NULL"))
+        retry = {p for p, error in errors.items() if error.startswith(_RETRY_PREFIX)}
         gone = [p for p in known if not os.path.lexists(p)]
         if gone:
             _check_configured_roots(gone)
@@ -1012,6 +1015,7 @@ def build_index(
             conn.execute("DELETE FROM files WHERE path = ?", (known_path,))
             stats.removed += 1
         stats.archived, stats.unverified = len(kept.newly), len(kept.unverified)
+        due = index_upgrade.hand_to_reparse(conn, index_upgrade.due(conn))
         # A version bump on a plain ``index`` run carries the archived rows
         # without a bundle to re-read them from, and the next ``--archive`` run
         # no longer sees a carry. Remember it, so the parser change still
@@ -1040,8 +1044,9 @@ def build_index(
             except OSError:
                 file_id = None
             stored = known.get(str(source))
-            again = str(source) in retry
-            if stored == (size, mtime_ns, file_id) and not again:
+            again = str(source) in retry or str(source) in due
+            same_file = stored == (size, mtime_ns, file_id)
+            if same_file and not again:
                 stats.unchanged += 1
             else:
                 if stored and file_id and not again and _only_device_changed(source, stored):
@@ -1050,10 +1055,20 @@ def build_index(
                         (mtime_ns, file_id, str(source)),
                     )
                     stats.unchanged += 1
-                elif _index_file(conn, source, size, mtime_ns, file_id=file_id):
+                elif _index_file(
+                    conn,
+                    source,
+                    size,
+                    mtime_ns,
+                    file_id=file_id,
+                    # After a failure the fingerprint is that file's, the row an older one's.
+                    same_file=same_file and str(source) not in errors,
+                ):
                     stats.indexed += 1
                 else:
                     stats.failed += 1
+                if str(source) in due:
+                    index_upgrade.done(conn, str(source))
                 pending += 1
                 if pending >= COMMIT_EVERY:
                     conn.commit()
@@ -1070,6 +1085,7 @@ def build_index(
         lineage.label_sessions(conn)
         if records is not None:
             _join_records(conn, records)
+        index_upgrade.finish(conn)
         conn.execute(
             "INSERT OR REPLACE INTO meta VALUES ('updated_at', ?)",
             (datetime.now(timezone.utc).isoformat(timespec="seconds"),),

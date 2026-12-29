@@ -1,0 +1,263 @@
+"""An index version that touches some harnesses upgrades the live index in place."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from collections.abc import Callable
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from gptme_sessions import archive, index_upgrade, session_index
+from gptme_sessions.session_index import IndexMissing, build_index, content_digest, open_reader
+
+V = session_index.INDEX_VERSION
+CC_ID = "0b5f0c0e-0000-4000-8000-00000000000{}"
+
+
+def _write(path: Path, rows: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    old = time.time() - 30 * 86400
+    os.utime(path, (old, old))
+    return path.resolve()
+
+
+def _gptme(root: Path, name: str, text: str) -> Path:
+    row = {"role": "user", "content": text, "timestamp": "2026-03-01T10:00:00+00:00"}
+    return _write(root / name / "conversation.jsonl", [row])
+
+
+def _cc(root: Path, n: int, text: str) -> Path:
+    session = CC_ID.format(n)
+    row = {
+        "type": "user",
+        "sessionId": session,
+        "timestamp": f"2026-03-01T1{n}:00:00.000Z",
+        "message": {"role": "user", "content": text},
+    }
+    return _write(root / ".claude" / "projects" / "-p" / f"{session}.jsonl", [row])
+
+
+class Env:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.monkeypatch = monkeypatch
+        self.index = tmp_path / "index.db"
+        self.bundles = tmp_path / "bundles"
+        self.gptme = [_gptme(tmp_path / "logs", n, f"find the {n}") for n in ("gnu", "yak")]
+        self.cc = [_cc(tmp_path, 1, "find the zebra"), _cc(tmp_path, 2, "find the okapi")]
+        self.reads: list[Path] = []
+        self.on_read: Callable[[Path], None] = lambda _: None
+        real = session_index.read_transcript
+
+        def read(path: Path, **kwargs):  # type: ignore[no-untyped-def]
+            self.on_read(path)
+            self.reads.append(path)
+            return real(path, **kwargs)
+
+        monkeypatch.setattr(session_index, "read_transcript", read)
+        self.render = session_index.render_turn
+
+    @property
+    def paths(self) -> list[Path]:
+        return [p for p in (*self.gptme, *self.cc) if p.exists()]
+
+    def build(self, **kwargs) -> session_index.BuildStats:  # type: ignore[no-untyped-def]
+        self.reads.clear()
+        return build_index(self.index, **{"paths": self.paths, **kwargs})
+
+    def deploy(self, version: int, *harnesses: str) -> None:
+        """Release *version*, whose parser writes its number into every turn."""
+        self.monkeypatch.setattr(session_index, "INDEX_VERSION", version)
+        self.monkeypatch.setitem(session_index.INDEX_UPGRADES, version, harnesses or None)
+        self.monkeypatch.setattr(
+            session_index, "render_turn", lambda m: f"v{version} {self.render(m)}"
+        )
+
+    def texts(self) -> list[str]:
+        with closing(open_reader(self.index, allow_older=True)) as conn:
+            return sorted(t for (t,) in conn.execute("SELECT text FROM turns"))
+
+
+@pytest.fixture
+def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Env:
+    return Env(tmp_path, monkeypatch)
+
+
+def _no_second_index(env: Env) -> bool:
+    return not env.index.with_name(env.index.name + session_index.STAGE_SUFFIX).exists()
+
+
+def test_only_the_named_harness_is_read_again_in_the_live_index(env: Env) -> None:
+    env.build()
+    inode = env.index.stat().st_ino
+    env.deploy(V + 1, "claude-code")
+    env.on_read = lambda _: None if _no_second_index(env) else pytest.fail("built a second index")
+
+    # Also when the run itself is only given other files, as with --days.
+    stats = env.build(paths=env.gptme)
+
+    assert (stats.indexed, stats.unchanged) == (2, 2)
+    assert env.reads == env.cc
+    assert env.index.stat().st_ino == inode
+    assert env.texts() == [
+        "find the gnu",
+        "find the yak",
+        f"v{V + 1} find the okapi",
+        f"v{V + 1} find the zebra",
+    ]
+    with closing(open_reader(env.index)) as conn:  # current for strict readers too
+        for word, hits in (("okapi", 1), ("gnu", 1), (f"v{V + 1}", 2)):
+            query = "SELECT count(*) FROM turns_fts WHERE turns_fts MATCH ?"
+            assert conn.execute(query, (word,)).fetchone() == (hits,)
+    assert env.build().indexed == 0
+
+
+def test_upgrade_of_every_harness_equals_a_rebuild(env: Env, tmp_path: Path) -> None:
+    env.build()
+    env.deploy(V + 1, index_upgrade.EVERY_HARNESS)
+    env.build()
+    fresh = tmp_path / "fresh.db"
+    build_index(fresh, paths=env.paths)
+
+    with closing(open_reader(env.index)) as a, closing(open_reader(fresh)) as b:
+        assert content_digest(a) == content_digest(b)
+
+
+def test_killed_upgrade_continues_and_a_newer_version_adds_only_its_own(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.build()
+    monkeypatch.setattr(session_index, "COMMIT_EVERY", 1)
+    env.deploy(V + 1, "claude-code")
+
+    def killed(path: Path) -> None:
+        if path == env.cc[1]:
+            raise KeyboardInterrupt
+
+    env.on_read = killed
+    with pytest.raises(KeyboardInterrupt):
+        env.build()
+    env.on_read = lambda _: None
+    # Not finished, so not current, but still answering.
+    with pytest.raises(IndexMissing, match=f"built by version {V}"):
+        open_reader(env.index)
+    assert f"v{V + 1} find the zebra" in env.texts()
+
+    env.deploy(V + 2, "gptme")
+    env.build()
+
+    assert sorted(env.reads) == sorted([env.cc[1], *env.gptme])  # cc[0] was done
+    with closing(open_reader(env.index)):
+        pass
+
+
+def test_archived_session_is_read_again_from_its_bundle(env: Env) -> None:
+    archive.seal([*env.cc, *env.gptme], env.bundles, older_than_days=7)
+    env.build(archives=[env.bundles])
+    env.cc[0].unlink()  # archived before the upgrade
+    env.gptme[0].unlink()  # archived, but not due
+    env.build(archives=[env.bundles])
+    env.deploy(V + 1, "claude-code")
+    env.cc[1].unlink()  # leaves the disk between the old run and the upgrade
+
+    assert env.build(archives=[env.bundles]).reparsed == 2
+
+    assert env.texts() == [
+        "find the gnu",
+        "find the yak",
+        f"v{V + 1} find the okapi",
+        f"v{V + 1} find the zebra",
+    ]
+    assert env.build(archives=[env.bundles]).reparsed == 0
+
+
+def test_archived_session_waits_for_a_run_that_can_read_its_bundle(env: Env) -> None:
+    archive.seal(env.cc, env.bundles, older_than_days=7)
+    env.build(archives=[env.bundles])
+    env.cc[0].unlink()
+    env.build(archives=[env.bundles])
+    env.deploy(V + 1, "claude-code")
+
+    assert env.build().reparsed == 0
+    assert "find the zebra" in env.texts()
+    assert env.build(archives=[env.bundles]).reparsed == 1
+    assert f"v{V + 1} find the zebra" in env.texts()
+
+
+def test_step_that_names_no_harness_rebuilds(env: Env) -> None:
+    env.build()
+    env.deploy(V + 1)  # changes a table
+    env.deploy(V + 2, "gptme")
+    assert index_upgrade.needs_rebuild(env.index)
+    assert env.build().indexed == 4
+
+
+def test_due_share_is_what_the_next_run_reads_again(env: Env) -> None:
+    env.build()
+    assert index_upgrade.due_share(env.index) == 0
+    env.deploy(V + 1, "claude-code")
+    assert index_upgrade.due_share(env.index) == 0.5
+    with closing(sqlite3.connect(env.index)) as conn:
+        index_upgrade.begin(conn)
+        index_upgrade.done(conn, str(env.cc[0]))
+        conn.commit()
+    assert index_upgrade.due_share(env.index) == 0.25
+    env.deploy(V + 2)
+    assert index_upgrade.due_share(env.index) is None
+
+
+def test_going_back_during_an_upgrade_rebuilds(env: Env) -> None:
+    """Some sessions were read by the newer parser, and nothing says which."""
+    env.build()
+    with closing(sqlite3.connect(env.index)) as conn:
+        env.deploy(V + 1, "gptme")
+        index_upgrade.begin(conn)
+    env.monkeypatch.setattr(session_index, "INDEX_VERSION", V)
+    assert index_upgrade.needs_rebuild(env.index)
+    assert env.build().indexed == 4
+    assert not index_upgrade.needs_rebuild(env.index)
+
+
+def test_a_file_that_failed_is_tried_again_whatever_the_harness(env: Env) -> None:
+    def broken(path: Path) -> None:
+        if path == env.gptme[0]:
+            raise ValueError("cannot parse this yet")
+
+    env.on_read = broken
+    assert env.build().failed == 1
+    env.on_read = lambda _: None
+    assert env.build().indexed == 0
+    env.deploy(V + 1, "claude-code")
+    assert env.build().indexed == 3
+
+
+def test_every_version_says_how_older_indexes_reach_it() -> None:
+    assert session_index.INDEX_VERSION in session_index.INDEX_UPGRADES
+
+
+def test_unrelated_file_that_failed_at_an_archived_path_does_not_take_its_rows(env: Env) -> None:
+    """After a failed read the stored fingerprint is the new file's, the rows are not."""
+    archive.seal(env.gptme, env.bundles, older_than_days=7)
+    env.build(archives=[env.bundles])
+    victim = env.gptme[0]
+    victim.unlink()
+    env.build(archives=[env.bundles])
+    row = {"role": "user", "content": "find the emu", "timestamp": "2026-04-01T10:00:00+00:00"}
+    _write(victim, [row])
+
+    def broken(path: Path) -> None:
+        if path == victim:
+            raise ValueError("cannot parse this yet")
+
+    env.on_read = broken
+    assert env.build(archives=[env.bundles]).failed == 1
+    env.on_read = lambda _: None
+    env.deploy(V + 1, "gptme")
+    env.build(archives=[env.bundles])
+
+    assert any("find the gnu" in t for t in env.texts())

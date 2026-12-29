@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from contextlib import closing, suppress
 from pathlib import Path
 
-from . import archived_rows, session_index
+from . import archived_rows, index_upgrade, session_index
 
 
 def recover(stage: Path, path: Path) -> None:
@@ -178,6 +178,9 @@ def open_build_writer(
     that stopped part-way leaves the file; the next run continues it, unless the
     old index has archived sessions the unfinished one lacks. ``rebuild`` always
     starts over.
+
+    A version change that says which harnesses it touches needs no second file:
+    see :mod:`.index_upgrade`.
     """
     stage = path.with_name(path.name + session_index.STAGE_SUFFIX)
     carry = stage.with_name(stage.name + archived_rows.CARRY_SUFFIX)
@@ -202,14 +205,16 @@ def open_build_writer(
             discard(stage)
             session_index._remove_db(carry)
             rebuild = True  # the build that was asked for never finished: start over
-    if not (rebuild or version != session_index.INDEX_VERSION or resume):
-        return (
-            *session_index._open_writer_counting(path, rebuild, sealing, empty_dirs),
-            [],
-            lambda: None,
-        )
+    parked = path.with_name(path.name + archived_rows.CARRY_SUFFIX)
+    if not (rebuild or resume or index_upgrade.needs_rebuild(path)):
+        if version != session_index.INDEX_VERSION:
+            archived_rows.drop_stale_carry(path, parked)
+        conn, carried = session_index._connect_writer(path, False, parked)
+        index_upgrade.begin(conn)
+        owed = [Path(p) for p in index_upgrade.due(conn) if os.path.lexists(p)]
+        return conn, carried, owed, lambda: None
     # An index parked by an older release and never restored duplicates this one.
-    archived_rows.drop_stale_carry(path, path.with_name(path.name + archived_rows.CARRY_SUFFIX))
+    archived_rows.drop_stale_carry(path, parked)
     if not resume:
         session_index._remove_db(carry)
         archived_rows.park(path, carry, sealing=sealing, empty_dirs=empty_dirs, keep=True)

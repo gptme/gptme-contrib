@@ -405,6 +405,10 @@ index still loses it. Date/title-named gptme paths do not get this UUID continua
   (by `prune`, say); `--rebuild` always starts over.
   Unless you pass `--rebuild`, a rebuild also reads every transcript the old index holds, so `--days`
   never leaves you with a shorter index.
+- **Upgrades in place**: a version that only changes how some harnesses are read says so in
+  `INDEX_UPGRADES`, next to `INDEX_VERSION`. Then `index` reads just those sessions again, in the
+  live index, and needs no second file. A run that stops part-way is continued, also when a further
+  version arrives in between. Until it is done the index counts as one of the older version.
 - **Citations**: `<session_id>:<seq>`, where `seq` is the turn's position in the normalized
   transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
   only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.
