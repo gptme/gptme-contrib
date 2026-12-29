@@ -131,11 +131,10 @@ def reader_sources(words: list[str]) -> list[str]:
 def reader_content(
     words: list[str],
     known: Mapping[str, bytes],
-    scripts: Collection[str],
     stdin: bytes | None,
     source: bytes,
 ) -> bytes | None:
-    """What cat or head prints, with UNKNOWN for other files.
+    """What cat or head prints, or None for an untracked input that could alias the script.
 
     None means it can't be told, so callers must assume the whole script.
 
@@ -151,15 +150,9 @@ def reader_content(
     content = b""
     for word in reader_sources(words):
         path = os.path.normpath(word)
-        # An unresolved spelling may alias the script, rather than just add unrelated
-        # text of unknown length. Do not retain a short bound for such a copy.
-        unresolved = (
-            path in scripts
-            or os.path.isabs(word)
-            or re.search(r"[$`*?\[]", word)
-            or "SUBST" in word  # _command_words masks command substitutions with this word.
-        )
-        piece = stdin if word == "-" else known.get(path, None if unresolved else UNKNOWN)
+        # Even a plain relative name may be a symlink to the script. Untracked
+        # inputs cannot safely bound execution to a previously known short prefix.
+        piece = stdin if word == "-" else known.get(path)
         if piece is None:
             return None
         content += piece
@@ -168,6 +161,12 @@ def reader_content(
         if len(content) > _MAX_CONTENT:
             return None
     return _head_content(args, content) if args else content
+
+
+def tee_content(words: list[str], known: Mapping[str, bytes], stdin: bytes | None) -> bytes | None:
+    """What tee reads: an explicit input redirect takes precedence over the pipe."""
+    _, input_path = _without_redirects(words[1:])
+    return stdin if input_path == "-" else known.get(os.path.normpath(input_path))
 
 
 def script_prefix_length(content: bytes | None, source: bytes) -> int:

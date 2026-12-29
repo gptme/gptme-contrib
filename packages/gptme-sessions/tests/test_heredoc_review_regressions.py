@@ -296,8 +296,21 @@ def test_concatenated_copy_after_a_short_prefix(tmp_path, monkeypatch, tree_sitt
         "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
         "echo true > x.sh; cat a.sh | head -n 1 | tee short.sh; " + later
     )
+    # The reader tracker does not interpret echo's output. An untracked input
+    # concatenated with a short copy may alias a.sh, so these keep a possible write.
+    may_alias = later in {
+        "cat short.sh | cat - x.sh 1> run.sh; bash run.sh",
+        "cat short.sh x.sh > run.sh; bash run.sh",
+        "cat x.sh short.sh > run.sh; bash run.sh",
+        "cat short.sh | cat x.sh - | bash",
+    }
     _check_execution(
-        tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"] if runs else ["a.sh"]
+        tmp_path,
+        monkeypatch,
+        tree_sitter,
+        command,
+        ["a.sh", "b.md"] if runs or may_alias else ["a.sh"],
+        executed=runs,
     )
 
 
@@ -315,6 +328,42 @@ def test_concatenated_alias_after_a_short_prefix(tmp_path, monkeypatch, tree_sit
         f"cat short.sh {operand} > run.sh; bash run.sh"
     )
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_concatenated_symlink_after_a_short_prefix(tmp_path, monkeypatch, tree_sitter):
+    (tmp_path / "alias.sh").symlink_to("a.sh")
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 | tee short.sh; "
+        "cat short.sh alias.sh > run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("redirect", ["< a.sh", "0< a.sh", "< ./a.sh"])
+@pytest.mark.parametrize("consumer", ["tee run.sh", "tee -a run.sh", "tee > run.sh"])
+@pytest.mark.parametrize("producer", ["cat short.sh", "cat a.sh | head -n 1"])
+def test_tee_redirect_replaces_a_short_pipe(
+    tmp_path, monkeypatch, tree_sitter, redirect, consumer, producer
+):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 | tee short.sh; "
+        f"{producer} | {consumer} {redirect}; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_tee_short_redirect_replaces_a_full_pipe(tmp_path, monkeypatch, tree_sitter):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat a.sh | head -n 1 | tee short.sh; "
+        "cat a.sh | tee run.sh < short.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
 
 
 @pytest.mark.parametrize("tree_sitter", [True, False])

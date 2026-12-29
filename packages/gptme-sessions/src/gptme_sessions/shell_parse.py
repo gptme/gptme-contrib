@@ -45,6 +45,7 @@ from .shell_readers import (
     reader_sources,
     redirect_targets,
     script_prefix_length,
+    tee_content,
 )
 
 # ---------------------------------------------------------------------------
@@ -797,11 +798,9 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         for dest in copies | redirect_targets(segment, masked):
             contents.pop(dest, None)
         from_pipe = piped is not None and os.path.normpath(piped) in paths
-        content = piped_content
+        content = tee_content(words, contents, piped_content) if name == "tee" else piped_content
         if name in ("cat", "head"):
-            content = reader_content(
-                words, contents, paths, piped_content if from_pipe else UNKNOWN, source
-            )
+            content = reader_content(words, contents, piped_content, source)
             inputs = reader_sources(words)
             from_pipe = from_pipe and ("-" in inputs or not inputs)
             if separator == "|" and not copies:
