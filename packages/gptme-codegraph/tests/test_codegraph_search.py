@@ -3,6 +3,7 @@
 import tempfile
 from pathlib import Path
 
+import pytest
 from gptme_codegraph.core import IndexEntry, SymbolIndex, build_index
 from gptme_codegraph.search import (
     LexicalScorer,
@@ -189,6 +190,54 @@ class TestExtractSearchDocuments:
 # ---------------------------------------------------------------------------
 # BM25 Lexical Scorer
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("source", "name", "docstring"),
+    [
+        pytest.param(
+            b'# coding: latin-1\ndef caf\xe9():\n    """Caf\xe9 helper."""\n',
+            "caf\u00e9",
+            "Caf\u00e9 helper.",
+            id="latin-1-cookie",
+        ),
+        pytest.param(
+            b'def caf\xe9():\n    """Caf\xe9 helper."""\n',
+            "caf\u00e9",
+            "Caf\u00e9 helper.",
+            id="latin-1-no-cookie",
+        ),
+        pytest.param(
+            b'# coding: cp1251\ndef f():\n    """\xcf\xf0\xe8\xe2\xe5\xf2"""\n',
+            "f",
+            "\u041f\u0440\u0438\u0432\u0435\u0442",
+            id="cp1251-cookie",
+        ),
+        pytest.param(
+            b'# a\rb\rc\n\ndef f():\n    """After a lone CR."""\n',
+            "f",
+            "After a lone CR.",
+            id="lone-cr-is-not-a-line",
+        ),
+        pytest.param(
+            b'def f():\r\n    """First.\r\n    Second."""\r\n',
+            "f",
+            "First.\n    Second.",
+            id="crlf",
+        ),
+    ],
+)
+def test_documents_read_source_as_the_indexer_does(tmp_path, source, name, docstring):
+    """One non-UTF-8 file used to crash search for the whole directory."""
+    (tmp_path / "legacy.py").write_bytes(source)
+    (tmp_path / "plain.py").write_text('def plain():\n    """Plain."""\n')
+
+    docs = {
+        d.name: d for d in extract_search_documents(build_index(tmp_path), tmp_path)
+    }
+
+    assert docs[name].docstring == docstring
+    assert docs["plain"].docstring == "Plain."
 
 
 class TestLexicalScorer:

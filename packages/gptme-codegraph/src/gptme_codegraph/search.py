@@ -28,7 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from gptme_codegraph.core import SymbolIndex
+from gptme_codegraph.core import SymbolIndex, _detect_language
+from gptme_codegraph.source_encoding import utf8_source
 
 # ---------------------------------------------------------------------------
 # Data types
@@ -86,14 +87,16 @@ def _extract_snippet(symbol_lines: list[str]) -> str:
 
 
 def _read_symbol_body(filepath: Path, start_line: int, end_line: int) -> list[str]:
-    """Read source lines for a symbol from file."""
+    """Read source lines for a symbol, decoded and counted as the indexer does."""
     try:
-        with open(filepath, encoding="utf-8") as f:
-            lines = f.readlines()
-        # start_line and end_line are 1-based, inclusive
-        return lines[start_line - 1 : end_line]
-    except (OSError, IndexError):
+        code = filepath.read_bytes()
+    except OSError:
         return []
+    text = utf8_source(code, _detect_language(filepath) or "").decode("utf-8")
+    # tree-sitter ends a line at "\n" only, so a lone "\r" must not count as one.
+    lines = text.replace("\r\n", "\n").split("\n")
+    # start_line and end_line are 1-based, inclusive
+    return [f"{line}\n" for line in lines[start_line - 1 : end_line]]
 
 
 def extract_search_documents(index: SymbolIndex, root: Path) -> list[SearchDocument]:

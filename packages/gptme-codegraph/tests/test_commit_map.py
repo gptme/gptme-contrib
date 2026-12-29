@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -599,6 +601,54 @@ def test_generate_map_survives_undecodable_name(tmp_path, monkeypatch):
     second = commit_map.generate_map(repo)
     assert second["source_digest"] == first["source_digest"]
     assert second["files"] == first["files"]
+
+
+def test_generate_map_survives_undecodable_repo_path(tmp_path, monkeypatch):
+    """A repo whose own path is not valid UTF-8 is mapped, and cached, like any other."""
+    monkeypatch.setattr(commit_map, "_CACHE_DIR", tmp_path / "cache")
+    repo = tmp_path / os.fsdecode(b"repo\xff")
+    try:
+        repo.mkdir()
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("filesystem rejects non-UTF-8 names")
+    _git_run(repo, "init", "-q")
+    source = repo / "a.py"
+    source.write_text("def found():\n    return 1\n")
+    os.utime(source, (1, 1))  # outside the racy window, so the map is cached
+
+    assert commit_map._git_toplevel(repo) == repo.resolve()
+    first = commit_map.generate_map(repo)
+    assert first["source_file_count"] == 1
+    with patch.object(commit_map, "build_repo_map", side_effect=AssertionError):
+        assert commit_map.generate_map(repo)["files"] == first["files"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows paths cannot contain raw bytes")
+def test_command_prints_undecodable_repo_path(tmp_path):
+    """stdout is strict in a UTF-8 locale, so printing the path used to crash."""
+    repo = os.fsencode(tmp_path) + b"/repo\xff"
+    try:
+        os.mkdir(repo)
+    except OSError:
+        pytest.skip("filesystem rejects non-UTF-8 names")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    with open(repo + b"/a.py", "w", encoding="utf-8") as f:
+        f.write("def found():\n    return 1\n")
+
+    result = subprocess.run(
+        [sys.executable, "-m", "gptme_codegraph.commit_map", repo, "--refresh"],
+        capture_output=True,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8:strict", "HOME": str(tmp_path)},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert repo in result.stdout
+
+
+def test_repo_cache_key_is_unchanged_for_utf8_paths(tmp_path):
+    repo = tmp_path / "caf\u00e9"
+    expected = hashlib.sha256(str(repo.resolve()).encode("utf-8")).hexdigest()[:16]
+    assert commit_map._repo_cache_key(repo) == expected
 
 
 def test_fingerprint_covers_every_builder_extension(tmp_path):
