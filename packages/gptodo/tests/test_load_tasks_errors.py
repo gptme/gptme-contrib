@@ -10,6 +10,7 @@ N. The ``errors_out`` parameter lets callers detect this case.
 import subprocess
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from gptodo.cli import cli
@@ -285,3 +286,28 @@ def test_load_tasks_single_file_readme_is_not_a_task(tmp_path: Path) -> None:
     assert load_tasks(tmp_path, single_file=tmp_path / "README.md", errors_out=errors) == []
     assert errors == []
     assert [t.name for t in load_tasks(tmp_path, single_file=tmp_path / "real.md")] == ["real"]
+
+
+@pytest.mark.parametrize("name", ["readme.md", "Readme.md", "README.MD"])
+def test_readme_is_not_a_task_in_any_casing(tmp_path: Path, monkeypatch, name: str) -> None:
+    """gptme/gptme-contrib#3807 review: only the exact name README.md was skipped."""
+    from gptodo.hints import has_task_files  # noqa: PLC0415
+    from gptodo.utils import _LazyArchiveTasks  # noqa: PLC0415
+
+    tasks_dir = tmp_path / "tasks"
+    archive = tasks_dir / "archive"
+    archive.mkdir(parents=True)
+    readme = tasks_dir / name
+    readme.write_text("# notes\n")
+    (archive / name).write_text("# archive notes\n")
+    assert not has_task_files(tasks_dir)
+    assert load_tasks(tasks_dir, recursive=True) == []
+    assert load_tasks(tasks_dir, single_file=readme) == []
+    assert not _LazyArchiveTasks({}, archive).has_archived(readme.stem)
+
+    (tasks_dir / "valid.md").write_text(VALID_TASK)
+    monkeypatch.chdir(tmp_path)
+    for argv in (["ready"], ["lint"], ["lint", f"tasks/{name}"]):
+        result = CliRunner().invoke(cli, argv)
+        assert result.exit_code == 0, (argv, result.output)
+        assert "readme" not in result.output.lower(), (argv, result.output)

@@ -324,3 +324,33 @@ def test_stamp_lock_gives_no_group_access_when_the_group_cannot_be_set(
 
     assert stat.S_IMODE((inbox / ".stamp.lock").stat().st_mode) == 0o600
     assert "read: true" in path.read_text()
+
+
+@pytest.mark.parametrize("inbox_mode", [0o1777, 0o1770])
+def test_others_cannot_block_stamps_in_a_sticky_inbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inbox_mode: int
+) -> None:
+    """They can't replace a message there, so they must not get its lock either.
+
+    gptme/gptme-contrib#3800 review: a lock made or held by another local user
+    made every stamp time out.
+    """
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    monkeypatch.setattr(transport_agent, "STAMP_LOCK_TIMEOUT", 0.2)
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    inbox.chmod(inbox_mode)
+    path = inbox / "m.md"
+    path.write_text(MESSAGE)
+
+    with FileLock(inbox / ".stamp.lock"):  # planted and held by someone else
+        transport_agent.stamp_inbox_flags(path, {"read": True})
+    assert "read: true" in path.read_text()
+
+    (lock,) = (cache / "gptmail" / "stamp-locks").iterdir()
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+    assert stat.S_IMODE(lock.parent.stat().st_mode) == 0o700
+    # The owner's own stampers still exclude each other.
+    with FileLock(lock), pytest.raises(TimeoutError):
+        transport_agent.stamp_inbox_flags(path, {"replied": True})

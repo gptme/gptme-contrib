@@ -159,19 +159,26 @@ def run_captured(
             errors="replace",
             start_new_session=True,
         )
+        timed_out = False
         try:
-            out, err = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            hold_signals()
-            _kill_process_group(proc)
-            out, err = _drain(proc)
-            raise subprocess.TimeoutExpired(cmd, timeout, out, err) from None
+            # Nested, so a signal that lands after the timeout but before the
+            # hold still reaches the kill below: a sibling ``except`` does not
+            # catch what is raised inside this handler.
+            try:
+                out, err = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                hold_signals()
+                timed_out = True
         except BaseException:
             # Also for Ctrl-C: a SIGTERM during the SIGTERM->SIGKILL wait must
             # not cut the kill short.
             hold_signals()
             _kill_process_group(proc)
             raise
+        if timed_out:
+            _kill_process_group(proc)
+            out, err = _drain(proc)
+            raise subprocess.TimeoutExpired(cmd, timeout, out, err)
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
