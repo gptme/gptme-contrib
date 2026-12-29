@@ -835,6 +835,41 @@ def test_two_workflows_adding_time_on_one_pr_are_both_counted(db):
     assert slower["prs"][8]["modules"] == {"tests.test_a": 165}
 
 
+def test_slower_tests_evicts_runs_older_than_fortnight(db):
+    # Six 16-day-old runs are in the 17-day fetch window but outside the
+    # 14-day sliding baseline for a PR run 1 day ago.
+    for i in range(6):
+        add_run(db, i, ago(days=16, hours=-i), pr=i, tests_read=1)
+        collect.store_test_times(
+            db,
+            "o/r",
+            i,
+            {"tests.test_a::x": 100, **{f"tests.test_{m}::y": 10 for m in "bcd"}},
+        )
+    for i in range(5):
+        add_run(db, 10 + i, ago(days=5, hours=-i), pr=10 + i, tests_read=1)
+        collect.store_test_times(
+            db,
+            "o/r",
+            10 + i,
+            {"tests.test_a::x": 10, **{f"tests.test_{m}::y": 10 for m in "bcd"}},
+        )
+    for i in range(3):
+        add_run(db, 20 + i, ago(days=1, hours=-i), pr=42 + i, tests_read=1)
+        collect.store_test_times(
+            db,
+            "o/r",
+            20 + i,
+            {"tests.test_a::x": 50, **{f"tests.test_{m}::y": 10 for m in "bcd"}},
+        )
+    slower = measure.slower_tests(db, REPO, NOW)
+    assert slower is not None
+    assert list(slower["prs"]) == [42]
+    assert slower["prs"][42]["seconds"] == 40
+    assert slower["prs"][42]["modules"] == {"tests.test_a": 40}
+    assert slower["prs"][42]["tests"] == ["tests.test_a::x"]
+
+
 def test_a_failure_in_a_module_that_ran_other_tests_is_left_out(db, monkeypatch):
     # The PR ran test_fast of the module; the queue failed on test_full_only.
     xml = (
