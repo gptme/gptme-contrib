@@ -427,10 +427,39 @@ def test_steps_do_not_merge_across_apostrophe_in_comment(tmp_path: Path) -> None
     assert result["git_commits"] == []
 
 
-@pytest.mark.parametrize("word", ["${#files[@]}", "$#", "a#b", "a\\ #b", "a\\\n#b", "'#'", '"# x"'])
+@pytest.mark.parametrize(
+    "word",
+    [
+        "${#files[@]}",
+        "$#",
+        "a#b",
+        "a\\ #b",
+        "a\\\n#b",
+        "'#'",
+        '"# x"',
+        "$(printf x)#suffix",
+        "<(printf x)#suffix",
+        "$((1 + 2))#suffix",
+    ],
+)
 def test_steps_split_after_a_hash_that_is_not_a_comment(word: str) -> None:
     command = f"echo {word}; git commit -m 'fix: y'; cat x"
     assert _steps(command) == [f"echo {word}", " git commit -m 'fix: y'", " cat x"]
+
+
+@pytest.mark.parametrize("word", ["$(printf x)#suffix", "<(printf x)#suffix", "$((1 + 2))#suffix"])
+def test_hash_attached_to_substitution_does_not_hide_a_failed_cat(
+    tmp_path: Path, word: str
+) -> None:
+    command = f"cat old.log {word} && git commit -m 'fix: y'"
+    result = _extract(tmp_path, command, "[main abc1234] fix: y\r\n", code=1)
+    assert result["git_commits"] == []
+    assert _steps(command) == [f"cat old.log {word} ", " git commit -m 'fix: y'"]
+
+
+def test_steps_find_a_comment_after_a_subshell() -> None:
+    command = "(true)# don't\ngit commit -m 'fix: y'"
+    assert _steps(command) == ["(true)# don't", "git commit -m 'fix: y'"]
 
 
 def test_steps_find_a_comment_after_a_line_continuation() -> None:

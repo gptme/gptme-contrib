@@ -381,6 +381,8 @@ def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
     # Last unquoted character as the shell sees it: an escaped space is part of a
     # word, and `\<newline>` is removed, so `a\<newline>#b` is one word.
     prev = "\n"
+    # A substitution closes a word, unlike a subshell's closing operator.
+    word_parens: list[bool] = []
     i = 0
     while i < len(cmd):
         ch = cmd[i]
@@ -394,7 +396,11 @@ def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
                     i += 1
                 continue
             out.append(ch)
-            if ch != "\\":
+            if ch == "(":
+                word_parens.append(prev in "$<>@!?+*")
+            if ch == ")" and word_parens and word_parens.pop():
+                prev = "x"
+            elif ch != "\\":
                 prev = ch
             if ch == "\\" and i + 1 < len(cmd):
                 # an escaped `;`/`|` is not a separator; `\<newline>` is a line
