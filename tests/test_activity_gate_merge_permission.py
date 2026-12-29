@@ -839,6 +839,55 @@ def test_markdown_preview_does_not_consume_handoff_refresh_cooldown(
     assert f"<!-- bob-pm-human-merge-required head={HEAD_B} -->" in log, log
 
 
+@pytest.mark.parametrize("marker_only", [False, True])
+@pytest.mark.parametrize("human_activity", ["comment", "review", "same-second-review"])
+def test_human_after_handoff_blocks_refresh_and_new_note(
+    tmp_path: Path, marker_only: bool, human_activity: str
+) -> None:
+    """Both caller paths must preserve a human reply, not post a new handoff."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    note = _gate_note(HEAD_A)
+    if marker_only:
+        note["body"] = (
+            f"Needs a human merge.\n\n<!-- bob-pm-human-merge-required head={HEAD_A} -->"
+        )
+    comments = [note]
+    reviews = []
+    human = {
+        "user": {"login": "ErikBjare", "type": "User"},
+        "body": "Please update the changelog.",
+    }
+    if human_activity == "comment":
+        # Put the reply on page two, beyond the note and intervening automation.
+        comments += [
+            {"id": i, "user": {"login": "ci[bot]", "type": "Bot"}, "body": "CI"}
+            for i in range(100)
+        ] + [human | {"id": 9002, "created_at": "2026-12-29T02:00:00Z"}]
+    else:
+        submitted_at = (
+            note["created_at"]
+            if human_activity == "same-second-review"
+            else "2026-12-29T02:00:00Z"
+        )
+        reviews = [human | {"submitted_at": submitted_at, "state": "COMMENTED"}]
+
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=comments,
+        reviews=reviews,
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert "merge_ready" not in result.stdout, result.stdout
+    assert not marker.exists(), marker.read_text()
+    assert not (state_dir / "testorg-testrepo-pr-42-merge-ready.state").exists()
+
+
 def test_large_review_history_does_not_exceed_jq_argument_limit(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()

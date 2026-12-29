@@ -5,6 +5,8 @@
 # comment) when the PR is ready at a newer head and no human has commented or
 # submitted a review after the note. Best-effort: API failures are non-fatal.
 # HANDOFF_NOTE_CURRENT tells the caller that a note for this head exists.
+# Returns 0 on success/absence, 1 on failure, or 2 when human activity blocks
+# the handoff. Nonzero results must not post a new note or arm the cooldown.
 # shellcheck shell=bash
 
 refresh_maintainer_waiting_comment_marker() {
@@ -47,13 +49,16 @@ refresh_maintainer_waiting_comment_marker() {
                   ] + [
                     $reviews[] | select(is_human($bot; $author)
                         and .submitted_at != null and (.submitted_at >= $handoff_at))
-                  ] | length) > 0 then empty
+                  ] | length) > 0 then {blocked: true}
                   else {id: $all[$idx].id, body: ($all[$idx].body // "")}
                   end
               end
         ' 2>/dev/null) || return 1
 
     [ -n "$match_json" ] || return 0
+    if printf '%s' "$match_json" | jq -e '.blocked == true' >/dev/null; then
+        return 2
+    fi
 
     local comment_id old_body
     comment_id=$(printf '%s' "$match_json" | jq -r '.id // empty' 2>/dev/null) || return 1
