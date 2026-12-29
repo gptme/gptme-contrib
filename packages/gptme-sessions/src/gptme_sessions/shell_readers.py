@@ -147,6 +147,10 @@ def reader_content(
     if re.search(r"""(['"])[<>|&]+\1|\\[<>|&]""", segment):
         return None
     is_cat = words[0].rsplit("/", 1)[-1] == "cat"
+    if re.search(r"\b\d+\s+>", segment) and any(
+        word.isdigit() and i and words[i - 1] not in ("-n", "-c") for i, word in enumerate(words)
+    ):
+        return None  # A spaced numeric operand is not an attached file descriptor.
     args = None if is_cat else _head_args(words)
     if not is_cat and args is None:
         return None

@@ -771,6 +771,8 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
     later = _strip_heredoc_bodies(later)
     if not paths or not _segment_mentions_path(later, paths):
         return 0
+    if re.search(r"(?:&&|\|\|)[\s\S]*?(?:>|\b(?:tee|cp|mv)\b)", later):
+        return len(source)
     executed = max(
         (
             _written_script_prefix(header, sub, body, literal=literal)

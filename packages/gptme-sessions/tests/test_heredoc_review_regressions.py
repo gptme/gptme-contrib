@@ -454,3 +454,33 @@ def test_head_header_tracks_only_its_output(tmp_path, monkeypatch, tree_sitter, 
         command,
         ["a.sh", "b.md"] if reader == "head -n 4" else ["a.sh"],
     )
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("guard", ["false &&", "true ||"])
+def test_skipped_reader_does_not_replace_a_full_copy(tmp_path, monkeypatch, tree_sitter, guard):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        f"cat a.sh > run.sh; {guard} head -n 1 a.sh > run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("reader", ["cat short.sh 1", "cat short.sh | head -n 4 1"])
+def test_numeric_filename_before_a_redirect_is_an_operand(
+    tmp_path, monkeypatch, tree_sitter, reader
+):
+    command = (
+        "cat > a.sh <<'EOF'\n# first\ncat > b.md <<X\nhi\nX\nEOF\n"
+        f"cp a.sh 1; head -n 1 a.sh > short.sh; {reader} > run.sh; bash run.sh"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("option", ["-n", "-b"])
+def test_numbered_cat_still_performs_output_redirection(tmp_path, monkeypatch, tree_sitter, option):
+    command = "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n" f"cat {option} a.sh | bash; true"
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
+    assert (tmp_path / "b.md").read_bytes() == b""
