@@ -706,3 +706,194 @@ def test_pr_created_by_any_shell_script_argument(monkeypatch, shell, tree_sitter
     monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
     assert shell_parse.runs_pr_create(f"{shell} -c 'gh pr create --fill'")
     assert not shell_parse.runs_pr_create(f"{shell} -c 'gh pr create --help'")
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("command", "written"),
+    [
+        # A reply that starts by quoting the reviewer (gptme/gptme-contrib#4161).
+        (
+            "gh pr comment 12 --body \"$(cat <<'EOF'\n> Should this be a list?\n\nYes.\nEOF\n)\"",
+            [],
+        ),
+        ("cat <<'EOF'\n> quoted\nEOF", []),
+        # A write inside text or a script that is only being written.
+        ("cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
+        ("cat > a.md <<EOF\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
+        ("python3 - <<'PY'\ncmd = '''cat > b.md <<X\nhi\nX'''\nPY", []),
+        # A line that only starts with the delimiter does not end the body.
+        ("cat > a.sh <<'E'\nEcho=1\ncat > b.md <<X\nhi\nX\nE", ["a.sh"]),
+        # These do run.
+        ("bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("\"bash\" <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("cat <<'EOF' | 'bash'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("cat <<'EOF' | bash\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        (
+            "tee a.sh <<'EOF' | sudo sh -s 2>&1 | tail -3\ncat > b.md <<X\nhi\nX\nEOF",
+            ["a.sh", "b.md"],
+        ),
+        ("bash -c \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", ["b.md"]),
+        ("result=$(bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)", ["b.md"]),
+        (
+            "gh pr comment 12 --body \"$(bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"",
+            ["b.md"],
+        ),
+        (
+            "bash <<EOF\ncat > doc.md <<'DOC'\n$(tee b.md <<X\nhi\nX\n)\nDOC\nEOF",
+            ["b.md", "doc.md"],
+        ),
+        ('timeout 9 bash -e -lc "$(cat <<EOF\ncat > b.md <<X\nhi\nX\nEOF\n)"', ["b.md"]),
+        ("eval \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", ["b.md"]),
+        ("git commit -c \"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", []),
+        ("bash -eo pipefail <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("bash -n <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", []),
+        ("bash --norc <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("bash -o noexec <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", []),
+        ("cat > bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["bash"]),
+        ("time nohup /bin/bash <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("docker exec -i box sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("sudo bash \\\n  -e \\\n  -u <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        # The body starts after the whole command, continued lines included.
+        ("cat <<'EOF' \\\n  > notes.md\nhi\nEOF", ["notes.md"]),
+        ("cat <<'EOF' | \\\n  bash\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("tee a.md <<'EOF' \\\n  | sort \\\n  | wc -l\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
+        ("cat > a.sh \\\n  <<'EOF' && bash a.sh\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh", "b.md"]),
+        ("cat > a.sh <<'EOF' \\\n  && bash a.sh\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh", "b.md"]),
+        ("cat \\\n  > a.sh \\\n  <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
+        ("bash \\\n  <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF", ["b.md"]),
+        ("echo 'x \\\ny'\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        # A comment and an escaped backslash do not continue.
+        ("# see <<EOF \\\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        ("cat > a.md <<'EOF' \\\\\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
+        # A shell that is only mentioned runs nothing.
+        (
+            'gh pr comment 1 --title "Fix bash completion" --body "$(cat <<\'EOF\'\n'
+            'cat > b.md <<X\nhi\nX\nEOF\n)"',
+            [],
+        ),
+        (
+            'gh pr comment 5 \\\n  --title "bash fix" \\\n  --body "$(cat <<\'EOF\'\n'
+            'cat > b.md <<X\nhi\nX\nEOF\n)"',
+            [],
+        ),
+        ("cat > a.md <<'EOF'  # for zsh users\ncat > b.md <<X\nhi\nX\nEOF", ["a.md"]),
+        # A later shell may read the written script, but an unrelated one does not.
+        ("cat > a.sh <<'EOF' && bash a.sh\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh", "b.md"]),
+        ("cat > a.sh <<'EOF'; echo ls | bash\ncat > b.md <<X\nhi\nX\nEOF", ["a.sh"]),
+        ("cat > a.md <<EOF\n$(tee b.md <<X\nhi\nX\n)\nEOF", ["a.md", "b.md"]),
+        ("cat > a.md <<'A'\nx\nA\ncat > b.md <<'B'\ny\nB", ["a.md", "b.md"]),
+        ("cat <<A > a.md; cat <<B > b.md\nx\nA\ny\nB", ["a.md", "b.md"]),
+        # `<<EOF` in a comment or a quoted string opens nothing.
+        ("# write it with <<EOF\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        ("echo 'x <<EOF'\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        ("echo 'x\ny <<EOF'\ncat > b.md <<EOF\nhi\nEOF", ["b.md"]),
+        ('echo "x <<EOF"\ncat > b.md <<EOF\nhi\nEOF', ["b.md"]),
+        # Nor does a left shift.
+        ("echo $((1<<2))\ncat > b.md <<EOF\nitems:\n2\nEOF", ["b.md"]),
+        ("(( x = 1 << n ))\ncat > b.md <<EOF\nn\nEOF", ["b.md"]),
+        ("echo $((1<<2)); cat > b.md <<EOF\n2\nEOF", ["b.md"]),
+        # No closing line: not taken for a here-document.
+        ("echo '1 << n'\ncat > b.md <<X\nhi\nX", ["b.md"]),
+    ],
+)
+def test_only_heredocs_that_run_write_files(monkeypatch, tree_sitter, command, written):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    assert sorted(bash_heredoc_write_paths(command)) == written
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize(
+    ("header", "tail", "runs"),
+    [
+        (" && bash a.sh", "", True),
+        ("; /bin/sh ./a.sh", "", True),
+        ("", "\nbash -e -o pipefail a.sh", True),
+        ("", "\ncommand bash -- a.sh", True),
+        ("", "\nresult=$(bash a.sh)", True),
+        ("", '\nresult="$(echo "$(bash a.sh)")"', True),
+        ("", "\nresult=`bash a.sh`", True),
+        ("", "\n. ./a.sh", True),
+        ("", "\nsource a.sh", True),
+        ("", "\nchmod +x a.sh && ./a.sh", True),
+        ("", "\nbash < a.sh", True),
+        ("", "\nbash -e <'./a.sh' > log.txt", True),
+        (" && sh <a.sh", "", True),
+        ("", "\ncat a.sh | bash", True),
+        # Copied, moved or passed on first, it still runs.
+        ("", "\ncat a.sh | tee log | bash", True),
+        ("", "\ncp a.sh run.sh && bash run.sh", True),
+        ("", "\nmv a.sh run.sh; sh ./run.sh; cp run.sh a.sh", True),
+        ("", "\nmkdir bin; cp a.sh bin/ && bash bin/a.sh", True),
+        ("", "\ncat a.sh | tee log | wc -l", False),
+        ("", "\ncp a.sh run.sh; cat run.sh", False),
+        ("", "\necho 'exit 0' > c.sh; bash c.sh < a.sh", False),
+        ("", "\nbash -c 'bash a.sh'", True),
+        ("", "\ntimeout 9 bash -ec 'cd . && sh < a.sh'", True),
+        ("", "\neval 'bash a.sh'", True),
+        ("", "\nbash -c 'cat a.sh'", False),
+        ("", "\nbash -c true a.sh", False),
+        ("", "\nbash -nc 'bash a.sh'", False),
+        ("", "\nbash -n < a.sh", False),
+        ("", "\ncat a.sh | wc -l", False),
+        ("", "\nwc -l < a.sh", False),
+        ("", "\nbash -n a.sh", False),
+        ("", "\ncat a.sh", False),
+        ("", "\necho 'bash a.sh'", False),
+        ("", "\ncat > doc.txt <<'DOC'\nbash a.sh\nDOC", False),
+    ],
+)
+def test_written_script_executed_in_same_command(
+    tmp_path, monkeypatch, tree_sitter, header, tail, runs
+):
+    """Use Bash's actual files as the oracle, including the consensus-gate input."""
+    import shutil
+    import subprocess
+
+    from gptme_sessions.signals import extract_signals_cc
+
+    if not shutil.which("bash"):
+        pytest.skip("Bash is required for the execution oracle")
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    command = f"cat > a.sh <<'EOF'{header}\ncat > b.md <<X\nhi\nX\nEOF{tail}"
+    subprocess.run(["bash", "-c", command], cwd=tmp_path, check=True, capture_output=True)
+    assert (tmp_path / "b.md").exists() is runs
+    expected = ["a.sh", "b.md"] if runs else ["a.sh"]
+    if "doc.txt" in tail:
+        expected.append("doc.txt")
+    assert sorted(bash_heredoc_write_paths(command)) == expected
+    messages = [
+        {
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "name": "Bash", "input": {"command": command}}],
+            },
+        }
+    ]
+    assert sorted(extract_signals_cc(messages)["file_writes"]) == expected
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_other_script_on_same_header_does_not_run_data(monkeypatch, tree_sitter):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    command = (
+        "cat > a.md <<'A'; cat > run.sh <<'B'\ncat > c.md <<X\nhi\nX\nA\necho hi\nB\nbash run.sh"
+    )
+    assert sorted(bash_heredoc_write_paths(command)) == ["a.md", "run.sh"]
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("mention", ["bash a.sh", "$(bash a.sh)"])
+def test_sibling_heredoc_mentions_do_not_execute_script(monkeypatch, tree_sitter, mention):
+    if tree_sitter and not shell_parse._TREE_SITTER_AVAILABLE:
+        pytest.skip("tree-sitter is not installed")
+    monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", tree_sitter)
+    command = f"cat > a.sh <<'A'; cat > doc.md <<'B'\ncat > c.md <<X\nhi\nX\nA\n{mention}\nB"
+    assert sorted(bash_heredoc_write_paths(command)) == ["a.sh", "doc.md"]

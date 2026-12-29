@@ -26,10 +26,15 @@ has_git_push_command(cmd) -> bool
 
 from __future__ import annotations
 
+import ast
 import os.path
 import re
 import shlex
-from typing import Any, NamedTuple
+from typing import Any
+
+from .gh_api_args import _gh_api_endpoint as _gh_api_endpoint
+from .gh_api_args import _gh_api_parse as _gh_api_parse
+from .gh_api_args import _gh_api_writes as _gh_api_writes
 
 # ---------------------------------------------------------------------------
 # Optional tree-sitter-bash parser
@@ -338,14 +343,16 @@ def _ts_has_gh_pr_create(cmd: str) -> bool:
 # expansions like $(date +%Y-%m-%d) which contain spaces.
 _HEREDOC_WRITE_RES = (
     # cat >> path << or cat > path <<  (unquoted paths without spaces)
-    re.compile(r"\bcat\s*>>?\s*(['\"]?)([^\s'\"<>|;&]+)\1\s*<<"),
+    re.compile(r"\bcat[ \t]*>>?[ \t]*(['\"]?)([^\s'\"<>|;&]+)\1[ \t]*<<"),
     # cat > "quoted path with spaces" << (double or single quoted paths)
-    re.compile(r'\bcat\s*>>?\s*(["\'])([^"\']*?)\1\s*<<'),
+    re.compile(r'\bcat[ \t]*>>?[ \t]*(["\'])([^"\']*?)\1[ \t]*<<'),
     # cat >> "path with $(date) expansion" << (paths ending with known ext)
-    re.compile(r"\bcat\s*>>?\s*(.*?\.(?:md|txt|py|sh|json|yaml|toml))\s+<<"),
+    re.compile(r"\bcat[ \t]*>>?[ \t]*(.*?\.(?:md|txt|py|sh|json|yaml|toml))[ \t]+<<"),
     # cat << 'EOF' >> path  (heredoc then redirect)
-    re.compile(r"\bcat\s+<<-?\s*['\"]?\w+['\"]?\s*>>?\s*(['\"]?)([^\s'\"<>|;&]+)\1"),
-    re.compile(r"\btee\s+(?:-a\s+)?(['\"]?)([^\s'\"<>|;&-][^\s'\"<>|;&]*)\1\s*<<"),
+    re.compile(r"\bcat[ \t]+<<-?[ \t]*['\"]?\w+['\"]?[ \t]*>>?[ \t]*(['\"]?)([^\s'\"<>|;&]+)\1"),
+    re.compile(r"\bcat[ \t]+<<-?[ \t]*['\"]?\w+['\"]?[ \t]*>>?[ \t]*(['\"])([^\n]*?)\1"),
+    re.compile(r"\btee[ \t]+(?:-a[ \t]+)?(['\"]?)([^\s'\"<>|;&-][^\s'\"<>|;&]*)\1[ \t]*<<"),
+    re.compile(r"\btee[ \t]+(?:-a[ \t]+)?(['\"])([^\n]*?)\1[ \t]*<<"),
 )
 
 # Optional git global options before the subcommand. Value-taking options
@@ -486,6 +493,355 @@ def _mask_quoted(cmd: str) -> str:
     return _mask_quoted_with_status(cmd)[0]
 
 
+# Commands that consume a here-document as data rather than executing it as a
+# shell script. Any command not in this set (and not a syntax-only shell like
+# ``bash -n``) keeps its body so unlisted execution forms never lose a write.
+_DATA_HEREDOC_COMMANDS = frozenset(
+    {
+        "cat",
+        "tee",
+        "gh",
+        "git",
+        "echo",
+        "printf",
+        "wc",
+        "sort",
+        "grep",
+        "rg",
+        "jq",
+        "head",
+        "tail",
+        "tr",
+        "cut",
+        "diff",
+        "patch",
+        "base64",
+        "md5sum",
+        "sha256sum",
+    }
+)
+
+# Commands that only inspect or manage a written file without executing it.
+_DATA_FILE_READERS = frozenset(
+    {
+        "cat",
+        "wc",
+        "head",
+        "tail",
+        "grep",
+        "rg",
+        "chmod",
+        "git",
+        "echo",
+        "printf",
+        "ls",
+        "stat",
+        "file",
+        "diff",
+        "sort",
+        "uniq",
+        "tr",
+        "cut",
+        "tee",
+        "mv",
+        "cp",
+        "rm",
+    }
+)
+
+
+def _is_syntax_only_shell(words: list[str]) -> bool:
+    """True when *words* is a shell invoked with ``-n`` or ``-o noexec``."""
+    if not words:
+        return False
+    name = words[0].rsplit("/", 1)[-1]
+    if name not in _SHELLS:
+        return False
+    options: list[str] = []
+    for word in words[1:]:
+        if not word.startswith("-") or word == "--":
+            break
+        options.append(word)
+    if any(not opt.startswith("--") and "n" in opt[1:] for opt in options):
+        return True
+    return any(words[i : i + 2] == ["-o", "noexec"] for i in range(len(words)))
+
+
+def _unclosed_cmd_sub_index(masked: str) -> int | None:
+    """Return the index of the innermost unclosed ``$(`` in *masked*, or None."""
+    stack: list[int] = []
+    i = 0
+    while i < len(masked):
+        if masked.startswith("$(", i):
+            stack.append(i)
+            i += 2
+            continue
+        if masked[i] == ")" and stack:
+            stack.pop()
+        i += 1
+    return stack[-1] if stack else None
+
+
+def _literal_python_body(body: str) -> bool:
+    """Only a literal-only Python program is clearly data, never arbitrary code."""
+    try:
+        for statement in ast.parse(body).body:
+            if isinstance(statement, ast.Assign):
+                if not all(isinstance(target, ast.Name) for target in statement.targets):
+                    return False
+                value = statement.value
+            elif isinstance(statement, ast.Expr):
+                value = statement.value
+            else:
+                return False
+            ast.literal_eval(value)
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return False
+    return True
+
+
+def _all_segments_are_data(command: str, body: str | None = None) -> bool:
+    """True when every non-empty segment in *command* is a known data command."""
+    segments = [seg for seg in _split_shell_segments(command) if seg.strip()]
+    if not segments:
+        return False
+    for segment in segments:
+        words = _command_words(segment, keep_interpreter=True)
+        if not words:
+            # Before an open substitution, BODY= (or BODY=") only captures data.
+            tokens = _shell_tokens(segment)
+            if tokens and all(re.match(r"^\w+=", token) for token in tokens):
+                continue
+            return False
+        name = words[0].rsplit("/", 1)[-1]
+        if (
+            name in ("python", "python3")
+            and words[1:] in ([], ["-"])
+            and body is not None
+            and _literal_python_body(body)
+        ):
+            continue
+        if name in _DATA_HEREDOC_COMMANDS:
+            continue
+        if _is_syntax_only_shell(words):
+            continue
+        return False
+    return True
+
+
+def _is_clearly_data_consumer(before: str, pipeline: str, body: str) -> bool:
+    """True only when the command taking the heredoc is clearly a data consumer.
+
+    Inverts the default: instead of trying to enumerate every way a shell can
+    run a heredoc body, we drop a body only when every command in the pipeline
+    (and any enclosing command substitution) is a known data reader/writer or a
+    syntax-only shell. Unrecognized forms keep their body.
+    """
+    masked_before = _mask_quoted(before)
+    if "`" in masked_before:
+        return False
+    sub_idx = _unclosed_cmd_sub_index(masked_before)
+    if sub_idx is not None:
+        outer = before[:sub_idx]
+        inner = before[sub_idx + 2 :]
+        return _all_segments_are_data(outer) and _all_segments_are_data(f"{inner} {pipeline}", body)
+    return _all_segments_are_data(f"{before} {pipeline}", body)
+
+
+def _drop_unrun_heredoc_bodies(cmd: str) -> str:
+    """Drop the lines of here-documents that are clearly data, keeping ``<<EOF`` and ``EOF``.
+
+    A comment or a script that is only being written can contain a line such as
+    ``cat > notes.md <<X``, which writes nothing. Only bodies whose consumer is
+    clearly a data command (and whose written path is not executed later) are
+    dropped; everything else is kept so unlisted execution forms never lose a
+    write.
+
+    Unlike ``_strip_heredoc_bodies`` this looks inside double quotes, where
+    ``--body "$(cat <<'EOF'`` has its body. A ``<<word`` in quotes or a
+    comment, or without a closing line, is text.
+    """
+    lines = cmd.split("\n")
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        if "<<" not in line and not line.endswith("\\"):
+            continue
+        # Quoted text and comments are masked and continued lines joined, going by
+        # all the lines so far.
+        masked = _mask_quoted("\n".join(out))
+        # A command goes on after a backslash at the line's end, and a body starts
+        # after the whole command.
+        while masked.endswith("\\") and i < len(lines):
+            line = out[-1] = line[:-1] + lines[i]
+            i += 1
+            masked = _mask_quoted("\n".join(out))
+        start = len(masked) - len(line)
+        for m in _HEREDOC_OP_RE.finditer(line):
+            if masked[start + m.start()] != "<" or line[: m.start()].endswith(
+                "<"
+            ):  # <<< is a here-string
+                continue
+            opened = masked[: start + m.start()]
+            if opened.rfind("((") > opened.rfind("))"):  # a left shift: $((1<<2))
+                continue
+            word = next(g for g in (m.group(2), m.group(3), m.group(5)) if g is not None)
+            end = i
+            while end < len(lines):
+                if (lines[end].lstrip("\t") if m.group(1) else lines[end]) == word:
+                    break
+                end += 1
+            else:
+                continue
+            body = "\n".join(lines[i:end])
+            before = _split_shell_segments("\n".join(out)[: start + m.start()])[-1]
+            after = _HEREDOC_OP_RE.sub(" ", line[m.end() :])
+            # A runnable shell in the pipeline may consume this body. Also keep
+            # scripts written here and executed later in this command.
+            pipeline_stop = re.search(r";|&&|\|\|", _mask_quoted(after))
+            pipeline = after[: pipeline_stop.start() if pipeline_stop else len(after)]
+            later = line[m.end() :] + "\n" + "\n".join(lines[end + 1 :])
+            # Associate this body with its own command, not other writes on the
+            # same line. Preserve quotes in the redirect's target.
+            suffix = line[m.end() :]
+            stop = re.search(r";|&&|\|\|", _mask_quoted(suffix))
+            header = (
+                _split_shell_segments(line[: m.start()])[-1]
+                + m.group()
+                + suffix[: stop.start() if stop else len(suffix)]
+            )
+            unquoted = m.group(5) is not None and not m.group(4)
+            if not _is_clearly_data_consumer(before, pipeline, body) or _written_script_may_run(
+                header, later
+            ):
+                if unquoted:
+                    # An unquoted outer heredoc expands ``$(...)`` before the
+                    # consumer runs, even inside inner quoted heredocs. Keep the
+                    # body verbatim so nested substitutions are not stripped.
+                    out.append(body)
+                else:
+                    out.append(_drop_unrun_heredoc_bodies(body))
+            elif unquoted:
+                out.extend(f"$({sub})" for sub in _command_substitutions(body, heredoc=True))
+            out.append(lines[end])
+            i = end + 1
+    return "\n".join(out)
+
+
+def _segment_mentions_path(segment: str, paths: set[str]) -> bool:
+    """True if any token or redirect target in *segment* normalizes to *paths*."""
+    # Preserve quoted/escaped path words, also inside opaque substitutions.
+    parts = [segment]
+    while parts:
+        part = parts.pop()
+        if any(os.path.normpath(word) in paths for word in _shell_tokens(part)):
+            return True
+        parts.extend(_command_substitutions(part))
+    # Keep the conservative scan for other embedded mentions of simple paths.
+    for tok in re.findall(r"[^\s<>&|;()'\"`]+", segment):
+        if os.path.normpath(tok) in paths:
+            return True
+    return False
+
+
+def _reader_copy_paths(segment: str, words: list[str]) -> set[str]:
+    """Destinations of a cat/tee reading a known script (including redirects)."""
+    if not words or words[0].rsplit("/", 1)[-1] not in ("cat", "tee"):
+        return set()
+    paths: set[str] = set()
+    # Match stdout operators on masked text, but read their quoted targets
+    # from the original segment at the same offsets.
+    for redirect in re.finditer(r"(?<![<>\d])(?:1)?>>?(?![>&])", _mask_quoted(segment)):
+        targets = _shell_tokens(segment[redirect.end() :])
+        if targets:
+            paths.add(os.path.normpath(targets[0]))
+    if words[0].rsplit("/", 1)[-1] == "tee":
+        paths.update(
+            os.path.normpath(word)
+            for i, word in enumerate(words[1:], 1)
+            if not word.startswith("-")
+            and word not in ("<", ">", ">>", "<<", "<<-")
+            and words[i - 1] not in ("<", ">", ">>", "<<", "<<-")
+        )
+    return paths
+
+
+def _written_script_may_run(header: str, later: str) -> bool:
+    """Keep a written script's body unless later references are clearly read-only."""
+    paths = {os.path.normpath(path) for path in _re_heredoc_write_paths(header)}
+    # The body filter must also know destinations that the AST extractor sees
+    # but the legacy regex misses (quoted words and alternate redirect order).
+    for segment in _split_shell_segments(header):
+        paths |= _reader_copy_paths(segment, _command_words(segment, keep_interpreter=True))
+    if not paths:
+        return False
+    # Text in another here-document is not a later invocation of this script.
+    later = _strip_heredoc_bodies(later)
+    if not _segment_mentions_path(later, paths):
+        return False
+    if any(_written_script_may_run(header, sub) for sub in _command_substitutions(later)):
+        return True
+    fed: str | None = None  # What `cat FILE |` hands to the next command, also through tee
+    for segment, separator in _split_shell_segments_with_separators(later):
+        words = _command_words(segment, keep_interpreter=True)
+        name = words[0].rsplit("/", 1)[-1] if words else ""
+        piped, fed = fed, None
+        if name == "cat" and separator == "|" and not _reader_copy_paths(segment, words):
+            fed = next((word for word in words[1:] if os.path.normpath(word) in paths), None)
+        if piped and os.path.normpath(piped) in paths:
+            # A piped script is safe only if the consumer is a known reader or
+            # syntax-only shell.
+            name = words[0].rsplit("/", 1)[-1] if words else ""
+            if name in _SHELLS:
+                if _shell_reads_stdin(segment):
+                    return True
+            elif name not in _DATA_FILE_READERS:
+                return True
+            paths |= _reader_copy_paths(segment, words)
+            if separator == "|" and (name == "tee" or (name == "cat" and words[1:] in ([], ["-"]))):
+                fed = piped
+        if not _segment_mentions_path(segment, paths):
+            continue
+        if not words:
+            return True
+        name = words[0].rsplit("/", 1)[-1]
+        if name in _DATA_FILE_READERS:
+            paths |= _reader_copy_paths(segment, words)
+            sources = {os.path.normpath(word) for word in words[1:-1]} & paths
+            if name in ("cp", "mv") and sources:  # The copy may run instead.
+                paths.add(os.path.normpath(words[-1]))
+                paths |= {
+                    os.path.normpath(os.path.join(words[-1], os.path.basename(source)))
+                    for source in sources
+                }
+            continue
+        if _is_syntax_only_shell(words):
+            continue
+        if name in _SHELLS:
+            script_words = _command_words(segment)
+            options = words[1 : len(words) - len(script_words)]
+            if script_words and any(
+                opt.startswith("-") and not opt.startswith("--") and "c" in opt for opt in options
+            ):
+                if _written_script_may_run(header, script_words[0]):
+                    return True
+                continue
+            # Shell with a different script operand (e.g. ``bash c.sh < a.sh``)
+            # does not execute ``a.sh``; ``bash < a.sh`` reads stdin and does.
+            if (
+                not _shell_reads_stdin(segment)
+                and script_words
+                and os.path.normpath(script_words[0]) not in paths
+            ):
+                continue
+            return True
+        return True
+    return False
+
+
 def _re_heredoc_write_paths(cmd: str) -> list[str]:
     """Regex fallback: paths written via heredoc."""
     paths: list[str] = []
@@ -570,6 +926,7 @@ def bash_heredoc_write_paths(cmd: str) -> list[str]:
     Excludes /dev/* and /proc/*. All other paths are returned; callers apply
     further filtering (e.g. skip /tmp/ scratch, route /journal/ separately).
     """
+    cmd = _drop_unrun_heredoc_bodies(cmd)
     if _TREE_SITTER_AVAILABLE:
         raw = _ts_heredoc_write_paths(cmd)
         # Supplement with regex: tree-sitter may truncate paths that contain
@@ -954,7 +1311,12 @@ def _split_shell_segments(cmd: str) -> list[str]:
     honoured outside single quotes. Not a full shell parser: an unterminated
     quote just runs to the end of the command.
     """
-    segments: list[str] = []
+    return [segment for segment, _ in _split_shell_segments_with_separators(cmd)]
+
+
+def _split_shell_segments_with_separators(cmd: str) -> list[tuple[str, str]]:
+    """As above, also retaining the operator after each command segment."""
+    segments: list[tuple[str, str]] = []
     buf: list[str] = []
     quote: str | None = None
     i, n = 0, len(cmd)
@@ -990,14 +1352,16 @@ def _split_shell_segments(cmd: str) -> list[str]:
             if c == "&" and (cmd[i + 1 : i + 2] == ">" or (buf and buf[-1] in "<>")):
                 buf.append(c)  # redirect (2>&1, &>, >&), not a separator
             else:
-                segments.append("".join(buf))
-                buf = []
+                separator = c
                 if c in "|&" and cmd[i + 1 : i + 2] == c:
+                    separator += c
                     i += 1
+                segments.append(("".join(buf), separator))
+                buf = []
         else:
             buf.append(c)
         i += 1
-    segments.append("".join(buf))
+    segments.append(("".join(buf), ""))
     return segments
 
 
@@ -1441,102 +1805,6 @@ def _paren_delta(tok: str) -> int:
     return 0
 
 
-class _GhApiArgs(NamedTuple):
-    options: list[tuple[str, str | None]]  # (long name, value)
-    positionals: list[str]
-    value_indices: set[int]  # args indices consumed as a separate option value
-    invalid: bool  # gh would reject the flags (unknown shorthand) and send nothing
-
-
-# Short flags of ``gh api`` (see ``gh api --help``), mapped to long names.
-_GH_API_SHORT_VALUE = {
-    "F": "--field",
-    "H": "--header",
-    "q": "--jq",
-    "X": "--method",
-    "p": "--preview",
-    "f": "--raw-field",
-    "t": "--template",
-}
-_GH_API_SHORT_BOOL = {"i": "--include"}
-_GH_API_LONG_VALUE = frozenset({"--cache", "--hostname", "--input", *_GH_API_SHORT_VALUE.values()})
-
-
-def _gh_api_parse(args: list[str]) -> _GhApiArgs:
-    """Parse ``gh api`` arguments the way gh's flag parser (pflag) does.
-
-    Long options take ``--opt value`` or ``--opt=value``. Short boolean flags
-    cluster with a trailing value flag (``-if body=x``, ``-iXPOST``,
-    ``-X=POST``); the value of an option is never read as a flag
-    (``--template '-f'``). An unknown shorthand (``-sf``) makes gh exit before
-    sending anything, so the invocation is marked invalid. ``--`` ends options.
-    """
-    options: list[tuple[str, str | None]] = []
-    positionals: list[str] = []
-    value_indices: set[int] = set()
-    invalid = False
-    i, n = 0, len(args)
-    while i < n:
-        tok = args[i]
-        if tok == "--":
-            positionals.extend(args[i + 1 :])
-            break
-        if tok.startswith("--"):
-            name, eq, val = tok.partition("=")
-            if eq:
-                options.append((name, val))
-            elif name in _GH_API_LONG_VALUE and i + 1 < n:
-                options.append((name, args[i + 1]))
-                value_indices.add(i + 1)
-                i += 1
-            else:
-                options.append((name, None))
-            i += 1
-            continue
-        if tok.startswith("-") and len(tok) > 1:
-            for j, ch in enumerate(tok[1:], start=1):
-                if ch in _GH_API_SHORT_VALUE:
-                    name = _GH_API_SHORT_VALUE[ch]
-                    rest = tok[j + 1 :]
-                    if rest:
-                        options.append((name, rest.removeprefix("=")))
-                    elif i + 1 < n:
-                        options.append((name, args[i + 1]))
-                        value_indices.add(i + 1)
-                        i += 1
-                    else:
-                        options.append((name, None))
-                    break
-                if ch in _GH_API_SHORT_BOOL:
-                    rest = tok[j + 1 :]
-                    if rest.startswith("="):
-                        value = rest[1:]
-                        invalid |= value not in (
-                            "1",
-                            "t",
-                            "T",
-                            "TRUE",
-                            "true",
-                            "True",
-                            "0",
-                            "f",
-                            "F",
-                            "FALSE",
-                            "false",
-                            "False",
-                        )
-                        options.append((_GH_API_SHORT_BOOL[ch], value))
-                        break
-                    options.append((_GH_API_SHORT_BOOL[ch], None))
-                else:
-                    invalid = True
-            i += 1
-            continue
-        positionals.append(tok)
-        i += 1
-    return _GhApiArgs(options, positionals, value_indices, invalid)
-
-
 def _gh_api_args(segment: str) -> list[str] | None:
     """Arguments after an unquoted ``gh api`` in the segment, or None if absent.
 
@@ -1564,35 +1832,6 @@ def _gh_api_args(segment: str) -> list[str] | None:
                     return args[:j]
             return args
     return None
-
-
-def _gh_api_endpoint(args: list[str]) -> str | None:
-    """The endpoint (first positional argument) of a ``gh api`` invocation."""
-    positionals = _gh_api_parse(args).positionals
-    return positionals[0] if positionals else None
-
-
-def _gh_api_writes(args: list[str]) -> bool:
-    """True if ``gh api`` arguments describe a write (non-GET) request.
-
-    Flags are read from shell tokens, not raw text, so a quoted argument value
-    such as ``-f body='Use -X GET'`` is not mistaken for a method flag, and the
-    value of an option like ``--jq``/``--template`` is never read as a flag.
-    gh switches to POST when any field or ``--input`` is given.
-    """
-    parsed = _gh_api_parse(args)
-    if parsed.invalid:
-        return False
-    method: str | None = None
-    has_field = False
-    for name, value in parsed.options:
-        if name == "--method":
-            method = value
-        elif name in ("--field", "--raw-field", "--input"):
-            has_field = True
-    if method is not None:
-        return method.upper() not in ("GET", "HEAD")
-    return has_field
 
 
 def _shell_reads_stdin(segment: str) -> bool:
