@@ -174,7 +174,7 @@ def session_transcript_to_atif(
     last_reply_id: str | None = None
     for msg in transcript.messages:
         role = msg.role
-        same_reply = msg.reply_id == last_reply_id if msg.reply_id else msg.usage_carried
+        same_reply = msg.reply_id is not None and msg.reply_id == last_reply_id
         if role == "assistant":
             last_reply_id = msg.reply_id
         elif role != "tool_result":
@@ -217,7 +217,7 @@ def session_transcript_to_atif(
 
         # ---- Tool-call assistant message --------------------------------
         if role == "assistant" and msg.tool_name:
-            if pending_has_result and not same_reply:
+            if pending_has_result and not (same_reply if msg.reply_id else msg.usage_carried):
                 _flush_pending()
             if pending is None:
                 # Start a new agent turn. Native tool-call formats emit the
@@ -554,7 +554,7 @@ def session_transcript_to_atif_v2(
     last_reply_id: str | None = None
     for msg in transcript.messages:
         role = msg.role
-        same_reply = msg.reply_id == last_reply_id if msg.reply_id else msg.usage_carried
+        same_reply = msg.reply_id is not None and msg.reply_id == last_reply_id
         if role == "assistant":
             last_reply_id = msg.reply_id
         elif role != "tool_result":
@@ -621,7 +621,7 @@ def session_transcript_to_atif_v2(
 
         # ---- Tool-call assistant message --------------------------------
         if role == "assistant" and msg.tool_name:
-            if pending_has_result and not same_reply:
+            if pending_has_result and not (same_reply if msg.reply_id else msg.usage_carried):
                 _flush_pending()
             if pending is None:
                 pending = _new_pending(msg.timestamp)

@@ -666,6 +666,41 @@ def test_claude_text_fragment_after_result_keeps_reply_group(version, fragment_t
 
 
 @pytest.mark.parametrize("version", [1, 2])
+def test_gptme_new_reply_reasoning_does_not_join_previous_tool_step(version):
+    from gptme_sessions.transcript import _normalize_gptme
+
+    records = [
+        {
+            "role": "assistant",
+            "content": "```shell\nprintf ok\n```",
+            "metadata": {"usage": {"input_tokens": 10}},
+        },
+        {"role": "system", "content": "Ran command: printf ok\n```stdout\nok\n```"},
+        {
+            "role": "assistant",
+            "content": "Finished.",
+            "reasoning_content": "Reasoning about the next reply.",
+            "metadata": {"usage": {"input_tokens": 20}},
+        },
+    ]
+    transcript = _make_transcript(_normalize_gptme(records, include_reasoning=True))
+    assert any(m.is_reasoning and m.usage_carried for m in transcript.messages)
+    if version == 1:
+        steps = session_transcript_to_atif(transcript)["steps"]
+        assert len(steps[0]["tool_calls"]) == 1
+        assert "Reasoning about" not in steps[0]["message"]
+        assert not steps[0].get("extra", {}).get("is_reasoning")
+        assert any("Reasoning about" in s["message"] for s in steps[1:])
+    else:
+        doc = session_transcript_to_atif_v2(transcript)
+        assert atif.validate_document(doc) == []
+        steps = doc.trajectories[0].steps
+        assert len(steps[0].actions) == 1
+        assert not any(p.reasoning for p in steps[0].content)
+        assert any(p.reasoning for s in steps[1:] for p in s.content)
+
+
+@pytest.mark.parametrize("version", [1, 2])
 def test_claude_late_reply_fragment_does_not_join_a_different_reply(version):
     from gptme_sessions.transcript import _normalize_cc
 
