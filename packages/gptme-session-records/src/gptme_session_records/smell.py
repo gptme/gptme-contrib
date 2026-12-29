@@ -311,8 +311,10 @@ def _prose_blocks(text: str) -> list[list[str]]:
             if current:
                 blocks.append(current)
                 current = []
-            if not indent:
-                in_block = False
+            # A fence is never a lazy continuation of a quote, heading or
+            # table row, however far it is indented, so it always ends them.
+            # A list item's own fence is still covered by item_col.
+            in_block = False
             if outside_item:
                 item_col = None
             continue
