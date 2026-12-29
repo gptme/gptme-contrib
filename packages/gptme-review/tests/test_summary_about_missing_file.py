@@ -19,6 +19,9 @@ from gptme_review.core import summary_disclaims_coverage
         "The script exits early when the git diff is empty.",
         "Posts nothing if the PR's diff is missing.",
         "Warns when the diff hunks are missing.",
+        "Warns when the new diff hunks are missing.",
+        "Logs a warning when the post-change file excerpts are missing.",
+        "Collapses output when unchanged context lines are elided.",
         "The command exits when the diff preview is missing.",
         "The diff returns {} because the file is missing.",
         "The diff collapses the output when context lines are elided.",
@@ -64,6 +67,7 @@ def test_summary_about_missing_input_in_the_code_is_accepted(summary):
         "Once again the supplied diff cannot be reviewed.",
         "While reviewing this the diff was missing.",
         "Unless I am mistaken the diff is missing.",
+        "If I'm right no diff was provided.",
         "If the supplied diff cannot be reviewed, no score applies.",
     ],
 )

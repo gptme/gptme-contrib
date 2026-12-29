@@ -6500,7 +6500,7 @@ _SAME_CLAUSE = (
 #: "when the git diff is empty" is about the code; "once again the diff is empty" is not.
 _CONDITION_BEFORE_RE = re.compile(
     r"\b(?:if|when|whenever|where|unless|whether|which)"
-    r"(?:\s+(?:the|a|an|any|no|its|this|that))?(?:\s+[\w'’-]+)?\s+$",
+    r"(?:\s+(?:the|a|an|any|no|its|this|that))?(?:\s+(?!(?:the|this|i|we)\b)[\w'’-]+){0,2}\s+$",
     re.I,
 )
 
