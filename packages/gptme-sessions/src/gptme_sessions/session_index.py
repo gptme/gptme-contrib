@@ -38,7 +38,7 @@ from typing import Any, Protocol
 
 from . import archived_rows, index_stage, lineage
 from .archive import ArchiveError, empty_dirs, load_sealed
-from .compressed import other_form
+from .compressed import DecompressorUnavailable, other_form
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
 from .config import ConfigError, config_path, load_config
 from .discovery import (
@@ -715,6 +715,12 @@ def _carried_join(
     return tuple(joined) if same else None
 
 
+# Failures to read a file at all, such as missing permission. They can go away
+# without any change to the file, so its stored size and mtime say nothing.
+_NOT_THE_FILES_FAULT = (OSError, MemoryError, DecompressorUnavailable)
+_RETRY_PREFIX = "could not read: "
+
+
 def _index_file(
     conn: sqlite3.Connection,
     path: Path,
@@ -746,6 +752,8 @@ def _index_file(
         rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.turns)]
     except Exception as exc:  # noqa: BLE001 — one bad trajectory must not stop the build
         error = f"{type(exc).__name__}: {exc}"[:200]
+        if isinstance(exc, _NOT_THE_FILES_FAULT):
+            error = _RETRY_PREFIX + error
         logger.debug("cannot index %s: %s", path, exc)
 
     if transcript is not None and error is None:
@@ -827,7 +835,8 @@ def _index_file(
                     for r in refs
                 ],
             )
-    # Failures are remembered too, so a broken file is retried only when it changes.
+    # Failures are remembered too, so a broken file is retried only when it changes
+    # (see _RETRY_PREFIX for the ones that are always retried).
     conn.execute(
         "INSERT OR REPLACE INTO files (path, size, mtime_ns, error, file_id, refs_error)"
         " VALUES (?,?,?,?,?,?)",
@@ -910,7 +919,8 @@ def build_index(
 ) -> BuildStats:
     """Bring the index up to date with the trajectories on disk.
 
-    Only files whose size, mtime or inode changed are re-read. Sessions whose
+    Only files whose size, mtime or inode changed are re-read, and files that
+    could not be read last time. Sessions whose
     trajectory no longer exists are dropped, so the result equals a rebuild given
     the same ``records``. With ``records=None``, or a stream that yields no
     records, an incremental run keeps existing ledger fields, while a rebuild
@@ -959,6 +969,13 @@ def build_index(
             row[0]: (row[1], row[2], row[3])
             for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
+        retry = {
+            row[0]
+            for row in conn.execute(
+                "SELECT path FROM files WHERE substr(error, 1, ?) = ?",
+                (len(_RETRY_PREFIX), _RETRY_PREFIX),
+            )
+        }
         gone = [p for p in known if not os.path.lexists(p)]
         if gone:
             _check_configured_roots(gone)
@@ -999,10 +1016,11 @@ def build_index(
             except OSError:
                 file_id = None
             stored = known.get(str(source))
-            if stored == (size, mtime_ns, file_id):
+            again = str(source) in retry
+            if stored == (size, mtime_ns, file_id) and not again:
                 stats.unchanged += 1
             else:
-                if stored and file_id and _only_device_changed(source, stored):
+                if stored and file_id and not again and _only_device_changed(source, stored):
                     conn.execute(
                         "UPDATE files SET mtime_ns = ?, file_id = ? WHERE path = ?",
                         (mtime_ns, file_id, str(source)),
