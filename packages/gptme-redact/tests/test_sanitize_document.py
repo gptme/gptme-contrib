@@ -56,9 +56,45 @@ class TestFormulaInjection:
         """``+`` and ``-`` are formula triggers (legacy Lotus 1-2-3) at line/cell start."""
         # Triggers must be at line start or after a table pipe; inline arithmetic
         # like "Cell A1: +1+1" is NOT a formula trigger (see test_does_not_trigger_*)
-        text = "+1+1\n-2+3\n"
+        text = "+HYPERLINK(\"http://evil.example\")\n-2+3+cmd|' /C calc'!A0\n"
         r = scan_document(text)
-        assert any(f.category == "formula_injection" for f in r.findings), r.findings
+        f = next(f for f in r.findings if f.category == "formula_injection")
+        assert f.count == 2
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "| -2+3+cmd|' /C calc'!A0 | x |",
+            "| -cmd\\|'/c calc'!A0 |",
+            '| +HYPERLINK("http://evil.example") |',
+            "| @SUM(1+9)*cmd|' /C calc'!A0 |",
+            '-(WEBSERVICE("http://evil.example"))',
+        ],
+    )
+    def test_detects_signed_payloads(self, text):
+        """``+``/``-``/``@`` cells carrying a function call or DDE still block."""
+        r = scan_document(text)
+        assert r.blocked
+        assert [f.category for f in r.findings] == ["formula_injection"]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # gptme/gptme-contrib#4106: numeric deltas in a Markdown table.
+            "| Metric | Delta |\n| --- | --- |\n| Latency | -5ms |\n| Users | +12 |",
+            "@alice please review this PR",
+            "| @bob (lead) | +1-555-0100 |",
+            "| -5ms(avg) | +3% |",
+            "| -5ms| wow! |",
+            # Pure arithmetic evaluates to a number; nothing executes.
+            "+1+1\n-2+3\n",
+        ],
+    )
+    def test_does_not_trigger_on_signed_numbers_or_mentions(self, text):
+        """Signed numbers, arithmetic and @mentions are not injection (#4106)."""
+        r = scan_document(text)
+        assert r.findings == [], r.findings
+        assert not r.blocked
 
     def test_does_not_trigger_on_arithmetic(self):
         """Inline arithmetic like ``- 5 + 3`` is benign prose."""
@@ -85,7 +121,7 @@ class TestFormulaInjection:
             "Table from Excel:\n"
             "| =cmd|'calc'!A0 | foo |\n"
             "| @SUM(A:A) | bar |\n"
-            "| +1+9 | baz |\n"
+            "| +1+cmd|' /C calc'!A0 | baz |\n"
             "\nMore:\n"
             "- note one\n"
         )

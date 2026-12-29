@@ -24,6 +24,7 @@ downstream step.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
@@ -48,12 +49,63 @@ _FORMULA_TAIL = r"[A-Za-z0-9($\\]"  # what must follow a trigger to count as inj
 # after a table pipe. re.MULTILINE makes ``^`` match per line; we keep the
 # ``|`` alternative for in-cell detection.
 _FORMULA_REGEX = re.compile(
-    r"(?:^|\|)[^\S\n]*(?:"
+    r"(?:^|\|)[^\S\n]*(?P<trigger>"
     + "|".join(re.escape(t) for t in _FORMULA_TRIGGERS)
     + r")"
     + _FORMULA_TAIL,
     re.MULTILINE,
 )
+
+# ``=`` at a cell start is unambiguously a formula. ``+``, ``-`` and ``@`` are
+# also ordinary Markdown text: signed deltas (``| -5ms |``, ``| +12 |``) and
+# ``@username`` mentions. A spreadsheet evaluates those to a number or a
+# ``#NAME?`` error; neither executes anything. Those three triggers therefore
+# only count when the cell also carries an executable payload: a function call
+# (``+HYPERLINK(...)``, ``@SUM(...)``) or a DDE reference
+# (``-2+3+cmd|' /C calc'!A0``).
+_PAYLOAD_REQUIRED_TRIGGERS = frozenset({"+", "-", "@"})
+# Formula syntax puts ``(`` directly after the function name. The lookbehind
+# keeps a unit suffix like ``5ms(`` from reading as a call to ``ms``.
+_FUNCTION_CALL_REGEX = re.compile(r"(?<![\w.])[A-Za-z_][\w.]*\(")
+# DDE is ``app|topic!item``. In a Markdown table the ``|`` also ends the cell,
+# so the app name is the cell's last token (optionally pipe-escaped) and the
+# ``!item`` part sits later on the same line.
+_DDE_APP_BEFORE_PIPE_REGEX = re.compile(r"(?<![\w.])[A-Za-z][\w.]*\\?\Z")
+_DDE_ITEM_REGEX = re.compile(r"![A-Za-z0-9$]")
+
+
+def _formula_matches(text: str) -> list[re.Match[str]]:
+    """Formula-trigger matches whose cell can execute when re-imported.
+
+    Each cell is scanned once, and DDE items are located by bisecting a
+    precomputed position list, so the scan stays linear in ``len(text)``.
+    """
+    dde_items: list[int] | None = None
+    matches: list[re.Match[str]] = []
+    for match in _FORMULA_REGEX.finditer(text):
+        if match.group("trigger") not in _PAYLOAD_REQUIRED_TRIGGERS:
+            matches.append(match)
+            continue
+        start = match.start("trigger")
+        line_end = text.find("\n", start)
+        if line_end == -1:
+            line_end = len(text)
+        cell_end = text.find("|", start, line_end)
+        if cell_end == -1:
+            cell_end = line_end
+        if _FUNCTION_CALL_REGEX.search(text, start, cell_end):
+            matches.append(match)
+            continue
+        if cell_end == line_end or not _DDE_APP_BEFORE_PIPE_REGEX.search(
+            text, start + 1, cell_end
+        ):
+            continue
+        if dde_items is None:
+            dde_items = [m.start() for m in _DDE_ITEM_REGEX.finditer(text)]
+        i = bisect_right(dde_items, cell_end)
+        if i < len(dde_items) and dde_items[i] < line_end:
+            matches.append(match)
+    return matches
 
 
 # --- HTML / script injection --------------------------------------------------
@@ -248,7 +300,7 @@ def scan_document(
     # 1. Formula injection -- CRITICAL because re-importing the cell into
     # a spreadsheet (the canonical agent follow-up path) executes the
     # payload.
-    formula_matches = list(_FORMULA_REGEX.finditer(text))
+    formula_matches = _formula_matches(text)
     if formula_matches:
         findings["formula_injection"] = Finding(
             category="formula_injection",
