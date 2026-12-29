@@ -6493,14 +6493,30 @@ def drop_self_disclaiming_findings(
 #: What may stand between the reviewer's input and the verb that says it is
 #: missing: anything but a conjunction with its own subject ("the diff makes
 #: load() return {} when the file is missing"). "Since" still matches: a missed disclaimer scores 5/5.
+#: A conjunction that opens an aside between two commas ("The diff, although
+#: referenced, was not included") does not start a new clause: the aside is
+#: skipped as one unit and the verb after it still belongs to the diff.
 _SAME_CLAUSE = (
-    r"\b(?:\s+where\b)?(?:(?!\b(?:if|when|whenever|where|while|unless|so(?! far)"
+    r"\b(?:\s+where\b)?(?:,\s*(?:even\s+)?(?:if|when|whenever|where|whereas|while|unless|so"
+    r"|although|though|whether|because)\b[^.;,]{0,40},"
+    r"|(?!\b(?:if|when|whenever|where|while|unless|so(?! far)"
     r"|although|though|whether|because(?! of))\b)[^.;]){0,48}\b(?<!\bthat )"
 )
 #: "when the git diff is empty" is about the code; "once again the diff is empty" is not.
 _CONDITION_BEFORE_RE = re.compile(
     r"\b(?:if|when|whenever|where|unless|whether|which)"
     r"(?:\s+(?:the|a|an|any|no|its|this|that))?(?:\s+(?!(?:the|this|i|we)\b)[\w'’-]+){0,2}\s+$",
+    re.I,
+)
+
+#: The reviewer, in the first person, saying it could not check something. A
+#: condition after it ("I could not verify this when the diff was not provided")
+#: describes the reviewer's input, not the code, so it is never skipped.
+_INABILITY_BEFORE_RE = re.compile(
+    r"\b(?:(?:I|we)\s+(?:could\s*not|couldn['’]t|cannot|can\s*not|can['’]t"
+    r"|(?:was|were|am)\s+(?:not\s+able|unable)\s+to|did\s+not\s+manage\s+to)"
+    r"|(?:unable|not\s+able)\s+to)\s+(?:\w+\s+){0,3}?"
+    r"(?:verify|review|check|assess|confirm|evaluate|validate|judge|inspect)\b",
     re.I,
 )
 
@@ -6581,8 +6597,15 @@ def summary_disclaims_coverage(summary: str) -> str:
     prose = _finding_prose(summary)
     pos = 0
     while m := _SUMMARY_NON_COVERAGE_RE.search(prose, pos):
-        condition = _CONDITION_BEFORE_RE.search(prose[: m.start()])
-        if not condition or re.search(r"(?:be reviewed|to review)\b", m.group(0), re.I):
+        before = prose[: m.start()]
+        condition = _CONDITION_BEFORE_RE.search(before)
+        if (
+            not condition
+            or re.search(r"(?:be reviewed|to review)\b", m.group(0), re.I)
+            or _INABILITY_BEFORE_RE.search(
+                re.split(r"[.;!?]", before[: condition.start()])[-1]
+            )
+        ):
             return m.group(0)
         pos = m.start() + 1  # a real disclaimer may follow in the same match
     return ""

@@ -26,6 +26,8 @@ from gptme_review.core import summary_disclaims_coverage
         "The diff returns {} because the file is missing.",
         "The diff collapses the output when context lines are elided.",
         "Prints a marker so readers know which hunks were elided.",
+        "The diff, when the file is missing, makes load() return {}.",
+        "The helper returns early, and I could not find a caller, when the git diff is empty.",
     ],
 )
 def test_summary_about_missing_input_in_the_code_is_accepted(summary):
@@ -69,6 +71,12 @@ def test_summary_about_missing_input_in_the_code_is_accepted(summary):
         "Unless I am mistaken the diff is missing.",
         "If I'm right no diff was provided.",
         "If the supplied diff cannot be reviewed, no score applies.",
+        "The diff, although referenced, was not included in the prompt.",
+        "The diff, though requested, was not provided.",
+        "The diff, while mentioned, is missing.",
+        "The diff hunks, if any, were not provided.",
+        "The excerpts, whether complete or not, were not available.",
+        "I could not verify this when the diff was not provided.",
     ],
 )
 def test_summary_that_could_not_read_its_input_is_still_caught(summary):
