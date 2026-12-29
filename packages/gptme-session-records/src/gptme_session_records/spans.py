@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from gptme_sessions.cc_usage import CCUsage
+from gptme_sessions.gptme_fences import OUT, fence_roles
 
 from .gptme_tool_calls import message_calls, result_call_index
 
@@ -33,7 +34,7 @@ _EXIT_CODE_RE = re.compile(r"(?:Exit code|exit code):\s*(\d+)")
 # "Return code: N" (it writes none for 0), after the command's output, which
 # sits in fenced blocks and is skipped so a printed "Return code:" is not read.
 _GPTME_RETURN_CODE_RE = re.compile(r"^Return code: (-?\d+)[ \t]*$", re.MULTILINE)
-_FENCED_BLOCK_RE = re.compile(r"^(`{3,})[^\n]*\n.*?^\1[ \t]*$", re.MULTILINE | re.DOTALL)
+
 
 # codex exec_command annotates the subprocess exit in its plaintext output as
 # "Process exited with code N".
@@ -104,7 +105,9 @@ def _exit_code(content: object) -> int | None:
 
 def _gptme_exit_code(content: str) -> int | None:
     """Exit code of a gptme shell result: its last ``Return code:`` line, else ``_exit_code``."""
-    matches = _GPTME_RETURN_CODE_RE.findall(_FENCED_BLOCK_RE.sub("", content))
+    lines = content.splitlines()
+    outside = "\n".join(line for line, (role, _) in zip(lines, fence_roles(lines)) if role == OUT)
+    matches = _GPTME_RETURN_CODE_RE.findall(outside)
     return int(matches[-1]) if matches else _exit_code(content)
 
 

@@ -738,6 +738,11 @@ def test_gptme_shell_exit_code_overrides_text(tmp_path: Path) -> None:
         # Printed by a command that succeeded: gptme writes no line for 0.
         ("```stdout\nReturn code: 1\n```\n\n", None),
         ("````stdout\n```\nReturn code: 1\n```\n````\n\n", None),
+        # A cat result can contain tagged fences nested inside stdout/stderr.
+        ("```stdout\n```python\nprint()\n```\nReturn code: 1\n```\n", None),
+        ("```stderr\n```python\nprint()\n```\nReturn code: 1\n```\n", None),
+        ("```stdout\n```python\nprint()\n```\nReturn code: 1\n```\nReturn code: 2\n", 2),
+        ("````stdout\n```python\nprint()\n```\nReturn code: 1\n````\n", None),
     ],
     ids=[
         "failed",
@@ -745,6 +750,10 @@ def test_gptme_shell_exit_code_overrides_text(tmp_path: Path) -> None:
         "printed-then-failed",
         "printed",
         "printed-in-long-fence",
+        "nested-stdout",
+        "nested-stderr",
+        "nested-then-failed",
+        "nested-in-long-fence",
     ],
 )
 def test_gptme_shell_return_code_line(tmp_path: Path, output: str, exit_code: int | None) -> None:
