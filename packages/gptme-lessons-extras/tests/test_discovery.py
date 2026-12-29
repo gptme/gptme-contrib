@@ -352,12 +352,14 @@ def test_score_success_rate_handles_malformed_metrics(entry: object) -> None:
     assert discovery.score_success_rate("demo", {"demo": entry}) == 0.5
 
 
-def test_score_success_rate_stays_in_range() -> None:
-    """A percentage or a negative rate must not outweigh every other score."""
+@pytest.mark.parametrize(
+    ("rate", "score"), [(85, 0.5), (5, 0.5), (-3, 0.5), (0, 0.0), (1, 1.0)]
+)
+def test_score_success_rate_out_of_range_is_neutral(rate: float, score: float) -> None:
+    """A percentage or a negative rate counts as no data, not as a top score."""
     discovery = LessonDiscovery()
 
-    assert discovery.score_success_rate("a", {"a": {"success_rate": 85}}) == 1.0
-    assert discovery.score_success_rate("a", {"a": {"success_rate": -3}}) == 0.0
+    assert discovery.score_success_rate("a", {"a": {"success_rate": rate}}) == score
 
 
 @pytest.mark.parametrize(

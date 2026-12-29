@@ -284,8 +284,8 @@ class LessonDiscovery:
 
         success_rate = _parse_finite_float(lesson_metrics.get("success_rate"), 0.5)
 
-        # A value outside 0-1 (a percentage, say) must not outweigh the other scores.
-        return min(1.0, max(0.0, success_rate))
+        # A value outside 0-1 (a percentage, say) can't be ranked: score it as no data.
+        return success_rate if 0.0 <= success_rate <= 1.0 else 0.5
 
     def score_adoption(self, lesson_id: str, metrics: Dict) -> float:
         """Score lesson based on adoption count.
