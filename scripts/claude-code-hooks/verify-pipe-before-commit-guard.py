@@ -402,6 +402,10 @@ _HEREDOC_RE = re.compile(r"<<-?[ \t]*(['\"])(\w+)\1")
 _PATH_READERS = _BENIGN_PRODUCERS | {
     "git", "gh", "sed", "awk", "jq", "find", "stat", "du", "curl", "cd",
 }  # fmt: skip
+_CLAIM_NAMES_RE = re.compile(
+    r"(?<![\w.\-])(?:work-claim|claim-cascade-task\.py|claim-github-issue\.py"
+    r"|seed-idea-backlog\.py)(?![\w\-])"
+)
 _CLAIM_NOTE = (
     " A denied work claim must stop every later command in the same way, so run "
     "the claim in its own Bash call."
@@ -449,19 +453,21 @@ def _publishes(segment: str) -> bool:
 
 
 def _pipes_script_before_publication(command: str) -> bool:
-    """Whether a script run by its path is piped before a publication.
+    """Whether a possible script, then a pipe, then a publication appear in order.
 
     gptme knows checks by name, so in syntax it cannot read it would miss a
-    project's own check script. A guess from the text: one pass, no parsing.
+    project's own check script. Only the order counts, since the pipe may follow
+    a group or `fi` around the script.
     """
     text = _normalized(_without_quoted_heredocs(command))
-    piped = False
+    script = piped = False
     start = 0
     for operator in _OPERATOR_RE.finditer(text):
         segment = text[start : operator.start()]
         if piped and _publishes(segment):
             return True
-        piped = piped or (operator.group() == "|" and _runs_script(segment))
+        script = script or _runs_script(segment)
+        piped = piped or (script and operator.group() == "|")
         start = operator.end()
     return piped and _publishes(text[start:])
 
@@ -487,7 +493,7 @@ def _shared_main() -> int:
     )
     command = sys.stdin.read()
     reason = verify_pipe.evaluate(command, policy=policy)
-    if reason is not None and "claim" in _normalized(command):
+    if reason is not None and _CLAIM_NAMES_RE.search(_normalized(command)):
         reason += _CLAIM_NOTE
     json.dump({"reason": reason}, sys.stdout)
     return 0

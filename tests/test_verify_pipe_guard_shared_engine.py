@@ -182,6 +182,10 @@ def engine() -> None:
         ("scripts/lint.sh a 2>&1 | tail -1; (git add f && git commit -m x)", True),
         ("(cd p && bash check.sh | tail) && (git add f; git push)", True),
         ("python3 -u scripts/lint.py | tail && (git add f; git push)", True),
+        ("(./check-project) | tail && (git push)", True),
+        ("{ ./check-project; echo done; } | tail && (git push)", True),
+        ("if true; then ./check-project; fi | tail; (git push)", True),
+        ("(git push); (./check-project) | tail", False),
         ("env ./check-project | tail && (git add f; git push)", True),
         ("uv run --no-sync ci/check | tail && (git add f; git push)", True),
         ("timeout 60 bash -e x.sh | tail && (git add f; git push)", True),
@@ -208,7 +212,11 @@ def test_refused_claim_says_what_a_denied_claim_must_stop(
     monkeypatch.setattr(guard, "_SHARED_TIMEOUT", 30)
     claim = "coordination work-claim owner a | cat && echo go"
     assert "work claim" in (_reason(guard.check(payload(claim))) or "")
-    for other in (MASKED, "pytest | tail && git-safe-push-master"):
+    for other in (
+        MASKED,
+        "pytest | tail && git-safe-push-master",
+        "pytest | tail && git commit -m 'reclaim disk space'",
+    ):
         assert "work claim" not in (
             _reason(guard.check(payload(other))) or "work claim"
         )
