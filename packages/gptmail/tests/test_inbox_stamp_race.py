@@ -324,3 +324,74 @@ def test_stamp_lock_gives_no_group_access_when_the_group_cannot_be_set(
 
     assert stat.S_IMODE((inbox / ".stamp.lock").stat().st_mode) == 0o600
     assert "read: true" in path.read_text()
+
+
+def _sticky_inbox(tmp_path: Path, mode: int = 0o1777) -> Path:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    inbox.chmod(mode)
+    path = inbox / "m.md"
+    path.write_text(MESSAGE)
+    return path
+
+
+@pytest.mark.parametrize("mode", [0o1777, 0o1770])
+def test_sticky_inbox_users_cannot_block_stamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int
+) -> None:
+    """They can create and hold ``.stamp.lock`` in the inbox, but not replace mail."""
+    path = _sticky_inbox(tmp_path, mode)
+    monkeypatch.setattr(transport_agent, "STAMP_LOCK_TIMEOUT", 0.1)
+
+    with FileLock(path.parent / ".stamp.lock"):
+        transport_agent.stamp_inbox_flags(path, {"read": True})
+
+    assert "read: true" in path.read_text()
+    lock = tmp_path / ".inbox.stamp.lock"
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+
+
+def test_sticky_inbox_stampers_share_one_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither the environment nor a symlinked path may select another lock."""
+    path = _sticky_inbox(tmp_path)
+    lock = transport_agent._stamp_lock_file(path.parent)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    link = elsewhere / "mail"
+    link.symlink_to(path.parent)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(elsewhere))
+    monkeypatch.setenv("HOME", str(elsewhere))
+    monkeypatch.setattr(transport_agent, "STAMP_LOCK_TIMEOUT", 0.1)
+
+    with FileLock(lock), pytest.raises(TimeoutError):
+        transport_agent.stamp_inbox_flags(link / path.name, {"read": True})
+    assert "read: false" in path.read_text()
+
+
+def test_only_the_owner_stamps_a_sticky_inbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _sticky_inbox(tmp_path)
+    monkeypatch.setattr(os, "geteuid", lambda: path.parent.stat().st_uid + 1)
+
+    with pytest.raises(PermissionError, match="only the owner"):
+        transport_agent.stamp_inbox_flags(path, {"read": True})
+    assert "read: false" in path.read_text()
+
+
+def test_root_leaves_the_sticky_lock_to_the_inbox_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _sticky_inbox(tmp_path)
+    owner = path.parent.stat().st_uid
+    if owner == 0:
+        pytest.skip("needs an inbox that root does not own")
+    chowned: list[int] = []
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: chowned.append(uid))
+
+    transport_agent.stamp_inbox_flags(path, {"read": True})
+
+    assert owner in chowned
