@@ -335,23 +335,14 @@ def _write_in_place(path: Path, data: bytes) -> None:
     Used when mkstemp or os.replace cannot run (read-only directory, sticky
     dir holding another user's file). ``open(path, "wb")`` truncates first, so
     a later write error would destroy the original; keep a copy and restore it.
-    When the file is write-only (``0200``) the pre-image cannot be read, so no
-    restore is possible: the alternative is refusing to redact at all, which is
-    worse for a write-only artifact. The trade-off is deliberate.
+    An unreadable pre-image is refused before truncation: without it a failed
+    write cannot be rolled back.
     """
     try:
         original: bytes | None = path.read_bytes()
     except FileNotFoundError:
         original = None
-    except PermissionError:
-        # Warn before the truncating open, even if the following write fails.
-        print(
-            "redact: warning: output is unreadable; cannot restore the original "
-            "if the in-place write fails",
-            file=sys.stderr,
-            flush=True,
-        )
-        original = None
+
     try:
         with open(path, "wb") as fh:
             fh.write(data)

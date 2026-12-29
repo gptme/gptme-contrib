@@ -57,7 +57,7 @@ def test_cli_latin1_redaction_does_not_transcode(mode: list[str]) -> None:
     assert b"\xe2\x80\xa6" not in proc.stdout
 
 
-def test_cli_warns_before_write_only_fallback(tmp_path: Path) -> None:
+def test_cli_refuses_write_only_fallback(tmp_path: Path) -> None:
     """Use actual permissions and the CLI --out caller, not only the helper."""
     if os.geteuid() == 0:
         pytest.skip("root bypasses POSIX permissions")
@@ -77,10 +77,9 @@ def test_cli_warns_before_write_only_fallback(tmp_path: Path) -> None:
     finally:
         directory.chmod(0o755)
         target.chmod(0o600)
-    assert proc.returncode == 0, proc.stderr
-    assert target.read_bytes() == b"new\n"
-    assert b"warning:" in proc.stderr
-    assert b"cannot restore" in proc.stderr
+    assert proc.returncode == 2, proc.stderr
+    assert target.read_bytes() == b"old"
+    assert b"cannot write" in proc.stderr
 
 
 def test_cli_latin1_artifact_refuses_unrepresentable_file(tmp_path: Path) -> None:
@@ -170,12 +169,11 @@ def test_cli_overlong_symlink_chain_refuses_without_replacing(tmp_path: Path) ->
     assert all(link.is_symlink() for link in links)
 
 
-def test_cli_write_only_failure_is_reported(
+def test_cli_refuses_write_only_before_truncation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Inject ENOSPC after the real truncation and verify the CLI fails loudly."""
+    """An unreadable backup must prevent even the truncating open."""
     import builtins
-    import errno
     import io
 
     from redact.cli import main
@@ -190,23 +188,12 @@ def test_cli_write_only_failure_is_reported(
     directory.chmod(0o555)
     real_open = builtins.open
 
-    class FailedWrite:
-        def __enter__(self):
-            self.file = real_open(target, "wb")
-            return self
-
-        def write(self, data):
-            raise OSError(errno.ENOSPC, "No space left on device")
-
-        def __exit__(self, *args):
-            self.file.close()
-
-    def open_with_full_disk(file, mode="r", *args, **kwargs):
+    def refuse_truncation(file, mode="r", *args, **kwargs):
         if file == target and mode == "wb":
-            return FailedWrite()
+            pytest.fail("unreadable original must be refused before truncation")
         return real_open(file, mode, *args, **kwargs)
 
-    monkeypatch.setattr(builtins, "open", open_with_full_disk)
+    monkeypatch.setattr(builtins, "open", refuse_truncation)
     monkeypatch.setattr(sys, "stdin", io.StringIO("new\n"))
     try:
         rc = main(["--no-env", "--out", str(target), "-"])
@@ -215,10 +202,9 @@ def test_cli_write_only_failure_is_reported(
         target.chmod(0o600)
     assert rc == 2
     captured = capsys.readouterr()
-    assert "cannot restore" in captured.err
     assert "cannot write" in captured.err
     assert captured.out == ""
-    assert target.read_bytes() == b""
+    assert target.read_bytes() == b"old"
 
 
 @pytest.mark.parametrize("command", ["redact", "memory"])

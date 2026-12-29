@@ -75,7 +75,7 @@ def test_cli_stdin_and_stdout_utf8_under_ascii_locale(tmp_path: Path) -> None:
 
 
 def test_write_atomic_write_only_file_in_readonly_dir(tmp_path: Path) -> None:
-    """#4104: _write_in_place must succeed on 0200 file in 0555 directory."""
+    """#4104: refuse when neither an atomic replacement nor rollback is possible."""
     if os.geteuid() == 0:
         pytest.skip("root bypasses POSIX permission checks")
     d = tmp_path / "ro"
@@ -85,11 +85,12 @@ def test_write_atomic_write_only_file_in_readonly_dir(tmp_path: Path) -> None:
     os.chmod(p, 0o200)
     os.chmod(d, 0o555)
     try:
-        _write_atomic(p, "new")
+        with pytest.raises(PermissionError):
+            _write_atomic(p, "new")
     finally:
         os.chmod(d, 0o755)
         os.chmod(p, 0o644)
-    assert p.read_text(encoding="utf-8") == "new"
+    assert p.read_text(encoding="utf-8") == "old"
 
 
 def test_stream_fd_follows_symlink_to_dev_stdout(tmp_path: Path) -> None:
