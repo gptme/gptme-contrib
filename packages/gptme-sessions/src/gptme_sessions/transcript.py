@@ -1025,6 +1025,7 @@ def _normalize_codex(
     Codex format uses typed records:
     - ``response_item`` with payload.type == ``"message"``: assistant/user text
     - ``response_item`` with payload.type in function/custom_tool_call: tool call
+    - ``response_item`` with payload.type == ``"web_search_call"``: ``web_search`` call
     - ``response_item`` with payload.type in function/custom_tool_call_output: tool result
     Developer messages map to system instructions, never assistant actions.
     """
@@ -1154,13 +1155,18 @@ def _normalize_codex(
                         pending_assistant_idx = len(normalized) - 1
                     pending_hidden_reasoning = None
 
-            elif payload_type in ("function_call", "custom_tool_call"):
-                tool_name = payload.get("name", "")
-                args = (
-                    payload.get("input", "")
-                    if payload_type == "custom_tool_call"
-                    else payload.get("arguments", "")
-                )
+            elif payload_type in ("function_call", "custom_tool_call", "web_search_call"):
+                if payload_type == "web_search_call":
+                    # Built-in search: ``action`` is {type: search, query, queries}
+                    # or {type: open_page, url}; no output record follows it.
+                    tool_name = "web_search"
+                    args = payload.get("action") or {}
+                elif payload_type == "custom_tool_call":
+                    tool_name = payload.get("name", "")
+                    args = payload.get("input", "")
+                else:
+                    tool_name = payload.get("name", "")
+                    args = payload.get("arguments", "")
                 if isinstance(args, str):
                     try:
                         decoded = json.loads(args)
@@ -1179,8 +1185,13 @@ def _normalize_codex(
                         timestamp=ts,
                         tool_name=tool_name,
                         tool_input=tool_input,
-                        tool_call_id=payload.get("call_id") or None,
+                        tool_call_id=payload.get("call_id")
+                        or (payload.get("id") if payload_type == "web_search_call" else None)
+                        or None,
                         cwd=call_cwd,
+                        # A web search has no output record; its failure lives here.
+                        is_error=payload_type == "web_search_call"
+                        and payload.get("status") == "failed",
                     )
                 )
                 if reply_ended:
