@@ -7,7 +7,7 @@
 # Exit codes:
 #   0 = actionable work found (work items printed to stdout)
 #   1 = no actionable work found (nothing printed)
-#   2 = usage error
+#   2 = usage error, or the scan crashed (nothing printed)
 #
 # Usage:
 #   activity-gate.sh --author AUTHOR [--org ORG] [--repo EXTRA_REPO]... [--state-dir DIR]
@@ -2582,15 +2582,18 @@ notification_self_echo_is_done() {
 # Collect comment/review actors in timestamp order, bounded to a notification
 # snapshot. Shared by noise classification and mention attribution so pagination
 # and post-snapshot edits have the same semantics in both paths.
-# Args: <owner/repo> <number> [kind: pr|pr-all|issue] [until].
+# Args: <owner/repo> <number> [kind: pr|pr-all|issue|commit] [until].
+# kind=commit takes the commit SHA as <number> and reads its commit comments.
 notification_activity_json() {
     local repo=$1 number=$2 kind="${3:-pr}" until="${4:-}"
     local comments_json reviews_json review_comments_json
+    local comments_path="repos/$repo/issues/$number/comments"
+    [ "$kind" = "commit" ] && comments_path="repos/$repo/commits/$number/comments"
     comments_json=$(gh api --paginate --slurp \
         -H "Accept: application/vnd.github+json" \
         -H "X-GitHub-Api-Version: 2022-11-28" \
-        "repos/$repo/issues/$number/comments?per_page=100" 2>/dev/null) || return 1
-    if [ "$kind" = "issue" ]; then
+        "$comments_path?per_page=100" 2>/dev/null) || return 1
+    if [ "$kind" = "issue" ] || [ "$kind" = "commit" ]; then
         reviews_json='[[]]'
         review_comments_json='[[]]'
     else
@@ -2651,9 +2654,10 @@ notification_activity_json() {
 # CI/review bots are matched too. Failure direction is safe: an unknown actor
 # class returns "unknown" and the caller keeps today's emit behavior.
 # Args: <owner/repo> <number> [kind] [since] [until]. kind=issue skips PR-only
-# activity; kind=pr-all also reads inline comments. With since, any later
-# human activity wins even if automation commented afterward. With until,
-# activity newer than the notification snapshot is left for the next poll.
+# activity; kind=commit takes a SHA; kind=pr-all also reads inline comments.
+# With since, any later human activity wins even if automation commented
+# afterward. With until, activity newer than the notification snapshot is left
+# for the next poll.
 notification_latest_actor_class() {
     local repo=$1 number=$2 kind="${3:-pr}" since="${4:-}" until="${5:-}"
     local bot="${BOT_USERNAME:-$AUTHOR}"
@@ -2689,6 +2693,8 @@ notification_latest_actor_class() {
     ' 2>/dev/null || printf 'unknown'
 }
 
+# shellcheck source=activity-gate-commit-notif.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-commit-notif.sh"
 # shellcheck source=activity-gate-mention-actor.sh
 . "$(dirname "${BASH_SOURCE[0]}")/activity-gate-mention-actor.sh"
 
@@ -2755,6 +2761,7 @@ def notification_priority:
             title: .subject.title,
             detail: .reason,
             subject_type: (.subject.type // ""),
+            subject_id: (.subject.url // "" | split("/") | last // ""),
             latest_comment_url: (.subject.latest_comment_url // "")
         }' 2>/dev/null | while IFS= read -r item; do
             local notif_id notif_updated state_file map_file prior repo number
@@ -2777,7 +2784,7 @@ def notification_priority:
             # works on ISO-8601 timestamps.
             if [ -z "$prior" ] && [ "$_notif_state_established" -eq 0 ]; then
                 printf '%s' "$notif_updated" > "$state_file"
-                [ "$number" -gt 0 ] 2>/dev/null && printf '%s#%s' "$repo" "$number" > "$map_file"
+                write_notif_map "$map_file" "$repo" "$number"
             elif [ -z "$prior" ] || [ "$prior" \< "$notif_updated" ]; then
                 # Author-reason PR notifications on a PR that already has a
                 # maintainer-waiting comment are Codecov/Greptile re-unreads,
@@ -2789,6 +2796,13 @@ def notification_priority:
                 local _subj_type _notif_reason _actor_class="" _last_commenter="" _comment_kind=""
                 _subj_type=$(echo "$item" | jq -r '.subject_type // ""')
                 _notif_reason=$(echo "$item" | jq -r '.detail // ""')
+                if [ "$_subj_type" = "Commit" ] \
+                        && notification_commit_is_noise "$repo" \
+                            "$(echo "$item" | jq -r '.subject_id // ""')" \
+                            "$_notif_reason" "$prior" "$notif_updated"; then
+                    printf '%s' "$notif_updated" > "$state_file"
+                    continue
+                fi
                 if [ "$_subj_type" = "PullRequest" ] \
                         && [ "$_notif_reason" = "author" ] \
                         && [ "$number" -gt 0 ] 2>/dev/null \
@@ -2810,7 +2824,7 @@ def notification_priority:
                         && [ "$number" -gt 0 ] 2>/dev/null \
                         && notification_subject_is_closed "$repo" "$number"; then
                     printf '%s' "$notif_updated" > "$state_file"
-                    [ "$number" -gt 0 ] 2>/dev/null && printf '%s#%s' "$repo" "$number" > "$map_file"
+                    write_notif_map "$map_file" "$repo" "$number"
                     continue
                 fi
                 # `comment` on a closed thread whose latest actor is bot/self:
@@ -2892,10 +2906,10 @@ def notification_priority:
                             id: (.id | tostring),
                             updated_at: (.updated_at | tostring)
                         }
-                        | del(.id, .updated_at, .subject_type, .latest_comment_url)
+                        | del(.id, .updated_at, .subject_type, .subject_id, .latest_comment_url)
                         | .detail = $detail'
                     printf '%s' "$notif_updated" > "$state_file"
-                    [ "$number" -gt 0 ] 2>/dev/null && printf '%s#%s' "$repo" "$number" > "$map_file"
+                    write_notif_map "$map_file" "$repo" "$number"
                 fi
             fi
         done
@@ -2903,7 +2917,7 @@ def notification_priority:
         # Count new notifications and create state files (process substitution avoids subshell)
         local new_count=0
         while IFS= read -r line; do
-            local notif_id notif_updated state_file map_file prior repo number notif_reason notif_subject_type
+            local notif_id notif_updated state_file map_file prior repo number notif_reason notif_subject_type notif_subject_id
             notif_id=${line%%$'\t'*}
             remaining=${line#*$'\t'}
             notif_updated=${remaining%%$'\t'*}
@@ -2913,7 +2927,9 @@ def notification_priority:
             number=${remaining%%$'\t'*}
             remaining=${remaining#*$'\t'}
             notif_reason=${remaining%%$'\t'*}
-            notif_subject_type=${remaining#*$'\t'}
+            remaining=${remaining#*$'\t'}
+            notif_subject_type=${remaining%%$'\t'*}
+            notif_subject_id=${remaining#*$'\t'}
             state_file="$STATE_DIR/notif-${notif_id}.state"
             map_file="$STATE_DIR/notif-${notif_id}.map"
             prior=""
@@ -2925,10 +2941,15 @@ def notification_priority:
             # count as new activity.
             if [ -z "$prior" ] && [ "$_notif_state_established" -eq 0 ]; then
                 printf '%s' "$notif_updated" > "$state_file"
-                [ "$number" -gt 0 ] 2>/dev/null && printf '%s#%s' "$repo" "$number" > "$map_file"
+                write_notif_map "$map_file" "$repo" "$number"
             elif [ -z "$prior" ] || [ "$prior" \< "$notif_updated" ]; then
                 printf '%s' "$notif_updated" > "$state_file"
-                [ "$number" -gt 0 ] 2>/dev/null && printf '%s#%s' "$repo" "$number" > "$map_file"
+                write_notif_map "$map_file" "$repo" "$number"
+                if [ "$notif_subject_type" = "Commit" ] \
+                        && notification_commit_is_noise "$repo" "$notif_subject_id" \
+                            "$notif_reason" "$prior" "$notif_updated"; then
+                    continue
+                fi
                 # Mirror the jsonl branch's drop-only staleness filter: a
                 # mention/author notification on a closed/merged thread has
                 # nothing actionable — suppress it without counting it as new
@@ -2966,12 +2987,15 @@ def notification_priority:
                 fi
                 new_count=$((new_count + 1))
             fi
-        done < <(echo "$notifs" | jq -r '"\(.id)\t\(.updated_at)\t\(.repository.full_name)\t\(.subject.url // "" | split("/") | last | tonumber? // 0)\t\(.reason // "")\t\(.subject.type // "")"' 2>/dev/null)
+        done < <(echo "$notifs" | jq -r '"\(.id)\t\(.updated_at)\t\(.repository.full_name)\t\(.subject.url // "" | split("/") | last | tonumber? // 0)\t\(.reason // "")\t\(.subject.type // "")\t\(.subject.url // "" | split("/") | last // "")"' 2>/dev/null)
         echo "$new_count"
     fi
 }
 
 # --- Main ---
+
+# shellcheck source=activity-gate-exit.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-exit.sh"
 
 # Deduplicate repos (EXTRA_REPOS may overlap with org repos)
 all_repos=$(discover_repos | sort -u)
@@ -2981,7 +3005,6 @@ all_items=""
 # are repo-prefixed, no cross-repo contention). Collect output via temp files.
 # Cap concurrency at 8 to avoid GitHub API rate limits.
 PARALLEL_TMPDIR=$(mktemp -d)
-trap 'rm -rf "$PARALLEL_TMPDIR"' EXIT
 MAX_PARALLEL=8
 running=0
 
@@ -3087,6 +3110,7 @@ fi
 
 # Trim trailing newlines and check if we found anything
 all_items=$(echo "$all_items" | sed '/^$/d')
+_scan_finished=1
 
 if [ -n "$all_items" ]; then
     if [ "$FORMAT" = "markdown" ]; then
