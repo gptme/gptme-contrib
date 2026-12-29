@@ -10,6 +10,7 @@ N. The ``errors_out`` parameter lets callers detect this case.
 import subprocess
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from gptodo.cli import cli
@@ -285,3 +286,55 @@ def test_load_tasks_single_file_readme_is_not_a_task(tmp_path: Path) -> None:
     assert load_tasks(tmp_path, single_file=tmp_path / "README.md", errors_out=errors) == []
     assert errors == []
     assert [t.name for t in load_tasks(tmp_path, single_file=tmp_path / "real.md")] == ["real"]
+
+
+@pytest.mark.parametrize("name", ["readme.md", "Readme.md", "README.MD"])
+@pytest.mark.parametrize("text", ["# notes\n", "---\ntitle: Tasks\n---\nstate: of things\n"])
+def test_readme_is_not_a_task_in_any_casing(
+    tmp_path: Path, monkeypatch, name: str, text: str
+) -> None:
+    """gptme/gptme-contrib#3807 review: only the exact name README.md was skipped."""
+    from gptodo.hints import has_task_files  # noqa: PLC0415
+    from gptodo.utils import _LazyArchiveTasks  # noqa: PLC0415
+
+    tasks_dir = tmp_path / "tasks"
+    archive = tasks_dir / "archive"
+    archive.mkdir(parents=True)
+    readme = tasks_dir / name
+    readme.write_text(text)
+    (archive / name).write_text("# archive notes\n")
+    assert not has_task_files(tasks_dir)
+    assert load_tasks(tasks_dir, recursive=True) == []
+    assert load_tasks(tasks_dir, single_file=readme) == []
+    assert not _LazyArchiveTasks({}, archive).has_archived(readme.stem)
+
+    (tasks_dir / "valid.md").write_text(VALID_TASK)
+    monkeypatch.chdir(tmp_path)
+    for argv in (["ready"], ["lint"], ["lint", f"tasks/{name}"]):
+        result = CliRunner().invoke(cli, argv)
+        assert result.exit_code == 0, (argv, result.output)
+        assert "readme" not in result.output.lower(), (argv, result.output)
+
+
+def test_a_dependency_on_a_readme_does_not_exist(tmp_path: Path) -> None:
+    """gptme/gptme-contrib#4127 review: the hint sent people to a lint that skips it."""
+    from gptodo.hints import _missing_dependency  # noqa: PLC0415
+
+    (tmp_path / "readme.md").write_text("# notes\n")
+    (tmp_path / "broken.md").write_text("no frontmatter\n")
+    assert "does not exist" in _missing_dependency("readme", tmp_path)
+    assert "could not be read" in _missing_dependency("broken", tmp_path)
+
+
+def test_a_task_titled_readme_stays_a_task(tmp_path: Path, monkeypatch) -> None:
+    """gptme/gptme-contrib#4127 review: `gptodo add README` writes tasks/readme.md."""
+    (tmp_path / "tasks").mkdir()
+    monkeypatch.chdir(tmp_path)
+    added = CliRunner().invoke(cli, ["add", "README", "--state", "todo"])
+    assert added.exit_code == 0, added.output
+    assert (tmp_path / "tasks" / "readme.md").is_file()
+
+    ready = CliRunner().invoke(cli, ["ready"])
+    assert ready.exit_code == 0, ready.output
+    assert "No tasks found" not in ready.output, ready.output
+    assert "readme" in ready.output.replace(str(tmp_path), ""), ready.output

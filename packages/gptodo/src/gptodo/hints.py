@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from gptodo.utils import (
+    CONFIGS,
     TaskInfo,
     _terminal_at_head,
     task_has_waiting_blocker,
@@ -77,7 +78,7 @@ def print_nothing_ready(
 
 def has_task_files(tasks_dir: Path) -> bool:
     """Whether *tasks_dir* holds a file that is meant to be a task, readable or not."""
-    return any(p.name != "README.md" for p in tasks_dir.glob("*.md"))
+    return any(not CONFIGS["tasks"].is_special(p) for p in tasks_dir.glob("*.md"))
 
 
 def print_no_tasks(console: Console, *tasks_dirs: Path) -> None:
@@ -97,7 +98,8 @@ def print_no_tasks(console: Console, *tasks_dirs: Path) -> None:
 def _missing_dependency(dep: str, tasks_dir: Path) -> str:
     """Why the loader does not know *dep*: no such file, or one it cannot read."""
     file = f"{glob.escape(dep.rpartition(':')[2])}.md"  # store:id with GPTODO_TASKS_PATH
-    if any(tasks_dir.glob(file)) or any(tasks_dir.glob(f"archive/**/{file}")):
+    found = [*tasks_dir.glob(file), *tasks_dir.glob(f"archive/**/{file}")]
+    if any(not CONFIGS["tasks"].is_special(p) for p in found):
         return f"{dep} could not be read (run: gptodo lint)"
     return f"{dep} does not exist (renamed or deleted?)"
 
@@ -129,7 +131,7 @@ def not_found_detail(task_id: str, tasks_dir: Path) -> str:
     """What to add to "not found": the file cannot be read, or the id was a title."""
     name = Path(task_id).name.removesuffix(".md")
     file = tasks_dir / f"{name}.md"
-    if file.is_file() and file.name != "README.md":  # a README is not a task
+    if file.is_file() and not CONFIGS["tasks"].is_special(file):  # a README is not a task
         return f" ({file} exists but could not be read; run: gptodo lint)"
     # A title may contain "/". Older ids dropped accented letters: "k-p-mj-lk".
     for slug in (title_slug(task_id), title_slug(name), _ascii_slug(task_id, 50)):

@@ -182,3 +182,34 @@ def test_timeout_is_bounded_when_a_detached_process_holds_the_pipe(tmp_path):
         )
     assert time.monotonic() - start < 30
     assert e.value.stdout == "partial\n"
+
+
+def test_sigterm_between_the_timeout_and_the_hold_still_kills(workspace):
+    """gptme/gptme-contrib#3812 review: that SIGTERM skipped the kill altogether."""
+    agent = "touch started; ( sleep 4; touch late-edit ) & wait\n"
+    code = (
+        "import os, signal, sys; from contextlib import contextmanager\n"
+        "from pathlib import Path\n"
+        "from gptme_runloops.utils import execution as e\n"
+        "original = e._sigterm_raises\n"
+        "@contextmanager\n"
+        "def signal_first():\n"
+        "    with original() as hold:\n"
+        "        def late_hold():\n"
+        "            if not sent:\n"
+        "                sent.append(1)\n"
+        "                os.kill(os.getpid(), signal.SIGTERM)\n"
+        "            hold()\n"
+        "        sent = []\n"
+        "        yield late_hold\n"
+        "e._sigterm_raises = signal_first\n"
+        "e.run_captured(['bash', '-c', sys.argv[2]], cwd=Path(sys.argv[1]),"
+        " env=dict(os.environ), timeout=1)\n"
+    )
+    loop = subprocess.run(
+        [sys.executable, "-c", code, str(workspace), agent], timeout=20
+    )
+    assert loop.returncode == -signal.SIGTERM
+    assert (workspace / "started").exists()
+    time.sleep(4)
+    assert not (workspace / "late-edit").exists(), "the timed-out agent kept running"
