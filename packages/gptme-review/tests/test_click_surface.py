@@ -456,6 +456,20 @@ def test_context_quotes_alone_do_not_make_a_help_edit_new() -> None:
         ['-"""', ' @click.option("--secret", help="a")', " def hidden(): pass"],
         # Single quotes work the same way.
         ["-'''", ' @click.command("stats")', " def stats(): pass", "-'''"],
+        # Even triple-quote counts on unclear changed lines can still unquote a command.
+        [
+            '-s = \'"""\' + """',
+            ' @click.command("stats")',
+            " def stats(): pass",
+            '-""" + \'"""\'',
+        ],
+        # Both quote kinds on a changed line can also open/close with even total count.
+        [
+            "-\"\"\" '''",
+            ' @click.command("stats")',
+            " def stats(): pass",
+            "-\"\"\" '''",
+        ],
     ],
 )
 def test_unquoting_a_context_decorator_is_new(lines: list[str]) -> None:

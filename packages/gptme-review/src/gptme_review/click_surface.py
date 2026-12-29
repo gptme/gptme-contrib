@@ -179,8 +179,13 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
     cut_off = sum(map(_moves_a_string_end, lines)) % 2 == 1
     both_kinds = ambiguous or cut_off
     string_moved = both_kinds
-    # Ambiguity alone doesn't show a string moved, so it can't expose a decorator.
-    quote_edited = cut_off
+    # Ambiguity from context alone doesn't show a string moved, but an unclear
+    # or mixed-quote changed line may have moved a string end with even count.
+    quote_edited = cut_off or any(
+        line[:1] in ("+", "-")
+        and (_quotes_are_unclear(line) or ('"""' in line and "'''" in line))
+        for line in lines
+    )
     run_string_ends = 0
     removed: list[_Decorator] = []
     added: list[_Decorator] = []
