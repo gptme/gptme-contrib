@@ -31,6 +31,7 @@ from gptme_review.core import (
     check_status_is_green,
     is_review_only_blocker,
 )
+from gptme_review.disposition_evidence import disposition_evidence_error
 from gptme_review.logins import author_matches, bare_login
 from gptme_review.marker_store import last_state_marker
 from gptme_review.round_cap import adjudication_spent
@@ -462,11 +463,12 @@ def marker_findings_non_blocking(marker: Mapping[str, object]) -> bool:
     if not isinstance(dispositions, dict):
         dispositions = {}
 
-    def _disposition(fp: object) -> str | None:
+    def _disposition(fp: object, severity: object) -> dict | None:
         entry = dispositions.get(fp) if isinstance(fp, str) else None
-        if isinstance(entry, dict):
-            reason = entry.get("reason")
-            return str(reason) if reason else None
+        if isinstance(entry, dict) and not disposition_evidence_error(
+            entry, str(severity) if severity is not None else None
+        ):
+            return entry
         return None
 
     return not blocking_shortfall(
@@ -477,7 +479,7 @@ def marker_findings_non_blocking(marker: Mapping[str, object]) -> bool:
                 "isResolved": False,
                 "replied": False,
                 "superseded": False,
-                "disposition": _disposition(finding.get("fp")),
+                "disposition": _disposition(finding.get("fp"), finding.get("severity")),
                 "non_blocking": finding.get("non_blocking") is True,
             }
             for finding in findings

@@ -535,7 +535,16 @@ class ProjectMonitoringRun(BaseRunLoop):
             # would treat `"fp": null` as settled.
             if not isinstance(fp, str) or not fp:
                 return True
-            if not isinstance(dispositions.get(fp), dict):
+            stamp = dispositions.get(fp)
+            if not isinstance(stamp, dict):
+                return True
+            # The review package is optional in standalone runloops installs.
+            # Missing validation means outstanding work, never settled work.
+            try:
+                from gptme_review.disposition_evidence import disposition_evidence_error
+            except ImportError:
+                return True
+            if disposition_evidence_error(stamp, finding.get("severity")):
                 return True
         return False
 

@@ -43,7 +43,7 @@ def test_sweep_requires_p2_disposition_but_keeps_explicit_demotion(
     assert sweep.marker_findings_non_blocking(marker) is (
         severity == "P2" and non_blocking
     )
-    marker["dispositions"] = {"finding": {"reason": "fixed"}}
+    marker["dispositions"] = {"finding": {"reason": "accepted-tradeoff"}}
     assert sweep.marker_findings_non_blocking(marker)
 
 

@@ -27,7 +27,7 @@ def _finding_comment(cid, fp, *, in_reply_to_id=None, login="alice-agent"):
         "body": (
             "<!-- alice-ai-review-finding -->\n"
             f"<!-- alice-ai-review-fp {json.dumps({'fp': fp})} -->\n"
-            "**P1** — something"
+            "**P2** — something"
         ),
     }
 

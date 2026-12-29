@@ -93,6 +93,7 @@ from gptme_review.core import (
     suppression_entry,
 )
 from gptme_review.demotions import demoted_thread_identities
+from gptme_review.disposition_evidence import FixVerifier, disposition_evidence_error
 from gptme_review.disposition_race import dispositions_only_change
 from gptme_review.disposition_reply import thread_rejects_finding
 from gptme_review.disposition_stamps import collect_dispositions, disposition_after
@@ -1566,6 +1567,11 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
     )
     posted_at = _comment_posting_heads(comments)
     posted_when = _comment_posting_times(comments)
+    severities = {
+        c.get("id"): finding_severity_from_body(str(c.get("body") or ""))
+        for c in comments
+        if c.get("id") in ours
+    }
     out: list[dict] = []
     for cid, entry in ours.items():
         if not thread_rejects_finding(
@@ -1573,6 +1579,7 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
             str(entry["fp"]),
             stamp_re=_disposition_re(),
             is_rejection=is_rejection,
+            severity=severities.get(cid),
         ):
             continue
         dismissed = {**entry, "why": "dismissed"}
@@ -1956,7 +1963,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
           isOutdated
           comments(first: 1) {
             totalCount
-            nodes { databaseId author { login __typename } body }
+            nodes { databaseId author { login __typename } body originalCommit { oid } }
           }
         }
       }
@@ -1978,7 +1985,7 @@ query($owner: String!, $name: String!, $number: Int!, $last: Int!) {
           isOutdated
           comments(first: 1) {
             totalCount
-            nodes { databaseId author { login __typename } body }
+            nodes { databaseId author { login __typename } body originalCommit { oid } }
           }
         }
       }
@@ -2001,6 +2008,7 @@ def _thread_node_to_dict(node: dict) -> dict:
     return {
         "id": str(node["id"]),
         "root_comment_id": root.get("databaseId"),
+        "original_commit_id": (root.get("originalCommit") or {}).get("oid"),
         "isResolved": bool(node.get("isResolved")),
         "isOutdated": bool(node.get("isOutdated")),
         "author": str((root.get("author") or {}).get("login") or ""),
@@ -2484,6 +2492,7 @@ def build_disposition_rows(
     non_blocking_findings: Sequence[Mapping[str, object]] = (),
     finding_comment_ids: Mapping[str, object] | None = None,
     completed_at: object = None,
+    verify_fix: FixVerifier | None = None,
 ) -> list[dict]:
     """One row per our own finding thread, current head or not.
 
@@ -2583,6 +2592,16 @@ def build_disposition_rows(
             "superseded": superseded,
             "retired_unchanged": bool(fp in auto_resolved and not outdated),
             "disposition": disp,
+            "disposition_error": (
+                disposition_evidence_error(
+                    disp,
+                    severity,
+                    verify_fix=verify_fix,
+                    reviewed_sha=str(t.get("original_commit_id") or ""),
+                )
+                if disp
+                else None
+            ),
             "non_blocking": fp in non_blocking_fps,
         }
         shortfalls = blocking_shortfall([row], block_p2=True)
@@ -2644,6 +2663,11 @@ def build_disposition_rows(
             "unanchored": True,
             "non_blocking": fp in non_blocking_fps,
         }
+        unanchored_disp = row["disposition"]
+        if isinstance(unanchored_disp, Mapping):
+            row["disposition_error"] = disposition_evidence_error(
+                unanchored_disp, str(row["severity"]), verify_fix=verify_fix
+            )
         seen_by_fp.setdefault(fp, []).append(row)
         shortfalls = blocking_shortfall([row], block_p2=True)
         row["blocking"] = bool(shortfalls)

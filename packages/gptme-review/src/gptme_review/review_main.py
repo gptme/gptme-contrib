@@ -1225,16 +1225,27 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
         e for e in (state.get("suppressed") or []) if isinstance(e, dict)
     ]
     review_comments = _io.fetch_review_comments(args.repo, args.number)
-    suppressed, added = merge_suppressions(
-        suppressed,
-        _io.dismissed_findings(
-            args.repo,
-            args.number,
-            threads=threads,
-            auto_resolved=auto_resolved,
-            comments=review_comments,
-        ),
+    live_dismissals = _io.dismissed_findings(
+        args.repo,
+        args.number,
+        threads=threads,
+        auto_resolved=auto_resolved,
+        comments=review_comments,
     )
+    # Historical rejection stamps are claims too. Do not let a carried
+    # suppression hide a fresh P0/P1 after its live reply stopped qualifying.
+    live_rejections = {
+        e.get("fp") for e in live_dismissals if e.get("why") == "dismissed"
+    }
+    high_fps = {f.get("fp") for f in findings if f.get("severity") in ("P0", "P1")}
+    suppressed = [
+        e
+        for e in suppressed
+        if e.get("why") != "dismissed"
+        or e.get("fp") not in high_fps
+        or e.get("fp") in live_rejections
+    ]
+    suppressed, added = merge_suppressions(suppressed, live_dismissals)
     for entry in added:
         print(
             f"  suppressing {entry.get('why') or 'dismissed'} finding "

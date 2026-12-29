@@ -24,7 +24,13 @@ def _disposition_thread(w, fp: str, *, outdated: bool | None) -> dict:
         f'{prefix}{{"fp": "{fp}", "file": "billing.py", "line": 42}} -->\n'
         "\U0001f6d1 **P1** — a cancel before the final usage chunk bills only visible output"
     )
-    thread = {"id": f"PRRT_{fp}", "isResolved": True, "replyCount": 0, "body": body}
+    thread = {
+        "id": f"PRRT_{fp}",
+        "isResolved": True,
+        "replyCount": 0,
+        "body": body,
+        "original_commit_id": "c" * 40,
+    }
     if outdated is not None:
         thread["isOutdated"] = outdated
     return thread
@@ -142,6 +148,7 @@ def test_marker_own_outdated_resolved_thread_covers_its_finding(
             {fp: published_root} if published_root is not None else {}
         ),
         completed_at="2026-12-20T00:00:00Z",
+        verify_fix=lambda sha, reviewed: True,
     )
     unanchored = [r for r in rows if r.get("unanchored")]
     assert bool(unanchored) is (not covered)
@@ -165,7 +172,14 @@ def test_own_thread_requires_its_own_disposition_stamp(alice_io, stamp_root):
             "author_association": "OWNER",
             "created_at": "2026-12-20T01:00:00Z",
             "body": "<!-- alice-ai-review-disposition "
-            + json.dumps({"fp": fp, "reason": "fixed", "root_comment_id": own_root})
+            + json.dumps(
+                {
+                    "fp": fp,
+                    "reason": "fixed",
+                    "sha": "abcdef1",
+                    "root_comment_id": own_root,
+                }
+            )
             + " -->",
         }
     ]
@@ -176,6 +190,7 @@ def test_own_thread_requires_its_own_disposition_stamp(alice_io, stamp_root):
         [{"fp": fp, "severity": "P1"}],
         finding_comment_ids={fp: own_root},
         completed_at="2026-12-20T00:00:00Z",
+        verify_fix=lambda sha, reviewed: True,
     )
     covered = stamp_root == own_root
     assert bool([row for row in rows if row.get("unanchored")]) is (not covered)
@@ -205,6 +220,7 @@ def test_own_disposition_survives_later_colliding_stamp(alice_io, roots):
         [{"fp": fp, "severity": "P1"}],
         finding_comment_ids={fp: 4990253174},
         completed_at="2026-12-20T00:00:00Z",
+        verify_fix=lambda sha, reviewed: True,
     )
     assert not any(row.get("unanchored") for row in rows)
     assert rows[0]["disposition"]["sha"] == "4990253174"
@@ -266,7 +282,7 @@ def test_own_outdated_thread_requires_post_marker_rest_timestamp(
             "created_at": reply_at,
             # A payload timestamp cannot substitute for REST provenance.
             "body": '<!-- alice-ai-review-disposition {"fp":"abc123","reason":"fixed",'
-            '"created_at":"2099-01-01T00:00:00Z"} -->',
+            '"sha":"abcdef1","created_at":"2099-01-01T00:00:00Z"} -->',
         }
     ]
     rows = w.build_disposition_rows(
@@ -275,6 +291,7 @@ def test_own_outdated_thread_requires_post_marker_rest_timestamp(
         [{"fp": "abc123", "severity": "P1"}],
         finding_comment_ids={"abc123": 11},
         completed_at=completed_at,
+        verify_fix=lambda sha, reviewed: True,
     )
     assert bool([row for row in rows if row.get("unanchored")]) is (not covered)
     assert core.disposition_verdict(rows).startswith("Safe" if covered else "Not safe")

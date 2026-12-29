@@ -59,14 +59,35 @@ def blocking_shortfall(
             )
         ):
             continue
-        if row.get("disposition") or row.get("superseded"):
+        if row.get("superseded"):
             continue
-        if row.get("isResolved") and bool(row.get("replied")):
+        if row.get("disposition_error"):
+            shortfalls.append(
+                {
+                    "fp": str(row.get("fp") or ""),
+                    "severity": severity,
+                    "reason": str(row["disposition_error"]),
+                }
+            )
+            continue
+        if row.get("disposition"):
+            continue
+        if (
+            severity not in (None, "P0", "P1")
+            and row.get("isResolved")
+            and bool(row.get("replied"))
+        ):
             continue
         label = (
             f"{severity} finding" if severity else "finding with unreadable severity"
         )
-        if not row.get("isResolved"):
+        if (
+            row.get("isResolved")
+            and row.get("replied")
+            and severity in (None, "P0", "P1")
+        ):
+            reason = f"{label} has no verified disposition"
+        elif not row.get("isResolved"):
             reason = f"{label} is not resolved"
         elif row.get("retired_unchanged"):
             reason = (

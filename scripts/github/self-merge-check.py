@@ -139,7 +139,7 @@ from fnmatch import fnmatchcase
 from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Collection, Iterator, Sequence, cast
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Sequence, cast
 
 _REVIEW_PKG_SRC = (
     Path(__file__).resolve().parents[2] / "packages" / "gptme-review" / "src"
@@ -897,6 +897,7 @@ def _fetch_greptile_review_data(
                     nodes {{
                       author {{ __typename login }}
                       createdAt
+                      originalCommit {{ oid }}
                       body
                     }}
                   }}
@@ -1306,6 +1307,43 @@ def _ai_review_thread_disposed_fp(
     return False
 
 
+def _ai_review_disposition_evidence(
+    thread: dict[str, Any],
+    fp: str,
+    severity: str | None,
+    actor_login: str | None,
+    verify_fix: Callable[[str, str], bool] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Recheck stamped claims even when the thread is resolved and replied to."""
+    nodes = (thread.get("comments") or {}).get("nodes") or []
+    allowed = actor_login or (
+        (nodes[0].get("author") or {}).get("login") if nodes else None
+    )
+    error = None
+    latest = None
+    evidence = _load_review_module("disposition_evidence")
+    for node in nodes[1:]:
+        if (node.get("author") or {}).get("login") != allowed:
+            continue
+        for raw in _AI_REVIEW_DISPOSITION_FP_RE.findall(str(node.get("body") or "")):
+            try:
+                stamp = json.loads(raw)
+            except json.JSONDecodeError:
+                error = "unreadable disposition evidence"
+                continue
+            if isinstance(stamp, dict) and stamp.get("fp") == fp:
+                latest = stamp
+                error = evidence.disposition_evidence_error(
+                    stamp,
+                    severity,
+                    verify_fix=verify_fix,
+                    reviewed_sha=str(
+                        (nodes[0].get("originalCommit") or {}).get("oid") or ""
+                    ),
+                )
+    return latest, error
+
+
 def _ai_review_fp_from_body(body: str) -> str | None:
     """The finding fingerprint named in a thread body, if readable.
 
@@ -1397,6 +1435,7 @@ def _ai_review_disposition_shortfall(
     actor_login: str | None = None,
     head_sha: str = "",
     marker_current: bool = False,
+    verify_fix: Callable[[str, str], bool] | None = None,
 ) -> str | None:
     """Why the AI-review path should not satisfy the gate, or None if it may.
 
@@ -1557,6 +1596,9 @@ def _ai_review_disposition_shortfall(
             replied = _ai_review_thread_disposed_fp(
                 thread, fp, disposition_author=actor_login
             )
+        stamp, evidence_error = _ai_review_disposition_evidence(
+            thread, fp or "", severity, actor_login, verify_fix
+        )
         policy_rows.append(
             {
                 "fp": fp or "",
@@ -1570,7 +1612,8 @@ def _ai_review_disposition_shortfall(
                 "retired_unchanged": bool(
                     fp and fp in auto_resolved and not superseded
                 ),
-                "disposition": None,
+                "disposition": stamp if thread.get("isResolved") else None,
+                "disposition_error": evidence_error,
             }
         )
         if (
@@ -1982,6 +2025,10 @@ def fetch_ai_review_status(
     if not _ai_review_enabled():
         return {"accepted": False, "detail": None, "refusal": "disabled"}
 
+    verify_fix = _load_review_module("disposition_evidence").github_fix_verifier(
+        repo, pr_number, head_sha
+    )
+
     if isinstance(marker_result, _MarkerUnset):
         # Use the checked variant so a failed API call (timeout, rate limit,
         # 5xx) is reported as a distinct detail rather than silently collapsing
@@ -2022,6 +2069,7 @@ def fetch_ai_review_status(
             actor_login=actor_login,
             head_sha=head_sha,
             marker_current=marker_current,
+            verify_fix=verify_fix,
         )
         if disposition:
             return {
@@ -2103,6 +2151,7 @@ def fetch_ai_review_status(
         actor_login=actor_login,
         head_sha=head_sha,
         marker_current=marker_current,
+        verify_fix=verify_fix,
     )
     if disposition:
         return {

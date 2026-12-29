@@ -41,6 +41,7 @@ def thread_rejects_finding(
     *,
     stamp_re: re.Pattern[str],
     is_rejection: Callable[[str], bool],
+    severity: str | None = None,
 ) -> bool:
     """Whether a finding thread's replies, oldest first, leave it rejected.
 
@@ -55,7 +56,9 @@ def thread_rejects_finding(
         reason = stamp.get("reason")
         if reason in _DISPOSITION_REASONS:
             if reason != "other":  # no decision: keep what was decided before
-                rejected = reason in _SUPPRESSING_REASONS
-        elif is_rejection(stamp_re.sub("", body)):
+                rejected = reason in _SUPPRESSING_REASONS and not (
+                    reason == "rejected" and severity in ("P0", "P1")
+                )
+        elif severity not in ("P0", "P1") and is_rejection(stamp_re.sub("", body)):
             rejected = True
     return rejected

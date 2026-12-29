@@ -516,7 +516,7 @@ def test_complete_single_pass_still_needs_its_findings_disposed() -> None:
 
     disposed = {
         **marker,
-        "dispositions": {"af42d2177065": {"reason": "fixed in abc123"}},
+        "dispositions": {"af42d2177065": {"reason": "accepted-tradeoff"}},
     }
     assert self_merge_eligible_from_marker(disposed) is True
 
@@ -662,7 +662,7 @@ def test_p2_only_marker_requires_disposition() -> None:
         "dispositions": {},
     }
     assert marker_findings_non_blocking(marker) is False
-    marker["dispositions"] = {"a": {"reason": "accepted tradeoff"}}
+    marker["dispositions"] = {"a": {"reason": "accepted-tradeoff"}}
     assert marker_findings_non_blocking(marker) is True
     assert had_findings({"score": 4}) is True
     assert had_findings({"score": 5, "history": [{"findings": 0}]}) is False
@@ -674,7 +674,7 @@ def test_self_merge_preflight_requires_answered_consensus() -> None:
         "consensus": {"requested": 2, "answered": 2, "min_agreement": 2},
     }
     assert self_merge_eligible_from_marker(marker) is False
-    marker["dispositions"] = {"a": {"reason": "fixed"}}
+    marker["dispositions"] = {"a": {"reason": "accepted-tradeoff"}}
     assert self_merge_eligible_from_marker(marker) is True
     assert (
         self_merge_eligible_from_marker({"findings": [{"fp": "a", "severity": "P2"}]})
@@ -990,7 +990,9 @@ def test_only_disposed_or_demoted_p2_allows_same_head_upgrade(
                         "findings": [
                             {"fp": "x", "severity": "P2", "non_blocking": demoted}
                         ],
-                        "dispositions": {"x": {"reason": "fixed"}} if disposed else {},
+                        "dispositions": {"x": {"reason": "accepted-tradeoff"}}
+                        if disposed
+                        else {},
                     },
                 )
             ]
@@ -1054,7 +1056,10 @@ def test_hand_resolved_finding_does_not_select_same_head_upgrade(
     assert len(calls) == 2
 
     # The same finding, once stamped, is settled.
-    marker = {"findings": [finding], "dispositions": {"x": {"reason": "fixed"}}}
+    marker = {
+        "findings": [finding],
+        "dispositions": {"x": {"reason": "accepted-tradeoff"}},
+    }
     assert marker_findings_non_blocking(marker) is True
 
 
@@ -1375,7 +1380,9 @@ def test_upgrade_repo_p2_review_waits_for_disposition_and_review_only_blocker(
                         "engine": "llm",
                         "score": 4,
                         "findings": [{"fp": "x", "severity": "P2"}],
-                        "dispositions": {"x": {"reason": "fixed"}} if disposed else {},
+                        "dispositions": {"x": {"reason": "accepted-tradeoff"}}
+                        if disposed
+                        else {},
                     },
                 )
             ]
@@ -1573,7 +1580,7 @@ def test_carried_findings_upgrade_requires_disposition_and_is_not_a_fix_iteratio
         {
             "score": 4,
             "findings": [{"fp": "x", "severity": "P2"}],
-            "dispositions": {"x": {"reason": "fixed"}} if disposed else {},
+            "dispositions": {"x": {"reason": "accepted-tradeoff"}} if disposed else {},
             "consensus": {},
         }
     )

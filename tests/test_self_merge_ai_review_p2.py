@@ -441,7 +441,7 @@ def test_republished_retired_hold_clears_after_explicit_disposition(
     thread["comments"]["nodes"].append(
         {
             "author": {"login": "TimeToBuildBob"},
-            "body": f'Fixed. <!-- bob-ai-review-disposition {{"fp": "{fp}", "reason": "fixed"}} -->',
+            "body": f'Fixed. <!-- bob-ai-review-disposition {{"fp": "{fp}", "reason": "accepted-tradeoff"}} -->',
         }
     )
     marker = _marker(

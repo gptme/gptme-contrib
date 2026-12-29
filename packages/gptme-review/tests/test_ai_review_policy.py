@@ -56,7 +56,10 @@ def test_resolution_requires_reply() -> None:
             "reason": "P1 finding resolved without a reply (not disposed)",
         }
     ]
-    assert blocking_shortfall([_row(isResolved=True, replied=True)]) == []
+    assert (
+        blocking_shortfall([_row(isResolved=True, replied=True)])[0]["reason"]
+        == "P1 finding has no verified disposition"
+    )
 
 
 def test_retired_on_unchanged_lines_names_the_missing_disposition() -> None:
@@ -73,7 +76,14 @@ def test_retired_on_unchanged_lines_names_the_missing_disposition() -> None:
     ]
     assert (
         blocking_shortfall(
-            [_row(isResolved=True, retired_unchanged=True, replied=True)]
+            [
+                _row(
+                    isResolved=True,
+                    retired_unchanged=True,
+                    replied=True,
+                    disposition={"reason": "accepted-tradeoff"},
+                )
+            ]
         )
         == []
     )
@@ -81,7 +91,7 @@ def test_retired_on_unchanged_lines_names_the_missing_disposition() -> None:
 
 
 def test_explicit_disposition_or_supersession_clears() -> None:
-    assert blocking_shortfall([_row(disposition={"reason": "rejected"})]) == []
+    assert blocking_shortfall([_row(disposition={"reason": "accepted-tradeoff"})]) == []
     assert blocking_shortfall([_row(superseded=True)]) == []
 
 

@@ -665,7 +665,9 @@ def render_disposition_table(rows: Sequence[FindingRow]) -> str:
         sev = str(r.get("severity") or "?")
         d = r.get("disposition")
         d = d if isinstance(d, Mapping) else None
-        if d:
+        if r.get("disposition_error"):
+            state = "unverified: " + str(r["disposition_error"])
+        elif d:
             reason, sha = d.get("reason"), d.get("sha")
             if reason == "fixed" and sha:
                 state = f"fixed in `{sha}`"

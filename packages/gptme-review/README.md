@@ -156,14 +156,35 @@ to upgrade its review evidence. Disposed or explicitly demoted findings can
 still receive an evidence upgrade under the existing policy; a changed head
 or explicit review request remains independently eligible.
 
-"Disposed" here means stamped. For non-demoted findings, the sweep reads the
+"Disposed" here means stamped and supported by read-time evidence. For non-demoted findings, the sweep reads the
 marker's `dispositions` map, and only a stamped disposition reply writes an entry
-there. A non-demoted finding thread replied to and resolved by hand still passes
+there. A non-demoted P2 finding thread replied to and resolved by hand still passes
 the self-merge gate's thread rule, but the sweep does not count it as settled, so an unchanged
 head is not picked for a same-head evidence upgrade. To make it count, have the
 host stamp a disposition reply into the marker, or ask for a review explicitly
 (gptme/gptme-contrib#2961). This package ships no stamping command; Bob's
 deployment uses its own `ai-review-dispose.py`, which is not in this repo.
+
+`disposition_evidence` supplies the common checks. A `fixed` stamp must name
+a uniquely resolved commit on the actual PR head repository's current ancestry,
+strictly after the finding's original reviewed commit. Both comparisons use
+full commit ids and checked merge bases. Unknown or ambiguous ids, a moved
+head, off-branch history, missing review provenance and failed API reads leave
+the claim unsettled. The default transport bypasses a host `gh` cache only for
+the evidence subprocesses; memoization lasts one evaluation.
+
+A P0/P1 rejection argument is retained as counter-evidence, but does not by
+itself establish that the finding is false. These claims are not suppressions,
+and a resolved P0/P1 thread with an arbitrary reply is not a verified disposition.
+`accepted-tradeoff` and `wontfix` remain deliberate decisions under the host's
+existing authority policy; these checks grant no reviewer identity or merge
+authority. Ancestry proves where a commit belongs, not that its code repairs the
+defect. Hosts still need their writer's code checks and independent review.
+
+Marker-only consumers cannot verify commit history from a cached `dispositions`
+map. The sweep and monitoring keep such fixed claims outstanding; readiness
+hosts can recover the own root's immutable review commit with
+`reviewed_commit_from_root` and verify against the exact current head.
 
 `writer.build_disposition_rows` accepts `non_blocking_findings` from the same
 marker being projected, so an omitted demoted thread does not regain a hold

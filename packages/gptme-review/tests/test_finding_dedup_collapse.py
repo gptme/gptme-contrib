@@ -232,7 +232,11 @@ def test_outdated_thread_does_not_capture_new_finding_or_inherit_disposition():
     # Author disposes and resolves the outdated line-110 thread.
     thread_110_disposed = {**thread_110, "isResolved": True, "replyCount": 1}
     dispositions = {
-        entry_110["fp"]: {"fp": entry_110["fp"], "reason": "fixed", "sha": "797a5faa"}
+        entry_110["fp"]: {
+            "fp": entry_110["fp"],
+            "reason": "accepted-tradeoff",
+            "sha": "797a5faa",
+        }
     }
     rows = w.build_disposition_rows(
         [thread_110_disposed], dispositions, state["findings"]
@@ -260,7 +264,9 @@ def test_shared_fingerprint_does_not_inherit_disposition_from_outdated_thread():
             f"⚠️ **P2** — {_CLOUD_1712_OUTBOUND['body']}"
         ),
     }
-    dispositions = {shared_fp: {"fp": shared_fp, "reason": "fixed", "sha": "797a5faa"}}
+    dispositions = {
+        shared_fp: {"fp": shared_fp, "reason": "accepted-tradeoff", "sha": "797a5faa"}
+    }
     # Production shape: the marker's findings carry only fp/severity (no line).
     current_85 = w.build_marker_state(
         head_sha="797a5faa",
@@ -313,7 +319,7 @@ def test_reopened_hold_disposed_on_outdated_thread_stays_covered():
             f"⚠️ **P2** — {_CLOUD_1712_OUTBOUND['body']}"
         ),
     }
-    dispositions = {fp: {"fp": fp, "reason": "fixed", "sha": "797a5faa"}}
+    dispositions = {fp: {"fp": fp, "reason": "accepted-tradeoff", "sha": "797a5faa"}}
     rows = w.build_disposition_rows(
         [thread],
         dispositions,

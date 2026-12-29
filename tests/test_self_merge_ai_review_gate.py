@@ -22,10 +22,17 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from tests.self_merge_disposition_fixtures import (
+    finding_thread,
+    finding_thread_body,
+    foreign_finding_thread,
+)
 
 MODULE_PATH = (
     Path(__file__).resolve().parents[1] / "scripts" / "github" / "self-merge-check.py"
@@ -38,6 +45,9 @@ sys.modules[spec.name] = smc
 spec.loader.exec_module(smc)
 
 AUTHOR = "TimeToBuildBob"
+_finding_thread = partial(finding_thread, smc, AUTHOR)
+_finding_thread_body = partial(finding_thread_body, smc, AUTHOR)
+_foreign_finding_thread = partial(foreign_finding_thread, smc)
 HEAD_SHA = "9af637526840aa11bb22cc33dd44ee55ff667788"
 MARKER_SHA = HEAD_SHA[:12]
 
@@ -1224,25 +1234,6 @@ def test_empty_summary_comment_fetch_is_absence_not_unknown(
 # disposed (resolved), and surviving P2s never block.
 
 
-def _finding_thread(
-    severity: str, *, resolved: bool, total: int, fp: str | None = None
-) -> dict[str, Any]:
-    """One AI finding thread with the reviewer's marker, severity, and replies."""
-    fp_line = f'<!-- bob-ai-review-fp {{"fp": "{fp}"}} -->\n' if fp else ""
-    body = (
-        f"{smc._AI_REVIEW_FINDING_MARKER}\n"
-        f"{fp_line}"
-        f"🛑 **{severity}** — the hash ignores .state"
-    )
-    return {
-        "isResolved": resolved,
-        "comments": {
-            "totalCount": total,
-            "nodes": [{"author": {"login": AUTHOR}, "body": body}],
-        },
-    }
-
-
 def test_open_p0_finding_blocks(gh_comments: Any) -> None:
     """A P0 finding thread that is not resolved hard-blocks, whatever the score."""
     status = _status(
@@ -1415,9 +1406,9 @@ def test_retired_p1_on_unchanged_lines_clears_on_a_disposing_reply(
     thread["comments"]["nodes"].append(
         {
             "author": {"login": AUTHOR},
-            "body": "Fixed in abc1234.\n"
+            "body": "Accepted tradeoff.\n"
             f'<!-- bob-ai-review-disposition {{"fp": "{fp}", '
-            '"reason": "fixed"} -->',
+            '"reason": "accepted-tradeoff"} -->',
         }
     )
     marker = _marker(score=5, findings=[], auto_resolved=[fp])
@@ -1488,22 +1479,6 @@ def test_p0p1_score_with_all_disposed_passes(gh_comments: Any) -> None:
 
 
 # --- fail-closed on unreadable severity, and the recall guard's blind spot ---
-
-
-def _finding_thread_body(
-    severity_text: str, *, fp: str | None = None, resolved: bool, total: int
-) -> dict[str, Any]:
-    """A finding thread whose severity text is written verbatim, so a test can
-    render a malformed / missing severity the way a protocol drift would."""
-    fp_line = f'<!-- bob-ai-review-fp {{"fp": "{fp}"}} -->\n' if fp else ""
-    body = f"{smc._AI_REVIEW_FINDING_MARKER}\n{fp_line}{severity_text}"
-    return {
-        "isResolved": resolved,
-        "comments": {
-            "totalCount": total,
-            "nodes": [{"author": {"login": AUTHOR}, "body": body}],
-        },
-    }
 
 
 def test_finding_without_severity_text_blocks_instead_of_defaulting_to_p2(
@@ -1755,19 +1730,6 @@ def test_scores_below_the_rubric_are_rejected(gh_comments: Any, score: int) -> N
 
 
 # --- finding threads must be OURS, not merely marker-shaped ------------------
-
-
-def _foreign_finding_thread(severity: str, *, author: str) -> dict[str, Any]:
-    """A thread that looks exactly like one of our findings but was written by
-    somebody else — the marker is a label, not a signature."""
-    body = f"{smc._AI_REVIEW_FINDING_MARKER}\n🛑 **{severity}** — forged"
-    return {
-        "isResolved": True,
-        "comments": {
-            "totalCount": 2,
-            "nodes": [{"author": {"login": author}, "body": body}],
-        },
-    }
 
 
 def test_forged_finding_thread_does_not_dispose_a_claimed_p0(
