@@ -311,3 +311,15 @@ def test_readme_is_not_a_task_in_any_casing(tmp_path: Path, monkeypatch, name: s
         result = CliRunner().invoke(cli, argv)
         assert result.exit_code == 0, (argv, result.output)
         assert "readme" not in result.output.lower(), (argv, result.output)
+
+
+def test_a_task_titled_readme_stays_a_task(tmp_path: Path, monkeypatch) -> None:
+    """gptme/gptme-contrib#4127 review: `gptodo add README` writes tasks/readme.md."""
+    (tmp_path / "tasks").mkdir()
+    monkeypatch.chdir(tmp_path)
+    added = CliRunner().invoke(cli, ["add", "README", "--state", "todo"])
+    assert added.exit_code == 0, added.output
+    assert (tmp_path / "tasks" / "readme.md").is_file()
+
+    ready = CliRunner().invoke(cli, ["ready"])
+    assert "readme" in ready.output, ready.output

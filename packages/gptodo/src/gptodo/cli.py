@@ -7680,7 +7680,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
         for p in (
             resolver.resolve_all(task_files) if task_files else sorted(tasks_dir.glob("*.md"))
         )
-        if not CONFIGS["tasks"].is_special(p.name)
+        if not CONFIGS["tasks"].is_special(p)
     ]
 
     if not paths:

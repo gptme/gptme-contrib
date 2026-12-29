@@ -77,12 +77,21 @@ class DirectoryConfig:
     special_files: list[str]
     emoji: str  # Emoji for visual distinction
 
-    def is_special(self, name: str) -> bool:
-        """Whether ``name`` documents or supports the directory, in any casing.
+    def is_special(self, path: Path) -> bool:
+        """Whether ``path`` documents or supports the directory and is no entry in it.
 
-        ``readme.md`` is as little a task as ``README.md``.
+        ``readme.md`` counts like ``README.md``, unless it has frontmatter:
+        ``gptodo add README`` writes a real task to that very name.
         """
-        return name.casefold() in {special.casefold() for special in self.special_files}
+        if path.name in self.special_files:
+            return True
+        if path.name.casefold() not in {special.casefold() for special in self.special_files}:
+            return False
+        try:
+            with path.open(encoding="utf-8", errors="replace") as file:
+                return file.readline().rstrip() != "---"
+        except OSError:
+            return False  # let the loader report it
 
 
 # Deprecated state aliases - these map to their canonical state
@@ -1524,7 +1533,7 @@ def load_tasks(
             logging.error(f"File not found: {single_file}")
             return []
         # An explicit README.md is still not a task (`gptodo check tasks/README.md`)
-        if CONFIGS["tasks"].is_special(single_file.name):
+        if CONFIGS["tasks"].is_special(single_file):
             return []
         files = [single_file]
     else:
@@ -1534,7 +1543,7 @@ def load_tasks(
             f
             for f in tasks_dir.glob(pattern)
             # README.md and friends document the directory; they are not tasks
-            if not CONFIGS["tasks"].is_special(f.name)
+            if not CONFIGS["tasks"].is_special(f)
             and (not recursive or not any(d in f.parts for d in excluded_dirs))
         ]
 
@@ -1928,7 +1937,7 @@ class _LazyArchiveTasks(Dict[str, TaskInfo]):
                 for path in sorted(self._archive_dir.glob("**/*.md"), key=_task_path_order):
                     if any(d in path.parts for d in EXCLUDED_TASK_DIRS) or CONFIGS[
                         "tasks"
-                    ].is_special(path.name):
+                    ].is_special(path):
                         continue
                     # Both modes walk the same sorted order; they differ only in
                     # which duplicate wins.
@@ -2424,7 +2433,7 @@ class StateChecker:
         # Categorize tasks based on state and issues
         for task in tasks:
             # Skip special files
-            if self.config.is_special(task.path.name):
+            if self.config.is_special(task.path):
                 continue
 
             # Categorize based on status
