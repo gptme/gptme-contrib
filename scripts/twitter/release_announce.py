@@ -25,6 +25,8 @@ State file schema (one record per ``"<repo>#<tag>"`` key):
   ``text``                  the words themselves, once one channel has them
   ``picture``               "posted", or why it was left out (only if there was one)
   ``no_post_reason``        why the editor wanted no post (only then)
+  ``summary_refused``       refusal message when release-page summary write was denied; delete this key from the state file to retry
+  ``copy_trouble``          accumulating union of copy-fetch/publish troubles already reported for this release; cleared on a clean run
   ``*_pending_at``          in-flight marker; blocks blind retry until cleared
 
 Bob can only quote a post he authored or is mentioned in, so cross-account
@@ -674,7 +676,10 @@ def _add_summary(args: argparse.Namespace, rel: dict, copy: ReleaseCopy) -> bool
     state = load_state()
     record = state.get(key, {})
     if "summary_refused" in record:
-        print(f"{key}: summary not tried again, refused: {record['summary_refused']}")
+        print(
+            f"{key}: summary not tried again, refused: {record['summary_refused']} "
+            "(delete summary_refused from the state file to retry)"
+        )
         return True
     try:
         added, message = publish_summary(args.repo, rel["tagName"], copy.summary)
