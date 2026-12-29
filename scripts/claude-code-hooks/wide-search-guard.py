@@ -128,18 +128,78 @@ _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _BREAKS = ";&|()`"  # what ends a simple command
 _REDIRECT_RE = re.compile(r"^\d*(?:>>?|<)")
 _HEREDOC_RE = re.compile(
-    r"^(?P<before>.*)<<-?\s*(?P<q>['\"]?)(?P<end>\w+)(?P=q)(?P<after>.*)\n(?P<body>(?:.*\n)*?)\s*(?P=end)$",
+    r"^(?P<before>.*)(?<!<)<<(?!<)-?\s*\\?(?P<q>['\"]?)(?P<end>[\w.+/-]+)(?P=q)"
+    r"(?P<after>.*)\n(?P<body>(?:.*\n)*?)\s*(?P=end)$",
     re.M,
 )
 _BODY = "<<\x02"  # with its number: where a heredoc body was
-# In one pass, so each only counts where it is not inside another: an escaped
-# character, "...", '...', a comment, the end of a line.
-_TEXT_RE = re.compile(
-    r"\\.|\"(?:\\.|[^\"\\])*\"|'[^']*'|(?:^|(?<=[\s;&|(]))#[^\n]*|\n", re.S
+_QUOTED = (
+    "\x03"  # marks quoted text that would otherwise read as an operator or redirection
 )
-_QUOTED = "\x03"  # marks a quoted or escaped "|" and the like as a word
-_LITERAL = "\x01("  # a "$(" in single quotes, which this shell does not run
+_INNER_RE = re.compile(
+    r"\$\x04(\d+)\x04"
+)  # with its number: where a quoted "$(...)" was
 _SECONDS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def _close(text: str, i: int, end: str) -> int:
+    """Where the ``"..."`` or ``(...)`` that *i* is inside of ends. ValueError if it doesn't."""
+    while text[i : i + 1] != end:
+        if i >= len(text):
+            raise ValueError("not closed")
+        if text[i] == "\\":
+            i += 2
+        elif text[i] == "'" and end == ")":
+            i = text.index("'", i + 1) + 1
+        elif text[i] == '"':
+            i = _close(text, i + 1, '"') + 1
+        elif text.startswith("$(", i) or (text[i] == "(" and end == ")"):
+            i = _close(text, text.index("(", i) + 1, ")") + 1
+        else:
+            i += 1
+    return i
+
+
+def _plain(text: str, bodies: list[str]) -> str:
+    """*text* so that ``shlex`` can split it into commands.
+
+    Line ends become ``;`` and comments go. Quoted text that would read as an
+    operator or redirection is marked. A ``$(...)`` in double quotes moves to *bodies*.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        c, start = text[i], i
+        i += 1
+        if c == "\\":
+            i += 1
+            quoted = text[start + 1 : i]
+            out.append(
+                f"'{_QUOTED}{quoted}'" if quoted in set("<>" + _BREAKS) else c + quoted
+            )
+        elif c in "\"'":
+            i = (_close(text, i, c) if c == '"' else text.index(c, i)) + 1
+            quoted = text[start + 1 : i - 1]
+            at = 0
+            while c == '"' and (at := quoted.find("$(", at)) >= 0:
+                if quoted[at - 1 : at] == "\\":
+                    at += 2
+                    continue
+                end = _close(quoted, at + 2, ")")
+                bodies.append(quoted[at + 2 : end])
+                quoted = f"{quoted[:at]}$\x04{len(bodies) - 1}\x04{quoted[end + 1 :]}"
+                at += 1
+            mark = quoted[:1] in ("<", ">") or set(quoted) <= set(_BREAKS)
+            out.append(f"{c}{_QUOTED if mark else ''}{quoted}{c}")
+        elif c == "#" and (not start or text[start - 1] in " \t\n;&|("):
+            i = text.find("\n", i) if "\n" in text[i:] else len(text)
+        elif c == "\n":
+            out.append(" ; ")
+        elif c in "<>" and text[i : i + 1] == "(":
+            out.append(" /dev/fd/63 ; ")  # the output of a command, as a file
+        else:
+            out.append(c)
+    return "".join(out)
 
 
 def _simple_commands(
@@ -157,18 +217,8 @@ def _simple_commands(
         bodies.append(m["body"])
         return f"{m['before']} {_BODY}{len(bodies) - 1} {m['after']}"
 
-    def plain(m: re.Match[str]) -> str:
-        inner = m[0][1:].rstrip(m[0][0])
-        if m[0][0] in "\\\"'" and inner and set(inner) <= set(_BREAKS):
-            return f"'{_QUOTED}{inner}'"
-        if m[0][0] == "'":
-            return m[0].replace("$(", _LITERAL)
-        return {"\n": " ; ", "#": ""}.get(m[0][0], m[0])
-
     text = _HEREDOC_RE.sub(take, command).replace("\\\n", " ")
-    lexer = shlex.shlex(
-        _TEXT_RE.sub(plain, text), posix=True, punctuation_chars=_BREAKS
-    )
+    lexer = shlex.shlex(_plain(text, bodies), posix=True, punctuation_chars=_BREAKS)
     lexer.whitespace_split = True
     lexer.commenters = ""
     commands: list[tuple[tuple[int, ...], bool, list[str]]] = []
@@ -177,7 +227,7 @@ def _simple_commands(
     piped, opened = False, 0
     for token in lexer:
         if not token or set(token) - set(_BREAKS):
-            words.append(token.replace(_QUOTED, ""))
+            words.append(token)
             continue
         if words:
             commands.append((shell, piped, words))
@@ -228,7 +278,7 @@ def _without_redirects(args: list[str]) -> list[str]:
         elif m := _REDIRECT_RE.match(a):
             skip = m.end() == len(a)
         else:
-            out.append(a)
+            out.append(a.replace(_QUOTED, ""))
     return out
 
 
@@ -373,10 +423,11 @@ def _find_wide(
             if shell[:n] in folders
         )
         for word in words:  # "$(find / ...)" inside a quoted word
-            for inner in re.findall(r"(?<!\\)\$\(([^()]*)\)", word):
+            for n in _INNER_RE.findall(word):
+                inner = bodies[int(n)]
                 if hit := _find_wide(inner, cwd, home, bodies, outer, level + 1):
                     return hit
-        args, limit = _unwrap([w.replace(_LITERAL, "$(") for w in words])
+        args, limit = _unwrap(words)
         limit = min((x for x in (limit, outer) if x is not None), default=None)
         own = [bodies[int(a[len(_BODY) :])] for a in args if a.startswith(_BODY)]
         fed = own[-1] if own else fed if piped else None
@@ -424,7 +475,7 @@ def _find_wide(
                 continue
             for root in _roots(prog, rest, piped):
                 path = _resolve(root, cwd, home)
-                cmd = " ".join(args)[:80]
+                cmd = _INNER_RE.sub("$(...)", " ".join(args))[:80]
                 if _is_broad(path, home):
                     return REASON.format(cmd=cmd, root=_name(path))
                 if prog == "grep" and home != _REMOTE_HOME and _is_big_repo(path):
