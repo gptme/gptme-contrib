@@ -2190,16 +2190,24 @@ def fetch_review_threads(
     return threads
 
 
-def open_finding_threads(threads: Sequence[Mapping[str, object]]) -> list[dict]:
-    """Our own UNRESOLVED inline-finding threads, with their stored entry.
+def open_finding_threads(
+    threads: Sequence[Mapping[str, object]], *, include_resolved_outdated: bool = False
+) -> list[dict]:
+    """Our own unresolved inline findings, optionally resolved outdated ones.
 
+    ``include_resolved_outdated`` is only for retirement bookkeeping. Live
+    finding matching must leave it disabled so regressions get a new thread.
     `entry` is `None` when the thread is ours but predates the fingerprint
     comment (or its JSON is corrupt) — recognisable as machine-written, but not
     matchable against a fresh finding.
     """
     out: list[dict] = []
     for t in threads:
-        if t.get("isResolved"):
+        # Retirement bookkeeping may include a resolved finding after a history
+        # rewrite, but only when GitHub confirms its flagged lines are outdated.
+        if t.get("isResolved") and not (
+            include_resolved_outdated and t.get("isOutdated") is True
+        ):
             continue
         body = str(t.get("body") or "")
         if inline_finding_marker() not in body:
@@ -2266,11 +2274,25 @@ def reconcile_inline_threads(
                     or normalize_severity(f.get("severity")),
                 }
                 break
-    return kept, [
+    stale = [
         t["id"]
         for t in live
         if t["id"] not in claimed and not (t["entry"] and t["entry"]["fp"] in held_fps)
     ]
+    # Already-resolved fixes need the same retirement ledger after a rebase.
+    # Do not keep a resolved thread as the live identity of a new finding, and
+    # never retire it if the current pass still reports the same defect.
+    live_ids = {t["id"] for t in live}
+    for t in open_finding_threads(threads, include_resolved_outdated=True):
+        entry = t["entry"]
+        if (
+            t["id"] not in live_ids
+            and entry
+            and entry["fp"] not in held_fps
+            and not any(matches_entry(f, entry) for f in findings)
+        ):
+            stale.append(t["id"])
+    return kept, stale
 
 
 def retain_reopened_holds(

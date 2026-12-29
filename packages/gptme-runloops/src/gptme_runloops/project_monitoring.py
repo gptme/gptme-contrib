@@ -538,14 +538,19 @@ class ProjectMonitoringRun(BaseRunLoop):
             stamp = dispositions.get(fp)
             if not isinstance(stamp, dict):
                 return True
-            # The review package is optional in standalone runloops installs.
-            # Missing validation means outstanding work, never settled work.
-            try:
-                from gptme_review.disposition_evidence import disposition_has_response
-            except ImportError:
+            # Monitoring records a response, not permission to merge. Keep
+            # this wire-shape check local: gptme-review is optional in standalone
+            # runloops installations. Its readers still verify the evidence.
+            reason = stamp.get("reason")
+            if reason not in ("fixed", "rejected", "accepted-tradeoff", "wontfix"):
                 return True
-            if not disposition_has_response(stamp):
-                return True
+            if reason == "fixed":
+                sha = stamp.get("sha")
+                if (
+                    not isinstance(sha, str)
+                    or re.fullmatch(r"[0-9a-fA-F]{7,40}", sha) is None
+                ):
+                    return True
         return False
 
     def _last_activity_is_self_response(

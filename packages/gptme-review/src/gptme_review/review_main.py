@@ -1490,7 +1490,7 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
         # dismissal later either, so there is nothing to defend against.
         fp_by_thread = {
             t["id"]: str(t["entry"]["fp"])
-            for t in _io.open_finding_threads(threads)
+            for t in _io.open_finding_threads(threads, include_resolved_outdated=True)
             if t["entry"]
         }
         if kept:

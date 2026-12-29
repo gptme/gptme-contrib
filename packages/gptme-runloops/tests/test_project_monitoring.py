@@ -1921,3 +1921,60 @@ def test_linear_retry_survives_an_undecodable_notification_file(workspace, bad):
     ):
         items = run.check_linear_notifications()
     assert [i.title for i in items] == ["Retry: ENG-1 - Unknown"]
+
+
+@pytest.mark.parametrize(
+    "stamp,standing",
+    [
+        ({"reason": "rejected"}, False),
+        ({"reason": "accepted-tradeoff"}, False),
+        ({"reason": "wontfix"}, False),
+        ({"reason": "fixed", "sha": "fe6865d68c68"}, False),
+        ({"reason": "fixed", "sha": "not-a-commit"}, True),
+        ({"reason": "other"}, True),
+    ],
+)
+def test_standalone_monitoring_records_responses_without_review_package(
+    workspace, monkeypatch, stamp, standing
+):
+    """The optional review package must not turn a response into fresh work."""
+    import builtins
+
+    original_import = builtins.__import__
+
+    def standalone_import(name, *args, **kwargs):
+        if name == "gptme_review" or name.startswith("gptme_review."):
+            raise ImportError("standalone runloops installation")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", standalone_import)
+    marker = (
+        "<!-- bob-ai-review "
+        + json.dumps(
+            {
+                "sha": _HEAD_3638,
+                "score": 4,
+                "findings": [{"fp": "543152f97269", "severity": "P2"}],
+                "dispositions": {"543152f97269": stamp},
+            }
+        )
+        + " -->"
+    )
+    run = ProjectMonitoringRun(workspace, author=SELF)
+    assert run._marker_has_standing_findings(marker, _HEAD_3638) is standing
+    with patch("gptme_runloops.project_monitoring.subprocess.run") as mock_run:
+        mock_run.side_effect = [
+            MagicMock(
+                returncode=0,
+                stdout=_last_comment_json(
+                    SELF,
+                    "Addressed the finding.",
+                    "2026-12-29T22:00:00Z",
+                    marker=marker,
+                    head_sha=_HEAD_3638,
+                ),
+                stderr="",
+            ),
+            MagicMock(returncode=0, stdout="null", stderr=""),
+        ]
+        assert run._is_last_activity_by_self("gptme/gptme", 1549) is (not standing)

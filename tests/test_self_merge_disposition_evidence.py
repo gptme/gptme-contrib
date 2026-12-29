@@ -124,3 +124,61 @@ def test_carried_retirement_cannot_bless_an_invalid_fix_for_a_current_finding():
         )
         is not None
     )
+
+
+@pytest.mark.parametrize("outdated", [False, True])
+@pytest.mark.parametrize("still_reported", [False, True])
+@pytest.mark.parametrize("held", [False, True])
+def test_rereview_can_retire_a_resolved_fix_after_history_rewrite(
+    outdated, still_reported, held
+):
+    """Use publication reconciliation output as the consuming gate's ledger."""
+    from types import SimpleNamespace
+
+    from gptme_review import core, writer
+
+    publisher = writer.bind_io(SimpleNamespace(MARKER_NAMESPACE="bob-ai-review"))
+    finding = {
+        "file": "app.py",
+        "body": "Drops saved state on restart",
+        "severity": "P1",
+    }
+    fp = core.finding_fingerprint(finding)
+    stamp = {"fp": fp, "reason": "fixed", "sha": FIX}
+    carried = thread(stamp)
+    carried["isOutdated"] = outdated
+    root_body = carried["comments"]["nodes"][0]["body"].replace(FP, fp)
+    carried["comments"]["nodes"][0]["body"] = root_body
+    findings = [finding] if still_reported else []
+    threads = [
+        {
+            "id": "PRRT_rebased_fix",
+            "body": root_body,
+            "isResolved": True,
+            "isOutdated": outdated,
+        }
+    ]
+    _, retired = publisher.reconcile_inline_threads(
+        findings, threads, held_fps={fp} if held else set()
+    )
+    assert bool(retired) is (outdated and not still_reported and not held)
+    fp_by_thread = {
+        t["id"]: str(t["entry"]["fp"])
+        for t in publisher.open_finding_threads(threads, include_resolved_outdated=True)
+        if t["entry"]
+    }
+    marker = {
+        "sha": HEAD,
+        "score": 3 if still_reported else 5,
+        "findings": [{"fp": fp, "severity": "P1"}] if still_reported else [],
+        "auto_resolved": [fp_by_thread[t] for t in retired if t in fp_by_thread],
+    }
+    result = gate._ai_review_disposition_shortfall(
+        ([], [carried]),
+        marker=marker,
+        score=marker["score"],
+        head_sha=HEAD,
+        expected_author="TimeToBuildBob",
+        verify_fix=lambda sha, reviewed: False,  # pre-rebase commits diverged
+    )
+    assert (result is None) is (outdated and not still_reported and not held)
