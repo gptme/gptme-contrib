@@ -1115,9 +1115,7 @@ class VoiceServer:
         # Caller-scoped prior-leg subagent timings, filled when a resume
         # record is consumed and taken when that caller's ToolBridge is built.
         # Keyed by caller_id so a reconnect can inspect the previous task
-        # without leaking another caller's completions. A pre-warm that
-        # consumes resume and then expires unused must drop this stash —
-        # otherwise a later fresh call reports old tasks as prior_leg.
+        # without leaking another caller's completions.
         self._prior_subagent_status: dict[str, list[dict[str, object]]] = {}
         # Pre-warmed realtime connections: from_number -> (client, created_at)
         # Keyed by from_number, claimed and discarded when the Twilio stream starts.
@@ -1133,10 +1131,6 @@ class VoiceServer:
         # into a duplicate cold session (observed 2026-08-27: Twilio's "start"
         # arrived before "Pre-warm ready", leaving an orphaned provider session).
         self._prewarm_tasks: dict[str, asyncio.Task] = {}
-        # Numbers whose pre-warm has connected and is finalizing (consuming
-        # resume state). Cancelling in this phase could lose resume context,
-        # so _claim_prewarm briefly extends its wait instead.
-        self._prewarm_connected: set[str] = set()
         # Max seconds a pre-warm session is kept before being discarded
         self._prewarm_ttl_seconds = 30
         # Call-scoped body-tool grants minted by the signed /incoming webhook.
@@ -2076,10 +2070,6 @@ class VoiceServer:
             ),
         )
 
-    def _drop_prior_subagent_status(self, caller_id: str) -> None:
-        """Forget stashed prior-leg timings for *caller_id*."""
-        self._prior_subagent_status.pop(caller_id, None)
-
     def _evict_stale_prewarms(self) -> None:
         """Discard pre-warm entries that exceeded TTL without being claimed."""
         now = time.monotonic()
@@ -2102,15 +2092,14 @@ class VoiceServer:
         ``start`` event arrives.  The client is stored with
         ``hold_initial_response=True`` so no greeting is sent before the
         call-side WebSocket is ready; activate_session() releases it.
+
+        Only peeks at the caller's resume record. The stream that accepts this
+        session consumes it, so a pre-warm that is refused, cancelled or never
+        claimed leaves the record for the cold path or the next call.
         """
         self._evict_stale_prewarms()
         client: OpenAIRealtimeClient | None = None
-        stored = False
         try:
-            # Peek at the resume record (consume_recent=False) so the on-disk
-            # state file is NOT deleted until connect() succeeds.  If connect()
-            # raises, the file stays intact and the cold-path _build_session_bootstrap
-            # can still resume the caller normally.
             bootstrap = await self._build_session_bootstrap(
                 caller_id=from_number,
                 from_number=from_number,
@@ -2130,16 +2119,7 @@ class VoiceServer:
             )
             client = self._make_client(session_cfg, hold_initial_response=True)
             await client.connect()
-            # Mark the post-connect phase: from here on the task will consume
-            # the caller's resume state, so _claim_prewarm must not cancel it
-            # (cancellation mid-consume could delete the resume file without a
-            # session to show for it — losing the caller's resume context).
-            self._prewarm_connected.add(from_number)
-            # connect() succeeded — now safely consume the resume state so a
-            # cold-path fallback won't re-inject the same transcript.
-            await self._consume_recent_call(from_number)
             self._prewarm_sessions[from_number] = (client, time.monotonic())
-            stored = True
             # Guarantee eviction even if no further call ever arrives
             # (_evict_stale_prewarms otherwise only runs on the next inbound).
             asyncio.get_running_loop().call_later(
@@ -2155,17 +2135,10 @@ class VoiceServer:
             raise
         except Exception as exc:
             logger.warning("Pre-warm failed for %s: %s", from_number, exc)
-            # connect() (or _consume_recent_call) failed after the client was
-            # created: close the half-open provider session instead of leaking
-            # one connection per failed pre-warm attempt.
+            # connect() failed after the client was created: close the half-open
+            # provider session instead of leaking one per failed attempt.
             if client is not None:
                 asyncio.create_task(self._disconnect_realtime_client(client))
-        finally:
-            self._prewarm_connected.discard(from_number)
-            # Consume-then-fail (or cancel after unlink) would otherwise leave
-            # prior_leg timings for a later fresh call that is not a resume.
-            if not stored:
-                self._drop_prior_subagent_status(from_number)
 
     def _register_prewarm_task(
         self, from_number: str, *, include_web_search: bool = False
@@ -2187,7 +2160,6 @@ class VoiceServer:
         from_number: str,
         *,
         wait_seconds: float = 2.0,
-        finalize_wait_seconds: float = 5.0,
     ) -> OpenAIRealtimeClient | None:
         """Claim and remove a pre-warmed session for from_number if still fresh.
 
@@ -2210,10 +2182,7 @@ class VoiceServer:
                     await asyncio.wait_for(asyncio.shield(task), wait_seconds)
                 except asyncio.TimeoutError:
                     # The task may have completed (storing its session) between
-                    # the timeout firing and now — never discard that: the
-                    # completed pre-warm holds the caller's (already consumed)
-                    # resume context, so dropping it would greet fresh instead
-                    # of resuming. Claim it.
+                    # the timeout firing and now. Claim it: it is ready.
                     entry = self._prewarm_sessions.pop(from_number, None)
                     if entry is not None:
                         logger.info(
@@ -2221,51 +2190,12 @@ class VoiceServer:
                             from_number,
                         )
                         return entry[0]
-                    if from_number in self._prewarm_connected:
-                        # Connected and finalizing (consuming resume state —
-                        # local file I/O, fast in practice). A post-connect
-                        # task is NEVER cancelled: cancellation could
-                        # interrupt _consume_recent_call after the resume
-                        # file's unlink but before the session is stored,
-                        # destroying the caller's resume context. Extend the
-                        # wait instead; if it still isn't done, fall back
-                        # cold WITHOUT cancelling — the finished session is
-                        # disconnected by TTL eviction.
-                        logger.info(
-                            "Pre-warm for %s is finalizing — extending wait",
-                            from_number,
-                        )
-                        try:
-                            await asyncio.wait_for(
-                                asyncio.shield(task), finalize_wait_seconds
-                            )
-                        except asyncio.TimeoutError:
-                            logger.warning(
-                                "Pre-warm for %s still finalizing after "
-                                "%.1fs — using cold path without cancelling",
-                                from_number,
-                                finalize_wait_seconds,
-                            )
-                            return None
-                        except Exception:
-                            pass  # failure already logged by the task
-                        entry = self._prewarm_sessions.pop(from_number, None)
-                        if entry is not None:
-                            logger.info(
-                                "Claimed pre-warm for %s after finalize wait",
-                                from_number,
-                            )
-                            return entry[0]
-                        return None  # finalize failed — cold path
                     logger.info(
                         "Pre-warm for %s not ready in time — cancelling, using cold path",
                         from_number,
                     )
-                    # Pre-connect cancellation is safe: the peek design means
-                    # the resume state has not been consumed yet.
+                    # Safe at any point: a pre-warm never consumes resume state.
                     task.cancel()
-                    # Finish cleanup before the cold path restores prior-leg
-                    # timings; otherwise the task's finally block can erase them.
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
                     # Defensive: reap anything stored despite the paths above.
@@ -2293,9 +2223,6 @@ class VoiceServer:
         if entry is not None:
             client, _ = entry
             asyncio.create_task(self._disconnect_realtime_client(client))
-        # The unused connection owned this caller's prior-leg stash. Drop it
-        # so a later inbound does not report those tasks as prior_leg.
-        self._drop_prior_subagent_status(from_number)
 
     def _base_instructions(self, workspace: str | None) -> str:
         """Identity + runtime + the project prompt files of *workspace*."""
@@ -2945,9 +2872,8 @@ class VoiceServer:
         # Fire-and-forget: pre-warm the provider connection so it is ready before
         # Twilio's media-stream WebSocket sends its "start" event.  This eliminates
         # most of the ~1-3s dead air between call answer and first greeting audio.
-        # A callback or pending plan must retain recent-call evidence until
-        # the authenticated stream chooses its cold bootstrap. A generic
-        # prewarm would consume that evidence but cannot be claimed by it.
+        # A callback or pending plan needs its own cold bootstrap, so a generic
+        # prewarm could not be claimed by it.
         callback_candidate = False
         planned_candidate = False
         if signature_validated and self._twilio_body_caller_allowed(from_number):
@@ -2962,10 +2888,9 @@ class VoiceServer:
                 and identity.is_operator
                 and load_pending_planned_calls(self.workspace, from_number)
             )
-        # A prewarm that advertises privileged tools also consumes the resume
-        # record. Do not prepare that one if the stream cannot receive a grant:
-        # its cold bootstrap must still be able to consume the record. A prewarm
-        # with nothing privileged to advertise is safe to claim either way.
+        # Do not prepare a prewarm that advertises privileged tools if the
+        # stream cannot receive a grant: it would be refused at the start event.
+        # A prewarm with nothing privileged to advertise is safe to claim.
         grant_backed = signature_validated and bool(incoming_call_sid)
         prewarm_web_search = grant_backed and self._web_search_for_caller(from_number)
         can_claim_prewarm = (
@@ -3304,6 +3229,9 @@ class VoiceServer:
                         prewarm_client = None
 
                     if prewarm_client is not None:
+                        # The pre-warm only peeked at the resume record its
+                        # prompt was built from. It is in use now: consume it.
+                        await self._consume_recent_call(from_number)
                         realtime_client = prewarm_client
                         realtime_client.on_audio = on_audio
                         realtime_client.on_ai_transcript = on_ai_transcript

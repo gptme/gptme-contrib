@@ -2024,68 +2024,6 @@ def test_peek_recent_call_does_not_stash_timings() -> None:
         assert caller not in server._prior_subagent_status
 
 
-def test_expired_prewarm_drops_stashed_prior_leg_status() -> None:
-    """Unused prewarm consume must not leak prior_leg into a later fresh call."""
-
-    async def _exercise() -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            server = VoiceServer()
-            server.state_dir = Path(tmpdir)
-            server.resume_window_seconds = 300
-            server._prewarm_ttl_seconds = 1
-            caller = "+46700000012"
-            server._save_recent_call(
-                RecentCallRecord(
-                    caller_id=caller,
-                    source="twilio",
-                    ended_at=1_000.0,
-                    transcript=[TranscriptTurn(role="user", text="resume")],
-                    metadata={},
-                    subagent_timings=[
-                        {
-                            "task_id": "task-1",
-                            "returncode": 124,
-                            "timings": {"total_seconds": 61.2},
-                        }
-                    ],
-                )
-            )
-            with pytest.MonkeyPatch.context() as mp:
-                mp.setattr("gptme_voice.realtime.server.time.time", lambda: 1_100.0)
-                await server._consume_recent_call(caller)
-            assert caller in server._prior_subagent_status
-            server._prewarm_sessions[caller] = (
-                _FakeRealtimeClient(),
-                time.monotonic() - 5,
-            )
-            server._evict_stale_prewarms()
-            await asyncio.sleep(0)
-            assert caller not in server._prior_subagent_status
-            assert caller not in server._prewarm_sessions
-            bridge = GptmeToolBridge(workspace="/fake")
-            server._seed_bridge_from_prior_leg(bridge, caller)
-            status = await bridge.handle_function_call("subagent_status", {})
-            assert status["recent_completions"] == []
-
-    asyncio.run(_exercise())
-
-
-def test_reap_prewarm_drops_stashed_prior_leg_status() -> None:
-    async def _exercise() -> None:
-        server = VoiceServer()
-        caller = "+46700000012"
-        server._prior_subagent_status[caller] = [
-            {"task_id": "task-1", "returncode": 0, "timings": {"total_seconds": 1.0}}
-        ]
-        server._prewarm_sessions[caller] = (_FakeRealtimeClient(), time.monotonic())
-        server._reap_prewarm_entry(caller)
-        await asyncio.sleep(0)
-        assert caller not in server._prior_subagent_status
-        assert caller not in server._prewarm_sessions
-
-    asyncio.run(_exercise())
-
-
 def test_stale_claim_keeps_prior_leg_for_same_inbound() -> None:
     """Inbound that misses TTL still seeds from the stash on the cold path."""
 
@@ -4207,8 +4145,7 @@ def test_prewarm_connect_failure_disconnects_half_open_client() -> None:
 def test_claim_prewarm_timeout_claims_entry_stored_by_completed_task() -> None:
     """AI-review P1s (rounds 2+3): if the pre-warm task completes — storing
     its session — in the gap between the claim timeout and cancellation, the
-    completed session must be CLAIMED, not discarded: it holds the caller's
-    already-consumed resume context, so dropping it would lose the resume."""
+    completed session must be CLAIMED, not discarded for a cold start."""
 
     async def _exercise() -> None:
         server = VoiceServer()
@@ -4241,40 +4178,6 @@ def test_claim_prewarm_timeout_claims_entry_stored_by_completed_task() -> None:
     asyncio.run(_exercise())
 
 
-def test_claim_prewarm_timeout_waits_out_finalizing_task() -> None:
-    """AI-review P1 (round 3): a pre-warm that connected and is consuming the
-    resume state must not be cancelled on claim timeout — the claim extends
-    its wait and picks up the session when finalization lands."""
-
-    async def _exercise() -> None:
-        server = VoiceServer()
-        fake_client = _FakeRealtimeClient()
-        finalize = asyncio.Event()
-
-        async def _finalizing_prewarm() -> None:
-            server._prewarm_connected.add("+46700000002")
-            try:
-                await finalize.wait()
-                server._prewarm_sessions["+46700000002"] = (
-                    fake_client,
-                    time.monotonic(),
-                )
-            finally:
-                server._prewarm_connected.discard("+46700000002")
-
-        task = asyncio.create_task(_finalizing_prewarm())
-        server._prewarm_tasks["+46700000002"] = task
-        await asyncio.sleep(0)
-        asyncio.get_running_loop().call_later(0.1, finalize.set)
-
-        claimed = await server._claim_prewarm("+46700000002", wait_seconds=0.05)
-
-        assert claimed is fake_client
-        assert not task.cancelled()
-
-    asyncio.run(_exercise())
-
-
 def test_reap_prewarm_entry_disconnects_and_removes() -> None:
     async def _exercise() -> None:
         server = VoiceServer()
@@ -4293,40 +4196,6 @@ def test_reap_prewarm_entry_disconnects_and_removes() -> None:
         assert "+1" not in server._prewarm_sessions
         assert disconnected == [fake_client]
         server._reap_prewarm_entry("+1")  # absent entry is a no-op
-
-    asyncio.run(_exercise())
-
-
-def test_claim_prewarm_never_cancels_finalizing_task_on_expiry() -> None:
-    """AI-review P1 (round 4): when even the extended finalize wait expires,
-    the claim must fall back cold WITHOUT cancelling the post-connect task —
-    cancellation mid-_consume_recent_call can delete the resume file before
-    the session is stored, destroying the caller's resume context."""
-
-    async def _exercise() -> None:
-        server = VoiceServer()
-        never = asyncio.Event()
-
-        async def _stuck_finalizing() -> None:
-            server._prewarm_connected.add("+46700000002")
-            try:
-                await never.wait()
-            finally:
-                server._prewarm_connected.discard("+46700000002")
-
-        task = asyncio.create_task(_stuck_finalizing())
-        server._prewarm_tasks["+46700000002"] = task
-        await asyncio.sleep(0)
-
-        claimed = await server._claim_prewarm(
-            "+46700000002", wait_seconds=0.05, finalize_wait_seconds=0.05
-        )
-
-        assert claimed is None
-        assert not task.cancelled()
-        assert not task.done(), "post-connect task must be left running"
-        never.set()  # test cleanup
-        await task
 
     asyncio.run(_exercise())
 
