@@ -6492,10 +6492,10 @@ def drop_self_disclaiming_findings(
 
 #: What may stand between the reviewer's input and the verb that says it is
 #: missing: anything but a conjunction with its own subject ("the diff makes
-#: load() return {} when the file is missing"). A missed disclaimer scores a false 5/5.
+#: load() return {} when the file is missing"). "Since" still matches: a missed disclaimer scores 5/5.
 _SAME_CLAUSE = (
     r"\b(?:\s+where\b)?(?:(?!\b(?:if|when|whenever|where|while|unless|so(?! far)"
-    r"|although|though|whether)\b)[^.;]){0,48}\b(?<!\bthat )"
+    r"|although|though|whether|because(?! of))\b)[^.;]){0,48}\b(?<!\bthat )"
 )
 #: "when the git diff is empty" is about the code; "once again the diff is empty" is not.
 _CONDITION_BEFORE_RE = re.compile(
@@ -6582,7 +6582,7 @@ def summary_disclaims_coverage(summary: str) -> str:
     pos = 0
     while m := _SUMMARY_NON_COVERAGE_RE.search(prose, pos):
         condition = _CONDITION_BEFORE_RE.search(prose[: m.start()])
-        if not condition or "review" in m.group(0).lower():  # only a reviewer reviews
+        if not condition or re.search(r"(?:be reviewed|to review)\b", m.group(0), re.I):
             return m.group(0)
         pos = m.start() + 1  # a real disclaimer may follow in the same match
     return ""
