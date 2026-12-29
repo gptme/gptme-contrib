@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Claude Code PreToolUse hook: deny gh commands whose text shell quoting mangles.
 
+Uses ``gptme-util guard check --format claude --only gh-quoting`` when available.
+Missing, failed or malformed delegates fall back to the retained legacy checker
+below. Monitor payloads are normalized to Bash before either implementation.
+The shared rule owns current policy; the description below pins the fallback.
+
 A gh text argument (``--body``, ``--comment``, ``--title``, ``--notes``, their
 ``-b``/``-t``/``-n`` forms, and ``gh api -f/-F body|title|message=``) is built
 by the shell. Text like ``'x '"$(cmd)"`` looks harmless to a regex that only
@@ -40,7 +45,7 @@ in prose is denied too (documented false positive).
 
 Wire it in ``~/.claude/settings.json``::
 
-    {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
+    {"hooks": {"PreToolUse": [{"matcher": "Bash|Monitor", "hooks": [{"type": "command",
       "command": "python3 /path/to/gptme-contrib/scripts/claude-code-hooks/gh-body-quoting-guard.py"}]}]}}
 """
 
@@ -48,6 +53,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -319,7 +326,7 @@ def evaluate(command: str) -> str | None:
     return None
 
 
-def check(payload: Any) -> dict[str, Any] | None:
+def _legacy_check(payload: Any) -> dict[str, Any] | None:
     """Evaluate one Claude Code PreToolUse payload; return a deny JSON or None."""
     if not isinstance(payload, Mapping) or payload.get("tool_name") != "Bash":
         return None
@@ -339,6 +346,65 @@ def check(payload: Any) -> dict[str, Any] | None:
             "permissionDecisionReason": reason,
         }
     }
+
+
+def check(payload: Any) -> dict[str, Any] | None:
+    """Use only the shared quoting rule, falling back on unavailable delegates.
+
+    The dispatcher calls main() in-process; delegation lives here so direct
+    callers and the standalone entry point get the same policy. Empty stdout
+    is the shared CLI's allow response. Unusable output is not an allow.
+    """
+    if not isinstance(payload, Mapping) or payload.get("tool_name") not in (
+        "Bash",
+        "Monitor",
+    ):
+        return None
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, Mapping) or not isinstance(
+        tool_input.get("command"), str
+    ):
+        return None
+    normalized = {**payload, "tool_name": "Bash"}
+    executable = shutil.which("gptme-util")
+    if executable:
+        try:
+            proc = subprocess.run(
+                [
+                    executable,
+                    "guard",
+                    "check",
+                    "--format",
+                    "claude",
+                    "--only",
+                    "gh-quoting",
+                ],
+                input=json.dumps(normalized),
+                text=True,
+                capture_output=True,
+                timeout=2,
+                check=False,
+            )
+            if proc.returncode == 0:
+                if not proc.stdout.strip():
+                    return None
+                response = json.loads(proc.stdout)
+                output = (
+                    response.get("hookSpecificOutput")
+                    if isinstance(response, dict)
+                    else None
+                )
+                if (
+                    isinstance(response, dict)
+                    and isinstance(output, dict)
+                    and output.get("hookEventName") == "PreToolUse"
+                    and output.get("permissionDecision") in ("deny", "ask")
+                    and isinstance(output.get("permissionDecisionReason"), str)
+                ):
+                    return response
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+    return _legacy_check(normalized)
 
 
 def main() -> int:
