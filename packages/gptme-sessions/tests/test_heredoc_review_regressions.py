@@ -22,6 +22,11 @@ from gptme_sessions.signals import extract_signals_cc
             ["tracked.md"],
         ),
         ("python3 - <<'PY'\ncmd = '''cat > b.md <<X\nhi\nX'''\nPY", []),
+        (
+            "awk -f - <<'EOF'\nBEGIN { system(\"cat > b.md <<X\\nhi\\nX\\n\") }\nEOF",
+            ["b.md"],
+        ),
+        ("sed e <<'EOF'\ncat > b.md <<X\nEOF", ["b.md"]),
         ("BODY=$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)", []),
         ("BODY=\"$(cat <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n)\"", []),
         ('echo "$(cat <<EOF\ncat > b.md <<X\nhi\nX\nEOF\n)"', []),
@@ -49,6 +54,14 @@ def test_heredoc_consumers_match_execution(tmp_path, monkeypatch, tree_sitter, c
         ("cat a.sh > run.sh; cat run.sh", False),
         ("tee run.sh < a.sh; cat run.sh", False),
         ("cat a.sh | tee run.sh; cat run.sh", False),
+        ("cat a.sh; bash -c true", False),
+        ("cat a.sh && bash -c true", False),
+        ("cat a.sh\nbash -c true", False),
+        ("cat a.sh | bash", True),
+        ("cat a.sh | bash -c true", False),
+        ("cat a.sh | bash -n", False),
+        ("cat a.sh | tee run.sh; bash -c true", False),
+        ("cat a.sh | tee run.sh | bash", True),
     ],
 )
 def test_redirected_script_copies(tmp_path, monkeypatch, tree_sitter, later, runs):

@@ -480,8 +480,6 @@ _DATA_HEREDOC_COMMANDS = frozenset(
         "grep",
         "rg",
         "jq",
-        "sed",
-        "awk",
         "head",
         "tail",
         "tr",
@@ -513,8 +511,6 @@ _DATA_FILE_READERS = frozenset(
         "diff",
         "sort",
         "uniq",
-        "sed",
-        "awk",
         "tr",
         "cut",
         "tee",
@@ -710,12 +706,11 @@ def _segment_mentions_path(segment: str, paths: set[str]) -> bool:
     """True if any token or redirect target in *segment* normalizes to *paths*."""
     # Preserve quoted/escaped path words, also inside opaque substitutions.
     parts = [segment]
-    parts.extend(
-        segment[match.end() : _subst_end(segment, match.start()) - 1]
-        for match in re.finditer(r"\$\(|`", segment)
-    )
-    if any(os.path.normpath(word) in paths for part in parts for word in _shell_tokens(part)):
-        return True
+    while parts:
+        part = parts.pop()
+        if any(os.path.normpath(word) in paths for word in _shell_tokens(part)):
+            return True
+        parts.extend(_command_substitutions(part))
     # Keep the conservative scan for other embedded mentions of simple paths.
     for tok in re.findall(r"[^\s<>&|;()'\"`]+", segment):
         if os.path.normpath(tok) in paths:
@@ -725,7 +720,7 @@ def _segment_mentions_path(segment: str, paths: set[str]) -> bool:
 
 def _reader_copy_paths(segment: str, words: list[str]) -> set[str]:
     """Destinations of a cat/tee reading a known script (including redirects)."""
-    if words[0].rsplit("/", 1)[-1] not in ("cat", "tee"):
+    if not words or words[0].rsplit("/", 1)[-1] not in ("cat", "tee"):
         return set()
     paths: set[str] = set()
     # Match stdout operators on masked text, but read their quoted targets
@@ -757,17 +752,23 @@ def _written_script_may_run(header: str, later: str) -> bool:
     if any(_written_script_may_run(header, sub) for sub in _command_substitutions(later)):
         return True
     fed: str | None = None  # What `cat FILE |` hands to the next command, also through tee
-    for segment in _split_shell_segments(later):
+    for segment, separator in _split_shell_segments_with_separators(later):
         words = _command_words(segment, keep_interpreter=True)
-        piped, fed = fed, words[1] if words[:1] == ["cat"] and len(words) == 2 else None
+        piped, fed = (
+            fed,
+            (words[1] if words[:1] == ["cat"] and len(words) == 2 and separator == "|" else None),
+        )
         if piped and os.path.normpath(piped) in paths:
             # A piped script is safe only if the consumer is a known reader or
             # syntax-only shell.
             name = words[0].rsplit("/", 1)[-1] if words else ""
-            if name not in _DATA_FILE_READERS and not _is_syntax_only_shell(words):
+            if name in _SHELLS:
+                if _shell_reads_stdin(segment):
+                    return True
+            elif name not in _DATA_FILE_READERS:
                 return True
             paths |= _reader_copy_paths(segment, words)
-            if name == "tee":
+            if name == "tee" and separator == "|":
                 fed = piped
         if not _segment_mentions_path(segment, paths):
             continue
@@ -1277,7 +1278,12 @@ def _split_shell_segments(cmd: str) -> list[str]:
     honoured outside single quotes. Not a full shell parser: an unterminated
     quote just runs to the end of the command.
     """
-    segments: list[str] = []
+    return [segment for segment, _ in _split_shell_segments_with_separators(cmd)]
+
+
+def _split_shell_segments_with_separators(cmd: str) -> list[tuple[str, str]]:
+    """As above, also retaining the operator after each command segment."""
+    segments: list[tuple[str, str]] = []
     buf: list[str] = []
     quote: str | None = None
     i, n = 0, len(cmd)
@@ -1313,14 +1319,16 @@ def _split_shell_segments(cmd: str) -> list[str]:
             if c == "&" and (cmd[i + 1 : i + 2] == ">" or (buf and buf[-1] in "<>")):
                 buf.append(c)  # redirect (2>&1, &>, >&), not a separator
             else:
-                segments.append("".join(buf))
-                buf = []
+                separator = c
                 if c in "|&" and cmd[i + 1 : i + 2] == c:
+                    separator += c
                     i += 1
+                segments.append(("".join(buf), separator))
+                buf = []
         else:
             buf.append(c)
         i += 1
-    segments.append("".join(buf))
+    segments.append(("".join(buf), ""))
     return segments
 
 
