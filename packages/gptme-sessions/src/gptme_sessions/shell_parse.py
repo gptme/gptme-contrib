@@ -1002,6 +1002,11 @@ def _split_shell_segments(cmd: str) -> list[str]:
 
 
 def _command_substitutions(cmd: str, *, heredoc: bool = False) -> list[str]:
+    """Bodies of executed substitutions, without their source positions."""
+    return [body for _, body in _command_substitution_positions(cmd, heredoc=heredoc)]
+
+
+def _command_substitution_positions(cmd: str, *, heredoc: bool = False) -> list[tuple[int, str]]:
     """Bodies of ``$(...)``, backtick and ``<(...)``/``>(...)`` substitutions
     that bash would execute.
 
@@ -1013,7 +1018,7 @@ def _command_substitutions(cmd: str, *, heredoc: bool = False) -> list[str]:
     In an unquoted heredoc, quotes and comment markers are literal and only
     command substitutions (not process substitutions) expand.
     """
-    bodies: list[str] = []
+    bodies: list[tuple[int, str]] = []
     quote: str | None = None
     i, n = 0, len(cmd)
     while i < n:
@@ -1026,7 +1031,7 @@ def _command_substitutions(cmd: str, *, heredoc: bool = False) -> list[str]:
                 end = _subst_end(cmd, i)
                 offset, closing = (1, "`") if c == "`" else (2, ")")
                 body_end = end - 1 if cmd[end - 1 : end] == closing else end
-                bodies.append(cmd[i + offset : body_end])
+                bodies.append((i, cmd[i + offset : body_end]))
                 i = end
                 continue
             i += 1
@@ -1037,13 +1042,13 @@ def _command_substitutions(cmd: str, *, heredoc: bool = False) -> list[str]:
         elif (c == "$" or (c in "<>" and quote is None)) and cmd[i + 1 : i + 2] == "(":
             end = _subst_end(cmd, i)
             body_end = end - 1 if cmd[end - 1 : end] == ")" else end
-            bodies.append(cmd[i + 2 : body_end])
+            bodies.append((i, cmd[i + 2 : body_end]))
             i = end
             continue
         elif c == "`":
             end = _subst_end(cmd, i)
             body_end = end - 1 if cmd[end - 1 : end] == "`" else end
-            bodies.append(cmd[i + 1 : body_end])
+            bodies.append((i, cmd[i + 1 : body_end]))
             i = end
             continue
         elif quote == '"':

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .shell_parse import (
+    _command_substitution_positions,
     _command_substitutions,
     _command_words,
     _gh_api_args,
@@ -354,7 +355,8 @@ def _repo_flag_slug(value: str) -> str | None:
 def _times_set(cmd: str, name: str) -> int:
     """How often *cmd* sets a variable; a loop, ``read`` or ``unset`` counts as many times."""
     if re.search(
-        rf"\b(?:(?:for|select)\s+|(?:read|mapfile|printf|unset)\b[^;|&\n]*\s){name}\b", cmd
+        rf"\b(?:(?:for|select)\s+|(?:read|readarray|mapfile|printf|unset|getopts)\b[^;|&\n]*\s){name}\b",
+        cmd,
     ):
         return 2
     return len(re.findall(rf"(?<![\w$-]){name}\+?=", cmd))
@@ -414,9 +416,32 @@ def _certain_repos(segments: list[str], cmd: str) -> list[dict[str, str]]:
 
 
 def _expand_repos(text: str, repos: dict[str, str]) -> str:
-    return re.sub(
-        r"\$(?:\{(\w+)\}|(\w+))", lambda m: repos.get(m[1] or m[2], m[0]), text, flags=re.ASCII
-    )
+    """Expand known repos before tokenization removes shell quotes and escapes.
+
+    Callers mask substitutions first: their bodies have their own quote scope.
+    """
+    out: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == "\\" and quote != "'":
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if char == quote:
+            quote = None
+        elif quote is None and char in "'\"":
+            quote = char
+        elif char == "$" and quote != "'":
+            match = re.match(r"\$(?:\{(\w+)\}|(\w+))", text[i:], flags=re.ASCII)
+            if match:
+                out.append(repos.get(match[1] or match[2], match[0]))
+                i += len(match[0])
+                continue
+        out.append(char)
+        i += 1
+    return "".join(out)
 
 
 def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
@@ -713,7 +738,6 @@ def _extract_from_shell(
         stdin_markers = re.findall(r"__REFS_STDIN_\d+__", _mask_substitutions(seg))
         for marker in stdin_markers:
             seg = seg.replace(marker, "")
-        repos.update(assigned)
         tokens = _shell_tokens(seg)
         command_words = _command_words(seg, keep_interpreter=True)
         if not tokens:
@@ -739,7 +763,13 @@ def _extract_from_shell(
         # Substitutions execute in a child shell. Neither the outer command's
         # status/output nor a child's cwd/branch state belongs to the other.
         if shell_depth < 8:
-            for sub in _command_substitutions(seg):
+            for start, sub in _command_substitution_positions(seg):
+                # Assignment-only commands expand their assignments left to right.
+                # A later assignment must not reach an earlier substitution.
+                preceding = _shell_tokens(_mask_substitutions(seg[:start]))
+                sub_repos = repos | {
+                    name: repo for name, repo in assigned.items() if f"{name}={repo}" in preceding
+                }
                 events.extend(
                     _extract_from_shell(
                         sub,
@@ -751,9 +781,12 @@ def _extract_from_shell(
                         last_pushed_branch=last_pushed_branch.copy(),
                         shell_depth=shell_depth + 1,
                         heredocs=heredocs,
-                        repos=repos,
+                        repos=sub_repos,
                     )
                 )
+        repos.update(assigned)
+        expanded_seg = _expand_repos(_mask_substitutions(seg), repos)
+        command_words = _command_words(expanded_seg, keep_interpreter=True)
 
         # Only an executed cd changes the shell directory for later segments.
         # In particular, git -C is local to that invocation.
@@ -821,14 +854,13 @@ def _extract_from_shell(
 
         # 2. Check `gh api`
         api_args = (
-            _gh_api_args(seg)
+            _gh_api_args(expanded_seg)
             if command_words and command_words[0].rsplit("/", 1)[-1] == "gh"
             else None
         )
         if api_args is not None:
             endpoint = _gh_api_endpoint(api_args)
             if endpoint:
-                endpoint = _expand_repos(endpoint, repos)
                 m = _GH_API_PATH_RE.match(endpoint)
                 if m:
                     repo = m.group(1).lower()
@@ -878,7 +910,7 @@ def _extract_from_shell(
                 rest = command_words[3:]
                 repo_flag, head_flag, bodies, positionals = _parse_gh_flags(rest)
                 default_repo = (
-                    _repo_flag_slug(_expand_repos(repo_flag, repos))
+                    _repo_flag_slug(repo_flag)
                     if repo_flag
                     else resolve_repo_from_dir(cur_cwd, repo_cache)
                 )

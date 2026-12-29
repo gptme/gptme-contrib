@@ -200,6 +200,55 @@ def test_a_repo_variable_set_once_in_the_command_is_resolved(
     assert [(r[0], r[2]) for r in refs(command) if r[1] == 12] == [(repo, "viewed")]
 
 
+@pytest.mark.parametrize("builtin", ["readarray -t R < repos.txt", "getopts ab R -a"])
+def test_builtin_writes_invalidate_a_repo_variable(builtin: str) -> None:
+    assert refs(f'R=o/r; {builtin}; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]
+
+
+@pytest.mark.parametrize(
+    "argument, repo",
+    [
+        ("'$R'", None),
+        (r"\$R", None),
+        ('"\\$R"', None),
+        ('"$R"', "o/r"),
+        ("$R", "o/r"),
+        ('"${R}"', "o/r"),
+        ("'o/'\"${R#*/}\"", None),
+    ],
+)
+def test_repo_flag_expansion_preserves_shell_quoting(argument: str, repo: str | None) -> None:
+    assert refs(f"R=o/r; gh pr view 12 -R {argument}") == [(repo, 12, "viewed", None)]
+
+
+@pytest.mark.parametrize(
+    "argument, expected",
+    [
+        ("'repos/$R/pulls/12'", []),
+        (r"repos/\$R/pulls/12", []),
+        ('"repos/\\$R/pulls/12"', []),
+        ('"repos/$R/pulls/12"', [("o/r", 12, "viewed", None)]),
+        ("repos/${R}/pulls/12", [("o/r", 12, "viewed", None)]),
+        ("'repos/'\"$R\"'/pulls/12'", [("o/r", 12, "viewed", None)]),
+    ],
+)
+def test_api_expansion_preserves_shell_quoting(argument: str, expected: list) -> None:
+    assert refs(f"R=o/r; gh api {argument}") == expected
+
+
+@pytest.mark.parametrize("substitution", ['$(gh pr view 12 -R "$R")', '`gh pr view 12 -R "$R"`'])
+@pytest.mark.parametrize("assign_first", [False, True])
+def test_substitutions_see_only_preceding_assignments(
+    substitution: str, assign_first: bool
+) -> None:
+    command = f"R=o/r OUT={substitution}" if assign_first else f"OUT={substitution} R=o/r"
+    command += '; gh pr view 13 -R "$R"'
+    assert refs(command) == [
+        ("o/r" if assign_first else None, 12, "viewed", None),
+        ("o/r", 13, "viewed", None),
+    ]
+
+
 @pytest.mark.parametrize(
     "since, age",
     [
