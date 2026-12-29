@@ -378,3 +378,37 @@ def test_xml_shown_inside_a_fence_is_not_a_call():
     assert _calls(content) == []
     signals = extract_signals(_pr_turn(content, [(0, PR_RESULT)]))
     assert (signals["tool_calls"], signals["prs_submitted"]) == ({}, [])
+
+
+def test_call_drafted_in_thinking_is_not_a_call():
+    for call in (
+        "<tool-use><shell>gh pr create --title a --body b</shell></tool-use>",
+        f"{FENCE}shell\ngh pr create --title a --body b\n{FENCE}",
+        '@shell(call-1): {"command": "gh pr create --title a --body b"}',
+    ):
+        messages = [
+            {
+                "role": "assistant",
+                "content": f"<think>\n{call}\n</think>\nDone.",
+                "timestamp": "2026-12-28T10:00:00",
+            },
+            {
+                "role": "system",
+                "content": "https://github.com/o/r/pull/1",
+                "timestamp": "2026-12-28T10:00:01",
+                "metadata": {"tool_call": 0},
+            },
+        ]
+        signals = extract_signals(messages)
+        assert signals["tool_calls"] == {}, call
+        assert signals["deliverables"] == [], call
+
+
+def test_stamp_skips_a_call_drafted_in_thinking():
+    content = (
+        f"<think>\n{FENCE}shell\nls a\n{FENCE}\n</think>\n"
+        f"{FENCE}shell\ngh pr create --title a --body b\n{FENCE}"
+    )
+    calls, stamped = message_calls({"role": "assistant", "content": content}, "m")
+    assert [c.command for c in calls] == ["gh pr create --title a --body b"]
+    assert stamped == [calls[0].call_id]
