@@ -105,6 +105,15 @@ def test_a_pr_numbered_agent_mail_does_not_spend_the_pr_items_retry_budget(
     assert (
         redelivery_attempts_kind(make_item(types=["agent_msg_reply"], number=0)) is None
     )
+    # A grouped item owns the PR's counters; a thread key is not a PR number.
+    assert (
+        redelivery_attempts_kind(make_item(types=["agent_msg_reply", "pr_update"]))
+        is None
+    )
+    assert (
+        redelivery_attempts_kind(make_item(types=["agent_msg_reply"], number="msg:7"))
+        is None
+    )
 
     mail_counter = redelivery_attempts_file(
         config, mail_item.repo, mail_item.number, kind
@@ -142,3 +151,48 @@ def test_a_pr_numbered_agent_mail_does_not_spend_the_pr_items_retry_budget(
         "msg:thread-7",
         attempts_kind=kind,
     )
+
+
+def test_a_denied_claim_leaves_the_prs_pending_notification_state(
+    tmp_path: Path, cooldown_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mail owns no repo#number state; purging it would consume the PR's event.
+
+    The rollback exists to clear the launch stamp. Reusing it unchanged also
+    ran ``purge_pending_notif_state`` for the PR the message is about, so the
+    PR's own unhandled notification disappeared without any worker seeing it.
+    """
+    monkeypatch.delenv("PM_SLOT_KEY", raising=False)
+    monkeypatch.delenv("PM_MAX_REDELIVERY_ATTEMPTS", raising=False)
+    config = make_config(tmp_path)
+    pending = config.pending_state_dir
+    pending.mkdir(parents=True, exist_ok=True)
+    for name, text in (
+        ("notif-9.map", "gptme/gptme-contrib#1234"),
+        ("notif-9.state", "seen"),
+    ):
+        (pending / name).write_text(text, encoding="utf-8")
+
+    run_cmd = FakeRunCmd()
+    run_cmd.on("work-claim", returncode=1)
+    rc = run_work_file(
+        _write_work_file(tmp_path, make_item(types=["agent_msg_reply"])),
+        config,
+        make_hooks(run_cmd=run_cmd, claim_tool=["fake-coordination"]),
+        backend="claude-code",
+    )
+
+    assert rc == 0
+    assert (pending / "notif-9.map").exists()
+    assert (pending / "notif-9.state").exists()
+
+    # Promotion is the same collision in the other direction: a mail that
+    # delivered something must not promote the PR's pending event either.
+    promote_item_state(
+        config,
+        "gptme/gptme-contrib",
+        1234,
+        attempts_kind="agent-mail",
+        owns_number_state=False,
+    )
+    assert not (config.state_dir / "notif-9.map").exists()
