@@ -760,3 +760,65 @@ class TestSearchSessionsFileFilter:
             results = search_sessions("auth bug", file_path="/src/auth.py")
         assert len(results) == 1
         assert results[0].harness == "claude-code"
+
+
+# ---------------------------------------------------------------------------
+# Scan without an index: agy (gptme/gptme-contrib#4167)
+# ---------------------------------------------------------------------------
+
+AGY_SID = "11111111-2222-4333-8444-555555555555"
+
+
+def _agy_transcript(brain: Path, content: str, sid: str = AGY_SID) -> Path:
+    logs = brain / sid / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    created = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    path = logs / "transcript.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": created,
+                "content": content,
+            }
+        )
+        + "\n"
+    )
+    return path
+
+
+class TestSearchSessionsAgy:
+    def test_scan_finds_agy_session(self, tmp_path: Path, monkeypatch):
+        brain = tmp_path / "brain"
+        path = _agy_transcript(brain, "fix the walrus parser")
+        monkeypatch.setenv("AGY_BRAIN_DIR", str(brain))
+        results = search_sessions("walrus", harness="agy")
+        assert [r.path for r in results] == [str(path)]
+        assert results[0].harness == "agy"
+        assert results[0].session_id == AGY_SID
+
+    def test_scan_without_harness_includes_agy(self, tmp_path: Path, monkeypatch):
+        brain = tmp_path / "brain"
+        _agy_transcript(brain, "fix the walrus parser")
+        monkeypatch.setenv("AGY_BRAIN_DIR", str(brain))
+        with (
+            patch("gptme_sessions.search.discover_gptme_sessions", return_value=[]),
+            patch("gptme_sessions.search.discover_cc_sessions", return_value=[]),
+            patch("gptme_sessions.search.discover_codex_sessions", return_value=[]),
+            patch("gptme_sessions.search.discover_copilot_sessions", return_value=[]),
+            patch("gptme_sessions.search.discover_pi_sessions", return_value=[]),
+        ):
+            results = search_sessions("walrus")
+        assert [r.harness for r in results] == ["agy"]
+
+    def test_cli_search_without_index_finds_agy(self, tmp_path: Path, monkeypatch):
+        brain = tmp_path / "brain"
+        _agy_transcript(brain, "fix the walrus parser")
+        monkeypatch.setenv("AGY_BRAIN_DIR", str(brain))
+        monkeypatch.setenv("GPTME_SESSIONS_INDEX", str(tmp_path / "no-index.sqlite"))
+        out = CliRunner().invoke(cli, ["search", "walrus", "--harness", "agy"])
+        assert out.exit_code == 0, out.output
+        assert AGY_SID in out.output

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .discovery import (
+    discover_agy_sessions,
     discover_cc_sessions,
     discover_codex_sessions,
     discover_copilot_sessions,
@@ -253,15 +254,15 @@ def search_sessions(
     """Search session transcripts and return results ranked by recency then hit count.
 
     Uses ``read_transcript()`` for harness-agnostic normalization across
-    gptme, claude-code, codex, copilot and pi sessions.
+    gptme, claude-code, codex, copilot, pi and agy sessions.
 
     Parameters
     ----------
     query:
         Substring to search for (case-insensitive by default).
     harness:
-        Limit to a specific harness (``"gptme"``, ``"claude-code"``, ``"codex"``, ``"copilot"``
-        or ``"pi"``).
+        Limit to a specific harness (``"gptme"``, ``"claude-code"``, ``"codex"``, ``"copilot"``,
+        ``"pi"`` or ``"agy"``).
         ``None`` searches all supported harnesses.
     days:
         Search sessions from the last N days.
@@ -291,6 +292,8 @@ def search_sessions(
         paths.extend(discover_copilot_sessions(start, today))
     if harness in (None, "pi"):
         paths.extend(discover_pi_sessions(start, today))
+    if harness in (None, "agy"):
+        paths.extend(discover_agy_sessions(start, today))
 
     results: list[SearchResult] = []
     for path in paths:
