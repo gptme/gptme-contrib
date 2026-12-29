@@ -14,6 +14,7 @@ import hashlib
 import math
 import os
 import re
+import shlex
 import stat
 import tempfile
 import warnings
@@ -228,12 +229,67 @@ _SELF_RELEASING_LABELS = ("live_event:", "task_dependency:", "time_gate:")
 _PR_STATE_FIELDS = {"state", "mergedAt"}
 
 
+def _extract_shell_commands(probe: str) -> list[list[str]] | None:
+    """Split a shell probe into simple command token lists, including inside $(...)."""
+    commands: list[list[str]] = []
+    for raw_seg in re.split(r"&&|\|\||[;|\n]", probe):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            return None
+        commands.append(tokens)
+        for tok in tokens:
+            if tok.startswith("$(") and tok.endswith(")"):
+                nested = _extract_shell_commands(tok[2:-1])
+                if nested is None:
+                    return None
+                commands.extend(nested)
+            elif "$(" in tok or "`" in tok:
+                return None
+    return commands
+
+
 def _reads_only_pr_state(probe: str) -> bool:
     """True for a probe that asks GitHub about a PR's state and nothing else."""
-    if "gh pr view" not in probe or "gh api" in probe:
+    commands = _extract_shell_commands(probe)
+    if not commands:
         return False
-    asked = re.findall(r"--json[ =]+([\w,]+)", probe)
-    return bool(asked) and all(set(f.split(",")) <= _PR_STATE_FIELDS for f in asked)
+    gh_invocations = 0
+    for tokens in commands:
+        if "gh" not in tokens:
+            continue
+        idx = tokens.index("gh")
+        args = tokens[idx + 1 :]
+        if len(args) < 2 or args[0] != "pr" or args[1] != "view":
+            return False
+        gh_invocations += 1
+        json_fields: list[str] = []
+        i = 2
+        while i < len(args):
+            tok = args[i]
+            if tok in ("-c", "--comments", "-w", "--web"):
+                return False
+            if tok == "--json":
+                if i + 1 >= len(args):
+                    return False
+                json_fields.append(args[i + 1])
+                i += 2
+                continue
+            if tok.startswith("--json="):
+                json_fields.append(tok.split("=", 1)[1])
+                i += 1
+                continue
+            i += 1
+        if not json_fields:
+            return False
+        for field_list in json_fields:
+            fields = [f.strip() for f in field_list.split(",")]
+            if not fields or not all(f in _PR_STATE_FIELDS for f in fields):
+                return False
+    return gh_invocations > 0
 
 
 def probe_releases_wait(metadata: dict[str, Any]) -> bool:

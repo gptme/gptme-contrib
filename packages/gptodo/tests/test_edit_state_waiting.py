@@ -428,6 +428,24 @@ MERGE_PROBE = 'test "$(gh pr view 7 --repo o/r --json state --jq .state)" = MERG
             [],
             None,
         ),
+        (
+            "external_review: o/r#7 chained comments check",
+            "gh pr view 7 --json state --jq .state | grep -q OPEN && gh pr view 7 --comments | grep -q LGTM",
+            [],
+            None,
+        ),
+        (
+            "external_review: o/r#7 quoted reviews list",
+            'gh pr view 7 --json state --json "reviews"',
+            [],
+            None,
+        ),
+        (
+            "external_review: o/r#7 quoted comments list",
+            'gh pr view 7 --json "comments"',
+            [],
+            None,
+        ),
     ],
 )
 def test_parking_with_a_probe_declares_a_machine_wait(
