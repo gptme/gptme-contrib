@@ -2173,9 +2173,14 @@ latest_comment_is_bot_waiting() {
     # lookup unless the fetched comments contain the head-scoped marker.
     # A here-string avoids grep -q closing a pipe early under pipefail when
     # the paginated comment history exceeds the pipe buffer.
+    # A failed lookup must fall through, not report "not waiting": the same
+    # comments still carry a plain handoff phrase, and the jq below ORs the
+    # phrase against the head-scoped marker. Returning 1 here would emit the
+    # author notification as new work and relaunch the NOOP sessions this
+    # suppression exists to stop (aw-server-rust#660 class).
     local head_sha=""
     if grep -qi -- "$PM_HUMAN_MERGE_MARKER" <<< "$comments_json"; then
-        head_sha=$(gh api "repos/$repo/pulls/$number" --jq '.head.sha' 2>/dev/null) || return 1
+        head_sha=$(gh api "repos/$repo/pulls/$number" --jq '.head.sha' 2>/dev/null) || head_sha=""
     fi
 
     # `user` is nullable in GitHub's schema (deleted accounts), so every login

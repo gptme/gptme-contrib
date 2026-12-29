@@ -127,6 +127,10 @@ def _run_gate(
     env["TEST_REPO"] = TEST_REPO
     env["TEST_PR_NUMBER"] = str(TEST_PR)
     env["TEST_HEAD_SHA"] = head_sha
+    # Pin the marker name: the script honours an inherited override, and a
+    # runner that sets one would make the negative assertion vacuous and the
+    # positive one fail spuriously.
+    env["PM_HUMAN_MERGE_MARKER"] = "bob-pm-human-merge-required"
     env["TEST_CAN_MERGE"] = can_merge
     env["COMMENT_MARKER"] = str(marker)
     if comments is not None:

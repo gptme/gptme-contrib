@@ -193,6 +193,9 @@ if argv[0] == "api":
         print(apply_jq({"state": subject_state}, jq_expr))
         sys.exit(0)
     if "/pulls/" in endpoint and endpoint.endswith(str(notif_number)):
+        if os.environ.get("TEST_PULLS_LOOKUP_FAILS") == "1":
+            sys.stderr.write("boom: pulls lookup failed\\n")
+            sys.exit(1)
         lookup_log = os.environ.get("TEST_PULLS_LOOKUP_LOG")
         if lookup_log:
             with open(lookup_log, "a") as fh:
@@ -239,6 +242,7 @@ def _run_gate(
     comment_count: int = 1,
     waiting_body: str | None = None,
     head_sha: str | None = None,
+    pulls_lookup_fails: str = "0",
     author: str = "test-author",
     comment_author: str = "test-author",
     ghost_activity: str = "0",
@@ -261,6 +265,7 @@ def _run_gate(
         env["TEST_WAITING_BODY"] = waiting_body
     if head_sha is not None:
         env["TEST_HEAD_SHA"] = head_sha
+    env["TEST_PULLS_LOOKUP_FAILS"] = pulls_lookup_fails
     env["TEST_HUMAN_AFTER_WAITING"] = human_after_waiting
     env["TEST_BOT_AFTER_WAITING"] = bot_after_waiting
     env["TEST_HUMAN_REVIEW_AFTER_WAITING"] = human_review_after_waiting
@@ -272,6 +277,9 @@ def _run_gate(
     # Hermetic: the gate must resolve its own identity from --author, not an
     # ambient BOT_USERNAME exported in the developer's shell.
     env.pop("BOT_USERNAME", None)
+    # Same for the marker name: an inherited override would make the
+    # head-scoped assertions below silently test a different marker.
+    env.pop("PM_HUMAN_MERGE_MARKER", None)
     env["PATH"] = f"{tmp}:{env['PATH']}"
 
     # Established state dir: seed a sibling so first-sight emits.
@@ -450,6 +458,36 @@ PM_HUMAN_MERGE_BODY = (
     "monitoring marked it `human_merge_required`.\n\n"
     "<!-- bob-pm-human-merge-required head=a65ead926a4080f6a17de9af384a6a87774f5761 -->"
 )
+
+
+PM_PULL_ONLY_HANDOFF_BODY = (
+    "CI-green and mergeable — **waiting only on a maintainer click**.\n\n"
+    "This PR is ready to merge, but the bot has pull-only access to this repo "
+    "and can't self-merge — surfacing it here so it isn't lost.\n\n"
+    "<!-- bob-pm-human-merge-required head=a65ead926a4080f6a17de9af384a6a87774f5761 -->"
+)
+
+
+def test_handoff_suppresses_when_the_head_lookup_fails() -> None:
+    """A failed pulls/N lookup must not turn a handoff PR into new work.
+
+    The head lookup is only needed to head-scope the marker; the handoff body
+    also carries the plain anchor phrase. Returning "not waiting" on the failed
+    lookup emitted the author notification as new work and relaunched the NOOP
+    sessions this suppression exists to stop (aw-server-rust#660 class).
+    """
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        result = _run_gate(
+            tmp,
+            state_dir,
+            waiting_body=PM_PULL_ONLY_HANDOFF_BODY,
+            pulls_lookup_fails="1",
+        )
+        assert result.returncode in (0, 1), result.stderr
+        assert _emitted_notifications(result.stdout) == [], result.stdout
 
 
 def test_human_merge_marker_suppresses_author_notification() -> None:
