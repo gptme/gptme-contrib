@@ -1,5 +1,6 @@
 """``--cache-dir``: same pages, less work."""
 
+import hashlib
 import os
 from pathlib import Path
 
@@ -67,7 +68,15 @@ def test_only_the_changed_page_is_rendered(
     assert len(after) == len(before) and len(before - after) == 1  # and the old one is
 
 
-@pytest.mark.parametrize("damage", [b"", b"garbage", b"0" * 64 + b"\n<script>x</script>"])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        b"",
+        b"garbage",
+        b"0" * 64 + b"\n<script>x</script>",
+        hashlib.sha256(b"\xff").hexdigest().encode() + b"\n\xff",
+    ],
+)
 def test_a_damaged_entry_is_rendered_again(
     workspace: Path, tmp_path: Path, rendered: list[str], damage: bytes
 ) -> None:

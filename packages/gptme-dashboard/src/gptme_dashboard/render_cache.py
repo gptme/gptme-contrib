@@ -63,7 +63,7 @@ class RenderCache:
             checksum, _, body = path.read_bytes().partition(b"\n")
             if checksum.decode("ascii", "replace") == _sha256(body):
                 return body.decode("utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             pass
         html = render(text)
         self._write(path, html)
