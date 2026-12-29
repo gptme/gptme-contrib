@@ -20,7 +20,6 @@ from typing import cast
 
 from gptme_review import lifecycle, marker_store
 from gptme_review.shard import Shard
-from gptme_review.suppressions import merge_suppressions
 from gptme_review.sweep_outcome import (
     SUPERSEDED_MARKER,
     TOO_LARGE_MARKER,
@@ -1235,12 +1234,11 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
     # Historical rejection stamps are claims too. Do not let a carried
     # suppression hide a fresh P0/P1 after its live reply stopped qualifying.
     from gptme_review.core import matches_entry
-    from gptme_review.disposition_evidence import rechecked_suppressions
+    from gptme_review.disposition_evidence import merge_rechecked_suppressions
 
-    suppressed = rechecked_suppressions(
+    suppressed, added = merge_rechecked_suppressions(
         suppressed, findings, live_dismissals, matches_entry
     )
-    suppressed, added = merge_suppressions(suppressed, live_dismissals)
     for entry in added:
         print(
             f"  suppressing {entry.get('why') or 'dismissed'} finding "

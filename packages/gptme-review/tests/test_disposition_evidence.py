@@ -182,6 +182,8 @@ def test_carried_rejections_use_actual_finding_matching(why):
     assert core.filter_suppressed([finding], [entry])[1]
     assert rechecked_suppressions([entry], [finding], [], core.matches_entry) == []
     live = core.suppression_entry(finding, why="dismissed")
+    assert rechecked_suppressions([entry], [finding], [live], core.matches_entry) == []
+    live["allows_high_severity"] = True
     assert rechecked_suppressions([entry], [finding], [live], core.matches_entry) == [
         entry
     ]
@@ -196,3 +198,45 @@ def test_other_reply_does_not_replace_a_closing_disposition():
         (comments, {"fp": "a", "reason": "other"}),
     ]
     assert collect_dispositions(stamps)["a"]["reason"] == "accepted-tradeoff"
+
+
+@pytest.mark.parametrize("severity", ["P0", "P1", "P2"])
+@pytest.mark.parametrize("reason", ["rejected", "wontfix", "phrase"])
+@pytest.mark.parametrize("carried", [False, True])
+def test_old_low_severity_rejection_cannot_suppress_a_new_high_finding(
+    severity, reason, carried
+):
+    """Use actual comment parsing, ledger merge, recheck and suppression inputs."""
+    from gptme_review.disposition_evidence import merge_rechecked_suppressions
+
+    w = writer.bind_io(writer.default_io(sweep_identity("alice", "alice-review")))
+    finding = {
+        "file": "app.py",
+        "line": 1,
+        "severity": severity,
+        "body": "Return value drops the cancelled charge before validation",
+    }
+    entry = core.suppression_entry(finding, why="dismissed")
+    body = (
+        w.inline_finding_marker()
+        + "\n<!-- alice-review-fp "
+        + json.dumps(entry)
+        + " -->\n**P2** old severity"
+    )
+    reply = "False positive: the caller already validates the returned charge."
+    if reason != "phrase":
+        reply += (
+            "\n<!-- alice-review-disposition "
+            + json.dumps({"fp": entry["fp"], "reason": reason})
+            + " -->"
+        )
+    comments = [
+        {"id": 1, "user": {"login": "alice"}, "body": body},
+        {"id": 2, "in_reply_to_id": 1, "user": {"login": "alice"}, "body": reply},
+    ]
+    live = w.rejected_findings(comments)
+    checked, _ = merge_rechecked_suppressions(
+        [entry] if carried else [], [finding], live, core.matches_entry
+    )
+    kept, _ = core.filter_suppressed([finding], checked)
+    assert bool(kept) is (severity in ("P0", "P1") and reason != "wontfix")

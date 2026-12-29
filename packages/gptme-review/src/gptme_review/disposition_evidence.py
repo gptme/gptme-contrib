@@ -51,7 +51,13 @@ def rechecked_suppressions(
     matches: Callable[[Mapping[str, object], Mapping[str, object]], bool],
 ) -> list[dict]:
     """Use the production matcher, including fuzzy matches and legacy rows."""
-    live = [e for e in live_dismissals if e.get("why") == "dismissed"]
+    # Only live reply parsing under high-severity rules supplies this bit. A
+    # flag carried in suppression history never verifies its own authority.
+    live = [
+        e
+        for e in live_dismissals
+        if e.get("why") == "dismissed" and e.get("allows_high_severity") is True
+    ]
     return [
         e
         for e in suppressed
@@ -62,6 +68,20 @@ def rechecked_suppressions(
             if f.get("severity") in ("P0", "P1") and matches(f, e)
         )
     ]
+
+
+def merge_rechecked_suppressions(
+    suppressed: Sequence[dict],
+    findings: Sequence[dict],
+    live_dismissals: Sequence[dict],
+    matches: Callable[[Mapping[str, object], Mapping[str, object]], bool],
+) -> tuple[list[dict], list[dict]]:
+    """Recheck after merging so live low-severity claims cannot re-enter."""
+    from gptme_review.suppressions import merge_suppressions
+
+    merged, added = merge_suppressions(suppressed, live_dismissals)
+    checked = rechecked_suppressions(merged, findings, live_dismissals, matches)
+    return checked, [e for e in added if e in checked]
 
 
 def disposition_has_response(stamp: Mapping[str, object]) -> bool:

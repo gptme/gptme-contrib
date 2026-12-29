@@ -1586,6 +1586,16 @@ def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
         ):
             continue
         dismissed = {**entry, "why": "dismissed"}
+        # A low-severity rejection is not counter-evidence to a later P0/P1.
+        # Re-evaluate the live reply under the high-severity rules; an explicit
+        # wontfix still records the deliberately preserved authority.
+        dismissed["allows_high_severity"] = thread_rejects_finding(
+            replies.get(cid, ()),
+            str(entry["fp"]),
+            stamp_re=_disposition_re(),
+            is_rejection=is_rejection,
+            severity="P1",
+        )
         # The entry's line anchor is in the coordinates of the commit the
         # finding was posted against; stamping it is what lets the diff guard
         # in `filter_suppressed` tell when those exact lines were rewritten.
