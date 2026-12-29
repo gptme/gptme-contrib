@@ -322,4 +322,6 @@ def test_a_task_titled_readme_stays_a_task(tmp_path: Path, monkeypatch) -> None:
     assert (tmp_path / "tasks" / "readme.md").is_file()
 
     ready = CliRunner().invoke(cli, ["ready"])
-    assert "readme" in ready.output, ready.output
+    assert ready.exit_code == 0, ready.output
+    assert "No tasks found" not in ready.output, ready.output
+    assert "readme" in ready.output.replace(str(tmp_path), ""), ready.output

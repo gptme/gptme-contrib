@@ -522,38 +522,17 @@ def _share_lock(fd: int, gid: int, mode: int) -> None:
     os.fchmod(fd, mode)
 
 
-def _private_stamp_lock_file(inbox: os.stat_result) -> Path:
-    """Return this user's own lock file for a sticky shared inbox."""
-    base = os.environ.get("XDG_CACHE_HOME", "").strip()
-    try:
-        # XDG: ignore a relative path. It would give each working directory its own lock.
-        cache = Path(base) if os.path.isabs(base) else Path.home() / ".cache"
-    except RuntimeError as exc:
-        raise OSError(f"no home directory for the stamp lock: {exc}") from exc
-    locks = cache / "gptmail" / "stamp-locks"
-    ensure_private_dir(locks)
-    # By inode, so every path to the inbox gives the same lock.
-    return locks / f"{inbox.st_dev}-{inbox.st_ino}.lock"
-
-
 def _stamp_lock_file(inbox: Path) -> Path:
     """Return the inbox's stamp lock file, created with the inbox's own access.
 
     ``FileLock`` creates files as 0600. In an inbox shared by several users, that
     would lock out everyone but the first one to stamp a message.
-
-    In a sticky inbox (``1777``) others may add files but not replace a message
-    they don't own. A lock in there would let them hold it, or create it first,
-    and so block every stamp. The lock is then a private file of the stamping
-    user. It does not serialize a message's owner against the inbox's owner.
     """
     lock = inbox / ".stamp.lock"
     # Write bits only: ``flock`` works on a read-only descriptor, so a read bit
     # would let any local user who can read the file hold the lock forever. Whoever
     # may replace a message (write on the inbox) gets read and write on the lock.
     access = inbox.stat()
-    if access.st_mode & stat.S_ISVTX and access.st_mode & 0o022:
-        return _private_stamp_lock_file(access)
     writers = stat.S_IMODE(access.st_mode) & 0o222
     mode = writers | (writers << 1)
     # Build the file with its final mode first and link it into place, so a
