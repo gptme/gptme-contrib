@@ -586,7 +586,7 @@ def test_v2_claude_reply_split_by_its_results_is_one_step():
 
 
 @pytest.mark.parametrize("version", [1, 2])
-@pytest.mark.parametrize("fragment_type", ["text", "thinking"])
+@pytest.mark.parametrize("fragment_type", ["text", "thinking", "thinking-and-text"])
 @pytest.mark.parametrize("same_reply", [False, True])
 def test_claude_text_fragment_after_result_keeps_reply_group(version, fragment_type, same_reply):
     from gptme_sessions.transcript import _normalize_cc
@@ -614,10 +614,16 @@ def test_claude_text_fragment_after_result_keeps_reply_group(version, fragment_t
 
     reply_id = "msg_1" if same_reply else "msg_2"
     fragment_key = "thinking" if fragment_type == "thinking" else "text"
+    fragment = [{"type": fragment_type, fragment_key: "Also checking b."}]
+    if fragment_type == "thinking-and-text":
+        fragment = [
+            {"type": "thinking", "thinking": "Reasoning about b."},
+            {"type": "text", "text": "Also checking b."},
+        ]
     records = [
         assistant("msg_1", [call("a")]),
         result("a"),
-        assistant(reply_id, [{"type": fragment_type, fragment_key: "Also checking b."}]),
+        assistant(reply_id, fragment),
         assistant(reply_id, [call("b")]),
         result("b"),
     ]
@@ -629,6 +635,11 @@ def test_claude_text_fragment_after_result_keeps_reply_group(version, fragment_t
         groups = [[c["tool_call_id"] for c in s.get("tool_calls", [])] for s in steps]
         tokens = [s["metrics"]["prompt_tokens"] for s in steps]
         assert "Also checking b." in steps[-1]["message"]
+        if fragment_type == "thinking-and-text":
+            assert "Reasoning about b." in steps[-1]["message"]
+            if not same_reply:
+                assert not steps[0].get("extra", {}).get("is_reasoning")
+                assert "Reasoning about b." not in steps[0]["message"]
         assert [r["source_call_id"] for s in steps for r in s["observation"]["results"]] == [
             "a",
             "b",
@@ -643,6 +654,12 @@ def test_claude_text_fragment_after_result_keeps_reply_group(version, fragment_t
             p.text == "Also checking b." or (p.reasoning and p.reasoning.text == "Also checking b.")
             for p in steps[-1].content
         )
+        if fragment_type == "thinking-and-text":
+            assert any(
+                p.reasoning and p.reasoning.text == "Reasoning about b." for p in steps[-1].content
+            )
+            if not same_reply:
+                assert not any(p.reasoning for p in steps[0].content)
         assert [a.output[0].text for s in steps for a in s.actions] == ["ok", "ok"]
     assert groups == ([["a", "b"]] if same_reply else [["a"], ["b"]])
     assert tokens == ([10] if same_reply else [10, 10])

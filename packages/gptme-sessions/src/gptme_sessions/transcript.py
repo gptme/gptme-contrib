@@ -102,6 +102,10 @@ class NormalizedMessage:
         True for a message delivered while the agent was already working (a
         background job result, or something typed or sent by a peer). It did
         not start a turn, so it must not be counted as a wake or a new prompt.
+    reply_id : str | None
+        Source assistant reply identity, when recorded by the harness. Unlike
+        ``usage_carried``, this identifies reply boundaries independently of
+        which fragment owns the usage.
     usage_carried : bool
         True for a fragment of one source record that was split into several
         messages when the record's usage sits on another fragment, and for a
@@ -139,6 +143,7 @@ class NormalizedMessage:
     usage: dict | None = None
     cwd: str | None = None
     origin: str | None = None
+    reply_id: str | None = None
     usage_carried: bool = False
     usage_only: bool = False
     model: str | None = None
@@ -843,7 +848,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 latest_usage = merge_usage(prev_target.usage, usage)
                 if prev_target.is_reasoning and non_reasoning is not None:
                     prev_target.usage = None
-                    # Moving usage must not erase the first fragment's reply boundary.
+                    prev_target.usage_carried = True
                     non_reasoning.usage = latest_usage
                     usage_target_by_msg_id[msg_id] = non_reasoning
                 elif usage is not None:
@@ -897,6 +902,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                                 usage_only=True,
                             )
                         )
+            for message in emitted:
+                message.reply_id = msg_id
             normalized.extend(emitted)
 
         elif rec_type == "system" and record.get("subtype") == "compact_boundary":
