@@ -349,6 +349,42 @@ async def test_answer_is_bounded() -> None:
     assert len(result["results"]) <= 2500
 
 
+@pytest.mark.asyncio
+async def test_source_links_survive_a_long_answer() -> None:
+    """gptme appends the links, so cutting the whole text would drop them."""
+    links = [f"[{n}] Page {n} - https://example.com/{n}" for n in range(1, 11)]
+    text = "x" * 10_000 + "\n\nSources:\n" + "\n".join(links)
+    result = await run_web_search(QUERY, search=lambda q, b: text)
+    assert result["results"] == "x" * 2500
+    assert result["sources"] == links[:8]
+
+
+@pytest.mark.asyncio
+async def test_a_sources_heading_without_links_stays_in_the_answer() -> None:
+    text = "Two kinds.\n\nSources:\nspring water and rain"
+    result = await run_web_search(QUERY, search=lambda q, b: text)
+    assert result["results"] == text
+    assert result["sources"] == "no source links returned"
+
+
+@pytest.mark.asyncio
+async def test_links_match_the_format_gptme_writes() -> None:
+    """Pin the shape shared with gptme, when the installed one has it."""
+    perplexity = pytest.importorskip("gptme.tools._browser_perplexity")
+    if not hasattr(perplexity, "_with_sources"):
+        pytest.skip("this gptme returns no source links")
+    text = perplexity._with_sources(
+        "France[1] and Spain[2].",
+        [("Title", "https://a.example"), ("", "https://b.example")],
+    )
+    result = await run_web_search(QUERY, search=lambda q, b: text)
+    assert result["results"] == "France[1] and Spain[2]."
+    assert result["sources"] == [
+        "[1] Title - https://a.example",
+        "[2] https://b.example",
+    ]
+
+
 def test_schema_requires_a_query() -> None:
     schema = web_search_tool_schema()
     assert schema["name"] == TOOL_NAME == "web_search"
