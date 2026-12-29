@@ -14,6 +14,7 @@ import hashlib
 import math
 import os
 import re
+import shlex
 import stat
 import tempfile
 import warnings
@@ -228,12 +229,100 @@ _SELF_RELEASING_LABELS = ("live_event:", "task_dependency:", "time_gate:")
 _PR_STATE_FIELDS = {"state", "mergedAt"}
 
 
+_SHELL_OPERATORS = ";&|()\n"
+_GH_VALUE_OPTIONS = {"--repo", "-R", "--jq", "-q"}
+
+
+def _extract_shell_commands(probe: str) -> list[list[str]] | None:
+    """Split a shell probe into simple command token lists, including inside $(...).
+
+    None if in doubt: an open quote, a backtick, a background job, or a quoted or
+    escaped operator, which looks the same as a real one once it is a token.
+    """
+    unquoted = re.sub(
+        r"""'[^']*'|"(?:\\.|[^"\\])*"|(\\.)""",
+        lambda match: match[1] or "",
+        probe,
+        flags=re.DOTALL,
+    )
+    if re.search(rf"\\[{_SHELL_OPERATORS}]", unquoted) or re.search(
+        rf"(['\"])[{_SHELL_OPERATORS}]+\1", probe
+    ):
+        return None
+    lexer = shlex.shlex(probe, posix=True, punctuation_chars=_SHELL_OPERATORS)
+    lexer.whitespace = " \t"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    commands: list[list[str]] = [[]]
+    for i, tok in enumerate(tokens):
+        if tok == "&":
+            # ``2>&1`` and ``&>file`` belong to the command, a lone ``&`` ends it.
+            if not (tokens[i - 1 : i] and tokens[i - 1].endswith(">")) and not (
+                tokens[i + 1 : i + 2] and tokens[i + 1].startswith(">")
+            ):
+                return None
+        elif tok and not tok.strip(_SHELL_OPERATORS):
+            commands.append([])
+        elif tok.startswith("$(") and tok.endswith(")"):
+            nested = _extract_shell_commands(tok[2:-1])
+            if nested is None:
+                return None
+            commands[-1].append(tok)
+            commands[:0] = nested
+        elif "$(" in tok or "`" in tok or re.search(r"\bgh\s", tok):
+            return None
+        else:
+            commands[-1].append(tok)
+    return [command for command in commands if command]
+
+
 def _reads_only_pr_state(probe: str) -> bool:
     """True for a probe that asks GitHub about a PR's state and nothing else."""
-    if "gh pr view" not in probe or "gh api" in probe:
+    commands = _extract_shell_commands(probe)
+    if not commands:
         return False
-    asked = re.findall(r"--json[ =]+([\w,]+)", probe)
-    return bool(asked) and all(set(f.split(",")) <= _PR_STATE_FIELDS for f in asked)
+    gh_invocations = 0
+    for tokens in commands:
+        idx = next((i for i, t in enumerate(tokens) if t.split("/")[-1] == "gh"), None)
+        if idx is None:
+            continue
+        args = tokens[idx + 1 :]
+        if len(args) < 2 or args[0] != "pr" or args[1] != "view":
+            return False
+        for i, arg in enumerate(args):
+            # Loops use ``$n`` for the number or repo; elsewhere it may be options.
+            is_value = i == 2 or args[i - 1] in _GH_VALUE_OPTIONS
+            if "$" in arg and (arg == "$" or not is_value):
+                return False
+        gh_invocations += 1
+        json_fields: list[str] = []
+        i = 2
+        while i < len(args):
+            tok = args[i]
+            if tok in ("-c", "--comments", "-w", "--web"):
+                return False
+            if tok == "--json":
+                if i + 1 >= len(args):
+                    return False
+                json_fields.append(args[i + 1])
+                i += 2
+                continue
+            if tok.startswith("--json="):
+                json_fields.append(tok.split("=", 1)[1])
+                i += 1
+                continue
+            i += 1
+        if not json_fields:
+            return False
+        for field_list in json_fields:
+            fields = [f.strip() for f in field_list.split(",")]
+            if not fields or not all(f in _PR_STATE_FIELDS for f in fields):
+                return False
+    return gh_invocations > 0
 
 
 def probe_releases_wait(metadata: dict[str, Any]) -> bool:
