@@ -288,6 +288,16 @@ def _line_digest(line: str) -> str:
     return hashlib.sha256(line.encode("utf-8", "surrogateescape")).hexdigest()
 
 
+# A row may skip parsing in ``rewrite()`` only if its *first* key is a non-empty
+# string ``session_id`` (how the store itself writes rows). Anything else, such
+# as a nested ``session_id``, a falsy non-string id, or a different key order,
+# takes the parse path so an id-less row still gets its derived id persisted.
+# So does any row with a backslash or a second ``"session_id"`` literal: the last
+# duplicate key wins in ``json.loads``, so a later ``null``/``""``/escaped
+# (``"tar\\u0067et"``) value changes the row's real id behind the first key.
+_FAST_ROW_ID_RE = re.compile(r'\s*\{\s*"session_id"\s*:\s*"[^"\\]+"')
+
+
 def _row_json(record: SessionRecord) -> str:
     """Serialize a record for the store, omitting a store-invented timestamp.
 
@@ -645,6 +655,22 @@ class SessionStore:
             emitted_indices: set[int] = set()
             out_lines: list[str] = []
             taken_ids: set[str] = set()
+            # Fast path for small upserts (e.g. single-record grade updates):
+            # untouched rows that cannot match any target session_id and are
+            # not id-less pass through verbatim without JSON decode/encode.
+            # This is not JSON validation: the fallback below also preserves
+            # malformed/undecodable rows verbatim rather than dropping them.
+            fast_target_ids: tuple[str, ...] = ()
+            if 0 < len(by_id) <= 64 and all(
+                isinstance(tid, str)
+                and tid
+                and tid.isascii()
+                and '"' not in tid
+                and "\\" not in tid
+                and not tid.startswith("noid-")
+                for tid in by_id
+            ):
+                fast_target_ids = tuple(by_id)
 
             if self.path.exists():
                 with open(
@@ -654,6 +680,18 @@ class SessionStore:
                     newline="",
                 ) as f:
                     for raw in f:
+                        if (
+                            fast_target_ids
+                            and _FAST_ROW_ID_RE.match(raw)
+                            and "\\" not in raw
+                            and raw.count('"session_id"') == 1
+                            and '"noid-' not in raw
+                            and not any(tid in raw for tid in fast_target_ids)
+                        ):
+                            if not raw.strip():
+                                continue
+                            out_lines.append(raw if raw.endswith("\n") else raw + "\n")
+                            continue
                         line = raw.strip()
                         if not line:
                             continue
