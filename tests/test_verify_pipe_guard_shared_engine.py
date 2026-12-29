@@ -134,14 +134,17 @@ def test_stalled_engine_keeps_the_local_checker(
     assert _reason(guard.check(payload())) == guard.MASKED_REASON
 
 
-def test_command_without_a_pipe_starts_no_process(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "command", ["pytest -q || true; git push", "pytest -q | tail -1; ls"]
+)
+def test_command_without_pipe_or_publication_starts_no_process(
+    command: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
         guard.subprocess, "run", lambda *a, **k: pytest.fail("process started")
     )
     monkeypatch.setattr(guard.shutil, "which", lambda *a, **k: "/fixture/gptme-util")
-    assert guard.check(payload("pytest -q || true; git push")) is None
+    assert guard.check(payload(command)) is None
 
 
 def _engine_python() -> str | None:
@@ -207,7 +210,9 @@ def engine() -> None:
         ("(./check | tail) && ${GIT} push", True),
         ("(./check | tail) && git `printf push`", True),
         ("(./check | tail) && git $(printf push)", True),
-        ("(./check | tail) && ${GH} pr create", True),
+        ("(git diff --check) | tail && ${GH} pr create", True),
+        ("find . -exec ./lint {} + | tail && (git add f; git push)", True),
+        ("awk 'BEGIN{system(\"./check\")}' | tail && (git push)", True),
         ("(./check | tail) && echo push the button", False),
         ("p() { git push; }; ./check | tail; p", True),
         ("for i in 1 2; do git push; ./check | tail; done", True),
@@ -215,6 +220,8 @@ def engine() -> None:
         ("(cat a; ./check) | tail && (git push)", True),
         ("(grep -q TODO f) | cat && (git push)", True),
         ("(sort -c f) | cat && (git push)", True),
+        ("(grep $Q TODO f) | cat && (git push)", True),
+        ("(grep $(echo -q) x f) | cat && (git push)", True),
         ("(grep --color=always -C3 x f) | head -c 9 && (git push)", False),
         ("(./check || true) && (git push)", False),
         ("ls a 2>&1 | head && (git push)", False),

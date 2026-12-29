@@ -442,7 +442,7 @@ def _only_prints(segment: str) -> bool:
         return True
     checks = _CHECK_OPTIONS.get(words[0])
     return words[0] in _BENIGN_PRODUCERS and not (
-        checks and any(checks.match(word) for word in words)
+        checks and any("$" in word or checks.match(word) for word in words)
     )
 
 
@@ -536,8 +536,8 @@ def check(payload: Any) -> dict[str, Any] | None:
     command = tool_input.get("command")
     if not isinstance(command, str):
         return None
-    # Both engines need a pipe to object to; most commands stop here.
-    if not _has_pipe(command):
+    # Both engines need a pipe and a publication or claim; most commands stop here.
+    if not (_has_pipe(command) and _could_be_relevant(command)):
         return None
     judged, reason = _shared_evaluate(command)
     if not judged:

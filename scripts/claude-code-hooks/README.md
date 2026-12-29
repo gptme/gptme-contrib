@@ -606,8 +606,8 @@ producer (`cat`, `ls`, `grep` without `-q`, ...) comes before a pipe and a
 publication comes after it. In a command with a loop or function the order of
 the publication does not matter. Such commands need splitting into separate Bash
 calls even when the piped part is harmless. The engine still allows
-`if ...; then git push; fi | pytest`. Commands without a pipe are allowed without
-starting a process.
+`if ...; then git push; fi | pytest`. Commands without a pipe, or without a word
+such as `commit`, `push` or a claim, are allowed without starting a process.
 
 The rest of this section describes the local checker.
 
