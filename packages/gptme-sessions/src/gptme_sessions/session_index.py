@@ -951,7 +951,8 @@ def build_index(
     bundle cannot be verified the rows stay, marked ``unverified:<timestamp>``,
     so later builds keep them even without ``archives`` and the first build that
     can read the bundle verifies them. A session that was never sealed is
-    dropped as before.
+    dropped as before, and so is the unsealed live segment of a resumed one,
+    whose archived prefix stays.
     """
     began = time.monotonic()
     # Use the same target for validation, locking, deletion and creation.
@@ -1002,6 +1003,9 @@ def build_index(
         kept = archived_rows.archive_gone(conn, gone, known, sealed, empty_dirs=unmounted)
         for known_path in gone:
             if known_path in kept:
+                continue
+            if known_path in kept.prefix_only:
+                archived_rows.drop_live_suffix(conn, known_path)
                 continue
             _delete_session(conn, known_path)
             conn.execute("DELETE FROM files WHERE path = ?", (known_path,))

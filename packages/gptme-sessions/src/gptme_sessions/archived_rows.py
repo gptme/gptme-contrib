@@ -40,6 +40,9 @@ Sealed = Mapping[str, Sequence[SealedMember]]
 # are kept by every later run, with or without ``--archive``, and the next run
 # that can read the bundle promotes the mark to a plain timestamp.
 UNVERIFIED = "unverified:"
+# A resumed session whose live segment is not archived: no bundle has vouched for
+# the turns after its prefix, and no prune recorded that it is removing them.
+_LIVE_SUFFIX = "archived_prefix > 0 AND archived_prefix < turn_count AND prune_prefix IS NULL"
 
 
 def _gone(paths: Iterable[str]) -> list[str]:
@@ -60,6 +63,18 @@ def _retained_paths(conn: sqlite3.Connection, schema: str = "main") -> list[str]
         # row beside a recreated file is exactly the history we must preserve.
         if count or archived is not None or not os.path.lexists(path)
     ]
+
+
+def _unvouched(conn: sqlite3.Connection) -> list[str]:
+    """Sessions with turns that are in no file on disk and in no known bundle."""
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+    if "archived_at" not in columns:
+        where = "1"
+    elif "archived_prefix" not in columns:
+        where = "archived_at IS NULL"
+    else:
+        where = f"archived_at IS NULL OR ({_LIVE_SUFFIX})"
+    return _gone(p for (p,) in conn.execute(f"SELECT path FROM sessions WHERE {where}"))  # noqa: S608
 
 
 def _unmounted(empty_dirs: Sequence[Path], count: int) -> session_index.SessionIndexError:
@@ -84,11 +99,9 @@ def refuse_unmounted(path: Path, empty_dirs: Sequence[Path]) -> None:
             files = {row[1] for row in old.execute("PRAGMA table_info(files)")}
             if "path" not in columns or "file_id" not in files:
                 return
-            mark = "archived_at" if "archived_at" in columns else "NULL"
-            rows = old.execute(f"SELECT path, {mark} FROM sessions").fetchall()  # noqa: S608
+            unmarked = _unvouched(old)
     except sqlite3.DatabaseError:
         return
-    unmarked = [p for p, m in rows if m is None and not os.path.lexists(p)]
     if unmarked:
         raise _unmounted(empty_dirs, len(unmarked))
 
@@ -129,7 +142,7 @@ def park(
             mark = "archived_at" if "archived_at" in columns else "NULL"
             rows = old.execute(f"SELECT path, {mark} FROM sessions").fetchall()  # noqa: S608
             gone_paths = set(_retained_paths(old))
-            unmarked = [p for p, mark in rows if mark is None and p in gone_paths]
+            unmarked = _unvouched(old)
             if empty_dirs and unmarked:
                 raise _unmounted(empty_dirs, len(unmarked))
             if not any(mark is not None and p in gone_paths for p, mark in rows) and not (
@@ -219,11 +232,17 @@ def carry_over(conn: sqlite3.Connection, carry: Path) -> int:
                         f" WHERE {where[table]}",
                         [(p,) for p in gone],
                     )
-                # The prefix has no complete live source, but the suffix does.
-                # Re-read it after a rebuild even if its file stat is unchanged.
-                conn.executemany(
-                    "UPDATE files SET mtime_ns = -1 WHERE path = ?",
-                    [(p,) for p in gone if os.path.lexists(p)],
+                # Re-read a file that is still there even if its stat is unchanged.
+                # The fingerprint of a file that differs stays: it is the key to
+                # the sealed member that :func:`reparse` reads the rows from.
+                indexed = {
+                    path: (size, token, file_id)
+                    for path, size, token, file_id in conn.execute(
+                        "SELECT path, size, mtime_ns, file_id FROM main.files"
+                    )
+                }
+                _forget_stat(
+                    conn, [p for p in gone if os.path.lexists(p) and _is_indexed_file(p, indexed)]
                 )
                 # In the same transaction: a run killed before the re-read is done
                 # no longer has the parked index to tell it that one is due.
@@ -240,6 +259,11 @@ def carry_over(conn: sqlite3.Connection, carry: Path) -> int:
     if not conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
         carry.unlink(missing_ok=True)
     return carried
+
+
+def _forget_stat(conn: sqlite3.Connection, paths: Iterable[str]) -> None:
+    """Make the next build read these files, whatever their stat says."""
+    conn.executemany("UPDATE files SET mtime_ns = -1 WHERE path = ?", [(p,) for p in paths])
 
 
 def mark_reparse_pending(conn: sqlite3.Connection, only: Collection[str] | None = None) -> None:
@@ -297,6 +321,8 @@ class Kept:
     archived: set[str] = field(default_factory=set)  # already marked and verified
     newly: set[str] = field(default_factory=set)  # verified in a bundle just now
     unverified: set[str] = field(default_factory=set)  # sealed, but the bundle did not verify
+    # resumed sessions whose live segment is in no bundle: only the prefix stays
+    prefix_only: set[str] = field(default_factory=set)
 
     def __contains__(self, path: str) -> bool:
         return path in self.archived or path in self.newly or path in self.unverified
@@ -335,6 +361,10 @@ def archive_gone(
     a directory (an unmounted drive) may hold the bundle of any gone session, and
     the other directories cannot say it does not, so unmarked gone sessions are
     not dropped: that raises instead.
+
+    The live segment of a resumed session follows the same rules as a whole
+    session: vouched for, it joins the archived prefix; never sealed, it is for
+    the caller to drop (:func:`drop_live_suffix`).
     """
     kept = Kept()
     # A transcript moved back with its inode and mtime intact counts as
@@ -342,22 +372,26 @@ def archive_gone(
     # the one indexed keeps the mark: the re-read decides whether it is the same
     # session, and an unrelated one at the same path must not take the rows.
     marked = conn.execute("SELECT path FROM sessions WHERE archived_at IS NOT NULL").fetchall()
+    back = [row for row in marked if os.path.lexists(row[0]) and _is_indexed_file(row[0], known)]
     conn.executemany(
-        "UPDATE sessions SET archived_at = NULL WHERE path = ? AND archived_prefix = 0",
-        [row for row in marked if os.path.lexists(row[0]) and _is_indexed_file(row[0], known)],
+        "UPDATE sessions SET archived_at = NULL WHERE path = ? AND archived_prefix = 0", back
     )
+    # Seen again unchanged, so the prune that meant to remove it was killed first.
+    conn.executemany("UPDATE sessions SET prune_prefix = NULL WHERE path = ?", back)
     if not gone:
         return kept
-    # If the suffix also left the disk, it joins the immutable prefix. The next
-    # recreation must append after it rather than replace the previous segment.
+    # Prune verified these and was killed after the unlink: finish its work.
     conn.executemany(
-        "UPDATE sessions SET archived_at = CASE WHEN prune_prefix IS NOT NULL"
-        " OR archived_at LIKE 'unverified:%' THEN archived_at ELSE 'unverified:' || archived_at END,"
-        " archived_prefix = turn_count, prune_prefix = NULL"
-        " WHERE path = ? AND archived_prefix > 0 AND archived_prefix < turn_count",
+        "UPDATE sessions SET archived_prefix = turn_count, prune_prefix = NULL"
+        " WHERE path = ? AND archived_prefix > 0 AND prune_prefix IS NOT NULL",
         [(p,) for p in gone],
     )
-    indexed = dict(conn.execute("SELECT path, archived_at FROM sessions"))
+    # The mark of a resumed session is about its prefix, not about what is gone now.
+    resumed = {p for (p,) in conn.execute(f"SELECT path FROM sessions WHERE {_LIVE_SUFFIX}")}  # noqa: S608
+    indexed = {
+        path: None if path in resumed else mark
+        for path, mark in conn.execute("SELECT path, archived_at FROM sessions")
+    }
     members: dict[str, tuple[SealedMember, ...]] = {}
     wanted: dict[Path, dict[str, str]] = {}  # bundle -> {arcname: sha256}
     unmarked = [p for p in gone if p in indexed and indexed[p] is None]
@@ -375,6 +409,8 @@ def archive_gone(
                 wanted.setdefault(m.bundle, {})[m.member.arcname] = m.member.sha256
         elif mark is not None:  # sealed earlier, bundle not readable now
             kept.unverified.add(path)
+        elif path in resumed:
+            kept.prefix_only.add(path)
     ok = {
         (bundle, name) for bundle, names in wanted.items() for name in verify_members(bundle, names)
     }
@@ -386,13 +422,31 @@ def archive_gone(
             logger.warning("%s left the disk and its bundle does not verify; rows kept", path)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     conn.executemany(
-        "UPDATE sessions SET archived_at = ? WHERE path = ?", [(now, p) for p in kept.newly]
+        "UPDATE sessions SET archived_at = ? WHERE path = ?",
+        [(now, p) for p in kept.newly]
+        + [(UNVERIFIED + now, p) for p in kept.unverified if indexed[p] is None],
     )
+    # The next recreation appends after this segment instead of replacing it.
     conn.executemany(
-        "UPDATE sessions SET archived_at = ? WHERE path = ? AND archived_at IS NULL",
-        [(UNVERIFIED + now, p) for p in kept.unverified],
+        "UPDATE sessions SET archived_prefix = turn_count WHERE path = ?",
+        [(p,) for p in resumed & (kept.newly | kept.unverified)],
     )
     return kept
+
+
+def drop_live_suffix(conn: sqlite3.Connection, path: str) -> None:
+    """Drop the unsealed live segment of a resumed session, and keep its prefix."""
+    key, prefix = conn.execute(
+        "SELECT key, archived_prefix FROM sessions WHERE path = ?", (path,)
+    ).fetchone()
+    for table in ("turn_rows", "session_refs"):
+        conn.execute(f"DELETE FROM {table} WHERE session_key = ? AND seq >= ?", (key, prefix))  # noqa: S608
+    conn.execute(
+        "UPDATE sessions SET turn_count = archived_prefix, last_activity = COALESCE("
+        "(SELECT max(ts) FROM turn_rows WHERE session_key = key), last_activity) WHERE key = ?",
+        (key,),
+    )
+    _forget_stat(conn, [path])  # moved back, the file is not the one these rows describe
 
 
 def replaced_since(conn: sqlite3.Connection) -> list[tuple[str, str]]:
@@ -510,8 +564,6 @@ def reparse(
     ).fetchall():
         if only is not None and path not in only:
             continue
-        if os.path.lexists(path):
-            continue  # the normal indexing pass reads the present source
         found = sealed_as(path, known[path], sealed) if path in known else None
         if found and len(found) == 1:
             (entry,) = found

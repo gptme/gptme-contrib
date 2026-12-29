@@ -684,6 +684,33 @@ def test_version_bump_without_archives_reparses_on_the_next_archive_run(
     assert _rows(index, "SELECT count(*) FROM sessions WHERE archived_at IS NOT NULL") == [(1,)]
 
 
+@pytest.mark.parametrize("archives_first", [True, False])
+def test_version_bump_reparses_a_session_whose_path_holds_another_one(
+    env: dict, monkeypatch: pytest.MonkeyPatch, archives_first: bool
+) -> None:
+    """The new file is refused at that path, so only the bundle can refresh the rows."""
+    index, victim, paths = env["index"], env["paths"][0], env["paths"]
+    build_index(index, paths=paths, archives=[env["bundles"]])
+    victim.unlink()
+    build_index(index, paths=paths[1:], archives=[env["bundles"]])
+    row = {"role": "user", "content": "find the okapi", "timestamp": "2026-04-01T10:00:00+00:00"}
+    victim.write_text(json.dumps(row) + "\n")
+
+    real = session_index.render_turn
+    monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
+    monkeypatch.setattr(session_index, "render_turn", lambda msg: "v2 " + real(msg))
+    if not archives_first:  # the bump lands on a plain run; a later one has the bundle
+        assert build_index(index, paths=paths).reparsed == 0
+        assert _citations(index, "zebra") and not _citations(index, "v2 find the zebra")
+    stats = build_index(index, paths=paths, archives=[env["bundles"]])
+
+    assert stats.reparsed == 1
+    assert _citations(index, "v2 find the zebra")
+    assert not _citations(index, "okapi")
+    assert _rows(index, "SELECT count(*) FROM sessions WHERE archived_at IS NOT NULL") == [(1,)]
+    assert build_index(index, paths=paths, archives=[env["bundles"]]).reparsed == 0
+
+
 def test_pending_reparse_survives_a_damaged_bundle(
     env: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:

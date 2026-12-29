@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import sqlite3
 import subprocess
@@ -15,6 +16,7 @@ import pytest
 
 from gptme_sessions import archive, session_index
 from gptme_sessions.prune import prune_local_bundles
+from gptme_sessions.session_index import SessionIndexError
 
 SID = "11111111-2222-4333-8444-555555555555"
 
@@ -39,6 +41,20 @@ def _write(path: Path, text: str, minute: int, *, append: bool = False) -> None:
 def _turns(index: Path) -> list[tuple]:
     with closing(sqlite3.connect(index)) as conn:
         return conn.execute("SELECT citation, text FROM turns ORDER BY seq").fetchall()
+
+
+def _prune_killed_at(step: str, bundle: Path, index: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prune in a child that dies at *step* as by SIGKILL: no handler of ours runs."""
+    from gptme_sessions import prune
+
+    with monkeypatch.context() as patch:
+        patch.setattr(prune, step, lambda *args: os._exit(9))
+        child = multiprocessing.get_context("fork").Process(
+            target=prune_local_bundles, args=([bundle],), kwargs={"index": index, "apply": True}
+        )
+        child.start()
+        child.join(30)
+    assert child.exitcode == 9
 
 
 def _pruned(tmp: Path) -> tuple[Path, Path, Path]:
@@ -149,8 +165,10 @@ def test_restoring_full_original_file_replaces_the_combined_row(tmp_path: Path) 
         ]
 
 
+@pytest.mark.parametrize("minute", [2, 3])
+@pytest.mark.parametrize("rebuild", [False, True])
 def test_interrupted_second_prune_does_not_promote_live_turns_permanently(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, minute: int, rebuild: bool
 ) -> None:
     from gptme_sessions import prune
 
@@ -160,17 +178,60 @@ def test_interrupted_second_prune_does_not_promote_live_turns_permanently(
     before = _turns(index)
     (bundle,) = archive.seal([path], bundles, older_than_days=7).bundles
 
-    def crash(*args: object) -> None:
-        raise RuntimeError("crash after durable marks, before unlink")
+    def fail(*args: object) -> None:
+        raise RuntimeError("after durable marks, before unlink")
 
-    monkeypatch.setattr(prune, "_remove", crash)
+    monkeypatch.setattr(prune, "_remove", fail)
     with pytest.raises(RuntimeError, match="durable marks"):
         prune_local_bundles([bundle], index=index, apply=True)
     assert path.exists()
-    _write(path, "find the lynx", 2)
-    session_index.build_index(index, paths=[path], rebuild=True)
+    _write(path, "find the lynx", minute)
+    session_index.build_index(index, paths=[path], rebuild=rebuild)
     assert _turns(index)[:2] == before[:2]
     assert [text for _, text in _turns(index)[2:]] == ["find the lynx"]
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_intent_of_a_killed_prune_is_void_once_the_file_is_seen_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuild: bool
+) -> None:
+    path, index, bundles = _pruned(tmp_path)
+    _write(path, "find the walrus", 2)
+    session_index.build_index(index, paths=[path], archives=[bundles])
+    before = _turns(index)
+    (bundle,) = archive.seal([path], bundles, older_than_days=7).bundles
+    _prune_killed_at("_remove", bundle, index, monkeypatch)
+    assert path.exists()
+    session_index.build_index(index, paths=[path], rebuild=rebuild)
+    _write(path, "find the lynx", 3)
+    session_index.build_index(index, paths=[path])
+    assert _turns(index)[:2] == before[:2]
+    assert [text for _, text in _turns(index)[2:]] == ["find the lynx"]
+
+
+def test_session_resumed_while_prune_is_still_running_keeps_its_old_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file is back before prune settles its marks, so existence proves nothing."""
+    from gptme_sessions import prune
+
+    path = tmp_path / "logs" / f"{SID}.jsonl"
+    index, bundles = tmp_path / "index.db", tmp_path / "bundles"
+    _write(path, "find the zebra", 0)
+    session_index.build_index(index, paths=[path])
+    for minute, text in ((1, "find the walrus"), (2, "find the otter")):
+        (bundle,) = archive.seal([path], bundles, older_than_days=7).bundles
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                prune, "_restore_manifests", lambda _, m=minute, t=text: _write(path, t, m)
+            )
+            assert prune_local_bundles([bundle], index=index, apply=True).sessions == 1
+        session_index.build_index(index, paths=[path], archives=[bundles])
+    assert [text for _, text in _turns(index)] == [
+        "find the zebra",
+        "find the walrus",
+        "find the otter",
+    ]
 
 
 def test_restoring_a_short_segment_cannot_shrink_a_sealed_prefix(tmp_path: Path) -> None:
@@ -199,37 +260,79 @@ def test_untimestamped_head_cannot_erase_the_prefix(tmp_path: Path) -> None:
     assert _turns(index)[:2] == before
 
 
-def test_unsealed_missing_suffix_is_kept_but_not_called_verified(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rebuild", [False, True])
+@pytest.mark.parametrize("with_archives", [False, True])
+def test_deleting_an_unsealed_suffix_drops_only_that_suffix(
+    tmp_path: Path, rebuild: bool, with_archives: bool
+) -> None:
+    """A user who deletes a resumed transcript gets its text out of the index."""
+    path, index, bundles = _pruned(tmp_path)
+    before = _turns(index)
+    archives = [bundles] if with_archives else None
+    _write(path, "find the walrus", 2)
+    session_index.build_index(index, paths=[path], archives=[bundles])
+    saved = tmp_path / "saved"
+    path.rename(saved)
+    result = session_index.build_index(index, paths=[], archives=archives, rebuild=rebuild)
+    assert result.unverified == 0
+    assert _turns(index) == before
+    with closing(sqlite3.connect(index)) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM turns_fts WHERE turns_fts MATCH 'walrus'"
+        ).fetchone() == (0,)
+        assert conn.execute(
+            "SELECT turn_count, archived_prefix, last_activity, archived_at NOT LIKE 'unverified:%'"
+            " FROM sessions"
+        ).fetchone() == (2, 2, "2026-03-01T10:01:00+00:00", 1)
+    # The same file moved back, inode and mtime intact, is not "unchanged".
+    saved.rename(path)
+    session_index.build_index(index, paths=[path], archives=archives)
+    assert [text for _, text in _turns(index)] == [t for _, t in before] + ["find the walrus"]
+
+
+def test_missing_suffix_with_an_unreadable_bundle_is_kept_as_unverified(tmp_path: Path) -> None:
+    path, index, bundles = _pruned(tmp_path)
+    _write(path, "find the walrus", 2)
+    session_index.build_index(index, paths=[path], archives=[bundles])
+    before = _turns(index)
+    (bundle,) = archive.seal([path], bundles, older_than_days=7).bundles
+    good = bundle.read_bytes()
+    bundle.chmod(0o644)
+    bundle.write_bytes(b"damaged")
+    path.unlink()
+    assert session_index.build_index(index, paths=[], archives=[bundles]).unverified == 1
+    # Kept by a run without archives too, and verified by the first that can.
+    session_index.build_index(index, paths=[])
+    assert _turns(index) == before
+    bundle.write_bytes(good)
+    result = session_index.build_index(index, paths=[], archives=[bundles])
+    assert (result.archived, result.unverified) == (1, 0)
+    assert _turns(index) == before
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_unmounted_archive_does_not_drop_a_missing_suffix(tmp_path: Path, rebuild: bool) -> None:
     path, index, bundles = _pruned(tmp_path)
     _write(path, "find the walrus", 2)
     session_index.build_index(index, paths=[path], archives=[bundles])
     before = _turns(index)
     path.unlink()
-    result = session_index.build_index(index, paths=[])
-    assert result.unverified == 1
+    (tmp_path / "usb").mkdir()
+    with pytest.raises(SessionIndexError, match="drive mounted"):
+        session_index.build_index(index, paths=[], archives=[tmp_path / "usb"], rebuild=rebuild)
     assert _turns(index) == before
-    with closing(sqlite3.connect(index)) as conn:
-        (mark,) = conn.execute("SELECT archived_at FROM sessions").fetchone()
-        assert mark.startswith("unverified:")
 
 
 def test_crash_after_unlink_still_recognizes_the_next_segment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from gptme_sessions import prune
-
     path, index, bundles = _pruned(tmp_path)
     _write(path, "find the walrus", 2)
     session_index.build_index(index, paths=[path], archives=[bundles])
     before = _turns(index)
     (bundle,) = archive.seal([path], bundles, older_than_days=7).bundles
 
-    def crash(*args: object) -> None:
-        raise RuntimeError("crash after unlink")
-
-    monkeypatch.setattr(prune, "_restore_manifests", crash)
-    with pytest.raises(RuntimeError, match="after unlink"):
-        prune_local_bundles([bundle], index=index, apply=True)
+    _prune_killed_at("_restore_manifests", bundle, index, monkeypatch)
     assert not path.exists()
     with closing(sqlite3.connect(index)) as conn:
         assert conn.execute("SELECT prune_prefix FROM sessions").fetchone() == (3,)
@@ -294,3 +397,20 @@ def test_restored_segment_does_not_hide_new_turns(tmp_path: Path, new_head: bool
     session_index.build_index(index, paths=[path])
     assert "find the otter" in [text for _, text in _turns(index)[3:]]
     assert "find the lynx" in [text for _, text in _turns(index)[3:]]
+
+
+def test_upgrade_renders_the_archived_prefix_with_the_current_parser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, index, bundles = _pruned(tmp_path)
+    _write(path, "find the walrus", 2)  # back on disk, not indexed yet
+    real = session_index.render_turn
+    monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
+    monkeypatch.setattr(session_index, "render_turn", lambda msg: "v2 " + real(msg))
+    stats = session_index.build_index(index, paths=[path], archives=[bundles])
+    assert stats.reparsed == 1
+    assert [text for _, text in _turns(index)] == [
+        "v2 find the zebra",
+        "v2 zebra found",
+        "v2 find the walrus",
+    ]

@@ -383,7 +383,9 @@ It also indexes Claude Code subagents and gptme eval runs, which `discover` and 
 If a Claude Code UUID session continues after `prune`, its recreated file holds only the
 new segment. The index keeps the sealed prefix and numbers the live turns after it; later
 edits replace only that live suffix. Rebuilds carry both segments across, and another prune
-makes the suffix part of the retained prefix. A restored complete transcript replaces the
+makes the suffix part of the retained prefix. Deleting the recreated file yourself drops its
+turns from the index unless a bundle given with `--archive` holds them; the sealed prefix stays.
+A restored complete transcript replaces the
 combined row normally. A combined prefix is retained as last-good indexed text: no single
 sealed member holds all of it, so it is not re-normalized from just one bundle. Deleting the
 index still loses it. Date/title-named gptme paths do not get this UUID continuation rule.

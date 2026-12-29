@@ -134,6 +134,7 @@ class _Plan:
     units: list[_Unit]
     names: dict[Inode, set[str]]
     stats: dict[Inode, os.stat_result]
+    removed: set[str] = field(default_factory=set)  # names unlinked so far
 
 
 Known = dict[str, archived_rows.Fingerprint]
@@ -489,8 +490,7 @@ def _prune(
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             previous = {
                 p: conn.execute(
-                    "SELECT archived_at, archived_prefix, prune_prefix FROM sessions WHERE path = ?",
-                    (p,),
+                    "SELECT archived_at, archived_prefix FROM sessions WHERE path = ?", (p,)
                 ).fetchone()
                 for p in sessions
             }
@@ -501,21 +501,30 @@ def _prune(
                 [(now, p) for p in sessions],
             )
             conn.commit()
-            retired = _set_aside_manifests(todo, result)
-            _remove(todo, result)
-            _restore_manifests(retired)
-            conn.executemany(
-                "UPDATE sessions SET archived_prefix = turn_count, prune_prefix = NULL WHERE path = ?"
-                " AND archived_prefix > 0",
-                [(p,) for p in sessions if not os.path.lexists(p)],
-            )
-            conn.executemany(
-                "UPDATE sessions SET archived_at = ?, archived_prefix = ?, prune_prefix = ?"
-                " WHERE path = ?",
-                [(*previous[p], p) for p in sessions if os.path.lexists(p)],
-            )
-            conn.commit()
-    _count(result, [u for u in todo.units if not os.path.lexists(u.path)])
+            try:
+                retired = _set_aside_manifests(todo, result)
+                _remove(todo, result)
+                _restore_manifests(retired)
+            finally:
+                # Also on an error: a mark left on a file that stays would archive
+                # its live turns. A path we unlinked may be back already, with only
+                # the new turns of a resumed session, so existence alone is no proof.
+                gone = {p for p in sessions if p in todo.removed or not os.path.lexists(p)}
+                conn.executemany(
+                    "UPDATE sessions SET archived_prefix = turn_count, prune_prefix = NULL"
+                    " WHERE path = ? AND archived_prefix > 0",
+                    [(p,) for p in gone],
+                )
+                conn.executemany(
+                    "UPDATE sessions SET archived_at = ?, archived_prefix = ?, prune_prefix = NULL"
+                    " WHERE path = ?",
+                    [(*previous[p], p) for p in sessions if p not in gone],
+                )
+                conn.commit()
+    _count(
+        result,
+        [u for u in todo.units if u.path in todo.removed or not os.path.lexists(u.path)],
+    )
     return result
 
 
@@ -587,6 +596,7 @@ def _inode(st: os.stat_result) -> Inode:
 def _remove(plan: _Plan, result: PruneResult) -> None:
     """Remove a unit's files primary first, or none: its companion alone is not
     recoverable from this host once the transcript it belongs to stays behind.
+    Adds every name it unlinked to ``plan.removed``, as it goes.
     """
     order = {
         u.path: [_inode(st) for _, st in sorted(u.files.items(), key=lambda f: f[0] != u.path)]
@@ -643,6 +653,7 @@ def _remove(plan: _Plan, result: PruneResult) -> None:
             for path in sorted(paths):
                 try:
                     os.unlink(path)
+                    plan.removed.add(path)
                     removed += 1
                 except OSError as exc:
                     result.kept[path] = f"cannot remove: {exc.strerror}"
