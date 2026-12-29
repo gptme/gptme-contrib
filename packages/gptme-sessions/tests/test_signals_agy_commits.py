@@ -438,15 +438,21 @@ def test_steps_find_a_comment_after_a_line_continuation() -> None:
     assert _steps(command)[-1] == "git commit -m 'fix: y'"
 
 
-def test_steps_fall_back_to_raw_split_on_unterminated_quote() -> None:
-    # If a quote stays open in the masker, fall back to splitting the raw text
-    # rather than swallowing later printing steps into the commit step.
-    command = "echo 'unterminated\ngit commit -m 'fix: y'\ncat x"
-    assert _steps(command) == [
-        "echo 'unterminated",
-        "git commit -m 'fix: y'",
-        "cat x",
-    ]
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'unterminated\ngit commit -m 'fix: y'\ncat x",
+        r"echo $'don\'t; git commit -m fake'",
+        r"git commit --no-edit; echo $'don\'t; git commit -m fake'",
+        r"git commit -m $'don\'t'",
+    ],
+)
+def test_uncertain_quotes_do_not_expose_literal_command_steps(tmp_path: Path, command: str) -> None:
+    # ANSI-C quotes are valid shell input, but the masker does not track their
+    # escaped apostrophe. Raw splitting must not promote their text to commands.
+    assert _steps(command) == []
+    result = _extract(tmp_path, command, "[main abc1234] fake\r\n")
+    assert result["git_commits"] == []
 
 
 def test_steps_keep_quoted_separators_after_heredoc_strip() -> None:
