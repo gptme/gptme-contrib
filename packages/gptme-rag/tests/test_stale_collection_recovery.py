@@ -137,3 +137,30 @@ def test_rebuild_with_another_model_is_refused_not_mixed(tmp_path: Path) -> None
         with pytest.raises(RuntimeError, match="'another-model'.*Restart"):
             use()
     assert rebuilt.count() == 0
+
+
+def test_rebuild_between_model_check_and_retry_cannot_mix_vectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = _make_pair(tmp_path)
+    b.reset_collection()  # a must refresh on its next write
+    get_collection = a.client.get_collection
+    rebuilt = []
+
+    def rebuild_after_lookup(*args, **kwargs):
+        checked = get_collection(*args, **kwargs)
+        if not rebuilt:
+            # Another process switches models just after refresh obtains the
+            # handle it will check. The checked handle must be the one used.
+            b.client.delete_collection(b.collection_name)
+            rebuilt.append(
+                b.client.create_collection(
+                    b.collection_name, metadata={"embedding_model": "another-model"}
+                )
+            )
+        return checked
+
+    monkeypatch.setattr(a.client, "get_collection", rebuild_after_lookup)
+    with pytest.raises(NotFoundError):
+        a.add_document(Document(content="must not mix", metadata={"source": "c.md"}, doc_id="3"))
+    assert rebuilt[0].count() == 0

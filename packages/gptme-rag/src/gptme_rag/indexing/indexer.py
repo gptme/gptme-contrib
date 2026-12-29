@@ -1072,11 +1072,11 @@ class Indexer:
         deletes documents — it only refreshes the cached reference. Cached
         search results came from the old collection, so they are dropped.
         """
-        require_same_model(self.collection, self.client.get_collection(self.collection_name))
-        self.collection = self.client.get_collection(
-            name=self.collection_name,
-            embedding_function=self.embedding_function,
-        )
+        rebuilt = self.client.get_collection(name=self.collection_name)
+        require_same_model(self.collection, rebuilt)
+        if self.embedding_function is not None and not self._bind_embedding_function(rebuilt):
+            raise RuntimeError("Cannot bind the embedding model to the rebuilt index. Restart.")
+        self.collection = rebuilt
         self._invalidate_search_cache()
         logger.debug(f"Refreshed collection handle: {self.collection_name}")
 
