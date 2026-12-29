@@ -371,6 +371,46 @@ def test_new_renamed_moved_or_unreadable_is_new(lines: list[str]) -> None:
     assert adds_click_surface(_patch(*lines))
 
 
+@pytest.mark.parametrize("quote", ['"""', "'''"])
+@pytest.mark.parametrize("sign", ["+", "-"])
+@pytest.mark.parametrize(
+    "context_kind", ["other-quote", "comment", "literal", "escape"]
+)
+def test_context_quotes_between_changed_runs_are_not_ignored(
+    quote: str, sign: str, context_kind: str
+) -> None:
+    other = "'''" if quote == '"""' else '"""'
+    context = {
+        "other-quote": other,
+        "comment": f"# {quote}",
+        "literal": f"s = {other[0]}{quote}{other[0]} + {quote}",
+        "escape": f"\\{quote}",
+    }[context_kind]
+    # Use the review's hunk through the public patch classifier, including the
+    # unchanged line between the two runs that move string boundaries.
+    closing_sign = (
+        sign if context_kind == "other-quote" else ("-" if sign == "+" else "+")
+    )
+    patch = _patch(
+        sign + quote,
+        " " + context,
+        closing_sign + quote,
+        " x = 1",
+        '-@click.option("--secret", help="a")',
+        '+@click.option("--secret", help="b")',
+    )
+    assert adds_click_surface(patch)
+
+
+def test_context_quotes_alone_do_not_make_a_help_edit_new() -> None:
+    patch = _patch(
+        " # \"\"\" and ''' are examples",
+        '-@click.option("--days", help="a")',
+        '+@click.option("--days", help="b")',
+    )
+    assert not adds_click_surface(patch)
+
+
 def test_hunks_are_separate() -> None:
     patch = _patch('-@click.option("--a")') + "\n" + _patch('+@click.option("--a")')
     assert adds_click_surface(patch)

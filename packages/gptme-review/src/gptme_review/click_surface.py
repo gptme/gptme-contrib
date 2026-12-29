@@ -142,14 +142,16 @@ def _moves_a_string_end(line: str) -> bool:
 
 
 def _quotes_are_unclear(line: str) -> bool:
-    """True for a changed line where the count of triple quotes tells nothing.
+    """True for a diff line where the count of triple quotes tells nothing.
 
     A line like `s = '<3 quotes>' + <3 quotes>` has two, yet it opens a string:
     one set is text in a literal. A comment or an escape on the line says as little.
     """
     quotes = line.count('"""') + line.count("'''")
     rest = line.replace('"""', "").replace("'''", "")
-    return line[:1] in ("+", "-") and quotes > 0 and any(c in rest for c in "'\"#\\")
+    return (
+        line[:1] in ("+", "-", " ") and quotes > 0 and any(c in rest for c in "'\"#\\")
+    )
 
 
 def _hunk_adds_surface(lines: list[str]) -> bool:
@@ -163,12 +165,14 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
     # inside the other, so counting doesn't tell. The same goes for a line whose
     # quotes may be text in a literal. A hunk that leaves a string open at its end
     # moved one that began or ends outside it, where no run shows it.
-    changed = "".join(line for line in lines if line[:1] in ("+", "-"))
-    both_kinds = (
-        ('"""' in changed and "'''" in changed)
-        or any(map(_quotes_are_unclear, lines))
-        or sum(map(_moves_a_string_end, lines)) % 2 == 1
+    changed = "\n".join(line for line in lines if line[:1] in ("+", "-"))
+    quoted = "\n".join(lines)
+    # Context can have different meanings after a changed string boundary.
+    # Without a quote edit, context alone does not make an option edit new.
+    ambiguous = ('"""' in changed or "'''" in changed) and (
+        ('"""' in quoted and "'''" in quoted) or any(map(_quotes_are_unclear, lines))
     )
+    both_kinds = ambiguous or sum(map(_moves_a_string_end, lines)) % 2 == 1
     string_moved = both_kinds
     run_string_ends = 0
     removed: list[_Decorator] = []
