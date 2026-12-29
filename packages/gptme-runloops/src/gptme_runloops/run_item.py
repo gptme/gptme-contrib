@@ -103,7 +103,6 @@ from gptme_runloops.merge_lifecycle import (
 )
 from gptme_runloops.pm_bandit import PmModelBandit
 from gptme_runloops.pm_dispatch import (
-    DISPATCH_COOLDOWN_DIR_ENV,
     EFFECT_NONE,
     EFFECT_OBSERVED,
     EFFECT_UNKNOWN,
@@ -156,6 +155,15 @@ from .assigned_issue_ack import LateAckCleanup
 from .assigned_issue_ack import cleanup_then_release as _cleanup_then_release
 from .assigned_issue_ack import release_late_ack_cleanup as _release_late_ack_cleanup
 from .assigned_issue_ack import run_assigned_issue_ack as _run_assigned_issue_ack
+from .redelivery import (
+    CLAIM_DENIED_KIND,
+    max_redelivery_attempts,
+    purge_pending_notif_state,
+    redelivery_attempts_file,
+    redelivery_attempts_kind,
+    reset_claim_denials,
+    resolve_cooldown_dir,
+)
 
 # Item types that enable the PR-state diff / wait-merge / pr-before snapshot
 # steps (worker.sh:72,379,555 — `grep -qwE "pr_update|merge_ready"`).
@@ -684,10 +692,18 @@ def issue_coordination_key(
 
     Only thread-mutating handoffs with a positive all-digits number get a
     ``github:REPO#NUM`` key; everything else returns ``None`` (master-CI
-    synthetic run ids are excluded by type).
+    synthetic run ids are excluded by type). An agent message carries a real
+    number only when it is about one PR; its usual thread key is not numeric.
+
+    NOTE(divergence): ``agent_msg_reply`` (and ``contributor_ci_failure``) are
+    claimable here but not in the bash ``pm_issue_coordination_key_for_item``.
+    Intentional: a PR-numbered agent message must not run alongside a
+    ``pr_update`` worker on the same PR. The bash path is retired by the
+    step-5 switchover, so the bash side is left as it is.
     """
     if not (
         {
+            "agent_msg_reply",
             "assigned_issue",
             "contributor_ci_failure",
             "contributor_unreviewed",
@@ -921,17 +937,6 @@ def resolve_slot_key(config: RunItemConfig, item: RunItem, fallback: str = "") -
     return f"{item.repo}#{item.number}"
 
 
-def resolve_cooldown_dir(config: RunItemConfig) -> Path | None:
-    """The dispatch cooldown dir, or None when unset.
-
-    bash treats an unset ``PM_DISPATCH_COOLDOWN_DIR`` as "nowhere durable to
-    count" and fails *toward* redelivery (lib.sh:961-962, the
-    ErikBjare/bob#1127 behavior). None here reproduces that.
-    """
-    raw = os.environ.get(DISPATCH_COOLDOWN_DIR_ENV)
-    return Path(raw) if raw else None
-
-
 def clear_slot_event_markers(config: RunItemConfig, slot_key: str) -> bool:
     """Delete a slot's ``.event``/``.event_logged`` fingerprints (lib.sh:983-989).
 
@@ -957,71 +962,13 @@ def clear_slot_event_markers(config: RunItemConfig, slot_key: str) -> bool:
     return removed
 
 
-def redelivery_attempts_file(
-    config: RunItemConfig, repo: str, number: int | str | None
-) -> Path | None:
-    """bash ``_redelivery_attempts_file`` (lib.sh:934-939).
-
-    MUST live in the dispatch cooldown dir under the bash filename, or the
-    bash and runloops executors keep *separate* counters and an item gets up
-    to 2x its redelivery budget while both paths serve traffic.
-    """
-    cooldown = resolve_cooldown_dir(config)
-    if cooldown is None:
-        return None
-    return cooldown / f"redeliver-{str(repo).replace('/', '-')}-{number}.attempts"
-
-
-def max_redelivery_attempts() -> int:
-    """bash ``${PM_MAX_REDELIVERY_ATTEMPTS:-2}`` (lib.sh:959)."""
-    try:
-        return int(os.environ.get("PM_MAX_REDELIVERY_ATTEMPTS") or 2)
-    except ValueError:
-        return 2
-
-
-def purge_pending_notif_state(
-    config: RunItemConfig, repo: str, number: int | str | None
-) -> int:
-    """Delete this item's pending ``notif-*.map``/``.state`` (lib.sh:991-1004).
-
-    Notification state is keyed by GitHub API id, not ``repo#number``, so a
-    ``.map`` sidecar carries the association. Leaving these pending is NOT
-    enough to roll back: ``promote_notification_states()`` promotes *every*
-    pending ``notif-*.state`` at end of run, which would consume exactly what
-    the rollback just claimed to preserve. They must be removed.
-
-    Returns the number of ``.map`` files purged.
-    """
-    pending = config.pending_state_dir
-    if not pending.is_dir():
-        return 0
-    target = f"{repo}#{number}"
-    purged = 0
-    for map_file in pending.glob("notif-*.map"):
-        if not map_file.is_file():
-            continue
-        try:
-            content = map_file.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeDecodeError):
-            continue
-        # bash matches the anchored regex ^repo#number$ against the file body.
-        if content != target:
-            continue
-        for path in (map_file, map_file.with_suffix(".state")):
-            try:
-                path.unlink()
-            except OSError:
-                pass
-        purged += 1
-    return purged
-
-
 def rollback_failed_delivery(
     config: RunItemConfig,
     repo: str,
     number: int | str | None,
     slot_key: str,
+    attempts_kind: str | None = None,
+    owns_number_state: bool = True,
 ) -> bool:
     """Bound and apply a failed-delivery rollback.
 
@@ -1034,10 +981,15 @@ def rollback_failed_delivery(
     3. Purge this item's pending ``notif-*`` state so the end-of-run blanket
        promotion cannot consume it.
 
+    ``owns_number_state=False`` is for an item whose ``repo#number`` belongs
+    to another unit of work (a PR-numbered agent mail): it may clear its own
+    slot stamp, but purging that number's pending state would consume the
+    real item's event.
+
     Returns True when the state was rolled back (caller must NOT promote),
     False when the redelivery cap was reached (caller SHOULD promote).
     """
-    attempts_file = redelivery_attempts_file(config, repo, number)
+    attempts_file = redelivery_attempts_file(config, repo, number, attempts_kind)
     if attempts_file is not None:
         try:
             raw = attempts_file.read_text(encoding="utf-8").strip()
@@ -1057,7 +1009,8 @@ def rollback_failed_delivery(
             pass
 
     clear_slot_event_markers(config, slot_key)
-    purge_pending_notif_state(config, repo, number)
+    if owns_number_state:
+        purge_pending_notif_state(config, repo, number)
     return True
 
 
@@ -1088,6 +1041,8 @@ def promote_item_state(
     number: int | str | None,
     *,
     reset_redelivery_counter: bool = True,
+    attempts_kind: str | None = None,
+    owns_number_state: bool = True,
     include_master_ci: bool = False,
     include_issue: bool = True,
     include_pr: bool = True,
@@ -1109,12 +1064,17 @@ def promote_item_state(
     # bash promote_item_state resets the redelivery counter (lib.sh:928-929)
     # so a later genuine failure gets a full retry budget. Without this the
     # budget degrades monotonically until every failure promotes immediately.
-    attempts_file = redelivery_attempts_file(config, repo, number)
+    attempts_file = redelivery_attempts_file(config, repo, number, attempts_kind)
     if reset_redelivery_counter and attempts_file is not None:
         try:
             attempts_file.unlink()
         except OSError:
             pass
+
+    if not owns_number_state:
+        # The number belongs to another unit of work (a PR-numbered agent
+        # mail); copying its pending state here would consume that item's event.
+        return
 
     pending = config.pending_state_dir
     state = config.state_dir
@@ -1673,7 +1633,8 @@ def plan_item(
     # BOB_AUTONOMOUS_AGENT_ID: a distinct ``-preselect-`` owner made every
     # worker's own claims on this item deny against its parent.
     claim_agent = executor_agent_id()
-    # agent_msg has no github: claim_key, so plan.claim_agent stays None; the
+    # agent_msg has a github: claim_key only when the message is about one PR.
+    # Otherwise plan.claim_agent stays None; the
     # in-prompt claim still needs this supervisor id interpolated now. Leaving
     # ``pm-agent-msg-$$`` for the LLM to expand uses a PID that dies immediately.
     params = replace(params, claim_agent=claim_agent)
@@ -2743,6 +2704,8 @@ def _run_post_session(
     record_file = Path(plan.record_file)
     exit_code = outcome.exit_code
     duration = outcome.duration_seconds
+    attempts_kind = redelivery_attempts_kind(item)
+    owns_number_state = attempts_kind is None
 
     # 1. Primary record write; legacy fallback on any failure (worker.sh:303-377)
     try:
@@ -3156,6 +3119,8 @@ def _run_post_session(
             config,
             item.repo,
             item.number,
+            attempts_kind=attempts_kind,
+            owns_number_state=owns_number_state,
             include_master_ci="master_ci_failure" in item.types,
         )
         promote_carried_notification_states(config, item)
@@ -3178,6 +3143,8 @@ def _run_post_session(
             config,
             item.repo,
             item.number,
+            attempts_kind=attempts_kind,
+            owns_number_state=owns_number_state,
             reset_redelivery_counter=False,
             include_master_ci="master_ci_failure" in item.types,
             include_issue=False,
@@ -3190,7 +3157,14 @@ def _run_post_session(
         )
     elif delivery_outcome == "orphan_no_delivery":
         rollback_slot_key = resolve_slot_key(config, item)
-        if rollback_failed_delivery(config, item.repo, item.number, rollback_slot_key):
+        if rollback_failed_delivery(
+            config,
+            item.repo,
+            item.number,
+            rollback_slot_key,
+            attempts_kind,
+            owns_number_state,
+        ):
             _log(
                 "WARN: PM delivery post-condition FAILED — rolled back state, "
                 f"event marker, and pending notif state for {plan.repo}#{plan.number} "
@@ -3205,6 +3179,8 @@ def _run_post_session(
                 config,
                 item.repo,
                 item.number,
+                attempts_kind=attempts_kind,
+                owns_number_state=owns_number_state,
                 include_master_ci="master_ci_failure" in item.types,
             )
             promote_carried_notification_states(config, item)
@@ -3242,11 +3218,15 @@ def _run_post_session(
             item.repo,
             item.number,
             rollback_slot_key,
+            attempts_kind,
+            owns_number_state,
         ):
             promote_item_state(
                 config,
                 item.repo,
                 item.number,
+                attempts_kind=attempts_kind,
+                owns_number_state=owns_number_state,
                 reset_redelivery_counter=False,
                 include_master_ci="master_ci_failure" in item.types,
             )
@@ -3264,6 +3244,8 @@ def _run_post_session(
                 config,
                 item.repo,
                 item.number,
+                attempts_kind=attempts_kind,
+                owns_number_state=owns_number_state,
                 include_master_ci="master_ci_failure" in item.types,
             )
             promote_carried_notification_states(config, item)
@@ -3272,6 +3254,8 @@ def _run_post_session(
             config,
             item.repo,
             item.number,
+            attempts_kind=attempts_kind,
+            owns_number_state=owns_number_state,
             include_master_ci="master_ci_failure" in item.types,
         )
         promote_carried_notification_states(config, item)
@@ -3953,7 +3937,25 @@ def run_work_file(
                     str(work_file),
                     f"coordination_claim_denied:{item.repo}#{item.number_str}",
                 )
+                if "agent_msg_reply" in item.types:
+                    # The claim holder never saw this message. Keep the launch
+                    # stamp from suppressing it until the event TTL ends. A
+                    # claim tool that always fails looks like a denial, so the
+                    # rollback is capped like any failed delivery; past the cap
+                    # the stamp stays and the normal TTL applies.
+                    rollback_failed_delivery(
+                        config,
+                        item.repo,
+                        item.number,
+                        resolve_slot_key(config, item, fallback=slot_key),
+                        attempts_kind=CLAIM_DENIED_KIND,
+                        # Denied means another worker owns this repo#number and
+                        # its counter, grouped item included: only our own
+                        # stamp and denial counter may move.
+                        owns_number_state=False,
+                    )
                 continue
+            reset_claim_denials(config, item)
 
             item_outcome = None
             try:
@@ -3996,7 +3998,8 @@ def run_work_file(
                     clear_slot_event_markers(
                         config, resolve_slot_key(config, item, fallback=slot_key)
                     )
-                    purge_pending_notif_state(config, item.repo, item.number)
+                    if redelivery_attempts_kind(item) is None:
+                        purge_pending_notif_state(config, item.repo, item.number)
                     # Arc update is advisory and must still run: skipping the
                     # rest of post-session is what preserves retry, but the
                     # lock-busy hint is the stated fix of this change.

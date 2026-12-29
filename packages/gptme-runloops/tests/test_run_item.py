@@ -252,6 +252,9 @@ def test_timeout_tiers(types, has_fix, expected, tmp_path) -> None:
         (["pr_update"], "o/r", 12, "github:o/r#12"),
         (["assigned_issue"], "o/r", "7", "github:o/r#7"),
         (["contributor_ci_failure"], "o/r", 12, "github:o/r#12"),
+        (["agent_msg_reply"], "o/r", 12, "github:o/r#12"),  # mail about a PR
+        (["agent_msg_reply"], "o/r", "msg:alice-hello", None),
+        (["agent_msg_reply"], "o/r", 0, None),
         (["merge_ready"], "o/r", 12, None),  # not in the claimable types
         (["master_ci_failure"], "o/r", 999, None),
         (["pr_update"], "o/r", 0, None),  # non-positive
