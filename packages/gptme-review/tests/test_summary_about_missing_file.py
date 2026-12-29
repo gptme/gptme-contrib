@@ -77,6 +77,8 @@ def test_summary_about_missing_input_in_the_code_is_accepted(summary):
         "The diff hunks, if any, were not provided.",
         "The excerpts, whether complete or not, were not available.",
         "I could not verify this when the diff was not provided.",
+        "I did not review the changes when the diff was not provided.",
+        "We didn't check anything when the diff was missing.",
         "I read the prompt, in which the diff was not included.",
         "This is a PR where the file contents were not provided.",
         "The diff (although referenced) was not included.",

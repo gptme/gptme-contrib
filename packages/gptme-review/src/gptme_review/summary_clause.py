@@ -48,7 +48,8 @@ _OWN_INPUT_RELATIVE_RE = re.compile(
 #: describes the reviewer's input, not the code, so it is never skipped.
 _INABILITY_BEFORE_RE = re.compile(
     r"\b(?:(?:I|we)\s+(?:could\s*not|couldn['’]t|cannot|can\s*not|can['’]t"
-    r"|(?:was|were|am)\s+(?:not\s+able|unable)\s+to|did\s+not\s+manage\s+to)"
+    r"|(?:was|were|am)\s+(?:not\s+able|unable)\s+to"
+    r"|(?:did|do|have)\s*not|(?:did|do|have)n['’]t)"
     r"|(?:unable|not\s+able)\s+to)\s+(?:\w+\s+){0,3}?"
     r"(?:verify|review|check|assess|confirm|evaluate|validate|judge|inspect)\b",
     re.I,
