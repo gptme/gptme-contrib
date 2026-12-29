@@ -370,6 +370,22 @@ _CMD_POS = (
 _COMMIT_AT_CMD_POS_RE = re.compile(_CMD_POS + rf"(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)")
 
 
+def _comment_end(cmd: str, i: int, in_backticks: bool) -> int:
+    """Index where the comment starting at ``cmd[i]`` ends: the newline or the end.
+
+    Bash finds the closing backtick of `` `...` `` before it reads the body, so
+    inside backticks an unescaped one ends the comment too.
+    """
+    while i < len(cmd) and cmd[i] != "\n":
+        if in_backticks:
+            if cmd[i] == "`":
+                break
+            if cmd[i] == "\\" and cmd[i + 1 : i + 2] not in ("", "\n"):
+                i += 1
+        i += 1
+    return i
+
+
 def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
     """Like :func:`_mask_quoted`, also returning whether a quote stayed open.
 
@@ -384,6 +400,8 @@ def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
     # A substitution closes a word, unlike a subshell's closing operator.
     word_parens: list[bool] = []
     parameter_parens: list[int] = []
+    # Inside `...`: the surrounding context, restored at the closing backtick.
+    outside_backticks: tuple[list[bool], list[int]] | None = None
     i = 0
     while i < len(cmd):
         ch = cmd[i]
@@ -391,13 +409,22 @@ def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
             # "{" does not start a word: `${#files[@]}` is a length, not a comment.
             in_parameter = bool(parameter_parens) and len(word_parens) <= parameter_parens[-1]
             if ch == "#" and prev in " \t\n;|&()" and not in_parameter:
-                out.append(ch)
-                i += 1
-                while i < len(cmd) and cmd[i] != "\n":
-                    out.append("x")
-                    i += 1
+                end = _comment_end(cmd, i, outside_backticks is not None)
+                out.extend(ch + "x" * (end - i - 1))
+                i = end
                 continue
             out.append(ch)
+            if ch == "`":
+                if outside_backticks is None:
+                    outside_backticks = (word_parens, parameter_parens)
+                    word_parens, parameter_parens = [], []
+                    prev = "\n"
+                else:
+                    word_parens, parameter_parens = outside_backticks
+                    outside_backticks = None
+                    prev = "x"
+                i += 1
+                continue
             if ch == "{" and prev == "$":
                 # Spaces in ${x:- #} do not start a shell comment. A nested
                 # command substitution can still contain real comments.
@@ -1222,6 +1249,7 @@ def _join_lines(command: str) -> str:
     """
     out: list[str] = []
     quote = ""
+    in_backticks = False
     i = 0
     while i < len(command):
         ch = command[i]
@@ -1234,11 +1262,12 @@ def _join_lines(command: str) -> str:
             quote = "" if ch == quote else quote
         elif ch in "'\"":
             quote = ch
-        elif ch == "#" and (not out or out[-1] in tuple(" \t\r\n;&|()<>")):
-            end = command.find("\n", i)
-            if end < 0:
-                break
-            i = end
+        elif ch == "`":
+            in_backticks = not in_backticks
+        elif ch == "#" and (
+            not out or out[-1] in tuple(" \t\r\n;&|()<>") or (in_backticks and out[-1] == "`")
+        ):
+            i = _comment_end(command, i, in_backticks)
             continue
         out.append(ch)
         i += 1
@@ -1637,6 +1666,7 @@ def _strip_heredoc_bodies(cmd: str) -> str:
     out: list[str] = []
     pending: list[tuple[str, bool, bool, int]] = []  # delimiter, quoted, strip_tabs, header_start
     quote: str | None = None
+    in_backticks = False
     i, n = 0, len(cmd)
     while i < n:
         c = cmd[i]
@@ -1649,9 +1679,12 @@ def _strip_heredoc_bodies(cmd: str) -> str:
                 quote = None
         elif c in "'\"":
             quote = c
-        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;|&("):
-            end = cmd.find("\n", i)
-            end = n if end < 0 else end
+        elif c == "`":
+            in_backticks = not in_backticks
+        elif c == "#" and (
+            i == 0 or cmd[i - 1] in " \t\n;|&(" or (in_backticks and out[-1] == "`")
+        ):
+            end = _comment_end(cmd, i, in_backticks)
             out.append(cmd[i:end])
             i = end
             continue

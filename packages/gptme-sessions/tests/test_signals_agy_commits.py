@@ -470,6 +470,45 @@ def test_hash_inside_parameter_expansion_does_not_hide_printing_step(
     assert _steps(command) == [f"git commit --no-edit {word}", " cat old.log"]
 
 
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "V=`git rev-parse HEAD # sha`",
+        "V=`# sha`",
+        "V=`(git rev-parse HEAD) # don't`",
+        r"V=`echo \`date # now\` # sha`",
+        "V=${x:-`date # now`}",
+        "V=`echo ${x:- #}`",
+        "V=`date`#suffix",
+    ],
+)
+def test_comment_in_backticks_does_not_hide_a_printing_step(
+    tmp_path: Path, assignment: str
+) -> None:
+    # Bash ends a comment inside `...` at the closing backtick, not at the newline.
+    command = f"{assignment}; cat old.log; git commit -F /tmp/msg"
+    assert _steps(command) == [assignment, " cat old.log", " git commit -F /tmp/msg"]
+    result = _extract(tmp_path, command, "[main abc1234] fix: stale\r\n")
+    assert result["git_commits"] == []
+
+
+@pytest.mark.parametrize("substitution", ["`date # x`", "`# x`"])
+def test_comment_in_backticks_does_not_hide_a_heredoc(tmp_path: Path, substitution: str) -> None:
+    # Missing the `<<` left the body in, and its lines then counted as steps.
+    command = f"V={substitution}; cat > /tmp/msg <<'EOF'\nfix: a; b\nEOF\ngit commit -F /tmp/msg"
+    assert [s.strip() for s in _steps(command)] == [
+        f"V={substitution}",
+        "cat > /tmp/msg",
+        "git commit -F /tmp/msg",
+    ]
+
+
+def test_comment_after_backticks_still_runs_to_the_newline() -> None:
+    command = "V=`date # now` # don't; `x`; y\ngit commit -m 'fix: y'"
+    assert _steps(command)[-1] == "git commit -m 'fix: y'"
+    assert len(_steps(command)) == 2
+
+
 def test_steps_find_a_comment_after_a_subshell() -> None:
     command = "(true)# don't\ngit commit -m 'fix: y'"
     assert _steps(command) == ["(true)# don't", "git commit -m 'fix: y'"]
