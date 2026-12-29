@@ -8,7 +8,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from gptme_runloops.run_item import run_work_file
+from gptme_runloops.run_item import (
+    promote_item_state,
+    redelivery_attempts_file,
+    redelivery_attempts_kind,
+    rollback_failed_delivery,
+    run_work_file,
+)
 
 from .test_run_item import (
     FakeRunCmd,
@@ -75,3 +81,64 @@ def test_a_claim_tool_that_always_fails_cannot_redeliver_forever(
         survived.append(marker.exists())
     # Two redeliveries are allowed; the third denial keeps the stamp.
     assert survived[:3] == [False, False, True]
+
+
+def test_a_pr_numbered_agent_mail_does_not_spend_the_pr_items_retry_budget(
+    tmp_path: Path, cooldown_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mail about PR #1234 is a different unit of work than PR #1234's item.
+
+    Both carry the same ``repo#number``, so a shared attempts file lets each
+    path drain or refill the other's cap: two mail denials would leave a
+    genuine ``orphan_no_delivery`` on the PR one attempt short of promoting
+    (consuming an unanswered thread), and a successful PR promotion would
+    silently hand the mail a fresh budget.
+    """
+    monkeypatch.delenv("PM_SLOT_KEY", raising=False)
+    monkeypatch.delenv("PM_MAX_REDELIVERY_ATTEMPTS", raising=False)
+    config = make_config(tmp_path)
+    mail_item = make_item(types=["agent_msg_reply"])
+    # The kind is derived from the item, not passed by the caller of the claim.
+    kind = redelivery_attempts_kind(mail_item)
+    assert kind == "agent-mail"
+    assert redelivery_attempts_kind(make_item(types=["pr_update"])) is None
+    assert (
+        redelivery_attempts_kind(make_item(types=["agent_msg_reply"], number=0)) is None
+    )
+
+    mail_counter = redelivery_attempts_file(
+        config, mail_item.repo, mail_item.number, kind
+    )
+    pr_counter = redelivery_attempts_file(config, mail_item.repo, mail_item.number)
+    assert mail_counter is not None and pr_counter is not None
+    assert mail_counter != pr_counter
+    assert pr_counter.name == "redeliver-gptme-gptme-contrib-1234.attempts"
+    assert mail_counter.name == "redeliver-gptme-gptme-contrib-1234-agent-mail.attempts"
+
+    # Two denied claims for the mail exhaust only the mail's budget ...
+    for _ in range(2):
+        assert rollback_failed_delivery(
+            config,
+            mail_item.repo,
+            mail_item.number,
+            "msg:thread-7",
+            attempts_kind=kind,
+        )
+    assert mail_counter.read_text() == "2"
+    assert not pr_counter.exists()
+
+    # ... so the PR's own orphan_no_delivery still gets its full budget.
+    assert rollback_failed_delivery(config, mail_item.repo, mail_item.number, "pr-slot")
+    assert pr_counter.read_text() == "1"
+
+    # ... and a successful PR promotion does not refill the mail's cap.
+    promote_item_state(config, mail_item.repo, mail_item.number)
+    assert not pr_counter.exists()
+    assert mail_counter.read_text() == "2"
+    assert not rollback_failed_delivery(
+        config,
+        mail_item.repo,
+        mail_item.number,
+        "msg:thread-7",
+        attempts_kind=kind,
+    )

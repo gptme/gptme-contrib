@@ -966,18 +966,26 @@ def clear_slot_event_markers(config: RunItemConfig, slot_key: str) -> bool:
 
 
 def redelivery_attempts_file(
-    config: RunItemConfig, repo: str, number: int | str | None
+    config: RunItemConfig,
+    repo: str,
+    number: int | str | None,
+    kind: str | None = None,
 ) -> Path | None:
     """bash ``_redelivery_attempts_file`` (lib.sh:934-939).
 
     MUST live in the dispatch cooldown dir under the bash filename, or the
     bash and runloops executors keep *separate* counters and an item gets up
     to 2x its redelivery budget while both paths serve traffic.
+
+    ``kind`` namespaces the counter for an item that shares ``repo#number``
+    with another item type (a PR-numbered agent mail). bash never writes that
+    file, so the shared-counter rule above still holds everywhere else.
     """
     cooldown = resolve_cooldown_dir(config)
     if cooldown is None:
         return None
-    return cooldown / f"redeliver-{str(repo).replace('/', '-')}-{number}.attempts"
+    tag = f"{number}-{kind}" if kind else str(number)
+    return cooldown / f"redeliver-{str(repo).replace('/', '-')}-{tag}.attempts"
 
 
 def max_redelivery_attempts() -> int:
@@ -986,6 +994,13 @@ def max_redelivery_attempts() -> int:
         return int(os.environ.get("PM_MAX_REDELIVERY_ATTEMPTS") or 2)
     except ValueError:
         return 2
+
+
+def redelivery_attempts_kind(item: RunItem) -> str | None:
+    """Namespace the counter when a PR-numbered agent mail shares repo#number."""
+    if "agent_msg_reply" in item.types and item.number_str != "0":
+        return "agent-mail"
+    return None
 
 
 def purge_pending_notif_state(
@@ -1030,6 +1045,7 @@ def rollback_failed_delivery(
     repo: str,
     number: int | str | None,
     slot_key: str,
+    attempts_kind: str | None = None,
 ) -> bool:
     """Bound and apply a failed-delivery rollback.
 
@@ -1045,7 +1061,7 @@ def rollback_failed_delivery(
     Returns True when the state was rolled back (caller must NOT promote),
     False when the redelivery cap was reached (caller SHOULD promote).
     """
-    attempts_file = redelivery_attempts_file(config, repo, number)
+    attempts_file = redelivery_attempts_file(config, repo, number, attempts_kind)
     if attempts_file is not None:
         try:
             raw = attempts_file.read_text(encoding="utf-8").strip()
@@ -1096,6 +1112,7 @@ def promote_item_state(
     number: int | str | None,
     *,
     reset_redelivery_counter: bool = True,
+    attempts_kind: str | None = None,
     include_master_ci: bool = False,
     include_issue: bool = True,
     include_pr: bool = True,
@@ -1117,7 +1134,7 @@ def promote_item_state(
     # bash promote_item_state resets the redelivery counter (lib.sh:928-929)
     # so a later genuine failure gets a full retry budget. Without this the
     # budget degrades monotonically until every failure promotes immediately.
-    attempts_file = redelivery_attempts_file(config, repo, number)
+    attempts_file = redelivery_attempts_file(config, repo, number, attempts_kind)
     if reset_redelivery_counter and attempts_file is not None:
         try:
             attempts_file.unlink()
@@ -2752,6 +2769,7 @@ def _run_post_session(
     record_file = Path(plan.record_file)
     exit_code = outcome.exit_code
     duration = outcome.duration_seconds
+    attempts_kind = redelivery_attempts_kind(item)
 
     # 1. Primary record write; legacy fallback on any failure (worker.sh:303-377)
     try:
@@ -3165,6 +3183,7 @@ def _run_post_session(
             config,
             item.repo,
             item.number,
+            attempts_kind=attempts_kind,
             include_master_ci="master_ci_failure" in item.types,
         )
         promote_carried_notification_states(config, item)
@@ -3187,6 +3206,7 @@ def _run_post_session(
             config,
             item.repo,
             item.number,
+            attempts_kind=attempts_kind,
             reset_redelivery_counter=False,
             include_master_ci="master_ci_failure" in item.types,
             include_issue=False,
@@ -3199,7 +3219,9 @@ def _run_post_session(
         )
     elif delivery_outcome == "orphan_no_delivery":
         rollback_slot_key = resolve_slot_key(config, item)
-        if rollback_failed_delivery(config, item.repo, item.number, rollback_slot_key):
+        if rollback_failed_delivery(
+            config, item.repo, item.number, rollback_slot_key, attempts_kind
+        ):
             _log(
                 "WARN: PM delivery post-condition FAILED — rolled back state, "
                 f"event marker, and pending notif state for {plan.repo}#{plan.number} "
@@ -3214,6 +3236,7 @@ def _run_post_session(
                 config,
                 item.repo,
                 item.number,
+                attempts_kind=attempts_kind,
                 include_master_ci="master_ci_failure" in item.types,
             )
             promote_carried_notification_states(config, item)
@@ -3256,6 +3279,7 @@ def _run_post_session(
                 config,
                 item.repo,
                 item.number,
+                attempts_kind=attempts_kind,
                 reset_redelivery_counter=False,
                 include_master_ci="master_ci_failure" in item.types,
             )
@@ -3273,6 +3297,7 @@ def _run_post_session(
                 config,
                 item.repo,
                 item.number,
+                attempts_kind=attempts_kind,
                 include_master_ci="master_ci_failure" in item.types,
             )
             promote_carried_notification_states(config, item)
@@ -3281,6 +3306,7 @@ def _run_post_session(
             config,
             item.repo,
             item.number,
+            attempts_kind=attempts_kind,
             include_master_ci="master_ci_failure" in item.types,
         )
         promote_carried_notification_states(config, item)
@@ -3973,6 +3999,7 @@ def run_work_file(
                         item.repo,
                         item.number,
                         resolve_slot_key(config, item, fallback=slot_key),
+                        attempts_kind=redelivery_attempts_kind(item),
                     )
                 continue
 
