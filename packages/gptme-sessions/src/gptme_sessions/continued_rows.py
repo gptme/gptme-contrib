@@ -62,6 +62,9 @@ def prepare(
     archived = [(ts, role, tool, text) for _, ts, role, tool, text in stored]
     identities = [(m.timestamp, m.role, m.tool_name, text) for _, m, text in rendered]
     skip = 0
+    # Before the first continuation the entire stored row is sealed too. A
+    # shared timestamp alone does not prove that the *whole* file was restored.
+    prefix = prefix or count
     if prefix:
         # Skip only a matching leading run, not the remaining prefix's length:
         # a restored older segment can immediately be followed by new turns.
@@ -84,15 +87,8 @@ def prepare(
                 and identities[skip] == archived[start + skip]
             ):
                 skip += 1
-    elif before & after:
-        return None  # original file restored, before any continuation
     else:
-        # The UUID says it is this session, so a file that shares nothing with
-        # the archived turns continues them. Its clock is no evidence: a queued
-        # message is stamped before the turn it follows.
-        if identities[:count] == archived[:count]:
-            return None  # original file restored, and none of it has a timestamp
-        prefix = count
+        return None  # no sealed turns to preserve
     conn.execute("DELETE FROM turn_rows WHERE session_key = ? AND seq >= ?", (key, prefix))
     conn.execute("DELETE FROM session_refs WHERE session_key = ? AND seq >= ?", (key, prefix))
     activity = before | after

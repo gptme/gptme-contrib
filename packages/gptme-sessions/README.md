@@ -533,6 +533,11 @@ building this allowlist. It is not safe to filter just the top search results.
 Scoped search applies the source/fingerprint and role predicates **before ranked
 session selection and LIMIT**, including partial-match fallback. A temporary
 SQLite relation supports large allowlists without one SQL placeholder per path.
+A continued archived session has combined turn coordinates that differ from its
+live file. Scoped calls raise `SessionIndexError` for these sources so the caller
+can use its native-scan fallback; unscoped cached search/read still includes the
+archived prefix and uses combined citations.
+
 Scoped snippets always cite `<exact_source_path>:<normalized_seq>`, even for a
 currently unique session ID. `IndexSearch.source_fingerprints` carries the indexed
 fingerprint for each returned source. This does not convert normalized seq into

@@ -460,14 +460,17 @@ def test_recreated_file_without_turns_keeps_the_archived_ones(tmp_path: Path) ->
 
 @pytest.mark.parametrize("rebuild", [False, True])
 @pytest.mark.parametrize("partial", [False, True])
-def test_restored_untimestamped_history_after_continuation_is_not_doubled(
-    tmp_path: Path, rebuild: bool, partial: bool
+@pytest.mark.parametrize("continued", [False, True])
+@pytest.mark.parametrize("timestamped", [False, True])
+def test_restored_history_is_not_doubled_or_truncated(
+    tmp_path: Path, rebuild: bool, partial: bool, continued: bool, timestamped: bool
 ) -> None:
     path, index = tmp_path / "logs" / f"{SID}.jsonl", tmp_path / "index.db"
     bundles = tmp_path / "bundles"
     _write(path, "find the zebra", 0)
     _write(path, "zebra found", 1, append=True)
-    _restamp(path, None)
+    if not timestamped:
+        _restamp(path, None)
     old = time.time() - 30 * 86400
     os.utime(path, (old, old))
     original = path.read_text()
@@ -475,19 +478,38 @@ def test_restored_untimestamped_history_after_continuation_is_not_doubled(
     before = _turns(index)
     (bundle,) = archive.seal([path], bundles, older_than_days=7).bundles
     assert prune_local_bundles([bundle], index=index, apply=True).files == 1
-    _write(path, "find the walrus", 2)
-    _restamp(path, None)
-    session_index.build_index(index, paths=[path], archives=[bundles])
-    assert [text for _, text in _turns(index)] == [t for _, t in before] + ["find the walrus"]
+    if continued:
+        _write(path, "find the walrus", 2)
+        if not timestamped:
+            _restamp(path, None)
+        session_index.build_index(index, paths=[path], archives=[bundles])
+        assert [text for _, text in _turns(index)] == [t for _, t in before] + ["find the walrus"]
     # Restore the complete prefix or just its final turn, followed by new text.
     path.write_text(original.splitlines(keepends=True)[-1] if partial else original)
     _write(path, "find the otter", 3, append=True)
-    _restamp(path, None)
+    if not timestamped:
+        _restamp(path, None)
     session_index.build_index(index, paths=[path], rebuild=rebuild)
     assert _turns(index)[:2] == before
     assert [text for _, text in _turns(index)[2:]] == ["find the otter"]
     session_index.build_index(index, paths=[path])
     assert [text for _, text in _turns(index)[2:]] == ["find the otter"]
+
+
+@pytest.mark.parametrize("operation", ["search", "read"])
+def test_scoped_api_refuses_combined_coordinates(tmp_path: Path, operation: str) -> None:
+    path, index, bundles = _pruned(tmp_path)
+    _write(path, "find the walrus", 2)
+    session_index.build_index(index, paths=[path], archives=[bundles])
+    sources = {path: session_index.source_fingerprint(path)}
+    # The unscoped snapshot retains its combined history and stable citations.
+    result = session_index.search_index("walrus", path=index)
+    assert result.results[0].snippets[0].citation == f"{SID}:2"
+    with pytest.raises(SessionIndexError, match="continued archived session"):
+        if operation == "search":
+            session_index.search_index("walrus", path=index, sources=sources)
+        else:
+            session_index.read_turns(f"{path}:2", path=index, sources=sources)
 
 
 def test_restored_session_without_timestamps_is_not_doubled(tmp_path: Path) -> None:

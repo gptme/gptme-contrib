@@ -1160,6 +1160,14 @@ def _prepare_scope(conn: sqlite3.Connection, sources: SourceScope) -> None:
                 continue
         except OSError:
             continue
+        if conn.execute(
+            "SELECT 1 FROM sessions WHERE path = ? AND archived_prefix > 0", (str(source),)
+        ).fetchone():
+            # Cached combined coordinates cannot address this live suffix's
+            # normalized transcript. Let scoped callers use their native scan.
+            raise SessionIndexError(
+                "continued archived session requires native source fallback: " + str(source)
+            )
         rows.append((str(source), *expected, file_id))
     conn.executemany("INSERT INTO allowed_sources VALUES (?, ?, ?, ?)", rows)
 
