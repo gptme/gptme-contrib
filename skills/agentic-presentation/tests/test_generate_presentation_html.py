@@ -251,7 +251,7 @@ def test_animation_timing_preserves_zero_values():
 def test_keyboard_navigation_prevents_button_default_click():
     javascript = generator._javascript()
 
-    assert javascript.count("event.preventDefault();") == 2
+    assert javascript.count("event.preventDefault();") == 3
 
 
 def test_live_wrapper_defaults_to_durable_index_html():
@@ -368,3 +368,127 @@ def test_validate_presentation_rejects_non_integer_animation_timing():
     deck = _sample_deck()
     deck["slides"][0]["animations"][0]["duration"] = 0
     generator.validate_presentation(deck)  # must not raise
+
+
+def _build(tmp_path: Path, deck: dict, *options: str) -> str:
+    """Render *deck* from deck/deck.json to another folder, as the command does."""
+    (tmp_path / "deck").mkdir(exist_ok=True)
+    source = tmp_path / "deck" / "deck.json"
+    source.write_text(json.dumps(deck), encoding="utf-8")
+    output = tmp_path / "out" / "deck.html"
+    assert generator.main([str(source), "-o", str(output), *options]) == 0
+    return output.read_text(encoding="utf-8")
+
+
+def _image_deck(*sources: str) -> dict:
+    images = [{"src": src, "alt": "x"} for src in sources]
+    return {
+        "title": "Images",
+        "slides": [
+            {"id": "one", "type": "image", "title": "One", "image": images[0]},
+            {"id": "all", "type": "gallery", "title": "All", "images": images[1:]},
+        ],
+    }
+
+
+def test_local_images_are_embedded_from_the_folder_of_the_deck(tmp_path: Path):
+    (tmp_path / "deck").mkdir()
+    (tmp_path / "deck" / "a.png").write_bytes(b"image a")
+    (tmp_path / "deck" / "my chart.SVG").write_bytes(b"image b")
+
+    output = _build(tmp_path, _image_deck("a.png", "my%20chart.SVG", "my chart.SVG"))
+
+    assert output.count('src="data:image/png;base64,aW1hZ2UgYQ=="') == 1
+    assert output.count('src="data:image/svg+xml;base64,aW1hZ2UgYg=="') == 2
+
+
+def test_web_images_missing_images_and_other_files_are_not_embedded(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    (tmp_path / "deck").mkdir()
+    (tmp_path / "deck" / "notes.txt").write_text("private")
+    sources = ("https://example.com/a.png", "//example.com/b.png", "gone.png")
+
+    output = _build(tmp_path, _image_deck(*sources, "notes.txt"))
+
+    assert "data:" not in output
+    for src in (*sources, "notes.txt"):
+        assert f'src="{src}"' in output
+    warnings = capsys.readouterr().err.splitlines()
+    assert [line.rpartition(" ")[2] for line in warnings] == ["gone.png", "notes.txt"]
+
+
+def test_images_outside_the_folder_of_the_deck_are_not_embedded(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    (tmp_path / "deck").mkdir()
+    private = tmp_path / "private.png"
+    private.write_bytes(b"private")
+    (tmp_path / "deck" / "link.png").symlink_to(private)
+    sources = (str(private), "../private.png", "%2e%2e/private.png", "link.png")
+
+    output = _build(tmp_path, _image_deck(*sources))
+
+    assert "data:" not in output
+    assert len(capsys.readouterr().err.splitlines()) == len(sources)
+
+
+def test_an_unreadable_image_does_not_stop_the_deck(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    (tmp_path / "deck").mkdir()
+    (tmp_path / "deck" / "a.png").write_bytes(b"x")
+
+    def refuse(path: Path) -> bytes:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+
+    assert 'src="a.png"' in _build(tmp_path, _image_deck("a.png"))
+    assert "a.png" in capsys.readouterr().err
+
+
+def test_embedded_images_do_not_count_towards_the_size_limit(tmp_path: Path):
+    (tmp_path / "deck").mkdir()
+    (tmp_path / "deck" / "a.png").write_bytes(b"x" * 100_000)
+
+    output = _build(tmp_path, _image_deck("a.png"), "--max-kb", "50")
+
+    assert len(output) > 100_000
+
+
+def test_code_lines_have_no_newline_between_them():
+    # <pre> shows a newline between two block-level spans as an empty line.
+    rendered = generator._render_code({"code": "a = 1\n\nb = 2"})
+
+    assert "</span>\n<span" not in rendered
+    assert rendered.count("\n</span>") == 3
+
+
+def test_bullets_are_revealed_one_after_another():
+    rendered = generator._render_body_and_bullets({"bullets": ["a", "b", "c"]})
+
+    assert [f"--line-index: {i}" in rendered for i in range(4)] == [True] * 3 + [False]
+
+
+def test_a_slide_longer_than_the_screen_scrolls():
+    slide_css = generator._css(generator.DEFAULT_THEME).split(".slide {")[1]
+
+    assert "overflow-y: auto" in slide_css.split("}")[0]
+
+
+@pytest.mark.parametrize("text", [None, '{"title": ', '{"title": "x"}'])
+def test_unusable_input_is_reported_without_a_traceback(
+    tmp_path: Path, text: str | None
+):
+    source = tmp_path / "deck.json"
+    if text is not None:
+        source.write_text(text)
+
+    with pytest.raises(SystemExit) as error:
+        generator.main([str(source), "-o", str(tmp_path / "out.html")])
+
+    assert str(error.value).startswith(f"cannot read {source}: ")
+    assert not (tmp_path / "out.html").exists()

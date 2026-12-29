@@ -37,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
         "--max-kb",
         type=int,
         default=500,
-        help="fail if generated HTML exceeds this many KB (default: 500)",
+        help="fail if generated HTML, without embedded images, exceeds this many KB (default: 500)",
     )
     args = parser.parse_args(argv)
 
