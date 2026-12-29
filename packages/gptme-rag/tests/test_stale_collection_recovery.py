@@ -8,15 +8,10 @@ from gptme_rag.indexing.document import Document
 from gptme_rag.indexing.indexer import Indexer
 
 
-class _DummyEF:
-    def __call__(self, input):
-        return [[0.1, 0.2, 0.3, 0.4] for _ in input]
-
-
 def _make_pair(tmp_path: Path) -> tuple[Indexer, Indexer]:
     p = tmp_path / "chroma"
-    a = Indexer(persist_directory=p, enable_persist=True, embedding_function=_DummyEF())
-    b = Indexer(persist_directory=p, enable_persist=True, embedding_function=_DummyEF())
+    a = Indexer(persist_directory=p, enable_persist=True, embedding_function="default")
+    b = Indexer(persist_directory=p, enable_persist=True, embedding_function="default")
     return a, b
 
 
@@ -100,6 +95,30 @@ def test_refresh_drops_results_cached_from_the_old_collection(tmp_path: Path) ->
 
     a.get_status()  # notices the stale handle
     assert [d.metadata["source"] for d in a.search("same query")[0]] == ["b.md"]
+
+
+def test_deletes_recover_after_external_collection_reset(tmp_path: Path) -> None:
+    for delete in (
+        lambda a: a.delete_documents({"source": "b.md"}),
+        lambda a: a.delete_document("2"),
+    ):
+        a, b = _make_pair(tmp_path)
+        b.reset_collection()
+        b.add_documents([Document(content="rebuilt", metadata={"source": "b.md"}, doc_id="2")])
+        delete(a)
+        assert a.get_status()["document_count"] == 0
+
+
+def test_rebuild_without_a_model_label_is_the_default_model(tmp_path: Path) -> None:
+    # Ours is labelled "default" by the indexer; a rebuild that names no model
+    # at all is the default model too, so the open handle keeps working.
+    a, b = _make_pair(tmp_path)
+    a.add_documents([Document(content="old", metadata={"source": "a.md"}, doc_id="1")])
+    b.client.delete_collection(b.collection_name)
+    b.client.create_collection(b.collection_name)
+
+    a.add_documents([Document(content="new", metadata={"source": "b.md"}, doc_id="2")])
+    assert [d.metadata["source"] for d in a.search("new")[0]] == ["b.md"]
 
 
 @pytest.mark.parametrize("rebuilt_with", ["auto", None])

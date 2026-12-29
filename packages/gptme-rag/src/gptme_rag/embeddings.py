@@ -89,7 +89,8 @@ def require_same_model(open_index: Collection, rebuilt: Collection) -> None:
     """Refuse a rebuilt index whose embedding model is not the one in use.
 
     Two models can share a dimension, and then a write would silently mix
-    vectors that cannot be compared.
+    vectors that cannot be compared. A missing label means the default model,
+    because the indexer names every other model it writes.
     """
     ours, theirs = (
         (c.metadata or {}).get("embedding_model") or "default" for c in (open_index, rebuilt)
