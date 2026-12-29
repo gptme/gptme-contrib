@@ -3,7 +3,7 @@
 # Refreshes the head-scoped PM merge-handoff marker on an existing bot-authored
 # "waiting only on a maintainer click" comment in place (PATCH, no second
 # comment) when the PR is ready at a newer head and no human has commented or
-# submitted a review after the note. Best-effort: API failures are non-fatal.
+# submitted a review or inline reply after the note. API failures are non-fatal.
 # HANDOFF_NOTE_CURRENT tells the caller that a note for this head exists.
 # Returns 0 on success/absence, 1 on failure, or 2 when human activity blocks
 # the handoff. Nonzero results must not post a new note or arm the cooldown.
@@ -18,10 +18,13 @@ refresh_maintainer_waiting_comment_marker() {
     local author="${AUTHOR:-$bot}"
     local marker_tag="<!-- ${PM_HUMAN_MERGE_MARKER} head=${head_sha} -->"
 
-    local comments_json reviews_json match_json
+    local comments_json reviews_json inline_json match_json
     comments_json=$(fetch_issue_comments_json "$repo" "$number") || return 1
     reviews_json=$(fetch_pr_reviews_json "$repo" "$number") || return 1
-    match_json=$(printf '%s\n' "$comments_json" "$reviews_json" | jq -sc \
+    # Replies to an existing review do not advance its submitted_at timestamp.
+    inline_json=$(gh api "repos/$repo/pulls/$number/comments?per_page=100" --paginate 2>/dev/null) || return 1
+    inline_json=$(printf '%s' "$inline_json" | jq -cs 'flatten' 2>/dev/null) || return 1
+    match_json=$(printf '%s\n' "$comments_json" "$reviews_json" "$inline_json" | jq -sc \
         --arg bot "$bot" --arg author "$author" --arg marker "$PM_HUMAN_MERGE_MARKER" '
             def is_self($b; $a):
                 ((.user.login // "" | ascii_downcase) == ($b | ascii_downcase))
@@ -38,7 +41,7 @@ refresh_maintainer_waiting_comment_marker() {
                 ((.user.type // "") == "User")
                 and (is_self($b; $a) | not)
                 and (((.user.login // "" | ascii_downcase) | endswith("[bot]")) | not);
-            .[0] as $all | .[1] as $reviews
+            .[0] as $all | .[1] as $reviews | .[2] as $inline
             | [range(0; ($all | length)) | select($all[.] | (is_self($bot; $author) and is_handoff($marker)))]
             | if length == 0 then empty
               else
@@ -49,6 +52,9 @@ refresh_maintainer_waiting_comment_marker() {
                   ] + [
                     $reviews[] | select(is_human($bot; $author)
                         and .submitted_at != null and (.submitted_at >= $handoff_at))
+                  ] + [
+                    $inline[] | select(is_human($bot; $author)
+                        and .created_at != null and (.created_at >= $handoff_at))
                   ] | length) > 0 then {blocked: true}
                   else {id: $all[$idx].id, body: ($all[$idx].body // "")}
                   end
@@ -71,8 +77,9 @@ refresh_maintainer_waiting_comment_marker() {
     esac
 
     local new_body
-    if [ -n "$current_note" ] && [[ "$old_body" == *"but the bot has pull-only access to this repo"* ]]; then
-        # The gate's own note: its CI and score claims are about the old head.
+    if [ -n "$current_note" ] && [[ "$old_body" == *"but the bot has pull-only access to this repo"* || "$old_body" == "CI-green and mergeable"* ]]; then
+        # Include legacy gate notes without the pull-only footer: their CI and
+        # score claims are about the old head too.
         new_body=$current_note
     elif printf '%s' "$old_body" | grep -Eq "<!--[[:space:]]*${PM_HUMAN_MERGE_MARKER}[[:space:]]+head=[0-9a-f]+[[:space:]]*-->"; then
         new_body=$(printf '%s' "$old_body" | sed -E "s|<!--[[:space:]]*${PM_HUMAN_MERGE_MARKER}[[:space:]]+head=[0-9a-f]+[[:space:]]*-->|${marker_tag}|g")

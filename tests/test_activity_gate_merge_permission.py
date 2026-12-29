@@ -102,6 +102,17 @@ if argv[0] == "api" and len(argv) > 1:
             sys.exit(1)
         print(can_merge)
         sys.exit(0)
+    if "/pulls/" in path and "/comments" in path:
+        if os.environ.get("TEST_FAIL_INLINE") == "1":
+            sys.exit(1)
+        with open(os.environ["TEST_INLINE_FILE"]) as fh:
+            comments = json.load(fh)
+        pages = [comments[i:i + 100] for i in range(0, len(comments), 100)] or [[]]
+        if "--paginate" not in argv:
+            pages = pages[:1]
+        for page in pages:
+            print(json.dumps(page))
+        sys.exit(0)
     if "/reviews" in path:
         with open(os.environ["TEST_REVIEWS_FILE"]) as fh:
             reviews = json.load(fh)
@@ -149,6 +160,8 @@ def _run_gate(
     fmt: str = "jsonl",
     comments: list[dict] | None = None,
     reviews: list[dict] | None = None,
+    inline_comments: list[dict] | None = None,
+    fail_inline: bool = False,
     updated_at: str | None = None,
     rollup: list[dict] | None = None,
     head_sha: str = TEST_HEAD_SHA,
@@ -172,6 +185,10 @@ def _run_gate(
     reviews_file = tmp / "reviews.json"
     reviews_file.write_text(json.dumps(reviews or []))
     env["TEST_REVIEWS_FILE"] = str(reviews_file)
+    inline_file = tmp / "inline.json"
+    inline_file.write_text(json.dumps(inline_comments or []))
+    env["TEST_INLINE_FILE"] = str(inline_file)
+    env["TEST_FAIL_INLINE"] = "1" if fail_inline else "0"
     env["COMMENT_MARKER"] = str(marker)
     if comments is not None:
         env["TEST_COMMENTS_JSON"] = json.dumps(comments)
@@ -840,7 +857,9 @@ def test_markdown_preview_does_not_consume_handoff_refresh_cooldown(
 
 
 @pytest.mark.parametrize("marker_only", [False, True])
-@pytest.mark.parametrize("human_activity", ["comment", "review", "same-second-review"])
+@pytest.mark.parametrize(
+    "human_activity", ["comment", "review", "same-second-review", "inline-reply"]
+)
 def test_human_after_handoff_blocks_refresh_and_new_note(
     tmp_path: Path, marker_only: bool, human_activity: str
 ) -> None:
@@ -855,6 +874,7 @@ def test_human_after_handoff_blocks_refresh_and_new_note(
         )
     comments = [note]
     reviews = []
+    inline_comments = []
     human = {
         "user": {"login": "ErikBjare", "type": "User"},
         "body": "Please update the changelog.",
@@ -865,6 +885,18 @@ def test_human_after_handoff_blocks_refresh_and_new_note(
             {"id": i, "user": {"login": "ci[bot]", "type": "Bot"}, "body": "CI"}
             for i in range(100)
         ] + [human | {"id": 9002, "created_at": "2026-12-29T02:00:00Z"}]
+    elif human_activity == "inline-reply":
+        # The parent review predates the handoff; replying does not resubmit it.
+        reviews = [
+            {
+                "user": {"login": "test-author", "type": "User"},
+                "submitted_at": "2026-12-29T00:00:00Z",
+                "state": "COMMENTED",
+            }
+        ]
+        inline_comments = [
+            {"id": i, "user": {"login": "ci[bot]", "type": "Bot"}} for i in range(100)
+        ] + [human | {"in_reply_to_id": 1, "created_at": "2026-12-29T02:00:00Z"}]
     else:
         submitted_at = (
             note["created_at"]
@@ -880,12 +912,85 @@ def test_human_after_handoff_blocks_refresh_and_new_note(
         marker=marker,
         comments=comments,
         reviews=reviews,
+        inline_comments=inline_comments,
         head_sha=HEAD_B,
     )
     assert result.returncode in (0, 1), result.stderr
     assert "merge_ready" not in result.stdout, result.stdout
     assert not marker.exists(), marker.read_text()
     assert not (state_dir / "testorg-testrepo-pr-42-merge-ready.state").exists()
+
+
+@pytest.mark.parametrize("bold", [False, True])
+def test_legacy_readiness_line_is_recomputed(tmp_path: Path, bold: bool) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    anchor = "waiting only on a maintainer click"
+    if bold:
+        anchor = f"**{anchor}**"
+    note = _gate_note(HEAD_A)
+    note["body"] = (
+        f"CI-green and mergeable (Greptile 5/5) — {anchor}.\n\n"
+        f"<!-- bob-pm-human-merge-required head={HEAD_A} -->"
+    )
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=[note],
+        head_sha=HEAD_B,
+        rollup=[APP_CHECK],
+    )
+    assert result.returncode in (0, 1), result.stderr
+    body = marker.read_text()
+    assert body.startswith("patch:9001\n"), body
+    assert "CI-green" not in body, body
+    assert "Greptile 5/5" not in body, body
+    assert "no Actions run or commit status on this head" in body, body
+    assert HEAD_B in body and HEAD_A not in body, body
+
+
+@pytest.mark.parametrize(
+    "actor", ["older-human", "self", "bot", "deleted", "api-error"]
+)
+def test_inline_history_controls(tmp_path: Path, actor: str) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    user = {
+        "older-human": {"login": "ErikBjare", "type": "User"},
+        "self": {"login": "test-author", "type": "User"},
+        "bot": {"login": "ci[bot]", "type": "Bot"},
+        "deleted": None,
+        "api-error": None,
+    }[actor]
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=[_gate_note(HEAD_A)],
+        head_sha=HEAD_B,
+        inline_comments=[
+            {
+                "user": user,
+                "created_at": (
+                    "2026-12-29T00:00:00Z"
+                    if actor == "older-human"
+                    else "2026-12-29T02:00:00Z"
+                ),
+            }
+        ],
+        fail_inline=actor == "api-error",
+    )
+    assert result.returncode in (0, 1), result.stderr
+    if actor == "api-error":
+        assert not marker.exists(), marker.read_text()
+        assert not list(state_dir.glob("*-merge-ready.state"))
+    else:
+        assert marker.read_text().startswith("patch:9001\n")
 
 
 def test_large_review_history_does_not_exceed_jq_argument_limit(tmp_path: Path) -> None:
