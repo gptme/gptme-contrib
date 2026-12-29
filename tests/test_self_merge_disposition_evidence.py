@@ -103,3 +103,24 @@ def test_live_branch_and_post_review_ancestry_are_both_required(
 
 def test_deliberate_tradeoff_remains_a_decision_not_a_proof_of_fix():
     assert shortfall({"fp": FP, "reason": "accepted-tradeoff"}) is None
+
+
+def test_carried_retirement_cannot_bless_an_invalid_fix_for_a_current_finding():
+    stamp = {"fp": FP, "reason": "fixed", "sha": FIX}
+    carried = thread(stamp)
+    carried["isOutdated"] = True
+    assert (
+        gate._ai_review_disposition_shortfall(
+            ([], [carried]),
+            marker={
+                "sha": HEAD,
+                "score": 3,
+                "auto_resolved": [FP],
+                "findings": [{"fp": FP, "severity": "P1"}],
+            },
+            score=3,
+            head_sha=HEAD,
+            expected_author="TimeToBuildBob",
+        )
+        is not None
+    )

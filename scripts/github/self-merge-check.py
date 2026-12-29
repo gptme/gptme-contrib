@@ -1518,6 +1518,15 @@ def _ai_review_disposition_shortfall(
     # NOT `... or []`: that reads a present-but-empty list as an absent key and
     # silently drops to the weaker score-only guard. Presence is the signal.
     current_findings = (marker or {}).get("findings")
+    current_fps = (
+        {
+            str(f.get("fp"))
+            for f in current_findings or ()
+            if isinstance(f, dict) and f.get("fp")
+        }
+        if isinstance(current_findings, list)
+        else set()
+    )
     non_blocking_fps = non_blocking_finding_fps(
         marker or {}, review_current=marker_current
     )
@@ -1588,6 +1597,7 @@ def _ai_review_disposition_shortfall(
             and fp in auto_resolved
             and thread.get("isOutdated") is True
             and thread.get("isResolved")
+            and fp not in current_fps
         )
         if replied and fp and fp in auto_resolved and not superseded:
             # Retired on unchanged lines: any second comment used to count as
