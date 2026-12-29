@@ -230,6 +230,7 @@ _PR_STATE_FIELDS = {"state", "mergedAt"}
 
 
 _SHELL_OPERATORS = ";&|()\n"
+_GH_VALUE_OPTIONS = {"--repo", "-R", "--jq", "-q"}
 
 
 def _extract_shell_commands(probe: str) -> list[list[str]] | None:
@@ -238,7 +239,15 @@ def _extract_shell_commands(probe: str) -> list[list[str]] | None:
     None if in doubt: an open quote, a backtick, a background job, or a quoted or
     escaped operator, which looks the same as a real one once it is a token.
     """
-    if re.search(rf"(['\"])[{_SHELL_OPERATORS}]+\1|\\[{_SHELL_OPERATORS}]", probe):
+    unquoted = re.sub(
+        r"""'[^']*'|"(?:\\.|[^"\\])*"|(\\.)""",
+        lambda match: match[1] or "",
+        probe,
+        flags=re.DOTALL,
+    )
+    if re.search(rf"\\[{_SHELL_OPERATORS}]", unquoted) or re.search(
+        rf"(['\"])[{_SHELL_OPERATORS}]+\1", probe
+    ):
         return None
     lexer = shlex.shlex(probe, posix=True, punctuation_chars=_SHELL_OPERATORS)
     lexer.whitespace = " \t"
@@ -284,6 +293,11 @@ def _reads_only_pr_state(probe: str) -> bool:
         args = tokens[idx + 1 :]
         if len(args) < 2 or args[0] != "pr" or args[1] != "view":
             return False
+        for i, arg in enumerate(args):
+            # Loops use ``$n`` for the number or repo; elsewhere it may be options.
+            is_value = i == 2 or args[i - 1] in _GH_VALUE_OPTIONS
+            if "$" in arg and (arg == "$" or not is_value):
+                return False
         gh_invocations += 1
         json_fields: list[str] = []
         i = 2

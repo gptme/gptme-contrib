@@ -482,6 +482,42 @@ MERGE_PROBE = 'test "$(gh pr view 7 --repo o/r --json state --jq .state)" = MERG
             [],
             None,
         ),
+        (
+            "external_review: o/r#7 escaped alternation in quotes",
+            "gh pr view 7 --json state --jq .state | grep -q 'MERGED\\|CLOSED'",
+            [],
+            "machine",
+        ),
+        (
+            "external_review: o/r#7 options from a substitution",
+            "gh pr view 7 --json state $(echo --json comments)",
+            [],
+            None,
+        ),
+        (
+            "external_review: o/r#7 and o/r#8 merge",
+            "for n in 7 8; do gh pr view $n --repo o/r --json state -q .state | grep -qx MERGED || exit 1; done",
+            [],
+            "machine",
+        ),
+        (
+            "external_review: o/r#7 number from a substitution",
+            "gh pr view $(echo 7 --comments) --json state",
+            [],
+            None,
+        ),
+        (
+            "external_review: o/r#7 options from a variable",
+            "gh pr view 7 --json state $FLAGS",
+            [],
+            None,
+        ),
+        (
+            "external_review: o/r#7 comments after an escaped operator",
+            "gh pr view 7 --json state \\; --comments",
+            [],
+            None,
+        ),
     ],
 )
 def test_parking_with_a_probe_declares_a_machine_wait(
