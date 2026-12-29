@@ -594,7 +594,7 @@ stays for one release after the API ships.
 
 The engine refuses less than the local checker, which refuses nearly any
 command that has a pipe, a word like `push` and syntax it cannot read. On 1,383
-commands from real sessions the local checker refused 445 and the hook now 208 of
+commands from real sessions the local checker refused 445 and the hook now 211 of
 those, and none that the local checker allowed. The rest are mostly heredoc text
 that mentions a push, `git show $REF:file | sed`, and shell names as plain data
 (`grep -rn eval src | head && git push`).

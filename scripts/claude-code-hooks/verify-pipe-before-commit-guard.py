@@ -396,7 +396,7 @@ _POLICY_NAMES_RE = re.compile(
     r"(?<![\w.\-])(?:work-claim|git-safe-commit|git-safe-push-master"
     r"|claim-cascade-task\.py|claim-github-issue\.py|seed-idea-backlog\.py)(?![\w\-])"
 )
-_SEGMENT_END_RE = re.compile(r"\|\||&&|[|;\n(){}`]|(?<![<>])&(?!>)")
+_SEGMENT_END_RE = re.compile(r"\|\||&&|[|;\n()]|(?<![<>])&(?!>)")
 # Options that make the exit status the answer (long ones can be abbreviated).
 _GREP_CHECK_RE = re.compile(r"-\w*q|--[qs]")
 _CHECK_OPTIONS = {
@@ -421,11 +421,13 @@ _SHARED_TIMEOUT = 3  # seconds
 
 
 def _publishes(segment: str) -> bool:
+    """Whether *segment* may publish; like `_is_gated`, a variable may be git or gh."""
     words = [word.rsplit("/", 1)[-1] for word in segment.split()]
     names = set(words)
-    if "git" in names and names & _GIT_GATED:
+    dynamic = "$" in segment
+    if names & _GIT_GATED and (dynamic or "git" in names):
         return True
-    if {"gh", "pr"} <= names and names & _GH_PR_GATED:
+    if "pr" in names and names & _GH_PR_GATED and (dynamic or "gh" in names):
         return True
     return any(
         word in {"git", "gh"} and following.startswith("$")
@@ -455,6 +457,8 @@ def _names_policy(command: str) -> bool:
     if _POLICY_NAMES_RE.search(text):
         return True
     reordered = _REORDERING_RE.search(text) is not None
+    # Keep `${GIT} push` in one piece, and read backticks as a substitution.
+    text = text.translate({ord("{"): " ", ord("}"): " ", ord("`"): " $("})
     start = 0
     checked = piped = published = False
     for end in [*_SEGMENT_END_RE.finditer(text), None]:
