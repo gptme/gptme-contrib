@@ -63,7 +63,7 @@ if argv[0] == "pr" and len(argv) > 1 and argv[1] == "list":
         "latestReviews": [],
         "statusCheckRollup": json.loads(os.environ.get("TEST_ROLLUP_JSON", "null")),
         "mergeable": "MERGEABLE",
-        "mergeStateStatus": "CLEAN",
+        "mergeStateStatus": os.environ.get("TEST_MERGE_STATE", "CLEAN"),
         "headRefOid": head_sha,
         "isDraft": False,
     }]
@@ -81,6 +81,17 @@ if argv[0] == "api" and len(argv) > 1 and argv[1] == "notifications":
     sys.exit(0)
 
 if argv[0] == "api" and len(argv) > 1:
+    if "-X" in argv and argv[argv.index("-X") + 1] == "PATCH":
+        # `gh api -X PATCH repos/<repo>/issues/comments/<id> -f body=...`
+        patch_path = next((a for a in argv[1:] if a.startswith("repos/")), "")
+        body = ""
+        for i, a in enumerate(argv):
+            if a == "-f" and i + 1 < len(argv) and argv[i + 1].startswith("body="):
+                body = argv[i + 1][5:]
+        if marker:
+            with open(marker, "a") as fh:
+                fh.write("patch:%s\n%s\n" % (patch_path.rsplit("/", 1)[-1], body))
+        sys.exit(0)
     path = argv[1]
     jq = argv[argv.index("--jq") + 1] if "--jq" in argv else ""
     # Permission probe: `gh api repos/<repo> --jq '.permissions | ...'`
@@ -118,6 +129,7 @@ def _run_gate(
     updated_at: str | None = None,
     rollup: list[dict] | None = None,
     head_sha: str = TEST_HEAD_SHA,
+    merge_state: str = "CLEAN",
 ) -> subprocess.CompletedProcess[str]:
     fake_gh = tmp / "gh"
     fake_gh.write_text(FAKE_GH)
@@ -132,6 +144,7 @@ def _run_gate(
     # positive one fail spuriously.
     env["PM_HUMAN_MERGE_MARKER"] = "bob-pm-human-merge-required"
     env["TEST_CAN_MERGE"] = can_merge
+    env["TEST_MERGE_STATE"] = merge_state
     env["COMMENT_MARKER"] = str(marker)
     if comments is not None:
         env["TEST_COMMENTS_JSON"] = json.dumps(comments)
@@ -445,3 +458,133 @@ def test_dark_cache_preserves_reviewed_commit_for_handoff(
         # Allow another handoff so the second dark write is exercised too.
         for cooldown in state_dir.glob("*-merge-ready.state"):
             cooldown.unlink()
+
+
+HEAD_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+HEAD_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+
+def test_stale_handoff_marker_patched_in_place_when_ready_at_new_head(
+    tmp_path: Path,
+) -> None:
+    """Note at head A, PR ready at head B: one PATCH in place, no second comment."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    comments = [
+        {
+            "id": 9001,
+            "user": {"login": "test-author", "type": "User"},
+            "body": (
+                "CI-green and mergeable — **waiting only on a maintainer click**.\n\n"
+                f"<!-- bob-pm-human-merge-required head={HEAD_A} -->"
+            ),
+        }
+    ]
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=comments,
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert marker.exists(), "expected PATCH to refresh stale marker"
+    log = marker.read_text()
+    assert log.startswith("patch:9001\n"), log
+    assert "comment:" not in log, log
+    assert f"<!-- bob-pm-human-merge-required head={HEAD_B} -->" in log, log
+    assert HEAD_A not in log, log
+
+
+def test_stale_handoff_marker_untouched_when_not_ready_at_new_head(
+    tmp_path: Path,
+) -> None:
+    """Note at head A, PR not ready at head B: neither edit nor new comment."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    comments = [
+        {
+            "id": 9001,
+            "user": {"login": "test-author", "type": "User"},
+            "body": (
+                "CI-green and mergeable — **waiting only on a maintainer click**.\n\n"
+                f"<!-- bob-pm-human-merge-required head={HEAD_A} -->"
+            ),
+        }
+    ]
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=comments,
+        head_sha=HEAD_B,
+        merge_state="UNSTABLE",
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert not marker.exists(), marker.read_text()
+
+
+def test_stale_handoff_marker_untouched_when_human_commented_after_note(
+    tmp_path: Path,
+) -> None:
+    """A human reply after the handoff note prevents in-place marker refresh."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    comments = [
+        {
+            "id": 9001,
+            "user": {"login": "test-author", "type": "User"},
+            "body": (
+                "CI-green and mergeable — **waiting only on a maintainer click**.\n\n"
+                f"<!-- bob-pm-human-merge-required head={HEAD_A} -->"
+            ),
+        },
+        {
+            "id": 9002,
+            "user": {"login": "ErikBjare", "type": "User"},
+            "body": "Please also update the changelog.",
+        },
+    ]
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=comments,
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert not marker.exists(), marker.read_text()
+
+
+def test_handoff_without_marker_gets_marker_appended_in_place(tmp_path: Path) -> None:
+    """Legacy handoff note without any marker gets the head marker appended via PATCH."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    comments = [
+        {
+            "id": 9003,
+            "user": {"login": "test-author", "type": "User"},
+            "body": "CI-green and mergeable — **waiting only on a maintainer click**.",
+        }
+    ]
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=comments,
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert marker.exists(), "expected PATCH to append marker"
+    log = marker.read_text()
+    assert log.startswith("patch:9003\n"), log
+    assert "comment:" not in log, log
+    assert f"<!-- bob-pm-human-merge-required head={HEAD_B} -->" in log, log

@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Helper sourced by scripts/github/activity-gate.sh.
+# Refreshes the head-scoped PM merge-handoff marker on an existing bot-authored
+# "waiting only on a maintainer click" comment in place (PATCH, no second
+# comment) when the PR is ready at a newer head and no human has commented
+# after the note. Best-effort: API failures are non-fatal.
+# shellcheck shell=bash
+
+refresh_maintainer_waiting_comment_marker() {
+    local repo=$1 number=$2 head_sha=${3:-}
+    printf '%s' "$head_sha" | grep -Eq '^[0-9a-f]{40}$' || return 0
+
+    local bot="${BOT_USERNAME:-$AUTHOR}"
+    local author="${AUTHOR:-$bot}"
+    local marker_tag="<!-- ${PM_HUMAN_MERGE_MARKER} head=${head_sha} -->"
+
+    local match_json
+    match_json=$(gh api "repos/$repo/issues/$number/comments?per_page=100" \
+        --jq '
+            def is_self($b; $a):
+                ((.user.login // "" | ascii_downcase) == ($b | ascii_downcase))
+                or ((.user.login // "" | ascii_downcase) == ($a | ascii_downcase));
+            def is_handoff($m):
+                ((.body // "" | ascii_downcase) as $low |
+                    ($low | contains("waiting only on a maintainer click"))
+                    or ($low | contains("waiting only on a maintainer merge click"))
+                    or ($low | contains("ready to merge when convenient"))
+                    or ($low | contains("blocked by missing mergepullrequest permission"))
+                    or ($low | contains($m | ascii_downcase)));
+            def is_human($b; $a):
+                ((.user.type // "") != "Bot")
+                and (is_self($b; $a) | not)
+                and (((.user.login // "" | ascii_downcase) | endswith("[bot]")) | not);
+            . as $all
+            | [range(0; length) | select($all[.] | (is_self("'"$bot"'"; "'"$author"'") and is_handoff("'"$PM_HUMAN_MERGE_MARKER"'")))]
+            | if length == 0 then empty
+              else
+                last as $idx
+                | if ([$all[$idx + 1:][] | select(is_human("'"$bot"'"; "'"$author"'"))] | length) > 0 then empty
+                  else {id: $all[$idx].id, body: ($all[$idx].body // "")}
+                  end
+              end
+        ' 2>/dev/null) || return 0
+
+    [ -n "$match_json" ] || return 0
+
+    local comment_id old_body
+    comment_id=$(printf '%s' "$match_json" | jq -r '.id // empty' 2>/dev/null) || return 0
+    [ -n "$comment_id" ] || return 0
+    old_body=$(printf '%s' "$match_json" | jq -r '.body // ""' 2>/dev/null) || return 0
+
+    # Already stamped for this head — nothing to edit.
+    case "$old_body" in
+        *"$marker_tag"*) return 0 ;;
+    esac
+
+    local new_body
+    if printf '%s' "$old_body" | grep -Eq "<!--[[:space:]]*${PM_HUMAN_MERGE_MARKER}[[:space:]]+head=[0-9a-f]+[[:space:]]*-->"; then
+        new_body=$(printf '%s' "$old_body" | sed -E "s|<!--[[:space:]]*${PM_HUMAN_MERGE_MARKER}[[:space:]]+head=[0-9a-f]+[[:space:]]*-->|${marker_tag}|g")
+    else
+        new_body="${old_body}
+
+${marker_tag}"
+    fi
+
+    gh api -X PATCH "repos/$repo/issues/comments/$comment_id" -f "body=$new_body" >/dev/null 2>&1 || true
+}

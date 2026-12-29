@@ -2372,6 +2372,9 @@ ${mention}This PR is ready to merge, but the bot has pull-only access to this re
     gh pr comment "$number" --repo "$repo" --body "$body" >/dev/null 2>&1 || true
 }
 
+# shellcheck source=activity-gate-handoff-refresh.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-handoff-refresh.sh"
+
 # Find PRs that are ready to merge: CI green, no conflicts, and Greptile score
 # is acceptable (>= 5/5, or no Greptile review at all for simple PRs).
 #
@@ -2518,6 +2521,9 @@ check_merge_ready() {
         # new review, CI change that forces the "waiting" comment to be
         # refreshed into a different status).
         if has_maintainer_waiting_comment "$repo" "$pr_number"; then
+            if [ "$FORMAT" = "jsonl" ]; then
+                refresh_maintainer_waiting_comment_marker "$repo" "$pr_number" "$head_sha"
+            fi
             echo "${head_sha}:${now}" > "$state_file"
             continue
         fi
