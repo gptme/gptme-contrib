@@ -396,13 +396,14 @@ _POLICY_NAMES_RE = re.compile(
     r"(?<![\w.\-])(?:work-claim|git-safe-commit|git-safe-push-master"
     r"|claim-cascade-task\.py|claim-github-issue\.py|seed-idea-backlog\.py)(?![\w\-])"
 )
-_OPERATOR_RE = re.compile(r"\|\||&&|\||[;\n(){}]|(?<![<>&])&(?![>&])")
-_HEREDOC_RE = re.compile(r"<<-?[ \t]*(['\"])(\w+)\1")
-_HEREDOC_TEXT_READERS = {"cat", "tee", "git", "gh", "python", "python3"}
-# Commands whose path arguments are data, not a script they run.
-_PATH_READERS = _BENIGN_PRODUCERS | {
-    "git", "gh", "sed", "awk", "jq", "find", "stat", "du", "curl", "cd",
-}  # fmt: skip
+_SEGMENT_END_RE = re.compile(r"\|\||&&|[|;\n(){}`]|(?<![<>])&(?!>)")
+# `grep -q`, `sort -c`, `--quiet`, `--check`: the exit status is the answer.
+_CHECK_OPTION_RE = re.compile(r"-\w*[qcC]|--[qsc]")
+# Loops and functions can run a later line first.
+_REORDERING_RE = re.compile(
+    r"(?<![\w.\-/])(?:for|while|until|select|function|trap|alias)(?![\w.\-/=])"
+    r"|\w[ \t]*\([ \t]*\)"
+)
 _CLAIM_NAMES_RE = re.compile(
     r"(?<![\w.\-])(?:work-claim|claim-cascade-task\.py|claim-github-issue\.py"
     r"|seed-idea-backlog\.py)(?![\w\-])"
@@ -415,71 +416,50 @@ _SHARED_FLAG = "--shared-engine"
 _SHARED_TIMEOUT = 3  # seconds
 
 
-def _without_text_heredocs(command: str) -> str:
-    """*command* without quoted heredoc bodies that are data, not shell to run."""
-    kept: list[str] = []
-    end: str | None = None
-    for line in command.split("\n"):
-        if end is not None:
-            if line.strip() == end:
-                end = None
-            continue
-        kept.append(line)
-        match = _HEREDOC_RE.search(line)
-        if match and "|" not in line[match.end() :]:
-            reader = _OPERATOR_RE.split(line[: match.start()])[-1].split()
-            if reader and reader[0] in _HEREDOC_TEXT_READERS:
-                end = match.group(2)
-    return "\n".join(kept)
-
-
-def _runs_script(segment: str) -> bool:
-    """Whether *segment* may run a script by its path, however it is launched."""
-    words = [
-        word
-        for word in segment.split()
-        if word not in _KEYWORDS and not _ASSIGNMENT_RE.match(word)
-    ]
-    if not words or words[0] in _PATH_READERS:
-        return False
-    return any(
-        word.endswith((".sh", ".py")) or ("/" in word and "://" not in word)
-        for word in words
-        if not re.match(r"\d*[<>]", word)
-    )
-
-
 def _publishes(segment: str) -> bool:
-    words = set(segment.split())
-    return bool("git" in words and words & _GIT_GATED) or bool(
-        {"gh", "pr"} <= words and words & _GH_PR_GATED
+    words = [word.rsplit("/", 1)[-1] for word in segment.split()]
+    names = set(words)
+    if "git" in names and names & _GIT_GATED:
+        return True
+    if {"gh", "pr"} <= names and names & _GH_PR_GATED:
+        return True
+    return any(
+        word in {"git", "gh"} and following.startswith("$")
+        for word, following in zip(words, words[1:])
     )
 
 
-def _pipes_script_before_publication(command: str) -> bool:
-    """Whether a possible script, then a pipe, then a publication appear in order.
-
-    gptme knows checks by name, so in syntax it cannot read it would miss a
-    project's own check script. Only the order counts, since the pipe may follow
-    a group or `fi` around the script.
-    """
-    text = _normalized(_without_text_heredocs(command))
-    script = piped = False
-    start = 0
-    for operator in _OPERATOR_RE.finditer(text):
-        segment = text[start : operator.start()]
-        if piped and _publishes(segment):
-            return True
-        script = script or _runs_script(segment)
-        piped = piped or (script and operator.group() == "|")
-        start = operator.end()
-    return piped and _publishes(text[start:])
+def _only_prints(segment: str) -> bool:
+    """Whether *segment* is empty or a plain producer, not in a checking mode."""
+    words = segment.split()
+    return not words or (
+        words[0] in _BENIGN_PRODUCERS
+        and not any(_CHECK_OPTION_RE.match(word) for word in words)
+    )
 
 
 def _names_policy(command: str) -> bool:
-    if _POLICY_NAMES_RE.search(_normalized(command)):
+    """Whether to refuse *command* if gptme's engine cannot read its syntax.
+
+    The engine then knows checks only by name and would miss a project's own.
+    Guessing which words run a check went wrong repeatedly, so this does not:
+    anything but a plain producer, then a pipe, then a publication counts.
+    """
+    text = _normalized(command)
+    if _POLICY_NAMES_RE.search(text):
         return True
-    return _pipes_script_before_publication(command)
+    reordered = _REORDERING_RE.search(text) is not None
+    start = 0
+    checked = piped = published = False
+    for end in [*_SEGMENT_END_RE.finditer(text), None]:
+        segment = text[start : end.start() if end else len(text)]
+        published = published or ((piped or reordered) and _publishes(segment))
+        checked = checked or not _only_prints(segment)
+        if end is None:
+            break
+        piped = piped or (checked and end.group() == "|")
+        start = end.end()
+    return piped and published
 
 
 def _shared_main() -> int:
