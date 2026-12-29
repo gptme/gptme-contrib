@@ -643,3 +643,19 @@ def test_source_hashes_do_not_change_when_untracked_file_is_staged(tmp_path):
 
     assert commit_map._source_digest(tmp_path) == digest_before
     assert commit_map._stat_fingerprint(tmp_path) == stat_before
+
+
+@pytest.mark.parametrize("payload", ["[]", "null", '"hello"', "42", "true"])
+def test_read_cache_rejects_non_object_json(tmp_path, monkeypatch, payload):
+    """Valid non-object JSON in a cache file returns None instead of crashing."""
+    monkeypatch.setattr(commit_map, "_CACHE_DIR", tmp_path)
+    (tmp_path / "badkey.json").write_text(payload, encoding="utf-8")
+    assert commit_map._read_cache("badkey") is None
+
+
+@pytest.mark.parametrize("payload", ["[]", "null", '"hello"', "42", "true"])
+def test_load_existing_map_rejects_non_object_json(tmp_path, payload):
+    """Valid non-object JSON in an existing map file returns None instead of crashing."""
+    p = tmp_path / ".gptme-codegraph-map.json"
+    p.write_text(payload, encoding="utf-8")
+    assert commit_map._load_existing_map(p) is None

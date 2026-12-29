@@ -230,6 +230,8 @@ def _read_cache(cache_key: str) -> dict[str, object] | None:
         entry = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):  # ValueError: bad JSON or bad UTF-8
         return None
+    if not isinstance(entry, dict):
+        return None
 
     # Check cache TTL
     cached_ts = entry.get("_cached_at")
@@ -245,7 +247,7 @@ def _read_cache(cache_key: str) -> dict[str, object] | None:
     if entry.get("version") != ARTIFACT_VERSION:
         return None
 
-    return entry  # type: ignore[no-any-return]
+    return entry
 
 
 def _write_cache(cache_key: str, map_data: dict[str, object]) -> None:
@@ -365,9 +367,10 @@ def _load_existing_map(path: Path) -> dict[str, object] | None:
         return None
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)  # type: ignore[no-any-return]
+            data = json.load(f)
     except (OSError, ValueError):  # ValueError: bad JSON or bad UTF-8
         return None
+    return data if isinstance(data, dict) else None
 
 
 def _map_is_fresh(
