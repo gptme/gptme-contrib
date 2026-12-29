@@ -2723,7 +2723,7 @@ class AgentEmail:
                         # Common from devices, scripts and web forms.
                         message_id = generated_message_id(email_msg, msg_bytes)
                         if not has_delivery_time(email_msg):
-                            delivery = delivery_key(msg_path.name)
+                            delivery = delivery_key(folder, msg_path.name)
                             name = self._format_filename(message_id).replace("/", "_")
                             stored = [save_dir / name, self.email_dir / "archive" / name]
                             if is_repeat_delivery(stored, delivery):

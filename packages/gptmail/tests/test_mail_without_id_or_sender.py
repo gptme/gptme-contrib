@@ -170,6 +170,26 @@ def test_undated_mail_stored_by_an_older_version_stays_one_mail(
     assert _sync(agent) == both
 
 
+@pytest.mark.parametrize("order", [("inbox", "archive"), ("archive", "inbox")])
+def test_undated_mail_in_inbox_and_all_mail_has_one_id(
+    agent: AgentEmail, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, order: tuple[str, str]
+) -> None:
+    all_mail = tmp_path / "maildir" / "All"
+    for subdir in ("new", "cur", "tmp"):
+        (all_mail / subdir).mkdir(parents=True)
+    monkeypatch.setenv("MAILDIR_ARCHIVE", str(all_mail))
+    _drop(agent, "1704103200.1.host", UNDATED)
+    (all_mail / "new" / "1704103200.7.host").write_text(UNDATED)
+
+    for folder in order:
+        AgentEmail(agent.workspace, "bob@example.com").sync_from_maildir(folder)
+        if folder == "inbox" and order[0] == "inbox":  # archived before All Mail is read
+            stored = next((agent.email_dir / "inbox").glob("*.md"))
+            stored.rename(agent.email_dir / "archive" / stored.name)
+    names = {p.name for f in order for p in (agent.email_dir / f).glob("*.md")}
+    assert len(names) == 1
+
+
 def test_undated_mail_keeps_the_id_it_was_stored_under(agent: AgentEmail) -> None:
     """Reply state is kept by ID: a new one would have the mail answered again."""
     _drop(agent, "1704103200.1.host", UNDATED)
