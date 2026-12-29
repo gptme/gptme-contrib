@@ -143,13 +143,13 @@ class NormalizedMessage:
     usage: dict | None = None
     cwd: str | None = None
     origin: str | None = None
-    reply_id: str | None = None
     usage_carried: bool = False
     usage_only: bool = False
     model: str | None = None
     compaction: dict | None = None
     approval: dict | None = None
     mid_turn: bool = False
+    reply_id: str | None = None
 
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict (omits ``None`` and ``False`` values)."""

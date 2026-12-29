@@ -585,6 +585,46 @@ def test_v2_claude_reply_split_by_its_results_is_one_step():
     assert (steps[0].metrics.input_tokens, steps[0].metrics.output_tokens) == (10, 5)
 
 
+@pytest.mark.parametrize("reply_id", [None, "msg_1"])
+def test_v1_reasoning_fills_empty_pending_step(reply_id):
+    transcript = _make_transcript(
+        [
+            NormalizedMessage(role="assistant", content="", reply_id=reply_id),
+            NormalizedMessage(
+                role="assistant", content="thought", is_reasoning=True, reply_id=reply_id
+            ),
+        ]
+    )
+    steps = session_transcript_to_atif(transcript)["steps"]
+    assert len(steps) == 1
+    assert steps[0]["message"] == "thought"
+    assert steps[0]["extra"]["is_reasoning"] is True
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_positional_normalized_message_keeps_carried_call_group(version):
+    carried = NormalizedMessage(
+        "assistant", "", None, "Read", {}, None, False, "b", False, None, None, None, True
+    )
+    transcript = _make_transcript(
+        [
+            NormalizedMessage(role="assistant", content="", tool_name="Read", tool_call_id="a"),
+            NormalizedMessage(role="tool_result", content="ok", tool_call_id="a"),
+            carried,
+        ]
+    )
+    if version == 1:
+        steps = session_transcript_to_atif(transcript)["steps"]
+        groups = [[c["tool_call_id"] for c in s.get("tool_calls", [])] for s in steps]
+    else:
+        doc = session_transcript_to_atif_v2(transcript)
+        assert atif.validate_document(doc) == []
+        groups = [[a.action_id for a in s.actions] for s in doc.trajectories[0].steps]
+    assert groups == [["a", "b"]]
+    assert carried.usage_carried is True
+    assert carried.reply_id is None
+
+
 @pytest.mark.parametrize(
     "block_types,reasoning_only",
     [

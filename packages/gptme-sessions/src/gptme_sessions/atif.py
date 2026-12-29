@@ -261,6 +261,9 @@ def session_transcript_to_atif(
         # ---- Plain text assistant message -------------------------------
         if role == "assistant":
             previous_pending = pending
+            pending_was_empty = pending is None or (
+                not pending["message"] and not pending.get("tool_calls")
+            )
             if pending is not None and same_reply:
                 # A continuing reply can emit text/reasoning after a tool result.
                 pending["message"] = (pending["message"] + "\n" + msg.content).strip()
@@ -296,7 +299,7 @@ def session_transcript_to_atif(
                     update_implicit=implicit_target is None
                     or not implicit_target.get("tool_calls"),
                 )
-            if msg.is_reasoning and pending is not previous_pending:
+            if msg.is_reasoning and (pending is not previous_pending or pending_was_empty):
                 pending.setdefault("extra", {})["is_reasoning"] = True
             elif not msg.is_reasoning:
                 pending.get("extra", {}).pop("is_reasoning", None)
