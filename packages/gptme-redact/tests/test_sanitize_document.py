@@ -90,6 +90,16 @@ class TestFormulaInjection:
         assert [f.category for f in r.findings] == ["formula_injection"]
         assert r.findings[0].count == 1
 
+    @pytest.mark.parametrize("trigger", ["+", "-", "@", "= "])
+    @pytest.mark.parametrize("template", ["{text}", "| value | {text} |"])
+    def test_does_not_trigger_on_bracket_links_with_parentheses(
+        self, trigger, template
+    ):
+        text = template.format(text=f"{trigger}[Python](docs/Python_(language).md)")
+        r = scan_document(text)
+        assert r.findings == []
+        assert not r.blocked
+
     @pytest.mark.parametrize(
         "text",
         [
