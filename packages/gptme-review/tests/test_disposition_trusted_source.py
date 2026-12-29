@@ -70,7 +70,7 @@ def test_hosts_narrowed_trusted_set_governs_stamps_and_dismissals(alice_io):
         "user": {"login": alice_io.REVIEWER_IDENTITY.login},
         "path": "a.py",
         "line": 1,
-        "body": 'x\n<!-- alice-ai-review-fp {"fp": "a1", "file": "a.py", "line": 1} -->',
+        "body": '**P2** x\n<!-- alice-ai-review-fp {"fp": "a1", "file": "a.py", "line": 1} -->',
     }
     reply = {
         "id": 11,
