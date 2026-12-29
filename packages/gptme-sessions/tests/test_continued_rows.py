@@ -496,6 +496,40 @@ def test_restored_history_is_not_doubled_or_truncated(
     assert [text for _, text in _turns(index)[2:]] == ["find the otter"]
 
 
+def test_continuation_indexes_tool_reference_with_concrete_turn_number(tmp_path: Path) -> None:
+    from gptme_sessions.github_refs import extract_transcript_refs
+    from gptme_sessions.transcript import read_transcript
+
+    path, index, bundles = _pruned(tmp_path)
+    _write(path, "find the walrus", 2)
+    record = {
+        "type": "assistant",
+        "sessionId": SID,
+        "timestamp": "2026-03-01T10:03:00Z",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "call_pr",
+                    "name": "Bash",
+                    "input": {"command": "gh pr view 4179 --repo gptme/gptme-contrib"},
+                }
+            ],
+        },
+    }
+    with path.open("a") as stream:
+        stream.write(json.dumps(record) + "\n")
+    refs = extract_transcript_refs(read_transcript(path))
+    assert refs and all(type(ref.seq) is int for ref in refs)
+    assert session_index.build_index(index, paths=[path], archives=[bundles]).indexed == 1
+    with closing(sqlite3.connect(index)) as conn:
+        assert conn.execute("SELECT seq FROM session_refs").fetchall() == [
+            (ref.seq + 2,) for ref in refs
+        ]
+    assert [text for _, text in _turns(index)[:2]] == ["find the zebra", "zebra found"]
+
+
 @pytest.mark.parametrize("operation", ["search", "read"])
 def test_scoped_api_refuses_combined_coordinates(tmp_path: Path, operation: str) -> None:
     path, index, bundles = _pruned(tmp_path)

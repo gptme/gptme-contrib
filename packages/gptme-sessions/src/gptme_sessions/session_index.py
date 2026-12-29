@@ -848,7 +848,7 @@ def _index_file(
                         r.kind,
                         r.action,
                         r.ok,
-                        r.seq + offset if r.seq is not None else None,
+                        r.seq + offset,
                         r.ts,
                     )
                     for r in refs
