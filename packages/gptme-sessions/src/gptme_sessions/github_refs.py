@@ -81,7 +81,7 @@ _GH_API_PATH_RE = re.compile(
 _LINKED_REF_RE = re.compile(
     r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+"
     r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)|#(\d+)|"
-    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pull|issues)/(\d+))",
+    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pull|issues)/(\d+))\b",
     re.IGNORECASE,
 )
 _REMOTE_SLUG_RE = re.compile(
@@ -356,6 +356,14 @@ def _repo_flag_slug(value: str) -> str | None:
 
 def _times_set(cmd: str, name: str) -> int:
     """How often *cmd* sets a variable; a loop, ``read`` or ``unset`` counts as many times."""
+    for segment in _split_shell_segments(cmd):
+        words = _command_words(segment)
+        if (
+            words[:1] == ["printf"]
+            and len(words) > 1
+            and re.fullmatch(rf"-v{re.escape(name)}(?:\[.*\])?", words[1])
+        ):
+            return 2
     # With no destination read writes REPLY. Conservatively invalidate it for
     # any read rather than interpreting every builtin option and its argument.
     if name == "REPLY" and any(
@@ -479,10 +487,9 @@ def _lift_cat_heredocs(cmd: str, texts: dict[str, str]) -> str:
         delimiter = re.compile(rf"^{tabs}{re.escape(m.group(3))}\n\s*\)", re.MULTILINE)
         end = delimiter.search(cmd, pos)
         text = cmd[pos : end.start()] if end else ""
-        # A second heredoc with this delimiter owns the end that was found: this
-        # one is only quoted, in a comment or another text.
-        nested = re.search(rf"<<-?[ \t]*['\"\\]?{re.escape(m.group(3))}(?![\w.-])", text)
-        if end is None or nested or (not m.group(2) and _command_substitutions(text, heredoc=True)):
+        # The opener's executable check already excludes comments and quoted
+        # examples. Inside this body, another `<<EOF` is only literal text.
+        if end is None or (not m.group(2) and _command_substitutions(text, heredoc=True)):
             out.append(m.group(0))
             continue
         if not m.group(2) and any(ch in text for ch in ("$", "`", "\\")):

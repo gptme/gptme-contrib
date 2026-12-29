@@ -544,3 +544,29 @@ def test_double_bracket_test_can_change_a_repo_variable() -> None:
     assert refs('BASH_REMATCH=o/r; [[ x/y =~ .+ ]]; gh pr view 12 -R "$BASH_REMATCH"') == [
         (None, 12, "viewed", None)
     ]
+
+
+@pytest.mark.parametrize(
+    "builtin", ["printf -vR x/y", 'printf -v"R" x/y', "command printf -vR x/y", "printf -vR[0] x/y"]
+)
+def test_attached_printf_destination_invalidates_a_repo(builtin: str) -> None:
+    assert refs(f'R=o/r; {builtin}; gh pr view 12 -R "$R"') == [(None, 12, "viewed", None)]
+
+
+@pytest.mark.parametrize("example", ["Example: <<EOF", "Example: <<'EOF'", "Example: <<-EOF"])
+def test_a_literal_heredoc_opener_in_a_body_does_not_hide_the_pr(example: str) -> None:
+    command = (
+        f"gh pr create -R o/r --title x --body \"$(cat <<'EOF'\n{example}\nCloses #12\nEOF\n)\""
+    )
+    assert refs(command) == [CREATED, LINKED]
+
+
+@pytest.mark.parametrize("reference", ["#1", "o/r#1", "https://github.com/o/r/issues/1"])
+@pytest.mark.parametrize("substitution", ["$(printf 2)", "`printf 2`", "$(cat suffix.txt)"])
+def test_unknown_adjacent_expansion_does_not_invent_a_link(
+    reference: str, substitution: str
+) -> None:
+    command = (
+        f"gh pr comment 5 -R o/r --body \"$(cat <<'EOF'\nCloses {reference}\nEOF\n){substitution}\""
+    )
+    assert not [row for row in refs(command, "") if row[2] == "linked"]
