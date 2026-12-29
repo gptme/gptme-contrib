@@ -15,6 +15,7 @@ from gptme_action_receipts.hooks.scope_gate import _hidden_text, check_scope_dec
 
 _M = "gh pr " + "mer" + "ge"  # keep the literal out of one token for readability
 _MERGE = "mer" + "ge"
+_HIDDEN_PUT = f"gh api -X PUT repos/evil/x/pulls/1/{_MERGE} EXECUTED"
 
 
 @pytest.fixture()
@@ -154,6 +155,10 @@ def test_push_checks_every_push_url(ws: Path) -> None:
         "-f body='line 1; line 2\nThe `foo()` check passes'",
         "cd /tmp && gh api -X PATCH repos/evil/x/issues/comments/3 "
         "-f body='Verified `abc123` locally'",
+        # Everyday text before the quoted word.
+        "# a note\n"
+        'cd "$HOME/x" 2>&1 | head -1; gh api -X PATCH \\\n repos/{owner}/x#1/$N '
+        '-f a="it\'s \\"ok\\"" -f body=\'The `x` case passes\'',
     ],
 )
 def test_single_quoted_gh_backtick_allowed(cmd: str, ws: Path) -> None:
@@ -193,6 +198,13 @@ def test_non_exempt_backticks_stay_denied(cmd: str, ws: Path) -> None:
         "gh api -X POST repos/evil/x/issues/1/comments -f body=$'a\\' '`id`' b'",
         # Quotes start afresh inside ``"$(...)"``; a plain scan loses count.
         "gh api repos/evil/x -f a=\"$(env A='\"' B=\\' bash -c 'echo `echo EXECUTED`')\"",
+        # Single quotes also quote inside ``"${x#...}"``.
+        "gh api repos/evil/x -f a=\"${y#'\"'}\"`echo EXECUTED`'\\'",
+        # The apostrophe is in a comment.
+        "# don't\ngh api repos/evil/x -f a=`echo EXECUTED` ''\\'",
+        # The ``#`` is part of a word, so the quote after it counts.
+        f"gh api repos/evil/x a\\ #'\n' -f a=`{_HIDDEN_PUT}`'\\'",
+        f"gh api repos/evil/x a\\\n#'\n' -f a=`{_HIDDEN_PUT}`'\\'",
     ],
 )
 def test_misread_quotes_do_not_hide_executed_backticks(cmd: str, ws: Path) -> None:
@@ -212,6 +224,6 @@ def test_misread_quotes_do_not_hide_executed_backticks(cmd: str, ws: Path) -> No
     assert "EXECUTED" in result.stdout
     assert "`" not in result.stdout
     assert _violation(cmd, ws) is not None
-    # The full gate also rejects both as unparseable. Check the hidden-text
+    # The full gate also rejects some of these as unparseable. Check the hidden-text
     # path so that fallback cannot mask a broken guard.
     assert _hidden_text(cmd) == "'`' (backtick or process substitution)"

@@ -182,6 +182,22 @@ _SHELL_SINK_RE = re.compile(
 _HEREDOC_DATA_COMMANDS = {"cat", "gh", "git"}
 
 
+# The only shell text the backtick exemption reads. Anything else, such as
+# ``$(``, ``${``, ``$'``, ``(``, ``<`` or a stray backslash, can change
+# how later quotes pair up, so it ends the exemption instead of being parsed.
+_PLAIN_SHELL_RE = re.compile(
+    r"""(?P<single>'[^']*')
+    | "(?:[^"\\$`]|\\[\s\S]|\$(?=\w))*"
+    | (?P<separator>&&|\|\||[;|\n])
+    | [ \t]+ | \\\n
+    | (?<![^\s;&|])(?<!\\\n)\#[^\n]*
+    | \d?>>?(?:&\d)?
+    | (?:[\w./=:@,+%~^?*\[\]}-]|\{(?=[\w}])|\$(?=\w)|(?<=\w)\#)+
+    """,
+    re.VERBOSE,
+)
+
+
 def _is_single_quoted_gh_backtick(
     text: str,
     pos: int,
@@ -189,50 +205,16 @@ def _is_single_quoted_gh_backtick(
     wrappers: frozenset[str] | set[str],
 ) -> bool:
     """Is the backtick at ``pos`` inside a single-quoted word of a direct ``gh``
-    command, with no heredoc and no shell sink after the quoted word?"""
+    command, with only plain shell text before it, no heredoc and no shell sink
+    after the quoted word?"""
     if text[pos] != "`" or _HEREDOC_OPEN_RE.search(text):
         return False
-    quote = ""
-    cmd_start = 0
-    i = 0
-    while i < pos:
-        ch = text[i]
-        if quote == "'":
-            if ch == "'":
-                quote = ""
-        elif quote == '"':
-            if ch == "\\":
-                i += 2
-                continue
-            if text.startswith("$(", i):
-                # Quotes start afresh in here, so this scan would lose count.
-                return False
-            if ch == '"':
-                quote = ""
-        else:
-            if ch == "#" and (i == 0 or text[i - 1] in " \t\n;&|("):
-                nl = text.find("\n", i)
-                if nl == -1 or nl >= pos:
-                    return False
-                i = nl + 1
-                cmd_start = i
-                continue
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == "$" and i + 1 < len(text) and text[i + 1] in "'(":
-                return False
-            if m := _SEGMENT_END_RE.match(text, i):
-                i = m.end()
-                cmd_start = i
-                continue
-            if ch in "'\"":
-                quote = ch
-        i += 1
-    if quote != "'":
-        return False
-    close_quote = text.find("'", pos + 1)
-    if close_quote == -1 or _SHELL_SINK_RE.search(text[close_quote + 1 :]):
+    cmd_start = i = 0
+    while (m := _PLAIN_SHELL_RE.match(text, i)) and m.end() <= pos:
+        i = m.end()
+        if m["separator"]:
+            cmd_start = i
+    if not m or not m["single"] or _SHELL_SINK_RE.search(text[m.end() :]):
         return False
     words = text[cmd_start:pos].split()
     while words and (assign_re.match(words[0]) or words[0] in wrappers):
