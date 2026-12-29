@@ -1018,15 +1018,19 @@ check_ci_failures() {
             # while the run that replaced it reports "Test (1/4)": compare the
             # text around the placeholder. A name that starts with the
             # placeholder identifies nothing and matches only itself.
-            # Without a custom name there is no placeholder: "release" is replaced
-            # by "release (macos-latest)" (ActivityWatch/aw-tauri#429).
             def same_job($old; $new):
                 $old == $new
-                or ($old != "" and ($new | startswith($old + " (") and endswith(")")))
                 or (($old | contains("${{"))
                     and (($old | split("${{")[0]) as $head
                          | ($old | split("}}")[-1]) as $tail
                          | $head != "" and ($new | startswith($head) and endswith($tail))));
+            def run_id: ((.detailsUrl // "") | capture("/actions/runs/(?<r>[0-9]+)") | .r) // null;
+            # Without a custom name there is no placeholder: "release" is replaced
+            # by "release (macos-latest)" (ActivityWatch/aw-tauri#429). Only in
+            # another run: within one, "lint" and "lint (strict)" are two jobs.
+            def expanded_later($x):
+                $x.n != "" and .r != null and $x.r != null and .r != $x.r
+                and (.n | startswith($x.n + " (") and endswith(")"));
             select(.statusCheckRollup != null) | .statusCheckRollup
             # Drop a CANCELLED check-run that the SAME workflow later replaced
             # with a completed non-cancelled result for the SAME check name on
@@ -1055,12 +1059,13 @@ check_ci_failures() {
                                | if . != "" then "name:" + . else "" end)
                          end),
                      t: completed_epoch,
+                     r: run_id,
                      c: ((.conclusion // .state // "") | ascii_upcase) } ]) as $tagged
             | [ $tagged[]
                 | . as $x
                 | select(($x.c != "CANCELLED")
                          or (any($tagged[];
-                                 same_job($x.n; .n) and .w == $x.w and .w != ""
+                                 (same_job($x.n; .n) or expanded_later($x)) and .w == $x.w and .w != ""
                                  and .t != null and $x.t != null and .t > $x.t
                                  and .c != "" and .c != "CANCELLED") | not))
                 | .e ]

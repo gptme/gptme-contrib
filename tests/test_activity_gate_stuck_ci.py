@@ -494,26 +494,6 @@ def test_fallback_shape_missing_workflow_name_does_not_supersede() -> None:
         # Another job, and a name that is nothing but a placeholder.
         ("Test (${{ matrix.shard }}/4)", [("Test (1/2)", "SUCCESS")], "bad"),
         ("${{ matrix.os }}", [("lint", "SUCCESS")], "bad"),
-        # A matrix job without a custom name keeps its bare job name instead
-        # (ActivityWatch/aw-tauri#429).
-        (
-            "release",
-            [
-                ("release (macos-latest)", "SUCCESS"),
-                ("release (windows-latest)", "SUCCESS"),
-            ],
-            "green",
-        ),
-        (
-            "release",
-            [
-                ("release (macos-latest)", "FAILURE"),
-                ("release (windows-latest)", "SUCCESS"),
-            ],
-            "bad",
-        ),
-        ("release", [("release (macos-latest)", "CANCELLED")], "bad"),
-        ("release", [("release-notes", "SUCCESS")], "bad"),
     ],
 )
 def test_unexpanded_matrix_job_is_superseded_by_its_shards(
@@ -526,6 +506,40 @@ def test_unexpanded_matrix_job_is_superseded_by_its_shards(
         _fallback_entry(conclusion, "2026-12-24T15:23:24Z", "Test") | {"name": name}
         for name, conclusion in replacements
     ]
+    assert _classify([old, *new]) == expected
+
+
+@pytest.mark.parametrize(
+    ("replacements", "new_run", "expected"),
+    [
+        (
+            [("release (macos)", "SUCCESS"), ("release (windows)", "SUCCESS")],
+            2,
+            "green",
+        ),
+        ([("release (macos)", "FAILURE"), ("release (windows)", "SUCCESS")], 2, "bad"),
+        ([("release (macos)", "CANCELLED")], 2, "bad"),
+        ([("release-notes", "SUCCESS")], 2, "bad"),
+        # In one run they are two jobs, and without a run ID nobody can tell.
+        ([("release (strict)", "SUCCESS")], 1, "bad"),
+        ([("release (macos)", "SUCCESS")], None, "bad"),
+    ],
+)
+def test_bare_matrix_job_is_superseded_by_a_later_run(
+    replacements: list[tuple[str, str]], new_run: int | None, expected: str
+) -> None:
+    """ActivityWatch/aw-tauri#429: a matrix job without a custom name, cancelled
+    before it was expanded, stays in the rollup as plain "release"."""
+
+    def entry(name: str, conclusion: str, at: str, run: int | None) -> dict:
+        url = f"https://github.com/o/r/actions/runs/{run}/job/9" if run else ""
+        return _fallback_entry(conclusion, at, "Build") | {
+            "name": name,
+            "detailsUrl": url,
+        }
+
+    old = entry("release", "CANCELLED", "2026-12-29T20:42:17Z", 1)
+    new = [entry(n, c, "2026-12-29T20:50:00Z", new_run) for n, c in replacements]
     assert _classify([old, *new]) == expected
 
 
