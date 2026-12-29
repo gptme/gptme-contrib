@@ -124,7 +124,6 @@ def test_data_heredoc_in_expanding_substitution(tmp_path, monkeypatch, tree_sitt
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.md"])
 
 
-@pytest.mark.xfail(strict=True, reason="gptme/gptme-contrib#4196: truncated script provenance")
 @pytest.mark.parametrize("tree_sitter", [True, False])
 @pytest.mark.parametrize("count", [1, 3])
 def test_head_retained_prefix_can_execute(tmp_path, monkeypatch, tree_sitter, count):
@@ -135,7 +134,6 @@ def test_head_retained_prefix_can_execute(tmp_path, monkeypatch, tree_sitter, co
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
 
 
-@pytest.mark.xfail(strict=True, reason="gptme/gptme-contrib#4196: appended script provenance")
 @pytest.mark.parametrize("tree_sitter", [True, False])
 def test_head_of_appended_script_may_not_include_body(tmp_path, monkeypatch, tree_sitter):
     command = (
@@ -144,6 +142,27 @@ def test_head_of_appended_script_may_not_include_body(tmp_path, monkeypatch, tre
         "cat a.sh | head -n 5 | bash"
     )
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_head_of_concatenated_copy_respects_prefix_provenance(tmp_path, monkeypatch, tree_sitter):
+    command = (
+        "printf '# prefix\\n%.0s' {1..5} > x.sh\n"
+        "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n"
+        "cat x.sh a.sh > run.sh\n"
+        "cat run.sh | head -n 5 | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh"])
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+def test_head_of_exact_copy_preserves_prefix_provenance(tmp_path, monkeypatch, tree_sitter):
+    command = (
+        "cat > a.sh <<'EOF'\ncat > b.md <<X\nhi\nX\n# trailing comment\nEOF\n"
+        "cat a.sh > run.sh\n"
+        "cat run.sh | head -n 3 | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
 
 
 def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written):

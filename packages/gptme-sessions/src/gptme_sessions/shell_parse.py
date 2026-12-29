@@ -35,7 +35,12 @@ from typing import Any
 from .gh_api_args import _gh_api_endpoint as _gh_api_endpoint
 from .gh_api_args import _gh_api_parse as _gh_api_parse
 from .gh_api_args import _gh_api_writes as _gh_api_writes
-from .shell_readers import head_preserves_body, is_syntax_only_shell
+from .shell_readers import (
+    cat_first_source,
+    head_forwards_prefix,
+    is_syntax_only_shell,
+    tee_appends,
+)
 
 # ---------------------------------------------------------------------------
 # Optional tree-sitter-bash parser
@@ -699,7 +704,7 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             )
             unquoted = m.group(5) is not None and not m.group(4)
             if not _is_clearly_data_consumer(before, pipeline, body) or _written_script_may_run(
-                header, later, body if not unquoted else None
+                header, later
             ):
                 if unquoted:
                     # An unquoted outer heredoc expands ``$(...)`` before the
@@ -734,18 +739,21 @@ def _segment_mentions_path(segment: str, paths: set[str]) -> bool:
     return False
 
 
-def _reader_copy_paths(segment: str, words: list[str]) -> set[str]:
+def _reader_copy_paths(
+    segment: str, words: list[str], *, truncating_only: bool = False
+) -> set[str]:
     """Destinations of a cat/tee reading a known script (including redirects)."""
     if not words or words[0].rsplit("/", 1)[-1] not in ("cat", "tee"):
         return set()
     paths: set[str] = set()
     # Match stdout operators on masked text, but read their quoted targets
     # from the original segment at the same offsets.
-    for redirect in re.finditer(r"(?<![<>\d])(?:1)?>>?(?![>&])", _mask_quoted(segment)):
+    redir_re = r"(?<![<>\d])(?:1)?>(?![>&])" if truncating_only else r"(?<![<>\d])(?:1)?>>?(?![>&])"
+    for redirect in re.finditer(redir_re, _mask_quoted(segment)):
         targets = _shell_tokens(segment[redirect.end() :])
         if targets:
             paths.add(os.path.normpath(targets[0]))
-    if words[0].rsplit("/", 1)[-1] == "tee":
+    if words[0].rsplit("/", 1)[-1] == "tee" and not (truncating_only and tee_appends(words)):
         paths.update(
             os.path.normpath(word)
             for i, word in enumerate(words[1:], 1)
@@ -756,28 +764,35 @@ def _reader_copy_paths(segment: str, words: list[str]) -> set[str]:
     return paths
 
 
-def _written_script_may_run(header: str, later: str, body: str | None = None) -> bool:
+def _written_script_may_run(header: str, later: str) -> bool:
     """Keep a written script's body unless later references are clearly read-only."""
     paths = {os.path.normpath(path) for path in _re_heredoc_write_paths(header)}
+    prefix_paths: set[str] = set()
     # The body filter must also know destinations that the AST extractor sees
     # but the legacy regex misses (quoted words and alternate redirect order).
     for segment in _split_shell_segments(header):
-        paths |= _reader_copy_paths(segment, _command_words(segment, keep_interpreter=True))
+        words = _command_words(segment, keep_interpreter=True)
+        paths |= _reader_copy_paths(segment, words)
+        prefix_paths |= _reader_copy_paths(segment, words, truncating_only=True)
     if not paths:
         return False
     # Text in another here-document is not a later invocation of this script.
     later = _strip_heredoc_bodies(later)
     if not _segment_mentions_path(later, paths):
         return False
-    if any(_written_script_may_run(header, sub, body) for sub in _command_substitutions(later)):
+    if any(_written_script_may_run(header, sub) for sub in _command_substitutions(later)):
         return True
     fed: str | None = None  # What `cat FILE |` hands to the next command, also through tee
+    fed_is_prefix = False
     for segment, separator in _split_shell_segments_with_separators(later):
         words = _command_words(segment, keep_interpreter=True)
         name = words[0].rsplit("/", 1)[-1] if words else ""
         piped, fed = fed, None
+        piped_is_prefix, fed_is_prefix = fed_is_prefix, False
         if name == "cat" and separator == "|" and not _reader_copy_paths(segment, words):
             fed = next((word for word in words[1:] if os.path.normpath(word) in paths), None)
+            first_src = cat_first_source(words)
+            fed_is_prefix = first_src is not None and os.path.normpath(first_src) in prefix_paths
         if piped and os.path.normpath(piped) in paths:
             # A piped script is safe only if the consumer is a known reader or
             # syntax-only shell.
@@ -788,12 +803,13 @@ def _written_script_may_run(header: str, later: str, body: str | None = None) ->
             elif name not in _DATA_FILE_READERS:
                 return True
             paths |= _reader_copy_paths(segment, words)
-            if separator == "|" and (
-                name == "tee"
-                or (name == "cat" and words[1:] in ([], ["-"]))
-                or head_preserves_body(words, body)
-            ):
-                fed = piped
+            if piped_is_prefix:
+                prefix_paths |= _reader_copy_paths(segment, words, truncating_only=True)
+            if separator == "|":
+                if name == "tee" or (name == "cat" and words[1:] in ([], ["-"])):
+                    fed, fed_is_prefix = piped, piped_is_prefix
+                elif piped_is_prefix and head_forwards_prefix(words):
+                    fed, fed_is_prefix = piped, True
         if not _segment_mentions_path(segment, paths):
             continue
         if not words:
@@ -801,13 +817,21 @@ def _written_script_may_run(header: str, later: str, body: str | None = None) ->
         name = words[0].rsplit("/", 1)[-1]
         if name in _DATA_FILE_READERS:
             paths |= _reader_copy_paths(segment, words)
+            first_src = cat_first_source(words)
+            if first_src is not None and os.path.normpath(first_src) in prefix_paths:
+                prefix_paths |= _reader_copy_paths(segment, words, truncating_only=True)
             sources = {os.path.normpath(word) for word in words[1:-1]} & paths
             if name in ("cp", "mv") and sources:  # The copy may run instead.
-                paths.add(os.path.normpath(words[-1]))
-                paths |= {
-                    os.path.normpath(os.path.join(words[-1], os.path.basename(source)))
-                    for source in sources
+                dests = {
+                    os.path.normpath(words[-1]),
+                    *(
+                        os.path.normpath(os.path.join(words[-1], os.path.basename(source)))
+                        for source in sources
+                    ),
                 }
+                paths |= dests
+                if sources & prefix_paths:
+                    prefix_paths |= dests
             continue
         if is_syntax_only_shell(words, _SHELLS):
             continue
@@ -817,7 +841,7 @@ def _written_script_may_run(header: str, later: str, body: str | None = None) ->
             if script_words and any(
                 opt.startswith("-") and not opt.startswith("--") and "c" in opt for opt in options
             ):
-                if _written_script_may_run(header, script_words[0], body):
+                if _written_script_may_run(header, script_words[0]):
                     return True
                 continue
             # Shell with a different script operand (e.g. ``bash c.sh < a.sh``)

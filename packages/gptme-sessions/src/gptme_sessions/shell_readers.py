@@ -24,20 +24,52 @@ def is_syntax_only_shell(words: list[str], shells: Collection[str]) -> bool:
     return False
 
 
-def head_preserves_body(words: list[str], body: str | None) -> bool:
-    """Whether head forwards an entire literal heredoc body on stdin.
-
-    ``body`` excludes the newline preceding the heredoc terminator. Do not
-    propagate unknown/truncated content or invocations with file operands.
-    """
-    if body is None or not words or words[0].rsplit("/", 1)[-1] != "head":
+def head_forwards_prefix(words: list[str]) -> bool:
+    """Whether head forwards a non-empty prefix of stdin without file operands."""
+    if not words or words[0].rsplit("/", 1)[-1] != "head":
         return False
-    unit, count = "n", 10
+    count = 10
     if words[1:]:
-        match = re.fullmatch(r"-(n|c)\s*(\d+)", " ".join(words[1:]))
+        match = re.fullmatch(r"-(?:n|c)\s*(\d+)", " ".join(words[1:]))
         if match is None:
             return False
-        unit, number = match.groups()
-        count = int(number)
-    size = len(body.splitlines()) if unit == "n" else len((body + "\n").encode())
-    return count > 0 and count >= size
+        count = int(match.group(1))
+    return count > 0
+
+
+def cat_first_source(words: list[str]) -> str | None:
+    """Return the first input file operand of a cat invocation, if any."""
+    if not words or words[0].rsplit("/", 1)[-1] != "cat":
+        return None
+    skip_next = False
+    after_double_dash = False
+    for word in words[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if not after_double_dash and word == "--":
+            after_double_dash = True
+            continue
+        if word in (">", ">>", "<<", "<<-"):
+            skip_next = True
+            continue
+        if word == "<":
+            continue
+        if not after_double_dash and word.startswith("-") and word != "-":
+            continue
+        return word
+    return None
+
+
+def tee_appends(words: list[str]) -> bool:
+    """Whether a tee invocation uses -a/--append."""
+    if not words or words[0].rsplit("/", 1)[-1] != "tee":
+        return False
+    for word in words[1:]:
+        if word == "--":
+            break
+        if word == "--append":
+            return True
+        if word.startswith("-") and not word.startswith("--") and "a" in word[1:]:
+            return True
+    return False
