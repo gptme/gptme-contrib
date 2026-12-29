@@ -618,13 +618,39 @@ def test_budget_measures_other_local_commits_from_head(branch, monkeypatch, stat
     assert ratchet.main([*BUDGET, write("big.py", 21)]) == 1
 
 
-def test_budget_ignores_growth_a_stale_fork_has_not_synced(branch, capsys):
+@pytest.mark.parametrize("diverged", [False, True])
+def test_budget_ignores_growth_a_stale_fork_has_not_synced(branch, capsys, diverged):
     # origin is a fork that still has 15 lines; upstream/trunk already has 17.
     git("update-ref", "refs/remotes/upstream/trunk", "HEAD")
     git("symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/trunk")
+    if diverged:
+        git("checkout", "-qb", "upstream-tip")
+        write("upstream.py", 1)
+        commit()
+        git("update-ref", "refs/remotes/upstream/trunk", "HEAD")
+        git("checkout", "feature")
+        write("big.py", 18)
+        commit()
+    base = ratchet.local_branch_base()
+    assert base is not None
+    assert ratchet.lines_at(base, "big.py") == 17
     assert ratchet.main([*BUDGET, write("big.py", 19)]) == 0
     assert "grew by 2 lines (from 17 to 19) on this branch" in capsys.readouterr().out
     assert ratchet.main([*BUDGET, write("big.py", 21)]) == 1
+
+
+def test_budget_readded_file_compares_to_current_head(branch, capsys):
+    git("rm", "big.py")
+    commit("remove file")
+    # Recreating a missing file really is growth of the current commit.
+    assert ratchet.lines_at("HEAD", "big.py") is None
+    assert ratchet.main([*BUDGET, write("big.py", 22)]) == 1
+    capsys.readouterr()
+    commit("recreate file")
+    # Once recreation is committed, touching it without growth must pass.
+    assert ratchet.lines_at("HEAD", "big.py") == 22
+    assert ratchet.main([*BUDGET, write("big.py", 22)]) == 0
+    assert "already over the limit" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("override", ["env", "cli", "remote-head"])

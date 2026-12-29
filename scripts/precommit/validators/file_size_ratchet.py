@@ -286,6 +286,8 @@ def local_branch_base() -> str | None:
     defaults = {"master", "main"} | {r.partition(" ")[2] for r in refs}
     if not refs or branch in defaults:
         return None
+    # Without --octopus, merge-base compares HEAD to a hypothetical merge of
+    # the remaining refs; an older fork ref does not pull the base backwards.
     return git("merge-base", "HEAD", *(r.partition(" ")[0] for r in refs)) or None
 
 
