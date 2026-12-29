@@ -115,6 +115,7 @@ guard = _load_guard()
         "echo `cd ~; find . -name x`",
         "cat <(find / -name x)",
         'echo "$(echo "$(find / -name x)")"',
+        'echo "at `find / -name x`"',
         # One part that can't be read doesn't hide the rest.
         "bash -c 'echo \"' ; find / -name x",
     ],
@@ -170,6 +171,8 @@ def test_denied(command: str) -> None:
         "git log --grep find / -- .",
         "echo 'unbalanced; find / -name x",
         "cd ~ && command -v fd rg",
+        'git commit -m "never run \\`find / -name x\\`"',
+        'echo "`date` and $(date)"; find . -name x',
         "cd ~ && rg '|' code/app",
         'cd ~ && grep -rn "(" code/app',
         "cd ~ && rg \\; code/app",

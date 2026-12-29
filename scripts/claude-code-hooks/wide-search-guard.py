@@ -138,7 +138,7 @@ _QUOTED = (
 )
 _INNER_RE = re.compile(
     r"\$\x04(\d+)\x04"
-)  # with its number: where a quoted "$(...)" was
+)  # with its number: where a quoted "$(...)" or "`...`" was
 _SECONDS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
@@ -164,7 +164,7 @@ def _plain(text: str, bodies: list[str]) -> str:
     """*text* so that ``shlex`` can split it into commands.
 
     Line ends become ``;`` and comments go. Quoted text that would read as an
-    operator or redirection is marked. A ``$(...)`` in double quotes moves to *bodies*.
+    operator or redirection is marked. A ``$(...)`` or backticks in double quotes move to *bodies*.
     """
     out: list[str] = []
     i = 0
@@ -181,14 +181,21 @@ def _plain(text: str, bodies: list[str]) -> str:
             i = (_close(text, i, c) if c == '"' else text.index(c, i)) + 1
             quoted = text[start + 1 : i - 1]
             at = 0
-            while c == '"' and (at := quoted.find("$(", at)) >= 0:
-                if quoted[at - 1 : at] == "\\":
+            while c == '"' and at < len(quoted):
+                if quoted[at] == "\\":
                     at += 2
                     continue
-                end = _close(quoted, at + 2, ")")
-                bodies.append(quoted[at + 2 : end])
-                quoted = f"{quoted[:at]}$\x04{len(bodies) - 1}\x04{quoted[end + 1 :]}"
-                at += 1
+                if quoted.startswith("$(", at):
+                    begin, end = at + 2, _close(quoted, at + 2, ")")
+                elif quoted[at] == "`":
+                    begin, end = at + 1, _close(quoted, at + 1, "`")
+                else:
+                    at += 1
+                    continue
+                bodies.append(quoted[begin:end])
+                inner = f"$\x04{len(bodies) - 1}\x04"
+                quoted = quoted[:at] + inner + quoted[end + 1 :]
+                at += len(inner)
             mark = quoted[:1] in ("<", ">") or set(quoted) <= set(_BREAKS)
             out.append(f"{c}{_QUOTED if mark else ''}{quoted}{c}")
         elif c == "#" and (not start or text[start - 1] in " \t\n;&|("):
