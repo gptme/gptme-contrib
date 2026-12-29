@@ -383,12 +383,14 @@ def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
     prev = "\n"
     # A substitution closes a word, unlike a subshell's closing operator.
     word_parens: list[bool] = []
+    parameter_parens: list[int] = []
     i = 0
     while i < len(cmd):
         ch = cmd[i]
         if quote is None:
             # "{" does not start a word: `${#files[@]}` is a length, not a comment.
-            if ch == "#" and prev in " \t\n;|&()":
+            in_parameter = bool(parameter_parens) and len(word_parens) <= parameter_parens[-1]
+            if ch == "#" and prev in " \t\n;|&()" and not in_parameter:
                 out.append(ch)
                 i += 1
                 while i < len(cmd) and cmd[i] != "\n":
@@ -396,9 +398,15 @@ def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
                     i += 1
                 continue
             out.append(ch)
-            if ch == "(":
+            if ch == "{" and prev == "$":
+                # Spaces in ${x:- #} do not start a shell comment. A nested
+                # command substitution can still contain real comments.
+                parameter_parens.append(len(word_parens))
+            elif ch == "}" and parameter_parens and in_parameter:
+                parameter_parens.pop()
+            if ch == "(" and (not in_parameter or prev in "$<>"):
                 word_parens.append(prev in "$<>@!?+*")
-            if ch == ")" and word_parens and word_parens.pop():
+            if ch == ")" and word_parens and not in_parameter and word_parens.pop():
                 prev = "x"
             elif ch != "\\":
                 prev = ch

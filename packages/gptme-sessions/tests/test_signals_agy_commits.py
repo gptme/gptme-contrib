@@ -457,6 +457,19 @@ def test_hash_attached_to_substitution_does_not_hide_a_failed_cat(
     assert _steps(command) == [f"cat old.log {word} ", " git commit -m 'fix: y'"]
 
 
+@pytest.mark.parametrize(
+    "word",
+    ["${x:- #}", "${x:= #}", "${x:+ #}", "${x/ #/replacement}", "${x:- ( #}", "${x:-${y:- #}}"],
+)
+def test_hash_inside_parameter_expansion_does_not_hide_printing_step(
+    tmp_path: Path, word: str
+) -> None:
+    command = f"git commit --no-edit {word}; cat old.log"
+    result = _extract(tmp_path, command, "[main abc1234] fix: y\r\n")
+    assert result["git_commits"] == []
+    assert _steps(command) == [f"git commit --no-edit {word}", " cat old.log"]
+
+
 def test_steps_find_a_comment_after_a_subshell() -> None:
     command = "(true)# don't\ngit commit -m 'fix: y'"
     assert _steps(command) == ["(true)# don't", "git commit -m 'fix: y'"]
