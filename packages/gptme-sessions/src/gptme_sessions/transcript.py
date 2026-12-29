@@ -1778,11 +1778,14 @@ def _encodable(value: Any) -> Any:
 
 
 def _with_clean_text(transcript: SessionTranscript) -> SessionTranscript:
-    """*transcript* with every text in it and its messages made ``_encodable``."""
+    """*transcript* with every text in it and its messages made ``_encodable``.
+
+    Not the names that can come from a file or directory: they must keep matching it.
+    """
+    names = ("session_id", "session_name", "project", "trajectory_path")
     for part in (transcript, *transcript.messages):
         for name, value in vars(part).items():
-            # The ID and the path come from the file's name and must keep matching it.
-            if value and name not in ("session_id", "trajectory_path", "messages"):
+            if value and name != "messages" and name not in names:
                 setattr(part, name, _encodable(value))
     return transcript
 
@@ -1885,7 +1888,7 @@ def read_transcript(
         project = str(header.get("cwd")) if header.get("cwd") else None
         for entry in pi_active_records:
             if entry.get("type") == "session_info" and isinstance(entry.get("name"), str):
-                session_name = entry["name"]
+                session_name = _encodable(entry["name"])
         pi_usage = extract_usage_pi(msgs)
         raw_provider = pi_usage.get("provider")
         provider = str(raw_provider) if raw_provider else None
