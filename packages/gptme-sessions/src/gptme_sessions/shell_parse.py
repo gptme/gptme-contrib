@@ -754,10 +754,10 @@ def _written_script_may_run(header: str, later: str) -> bool:
     fed: str | None = None  # What `cat FILE |` hands to the next command, also through tee
     for segment, separator in _split_shell_segments_with_separators(later):
         words = _command_words(segment, keep_interpreter=True)
-        piped, fed = (
-            fed,
-            (words[1] if words[:1] == ["cat"] and len(words) == 2 and separator == "|" else None),
-        )
+        name = words[0].rsplit("/", 1)[-1] if words else ""
+        piped, fed = fed, None
+        if name == "cat" and separator == "|" and not _reader_copy_paths(segment, words):
+            fed = next((word for word in words[1:] if os.path.normpath(word) in paths), None)
         if piped and os.path.normpath(piped) in paths:
             # A piped script is safe only if the consumer is a known reader or
             # syntax-only shell.
@@ -768,7 +768,7 @@ def _written_script_may_run(header: str, later: str) -> bool:
             elif name not in _DATA_FILE_READERS:
                 return True
             paths |= _reader_copy_paths(segment, words)
-            if name == "tee" and separator == "|":
+            if separator == "|" and (name == "tee" or (name == "cat" and words[1:] in ([], ["-"]))):
                 fed = piped
         if not _segment_mentions_path(segment, paths):
             continue
