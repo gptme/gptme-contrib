@@ -1,8 +1,11 @@
 """Golden tests for the run-item prompt templates (step 4, rows 6-7).
 
 The goldens in ``tests/goldens/run_item/prompts.json`` (one JSON object,
-name → exact string) are the *captured output of the real bash builders*
-in ErikBjare/bob @ f95ccae920af0058c68c86083e9007be86710dc5:
+name → exact string) were *initially captured from the real bash builders*
+in ErikBjare/bob @ f95ccae920af0058c68c86083e9007be86710dc5, and have since
+been updated in-place as prompt arms evolved in ``gptme-contrib`` (for
+example, ``investigate.twitter_mention.bob`` was updated in
+gptme/gptme-contrib#3656 to match ErikBjare/bob#2365):
 
 - ``investigate.<type>.bob`` — ``build_item_investigate`` arms
   (``scripts/github/project-monitoring-lib.sh:670-935``), captured by

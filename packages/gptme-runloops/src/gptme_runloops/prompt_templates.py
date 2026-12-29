@@ -665,10 +665,12 @@ def render_instruction(kind: InstructionKind, ctx: PromptContext) -> str:
 #   ``project-monitoring-lib.sh:96-112``) → :func:`render_main_prompt`,
 #   :func:`render_mention_constraint`, :func:`render_arc_context`.
 #
-# Goldens: ``tests/goldens/run_item/prompts.json`` holds the captured output
-# of the real bash builders (sourced/sed-extracted from ErikBjare/bob @
-# f95ccae920af0058c68c86083e9007be86710dc5) — see
-# ``tests/test_run_item_prompts.py`` for the capture procedure.
+# Goldens: ``tests/goldens/run_item/prompts.json`` was initially captured from
+# the bash builders in ErikBjare/bob @ f95ccae920af0058c68c86083e9007be86710dc5
+# and is updated in-place as prompt arms evolve here (for example,
+# ``investigate.twitter_mention.bob`` was updated in gptme/gptme-contrib#3656
+# to match ErikBjare/bob#2365) — see ``tests/test_run_item_prompts.py`` for the
+# original capture procedure.
 #
 # Agent-agnostic by construction: everything Bob-specific in the bash
 # (identity name, author handle, peer-agent roster, the hardcoded
