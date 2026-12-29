@@ -382,7 +382,9 @@ def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
     while i < len(cmd):
         ch = cmd[i]
         if quote is None:
-            if ch == "#" and (i == 0 or cmd[i - 1] in " \t\n;|&({"):
+            # Look at the masked text, so the space in `a\ #b` does not count. Nor
+            # does "{": `${#files[@]}` is a length, not a comment.
+            if ch == "#" and (not out or out[-1] in " \t\n;|&()"):
                 out.append(ch)
                 i += 1
                 while i < len(cmd) and cmd[i] != "\n":
