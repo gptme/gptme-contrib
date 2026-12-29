@@ -240,12 +240,14 @@ def minutes_left(
 ) -> dict[str, Any]:
     """Deadline in the prompt minus the last timestamp, in minutes.
 
-    A prompt that gives a duration ("You have 50 minutes") counts from the first
-    timestamp; a clock time wins over it. No deadline means ``minutes`` is ``None``, not zero. Also records whether the
-    session looked at the task queue near its end (``queue_checked_late``): in one of
-    its last ``QUEUE_LOOKBACK_CALLS`` calls.
+    A prompt that gives a duration ("You have 50 minutes") counts from its own
+    timestamp, or from the next one if it has none; a clock time wins over it. No
+    deadline means ``minutes`` is ``None``, not zero. Also records whether the session
+    looked at the task queue near its end (``queue_checked_late``): in one of its last
+    ``QUEUE_LOOKBACK_CALLS`` calls.
     """
     deadline = duration = None
+    given_at: float | None = None
     calls = 0
     last_queue: int | None = None
     stamps: list[float] = []
@@ -267,12 +269,14 @@ def minutes_left(
             # then the deadline is unknown, and the other counters still count.
             if d and all((d[i] or "").isdecimal() for i in (1, 2)):
                 deadline = int(d[1]) * 60 + int(d[2])
+        if duration is not None and given_at is None:
+            given_at = t
     end = max(stamps) if len(stamps) > 1 else _ts(fallback_end)
     left = None
     if deadline is not None and end is not None:
         left = round((deadline - (end / 60) % 1440 + 720) % 1440 - 720, 1)
-    elif duration is not None and end is not None and stamps:
-        left = round(duration - (end - min(stamps)) / 60, 1)
+    elif duration is not None and end is not None and given_at is not None:
+        left = round(duration - (end - given_at) / 60, 1)
     late = last_queue is not None and calls - last_queue < QUEUE_LOOKBACK_CALLS
     return {
         "minutes": left,

@@ -388,7 +388,7 @@ def test_an_agent_sets_its_own_phrases_and_can_switch_rows_off(
         assert not store.behavior_history().path.exists()
 
 
-def test_a_prompt_that_gives_a_duration_counts_from_the_start() -> None:
+def test_a_prompt_that_gives_a_duration_counts_from_that_prompt() -> None:
     def left(prompt: str, end: str, settings: BehaviorSettings) -> dict:
         messages = [
             NormalizedMessage(role="user", content=prompt, timestamp="2026-12-01T23:40:00Z"),
@@ -406,6 +406,18 @@ def test_a_prompt_that_gives_a_duration_counts_from_the_start() -> None:
     unset = left("You have 50 minutes", "2026-12-02T00:10:00Z", BehaviorSettings())
     assert unset["minutes"] is None and unset["stopped_early"] is None
     assert own.fingerprint() and BehaviorSettings().fingerprint() is None
+
+    def resumed(prompt_at: str | None) -> float | None:
+        messages = [
+            NormalizedMessage(role="user", content="Hello", timestamp="2026-11-30T10:00:00Z"),
+            NormalizedMessage(role="user", content="You have 50 minutes", timestamp=prompt_at),
+            NormalizedMessage(role="assistant", content="Ok", timestamp="2026-12-01T10:01:00Z"),
+            NormalizedMessage(role="assistant", content="Done", timestamp="2026-12-01T10:40:00Z"),
+        ]
+        return minutes_left(messages, own)["minutes"]
+
+    assert resumed("2026-12-01T10:00:00Z") == 10  # not from the day before
+    assert resumed(None) == 11  # no time of its own: from the next message
 
 
 @pytest.mark.parametrize("caller", ["count_record", "backfill"])
