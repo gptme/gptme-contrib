@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from html import escape
 from typing import Any
 
@@ -475,8 +475,15 @@ def line_chart(
     height: int = 200,
     baseline: float | None = None,
     baseline_label: str = "",
+    targets: Mapping[str, Sequence[tuple[float, str] | None]] | None = None,
 ) -> str:
-    """Trend over time; 1-4 series; crosshair tooltip lists every series."""
+    """Trend over time; 1-4 series; crosshair tooltip lists every series.
+
+    ``targets`` maps a series name to where it should have been: one
+    ``(value, reason)`` per label, or None for a gap. It is drawn as a thin
+    dashed line in the colour of its series, underneath all of them. Tooltip
+    and table show it next to the value.
+    """
     series = [(name, vs[: len(labels)]) for name, vs in list(series)[:MAX_SERIES]]
     W, H, L, R, T, B = 880, height, 48, 16, 12, height - 24
     values = [
@@ -487,6 +494,13 @@ def line_chart(
     ]
     if baseline is not None:
         values.append(baseline)
+    goals: dict[str, list[tuple[float, str] | None]] = {}
+    for name, _ in series:
+        points = list((targets or {}).get(name, ()))[: len(labels)]
+        kept = [p if p is not None and _finite(p[0]) else None for p in points]
+        if any(p is not None for p in kept):
+            goals[name] = kept + [None] * (len(labels) - len(kept))
+            values.extend(float(p[0]) for p in kept if p is not None)
     if values and min(values) < 0:
         vmin, vmax, ticks = _axis_span(min(values), max(values))
     else:
@@ -510,6 +524,23 @@ def line_chart(
             'stroke-width="1" stroke-dasharray="4 3"/>'
             f'<text x="{W - R}" y="{by - 4:.1f}" text-anchor="end">{escape(baseline_label)}</text>'
         )
+    for si, (name, _) in enumerate(series):
+        d, points = "", goals.get(name, [])
+        for i, point in enumerate(points):
+            if point is None:
+                continue
+            at = f"{xs[i]:.1f},{y(float(point[0])):.1f}"
+            if i and points[i - 1] is not None:
+                d += f"L{at}"
+            elif i + 1 < len(points) and points[i + 1] is not None:
+                d += f"M{at}"
+            else:  # on its own: a short dash, since a bare move draws nothing
+                d += f"M{at}m-3,0h6"
+        if d:
+            parts.append(
+                f'<path class="viz-target" d="{d}" fill="none" stroke="{_color(si)}" '
+                'stroke-width="1.25" stroke-dasharray="5 4" opacity="0.6"/>'
+            )
     for si, (name, vs) in enumerate(series):
         seg: list[str] = []
         cur: list[tuple[float, float]] = []
@@ -560,22 +591,30 @@ def line_chart(
         lines = [lab]
         for name, vs in series:
             v = vs[i] if i < len(vs) else None
-            lines.append(
+            line = (
                 f"{fmt_num(v, unit)}  {name}" if len(series) > 1 else fmt_num(v, unit)
             )
+            goal = goals[name][i] if name in goals else None
+            if goal is not None:
+                reason = f", {goal[1]}" if goal[1] else ""
+                line += f"  (target {fmt_num(goal[0], unit)}{reason})"
+            lines.append(line)
         rows.append("\n".join(lines))
     svg = (
         f'<svg viewBox="0 0 {W + 40} {H}" role="img" aria-label="{escape(title, quote=True)}" '
         f"data-xs='{escape(json.dumps([round(x, 1) for x in xs]), quote=True)}' "
         f"data-rows='{escape(json.dumps(rows), quote=True)}'>{''.join(parts)}</svg>"
     )
-    table = _table(
-        ["", *[n for n, _ in series]],
-        [
-            [lab, *[fmt_num(vs[i] if i < len(vs) else None, unit) for _, vs in series]]
-            for i, lab in enumerate(labels)
-        ],
-    )
+    head, body = [""], [[lab] for lab in labels]
+    for name, vs in series:
+        head.append(name)
+        for i, cells in enumerate(body):
+            cells.append(fmt_num(vs[i] if i < len(vs) else None, unit))
+        if name in goals:
+            head.append(f"{name} target")
+            for cells, goal in zip(body, goals[name]):
+                cells.append(fmt_num(goal[0] if goal else None, unit))
+    table = _table(head, body)
     return _figure(
         title, svg + _legend([n for n, _ in series], lines=True), note=note, table=table
     )
