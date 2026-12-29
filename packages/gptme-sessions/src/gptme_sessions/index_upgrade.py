@@ -75,11 +75,14 @@ def _touched(harnesses: Collection[str]) -> tuple[str, tuple[object, ...]]:
 
 def due_share(path: Path) -> float | None:
     """How much of the index at *path* the next ``index`` run reads again for a new
-    version, from 0 to 1 by turns. None if it builds a second index instead.
+    version, from 0 to 1 by turns; 0 when there is none yet. None if it builds a
+    second index instead.
 
     An upgrade in place grows the file too, until SQLite has reused the space of the
     replaced rows: by a quarter to a third when every session is read again.
     """
+    if not path.exists():
+        return 0.0
     if needs_rebuild(path):
         return None
     with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
@@ -152,7 +155,11 @@ def hand_to_reparse(conn: sqlite3.Connection, paths: Collection[str]) -> set[str
 
 
 def finish(conn: sqlite3.Connection) -> None:
-    """Record that the index is of the current version. The caller commits."""
+    """Record that the index is of the current version. The caller commits.
+
+    A source that could not be opened stays in ``upgrade_due`` for later runs. It
+    does not hold the version back: one broken link would do that for good.
+    """
     conn.execute(
         "UPDATE meta SET value = ? WHERE key = 'version'", (str(session_index.INDEX_VERSION),)
     )

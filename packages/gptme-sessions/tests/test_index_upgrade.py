@@ -198,6 +198,7 @@ def test_step_that_names_no_harness_rebuilds(env: Env) -> None:
 
 
 def test_due_share_is_what_the_next_run_reads_again(env: Env) -> None:
+    assert index_upgrade.due_share(env.index) == 0  # no index yet
     env.build()
     assert index_upgrade.due_share(env.index) == 0
     env.deploy(V + 1, "claude-code")
@@ -268,3 +269,21 @@ def test_unrelated_file_that_failed_at_an_archived_path_does_not_take_its_rows(e
 
     assert f"v{V + 1} find the gnu" in env.texts()  # read again from the bundle
     assert env.build(archives=[env.bundles]).reparsed == 0  # and not on every run
+
+
+def test_source_that_cannot_be_opened_is_read_by_a_later_run(env: Env, tmp_path: Path) -> None:
+    """It must not keep the whole index at the older version either."""
+    env.build()
+    env.deploy(V + 1, "claude-code")
+    away = tmp_path / "away.jsonl"
+    env.cc[0].rename(away)
+    env.cc[0].symlink_to(tmp_path / "unmounted.jsonl")
+
+    assert env.build(paths=env.gptme).failed == 1
+    open_reader(env.index).close()  # current
+    assert "find the zebra" in env.texts()
+
+    env.cc[0].unlink()
+    away.rename(env.cc[0])
+    env.build(paths=env.gptme)
+    assert f"v{V + 1} find the zebra" in env.texts()
