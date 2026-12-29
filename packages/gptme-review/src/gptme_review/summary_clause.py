@@ -38,18 +38,19 @@ _CONDITION_BEFORE_RE = re.compile(
     re.I,
 )
 
-#: The reviewer, in the first person, saying it could not check something. A
+#: The reviewer, in the first person, negating an action. A
 #: condition after it ("I could not verify this when the diff was not provided")
 #: describes the reviewer's input, not the code, so it is never skipped. Said
 #: after the phrase in the same sentence it counts the same. An assertion of
 #: no findings in that sentence is equally ambiguous, regardless of voice
 #: ("No findings were produced when the diff was not provided").
+#: Do not limit the action to review/check/etc.: "could not identify any
+#: issues" is the same disclaimer. Ambiguous negation costs another review.
 _INABILITY_BEFORE_RE = re.compile(
     r"\b(?:(?:I|we)\s+(?:could\s*not|couldn['’]t|cannot|can\s*not|can['’]t"
     r"|(?:was|were|am)\s+(?:not\s+able|unable)\s+to"
     r"|(?:did|do|have)\s*not|(?:did|do|have)n['’]t)"
-    r"|(?:unable|not\s+able)\s+to)\s+(?:\w+\s+){0,3}?"
-    r"(?:verify|review|check|assess|confirm|evaluate|validate|judge|inspect)\b"
+    r"|(?:unable|not\s+able)\s+to)\b"
     r"|\b(?:no|zero)\s+findings?\b",
     re.I,
 )
