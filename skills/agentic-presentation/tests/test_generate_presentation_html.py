@@ -418,6 +418,21 @@ def test_web_images_missing_images_and_other_files_are_not_embedded(
     assert [line.rpartition(" ")[2] for line in warnings] == ["gone.png", "notes.txt"]
 
 
+def test_images_outside_the_folder_of_the_deck_are_not_embedded(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    (tmp_path / "deck").mkdir()
+    private = tmp_path / "private.png"
+    private.write_bytes(b"private")
+    (tmp_path / "deck" / "link.png").symlink_to(private)
+    sources = (str(private), "../private.png", "%2e%2e/private.png", "link.png")
+
+    output = _build(tmp_path, _image_deck(*sources))
+
+    assert "data:" not in output
+    assert len(capsys.readouterr().err.splitlines()) == len(sources)
+
+
 def test_embedded_images_do_not_count_towards_the_size_limit(tmp_path: Path):
     (tmp_path / "deck").mkdir()
     (tmp_path / "deck" / "a.png").write_bytes(b"x" * 100_000)

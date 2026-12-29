@@ -59,7 +59,7 @@ The rendered HTML has built-in keyboard navigation: **→** or **Space** / **Ent
 - The generated file must be standalone HTML with inline CSS and JavaScript.
 - Do not depend on CDNs for the MVP path; offline rendering is a hard constraint.
 - Keep generated HTML below 500KB for ordinary decks. Use `--max-kb` to change the limit. Embedded images don't count towards it.
-- Local images are embedded. Give their path relative to the deck JSON. Images from `http(s)` addresses are not embedded and need a connection.
+- Local images are embedded. Keep them in the folder of the deck JSON, or below it, and give their path relative to it. Images from `http(s)` addresses are not embedded and need a connection.
 - Escape all user-provided text through the generator; do not hand-write HTML fragments inside slide JSON.
 
 ## Authoring Guidance

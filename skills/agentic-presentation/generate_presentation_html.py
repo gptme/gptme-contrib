@@ -299,7 +299,7 @@ def _css(theme: dict[str, str]) -> str:
       width: min(1080px, 100%);
       height: max-content;
       margin: auto;
-      min-height: min(680px, calc(100vh - 9rem));
+      min-height: min(680px, calc(100vh - 9.25rem));
       display: grid;
       align-content: center;
       gap: 1.25rem;
@@ -560,10 +560,13 @@ _IMAGE_TYPES = {
 def embed_local_images(deck: dict[str, Any], base_dir: Path) -> list[str]:
     """Replace local image paths in *deck* with data URIs, so the deck is one file.
 
-    Paths are relative to *base_dir*, the folder of the deck JSON. Web images are
-    left alone. Returns the local paths that could not be embedded.
+    Paths are relative to *base_dir*, the folder of the deck JSON. Files outside it
+    are not embedded: a deck written from someone else's notes must not put private
+    images into a file that gets shared. Web images are left alone. Returns the
+    local paths that were not embedded.
     """
-    missing = []
+    base_dir = base_dir.resolve()
+    skipped = []
     for slide in deck["slides"]:
         images = {"image": [slide.get("image")], "gallery": slide.get("images")}
         for image in images.get(slide["type"]) or []:
@@ -573,13 +576,16 @@ def embed_local_images(deck: dict[str, Any], base_dir: Path) -> list[str]:
             media_type = _IMAGE_TYPES.get(Path(url.path).suffix.lower())
             # "my%20chart.png" may be the file's real name or an encoded space.
             names = (image["src"], url.path, urllib.parse.unquote(url.path))
-            path = next((p for n in names if (p := base_dir / n).is_file()), None)
+            paths = [(base_dir / name).resolve() for name in names]
+            path = next(
+                (p for p in paths if p.is_relative_to(base_dir) and p.is_file()), None
+            )
             if media_type is None or path is None:
-                missing.append(image["src"])
+                skipped.append(image["src"])
                 continue
             data = base64.b64encode(path.read_bytes()).decode("ascii")
             image["src"] = f"data:{media_type};base64,{data}"
-    return missing
+    return skipped
 
 
 def _escape(value: Any) -> str:
@@ -619,7 +625,8 @@ def main(argv: list[str] | None = None) -> int:
 
     for src in embed_local_images(deck, args.input.parent):
         print(
-            f"warning: image not embedded, no such image file: {src}", file=sys.stderr
+            f"warning: not embedded, no such image in the deck's folder: {src}",
+            file=sys.stderr,
         )
     output = render_html(deck).encode("utf-8")
     args.output.parent.mkdir(parents=True, exist_ok=True)
