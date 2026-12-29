@@ -165,6 +165,26 @@ def test_restoring_full_original_file_replaces_the_combined_row(tmp_path: Path) 
         ]
 
 
+def test_restoring_the_original_after_a_renderer_change_doubles_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, index, bundles = _pruned(tmp_path)
+    _write(path, "find the walrus", 2)
+    session_index.build_index(index, paths=[path], archives=[bundles])
+    real = session_index.render_turn
+    monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
+    monkeypatch.setattr(session_index, "render_turn", lambda msg: "v2 " + real(msg))
+    _write(path, "find the zebra", 0)
+    _write(path, "zebra found", 1, append=True)
+    _write(path, "find the walrus", 2, append=True)
+    session_index.build_index(index, paths=[path], archives=[bundles])
+    assert [text for _, text in _turns(index)] == [
+        "v2 find the zebra",
+        "v2 zebra found",
+        "v2 find the walrus",
+    ]
+
+
 @pytest.mark.parametrize("minute", [2, 3])
 @pytest.mark.parametrize("rebuild", [False, True])
 def test_interrupted_second_prune_does_not_promote_live_turns_permanently(

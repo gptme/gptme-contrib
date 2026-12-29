@@ -69,7 +69,8 @@ def prepare(
         for seq, turn in enumerate(archived[:prefix]):
             positions.setdefault(turn, seq)
         start = positions.get(identities[0]) if identities else None
-        if identities[:prefix] == archived[:prefix]:
+        # Without the text: the archived one may come from an older renderer.
+        if [turn[:3] for turn in identities[:prefix]] == [turn[:3] for turn in archived[:prefix]]:
             return None  # complete original prefix restored
         if start is not None:
             while (
