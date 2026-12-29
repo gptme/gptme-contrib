@@ -459,18 +459,16 @@ def _mask_quoted(cmd: str) -> str:
     return _mask_quoted_with_status(cmd)[0]
 
 
-# `bash -c "$(cat <<EOF` and `eval "$(cat <<EOF`: the body runs as an argument.
-_RUNS_SUBSTITUTION_RE = re.compile(
-    r"""\b(?:eval|(?:ba|z|da|k)?sh(?:[ \t]+-[\w-]+)*?[ \t]+-\w*c)[ \t]+"?\$\([^()]*$"""
-)
+# A command that may run a here-document: a shell by name or path, or `eval`.
+_MAY_RUN_BODY_RE = re.compile(r"(?<![\w.-])(?:eval|(?:ba|z|da|k)?sh)(?![\w./-])")
 
 
 def _drop_unrun_heredoc_bodies(cmd: str) -> str:
     """Drop the lines of here-documents that are data, keeping ``<<EOF`` and ``EOF``.
 
     A comment or a script that is only being written can contain a line such as
-    ``cat > notes.md <<X``, which writes nothing. A body fed to a shell runs, and
-    so do the substitutions in an unquoted one, so those are kept.
+    ``cat > notes.md <<X``, which writes nothing. A body next to a shell may run,
+    and the substitutions in an unquoted one do, so those are kept.
 
     Unlike ``_strip_heredoc_bodies`` this looks inside double quotes, where
     ``--body "$(cat <<'EOF'`` has its body. A ``<<word`` in quotes or a
@@ -501,12 +499,10 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             body = "\n".join(lines[i:end])
             before = _split_shell_segments(line[: m.start()])[-1]
             after = _HEREDOC_OP_RE.sub(" ", line[m.end() :])
-            # The shell may come later in the pipeline: `cat <<EOF | bash`.
+            # Any shell in the pipeline counts, whatever its options and wrappers:
+            # a body kept for nothing is only searched, a dropped one is lost.
             pipeline = re.split(r";|&&|\|\|", _mask_quoted(after))[0]
-            readers = _split_shell_segments(f"{before} {after[: len(pipeline)]}")
-            if _RUNS_SUBSTITUTION_RE.search(line[: m.start()]) or any(
-                _shell_reads_stdin(reader) for reader in readers
-            ):
+            if _MAY_RUN_BODY_RE.search(f"{before} {after[: len(pipeline)]}"):
                 out.append(_drop_unrun_heredoc_bodies(body))
             elif m.group(5) is not None and not m.group(4):
                 out.extend(f"$({sub})" for sub in _command_substitutions(body, heredoc=True))
