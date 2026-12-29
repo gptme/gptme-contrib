@@ -35,6 +35,7 @@ from typing import Any
 from .gh_api_args import _gh_api_endpoint as _gh_api_endpoint
 from .gh_api_args import _gh_api_parse as _gh_api_parse
 from .gh_api_args import _gh_api_writes as _gh_api_writes
+from .shell_readers import head_preserves_body, is_syntax_only_shell
 
 # ---------------------------------------------------------------------------
 # Optional tree-sitter-bash parser
@@ -550,23 +551,6 @@ _DATA_FILE_READERS = frozenset(
 )
 
 
-def _is_syntax_only_shell(words: list[str]) -> bool:
-    """True when *words* is a shell invoked with ``-n`` or ``-o noexec``."""
-    if not words:
-        return False
-    name = words[0].rsplit("/", 1)[-1]
-    if name not in _SHELLS:
-        return False
-    options: list[str] = []
-    for word in words[1:]:
-        if not word.startswith("-") or word == "--":
-            break
-        options.append(word)
-    if any(not opt.startswith("--") and "n" in opt[1:] for opt in options):
-        return True
-    return any(words[i : i + 2] == ["-o", "noexec"] for i in range(len(words)))
-
-
 def _unclosed_cmd_sub_index(masked: str) -> int | None:
     """Return the index of the innermost unclosed ``$(`` in *masked*, or None."""
     stack: list[int] = []
@@ -623,7 +607,7 @@ def _all_segments_are_data(command: str, body: str | None = None) -> bool:
             continue
         if name in _DATA_HEREDOC_COMMANDS:
             continue
-        if _is_syntax_only_shell(words):
+        if is_syntax_only_shell(words, _SHELLS):
             continue
         return False
     return True
@@ -715,7 +699,7 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
             )
             unquoted = m.group(5) is not None and not m.group(4)
             if not _is_clearly_data_consumer(before, pipeline, body) or _written_script_may_run(
-                header, later
+                header, later, body if not unquoted else None
             ):
                 if unquoted:
                     # An unquoted outer heredoc expands ``$(...)`` before the
@@ -725,7 +709,10 @@ def _drop_unrun_heredoc_bodies(cmd: str) -> str:
                 else:
                     out.append(_drop_unrun_heredoc_bodies(body))
             elif unquoted:
-                out.extend(f"$({sub})" for sub in _command_substitutions(body, heredoc=True))
+                out.extend(
+                    f"$({_drop_unrun_heredoc_bodies(sub)})"
+                    for sub in _command_substitutions(body, heredoc=True)
+                )
             out.append(lines[end])
             i = end + 1
     return "\n".join(out)
@@ -769,7 +756,7 @@ def _reader_copy_paths(segment: str, words: list[str]) -> set[str]:
     return paths
 
 
-def _written_script_may_run(header: str, later: str) -> bool:
+def _written_script_may_run(header: str, later: str, body: str | None = None) -> bool:
     """Keep a written script's body unless later references are clearly read-only."""
     paths = {os.path.normpath(path) for path in _re_heredoc_write_paths(header)}
     # The body filter must also know destinations that the AST extractor sees
@@ -782,7 +769,7 @@ def _written_script_may_run(header: str, later: str) -> bool:
     later = _strip_heredoc_bodies(later)
     if not _segment_mentions_path(later, paths):
         return False
-    if any(_written_script_may_run(header, sub) for sub in _command_substitutions(later)):
+    if any(_written_script_may_run(header, sub, body) for sub in _command_substitutions(later)):
         return True
     fed: str | None = None  # What `cat FILE |` hands to the next command, also through tee
     for segment, separator in _split_shell_segments_with_separators(later):
@@ -801,7 +788,11 @@ def _written_script_may_run(header: str, later: str) -> bool:
             elif name not in _DATA_FILE_READERS:
                 return True
             paths |= _reader_copy_paths(segment, words)
-            if separator == "|" and (name == "tee" or (name == "cat" and words[1:] in ([], ["-"]))):
+            if separator == "|" and (
+                name == "tee"
+                or (name == "cat" and words[1:] in ([], ["-"]))
+                or head_preserves_body(words, body)
+            ):
                 fed = piped
         if not _segment_mentions_path(segment, paths):
             continue
@@ -818,7 +809,7 @@ def _written_script_may_run(header: str, later: str) -> bool:
                     for source in sources
                 }
             continue
-        if _is_syntax_only_shell(words):
+        if is_syntax_only_shell(words, _SHELLS):
             continue
         if name in _SHELLS:
             script_words = _command_words(segment)
@@ -826,7 +817,7 @@ def _written_script_may_run(header: str, later: str) -> bool:
             if script_words and any(
                 opt.startswith("-") and not opt.startswith("--") and "c" in opt for opt in options
             ):
-                if _written_script_may_run(header, script_words[0]):
+                if _written_script_may_run(header, script_words[0], body):
                     return True
                 continue
             # Shell with a different script operand (e.g. ``bash c.sh < a.sh``)

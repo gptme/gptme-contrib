@@ -63,6 +63,19 @@ def test_heredoc_consumers_match_execution(tmp_path, monkeypatch, tree_sitter, c
         ("cat -- a.sh | bash", True),
         ("/bin/cat a.sh | bash", True),
         ("cat a.sh | cat | bash", True),
+        ("bash a.sh -o noexec", True),
+        ("bash a.sh -n", True),
+        ("bash -- a.sh -o noexec", True),
+        ("bash -o noexec a.sh", False),
+        ("bash -o pipefail -n a.sh", False),
+        ("cat a.sh | head -n 100 | bash", True),
+        ("cat a.sh | head | bash", True),
+        ("cat a.sh | head -c 100 | bash", True),
+        ("cat a.sh | head -n 100 | tee run.sh; bash run.sh", True),
+        ("cat a.sh | head -n 0 | bash", False),
+        ("cat a.sh | head -c 0 | bash", False),
+        ("cat a.sh | head -n 100 | wc -l | bash -n", False),
+        ("cat a.sh | tail -n 1 | bash -n", False),
         ("cat a.sh | cat > run.sh; bash run.sh", True),
         ("cat a.sh > run.sh | bash", False),
         ("cat a.sh | bash -c true", False),
@@ -103,6 +116,14 @@ def test_quoted_script_path(tmp_path, monkeypatch, tree_sitter, header, later):
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a b.sh", "b.md"])
 
 
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("quoted", [True, False])
+def test_data_heredoc_in_expanding_substitution(tmp_path, monkeypatch, tree_sitter, quoted):
+    delimiter = "'TEXT'" if quoted else "TEXT"
+    command = "cat > a.md <<EOF\n$(cat <<" + delimiter + "\ncat > b.md <<X\nhi\nX\nTEXT\n)\nEOF"
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.md"])
+
+
 def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written):
     if not shutil.which("bash"):
         pytest.skip("Bash is required for the execution oracle")
@@ -123,7 +144,6 @@ def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written):
     # execution separately, then the parser and the actual transcript caller.
     nested = "tracked.md" if "tracked.md" in command else "b.md"
     assert (tmp_path / nested).exists() is (nested in written)
-    assert sorted(shell_parse.bash_heredoc_write_paths(command)) == written
     messages = [
         {
             "type": "assistant",
@@ -134,3 +154,4 @@ def _check_execution(tmp_path, monkeypatch, tree_sitter, command, written):
         }
     ]
     assert sorted(extract_signals_cc(messages)["file_writes"]) == written
+    assert sorted(shell_parse.bash_heredoc_write_paths(command)) == written
