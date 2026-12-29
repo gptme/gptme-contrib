@@ -571,8 +571,15 @@ def _written_script_runs(header: str, later: str) -> bool:
     later = _strip_heredoc_bodies(later)
     if any(_written_script_runs(header, sub) for sub in _command_substitutions(later)):
         return True
+    fed: str | None = None  # What `cat FILE |` hands to the next command
     for segment in _split_shell_segments(later):
         words = _command_words(segment, keep_interpreter=True)
+        piped, fed = fed, words[1] if words[:1] == ["cat"] and len(words) == 2 else None
+        if _shell_reads_stdin(segment):
+            redirect = re.search(r"(?<![<\d])0?<\s*([^\s<>&|;()]+)", segment)
+            script = redirect.group(1).strip("'\"") if redirect else piped
+            if script and os.path.normpath(script) in paths:
+                return True
         if not words:
             continue
         name = words[0].rsplit("/", 1)[-1]
