@@ -3,6 +3,8 @@
 from unittest.mock import patch
 
 import pytest
+from gptme.config import Config
+from gptme.message import Message
 from gptme_consortium.tools import consortium
 from gptme_consortium.tools.consortium import (
     ConsortiumResult,
@@ -369,11 +371,12 @@ class TestConsortiumIntegration:
 def test_missing_api_key_is_not_retried_and_makes_no_consensus():
     """A key that is not set fails at once, and errors are never synthesized."""
 
-    def no_key(model, prompt):
-        raise Exception(f"Failed to query {model}") from KeyError("no key")
+    def no_key(*args, **kwargs):
+        # The error gptme itself raises, so a changed message fails here.
+        Config().get_env_required("CONSORTIUM_TEST_UNSET_API_KEY")
 
     with (
-        patch.object(consortium, "_query_single_model", side_effect=no_key) as query,
+        patch("gptme.llm.reply", side_effect=no_key) as query,
         patch.object(consortium, "_synthesize_consensus") as synthesize,
     ):
         result = consortium.query_consortium(
@@ -386,3 +389,20 @@ def test_missing_api_key_is_not_retried_and_makes_no_consensus():
     assert "Failed to query b/two" in result.consensus
     assert result.confidence == 0.0
     assert result.agreement_score == 0.0
+
+
+def test_key_error_from_a_malformed_response_is_retried():
+    """Only a missing API key ends the retries, not every KeyError."""
+    replies = [KeyError("choices"), Message("assistant", "answer")]
+
+    with (
+        patch("gptme.llm.reply", side_effect=replies) as query,
+        patch.object(consortium.time, "sleep") as sleep,
+    ):
+        response = consortium._retry_with_backoff(
+            lambda: consortium._query_single_model("a/one", "q")
+        )
+
+    assert response == "answer"
+    assert query.call_count == 2
+    sleep.assert_called_once()

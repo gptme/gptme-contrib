@@ -77,6 +77,15 @@ class ConsortiumResult:
     agreement_score: float
 
 
+def _is_missing_api_key(error: BaseException | None) -> bool:
+    """Whether gptme raised this because a provider's API key is not set.
+
+    gptme has no exception type for this: it raises a KeyError that names the
+    environment variable.
+    """
+    return isinstance(error, KeyError) and "environment variable" in str(error).lower()
+
+
 def _retry_with_backoff(
     func,
     max_retries: int = 3,
@@ -105,9 +114,9 @@ def _retry_with_backoff(
         try:
             return func()
         except Exception as e:
-            # gptme raises KeyError for an API key that is not set: waiting
-            # will not set it.
-            if isinstance(e.__cause__, KeyError):
+            # Waiting will not set a missing API key. Any other KeyError, such as
+            # a field missing from a malformed response, may pass on a retry.
+            if _is_missing_api_key(e.__cause__):
                 raise
             last_exception = e
             error_msg = str(e).lower()
