@@ -98,22 +98,10 @@ class IndexEventHandler(FileSystemEventHandler):
 
     def _remove_directory_sources(self, directory: Path, prefix: str) -> None:
         """Scan and remove sources while serialized with timer callbacks."""
-        sources: set[str] = set()
-        page_size = 1000
-        offset = 0
         try:
-            while True:
-                page = self.indexer.collection.get(
-                    include=["metadatas"], limit=page_size, offset=offset
-                )
-                ids = page["ids"] or []
-                for meta in page["metadatas"] or []:
-                    source = str((meta or {}).get("source", ""))
-                    if source.startswith(prefix):
-                        sources.add(source)
-                if len(ids) < page_size:
-                    break
-                offset += len(ids)
+            sources = self.indexer._with_collection_refresh(
+                "directory scan", lambda: self._indexed_sources_under(prefix)
+            )
             if not sources:
                 return
             logger.info(f"Removing {len(sources)} file(s) under deleted directory {directory}")
@@ -122,6 +110,24 @@ class IndexEventHandler(FileSystemEventHandler):
             self.indexer.cache.clear()
         except Exception as e:
             logger.error(f"Error removing directory {directory} from index: {e}", exc_info=True)
+
+    def _indexed_sources_under(self, prefix: str) -> set[str]:
+        """Stored source paths that start with ``prefix``."""
+        sources: set[str] = set()
+        page_size = 1000
+        offset = 0
+        while True:
+            page = self.indexer.collection.get(
+                include=["metadatas"], limit=page_size, offset=offset
+            )
+            ids = page["ids"] or []
+            for meta in page["metadatas"] or []:
+                source = str((meta or {}).get("source", ""))
+                if source.startswith(prefix):
+                    sources.add(source)
+            if len(ids) < page_size:
+                return sources
+            offset += len(ids)
 
     def _should_process(self, path: str, *, check_gitignore: bool = True) -> bool:
         """Check if a file should be processed based on pattern, ignore patterns, and gitignore.
@@ -756,7 +762,12 @@ class FileWatcher:
             for link in path.rglob("*")
             if link.is_symlink() and not os.path.exists(link)
         }
-        metadatas = self.indexer.collection.get(include=["metadatas"])["metadatas"] or []
+        metadatas = (
+            self.indexer._with_collection_refresh(
+                "watch scan", lambda: self.indexer.collection.get(include=["metadatas"])
+            )["metadatas"]
+            or []
+        )
         sources = {
             source for meta in metadatas if meta and isinstance(source := meta.get("source"), str)
         }

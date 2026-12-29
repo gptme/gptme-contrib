@@ -76,3 +76,27 @@ def test_search_propagates_not_found_if_retry_also_fails(
 
     with pytest.raises(NotFoundError, match="still missing"):
         a.search("hello")
+
+
+def test_status_list_and_chunks_recover_after_external_collection_reset(tmp_path: Path) -> None:
+    # The MCP server asks for the status before it indexes, on a cached Indexer.
+    for read in (
+        lambda a: a.get_status()["document_count"],
+        lambda a: len(a.list_documents()),
+        lambda a: len(a.get_document_chunks("2")),
+    ):
+        a, b = _make_pair(tmp_path)
+        b.reset_collection()
+        b.add_documents([Document(content="rebuilt", metadata={"source": "b.md"}, doc_id="2")])
+        assert read(a) == 1
+
+
+def test_refresh_drops_results_cached_from_the_old_collection(tmp_path: Path) -> None:
+    a, b = _make_pair(tmp_path)
+    a.add_documents([Document(content="old", metadata={"source": "a.md"}, doc_id="1")])
+    assert [d.metadata["source"] for d in a.search("same query")[0]] == ["a.md"]
+    b.reset_collection()
+    b.add_documents([Document(content="new", metadata={"source": "b.md"}, doc_id="2")])
+
+    a.get_status()  # notices the stale handle
+    assert [d.metadata["source"] for d in a.search("same query")[0]] == ["b.md"]

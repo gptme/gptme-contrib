@@ -14,8 +14,6 @@ from pathlib import Path
 from threading import RLock, local
 from typing import Any, TypeVar, cast
 
-_T = TypeVar("_T")
-
 import chromadb
 from chromadb import Collection
 from chromadb.api import ClientAPI
@@ -251,6 +249,8 @@ for logger_name in [
 
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 # Patterns always ignored when falling back to .gitignore in a non-git directory.
 # Kept separate from the global/ancestor rules so no negation can re-include them.
@@ -1068,16 +1068,22 @@ class Indexer:
         Use this to recover from a stale Collection object after chromadb
         internally recreated the collection (e.g. during a reset_collection
         call on a concurrent path).  Unlike reset_collection, this never
-        deletes documents — it only refreshes the cached reference.
+        deletes documents — it only refreshes the cached reference. Cached
+        search results came from the old collection, so they are dropped.
         """
         self.collection = self.client.get_collection(
             name=self.collection_name,
             embedding_function=self.embedding_function,
         )
+        self._invalidate_search_cache()
         logger.debug(f"Refreshed collection handle: {self.collection_name}")
 
     def _with_collection_refresh(self, op_name: str, fn: Callable[[], _T]) -> _T:
-        """Run a collection operation, refreshing the handle and retrying once on NotFoundError."""
+        """Run a collection operation, refreshing the handle and retrying once on NotFoundError.
+
+        ``fn`` must read ``self.collection`` when called. A paged read goes in as a
+        whole, so a retry starts again at the first page.
+        """
         try:
             return fn()
         except NotFoundError:
@@ -1769,42 +1775,9 @@ class Indexer:
         # higher-ranked ones outside.
         if path_filters or paths:
             logger.debug(f"Filtering with paths {paths} and patterns {path_filters}")
-            # Like list_documents(), bound each read to avoid SQLite's variable
-            # limit. Only metadata is needed, not the indexed document contents.
-            page_size = 1000
-            offset = 0
-            matching_sources: set[str] = set()
-            refreshed_for_filter = False
-            while True:
-                try:
-                    page = self.collection.get(
-                        limit=page_size, offset=offset, include=["metadatas"]
-                    )
-                except NotFoundError:
-                    if refreshed_for_filter:
-                        raise
-                    logger.debug("Collection handle stale on path filter; refreshing and retrying")
-                    self._refresh_collection()
-                    refreshed_for_filter = True
-                    offset = 0
-                    matching_sources.clear()
-                    continue
-                for meta in page["metadatas"] or []:
-                    if not meta or "source" not in meta:
-                        continue
-
-                    # Create a dummy document for path matching
-                    doc = Document(content="", metadata=dict(meta), doc_id="temp")
-
-                    # Chroma compares exact strings; retain the stored spelling
-                    # even though _matches_paths normalizes it through Path.
-                    if self._matches_paths(doc, paths=paths, path_filters=path_filters):
-                        matching_sources.add(str(meta["source"]))
-
-                page_count = len(page["ids"] or [])
-                if page_count < page_size:
-                    break
-                offset += page_count
+            matching_sources = self._with_collection_refresh(
+                "path filter", lambda: self._sources_matching(paths, path_filters)
+            )
 
             if matching_sources:
                 logger.debug(f"Found {len(matching_sources)} matching files")
@@ -1959,6 +1932,34 @@ class Indexer:
 
         return documents, distances, explanations
 
+    def _sources_matching(
+        self, paths: list[Path] | None, path_filters: tuple[str, ...] | None
+    ) -> set[str]:
+        """Stored source paths that match ``paths`` and ``path_filters``."""
+        # Like list_documents(), bound each read to avoid SQLite's variable
+        # limit. Only metadata is needed, not the indexed document contents.
+        page_size = 1000
+        offset = 0
+        matching_sources = set()
+        while True:
+            page = self.collection.get(limit=page_size, offset=offset, include=["metadatas"])
+            for meta in page["metadatas"] or []:
+                if not meta or "source" not in meta:
+                    continue
+
+                # Create a dummy document for path matching
+                doc = Document(content="", metadata=dict(meta), doc_id="temp")
+
+                # Chroma compares exact strings; retain the stored spelling
+                # even though _matches_paths normalizes it through Path.
+                if self._matches_paths(doc, paths=paths, path_filters=path_filters):
+                    matching_sources.add(str(meta["source"]))
+
+            page_count = len(page["ids"] or [])
+            if page_count < page_size:
+                return matching_sources
+            offset += page_count
+
     def list_documents(self, group_by_source: bool = True) -> list[Document]:
         """List all documents in the index.
 
@@ -1968,6 +1969,9 @@ class Indexer:
         Returns:
             List of documents
         """
+        return self._with_collection_refresh("list", lambda: self._list_documents(group_by_source))
+
+    def _list_documents(self, group_by_source: bool) -> list[Document]:
         # Chroma's unbounded get() can exceed SQLite's variable limit on large
         # collections. Read bounded pages instead; callers still receive the
         # complete list.
@@ -2034,6 +2038,11 @@ class Indexer:
         Returns:
             List of document chunks, ordered by chunk index
         """
+        return self._with_collection_refresh(
+            "chunk read", lambda: self._get_document_chunks(base_doc_id)
+        )
+
+    def _get_document_chunks(self, base_doc_id: str) -> list[Document]:
         # Hold the lock across the id scan and the reads, so a concurrent write
         # cannot shift the scan offsets or delete a chunk in between — either
         # would make reconstruct_document return truncated content.
@@ -2246,7 +2255,7 @@ class Indexer:
                 - config: Basic configuration information
         """
         # Get all documents to analyze
-        results = self.collection.get()
+        results = self._with_collection_refresh("status", lambda: self.collection.get())
         result_ids = results["ids"] or []
         result_metas = results["metadatas"] or []
 
