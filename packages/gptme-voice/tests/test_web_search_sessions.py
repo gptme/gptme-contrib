@@ -511,6 +511,37 @@ def test_accepted_prewarm_consumes_the_resume_record(
     assert "Hello again" in configs[0].instructions
 
 
+def test_failed_resume_consume_still_closes_the_claimed_prewarm(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Once claimed, only the stream handler can close the provider session."""
+    monkeypatch.setenv("GPTME_VOICE_RAG", "0")
+    monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
+    _hermetic_web_search_config(monkeypatch, enabled=False)
+    _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
+    closed: list = []
+
+    async def exercise() -> None:
+        server = VoiceServer(workspace=str(tmp_path))
+        monkeypatch.setattr(server, "_on_call_end", AsyncMock())
+        prepared = _FakeRealtimeClient()
+        server._prewarm_sessions["+15551212"] = (prepared, time.monotonic())
+        monkeypatch.setattr(
+            server,
+            "_consume_recent_call",
+            AsyncMock(side_effect=FileNotFoundError("systemctl")),
+        )
+
+        async def disconnect(client) -> None:
+            closed.append(client)
+
+        monkeypatch.setattr(server, "_disconnect_realtime_client", disconnect)
+        await server.handle_twilio_websocket(_twilio_start_without_grant())
+        assert closed == [prepared]
+
+    asyncio.run(exercise())
+
+
 def test_prewarm_offers_web_search_only_when_asked(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

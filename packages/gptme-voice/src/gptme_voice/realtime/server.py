@@ -3229,10 +3229,12 @@ class VoiceServer:
                         prewarm_client = None
 
                     if prewarm_client is not None:
+                        # Assign first: if consuming fails, teardown must still
+                        # close this session, which nothing else tracks now.
+                        realtime_client = prewarm_client
                         # The pre-warm only peeked at the resume record its
                         # prompt was built from. It is in use now: consume it.
                         await self._consume_recent_call(from_number)
-                        realtime_client = prewarm_client
                         realtime_client.on_audio = on_audio
                         realtime_client.on_ai_transcript = on_ai_transcript
                         realtime_client.on_user_transcript = on_user_transcript
