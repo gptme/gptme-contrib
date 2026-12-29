@@ -118,7 +118,8 @@ async def test_a_raising_backend_never_logs_or_returns_the_query(
 async def test_gptme_search_itself_never_logs_the_query(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The real ``search()`` logs the query, and a failure logs the search URL."""
+    """Neither gptme's ``search()`` nor a library below it may log the query."""
+    import logging
     from urllib.parse import quote_plus
 
     from gptme.tools import browser
@@ -128,6 +129,8 @@ async def test_gptme_search_itself_never_logs_the_query(
 
     def failing_engine(query: str, engine: str) -> str:
         reached.append(engine)
+        for name in ("gptme.tools._browser_perplexity", "httpx"):
+            logging.getLogger(name).warning("request for %s", query)
         raise RuntimeError(f"lynx --dump https://ddg.example/?q={quote_plus(query)}")
 
     monkeypatch.setattr(

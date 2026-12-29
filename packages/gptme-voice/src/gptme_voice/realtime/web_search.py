@@ -63,8 +63,7 @@ def _drop_worker_records(record: logging.LogRecord) -> bool:
 
     gptme's ``search()`` logs the query itself, and on failure a traceback whose
     message holds the search URL. ``run_web_search`` logs the backend, the
-    status and the failure reason with the query removed, so nothing is lost.
-    Other users of gptme's browser tool in this process keep their log lines.
+    status and the failure reason with the query removed.
     """
     return record.threadName != _WORKER_THREAD_NAME
 
@@ -266,10 +265,12 @@ def _split_sources(text: str) -> tuple[str, list[str] | str]:
 def _search_sync(query: str, backend: str) -> str:
     # Imported lazily: gptme's browser tool is heavy and is only needed on a
     # call that actually searches.
-    from gptme.tools.browser import logger as browser_logger
     from gptme.tools.browser import search
 
-    browser_logger.addFilter(_drop_worker_records)  # adding it again is a no-op
+    # On the handlers, not on one logger: a logger's filter does not see what the
+    # backend modules and the HTTP client log. Adding it again is a no-op.
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(_drop_worker_records)
     return search(query, engine=backend)  # type: ignore[arg-type]
 
 
