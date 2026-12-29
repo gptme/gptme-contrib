@@ -103,3 +103,13 @@ def test_context_assembly_all_components(assembler, test_docs):
     assert query in context.content
     for doc in test_docs:
         assert doc.content in context.content
+
+
+def test_duplicate_without_source_is_skipped(assembler):
+    docs = [Document(content="hello world", metadata={}) for _ in range(2)]
+    assert len(assembler.assemble_context(docs).documents) == 1
+
+
+def test_special_token_text_is_assembled(assembler):
+    doc = Document(content="stops at <|endoftext|>", metadata={"source": "tokens.md"})
+    assert "<|endoftext|>" in assembler.assemble_context([doc], user_query="<|endoftext|>?").content

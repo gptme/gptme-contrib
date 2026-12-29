@@ -9,6 +9,21 @@ import tiktoken
 logger = logging.getLogger(__name__)
 
 
+def check_chunk_config(chunk_size: int, chunk_overlap: int) -> None:
+    """Raise ValueError unless ``0 <= chunk_overlap < chunk_size``.
+
+    A negative overlap would skip text between chunks.
+    """
+    if chunk_size <= 0:
+        raise ValueError(f"Chunk size must be positive (got {chunk_size})")
+    if chunk_overlap < 0:
+        raise ValueError(f"Chunk overlap must not be negative (got {chunk_overlap})")
+    if chunk_overlap >= chunk_size:
+        raise ValueError(
+            f"Chunk overlap must be less than chunk size (got overlap {chunk_overlap}, size {chunk_size})"
+        )
+
+
 class DocumentProcessor:
     """Process documents in a streaming fashion to manage memory efficiently."""
 
@@ -50,12 +65,14 @@ class DocumentProcessor:
         if not text.strip():
             return
 
-        try:
-            # Encode text to tokens
-            tokens = self.encoding.encode(text)
+        # Outside the try: a bad configuration is the caller's error, not a
+        # reason to fall back to one chunk holding the whole text.
+        check_chunk_config(self.chunk_size, self.chunk_overlap)
 
-            # Validate chunk settings (raises on overlap >= size).
-            self.estimate_chunks(len(tokens))
+        try:
+            # Encode text to tokens. Special tokens such as "<|endoftext|>" are
+            # ordinary text in a document; by default tiktoken raises on them.
+            tokens = self.encoding.encode(text, disallowed_special=())
 
             # If text is short enough, yield as single chunk
             if len(tokens) <= self.chunk_size:
@@ -242,7 +259,7 @@ class DocumentProcessor:
         Returns:
             Estimated number of tokens
         """
-        return len(self.encoding.encode(text))
+        return len(self.encoding.encode(text, disallowed_special=()))
 
     def estimate_chunks(self, token_count: int) -> int:
         """Estimate the number of chunks for a given token count.
@@ -253,8 +270,7 @@ class DocumentProcessor:
         Returns:
             Estimated number of chunks
         """
-        if self.chunk_overlap >= self.chunk_size:
-            raise ValueError("Chunk overlap must be less than chunk size")
+        check_chunk_config(self.chunk_size, self.chunk_overlap)
 
         effective_chunk_size = self.chunk_size - self.chunk_overlap
         chunks = (token_count + effective_chunk_size - 1) // effective_chunk_size

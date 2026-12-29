@@ -27,7 +27,7 @@ class ContextAssembler:
 
     def count_tokens(self, text: str) -> int:
         """Count the number of tokens in a text."""
-        return len(self.tokenizer.encode(text))
+        return len(self.tokenizer.encode(text, disallowed_special=()))
 
     def _format_document(self, doc: Document) -> str:
         """Format a document for inclusion in the context window."""
@@ -71,7 +71,7 @@ class ContextAssembler:
 
             # check if document content is duplicate (O(1) lookup instead of O(n))
             if doc.content in seen_contents:
-                logger.warning(f"Duplicate document found: {doc.metadata['source']}")
+                logger.warning(f"Duplicate document found: {doc.metadata.get('source', 'unknown')}")
                 continue
 
             if total_tokens + doc_tokens > self.max_tokens:
