@@ -386,3 +386,32 @@ def test_dot_timeline_keeps_axis_anchors_over_colliding_edges() -> None:
     html = c.dot_timeline("t", [{"name": "a", "age_days": 2}], warn_days=0.1)
     labels = [lab for _, lab in _tick_labels(html)]
     assert "now" in labels and "0.1d" not in labels
+
+
+def test_line_chart_draws_targets_dashed_under_the_lines() -> None:
+    html = c.line_chart(
+        "t",
+        ["a", "b", "c", "d"],
+        [("one", [1, 2, 3, 4]), ("two", [4, 3, 2, 1])],
+        unit="%",
+        targets={"two": [(50, "even"), (60, "even"), None, (90, "<burn>")]},
+    )
+    target = re.search(r'<path class="viz-target" d="([^"]+)"[^>]*>', html)
+    assert target is not None
+    assert "stroke-dasharray" in target.group(0)
+    assert 'stroke="var(--s2)"' in target.group(0)  # the colour of "two"
+    assert target.group(1).count("M") == 2  # a gap, not a line across it
+    ys = [float(v) for v in re.findall(r",(-?\d+\.\d)", target.group(1))]
+    assert min(ys) >= 0  # the axis covers the target as well
+    assert target.start() < html.index('stroke-width="2"')  # drawn first
+    assert "4%  two  (target 50%, even)" in html
+    assert "<burn>" not in html and "burn" in html
+    assert "<th>two target</th>" in html and "<th>one target</th>" not in html
+
+
+def test_line_chart_without_usable_targets_is_unchanged() -> None:
+    args = ("t", ["a", "b"], [("s", [1, 2])])
+    plain = c.line_chart(*args)
+    assert c.line_chart(*args, targets={}) == plain
+    assert c.line_chart(*args, targets={"other": [(9, "x")]}) == plain
+    assert c.line_chart(*args, targets={"s": [None, (float("nan"), "x")]}) == plain
