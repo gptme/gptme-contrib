@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Claude Code PreToolUse hook: deny searches that walk the whole disk or home folder.
+
+``find / -name x`` reads every directory on the machine to answer a question
+that a narrower lookup answers in a second. It usually outlives the tool call,
+moves to the background and keeps loading the disk after the agent has moved on.
+
+Denied when the search starts at ``/``, ``/Users``, ``/home`` or a home folder
+(also as ``.`` after ``cd ~``, inside ``ssh host '...'`` and ``bash -c '...'``):
+
+* ``find``, ``fd``, ``tree`` and ``rg`` without a depth limit of 3 or less
+* ``grep -r`` and ``ls -R``
+* ``du``, unless it runs under ``timeout`` with 30 seconds or less: finding out
+  what fills a disk is a real need, and it has no index to ask
+
+Allowed: the same commands on any folder below that. It guards against a habit,
+not a determined bypass, and fails open on anything it cannot parse.
+
+The matcher, :func:`detect`, is a pure function, so other runtimes can reuse it.
+
+Wire it in ``~/.claude/settings.json``::
+
+    {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
+      "command": "python3 /path/to/gptme-contrib/scripts/claude-code-hooks/wide-search-guard.py"}]}]}}
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import posixpath
+import re
+import shlex
+import sys
+from typing import Any, Iterator
+
+MAX_DEPTH = 3
+MAX_DU_SECONDS = 30
+_BROAD = frozenset({"/", "/System/Volumes/Data", "/Users", "/home", "/root"})
+_HOME_RE = re.compile(r"/(?:Users|home)/[^/]+")
+_REMOTE_HOME = "/root"  # stands for the unknown home folder behind ssh
+
+REASON = (
+    "Blocked: `{cmd}` walks {root}, which takes minutes and loads the disk. Use a lookup that knows where to look:\n"
+    "- file in a repo: `git ls-files '*name*'`, `git grep pattern`\n"
+    "- file elsewhere: name the one to three folders it is likely in, e.g. `fd name ~/code ~/Downloads`, "
+    f"or list the top levels first (`find ~ -maxdepth 2`; up to {MAX_DEPTH} is allowed)\n"
+    "- program or package file: `command -v`, `brew list`, `dpkg -L`, `pip show -f`\n"
+    "- anything by name on Linux: `plocate name`, if installed\n"
+    f"- disk use: `df -h`, `du` on a named folder, or `timeout {MAX_DU_SECONDS} du ...`\n"
+    "- other hard links to a file: nothing indexes them; check likely folders, or do without\n"
+    "If none of these fit, first ask whether the answer is needed; then ask the user where to look. "
+    "Do not retry the same search in another form."
+)
+
+# Options that take a separate argument, per program.
+_VALUES: dict[str, frozenset[str]] = {
+    "grep": frozenset(
+        "-e -f -m -A -B -C -d -D --regexp --file --max-count --include --exclude --exclude-dir "
+        "--after-context --before-context --context".split()
+    ),
+    "rg": frozenset(
+        "-e -f -g -t -T -m -A -B -C -j -M -d -r -E --regexp --file --glob --iglob --type --type-not "
+        "--max-count --after-context --before-context --context --threads --max-columns --max-depth "
+        "--replace --encoding --sort --sortr --max-filesize --ignore-file".split()
+    ),
+    "fd": frozenset(
+        "-t -e -E -S -d -c -j -o --type --extension --exclude --size --max-depth --min-depth "
+        "--exact-depth --color --threads --owner --max-results --changed-within --changed-before "
+        "--ignore-file --search-path --base-directory --format".split()
+    ),
+    "du": frozenset(
+        "-d -t -B -I --max-depth --threshold --block-size --exclude".split()
+    ),
+    "ls": frozenset("-I -w -T --ignore --width".split()),
+    "tree": frozenset("-L -I -P -o --filelimit".split()),
+    "ssh": frozenset(
+        "-b -c -D -E -e -F -I -i -J -L -l -m -O -o -p -Q -R -S -W -w".split()
+    ),
+}
+_DEPTH = {
+    "rg": ("-d", "--max-depth"),
+    "fd": ("-d", "--max-depth", "--exact-depth"),
+    "tree": ("-L",),
+}
+_NAMES = {
+    "gfind": "find",
+    "fdfind": "fd",
+    "gdu": "du",
+    "gls": "ls",
+    "egrep": "grep",
+    "fgrep": "grep",
+    "ggrep": "grep",
+}
+_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
+# Programs that run the rest as a command: options with an argument, positionals before it.
+_WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
+    "sudo": (frozenset({"-u", "-g", "-h", "-p", "--user", "--group"}), 0),
+    "env": (frozenset({"-u", "--unset", "-C", "--chdir"}), 0),
+    "timeout": (frozenset({"-s", "-k", "--signal", "--kill-after"}), 1),
+    "gtimeout": (frozenset({"-s", "-k", "--signal", "--kill-after"}), 1),
+    "nice": (frozenset({"-n", "--adjustment"}), 0),
+    "ionice": (frozenset({"-c", "-n", "--class", "--classdata"}), 0),
+    "caffeinate": (frozenset({"-t", "-w"}), 0),
+    "stdbuf": (frozenset({"-i", "-o", "-e"}), 0),
+    "time": (frozenset({"-f", "-o"}), 0),
+    "nohup": (frozenset(), 0),
+    "command": (frozenset(), 0),
+    "exec": (frozenset({"-a"}), 0),
+}
+_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "{"})
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_BREAKS = ";&|()`"  # what ends a simple command
+_REDIRECT_RE = re.compile(r"^\d*(?:>>?|<)")
+_HEREDOC_RE = re.compile(
+    r"^(?P<head>.*<<-?\s*(?P<q>['\"]?)(?P<end>\w+)(?P=q).*)\n(?:.*\n)*?\s*(?P=end)$",
+    re.M,
+)
+_RUNS_BODY_RE = re.compile(r"(?:^|[\s|;&(/])(?:bash|sh|zsh|dash|ksh|fish|ssh)(?=\s|$)")
+_SECONDS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def _simple_commands(command: str) -> Iterator[tuple[bool, list[str]]]:
+    """(reads a pipe, words) of each simple command. Raises ValueError on unbalanced quotes."""
+    text = _HEREDOC_RE.sub(
+        lambda m: m[0] if _RUNS_BODY_RE.search(m["head"]) else m["head"], command
+    )
+    text = re.sub(r"^\s*#.*$", "", text.replace("\\\n", " "), flags=re.M)
+    lexer = shlex.shlex(
+        text.replace("\n", " ; "), posix=True, punctuation_chars=_BREAKS
+    )
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    words: list[str] = []
+    piped = False
+    for token in lexer:
+        if token and set(token) <= set(_BREAKS):
+            if words:
+                yield piped, words
+            words, piped = [], token in ("|", "|&")
+        else:
+            words.append(token)
+    if words:
+        yield piped, words
+
+
+def _unwrap(words: list[str]) -> tuple[list[str], float | None]:
+    """The command behind keywords, assignments and wrappers, and its ``timeout`` in seconds."""
+    args, limit = list(words), None
+    while args:
+        head = posixpath.basename(args[0])
+        if args[0] in _KEYWORDS or _ASSIGNMENT_RE.match(args[0]):
+            args.pop(0)
+            continue
+        if head not in _WRAPPERS:
+            break
+        with_value, positionals = _WRAPPERS[head]
+        args.pop(0)
+        while args and args[0].startswith("-"):
+            if args.pop(0) in with_value and args:
+                args.pop(0)
+        for _ in range(min(positionals, len(args))):
+            m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", args.pop(0))
+            limit = float(m[1]) * _SECONDS[m[2]] if m else None
+    return args, limit
+
+
+def _without_redirects(args: list[str]) -> list[str]:
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif m := _REDIRECT_RE.match(a):
+            skip = m.end() == len(a)
+        else:
+            out.append(a)
+    return out
+
+
+def _resolve(path: str, cwd: str | None, home: str) -> str | None:
+    """Absolute folder a path argument starts from, or None when it isn't known."""
+    path = re.sub(r"^(?:~|\$HOME|\$\{HOME\})(?=/|$)", home, path)
+    path = re.sub(r"(?:^|(?<=/))\*{1,2}$", "", path) or (
+        "/" if path.startswith("/") else "."
+    )
+    if "$" in path or "`" in path or (not path.startswith("/") and cwd is None):
+        return None
+    return "/" + posixpath.normpath(posixpath.join(cwd or "/", path)).lstrip("/")
+
+
+def _is_broad(path: str | None, home: str) -> bool:
+    return path is not None and (
+        path in _BROAD or path == home or bool(_HOME_RE.fullmatch(path))
+    )
+
+
+def _options(prog: str, args: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
+    """Positional arguments, and options with their values ("" when they take none)."""
+    positional: list[str] = []
+    options: list[tuple[str, str]] = []
+    takes = _VALUES[prog]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            positional += args[i:]
+            break
+        if a.startswith("--"):
+            name, eq, value = a.partition("=")
+            if not eq and name in takes and i < len(args):
+                value = args[i]
+                i += 1
+            options.append((name, value))
+        elif a.startswith("-") and len(a) > 1:
+            if prog == "fd" and a in ("-x", "-X"):
+                break  # the rest is the command to run
+            for j, ch in enumerate(a[1:], start=1):
+                if f"-{ch}" in takes:
+                    value = a[j + 1 :]
+                    if not value and i < len(args):
+                        value = args[i]
+                        i += 1
+                    options.append((f"-{ch}", value))
+                    break
+                options.append((f"-{ch}", ""))
+        else:
+            positional.append(a)
+    return positional, options
+
+
+def _shallow(values: list[str]) -> bool:
+    return any(v.isdigit() and int(v) <= MAX_DEPTH for v in values)
+
+
+def _roots(prog: str, args: list[str], piped: bool) -> list[str]:
+    """Where an unlimited recursive search starts; empty when it is not one."""
+    if prog == "find":
+        while args and re.fullmatch(r"-(?:[HLPEXxds]+|O\d?)", args[0]):
+            args = args[1:]
+        end = next(
+            (i for i, a in enumerate(args) if a[0:1] in ("-", "(", "!")), len(args)
+        )
+        depth = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-maxdepth"]
+        return [] if _shallow(depth) else args[:end] or ["."]
+
+    positional, options = _options(prog, args)
+    names = {name for name, _ in options}
+    if _shallow([v for name, v in options if name in _DEPTH.get(prog, ())]):
+        return []
+    if prog == "ls":
+        return (positional or ["."]) if names & {"-R", "--recursive"} else []
+    if prog in ("du", "tree"):
+        return positional or ["."]
+    if prog == "fd":
+        named = [
+            v for name, v in options if name in ("--search-path", "--base-directory")
+        ]
+        return named or positional[1:] or ["."]
+    if prog == "grep" and not (
+        names & {"-r", "-R", "--recursive", "--dereference-recursive"}
+        or ("-d", "recurse") in options
+    ):
+        return []
+    if not names & {"-e", "-f", "--regexp", "--file", "--files"}:
+        positional = positional[1:]  # the pattern
+    if prog == "rg" and piped and not positional:
+        return []  # searches the pipe
+    return positional or ["."]
+
+
+def _find_wide(
+    command: str, cwd: str | None, home: str, level: int = 0
+) -> tuple[str, str] | None:
+    """(command, folder) of the first search that is too wide."""
+    if level > 3:
+        return None
+    for piped, words in _simple_commands(command):
+        for word in words:  # "$(find / ...)" inside a quoted word
+            for inner in re.findall(r"\$\(([^()]*)\)", word):
+                if hit := _find_wide(inner, cwd, home, level + 1):
+                    return hit
+        args, limit = _unwrap(words)
+        args = _without_redirects(args)
+        if not args:
+            continue
+        head = posixpath.basename(args[0])
+        prog, rest = _NAMES.get(head, head), args[1:]
+        if prog == "cd":
+            where = [a for a in rest if not a.startswith("-") or a == "-"]
+            cwd = (
+                None
+                if where == ["-"]
+                else _resolve(where[0] if where else "~", cwd, home)
+            )
+        elif prog in _SHELLS:
+            at = next(
+                (i for i, a in enumerate(rest) if re.fullmatch(r"-[a-z]*c", a)), None
+            )
+            if at is not None and at + 1 < len(rest):
+                if hit := _find_wide(rest[at + 1], cwd, home, level + 1):
+                    return hit
+        elif prog == "ssh":
+            i = 0
+            while i < len(rest) and rest[i].startswith("-"):
+                i += 2 if rest[i] in _VALUES["ssh"] else 1
+            remote = " ".join(rest[i + 1 :])
+            if hit := _find_wide(remote, _REMOTE_HOME, _REMOTE_HOME, level + 1):
+                return hit
+        elif prog == "find" or (prog in _VALUES and prog != "ssh"):
+            if prog == "du" and limit is not None and limit <= MAX_DU_SECONDS:
+                continue
+            for root in _roots(prog, rest, piped):
+                if _is_broad(_resolve(root, cwd, home), home):
+                    return " ".join(args)[
+                        :80
+                    ], "the home folder" if root != "/" else "the whole disk"
+    return None
+
+
+def detect(command: str, cwd: str | None = None, home: str | None = None) -> str | None:
+    """Return a deny reason if *command* searches the whole disk or a home folder."""
+    home = posixpath.normpath(home or os.path.expanduser("~"))
+    try:
+        hit = _find_wide(command, cwd, home)
+    except ValueError:
+        return None  # unbalanced quotes: not ours to judge
+    return REASON.format(cmd=hit[0], root=hit[1]) if hit else None
+
+
+def check(payload: dict[str, Any]) -> dict[str, Any] | None:
+    if payload.get("tool_name") != "Bash":
+        return None
+    tool_input = payload.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str):
+        return None
+    cwd = payload.get("cwd")
+    reason = detect(command, cwd if isinstance(cwd, str) else None)
+    if reason is None:
+        return None
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
+def main() -> int:
+    try:
+        payload = json.load(sys.stdin)
+        result = check(payload) if isinstance(payload, dict) else None
+    except Exception:
+        return 0  # never break the Bash tool
+    if result is not None:
+        json.dump(result, sys.stdout)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

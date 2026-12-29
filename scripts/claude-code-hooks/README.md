@@ -344,6 +344,28 @@ fallback, so `2>/dev/null` does not open a hole.
 
 `detect(command)` is a pure function, so other runtimes can reuse it.
 
+## `wide-search-guard.py` — Deny searches of the whole disk or home folder
+
+A PreToolUse hook for the Bash tool. `find / -name x` reads every folder on the
+machine, often outlives the tool call, and keeps loading the disk in the
+background, while a narrower lookup answers the same question in a second.
+
+Denied when the search starts at `/`, `/Users`, `/home` or a home folder (also
+as `.` after `cd ~`, or inside `ssh host '...'` and `bash -c '...'`): `find`,
+`fd`, `rg` and `tree` without a depth limit of 3 or less, `grep -r`, `ls -R`, and
+`du` unless it runs under `timeout 30` or shorter. The same commands on any
+folder below that are allowed. The reason names the lookup to use instead.
+Commands it cannot parse pass.
+
+```json
+{"matcher": "Bash", "hooks": [{"type": "command",
+  "command": "python3 /path/to/gptme-contrib/scripts/claude-code-hooks/wide-search-guard.py"}]}
+```
+
+To see whether it helps, compare `slow_searches` from
+`gptme_session_records.behavior_counters` before and after the day it was wired
+in. `detect(command, cwd, home)` is a pure function, so other runtimes can reuse it.
+
 ## `gh-body-quoting-guard.py` — Deny gh text that shell quoting would expand
 
 A PreToolUse hook for the Bash tool. A gh text argument is built by the shell,
