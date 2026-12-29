@@ -164,3 +164,26 @@ def test_rebuild_between_model_check_and_retry_cannot_mix_vectors(
     with pytest.raises(NotFoundError):
         a.add_document(Document(content="must not mix", metadata={"source": "c.md"}, doc_id="3"))
     assert rebuilt[0].count() == 0
+
+
+@pytest.mark.parametrize("filter_kind", ["patterns", "paths"])
+def test_query_refresh_recomputes_source_filter_after_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filter_kind: str
+) -> None:
+    a, b = _make_pair(tmp_path)
+    a.add_document(Document(content="old", metadata={"source": str(tmp_path / "a.md")}, doc_id="1"))
+    query = a.collection.query
+
+    def rebuild_before_query(**kwargs):
+        # The source scan has already selected a.md. The retry must select
+        # b.md from the rebuilt collection, rather than reusing that clause.
+        b.reset_collection()
+        b.add_document(
+            Document(content="new", metadata={"source": str(tmp_path / "b.md")}, doc_id="2")
+        )
+        return query(**kwargs)
+
+    monkeypatch.setattr(a.collection, "query", rebuild_before_query)
+    filters = {"path_filters": ("*.md",)} if filter_kind == "patterns" else {"paths": [tmp_path]}
+    docs, _, _ = a.search("new", **filters)
+    assert [doc.metadata["source"] for doc in docs] == [str(tmp_path / "b.md")]

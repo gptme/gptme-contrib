@@ -17,6 +17,7 @@ from typing import Any, TypeVar, cast
 import chromadb
 from chromadb import Collection
 from chromadb.api import ClientAPI
+from chromadb.api.types import QueryResult
 from chromadb.config import Settings
 from chromadb.errors import NotFoundError
 from pathspec import GitIgnoreSpec
@@ -1769,57 +1770,57 @@ class Indexer:
         # Get more results than needed to allow for filtering
         query_n_results = n_results * 3 if group_chunks else n_results
 
-        # Prepare where clause
-        search_where = where.copy() if where else {}
+        def query_collection() -> QueryResult | None:
+            # Prepare the filter and query together: after a rebuild the old
+            # collection's matching sources must not constrain the new query.
+            search_where = where.copy() if where else {}
 
-        # Pre-filter documents based on all paths and patterns, so the top-k
-        # query runs inside them instead of losing their documents to
-        # higher-ranked ones outside.
-        if path_filters or paths:
-            logger.debug(f"Filtering with paths {paths} and patterns {path_filters}")
-            matching_sources = self._with_collection_refresh(
-                "path filter", lambda: self._sources_matching(paths, path_filters)
-            )
+            # Pre-filter documents based on all paths and patterns, so the top-k
+            # query runs inside them instead of losing their documents to
+            # higher-ranked ones outside.
+            if path_filters or paths:
+                logger.debug(f"Filtering with paths {paths} and patterns {path_filters}")
+                matching_sources = self._sources_matching(paths, path_filters)
+                if matching_sources:
+                    logger.debug(f"Found {len(matching_sources)} matching files")
+                    source_clause = {"source": {"$in": list(matching_sources)}}
+                    search_where = (
+                        {"$and": [search_where, source_clause]} if search_where else source_clause
+                    )
+                else:
+                    logger.debug("No files matched the filter patterns")
+                    return None
 
-            if matching_sources:
-                logger.debug(f"Found {len(matching_sources)} matching files")
-                source_clause = {"source": {"$in": list(matching_sources)}}
-                search_where = (
-                    {"$and": [search_where, source_clause]} if search_where else source_clause
-                )
+            # Query the collection.
+            # Always embed via self.embedding_function when available so the query
+            # dimension matches the stored vectors even when the collection handle
+            # was loaded without an embedding function (e.g. the auto-detect path
+            # loads via get_collection() with no ef to avoid chromadb conflicts;
+            # falling back to query_texts in that case lets chromadb use its default
+            # 384-dim MiniLM, which mismatches 768-dim ModernBERT stored vectors).
+            #
+            # When _stored_model_name is set, embedding_function is None because the
+            # stored model could not be re-loaded (missing API key / weights).  In
+            # that case we must NOT fall through to query_texts: ChromaDB would embed
+            # with its default MiniLM (384-dim) against stored vectors of a different
+            # dimension (e.g. 3072 for OpenRouter or 768 for sentence-transformers),
+            # producing a cryptic dimension-mismatch error.  Raise early with a clear
+            # message instead.
+            if self.embedding_function is not None:
+                query_input: dict[str, Any] = {"query_embeddings": self.embedding_function([query])}
+            elif self._stored_model_name is not None:
+                raise self._model_not_loaded("Cannot search")
             else:
-                logger.debug("No files matched the filter patterns")
-                return [], [], [] if explain else None
-
-        # Query the collection.
-        # Always embed via self.embedding_function when available so the query
-        # dimension matches the stored vectors even when the collection handle
-        # was loaded without an embedding function (e.g. the auto-detect path
-        # loads via get_collection() with no ef to avoid chromadb conflicts;
-        # falling back to query_texts in that case lets chromadb use its default
-        # 384-dim MiniLM, which mismatches 768-dim ModernBERT stored vectors).
-        #
-        # When _stored_model_name is set, embedding_function is None because the
-        # stored model could not be re-loaded (missing API key / weights).  In
-        # that case we must NOT fall through to query_texts: ChromaDB would embed
-        # with its default MiniLM (384-dim) against stored vectors of a different
-        # dimension (e.g. 3072 for OpenRouter or 768 for sentence-transformers),
-        # producing a cryptic dimension-mismatch error.  Raise early with a clear
-        # message instead.
-        if self.embedding_function is not None:
-            query_input: dict[str, Any] = {"query_embeddings": self.embedding_function([query])}
-        elif self._stored_model_name is not None:
-            raise self._model_not_loaded("Cannot search")
-        else:
-            query_input = {"query_texts": [query]}
-        results = self._with_collection_refresh(
-            "query",
-            lambda: self.collection.query(
+                query_input = {"query_texts": [query]}
+            return self.collection.query(
                 **query_input,
                 n_results=query_n_results,
                 where=search_where or None,  # chromadb 1.x rejects empty dict
-            ),
-        )
+            )
+
+        results = self._with_collection_refresh("query", query_collection)
+        if results is None:
+            return [], [], [] if explain else None
 
         result_ids = results["ids"] or [[]]
         result_docs = results["documents"] or [[]]
