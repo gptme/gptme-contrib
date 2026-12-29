@@ -409,6 +409,94 @@ def test_steps_split_only_on_unquoted_separators() -> None:
     ]
 
 
+def test_steps_do_not_merge_across_apostrophe_in_comment(tmp_path: Path) -> None:
+    # An apostrophe inside a '#' comment does not open a string, so adjacent
+    # printing steps must stay separate from the commit step (#3689).
+    command = "cat old.log # don't\ngit commit -m 'fix: y'\ncat x"
+    assert _steps(command) == [
+        "cat old.log # don't",
+        "git commit -m 'fix: y'",
+        "cat x",
+    ]
+    result = _extract(
+        tmp_path,
+        command,
+        "[main abc1234] fix: y\r\n",
+        code=1,
+    )
+    assert result["git_commits"] == []
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        "${#files[@]}",
+        "$#",
+        "a#b",
+        "a\\ #b",
+        "a\\\n#b",
+        "'#'",
+        '"# x"',
+        "$(printf x)#suffix",
+        "<(printf x)#suffix",
+        "$((1 + 2))#suffix",
+    ],
+)
+def test_steps_split_after_a_hash_that_is_not_a_comment(word: str) -> None:
+    command = f"echo {word}; git commit -m 'fix: y'; cat x"
+    assert _steps(command) == [f"echo {word}", " git commit -m 'fix: y'", " cat x"]
+
+
+@pytest.mark.parametrize("word", ["$(printf x)#suffix", "<(printf x)#suffix", "$((1 + 2))#suffix"])
+def test_hash_attached_to_substitution_does_not_hide_a_failed_cat(
+    tmp_path: Path, word: str
+) -> None:
+    command = f"cat old.log {word} && git commit -m 'fix: y'"
+    result = _extract(tmp_path, command, "[main abc1234] fix: y\r\n", code=1)
+    assert result["git_commits"] == []
+    assert _steps(command) == [f"cat old.log {word} ", " git commit -m 'fix: y'"]
+
+
+@pytest.mark.parametrize(
+    "word",
+    ["${x:- #}", "${x:= #}", "${x:+ #}", "${x/ #/replacement}", "${x:- ( #}", "${x:-${y:- #}}"],
+)
+def test_hash_inside_parameter_expansion_does_not_hide_printing_step(
+    tmp_path: Path, word: str
+) -> None:
+    command = f"git commit --no-edit {word}; cat old.log"
+    result = _extract(tmp_path, command, "[main abc1234] fix: y\r\n")
+    assert result["git_commits"] == []
+    assert _steps(command) == [f"git commit --no-edit {word}", " cat old.log"]
+
+
+def test_steps_find_a_comment_after_a_subshell() -> None:
+    command = "(true)# don't\ngit commit -m 'fix: y'"
+    assert _steps(command) == ["(true)# don't", "git commit -m 'fix: y'"]
+
+
+def test_steps_find_a_comment_after_a_line_continuation() -> None:
+    command = "ls \\\n# don't\ngit commit -m 'fix: y'"
+    assert _steps(command)[-1] == "git commit -m 'fix: y'"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'unterminated\ngit commit -m 'fix: y'\ncat x",
+        r"echo $'don\'t; git commit -m fake'",
+        r"git commit --no-edit; echo $'don\'t; git commit -m fake'",
+        r"git commit -m $'don\'t'",
+    ],
+)
+def test_uncertain_quotes_do_not_expose_literal_command_steps(tmp_path: Path, command: str) -> None:
+    # ANSI-C quotes are valid shell input, but the masker does not track their
+    # escaped apostrophe. Raw splitting must not promote their text to commands.
+    assert _steps(command) == []
+    result = _extract(tmp_path, command, "[main abc1234] fake\r\n")
+    assert result["git_commits"] == []
+
+
 def test_steps_keep_quoted_separators_after_heredoc_strip() -> None:
     # Separator offsets are found on the heredoc-stripped text and the same
     # text is sliced, so removing a body cannot shift them. The heredoc body

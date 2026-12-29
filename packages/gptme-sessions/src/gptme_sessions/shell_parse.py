@@ -370,22 +370,46 @@ _CMD_POS = (
 _COMMIT_AT_CMD_POS_RE = re.compile(_CMD_POS + rf"(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)")
 
 
-def _mask_quoted(cmd: str) -> str:
-    """Replace the contents of quoted spans with ``x``, keeping the quotes.
+def _mask_quoted_with_status(cmd: str) -> tuple[str, bool]:
+    """Like :func:`_mask_quoted`, also returning whether a quote stayed open.
 
-    Length and unquoted text are preserved, so a ``;``, ``|`` or keyword inside
-    ``"..."``/``'...'`` can no longer look like command position, and a quoted
-    value with spaces becomes one ``\\S+`` token. Backslash-escaped characters are masked
-    too (outside single quotes); an unterminated quote masks to the end. A
-    ``$(...)`` inside double quotes is kept verbatim: it executes.
+    Shell ``#`` comments (at word start, outside quotes) are masked to the end
+    of the line so apostrophes or quotes inside comments do not open a string.
     """
     out: list[str] = []
     quote: str | None = None
+    # Last unquoted character as the shell sees it: an escaped space is part of a
+    # word, and `\<newline>` is removed, so `a\<newline>#b` is one word.
+    prev = "\n"
+    # A substitution closes a word, unlike a subshell's closing operator.
+    word_parens: list[bool] = []
+    parameter_parens: list[int] = []
     i = 0
     while i < len(cmd):
         ch = cmd[i]
         if quote is None:
+            # "{" does not start a word: `${#files[@]}` is a length, not a comment.
+            in_parameter = bool(parameter_parens) and len(word_parens) <= parameter_parens[-1]
+            if ch == "#" and prev in " \t\n;|&()" and not in_parameter:
+                out.append(ch)
+                i += 1
+                while i < len(cmd) and cmd[i] != "\n":
+                    out.append("x")
+                    i += 1
+                continue
             out.append(ch)
+            if ch == "{" and prev == "$":
+                # Spaces in ${x:- #} do not start a shell comment. A nested
+                # command substitution can still contain real comments.
+                parameter_parens.append(len(word_parens))
+            elif ch == "}" and parameter_parens and in_parameter:
+                parameter_parens.pop()
+            if ch == "(" and (not in_parameter or prev in "$<>"):
+                word_parens.append(prev in "$<>@!?+*")
+            if ch == ")" and word_parens and not in_parameter and word_parens.pop():
+                prev = "x"
+            elif ch != "\\":
+                prev = ch
             if ch == "\\" and i + 1 < len(cmd):
                 # an escaped `;`/`|` is not a separator; `\<newline>` is a line
                 # continuation, i.e. plain whitespace (neither separator nor argument).
@@ -394,6 +418,7 @@ def _mask_quoted(cmd: str) -> str:
                     out.append(" ")
                 else:
                     out.append("x")
+                    prev = "x"
                 i += 1
             elif ch in "'\"":
                 quote = ch
@@ -419,7 +444,19 @@ def _mask_quoted(cmd: str) -> str:
                 i += 1
             out.append("x")
         i += 1
-    return "".join(out)
+    return "".join(out), quote is not None
+
+
+def _mask_quoted(cmd: str) -> str:
+    """Replace the contents of quoted spans with ``x``, keeping the quotes.
+
+    Length and unquoted text are preserved, so a ``;``, ``|`` or keyword inside
+    ``"..."``/``'...'`` can no longer look like command position, and a quoted
+    value with spaces becomes one ``\\S+`` token. Backslash-escaped characters are masked
+    too (outside single quotes); an unterminated quote masks to the end. A
+    ``$(...)`` inside double quotes is kept verbatim: it executes.
+    """
+    return _mask_quoted_with_status(cmd)[0]
 
 
 def _re_heredoc_write_paths(cmd: str) -> list[str]:
