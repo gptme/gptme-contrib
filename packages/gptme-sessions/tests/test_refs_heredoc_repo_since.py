@@ -160,7 +160,13 @@ def test_a_variable_repo_is_not_replaced_by_the_checkout(tmp_path: Path) -> None
         ("R=o/r; echo $(gh pr view 12 -R $R)", "o/r"),
         ("R=o/r\nfor n in 1 2; do gh pr view 12 -R $R; done # for all of R", "o/r"),
         ("cd /x || exit 1\nR=o/r\ngh pr view 12 -R $R", "o/r"),
-        ("if true; then echo; fi; R=o/r; gh pr view 12 -R $R", "o/r"),
+        ("R=o/r; if true; then gh pr view 12 -R $R; fi", "o/r"),
+        (
+            "for f in a b; do if true; then echo; fi; done; "
+            "if test $F; then R=o/r; fi; gh pr view 12 -R $R",
+            None,
+        ),
+        ("if a; then if b; then :; fi; R=o/r; fi; gh pr view 12 -R $R", None),
         ('if [ -n "$F" ]; then R=o/r; fi; gh pr view 12 -R $R', None),
         ('if [ -n "$F" ]; then\n  R=o/r\nfi\ngh pr view 12 -R $R', None),
         ('[ -n "$R" ] || R=o/r; gh pr view 12 -R $R', None),

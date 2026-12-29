@@ -90,6 +90,7 @@ _REPO_FLAG_RE = re.compile(
     r"(?:(?:https?://)?(?:www\.)?github\.com/)?([a-z0-9_.-]+/[a-z0-9_.-]+?)(?:\.git)?/?",
     re.IGNORECASE,
 )
+_COMPOUND_WORDS = frozenset({"if", "for", "select", "while", "until", "case", "{"})
 _REPO_ASSIGNMENT_RE = re.compile(r"\w=['\"]?[\w.:/-]+/[\w.-]+")
 # Groups: ``-`` of ``<<-``, the quoting of the delimiter, the delimiter.
 _CAT_HEREDOC_RE = re.compile(
@@ -363,22 +364,21 @@ def _certain_repos(segments: list[str], cmd: str) -> list[dict[str, str]]:
     """Per segment, the variables it is certain to set to a plain ``owner/repo``.
 
     Only the one assignment of a name in *cmd* counts, and not one that may be
-    skipped: in an ``if``, loop, ``case`` or function, after ``||``, or after
-    ``&&`` unless that follows a ``cd``.
+    skipped: after ``||``, after ``&&`` unless that follows a ``cd``, or anywhere
+    after an ``if``, loop, ``case`` or ``{`` began, whether or not it has ended.
     """
     found: list[dict[str, str]] = []
-    depth = end = 0
+    compound = False
+    end = 0
     previous: list[str] = []
     for segment in segments:
         start = cmd.find(segment, end)
         operator = cmd[end:start].strip() if start >= 0 else "||"
         end = max(end, start + len(segment))
         tokens = _shell_tokens(segment)
-        depth += tokens[:1] in (["if"], ["for"], ["select"], ["while"], ["until"], ["case"])
-        depth += "{" in tokens
-        depth -= tokens[:1] in (["fi"], ["done"], ["esac"], ["}"])
+        compound = compound or not _COMPOUND_WORDS.isdisjoint(tokens)
         words = _command_words(segment)
-        skippable = depth > 0 or operator == "||" or (operator == "&&" and previous[:1] != ["cd"])
+        skippable = compound or operator == "||" or (operator == "&&" and previous[:1] != ["cd"])
         previous = words
         repos: dict[str, str] = {}
         # With command words, `R=o/r gh ...` sets R for that command only.
