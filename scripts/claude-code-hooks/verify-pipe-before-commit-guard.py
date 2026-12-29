@@ -7,6 +7,11 @@ runs without ``pipefail``. In ``pytest -q | tail -1 && git commit -m x`` the
 piped work claim (``coordination work-claim ... | cat && edit``) can likewise
 hide a DENIED claim from the command that follows it.
 
+gptme's shared ``verify-pipe`` engine judges the command when the installed
+gptme has its ``Policy`` API; this file then supplies only the names gptme does
+not know (``git-safe-commit``, work claims). Without it, or if it fails, the
+retained checker described below decides.
+
 The guard does not try to recognize every way to spell a verification command
 (``python3 -u -m pytest``, ``npx``, wrappers, package runners). Instead it uses
 a small fail-closed grammar over ``shell_tokens.split_pipelines``:
@@ -57,8 +62,11 @@ Wire it in ``~/.claude/settings.json``::
 
 from __future__ import annotations
 
+import importlib
 import json
 import re
+import shutil
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -379,6 +387,73 @@ def evaluate(command: str) -> str | None:
     return None
 
 
+# The names above that gptme does not know, for syntax its engine cannot read.
+_POLICY_NAMES_RE = re.compile(
+    r"(?<![\w.\-])(?:work-claim|git-safe-commit|git-safe-push-master"
+    r"|claim-cascade-task\.py|claim-github-issue\.py|seed-idea-backlog\.py)(?![\w\-])"
+)
+_POLICY_NOTE = (
+    " A denied work claim must stop every later command in the same way, so run "
+    "the claim in its own Bash call."
+)
+_SHARED_FLAG = "--shared-engine"
+
+
+def _names_policy(command: str) -> bool:
+    normalized = command.replace("\\\n", "").translate(str.maketrans("", "", "'\"\\"))
+    return _POLICY_NAMES_RE.search(normalized) is not None
+
+
+def _shared_main() -> int:
+    """Judge the command on stdin with gptme's engine; run by gptme's Python.
+
+    Prints ``{"reason": str | null}``. Any failure is a nonzero exit, which the
+    caller answers with the retained checker.
+    """
+    # Any: this runs against whichever gptme is installed, not the pinned one.
+    verify_pipe: Any = importlib.import_module("gptme.guards.verify_pipe")
+    policy = verify_pipe.Policy(
+        publication=lambda stage: any(_basename(w) in _GATED_SCRIPTS for w in stage),
+        claim=_is_claim,
+        relevant=_names_policy,
+    )
+    command = sys.stdin.read()
+    reason = verify_pipe.evaluate(command, policy=policy)
+    if reason is not None and _names_policy(command):
+        reason += _POLICY_NOTE
+    json.dump({"reason": reason}, sys.stdout)
+    return 0
+
+
+def _shared_evaluate(command: str) -> tuple[bool, str | None]:
+    """Return (judged by gptme's engine?, deny reason)."""
+    exe = shutil.which("gptme-util")
+    if exe is None:
+        return False, None
+    # venv, uv tool and pipx installs all keep Python beside the real script.
+    python = Path(exe).resolve().parent / "python"
+    try:
+        proc = subprocess.run(
+            [str(python), str(Path(__file__).resolve()), _SHARED_FLAG],
+            input=command,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False, None
+        result = json.loads(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False, None
+    if not isinstance(result, dict) or "reason" not in result:
+        return False, None
+    reason = result["reason"]
+    if reason is not None and not (isinstance(reason, str) and reason):
+        return False, None
+    return True, reason
+
+
 def check(payload: Any) -> dict[str, Any] | None:
     """Evaluate one Claude Code PreToolUse payload; return a deny JSON or None."""
     if not isinstance(payload, Mapping) or payload.get("tool_name") != "Bash":
@@ -389,7 +464,12 @@ def check(payload: Any) -> dict[str, Any] | None:
     command = tool_input.get("command")
     if not isinstance(command, str):
         return None
-    reason = evaluate(command)
+    # Both engines need a pipe to object to; most commands stop here.
+    if not _has_pipe(command):
+        return None
+    judged, reason = _shared_evaluate(command)
+    if not judged:
+        reason = evaluate(command)
     if reason is None:
         return None
     return {
@@ -414,4 +494,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_shared_main() if _SHARED_FLAG in sys.argv[1:] else main())

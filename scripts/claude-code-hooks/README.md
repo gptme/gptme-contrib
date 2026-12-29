@@ -583,6 +583,29 @@ status and the Bash tool runs without `pipefail`, so in
 red. A piped work claim (`coordination work-claim ... | cat && edit`) can hide
 a DENIED claim the same way.
 
+When the `gptme-util` on `PATH` belongs to a gptme with the shared `verify-pipe`
+engine and its `Policy` API, that engine decides. The hook runs itself with that
+install's Python (`python` beside the real `gptme-util`, as in venv, `uv tool`
+and pipx installs) and adds only the names gptme does not know:
+`git-safe-commit`, `git-safe-push-master` and the work claims below. No gptme,
+an older one, an error, a timeout or a malformed answer keeps the local checker,
+so a command is never let through because the engine failed. The local checker
+stays for one release after the API ships.
+
+The engine refuses less than the local checker, which refuses nearly any
+command that has a pipe, a word like `push` and syntax it cannot read. On 1,383
+commands from real sessions the local checker refused 445 and the engine 177 of
+those, and none that the local checker allowed. The rest are mostly heredoc text
+that mentions a push, `git show $REF:file | sed`, and shell names as plain data
+(`grep -rn eval src | head && git push`). One of the 268 was a real loss: inside
+syntax the engine cannot read, such as `(git add f && git commit)`, it only
+refuses for checks it knows by name, so a project's own check script piped
+before such a group is not caught. It also allows
+`if ...; then git push; fi | pytest`. Commands without a pipe are allowed
+without starting a process.
+
+The rest of this section describes the local checker.
+
 The guard does not maintain a table of verification spellings (`python3 -u -m
 pytest`, `npx`, `uvx`, package runners, wrappers). It uses a small fail-closed
 grammar over `shell_tokens.split_pipelines(..., redirects=True)`:

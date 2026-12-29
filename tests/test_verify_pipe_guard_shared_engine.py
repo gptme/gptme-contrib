@@ -1,0 +1,199 @@
+"""The verify-pipe hook on gptme's shared engine, and its retained fallback."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_HOOK = (
+    Path(__file__).parent.parent
+    / "scripts/claude-code-hooks/verify-pipe-before-commit-guard.py"
+)
+_SPEC = importlib.util.spec_from_file_location("verify_pipe_shared_test", _HOOK)
+assert _SPEC is not None and _SPEC.loader is not None
+guard = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(guard)
+
+MASKED = "pytest | tail && git push"
+
+
+def payload(command: str = MASKED) -> dict[str, Any]:
+    return {"tool_name": "Bash", "tool_input": {"command": command}}
+
+
+def _reason(result: dict[str, Any] | None) -> str | None:
+    if result is None:
+        return None
+    output = result["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    reason: str = output["permissionDecisionReason"]
+    return reason
+
+
+@pytest.fixture
+def install(tmp_path: Path) -> Path:
+    """A venv-shaped gptme install, reached through a symlink like uv tool's."""
+    real = tmp_path / "tools" / "gptme" / "bin"
+    real.mkdir(parents=True)
+    (real / "gptme-util").write_text("#!/bin/sh\nexit 99\n")
+    (real / "gptme-util").chmod(0o755)
+    linked = tmp_path / "bin"
+    linked.mkdir()
+    (linked / "gptme-util").symlink_to(real / "gptme-util")
+    return tmp_path
+
+
+def _python(install: Path, body: str) -> None:
+    python = install / "tools" / "gptme" / "bin" / "python"
+    python.write_text(f"#!/bin/sh\n{body}\n")
+    python.chmod(0o755)
+
+
+def _on_path(monkeypatch: pytest.MonkeyPatch, install: Path) -> None:
+    monkeypatch.setenv("PATH", f"{install / 'bin'}{os.pathsep}/usr/bin:/bin")
+
+
+def test_shared_reason_is_used_through_the_symlinked_install(
+    install: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _python(install, """cat >/dev/null; printf '{"reason": "shared"}'""")
+    _on_path(monkeypatch, install)
+    assert _reason(guard.check(payload())) == "shared"
+
+
+def test_shared_allow_is_final(install: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _python(install, """cat >/dev/null; printf '{"reason": null}'""")
+    _on_path(monkeypatch, install)
+    monkeypatch.setattr(guard, "evaluate", lambda _: pytest.fail("fallback ran"))
+    assert guard.check(payload()) is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "exit 1",
+        """printf '{"reason": null}'; exit 1""",
+        "printf ''",
+        "printf 'not json'",
+        "printf '[]'",
+        "printf '{}'",
+        """printf '{"reason": ""}'""",
+        """printf '{"reason": 1}'""",
+        r"printf '\377'",
+    ],
+)
+def test_failed_or_malformed_engine_keeps_the_local_checker(
+    body: str, install: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _python(install, body)
+    _on_path(monkeypatch, install)
+    assert _reason(guard.check(payload())) == guard.MASKED_REASON
+
+
+def test_install_without_python_keeps_the_local_checker(
+    install: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _on_path(monkeypatch, install)
+    assert _reason(guard.check(payload())) == guard.MASKED_REASON
+
+
+def test_missing_gptme_keeps_the_local_checker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert _reason(guard.check(payload())) == guard.MASKED_REASON
+
+
+def test_stalled_engine_keeps_the_local_checker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def run(argv: list[str], **kwargs: Any) -> None:
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(guard.shutil, "which", lambda _: "/fixture/gptme-util")
+    monkeypatch.setattr(guard.subprocess, "run", run)
+    assert _reason(guard.check(payload())) == guard.MASKED_REASON
+
+
+def test_command_without_a_pipe_starts_no_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        guard.subprocess, "run", lambda *a, **k: pytest.fail("process started")
+    )
+    assert guard.check(payload("pytest -q || true; git push")) is None
+
+
+def _engine_python() -> str | None:
+    exe = shutil.which("gptme-util")
+    if exe is None:
+        return None
+    python = str(Path(exe).resolve().parent / "python")
+    probe = "from gptme.guards.verify_pipe import Policy"
+    try:
+        ok = subprocess.run(
+            [python, "-c", probe], capture_output=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return python if ok.returncode == 0 else None
+
+
+@pytest.fixture(scope="module")
+def engine() -> None:
+    if _engine_python() is None:
+        pytest.skip("no installed gptme with the verify-pipe Policy API")
+
+
+@pytest.mark.parametrize(
+    ("command", "denied"),
+    [
+        (MASKED, True),
+        ("pytest | tail; git-safe-commit --scope-only f", True),
+        ("pytest | tail && git-safe-push-master", True),
+        ("coordination work-claim owner a | cat && echo go", True),
+        ("python3 scripts/claim-github-issue.py o/r#1 | tee log; edit", True),
+        ("python3 seed-idea-backlog.py --claim 3 | cat && echo go", True),
+        ('coordination work-claim o a | cat && echo "$(date)"', True),
+        ("set -o pipefail; coordination work-claim o a | cat && echo go", False),
+        ("coordination work-claim owner a | tail -1", False),
+        ("git log --oneline | head -5 && git push", False),
+        # Documented false positives of the local checker, gone with the engine.
+        ("grep -rn eval src | head -5 && git commit -m x", False),
+        ("git -C repo status | cat && git push", False),
+    ],
+)
+def test_installed_engine_applies_contrib_names(
+    engine: None, command: str, denied: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(guard, "evaluate", lambda _: pytest.fail("fallback ran"))
+    assert (guard.check(payload(command)) is not None) is denied
+
+
+def test_refused_claim_says_what_a_denied_claim_must_stop(engine: None) -> None:
+    claim = "coordination work-claim owner a | cat && echo go"
+    assert "work claim" in (_reason(guard.check(payload(claim))) or "")
+    assert "work claim" not in (_reason(guard.check(payload())) or "work claim")
+
+
+def test_hook_process_uses_the_installed_engine(engine: None) -> None:
+    # The local checker refuses this one, so an allow shows the engine decided.
+    command = "ls | grep sh && git push"
+    assert guard.evaluate(command) is not None
+    proc = subprocess.run(
+        [sys.executable, str(_HOOK)],
+        input=json.dumps(payload(command)),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
