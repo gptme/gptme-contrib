@@ -313,6 +313,16 @@ def test_readme_is_not_a_task_in_any_casing(tmp_path: Path, monkeypatch, name: s
         assert "readme" not in result.output.lower(), (argv, result.output)
 
 
+def test_a_dependency_on_a_readme_does_not_exist(tmp_path: Path) -> None:
+    """gptme/gptme-contrib#4127 review: the hint sent people to a lint that skips it."""
+    from gptodo.hints import _missing_dependency  # noqa: PLC0415
+
+    (tmp_path / "readme.md").write_text("# notes\n")
+    (tmp_path / "broken.md").write_text("no frontmatter\n")
+    assert "does not exist" in _missing_dependency("readme", tmp_path)
+    assert "could not be read" in _missing_dependency("broken", tmp_path)
+
+
 def test_a_task_titled_readme_stays_a_task(tmp_path: Path, monkeypatch) -> None:
     """gptme/gptme-contrib#4127 review: `gptodo add README` writes tasks/readme.md."""
     (tmp_path / "tasks").mkdir()

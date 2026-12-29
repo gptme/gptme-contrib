@@ -98,7 +98,8 @@ def print_no_tasks(console: Console, *tasks_dirs: Path) -> None:
 def _missing_dependency(dep: str, tasks_dir: Path) -> str:
     """Why the loader does not know *dep*: no such file, or one it cannot read."""
     file = f"{glob.escape(dep.rpartition(':')[2])}.md"  # store:id with GPTODO_TASKS_PATH
-    if any(tasks_dir.glob(file)) or any(tasks_dir.glob(f"archive/**/{file}")):
+    found = [*tasks_dir.glob(file), *tasks_dir.glob(f"archive/**/{file}")]
+    if any(not CONFIGS["tasks"].is_special(p) for p in found):
         return f"{dep} could not be read (run: gptodo lint)"
     return f"{dep} does not exist (renamed or deleted?)"
 
