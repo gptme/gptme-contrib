@@ -103,6 +103,17 @@ def test_summary_that_could_not_read_its_input_is_still_caught(summary):
         "No findings are reported when the diff is missing.",
         "When the diff was not provided in the prompt, I could not identify any issues.",
         "I couldn't reason about the changes when the diff was missing.",
+        "Nothing could be verified when the diff was missing.",
+        "No issues were found when the diff hunks were not shown.",
+        "It is unclear whether the diff was not included.",
+        "When the diff was missing, nothing could be verified.",
+        "When the diff hunks were not shown, no issues were found.",
+        "Whether the diff was not included is unclear.",
+        "Zero defects were identified when the diff was missing.",
+        "No problems were detected when the diff was missing.",
+        "Verification was not possible when the diff was missing.",
+        "The changes couldn't be assessed when the diff was missing.",
+        "Coverage is uncertain when the diff was missing.",
     ],
 )
 @pytest.mark.parametrize("policy", ["suppress", "informational"])
@@ -123,6 +134,8 @@ def test_input_disclaimer_cannot_finalize_as_clean(summary, policy):
     [
         "Prints a marker so readers know which hunks were elided.",
         "The helper returns early, and I could not find a caller, when the git diff is empty.",
+        "No warning is printed when the diff is missing.",
+        "The command does not upload when the diff is missing.",
     ],
 )
 def test_ambiguous_code_description_is_conservatively_rejected(summary):

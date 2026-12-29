@@ -38,20 +38,16 @@ _CONDITION_BEFORE_RE = re.compile(
     re.I,
 )
 
-#: The reviewer, in the first person, negating an action. A
-#: condition after it ("I could not verify this when the diff was not provided")
-#: describes the reviewer's input, not the code, so it is never skipped. Said
-#: after the phrase in the same sentence it counts the same. An assertion of
-#: no findings in that sentence is equally ambiguous, regardless of voice
-#: ("No findings were produced when the diff was not provided").
-#: Do not limit the action to review/check/etc.: "could not identify any
-#: issues" is the same disclaimer. Ambiguous negation costs another review.
+#: Negation or uncertainty outside the missing-input condition can describe
+#: failed review coverage, before or after it ("Nothing could be verified when
+#: the diff was missing"). Do not restrict the subject, action, or findings
+#: noun: passive/impersonal disclaimers mean the same thing. This deliberately
+#: also rejects ambiguous code descriptions such as "No warning is printed
+#: when the diff is missing"; repeating a review is safer than a false 5/5.
 _INABILITY_BEFORE_RE = re.compile(
-    r"\b(?:(?:I|we)\s+(?:could\s*not|couldn['’]t|cannot|can\s*not|can['’]t"
-    r"|(?:was|were|am)\s+(?:not\s+able|unable)\s+to"
-    r"|(?:did|do|have)\s*not|(?:did|do|have)n['’]t)"
-    r"|(?:unable|not\s+able)\s+to)\b"
-    r"|\b(?:no|zero)\s+findings?\b",
+    r"\b(?:no|not|never|zero|cannot|unable|unclear|uncertain|unknown|unverified)\b"
+    r"|\bnothing\s+(?:can|could|was|were|is|has|had)\b"
+    r"|\b\w+n['’]t\b",
     re.I,
 )
 
