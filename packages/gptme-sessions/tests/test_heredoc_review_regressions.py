@@ -272,6 +272,12 @@ def test_appending_invalidates_a_short_copy_bound(tmp_path, monkeypatch, tree_si
         ("cat x.sh short.sh > run.sh; bash run.sh", False),
         ("cat short.sh | cat x.sh - | bash", False),
         ("cat a.sh | cat x.sh - | bash", True),
+        ("cat a.sh | head -n -1 | bash", True),
+        ("head -n -1 a.sh | bash", True),
+        ("head -n -1 a.sh > full.sh; cp short.sh run.sh; cp full.sh run.sh; bash run.sh", True),
+        ("head -n -1 a.sh > full.sh; cp short.sh run.sh; mv full.sh run.sh; bash run.sh", True),
+        ("cp short.sh run.sh; sed s/first/1/ a.sh > run.sh; bash run.sh", True),
+        ("cp short.sh run.sh; { cat x.sh; cat a.sh; } > run.sh; bash run.sh", True),
     ],
 )
 def test_concatenated_copy_after_a_short_prefix(tmp_path, monkeypatch, tree_sitter, later, runs):
@@ -282,6 +288,16 @@ def test_concatenated_copy_after_a_short_prefix(tmp_path, monkeypatch, tree_sitt
     _check_execution(
         tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"] if runs else ["a.sh"]
     )
+
+
+@pytest.mark.parametrize("tree_sitter", [True, False])
+@pytest.mark.parametrize("option", ["-s", "-us", "--squeeze-blank"])
+def test_head_after_squeezed_blank_lines(tmp_path, monkeypatch, tree_sitter, option):
+    command = (
+        "cat > a.sh <<'EOF'\n\n\n\n\ncat > b.md <<X\nhi\nX\nEOF\n"
+        f"cat {option} a.sh | head -n 2 | bash"
+    )
+    _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a.sh", "b.md"])
 
 
 @pytest.mark.parametrize("tree_sitter", [True, False])

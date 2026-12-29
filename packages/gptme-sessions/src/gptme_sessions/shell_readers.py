@@ -84,8 +84,8 @@ def _head_args(words: list[str]) -> tuple[str, int, str] | None:
     return unit, count, args[0] if args else "-"
 
 
-def _head_content(args: tuple[str, int, str], body: bytes, source: bytes) -> bytes | None:
-    """What a bounded head keeps of *body*; None if that depends on an unknown stretch."""
+def _head_content(args: tuple[str, int, str], body: bytes) -> bytes:
+    """What a bounded head keeps of *body*, up to a stretch of unknown length."""
     unit, count, _ = args
     # head counts LF bytes, not Python's broader splitlines boundaries.
     kept = (
@@ -96,9 +96,7 @@ def _head_content(args: tuple[str, int, str], body: bytes, source: bytes) -> byt
     )
     if UNKNOWN not in kept:
         return kept
-    lead = body.partition(UNKNOWN)[0]
-    more = script_prefix_length(body, source) > script_prefix_length(lead, source)
-    return None if more else lead
+    return body.partition(UNKNOWN)[0] + UNKNOWN
 
 
 # Stands for text of unknown length in tracked contents; a shell script holds no NUL.
@@ -132,11 +130,19 @@ def reader_content(
     stdin: bytes | None,
     source: bytes,
 ) -> bytes | None:
-    """What cat or head prints, with UNKNOWN for other files; None if it can't be told.
+    """What cat or head prints, with UNKNOWN for other files.
+
+    None means it can't be told, so callers must assume the whole script.
 
     *source* is the script: once all of it is in, what follows does not change
     which part of it can run.
     """
+    is_cat = words[0].rsplit("/", 1)[-1] == "cat"
+    args = None if is_cat else _head_args(words)
+    if not is_cat and args is None:
+        return None
+    if is_cat and any(re.fullmatch(r"-[a-zA-Z]*s[a-zA-Z]*|--s.*", word) for word in words[1:]):
+        return None  # Squeezed blank lines: a later head keeps other lines of the script.
     content = b""
     for word in reader_sources(words):
         path = os.path.normpath(word)
@@ -148,10 +154,7 @@ def reader_content(
             break
         if len(content) > _MAX_CONTENT:
             return None
-    if words[0].rsplit("/", 1)[-1] == "cat":
-        return content
-    args = _head_args(words)
-    return _head_content(args, content, source) if args else None
+    return _head_content(args, content) if args else content
 
 
 def script_prefix_length(content: bytes, source: bytes) -> int:
@@ -180,23 +183,25 @@ def tee_appends(words: list[str]) -> bool:
     return False
 
 
-def reader_copy_paths(
-    segment: str, masked: str, words: list[str], *, truncating_only: bool = False
-) -> set[str]:
-    """Destinations of a cat/head/tee reading a known script (including redirects).
-
-    *masked* is *segment* with quoted text masked, at the same offsets.
-    """
-    if not words or words[0].rsplit("/", 1)[-1] not in ("cat", "head", "tee"):
-        return set()
-    paths: set[str] = set()
+def redirect_targets(segment: str, masked: str, *, truncating_only: bool = False) -> set[str]:
+    """Files that stdout is redirected to; *masked* is *segment* with quoted text masked."""
     # Match stdout operators on masked text, but read their quoted targets
     # from the original segment at the same offsets.
     redir_re = r"(?<![<>\d])(?:1)?>(?![>&])" if truncating_only else r"(?<![<>\d])(?:1)?>>?(?![>&])"
-    for redirect in re.finditer(redir_re, masked):
-        targets = _shell_tokens(segment[redirect.end() :])
-        if targets:
-            paths.add(os.path.normpath(targets[0]))
+    return {
+        os.path.normpath(targets[0])
+        for redirect in re.finditer(redir_re, masked)
+        if (targets := _shell_tokens(segment[redirect.end() :]))
+    }
+
+
+def reader_copy_paths(
+    segment: str, masked: str, words: list[str], *, truncating_only: bool = False
+) -> set[str]:
+    """Destinations of a cat/head/tee reading a known script (including redirects)."""
+    if not words or words[0].rsplit("/", 1)[-1] not in ("cat", "head", "tee"):
+        return set()
+    paths = redirect_targets(segment, masked, truncating_only=truncating_only)
     if words[0].rsplit("/", 1)[-1] == "tee" and not (truncating_only and tee_appends(words)):
         paths.update(
             os.path.normpath(word)

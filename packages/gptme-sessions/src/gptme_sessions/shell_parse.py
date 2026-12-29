@@ -42,6 +42,7 @@ from .shell_readers import (
     reader_content,
     reader_copy_paths,
     reader_sources,
+    redirect_targets,
     script_prefix_length,
 )
 
@@ -758,10 +759,13 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
     for segment in _split_shell_segments(header):
         words = _command_words(segment, keep_interpreter=True)
         masked = _mask_quoted(segment)
-        paths |= reader_copy_paths(segment, masked, words)
+        copies = reader_copy_paths(segment, masked, words)
+        paths |= copies
         if literal:
             truncated = reader_copy_paths(segment, masked, words, truncating_only=True)
-            contents.update(dict.fromkeys(truncated, source))
+            contents.update(
+                {dest: source if dest in truncated else UNKNOWN + source for dest in copies}
+            )
     later = _strip_heredoc_bodies(later)
     if not paths or not _segment_mentions_path(later, paths):
         return 0
@@ -773,7 +777,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
         default=0,
     )
     fed: str | None = None
-    fed_content: bytes | None = None  # None means the stream has unknown preceding content.
+    fed_content: bytes | None = None  # None: can't be told, so assume the whole script.
     for segment, separator in _split_shell_segments_with_separators(later):
         words = _command_words(segment, keep_interpreter=True)
         name = words[0].rsplit("/", 1)[-1] if words else ""
@@ -789,7 +793,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
             else contents.get(dest, None if dest in paths else UNKNOWN)
             for dest in copies
         }
-        for dest in copies:
+        for dest in copies | redirect_targets(segment, masked):
             contents.pop(dest, None)
         from_pipe = piped is not None and os.path.normpath(piped) in paths
         content = piped_content
@@ -799,11 +803,17 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
             )
             inputs = reader_sources(words)
             from_pipe = from_pipe and ("-" in inputs or not inputs)
-            # What an unknown head keeps may not include the script.
-            if separator == "|" and not copies and (name == "cat" or content is not None):
-                fed = next((word for word in inputs if os.path.normpath(word) in paths), None)
+            if separator == "|" and not copies:
+                fed = next(
+                    (word for word in inputs or words[1:] if os.path.normpath(word) in paths), None
+                )
                 fed = fed or (piped if from_pipe else None)
                 fed_content = content if fed else None
+        held = {
+            dest: old + content
+            for dest, old in before.items()
+            if old is not None and content is not None
+        }
         if from_pipe:
             if (name in _SHELLS and _shell_reads_stdin(segment)) or (
                 name not in _SHELLS and name not in _DATA_FILE_READERS
@@ -811,10 +821,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
                 ran = source if content is None else content
                 executed = max(executed, script_prefix_length(ran, source))
             paths |= copies
-            if content is not None:
-                contents.update(
-                    {dest: old + content for dest, old in before.items() if old is not None}
-                )
+            contents.update(held)
             if separator == "|" and name == "tee":
                 fed, fed_content = piped, content
         if not _segment_mentions_path(segment, paths):
@@ -823,10 +830,7 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
             return len(source)
         if name in _DATA_FILE_READERS:
             paths |= copies
-            if name in ("cat", "head") and content is not None:
-                contents.update(
-                    {dest: old + content for dest, old in before.items() if old is not None}
-                )
+            contents.update(held)
             sources = {os.path.normpath(word) for word in words[1:-1]} & paths
             if name in ("cp", "mv") and sources:
                 dests = {
@@ -837,6 +841,8 @@ def _written_script_prefix(header: str, later: str, body: str, *, literal: bool 
                     ),
                 }
                 paths |= dests
+                for dest in dests - sources:
+                    contents.pop(dest, None)
                 if sources <= contents.keys():
                     most = max(
                         (contents[src] for src in sources),
