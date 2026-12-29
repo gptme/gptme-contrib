@@ -6491,19 +6491,17 @@ def drop_self_disclaiming_findings(
 
 
 #: What may stand between the reviewer's input and the verb that says it is
-#: missing: anything but a conjunction, which starts a clause with a subject of
-#: its own. "The diff makes load() return {} when the file is missing" does not
-#: say that the diff is missing. Everything else still matches, "which" and "since"
-#: too ("the diff since the last review is missing"), because a missed disclaimer
-#: scores a false 5/5.
+#: missing: anything but a conjunction with its own subject ("the diff makes
+#: load() return {} when the file is missing"). "Which" and "since" still match,
+#: because a missed disclaimer scores a false 5/5.
 _SAME_CLAUSE = (
     r"\b(?:(?!\b(?:if|when|whenever|where|while|unless|once|until|so"
     r"|although|though|whether)\b)[^.;]){0,48}\b(?<!\bthat )"
 )
-#: "exits early when the staged diff is empty" is about the code, too.
+#: "when the git diff is empty" is about the code; "once again the diff is empty" is not.
 _CONDITION_BEFORE_RE = re.compile(
-    r"\b(?:if|when|whenever|where|while|unless|once|until|whether|which)"
-    r"(?:\s+[\w'’-]+){0,3}\s+$",
+    r"\b(?:if|when|whenever|where|unless|whether|which)"
+    r"(?:\s+(?:the|a|an|any|no|its|this|that))?(?:\s+[\w'’-]+)?\s+$",
     re.I,
 )
 
@@ -6583,7 +6581,9 @@ def summary_disclaims_coverage(summary: str) -> str:
         return ""
     prose = _finding_prose(summary)
     for m in _SUMMARY_NON_COVERAGE_RE.finditer(prose):
-        if not _CONDITION_BEFORE_RE.search(prose[: m.start()]):
+        # Code can handle a missing diff; only a reviewer cannot review one.
+        about_review = "review" in m.group(0).lower()
+        if about_review or not _CONDITION_BEFORE_RE.search(prose[: m.start()]):
             return m.group(0)
     return ""
 

@@ -52,6 +52,11 @@ def test_summary_about_missing_input_in_the_code_is_accepted(summary):
         "The post-change contents of the module are not present.",
         "The diff was not fully provided in the prompt.",
         "The diff is partially shown.",
+        "Once again the diff is missing.",
+        "Once again the supplied diff cannot be reviewed.",
+        "While reviewing this the diff was missing.",
+        "Unless I am mistaken the diff is missing.",
+        "If the supplied diff cannot be reviewed, no score applies.",
     ],
 )
 def test_summary_that_could_not_read_its_input_is_still_caught(summary):
