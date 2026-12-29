@@ -80,6 +80,10 @@ def test_redirected_script_copies(tmp_path, monkeypatch, tree_sitter, later, run
 
 @pytest.mark.parametrize("tree_sitter", [True, False])
 @pytest.mark.parametrize(
+    "header",
+    ["cat > 'a b.sh' <<'EOF'", "cat <<'EOF' > 'a b.sh'", "tee 'a b.sh' <<'EOF'"],
+)
+@pytest.mark.parametrize(
     "later",
     [
         "bash 'a b.sh'",
@@ -94,8 +98,8 @@ def test_redirected_script_copies(tmp_path, monkeypatch, tree_sitter, later, run
         "cat 'a b.sh' | tee 'run script.sh'; echo copied; bash 'run script.sh'",
     ],
 )
-def test_quoted_script_path(tmp_path, monkeypatch, tree_sitter, later):
-    command = "cat > 'a b.sh' <<'EOF'\ncat > b.md <<X\nhi\nX\nEOF\n" + later
+def test_quoted_script_path(tmp_path, monkeypatch, tree_sitter, header, later):
+    command = header + "\ncat > b.md <<X\nhi\nX\nEOF\n" + later
     _check_execution(tmp_path, monkeypatch, tree_sitter, command, ["a b.sh", "b.md"])
 
 

@@ -350,7 +350,9 @@ _HEREDOC_WRITE_RES = (
     re.compile(r"\bcat[ \t]*>>?[ \t]*(.*?\.(?:md|txt|py|sh|json|yaml|toml))[ \t]+<<"),
     # cat << 'EOF' >> path  (heredoc then redirect)
     re.compile(r"\bcat[ \t]+<<-?[ \t]*['\"]?\w+['\"]?[ \t]*>>?[ \t]*(['\"]?)([^\s'\"<>|;&]+)\1"),
+    re.compile(r"\bcat[ \t]+<<-?[ \t]*['\"]?\w+['\"]?[ \t]*>>?[ \t]*(['\"])([^\n]*?)\1"),
     re.compile(r"\btee[ \t]+(?:-a[ \t]+)?(['\"]?)([^\s'\"<>|;&-][^\s'\"<>|;&]*)\1[ \t]*<<"),
+    re.compile(r"\btee[ \t]+(?:-a[ \t]+)?(['\"])([^\n]*?)\1[ \t]*<<"),
 )
 
 # Optional git global options before the subcommand. Value-taking options
@@ -734,8 +736,8 @@ def _reader_copy_paths(segment: str, words: list[str]) -> set[str]:
             os.path.normpath(word)
             for i, word in enumerate(words[1:], 1)
             if not word.startswith("-")
-            and word not in ("<", ">", ">>")
-            and words[i - 1] not in ("<", ">", ">>")
+            and word not in ("<", ">", ">>", "<<", "<<-")
+            and words[i - 1] not in ("<", ">", ">>", "<<", "<<-")
         )
     return paths
 
@@ -743,6 +745,10 @@ def _reader_copy_paths(segment: str, words: list[str]) -> set[str]:
 def _written_script_may_run(header: str, later: str) -> bool:
     """Keep a written script's body unless later references are clearly read-only."""
     paths = {os.path.normpath(path) for path in _re_heredoc_write_paths(header)}
+    # The body filter must also know destinations that the AST extractor sees
+    # but the legacy regex misses (quoted words and alternate redirect order).
+    for segment in _split_shell_segments(header):
+        paths |= _reader_copy_paths(segment, _command_words(segment, keep_interpreter=True))
     if not paths:
         return False
     # Text in another here-document is not a later invocation of this script.
