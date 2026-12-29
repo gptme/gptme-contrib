@@ -27,7 +27,7 @@ def thread(*replies: str, association: str = "MEMBER") -> list[dict]:
     entry = json.dumps({"fp": FP, "file": "a.py", "line": 1})
     root = {
         "id": 1,
-        "body": f"<!-- alice-ai-review-fp {entry} -->\nfinding",
+        "body": f"<!-- alice-ai-review-fp {entry} -->\n**P2** finding",
         "user": {"login": "alice-agent"},
     }
     return [root] + [
@@ -123,7 +123,7 @@ def test_real_reply():
     entry = json.dumps({"fp": fp, "file": "a.py", "line": 1})
     root = {
         "id": 1,
-        "body": f"<!-- bob-ai-review-fp {entry} -->\nfinding",
+        "body": f"<!-- bob-ai-review-fp {entry} -->\n**P2** finding",
         "user": {"login": "TimeToBuildBob"},
     }
     body = (

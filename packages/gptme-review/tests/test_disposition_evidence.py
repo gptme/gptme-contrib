@@ -43,8 +43,10 @@ def test_unverified_stamp_cannot_clear_summary_or_carried_marker(reason, extra):
     assert not marker_findings_non_blocking(marker)
 
 
-def test_rejected_p1_reply_remains_available_to_the_reviewer():
+@pytest.mark.parametrize("severity", ["P0", "P1", "unknown"])
+def test_rejected_high_or_unreadable_reply_remains_available_to_the_reviewer(severity):
     w, thread, stamp = thread_and_stamp("rejected", disputes="x" * 80)
+    thread["body"] = thread["body"].replace("**P1**", f"**{severity}**")
     comments = [
         {"id": 1, "user": {"login": "alice"}, "body": thread["body"]},
         {

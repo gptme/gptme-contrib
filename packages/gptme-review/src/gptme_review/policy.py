@@ -45,17 +45,17 @@ def blocking_shortfall(
     for row in rows:
         severity_value = row.get("severity")
         severity = str(severity_value) if severity_value is not None else None
-        if (
+        lower_severity = (
             severity is not None
             and severity.startswith("P")
             and severity[1:].isdigit()
             and int(severity[1:]) >= 2
-            and (
-                not block_p2
-                or (
-                    row.get("non_blocking")
-                    and not (row.get("retired_unchanged") and not row.get("isResolved"))
-                )
+        )
+        if lower_severity and (
+            not block_p2
+            or (
+                row.get("non_blocking")
+                and not (row.get("retired_unchanged") and not row.get("isResolved"))
             )
         ):
             continue
@@ -72,20 +72,12 @@ def blocking_shortfall(
             continue
         if row.get("disposition"):
             continue
-        if (
-            severity not in (None, "P0", "P1")
-            and row.get("isResolved")
-            and bool(row.get("replied"))
-        ):
+        if lower_severity and row.get("isResolved") and bool(row.get("replied")):
             continue
         label = (
             f"{severity} finding" if severity else "finding with unreadable severity"
         )
-        if (
-            row.get("isResolved")
-            and row.get("replied")
-            and severity in (None, "P0", "P1")
-        ):
+        if row.get("isResolved") and row.get("replied") and not lower_severity:
             reason = f"{label} has no verified disposition"
         elif not row.get("isResolved"):
             reason = f"{label} is not resolved"
