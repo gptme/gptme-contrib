@@ -67,6 +67,8 @@ def linear_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("AGENT_NAME", "bob")
     monkeypatch.setenv("AGENT_WORKSPACE", str(workspace))
     monkeypatch.setenv("DEFAULT_BRANCH", "master")
+    monkeypatch.setenv("NOTIFICATIONS_DIR", str(tmp_path / "notifications"))
+    monkeypatch.setenv("WORKTREE_BASE", str(tmp_path / "worktrees"))
     monkeypatch.setenv("LINEAR_CLIENT_ID", "client-id")
     monkeypatch.setenv("LINEAR_CLIENT_SECRET", "client-secret")
     monkeypatch.setenv("LINEAR_CALLBACK_URL", "https://example.com/oauth/callback")

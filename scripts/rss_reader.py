@@ -44,6 +44,7 @@ from dotenv import load_dotenv
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 # Load environment variables from .env file
 load_dotenv()
@@ -1467,7 +1468,8 @@ def main(
                 issues = len(result.errors) + len(result.warnings)
 
                 table.add_row(
-                    escape(str(source_name)),
+                    # A table cell renders :fire: as an emoji even with emoji=False below.
+                    Text(str(source_name)),
                     status,
                     entries,
                     age,

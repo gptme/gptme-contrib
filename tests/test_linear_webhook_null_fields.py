@@ -27,6 +27,9 @@ def load_webhook_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setenv("AGENT_NAME", "test-agent")
     monkeypatch.setenv("AGENT_WORKSPACE", str(workspace))
     monkeypatch.setenv("DEFAULT_BRANCH", "master")
+    # The server creates and writes to these; the caller's own values must not leak in.
+    monkeypatch.setenv("NOTIFICATIONS_DIR", str(tmp_path / "notifications"))
+    monkeypatch.setenv("WORKTREE_BASE", str(tmp_path / "worktrees"))
     monkeypatch.setenv("LINEAR_WEBHOOK_SECRET", "test-secret")
     monkeypatch.setenv("LINEAR_ACCESS_TOKEN", "test-token")
 
