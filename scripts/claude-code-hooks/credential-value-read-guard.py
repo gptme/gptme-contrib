@@ -98,7 +98,7 @@ _HOOK_DIR = str(Path(__file__).resolve().parent)
 if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
-from installed_gptme import find_gptme_util  # noqa: E402
+from installed_gptme import find_gptme_util, gptme_env  # noqa: E402
 from shell_tokens import Fragment, Word, split_commands  # noqa: E402
 
 _CRED_NAME_RE = re.compile(
@@ -836,6 +836,7 @@ def _delegate_to_gptme_util(
             text=True,
             timeout=3,
             check=False,
+            env=gptme_env(),
         )
         if proc.returncode != 0:
             return False, None

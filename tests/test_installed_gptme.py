@@ -144,6 +144,21 @@ def test_unusable_cwd_is_ignored(
     assert find_gptme_util(cwd) == installed
 
 
+@pytest.mark.parametrize(("hook", "command"), HOOK_COMMANDS)
+def test_import_path_is_not_passed_on(
+    hook: str, command: str, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = home / "seen"
+    body = f'echo "${{PYTHONPATH-unset}} ${{TMUX-unset}}" > {seen}; exit 1'
+    exe = Path(_tool(home / ".local/bin", body))
+    exe.with_name("python").symlink_to(exe)
+    _path(monkeypatch, exe.parent, "/usr/bin", "/bin")
+    monkeypatch.setenv("PYTHONPATH", str(home / "project"))
+    monkeypatch.setenv("TMUX", "/tmp/fixture,1,0")
+    assert _run(hook, command, "/")["permissionDecision"] == "deny"
+    assert seen.read_text() == "unset /tmp/fixture,1,0\n"
+
+
 @pytest.mark.parametrize("cwd", ["/tmp\0x", "/x" * 3000])
 @pytest.mark.parametrize(("hook", "command"), HOOK_COMMANDS)
 def test_refused_path_keeps_the_local_checkers(

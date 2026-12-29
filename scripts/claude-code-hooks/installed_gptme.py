@@ -36,6 +36,16 @@ def _project_roots(cwd: object) -> set[Path]:
     return roots
 
 
+def gptme_env() -> dict[str, str]:
+    """The environment to run it in: without the variables that make Python
+    import gptme from somewhere else, such as a project's ``PYTHONPATH``."""
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if name not in ("PYTHONPATH", "PYTHONHOME")
+    }
+
+
 def find_gptme_util(cwd: object = None) -> str | None:
     """Return the first ``gptme-util`` on ``PATH`` outside the current project.
 

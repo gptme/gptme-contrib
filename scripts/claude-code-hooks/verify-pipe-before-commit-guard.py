@@ -76,7 +76,7 @@ _HOOK_DIR = str(Path(__file__).resolve().parent)
 if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
-from installed_gptme import find_gptme_util  # noqa: E402
+from installed_gptme import find_gptme_util, gptme_env  # noqa: E402
 from shell_tokens import Pipeline, Word, split_pipelines  # noqa: E402
 
 Stage = tuple[Word, ...]
@@ -507,6 +507,7 @@ def _shared_evaluate(command: str, cwd: object) -> tuple[bool, str | None]:
             text=True,
             timeout=_SHARED_TIMEOUT,
             check=False,
+            env=gptme_env(),
         )
         if proc.returncode != 0:
             return False, None

@@ -64,7 +64,7 @@ _HOOK_DIR = str(Path(__file__).resolve().parent)
 if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
-from installed_gptme import find_gptme_util  # noqa: E402
+from installed_gptme import find_gptme_util, gptme_env  # noqa: E402
 from shell_tokens import Word, split_pipelines  # noqa: E402
 
 # A standalone ``gh`` word, not part of a longer name (``ghost``, ``gh-cli``).
@@ -384,6 +384,7 @@ def check(payload: Any) -> dict[str, Any] | None:
                 capture_output=True,
                 timeout=2,
                 check=False,
+                env=gptme_env(),
             )
             if proc.returncode == 0:
                 if not proc.stdout.strip():

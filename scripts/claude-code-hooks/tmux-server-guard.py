@@ -55,7 +55,7 @@ from typing import Any, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import shell_tokens  # noqa: E402
-from installed_gptme import find_gptme_util  # noqa: E402
+from installed_gptme import find_gptme_util, gptme_env  # noqa: E402
 
 # tmux global options that take an argument: [-c shell-command] [-f file]
 # [-L socket-name] [-S socket-path] [-T features].
@@ -480,6 +480,7 @@ def _delegate_to_gptme_util(raw: str, cwd: object) -> str | None:
             text=True,
             timeout=2,
             check=False,
+            env=gptme_env(),
         )
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return None
