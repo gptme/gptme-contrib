@@ -105,7 +105,7 @@ def _exit_code(content: object) -> int | None:
 
 def _gptme_exit_code(content: str) -> int | None:
     """Exit code of a gptme shell result: its last ``Return code:`` line, else ``_exit_code``."""
-    lines = content.splitlines()
+    lines = content.split("\n")
     outside = "\n".join(line for line, (role, _) in zip(lines, fence_roles(lines)) if role == OUT)
     matches = _GPTME_RETURN_CODE_RE.findall(outside)
     return int(matches[-1]) if matches else _exit_code(content)

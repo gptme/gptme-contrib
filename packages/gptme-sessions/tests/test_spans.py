@@ -743,6 +743,8 @@ def test_gptme_shell_exit_code_overrides_text(tmp_path: Path) -> None:
         ("```stderr\n```python\nprint()\n```\nReturn code: 1\n```\n", None),
         ("```stdout\n```python\nprint()\n```\nReturn code: 1\n```\nReturn code: 2\n", 2),
         ("````stdout\n```python\nprint()\n```\nReturn code: 1\n````\n", None),
+        ("```stdout\nok\u2028```\u2028Return code: 1\n```\n", None),
+        ("```stdout\nok\v```\vReturn code: 1\n```\nReturn code: 2\n", 2),
     ],
     ids=[
         "failed",
@@ -754,6 +756,8 @@ def test_gptme_shell_exit_code_overrides_text(tmp_path: Path) -> None:
         "nested-stderr",
         "nested-then-failed",
         "nested-in-long-fence",
+        "unicode-separator-in-output",
+        "vertical-tab-then-failed",
     ],
 )
 def test_gptme_shell_return_code_line(tmp_path: Path, output: str, exit_code: int | None) -> None:
