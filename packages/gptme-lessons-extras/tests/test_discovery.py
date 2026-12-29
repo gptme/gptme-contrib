@@ -352,6 +352,31 @@ def test_score_success_rate_handles_malformed_metrics(entry: object) -> None:
     assert discovery.score_success_rate("demo", {"demo": entry}) == 0.5
 
 
+@pytest.mark.parametrize(
+    ("rate", "score"), [(85, 0.5), (5, 0.5), (-3, 0.5), (0, 0.0), (1, 1.0)]
+)
+def test_score_success_rate_out_of_range_is_neutral(rate: float, score: float) -> None:
+    """A percentage or a negative rate counts as no data, not as a top score."""
+    discovery = LessonDiscovery()
+
+    assert discovery.score_success_rate("a", {"a": {"success_rate": rate}}) == score
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b'{"metrics": "\xff\xfe"}', b'{"metrics": ' + b"[" * 200_000],
+    ids=["not-utf8", "deeply-nested"],
+)
+def test_load_metrics_ignores_unreadable_file(tmp_path: Path, content: bytes) -> None:
+    """Bytes that are not UTF-8, or endless nesting, read as no metrics."""
+    discovery = LessonDiscovery()
+    discovery.history_dir = tmp_path
+    (tmp_path / "metrics").mkdir()
+    (tmp_path / "metrics" / "network_metrics.json").write_bytes(content)
+
+    assert discovery.load_metrics() == {}
+
+
 def test_score_success_rate_preserves_valid_values() -> None:
     """Valid numeric success_rate values including 0.0 should be preserved."""
     discovery = LessonDiscovery()

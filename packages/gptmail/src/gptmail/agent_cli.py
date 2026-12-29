@@ -394,7 +394,7 @@ def _ssh_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default")
 
     def _deliver(local_path: Path, recipient: str) -> bool:
         agent = agents.get(recipient)
-        if not agent:
+        if agent is None:
             click.echo(
                 f"Error: unknown agent '{recipient}'. Known: {', '.join(agents)}",
                 err=True,
