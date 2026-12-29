@@ -218,3 +218,23 @@ def test_fetch_feed_safe_accepts_a_numeric_feed_name() -> None:
 
     assert feed is None
     assert "(2600)" in buf.getvalue()
+
+
+def test_validate_all_prints_source_names_as_written(tmp_path: Path) -> None:
+    config = tmp_path / "feeds.yaml"
+    config.write_text(
+        "domains:\n  news:\n    sources:\n"
+        "      - {name: 'Hot :fire: [/usr]', url: 'https://example.com/rss'}\n"
+    )
+    console, buf = _capture_console()
+    val_result = rss_reader.FeedValidationResult(url="https://example.com/rss")
+    with (
+        patch.object(rss_reader, "console", console),
+        patch.object(rss_reader, "validate_feed", return_value=val_result),
+    ):
+        result = CliRunner().invoke(
+            rss_reader.main, ["--config", str(config), "--validate-all"]
+        )
+
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert "Hot :fire: [/usr]" in buf.getvalue()
