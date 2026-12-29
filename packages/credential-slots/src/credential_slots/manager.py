@@ -108,7 +108,7 @@ def _parse_oauth_expiry(payload: object) -> datetime | None:
     if not isinstance(oauth, dict):
         return None
     expires_ms = oauth.get("expiresAt")
-    if not isinstance(expires_ms, int | float):
+    if isinstance(expires_ms, bool) or not isinstance(expires_ms, int | float):
         return None
     try:
         return datetime.fromtimestamp(float(expires_ms) / 1000, tz=timezone.utc)
@@ -174,15 +174,16 @@ def slot_is_fresh(
         return False, f"unreadable or no expiresAt in {path.name}"
     current = now or datetime.now(timezone.utc)
     if expiry <= current + timedelta(seconds=grace_seconds):
-        age = int((current - expiry).total_seconds())
-        if age >= 0:
+        if expiry <= current:
+            age = int((current - expiry).total_seconds())
             return (
                 False,
                 f"{REASON_EXPIRED} {age // 60}m ago (at {expiry.isoformat()})",
             )
+        remaining = int((expiry - current).total_seconds())
         return (
             False,
-            f"{REASON_WITHIN_GRACE} ({-age}s left, at {expiry.isoformat()})",
+            f"{REASON_WITHIN_GRACE} ({remaining}s left, at {expiry.isoformat()})",
         )
     return True, f"valid until {expiry.isoformat()}"
 
@@ -780,7 +781,11 @@ class SlotManager:
             # concurrent writer mid-rewrite and install a partial file.
             live_bytes = live.read_bytes()
             payload = json.loads(live_bytes)
-        except (OSError, ValueError) as e:  # ValueError: JSON or UTF-8 decode
+        except (
+            OSError,
+            ValueError,
+            RecursionError,
+        ) as e:  # ValueError: JSON or UTF-8 decode
             return SwitchResult(
                 ok=False,
                 reason=f"live file unreadable or malformed JSON: {e}",
@@ -792,7 +797,7 @@ class SlotManager:
                 reason="live file missing claudeAiOauth payload",
             )
         expires_ms = oauth.get("expiresAt")
-        if not isinstance(expires_ms, int | float):
+        if isinstance(expires_ms, bool) or not isinstance(expires_ms, int | float):
             return SwitchResult(
                 ok=False,
                 reason="live file missing expiresAt",
