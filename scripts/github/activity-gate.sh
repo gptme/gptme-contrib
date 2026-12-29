@@ -2577,7 +2577,7 @@ check_merge_ready() {
                 # so it gets here: edit it instead of adding a second one.
                 refresh_maintainer_waiting_comment_marker "$repo" "$pr_number" "$head_sha" \
                     "$(maintainer_waiting_body "$greptile_score" "$ready" "$head_sha")" || continue
-                if [ "$HANDOFF_NOTE_REFRESHED" = "0" ]; then
+                if [ "$HANDOFF_NOTE_CURRENT" = "0" ]; then
                     post_maintainer_waiting_comment "$repo" "$pr_number" "$greptile_score" "$ready" "$head_sha"
                 fi
                 echo "${head_sha}:${now}" > "$state_file"

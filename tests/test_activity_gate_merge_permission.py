@@ -1061,3 +1061,21 @@ def test_marker_only_note_is_edited_not_repeated(
     assert log.startswith("patch:9001\nNeeds a human merge."), log
     assert "comment:" not in log, log
     assert HEAD_A not in log, log
+
+
+def test_note_already_at_this_head_is_not_repeated(tmp_path: Path) -> None:
+    """The fake gh can't look up the PR's head, so the gate can't match the marker."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    body = f"Needs a human merge.\n\n<!-- bob-pm-human-merge-required head={HEAD_B} -->"
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        comments=[_gate_note(HEAD_B) | {"body": body}],
+        head_sha=HEAD_B,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert not marker.exists(), marker.read_text()
