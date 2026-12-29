@@ -815,6 +815,13 @@ def test_only_heredocs_that_run_write_files(monkeypatch, tree_sitter, command, w
         ("", "\nbash -e <'./a.sh' > log.txt", True),
         (" && sh <a.sh", "", True),
         ("", "\ncat a.sh | bash", True),
+        # Copied, moved or passed on first, it still runs.
+        ("", "\ncat a.sh | tee log | bash", True),
+        ("", "\ncp a.sh run.sh && bash run.sh", True),
+        ("", "\nmv a.sh run.sh; sh ./run.sh; cp run.sh a.sh", True),
+        ("", "\nmkdir bin; cp a.sh bin/ && bash bin/a.sh", True),
+        ("", "\ncat a.sh | tee log | wc -l", False),
+        ("", "\ncp a.sh run.sh; cat run.sh", False),
         ("", "\necho 'exit 0' > c.sh; bash c.sh < a.sh", False),
         ("", "\nbash -c 'bash a.sh'", True),
         ("", "\ntimeout 9 bash -ec 'cd . && sh < a.sh'", True),
