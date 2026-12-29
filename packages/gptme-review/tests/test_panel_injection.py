@@ -95,6 +95,68 @@ def test_injected_transport_failure_is_a_reviewer_result():
     assert result.row()["outcome"] == "failed"
 
 
+NO_FINDINGS_KEY = json.dumps({"summary": "Reviewed.", "files": []})
+
+
+def scripted(answers, *, seconds=0.0, monkeypatch=None):
+    """A transport that plays *answers* in order, each taking *seconds*."""
+    calls = []
+    clock = [100.0]
+    if monkeypatch is not None:
+        monkeypatch.setattr(panel.time, "monotonic", lambda: clock[0])
+
+    def transport(reviewer, prompt, timeout):
+        calls.append(timeout)
+        clock[0] += seconds
+        answer = answers[len(calls) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer, {"input_tokens": 1000, "output_tokens": 100}, None
+
+    return {"host": transport}, calls
+
+
+def test_answer_without_findings_is_asked_for_once_more(monkeypatch):
+    good = json.dumps({"summary": "S.", "files": [], "findings": [finding()]})
+    transports, calls = scripted(
+        [NO_FINDINGS_KEY, good], seconds=40, monkeypatch=monkeypatch
+    )
+    result = panel.run_reviewer(
+        FIRST, "P", timeout=100, prices=PRICES, transports=transports
+    )
+    assert result.ok and len(result.findings) == 1
+    assert calls == [100, 60]  # the second call only gets the time that is left
+    row = result.row()
+    assert row["attempts"] == 2
+    assert row["tokens"] == {"input_tokens": 2000, "output_tokens": 200}
+    assert row["list_price_usd"] == pytest.approx(0.006)
+
+
+def test_two_unreadable_answers_fail_and_are_still_counted():
+    transports, calls = scripted([NO_FINDINGS_KEY, NO_FINDINGS_KEY])
+    result = panel.run_reviewer(FIRST, "P", prices=PRICES, transports=transports)
+    assert not result.ok and "unparseable" in result.error
+    assert len(calls) == 2
+    assert result.row()["tokens"]["input_tokens"] == 2000
+    assert result.list_price_usd == pytest.approx(0.006)
+
+
+def test_no_second_try_without_time_for_it(monkeypatch):
+    transports, calls = scripted(
+        [NO_FINDINGS_KEY, review_text()], seconds=60, monkeypatch=monkeypatch
+    )
+    result = panel.run_reviewer(FIRST, "P", timeout=100, transports=transports)
+    assert not result.ok and "unparseable" in result.error
+    assert calls == [100]
+
+
+def test_transport_failure_is_not_retried():
+    transports, calls = scripted([ReviewError("504"), review_text()])
+    result = panel.run_reviewer(FIRST, "P", transports=transports)
+    assert not result.ok and len(calls) == 1
+    assert result.list_price_usd is None
+
+
 def test_runner_forwards_inputs_and_preserves_consensus_accounting(monkeypatch):
     calls = []
 
